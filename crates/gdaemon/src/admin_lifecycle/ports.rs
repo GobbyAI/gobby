@@ -82,28 +82,13 @@ pub trait ManagedActivationPort: Send + Sync {
     ) -> BoxFuture<'_, Result<ManagedVerdict, PortUnavailable>>;
 }
 
-/// A signed activation whose proof verified and whose nonce is spent.
-#[derive(Clone, PartialEq, Eq)]
+/// An activation whose bearer or signed proof has been verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedActivation {
     /// The capability's verified claims.
     pub claims: AgentClaims,
-    /// The signed operation, Python's `signed_route_operation` value.
+    /// The operation named by the verified request target.
     pub operation: &'static str,
-    /// The token verification already accepted, as the agent bearer it encodes; never caller
-    /// input. Only the interim worker binding reads it, and refuses without it. The
-    /// CP-WAVE4-CUT rebind deletes this field with that binding (ruling 3e30e13f).
-    pub bearer: Option<String>,
-}
-
-impl std::fmt::Debug for VerifiedActivation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("VerifiedActivation")
-            .field("claims", &self.claims)
-            .field("operation", &self.operation)
-            .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
 }
 
 /// The capability decision for a verified activation.
@@ -114,10 +99,8 @@ pub enum CapabilityDecision {
 }
 
 /// Whether a verified managed caller may activate the daemon (Python's `claims_may_activate`).
-/// Its owner is the AgentDefinitions seam (RULE-1H defines, AG-2 implements, HOOK-2 binds);
-/// until HOOK-2 binds it, the decision is the worker op's, in bearer form, over identity headers
-/// synthesized only from the verified claims (map-v2.md:2197-2212). A caller with no bound
-/// port refuses: the decision never defaults to allowed.
+/// The installed definition is read through AgentDefinitions. A caller with no bound port
+/// is refused.
 pub trait ActivationCapabilityPort: Send + Sync {
     fn decide<'a>(
         &'a self,

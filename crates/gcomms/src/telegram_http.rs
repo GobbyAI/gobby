@@ -310,7 +310,7 @@ where
                 ..
             } => {
                 let wait = retry_after.unwrap_or(backoff);
-                on_rate_limit(wait);
+                on_rate_limit(wait.min(MAX_RETRY_WAIT));
                 (wait <= MAX_RETRY_WAIT).then_some(wait)
             }
             TelegramHttpError::Status { status, .. } if *status >= 500 => Some(backoff),

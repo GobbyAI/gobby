@@ -12,7 +12,11 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use gobby_core::api_key_format;
 use gobby_core::family::IDENTITY_ENTRY_HEADERS;
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use tokio::sync::Semaphore;
+use tokio::time::timeout_at;
+
+use crate::native_pools::CONTROL_DB_WAIT;
 
 use super::admission::browser::class_b_candidate;
 use super::admission::cookie::bearer_token;
@@ -35,6 +39,7 @@ pub trait KeyResolver: Send + Sync {
 pub struct PostgresKeyResolver {
     pool: Arc<Pool>,
     last_touch: Mutex<HashMap<String, Instant>>,
+    touch_permit: Arc<Semaphore>,
 }
 
 impl PostgresKeyResolver {
@@ -42,23 +47,77 @@ impl PostgresKeyResolver {
         Self {
             pool,
             last_touch: Mutex::new(HashMap::new()),
+            touch_permit: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    fn record_usage(&self, key_id: &str) {
+        let Ok(permit) = Arc::clone(&self.touch_permit).try_acquire_owned() else {
+            return;
+        };
+        {
+            let Ok(mut last_touch) = self.last_touch.lock() else {
+                tracing::warn!(target: "gobby.auth", "API key usage bookkeeping unavailable");
+                return;
+            };
+            let now = Instant::now();
+            if last_touch
+                .get(key_id)
+                .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(60))
+            {
+                return;
+            }
+            last_touch.insert(key_id.to_owned(), now);
+        }
+        let pool = Arc::clone(&self.pool);
+        let fence = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+        let deadline = tokio::time::Instant::now() + CONTROL_DB_WAIT;
+        let key_id = key_id.to_owned();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let transaction = pool.transaction_until(deadline, None, async |txn| {
+                if !fence.is_current() {
+                    return Ok(());
+                }
+                txn.execute(
+                    "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP \
+                     WHERE id = $1::text::uuid AND revoked_at IS NULL",
+                    &[&key_id],
+                )
+                .await
+                .map(drop)
+            });
+            let result = timeout_at(deadline, fence.clone().scope(transaction)).await;
+            if !matches!(result, Ok(Ok(()) | Err(TransactionError::Stale(_)))) {
+                tracing::warn!(target: "gobby.auth", "API key usage update did not complete");
+            }
+        });
     }
 }
 
 impl KeyResolver for PostgresKeyResolver {
     fn resolve<'a>(&'a self, key_hash: &'a str) -> ResolveFuture<'a> {
         Box::pin(async move {
-            let client = self.pool.get().await?;
-            let row = client
-                .query_opt(
+            let deadline = tokio::time::Instant::now() + CONTROL_DB_WAIT;
+            let client = timeout_at(deadline, self.pool.get()).await??;
+            let result = timeout_at(
+                deadline,
+                client.query_opt(
                     "SELECT k.user_id::text, m.id::text, k.id::text FROM api_keys k \
                  JOIN machines m ON m.id = k.machine_id \
                  WHERE k.key_hash = $1 AND k.revoked_at IS NULL",
                     &[&key_hash],
-                )
-                .await?;
-            // The read's checkout goes back before the touch takes its own.
+                ),
+            )
+            .await;
+            let row = match result {
+                Ok(result) => result?,
+                Err(error) => {
+                    // A query that may still be running must not go back into the pool.
+                    drop(deadpool_postgres::Client::take(client));
+                    return Err(error.into());
+                }
+            };
             drop(client);
             let Some(row) = row else { return Ok(None) };
             let identity = KeyIdentity {
@@ -66,44 +125,7 @@ impl KeyResolver for PostgresKeyResolver {
                 machine_id: row.try_get(1)?,
                 key_id: row.try_get(2)?,
             };
-            // Reserve the attempt before awaiting so concurrent requests cannot
-            // touch the same key twice. Failed or cancelled attempts also throttle.
-            let touch = {
-                let mut last_touch = self
-                    .last_touch
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("key usage lock poisoned"))?;
-                let now = Instant::now();
-                if last_touch
-                    .get(&identity.key_id)
-                    .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(60))
-                {
-                    false
-                } else {
-                    last_touch.insert(identity.key_id.clone(), now);
-                    true
-                }
-            };
-            if touch {
-                let touched = self
-                    .pool
-                    .transaction(None, async |txn| {
-                        txn.execute(
-                            "UPDATE api_keys SET last_used_at = CURRENT_TIMESTAMP \
-                             WHERE id = $1::text::uuid AND revoked_at IS NULL",
-                            &[&identity.key_id],
-                        )
-                        .await
-                        .map(drop)
-                    })
-                    .await;
-                match touched {
-                    // A standby or superseded daemon still authenticates; only the touch,
-                    // a write, waits for the lease.
-                    Ok(()) | Err(TransactionError::Stale(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
+            self.record_usage(&identity.key_id);
             Ok(Some(identity))
         })
     }
@@ -355,6 +377,10 @@ pub(super) fn rejection(status: StatusCode, code: &str, message: &str) -> Respon
         .insert("content-type", HeaderValue::from_static("application/json"));
     response
 }
+
+#[cfg(test)]
+#[path = "auth/usage_fence_tests.rs"]
+mod usage_fence_tests;
 
 #[cfg(test)]
 mod tests {

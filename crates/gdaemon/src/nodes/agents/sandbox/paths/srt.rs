@@ -6,14 +6,15 @@ use super::{
     expand_user, non_empty, private_srt_socket_roots, resolve_nonstrict, sensitive_roots, text,
 };
 use crate::node_commands::Sandbox;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
+use gobby_core::git_child::{GitExit, run_git};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
     iter::once,
     os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
-    process::Command,
+    time::Duration,
 };
 
 /// A credential env var the sandbox masks for one provider's API hosts.
@@ -494,18 +495,20 @@ fn rtk_sandbox_paths(env: &BTreeMap<String, String>, home: &Path) -> RtkGrants {
 
 /// `_git_metadata_write_paths`: the Git metadata directories a worktree commit writes.
 fn git_metadata_write_paths(workspace: &Path, home: &Path) -> Result<Vec<String>> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--git-dir", "--git-common-dir"])
-        .current_dir(workspace)
-        .output()
-        .map_err(|error| anyhow!("Failed to resolve Git metadata for sandbox: {error}"))?;
-    if !output.status.success() {
+    let output = run_git(
+        workspace,
+        &["rev-parse", "--git-dir", "--git-common-dir"].map(Into::into),
+        None,
+        Duration::from_secs(10),
+    )
+    .context("Failed to resolve Git metadata for sandbox")?;
+    if !matches!(output.status, GitExit::Code(0)) {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         if stderr.to_lowercase().contains("not a git repository") {
             return Ok(Vec::new());
         }
         let detail = if stderr.is_empty() {
-            output.status.to_string()
+            format!("{:?}", output.status)
         } else {
             stderr
         };

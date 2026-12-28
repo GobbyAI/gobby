@@ -31,6 +31,24 @@ impl HookRows<'_> {
         .await
     }
 
+    /// Store `context` as the session's whole terminal context inside the caller's
+    /// transaction, so keys it does not hold are gone. The caller already locked the row.
+    pub async fn replace_terminal_context_in(
+        &self,
+        tx: &Transaction<'_>,
+        session_id: Uuid,
+        context: &Map<String, Value>,
+    ) -> Result<Option<SessionRow>, TransactionError> {
+        self.change_row_in(
+            tx,
+            session_id,
+            "UPDATE sessions SET terminal_context = $2, updated_at = $3 WHERE id = $1",
+            &[&session_id, &Value::Object(context.clone()), &Utc::now()],
+            RowEffect::Notify,
+        )
+        .await
+    }
+
     pub async fn settle_terminal_context(
         &self,
         session_id: Uuid,

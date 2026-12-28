@@ -131,7 +131,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
         "list" => list(&rest),
         "test" => test(&rest, client).await,
         "status" => {
-            let env = |name: &str| std::env::var(name).ok();
+            let env = |name: &str| std::env::var_os(name);
             project::status(&rest, cwd, client, &env).await
         }
         "run" => run::run(&rest, cwd, &run::Host::current()).await,

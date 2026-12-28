@@ -1,0 +1,93 @@
+use std::io;
+use std::time::{Duration, Instant};
+
+use gobby_core::child::{
+    self, CancelSignal, Capture, ChildError, ChildSpec, EnvPolicy, LeaderExit, ProviderEnvironment,
+    RunOutcome, RunSpec, StopLadder,
+};
+use gobby_pipelines::executor::{BoxFuture, CommandRunner, ExecOutcome, ExecRequest};
+use gobby_pipelines::render::filter_env;
+
+/// Runs an exec step in an owned child group with an explicit filtered environment.
+pub struct PipelineCommandRunner {
+    environment: ProviderEnvironment,
+}
+
+impl PipelineCommandRunner {
+    pub fn new(environment: Vec<(String, String)>) -> Self {
+        Self {
+            environment: filter_env(environment, None)
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+        }
+    }
+}
+
+impl CommandRunner for PipelineCommandRunner {
+    fn run(&self, request: ExecRequest) -> BoxFuture<'_, ExecOutcome> {
+        Box::pin(async move {
+            let Some((program, args)) = request.argv.split_first() else {
+                return ExecOutcome::SpawnFailed(io::ErrorKind::InvalidInput.into());
+            };
+            let Some(deadline) = Duration::try_from_secs_f64(request.timeout_seconds)
+                .ok()
+                .and_then(|duration| Instant::now().checked_add(duration))
+            else {
+                return ExecOutcome::SpawnFailed(io::ErrorKind::InvalidInput.into());
+            };
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => return ExecOutcome::SpawnFailed(error.kind().into()),
+            };
+            let child = ChildSpec::new(program.as_str(), cwd)
+                .args(args.iter().map(String::as_str))
+                .env(
+                    ProviderEnvironment::new(),
+                    EnvPolicy::Clear {
+                        allow: &[],
+                        overlay: self.environment.clone(),
+                    },
+                )
+                .stop(StopLadder::graceful(
+                    Duration::from_millis(200),
+                    Duration::from_secs(1),
+                ));
+            let run = RunSpec {
+                child,
+                stdin: None,
+                stdout: Capture::Uncapped,
+                stderr: Capture::Uncapped,
+                leader_exit: LeaderExit::AwaitEof,
+            };
+            match child::run(run, deadline, CancelSignal::new()).await {
+                RunOutcome::Exited { code, capture, .. } => ExecOutcome::Exited {
+                    code,
+                    stdout: capture.stdout,
+                    stderr: capture.stderr,
+                },
+                RunOutcome::Signaled {
+                    signal, capture, ..
+                } => ExecOutcome::Signaled {
+                    signal,
+                    stdout: capture.stdout,
+                    stderr: capture.stderr,
+                },
+                RunOutcome::TimedOut { .. } | RunOutcome::Cancelled { .. } => ExecOutcome::TimedOut,
+                RunOutcome::StageUnmet { .. } => spawn_failure(ChildError::InvalidSpec),
+                RunOutcome::SpawnFailed(error) => spawn_failure(error),
+            }
+        })
+    }
+}
+
+fn spawn_failure(error: ChildError) -> ExecOutcome {
+    // A raw errno would make the executor include the rendered program in its error.
+    let kind = match error {
+        ChildError::ExecutableNotFound | ChildError::CwdNotFound => io::ErrorKind::NotFound,
+        ChildError::InvalidSpec => io::ErrorKind::InvalidInput,
+        ChildError::AdmissionRefused => io::ErrorKind::PermissionDenied,
+        _ => io::ErrorKind::Other,
+    };
+    ExecOutcome::SpawnFailed(kind.into())
+}

@@ -25,7 +25,9 @@ use super::{
 };
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_ops::WorkerOps;
-use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, Rig, rig};
+use crate::lifecycle::worker_ops::tests::{
+    Answer, FakeWorker, Loss, Rig, call_around_loss, leased_pool, rig,
+};
 use crate::periodic::natives::NativeContext;
 use crate::workspace_effects::owners::CoexistingOwners;
 
@@ -245,7 +247,7 @@ async fn a_pass_calls_the_reconcile_op_once_after_the_sweep_and_counts_both() {
         Ok(ended(&[RUN]))
     };
 
-    let outcome = monitor_pass(pass, Some(&attached(&worker))).await;
+    let outcome = monitor_pass(pass, &leased_pool().0, Some(&attached(&worker))).await;
 
     assert!(
         frames_at_pass_end.load(Ordering::SeqCst),
@@ -263,7 +265,7 @@ async fn a_pass_that_cannot_read_its_runs_fails_with_a_fixed_text_and_calls_no_o
     let worker = rig([]);
     let pass = async { Err(RunReadError::Decode { column: "status" }) };
 
-    let outcome = monitor_pass(pass, Some(&attached(&worker))).await;
+    let outcome = monitor_pass(pass, &leased_pool().0, Some(&attached(&worker))).await;
 
     assert!(worker.worker.frames().is_empty(), "no op is called");
     assert_eq!(
@@ -295,7 +297,12 @@ async fn an_op_that_fails_or_finds_nothing_leaves_the_pass_result_standing() {
     for (case, answer) in cases {
         let worker = rig([answer]);
 
-        let outcome = monitor_pass(async { Ok(ended(&[RUN])) }, Some(&attached(&worker))).await;
+        let outcome = monitor_pass(
+            async { Ok(ended(&[RUN])) },
+            &leased_pool().0,
+            Some(&attached(&worker)),
+        )
+        .await;
 
         assert_eq!(worker.worker.frames(), vec![reconcile_frame()], "{case}");
         assert_eq!(
@@ -315,7 +322,7 @@ async fn without_worker_ops_the_pass_still_runs_and_stands() {
         recorder.store(true, Ordering::SeqCst);
         Ok(ended(&[RUN, OTHER_RUN]))
     };
-    let outcome = monitor_pass::<FakeWorker>(pass, None).await;
+    let outcome = monitor_pass::<FakeWorker>(pass, &leased_pool().0, None).await;
 
     assert!(ran.load(Ordering::SeqCst), "the pass runs");
     assert_eq!(
@@ -323,7 +330,12 @@ async fn without_worker_ops_the_pass_still_runs_and_stands() {
         (true, None, Some(2))
     );
 
-    let outcome = monitor_pass(async { Ok(ended(&[RUN])) }, Some(&detached())).await;
+    let outcome = monitor_pass(
+        async { Ok(ended(&[RUN])) },
+        &leased_pool().0,
+        Some(&detached()),
+    )
+    .await;
 
     assert_eq!(
         (outcome.ok, outcome.error, outcome.count),
@@ -343,7 +355,7 @@ async fn runs_whose_check_failed_leave_the_step_ok_and_the_reconcile_still_runs(
         })
     };
 
-    let outcome = monitor_pass(pass, Some(&attached(&worker))).await;
+    let outcome = monitor_pass(pass, &leased_pool().0, Some(&attached(&worker))).await;
 
     assert_eq!(worker.worker.frames(), vec![reconcile_frame()]);
     assert_eq!(
@@ -374,13 +386,45 @@ async fn a_pass_refused_for_a_lost_lease_fails_and_calls_no_op() {
     };
 
     let outcome = capture
-        .scope(monitor_pass(pass, Some(&attached(&worker))))
+        .scope(monitor_pass(
+            pass,
+            &leased_pool().0,
+            Some(&attached(&worker)),
+        ))
         .await;
 
     assert_eq!(worker.worker.frames(), Vec::new(), "no op is called");
     assert_eq!((outcome.ok, outcome.count), (false, None));
     let error = outcome.error.expect("the lost lease is reported");
     assert!(error.contains("stale deployment authority"), "{error}");
+}
+
+/// The lease can also be lost after the pass's own check, while the op waits for the worker.
+#[tokio::test(start_paused = true)]
+async fn remote_runs_are_not_reconciled_after_the_lease_is_lost() {
+    for loss in [None].into_iter().chain(Loss::ALL.map(Some)) {
+        let rig = rig([
+            Answer::Held(Value::Null),
+            Answer::Reply(json!({"available": true, "cleaned": 2})),
+        ]);
+        let (pool, fence) = leased_pool();
+        let ops = attached(&rig);
+
+        let call = monitor_pass(async { Ok(ended(&[RUN])) }, &pool, Some(&ops));
+        let (outcome, sent) = call_around_loss(&rig, (&pool, &fence), loss, call).await;
+
+        if loss.is_none() {
+            assert_eq!(sent, [RECONCILE_OP]);
+            assert_eq!(outcome.count, Some(3));
+        } else {
+            assert_eq!(sent, Vec::<String>::new(), "{loss:?}");
+            assert_eq!(
+                outcome.count,
+                Some(1),
+                "{loss:?}: the pass's own result stands"
+            );
+        }
+    }
 }
 
 const TERMINAL: Uuid = Uuid::from_u128(0x5139_00a1);

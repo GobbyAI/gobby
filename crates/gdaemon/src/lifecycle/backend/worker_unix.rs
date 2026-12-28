@@ -105,10 +105,21 @@ impl BackendSupervisor {
                 }
                 BetweenWorkers::Exit(exit) => return Ok(exit),
             }
-            let mut backend = BackendChild::spawn_fenced(
+            let viewer_epoch = self
+                .terminal_focus
+                .as_ref()
+                .map(|focus| {
+                    focus
+                        .registry()
+                        .map(|registry| registry.epoch())
+                        .context("terminal_focus_refill: native viewer registry is unavailable")
+                })
+                .transpose()?;
+            let mut backend = BackendChild::spawn_worker(
                 &self.config,
                 self.spawn_generations(),
                 self.spawn_epoch(),
+                viewer_epoch,
             )
             .await?;
             #[cfg(test)]
@@ -205,7 +216,7 @@ impl BackendSupervisor {
                     }
                     beaten = pulse.next() => {
                         if let Err(error) = beaten {
-                            tracing::warn!(target: "gobby.lifecycle", "backend lease lost: {error:#}");
+                            tracing::warn!(target: "gobby.lifecycle", class = %crate::lease::failure_class(&error), "backend lease lost");
                             if self.mode == RunnerMode::Rust {
                                 return self.drain_after_lease_loss(&mut backend, None, pulse).await;
                             }

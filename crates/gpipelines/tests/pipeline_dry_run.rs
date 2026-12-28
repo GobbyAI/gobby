@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use gobby_pipelines::dry_run::{StepOutcome, trace_pipeline};
 use gobby_pipelines::render::Context;
 use gobby_templates::decode_definition_yaml;
 use gobby_templates::sync::pipelines::is_bundled_pipeline_path;
-use serde_json::json;
+use serde_json::{Value, json};
 
 const TODAY: &str = "2026-01-10";
 
@@ -91,9 +92,136 @@ fn trace_distinguishes_failed_conditions_and_failed_rendering() {
 }
 
 #[test]
+fn inert_trace_matches_the_python_step_renderer() {
+    let fixture = json!({
+        "definition": {
+            "name": "trace-parity",
+            "type": "pipeline",
+            "inputs": {"message": {"type": "string"}},
+            "steps": [
+                {"id": "prepare", "exec": "echo {{ inputs.message }}"},
+                {"id": "consume", "condition": "steps.prepare.success", "mcp": {
+                    "server": "synthetic", "tool": "receive",
+                    "arguments": {"count": "${{ steps.prepare.output.count }}"},
+                }},
+                {"id": "skip", "condition": "not steps.prepare.success", "exec": "echo {{ "},
+                {"id": "bad-condition", "condition": "(", "exec": "echo unused"},
+                {"id": "bad-render", "exec": "echo {{ "},
+                {"id": "after", "exec": "echo next"},
+            ],
+        },
+        "inputs": {"message": "sample"},
+        "results": {"prepare": {"success": true, "output": {"count": 7}}},
+    });
+    let trace = trace_pipeline(
+        fixture["definition"].clone(),
+        fixture["inputs"].as_object().unwrap(),
+        fixture["results"].as_object().unwrap(),
+        TODAY,
+    )
+    .unwrap();
+    let native: Vec<Value> = trace
+        .iter()
+        .map(|step| match &step.outcome {
+            StepOutcome::Rendered(rendered) => {
+                if let Some(command) = rendered["exec"].as_str() {
+                    json!([step.id, "exec", command])
+                } else {
+                    json!([
+                        step.id,
+                        "mcp",
+                        rendered["mcp"]["server"],
+                        rendered["mcp"]["tool"],
+                        rendered["mcp"]["arguments"]
+                    ])
+                }
+            }
+            StepOutcome::Skipped => json!([step.id, "skipped"]),
+            StepOutcome::ConditionFailed(_) => json!([step.id, "condition-error"]),
+            StepOutcome::RenderFailed(_) => json!([step.id, "render-error"]),
+        })
+        .collect();
+
+    if let Some(mut python) = python_traces(&[fixture]) {
+        assert_eq!(json!(native), python.remove(0));
+    }
+}
+
+fn python_traces(fixtures: &[Value]) -> Option<Vec<Value>> {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if std::env::var_os("GOBBY_TEST_PROTECT").is_none() && !checkout.join(".venv").is_dir() {
+        eprintln!("skipped Python oracle: run uv sync --frozen in this checkout");
+        return None;
+    }
+    let oracle = Command::new("uv")
+        .current_dir(checkout)
+        .env_remove("DATABASE_URL")
+        .env_remove("GOBBY_SCHEMA_TEST_DATABASE_URL")
+        .args([
+            "run",
+            "--no-sync",
+            "python",
+            "-c",
+            r#"
+import json
+import sys
+from gobby.workflows.pipeline.renderer import StepRenderer
+from gobby.workflows.pipeline_models import PipelineDefinition
+from gobby.workflows.templates import TemplateEngine
+
+from gobby.workflows.pipeline import renderer as renderer_module
+
+renderer_module.host_local_today = lambda: sys.argv[1]
+renderer = StepRenderer(TemplateEngine(), allowed_env_keys=frozenset(), strict_conditions=True)
+
+def trace(fixture):
+    context = {"inputs": fixture["inputs"], "steps": {}}
+    rows = []
+    for step in PipelineDefinition.model_validate(fixture["definition"]).steps:
+        try:
+            run = renderer.should_run_step(step, context)
+        except ValueError:
+            rows.append([step.id, "condition-error"])
+            continue
+        if not run:
+            rows.append([step.id, "skipped"])
+            continue
+        try:
+            rendered = renderer.render_step(step, context)
+        except ValueError:
+            rows.append([step.id, "render-error"])
+            continue
+        if step.id in fixture["results"]:
+            context["steps"][step.id] = fixture["results"][step.id]
+        if rendered.exec is not None:
+            action = ["exec", rendered.exec]
+        elif rendered.mcp is not None:
+            action = ["mcp", rendered.mcp.server, rendered.mcp.tool, rendered.mcp.arguments]
+        else:
+            action = ["rendered"]
+        rows.append([step.id, *action])
+    return rows
+
+print(json.dumps([trace(json.loads(fixture)) for fixture in sys.argv[2:]]))
+"#,
+        ])
+        .arg(TODAY)
+        .args(fixtures.iter().map(Value::to_string))
+        .output()
+        .expect("invoke the Python dry-run oracle");
+    assert!(
+        oracle.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oracle.stderr)
+    );
+    Some(serde_json::from_slice(&oracle.stdout).expect("Python dry-run traces"))
+}
+
+#[test]
 fn traces_every_syntactically_valid_bundled_pipeline_through_the_inert_engine() {
     let shared = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src/gobby/install/shared");
-    let mut count = 0;
+    let mut fixtures = Vec::new();
+    let mut native_ids = Vec::new();
     for directory in ["workflows", "workflows/pipelines"] {
         for entry in fs::read_dir(shared.join(directory)).unwrap() {
             let path = entry.unwrap().path();
@@ -108,7 +236,7 @@ fn traces_every_syntactically_valid_bundled_pipeline_through_the_inert_engine() 
                 continue;
             }
             let steps = definition["steps"].as_array().map_or(0, Vec::len);
-            let trace = trace_pipeline(definition, &Context::new(), &Context::new(), TODAY)
+            let trace = trace_pipeline(definition.clone(), &Context::new(), &Context::new(), TODAY)
                 .unwrap_or_else(|error| {
                     panic!("invalid pipeline in {}: {error}", relative.display())
                 });
@@ -118,8 +246,27 @@ fn traces_every_syntactically_valid_bundled_pipeline_through_the_inert_engine() 
                 "trace length for {}",
                 relative.display()
             );
-            count += 1;
+            native_ids.push(trace.into_iter().map(|step| step.id).collect::<Vec<_>>());
+            fixtures.push(json!({"definition": definition, "inputs": {}, "results": {}}));
         }
     }
-    assert!(count > 0, "enumeration must reach the bundled pipelines");
+    assert!(
+        !fixtures.is_empty(),
+        "enumeration must reach the bundled pipelines"
+    );
+    let Some(python) = python_traces(&fixtures) else {
+        return;
+    };
+    let python_ids: Vec<Vec<String>> = python
+        .iter()
+        .map(|trace| {
+            trace
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row[0].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect();
+    assert_eq!(native_ids, python_ids);
 }

@@ -51,6 +51,11 @@ impl Failure {
         &self.error
     }
 
+    #[cfg(unix)]
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
+    }
+
     fn new(error: impl Into<String>, code: &'static str) -> Self {
         Self {
             error: error.into(),
@@ -85,7 +90,7 @@ fn unavailable() -> DomainError {
     )
 }
 
-fn effects(context: &FamilyContext) -> Option<Arc<dyn CreateEffects>> {
+pub(crate) fn effects(context: &FamilyContext) -> Option<Arc<dyn CreateEffects>> {
     context
         .extension::<Arc<dyn CreateEffects>>()
         .map(|effects| Arc::clone(&*effects))
@@ -261,7 +266,7 @@ async fn frozen(
 
 /// Python's `resolve_task_id_for_mcp`: a `#N`, bare number or path reference resolves in
 /// the context project; anything else is a task id, with `get_task`'s text when missing.
-async fn resolve(
+pub(crate) async fn resolve(
     tx: &gobby_core::postgres_pool::Transaction<'_>,
     reference: &str,
     project: Option<Uuid>,
@@ -461,7 +466,8 @@ async fn create(plan: Plan<'_>) -> Result<Result<Value, Failure>, DomainError> {
         }
     };
 
-    let (row, id, version) = match insert(&plan, &path, &base.branch, task).await {
+    let base_commit_sha = undo.created.branch_ref.as_ref().map(|_| undo.fork.as_str());
+    let (row, id, version) = match insert(&plan, &path, &base.branch, base_commit_sha, task).await {
         Ok(row) => row,
         Err(error) => {
             undo.run().await?;
@@ -518,19 +524,34 @@ async fn insert(
     plan: &Plan<'_>,
     path: &Path,
     base_branch: &str,
+    base_commit_sha: Option<&str>,
     task: Option<Uuid>,
 ) -> Result<(Value, Uuid, String), String> {
     let path = path.to_string_lossy().into_owned();
     let id = Uuid::new_v4();
-    let row = plan.pool.transaction(None, async |tx| -> Result<_, TransactionError> {
-        tx.query_one(
-            "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
-                worktree_path, base_branch, agent_session_id, status, last_activity_at, workspace_role)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', now(), $8)
-             RETURNING to_jsonb(worktrees.*), xmin::text",
-            &[&id, &plan.project, &plan.local, &task, &plan.branch, &path, &base_branch, &plan.role],
-        ).await
-    })
+    let row = plan
+        .pool
+        .transaction(None, async |tx| -> Result<_, TransactionError> {
+            tx.query_one(
+                "INSERT INTO worktrees (id, project_id, machine_id, task_id, branch_name,
+                    worktree_path, base_branch, agent_session_id, status, last_activity_at,
+                    workspace_role, base_commit_sha)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', now(), $8, $9)
+                 RETURNING to_jsonb(worktrees.*), xmin::text",
+                &[
+                    &id,
+                    &plan.project,
+                    &plan.local,
+                    &task,
+                    &plan.branch,
+                    &path,
+                    &base_branch,
+                    &plan.role,
+                    &base_commit_sha,
+                ],
+            )
+            .await
+        })
         .await
         .map_err(|error| DomainError::internal(error).to_string())?;
     Ok((row.get(0), id, row.get(1)))
@@ -670,7 +691,7 @@ fn invalid_arguments(arguments: &Value) -> Option<Value> {
 }
 
 /// The JSON type name Python's argument check reports.
-fn json_type(value: &Value) -> &'static str {
+pub(crate) fn json_type(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",

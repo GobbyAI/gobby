@@ -11,7 +11,8 @@
 //! terminates it, and a transaction that starts after the rotation reads the new epoch and
 //! refuses.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use crate::deployment::deployment_advisory_key;
 
@@ -59,12 +60,23 @@ pub fn prelude() -> &'static Prelude {
 
 /// The authority one guarded transaction is bound to: the deployment's fence key and token,
 /// and the epoch its lease held when it was bound. Never read back from the database.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Equality names the authority only, so a lost fence still equals its unmarked twin.
+#[derive(Clone, Debug)]
 pub struct WriteFence {
     key: i64,
     token: String,
     epoch: i64,
+    /// Set once the lease behind this fence is lost; shared by clones and never reset.
+    lost: Arc<AtomicBool>,
 }
+
+impl PartialEq for WriteFence {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.epoch == other.epoch && self.token == other.token
+    }
+}
+
+impl Eq for WriteFence {}
 
 impl WriteFence {
     /// The fence of `token`'s deployment at `epoch`.
@@ -73,6 +85,7 @@ impl WriteFence {
             key: deployment_advisory_key(&prelude().purpose, token),
             token: token.to_owned(),
             epoch,
+            lost: Arc::default(),
         }
     }
 
@@ -89,9 +102,21 @@ impl WriteFence {
         self.epoch
     }
 
-    /// Refuses unless the epoch read after the lock is this fence's.
+    /// Records that the lease behind this fence was lost, for every clone of it.
+    pub fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+
+    /// Whether the lease behind this fence was lost.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Refuses once the lease is lost, and unless the epoch read after the lock is this fence's.
     pub fn check(&self, found: Option<i64>) -> Result<(), StaleAuthority> {
-        if found == Some(self.epoch) {
+        if self.is_lost() {
+            Err(StaleAuthority::revoked())
+        } else if found == Some(self.epoch) {
             Ok(())
         } else {
             Err(StaleAuthority {
@@ -260,13 +285,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn sync_guarded_transaction_is_read_committed() -> anyhow::Result<()> {
-        let url = match gobby_test_support::hub_guard::database_url_with_env(&|name| {
-            std::env::var(name).ok()
-        }) {
-            Ok(url) => url,
-            Err(gobby_test_support::hub_guard::DbUrlError::Unset) => return Ok(()),
-            Err(error) => panic!("{error}"),
-        };
+        let url = gobby_test_support::hub_guard::database_url_for_tests()?;
         let mut client = postgres::Client::connect(&url, postgres::NoTls)?;
         client.batch_execute(&format!(
             "SET default_transaction_isolation = 'repeatable read'; \

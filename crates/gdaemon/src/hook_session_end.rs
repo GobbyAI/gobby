@@ -20,9 +20,13 @@ use gobby_sessions::{
     processor::Processor,
     variables::StepInstanceMutation,
 };
-use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run;
+use gobby_tasks::write::dispatch_mutex::{
+    clear_dispatch_mutex_by_run, clear_dispatch_mutex_by_run_in,
+};
 use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
+
+pub(crate) mod durable;
 
 /// Unregister the admitted session after SessionEnd reaches its handler.
 pub fn unregister_session_end_processor(processor: &Processor, admitted_session_id: Uuid) {
@@ -235,6 +239,7 @@ impl<'a> OwnerSessionEndReleases<'a> {
         &self,
         tx: &Transaction<'_>,
     ) -> anyhow::Result<Option<LockedReleaseRun>> {
+        durable::guard_run(tx, self.request).await?;
         let SessionEndSandboxRequest {
             scope,
             session_id,
@@ -331,6 +336,16 @@ impl SessionEndReleases for OwnerSessionEndReleases<'_> {
                 return self.reap_sandbox().await;
             }
             if matches!(release, SessionEndRelease::DispatchMutex { .. }) {
+                if durable::END_DEBT.try_with(|_| ()).is_ok() {
+                    return self
+                        .pool
+                        .fenced_transaction(None, async |tx| {
+                            durable::guard_run(tx, self.request).await?;
+                            clear_dispatch_mutex_by_run_in(tx, run_id).await?;
+                            Ok(())
+                        })
+                        .await;
+                }
                 // The Tasks owner fences the deletion by the exact admitted run.
                 if self.still_admitted().await? {
                     clear_dispatch_mutex_by_run(self.pool, run_id).await?;
@@ -413,7 +428,7 @@ pub async fn terminate_admitted_session_end(
 }
 
 /// Every release step of a run this ending settled, in order.
-fn terminated_releases(run_id: Uuid, session_id: Uuid) -> [SessionEndRelease; 6] {
+pub(crate) fn terminated_releases(run_id: Uuid, session_id: Uuid) -> [SessionEndRelease; 6] {
     [
         SessionEndRelease::Worktrees { session_id },
         SessionEndRelease::RunClone { run_id },

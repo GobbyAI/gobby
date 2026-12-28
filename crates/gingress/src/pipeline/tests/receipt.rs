@@ -12,8 +12,8 @@ use super::ready;
 use crate::pipeline::{
     DispatchError,
     receipt::{
-        PreparedReceipt, ReceiptPreparation, ReceiptRequest, UnboundReceiptPreparation,
-        prepare_delivery_receipt,
+        AgyTurnBudget, PreparedReceipt, ReceiptPreparation, ReceiptRequest,
+        UnboundReceiptPreparation, prepare_delivery_receipt,
     },
 };
 
@@ -25,7 +25,7 @@ struct RequestFacts {
     scope: EpochScope,
     session_id: String,
     envelope_id: String,
-    execution_num: Option<i64>,
+    agy_turn_budget: Option<AgyTurnBudget>,
     staged_effects: Value,
     skip_empty_receipt: bool,
 }
@@ -36,7 +36,7 @@ impl From<ReceiptRequest<'_>> for RequestFacts {
             scope: request.scope,
             session_id: request.session_id.into(),
             envelope_id: request.envelope_id.into(),
-            execution_num: request.execution_num,
+            agy_turn_budget: request.agy_turn_budget,
             staged_effects: serde_json::to_value(request.staged_effects).unwrap(),
             skip_empty_receipt: request.skip_empty_receipt,
         }
@@ -76,7 +76,7 @@ fn request(effects: &StagedEffects) -> ReceiptRequest<'_> {
         scope: EpochScope::Local,
         session_id: SESSION,
         envelope_id: DELIVERY,
-        execution_num: Some(42),
+        agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: effects,
         skip_empty_receipt: true,
     }
@@ -151,7 +151,7 @@ fn receipt_prepares_staged_effects_without_execution_number() {
         ..Default::default()
     };
     let request = ReceiptRequest {
-        execution_num: None,
+        agy_turn_budget: None,
         ..request(&effects)
     };
     let expected = receipt(None);
@@ -165,7 +165,7 @@ fn receipt_prepares_staged_effects_without_execution_number() {
 fn receipt_owner_skip_continues_with_no_receipt() {
     let effects = StagedEffects::default();
     let request = ReceiptRequest {
-        execution_num: None,
+        agy_turn_budget: None,
         ..request(&effects)
     };
     assert_eq!(observe(request, Ok(None)), (None, 0));

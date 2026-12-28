@@ -229,7 +229,9 @@ fn connection_errors_redact_dsn_credentials() -> anyhow::Result<()> {
     let stderr = String::from_utf8(output.stderr)?;
 
     assert!(!output.status.success());
-    assert!(stderr.contains("failed to connect to the Gobby PostgreSQL hub"));
+    assert!(stderr.contains(
+        "failed to connect to the Gobby PostgreSQL hub at postgresql://127.0.0.1:1/gobby"
+    ));
     assert!(!stderr.contains("schema_user"));
     assert!(!stderr.contains("do-not-leak"));
     Ok(())

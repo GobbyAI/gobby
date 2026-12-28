@@ -1,0 +1,154 @@
+use gobby_core::admission::Confinement;
+
+use super::*;
+
+#[tokio::test]
+async fn caller_reset_preserves_peer_binding_and_requires_a_fresh_heartbeat_for_turn_output() {
+    let rig = Rig::new();
+    rig.send("chat_message", "reset-binding-warmup").await;
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut Vec::new(), |frame| frame["done"] == true)
+        .await
+        .expect("warmup turn finishes");
+    let peer = rig.bind_peer().await;
+    let connection = WsConnection {
+        id: WsConnectionId::new(2),
+        caller: Caller::BreakGlass,
+        sender: peer.clone(),
+    };
+
+    assert!(
+        rig.runtime
+            .reset_caller_conversation(&Caller::BreakGlass, ID)
+            .await
+            .expect("caller reset succeeds")
+    );
+    assert_eq!(
+        rig.runtime
+            .connection_conversation_id(connection.id)
+            .as_deref(),
+        Some(ID),
+        "reset must keep the peer bound to its conversation"
+    );
+    {
+        let state = rig.runtime.state();
+        let binding = state
+            .connections
+            .get(&connection.id)
+            .expect("peer remains bound");
+        assert!(
+            binding.delivery.is_none(),
+            "reset must revoke turn delivery"
+        );
+    }
+
+    rig.send("chat_message", lifecycle::ORPHAN_CANCEL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["content"] == "ready to stop")
+        .await
+        .expect("owner receives the first post-reset chunk");
+    assert!(
+        peer.0.lock().unwrap().is_empty(),
+        "peer received turn output before its heartbeat"
+    );
+
+    rig.runtime
+        .handle(&connection, "heartbeat", json!({"conversation_id": ID}))
+        .await
+        .unwrap();
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("post-reset turn finishes");
+    assert!(
+        peer.0.lock().unwrap().iter().any(|frame| {
+            frame["request_id"] == lifecycle::ORPHAN_CANCEL && frame["done"] == true
+        })
+    );
+}
+
+#[tokio::test]
+async fn launch_preserves_peer_binding_and_requires_a_fresh_heartbeat_for_turn_output() {
+    let rig = Rig::new();
+    rig.send("chat_message", "binding-warmup").await;
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut Vec::new(), |frame| frame["done"] == true)
+        .await
+        .expect("warmup turn finishes");
+    let peer = rig.bind_peer().await;
+    let connection = WsConnection {
+        id: WsConnectionId::new(2),
+        caller: Caller::BreakGlass,
+        sender: peer.clone(),
+    };
+
+    // Simulate loss of the live record while the peer socket remains connected.
+    assert!(rig.runtime.state().conversations.remove(ID).is_some());
+    rig.send("chat_message", lifecycle::ORPHAN_CANCEL).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["content"] == "ready to stop")
+        .await
+        .expect("owner receives the relaunched turn's first chunk");
+    assert!(
+        peer.0.lock().unwrap().is_empty(),
+        "peer received turn output before its heartbeat"
+    );
+    assert_eq!(
+        rig.runtime
+            .connection_conversation_id(connection.id)
+            .as_deref(),
+        Some(ID),
+        "launch must keep the peer bound to its conversation"
+    );
+
+    rig.runtime
+        .handle(&connection, "heartbeat", json!({"conversation_id": ID}))
+        .await
+        .unwrap();
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("relaunched turn finishes");
+    assert!(
+        peer.0.lock().unwrap().iter().any(|frame| {
+            frame["request_id"] == lifecycle::ORPHAN_CANCEL && frame["done"] == true
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_stale_binding_cannot_grant_a_peers_missing_scope() {
+    let rig = Rig::new();
+    rig.send("chat_message", "scope-warmup").await;
+    rig.fake.finish.notify_one();
+    rig.receive_frames(&mut Vec::new(), |frame| frame["done"] == true)
+        .await
+        .expect("warmup turn finishes");
+    let peer = rig.bind_peer().await;
+    {
+        let mut state = rig.runtime.state();
+        let delivery = state
+            .connections
+            .get_mut(&WsConnectionId::new(2))
+            .and_then(|binding| binding.delivery.as_mut())
+            .expect("peer has a live binding");
+        // Keep the prior binding while presenting a caller with a different session scope.
+        delivery.caller = Caller::BrowserConfined(Confinement {
+            user_id: "fixture-user".into(),
+            project_id: PROJECT.into(),
+            session_id: Some("other-session".into()),
+            run_id: None,
+            expires_at: i64::MAX,
+        });
+    }
+
+    rig.send("chat_message", "owner-only").await;
+    rig.fake.finish.notify_one();
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| frame["done"] == true)
+        .await
+        .expect("owner turn finishes");
+    assert_eq!(frames.last().unwrap()["request_id"], "owner-only");
+    let frames = peer.0.lock().unwrap();
+    assert!(frames.is_empty(), "mismatched caller received {frames:?}");
+}

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use gobby_core::admission::{PeerClaimant, ProcessStart, VerifiedSocketPeer};
@@ -24,10 +24,13 @@ use super::super::lanes::session_start::admission::{
 };
 use super::super::proven_pane::{Cli, Shell, live_pane};
 use super::super::{
-    Built, Delivery, EXTERNAL, HUB, Hub, NODE, PROJECT, Parts, Recorder, RuleDriver, SESSION,
-    allow, binding, codex_port, node, run,
+    Built, CodexObservationsPort, Delivery, EXTERNAL, HUB, Hub, Logs, NODE, PROJECT, Parts,
+    Recorder, RuleDriver, SESSION, allow, binding, codex_port, node, run,
 };
 use super::{CLI_START, OTHER_PID, OWNER_PID, Owner, OwnerSeen};
+
+#[path = "shared_worker/window_notice.rs"]
+mod window_notice;
 
 /// A hook process whose parent is the shared worker `pid`, started at `start` seconds.
 fn worker(pid: u32, start: i64) -> VerifiedSocketPeer {
@@ -444,18 +447,38 @@ fn from_host(hook_type: &'static str, input: Value, host: Cli) -> Delivery {
 /// Sends the start of a new thread that a `/clear` on the shared host made, and nothing after it.
 /// Returns the terminal context its row then stores.
 fn clear(hub: &Hub, host: Cli) -> Result<Value> {
-    let (id, rollout) = cleared_thread(hub)?;
+    let port = codex_port(&Arc::default());
+    clear_with(hub, host, cleared_thread(hub)?, &hub.project_dir, port)
+}
+
+/// [`clear`] in `cwd` to the thread `id`, through a door whose Codex observations come from
+/// `port`. The door asks for them after it has decided the thread's seat and before the start lane
+/// proves the predecessor.
+fn clear_with(
+    hub: &Hub,
+    host: Cli,
+    (id, rollout): (String, PathBuf),
+    cwd: &str,
+    port: CodexObservationsPort,
+) -> Result<Value> {
     let input = json!({
         "session_id": id,
         "transcript_path": rollout,
-        "cwd": hub.project_dir,
+        "cwd": cwd,
         "machine_id": HUB,
         "hook_event_name": "SessionStart",
         "source": "clear",
         "terminal_context": {},
     });
-    through_door(hub, &from_host("SessionStart", input, host))?
-        .map_err(|error| anyhow::anyhow!("the clear's start was refused: {error:?}"))?;
+    let parts = Parts {
+        codex: Some(port),
+        ..Parts::with(&Recorder::new(allow))
+    };
+    run(
+        &binding(hub, parts),
+        &from_host("SessionStart", input, host),
+    )?
+    .map_err(|error| anyhow::anyhow!("the clear's start was refused: {error:?}"))?;
     let row = stored_thread(hub, &id)?.context("the clear's start stores its row")?;
     Ok(row["terminal_context"].clone())
 }
@@ -579,6 +602,91 @@ fn each_clear_in_one_tui_records_that_tui() -> Result<()> {
         let birth = &recorded["parent_create_time"];
         assert_eq!(birth, &json!(tui.cli.birth), "{number}");
         assert_eq!(stored(&hub, &FIRST)?.0, "expired", "{number}");
+    }
+    Ok(())
+}
+
+/// #27203, the cause of a cleared session that stays active. The seat is decided on one look at
+/// the process table, the predecessor on a second one. A window that opens on the new thread
+/// between the two must not part them: the clear that records the TUI also ends the session that
+/// held it.
+#[test]
+fn a_window_that_opens_during_a_clear_leaves_no_session_behind() -> Result<()> {
+    let hub = start_hub()?;
+    ensure_capability_signing_key(&hub.home)?;
+    let codex = Arc::new(CodexDir::in_project(&hub)?);
+    let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+    let seat = json!({"parent_pid": tui.cli.pid, "parent_create_time": tui.cli.birth});
+    seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+
+    let (id, rollout) = cleared_thread(&hub)?;
+    let opened: Arc<Mutex<Option<Shell>>> = Arc::default();
+    let CodexObservationsPort(build) = codex_port(&Arc::default());
+    let port = {
+        let (codex, opened, id) = (Arc::clone(&codex), Arc::clone(&opened), id.clone());
+        CodexObservationsPort(Arc::new(move |scope, hub, row, limits| {
+            let mut opened = opened.lock().expect("the second window");
+            if opened.is_none() {
+                let arguments = ["resume", "--remote", &codex.socket(), &id];
+                let window = codex.launch(&arguments, Some(SECOND.pane));
+                *opened = Some(window.expect("the second window starts"));
+            }
+            build(scope, hub, row, limits)
+        }))
+    };
+    let recorded = clear_with(&hub, host.cli, (id, rollout), &hub.project_dir, port)?;
+
+    assert!(opened.lock().expect("the second window").is_some());
+    assert_eq!(recorded["parent_pid"], json!(tui.cli.pid));
+    assert_eq!(stored(&hub, &FIRST)?.0, "expired");
+    Ok(())
+}
+
+/// A clear that ends no session is answered all the same, leaves the old session as it was, and
+/// says why in one warning that names no path and no thread. A directory that is gone voids the
+/// process capture; a pid no TUI has leaves the capture without a predecessor.
+#[test]
+fn a_clear_that_ends_no_session_says_why_once() -> Result<()> {
+    for (void, why) in [
+        (true, "its process capture is void"),
+        (false, "no predecessor matches its window"),
+    ] {
+        let hub = start_hub()?;
+        ensure_capability_signing_key(&hub.home)?;
+        let codex = CodexDir::in_project(&hub)?;
+        let (host, tui) = (codex.host()?, codex.tui(&FIRST)?);
+        let pid = if void { tui.cli.pid } else { OTHER_PID };
+        let seat = json!({"parent_pid": pid, "parent_create_time": tui.cli.birth});
+        seed_thread(&hub, &FIRST, host.cli, &tui, &seat)?;
+        let before = stored(&hub, &FIRST)?;
+        let cwd = if void {
+            format!("{}/gone", hub.project_dir)
+        } else {
+            hub.project_dir.clone()
+        };
+        let (id, rollout) = cleared_thread(&hub)?;
+
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let port = codex_port(&Arc::default());
+        let recorded = tracing::subscriber::with_default(subscriber, || {
+            clear_with(&hub, host.cli, (id.clone(), rollout), &cwd, port)
+        })?;
+
+        assert_ne!(recorded["parent_pid"], json!(tui.cli.pid), "{why}");
+        assert_eq!(stored(&hub, &FIRST)?, before, "{why}");
+        let lines = logs.lines().into_iter();
+        let warned: Vec<_> = lines
+            .filter(|line| line.contains("A clear ends no session"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{why}: {warned:?}");
+        assert!(warned[0].contains(why), "{warned:?}");
+        assert!(!warned[0].contains(&hub.project_dir) && !warned[0].contains(&id));
     }
     Ok(())
 }

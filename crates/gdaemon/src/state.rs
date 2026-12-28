@@ -314,6 +314,10 @@ impl RuntimeState {
         }
         // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
         let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
+        #[cfg(unix)]
+        let spawn_binding = families
+            .ctx
+            .extension::<crate::agent_spawn::production::Binding>();
         loop {
             if *shutdown.borrow() {
                 return Ok(());
@@ -355,6 +359,8 @@ impl RuntimeState {
                     if let (Some(pool), Some(fence)) = (&serve_pool, &fence) {
                         pool.rebind_fence(fence.clone());
                     }
+                    #[cfg(unix)]
+                    let spawn_fence = fence.clone();
                     let started = crate::state_services::ActiveServices::start(
                         &bootstrap,
                         &terminals,
@@ -369,10 +375,29 @@ impl RuntimeState {
                         .terminal_route
                         .write()
                         .unwrap_or_else(PoisonError::into_inner) = started.route();
+                    #[cfg(unix)]
+                    if let (Some(binding), Some(pool), Some(fence)) =
+                        (&spawn_binding, &serve_pool, spawn_fence)
+                    {
+                        binding
+                            .start(
+                                &families.ctx,
+                                pool,
+                                &native_routes,
+                                &bootstrap,
+                                &home,
+                                fence,
+                            )
+                            .await;
+                    }
                     services = Some(started);
                     Ok(())
                 })
                 .await;
+            #[cfg(unix)]
+            if let Some(binding) = &spawn_binding {
+                binding.stop().await;
+            }
             if !matches!(outcome, Ok(SupervisorExit::RestartTerminals))
                 && let Some(lifetime) = &lifetime
             {

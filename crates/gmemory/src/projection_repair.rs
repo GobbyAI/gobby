@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::{
     config::GraphRead,
-    dream::recovery as dream_recovery,
+    dream::{recovery as dream_recovery, service::DreamBinding},
     search::{open_graph, run_cypher},
     store::{MemoryStore, RECORD, Result, StoreError, decode},
     write::projection::reconcile_vector,
@@ -81,6 +81,7 @@ impl Gate {
     pub(crate) fn start(
         family: &'static str,
         context: &FamilyContext,
+        dream: Option<&DreamBinding>,
     ) -> std::result::Result<Self, HookError> {
         let registry = context.extension::<RecoveryRegistry>();
         let progress = context.extension::<RecoveryProgress>();
@@ -92,16 +93,18 @@ impl Gate {
                     .map_err(|refused| HookError::Ordinary {
                         message: format!("memory scope repair not registered: {refused:?}"),
                     })?;
-                registry
-                    .register(
-                        family,
-                        dream_recovery::SLOT,
-                        StepTiming::OncePerProcess,
-                        Arc::new(dream_recovery::Reconcile),
-                    )
-                    .map_err(|refused| HookError::Ordinary {
-                        message: format!("memory dream reconcile not registered: {refused:?}"),
-                    })?;
+                if let Some(dream) = dream {
+                    registry
+                        .register(
+                            family,
+                            dream_recovery::SLOT,
+                            StepTiming::OncePerProcess,
+                            Arc::new(dream_recovery::Reconcile(Arc::downgrade(dream))),
+                        )
+                        .map_err(|refused| HookError::Ordinary {
+                            message: format!("memory dream reconcile not registered: {refused:?}"),
+                        })?;
+                }
                 Ok(Self::Recovery {
                     progress: (*progress).clone(),
                     context: context.clone(),
@@ -188,7 +191,10 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         }
     }
     let graph = match store.settings().graph_store() {
-        Some(graph) => repair_graph(store, ctx, graph).await,
+        Some(graph) => match graph.resolve(ctx).await {
+            Ok(graph) => repair_graph(store, ctx, graph).await,
+            Err(error) => Err(error),
+        },
         None => Ok((0, 0)),
     };
     let (memories, entities) = *graph.as_ref().unwrap_or(&(0, 0));

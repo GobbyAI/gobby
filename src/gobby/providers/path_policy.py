@@ -86,6 +86,59 @@ def _as_resolved(path: Path) -> Path | None:
     return path
 
 
+# One listed plan file as path parts below its provider's directory. ``*`` and
+# ``{conversation}`` stand for any one name, a last part ``*.md`` for any Markdown file.
+PlanFile = tuple[str, ...]
+
+
+def _plan_file(entry: object, directory: str) -> PlanFile | None:
+    prefix = f"~/{directory}/"
+    if not isinstance(entry, str) or not entry.startswith(prefix):
+        return None
+    *folders, file = entry.removeprefix(prefix).split("/")
+    # A provider reads its settings and hooks from other files, so no entry names them.
+    if not file.endswith(".md"):
+        return None
+    names = [part for part in folders if part not in ("*", "{conversation}")]
+    if file != "*.md":
+        names.append(file.removesuffix(".md"))
+    if any(name in ("", ".", "..") or set(name) & set("*?[]{}\\\0") for name in names):
+        return None
+    return (*folders, file)
+
+
+def listed_plan_files(plan_files: object, provider: str | None) -> tuple[PlanFile, ...] | None:
+    """Return the active provider's entries of a rule's plan file list.
+
+    One bad entry, for any provider, makes the whole list bad (``None``), so that a typing
+    error is noticed.
+    """
+    if not isinstance(plan_files, Mapping):
+        return None
+    active = _provider_user_directory(provider)
+    own: tuple[PlanFile, ...] = ()
+    for name, entries in plan_files.items():
+        directory = _provider_user_directory(name)
+        if directory is None or not isinstance(entries, list | tuple):
+            return None
+        parsed = [_plan_file(entry, directory) for entry in entries]
+        files = tuple(file for file in parsed if file is not None)
+        if len(files) != len(parsed):
+            return None
+        if directory == active:
+            own = files
+    return own
+
+
+def _is_listed(parts: tuple[str, ...], plan_file: PlanFile) -> bool:
+    return len(parts) == len(plan_file) and all(
+        part in ("*", "{conversation}")
+        or part == name
+        or (part == "*.md" and name.endswith(".md") and name != ".md")
+        for part, name in zip(plan_file, parts, strict=True)
+    )
+
+
 def is_plan_scratch_path(
     path: str,
     provider: str | None,
@@ -95,10 +148,12 @@ def is_plan_scratch_path(
     posix_tmp_root: str | Path | None = _DEFAULT_POSIX_TMP_ROOT,
     provider_roots: Mapping[str, str | Path] | None = None,
     resolved: bool = False,
+    plan_files: tuple[PlanFile, ...] | None = None,
 ) -> bool:
     """Return whether *path* is an approved plan-mode scratch location.
 
     Accepted locations are the active provider's canonical user directory,
+    or only its ``plan_files`` when given,
     the OS temporary directory, and resolved ``/tmp`` on POSIX. Relative
     project paths and paths that escape an approved root through symlinks or
     traversal fail closed.
@@ -141,7 +196,10 @@ def is_plan_scratch_path(
     # become writable merely because it is also beneath that broader root.
     for known_root in known_roots.values():
         if candidate == known_root or candidate.is_relative_to(known_root):
-            return known_root == provider_root
+            if known_root != provider_root or plan_files is None:
+                return known_root == provider_root
+            below = candidate.relative_to(known_root).parts
+            return any(_is_listed(below, plan_file) for plan_file in plan_files)
 
     roots: list[Path] = []
     configured_temp = Path(tempfile.gettempdir()) if temp_root is None else Path(temp_root)

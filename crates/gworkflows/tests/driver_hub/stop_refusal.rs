@@ -215,9 +215,13 @@ fn isolated_other_observer_failures_stay_best_effort() {
         (HookEventType::Stop, ObservationKind::TaskBindings),
     ];
     for (event_type, kind) in cases {
+        let mut note = note_row();
+        if event_type == HookEventType::AfterAgent {
+            note.definition.as_mut().expect("note definition")["event"] = json!("after_agent");
+        }
         let Some(run) = run(
             event_type,
-            vec![note_row()],
+            vec![note],
             vec![(kind, ObserverResult::Failed)],
             json!({}),
         ) else {

@@ -57,31 +57,43 @@ use serde_json::{Map, Value, json};
 use super::argument_check;
 use super::authority::{AuthorityClass, DispatchedPair, EffectAuthority};
 use super::call_tool::{self, ClientGuard, WrapperRead};
+use super::caller_sessions::HubCallerSessions;
+mod operator_caller;
+mod policy_route;
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
 use super::discovery;
-use super::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch};
+use super::dispatch::{CallContext, CanonicalCall};
 use super::error_code;
+use super::external::{self, GatewayCall};
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::in_process::{self, BoundDispatch};
 use super::metrics::Recorder;
 use super::preflight::Served;
-use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall};
+use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall, RestForm};
 use super::py_text;
 use super::request_budget::{self, DispatchPhase, NativeCallMetrics};
-use super::routing::{Backend, BackendTable, Dispatch};
+use super::routing::{Backend, Dispatch};
 use super::runtime::NativeRuntime;
 use super::session::{
     EffectGuard, OwnerKey, ProbeOutcome, SESSION_HEADER, SessionTable, Ticket, session_not_found,
 };
 use super::surface::{Read, read_capped, resend, too_large};
 use super::variable_doors;
+pub(super) use policy_route::{
+    Target, admits_effect, policy_pass, policy_route, policy_route_where,
+};
 
 /// The principal a Native handler is given for a caller Python reads as the operator.
 const OPERATOR_PRINCIPAL: &str = "operator";
 
 /// Resolves the caller session a `call_tool` names, under Python's caller-session rules.
 pub trait CallerSessions: Send + Sync {
+    /// The native caller store, when this dispatcher is composed with the hub.
+    fn operator_store(&self) -> Option<&HubCallerSessions> {
+        None
+    }
+
     /// The context of the caller session `reference` names for the request `inbound`: the
     /// session id and the session's project, or `project` when the call names one. `None`
     /// when either reference does not resolve or cannot be read, so the call relays.
@@ -149,6 +161,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
                 cancel,
                 policy: runtime.host_policy(),
                 metrics_pool: runtime.metrics_pool.as_ref(),
+                status: runtime.status,
                 tools,
                 table,
                 parts: &parts,
@@ -174,6 +187,7 @@ pub(super) struct Call<'a> {
     cancel: &'a Arc<Registry>,
     pub(super) policy: Option<&'a HostPolicy>,
     metrics_pool: Option<&'a Arc<Pool>>,
+    status: Option<super::status::Status>,
     pub(super) tools: &'a Arc<NativeTools>,
     pub(super) table: &'a Arc<SessionTable>,
     pub(super) parts: &'a Parts,
@@ -209,8 +223,12 @@ impl Call<'_> {
         }
         match name {
             "call_tool" => {
-                self.call_tool(&id, call_tool::read_wrapper(&parameters)?, false)
-                    .await
+                self.call_tool(
+                    &id,
+                    self.read_operator_wrapper(&parameters)?,
+                    Some(&parameters),
+                )
+                .await
             }
             "get_variable" | "set_variable" => {
                 let read = WrapperRead {
@@ -221,10 +239,13 @@ impl Call<'_> {
                     project_id: None,
                     intent: None,
                 };
-                self.call_tool(&id, read, true).await
+                self.call_tool(&id, read, None).await
             }
             "list_tools" => discovery::list_tools(self, &id, &parameters).await,
             "get_tool_schema" => discovery::get_tool_schema(self, &id, &parameters).await,
+            "status" if self.tools.table().backend("gobby", "status") == Backend::Native => Some(
+                super::status::serve(self.status, self.parts, &id, self.session, &parameters),
+            ),
             _ => None,
         }
     }
@@ -234,8 +255,9 @@ impl Call<'_> {
         &self,
         id: &Value,
         mut read: WrapperRead,
-        direct: bool,
+        wrapper: Option<&Map<String, Value>>,
     ) -> Option<Response<Body>> {
+        let direct = wrapper.is_none();
         // The caller's name stays on the call the caller made, Python's completion input.
         let raw = read.server.clone();
         let selected =
@@ -243,6 +265,13 @@ impl Call<'_> {
         // A Native entry passes its own policy; any other passes the Proxy backend's
         // resolving policy, and relays whole when no Proxy backend is bound.
         let native = matches!(selected, Dispatch::Native(_));
+        let external = (!direct)
+            .then(|| self.tools.external_for(&read.server))
+            .flatten();
+        if !native && external.is_none() && wrapper.is_some_and(operator_caller::invalid_selectors)
+        {
+            return None;
+        }
         let pool = self.metrics_pool.filter(|_| native);
         let policy = match selected {
             Dispatch::Native(policy) => {
@@ -261,18 +290,12 @@ impl Call<'_> {
                         .iter()
                         .any(|closed| *closed == read.tool) =>
             {
-                Arc::clone(self.tools.proxy()?.policy())
+                Arc::clone(match external {
+                    Some(external) => external.policy(),
+                    None => self.tools.proxy()?.policy(),
+                })
             }
             Dispatch::Proxy => return None,
-        };
-        let reference = read.session_id.as_deref()?;
-        let context = self
-            .tools
-            .sessions()
-            .resolve(self.parts, reference, read.project_id.as_deref())
-            .await?;
-        let ProbeOutcome::Proceed(ticket) = self.table.probe(self.parts, self.session).await else {
-            return None;
         };
         let answer = |(content, is_error): (Vec<Value>, bool)| {
             Some(sse(
@@ -282,6 +305,33 @@ impl Call<'_> {
             ))
         };
         let failure = |error: String| answer(call_tool::shape(call_tool::failure(error), None));
+        let reference = read.session_id.as_deref().unwrap_or_default();
+        let operator = match wrapper.filter(|_| native || external.is_some()) {
+            Some(parameters) => self.operator_context(parameters).await,
+            None => None,
+        };
+        let operator_resolved = operator.is_some();
+        let context = match operator {
+            Some(Ok(context)) if context.session_id.is_empty() => return None,
+            Some(Ok(context)) => context,
+            Some(Err(error)) => return failure(error),
+            None => {
+                self.tools
+                    .sessions()
+                    .resolve(
+                        self.parts,
+                        read.session_id.as_deref()?,
+                        read.project_id.as_deref(),
+                    )
+                    .await?
+            }
+        };
+        let ProbeOutcome::Proceed(ticket) = self.table.probe(self.parts, self.session).await else {
+            if operator_resolved {
+                return Some(session_not_found());
+            }
+            return None;
+        };
         let arguments = match read.arguments {
             Ok(arguments) => arguments,
             Err(refusal) => return failure(refusal),
@@ -292,12 +342,44 @@ impl Call<'_> {
             tool: read.tool,
             arguments: guard.arguments.clone(),
         };
-        self.table.check(&ticket).ok()?;
+        if self.table.check(&ticket).is_err() {
+            return operator_resolved.then(session_not_found);
+        }
         let (server, tool) = (call.server.clone(), call.tool.clone());
         let caller = CanonicalCall {
             server: raw,
             ..call.clone()
         };
+        if external.is_some() && !native {
+            if let Some(refusal) = guard.refusal {
+                return failure(refusal);
+            }
+            let leg = GatewayCall {
+                context,
+                caller,
+                canonical: call,
+                served: Served::Mcp,
+                enforce: true,
+                offload: true,
+                cli_internal: false,
+                intent: read.intent,
+                timeout: guard.timeout,
+            };
+            let result = external::dispatch(
+                Arc::clone(self.tools),
+                leg,
+                self.cancel,
+                None,
+                None,
+                Some((Arc::clone(self.table), ticket)),
+            )
+            .await;
+            return if result.form == RestForm::ToolResult {
+                Some(sse(id, self.session, result.result))
+            } else {
+                answer(call_tool::shape(result.result, guard.capped))
+            };
+        }
         if native {
             context.preserve_failure_identity(&call);
         }
@@ -437,6 +519,10 @@ impl Call<'_> {
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
                         project_id: pair.1.clone(),
+                        caller_machine: context
+                            .effect_authority
+                            .as_ref()
+                            .and_then(EffectAuthority::verified_machine),
                         principal: handler_principal(&context),
                         caller: handler_caller(&context),
                         machine_id: tools.machine().map(str::to_owned),
@@ -485,142 +571,6 @@ impl Call<'_> {
         {
             McpAnswer::Shaped(result) => answer(call_tool::shape(result, capped)),
             McpAnswer::ToolResult(result) => Some(sse(id, self.session, result)),
-        }
-    }
-}
-
-/// Whether the decision `policy` stamped on `context` still authorizes an effect. A context
-/// no stamping policy decided is admitted.
-pub(super) fn admits_effect(policy: &dyn PreDispatch, context: &CallContext) -> bool {
-    context
-        .policy_stamp
-        .get()
-        .is_none_or(|stamp| policy.admits_effect(stamp))
-}
-
-/// The backend a decided call is dispatched by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Target {
-    /// In process, through the composed registry.
-    Native,
-    /// Through the compatibility endpoint.
-    Proxy,
-}
-
-/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch,
-/// or the payload that answers instead. A Rewrite whose target is not Native fails closed.
-pub(super) async fn policy_pass(
-    table: &BackendTable,
-    policy: &dyn PreDispatch,
-    context: &CallContext,
-    call: CanonicalCall,
-) -> Result<CanonicalCall, Value> {
-    policy_route(table, policy, context, call, false)
-        .await
-        .map(|(call, _)| call)
-}
-
-/// One pass of `policy` over `call` in `context`, under its deadline: the call to dispatch
-/// and its backend, or the payload that answers instead. The deadline is one absolute
-/// instant, set once on the context before the pass, so the policy hands the same instant
-/// to its own transport. The decided names are routed through `table` once more and the
-/// policy is never asked again: a Native target is dispatched natively, with a Rewrite's
-/// arguments merged over the call's; any other target is dispatched with exactly the
-/// decided arguments through the Proxy backend when `proxy` is bound, and fails closed
-/// otherwise.
-pub(super) async fn policy_route(
-    table: &BackendTable,
-    policy: &dyn PreDispatch,
-    context: &CallContext,
-    call: CanonicalCall,
-    proxy: bool,
-) -> Result<(CanonicalCall, Target), Value> {
-    let not_after = *context
-        .policy_not_after
-        .get_or_init(|| context.policy_deadline(policy.deadline()));
-    let decided = tokio::time::timeout_at(not_after, policy.before(context, &call)).await;
-    if let Some(attempt) = context.failure_attempt.get() {
-        use crate::front_door::hook_runtime::pre_dispatch_failure::FailureKind;
-
-        let failure = match &decided {
-            Ok(Ok(PolicyOutcome::Deny(_))) => attempt
-                .evaluation_error
-                .get()
-                .copied()
-                .map(FailureKind::Evaluation),
-            Err(_) => Some(FailureKind::Elapsed),
-            _ => None,
-        };
-        if let Some(kind) = failure {
-            let payload = match decided {
-                Ok(Ok(PolicyOutcome::Deny(payload))) => payload,
-                _ => call_tool::failure("policy evaluation unavailable"),
-            };
-            let elapsed = matches!(kind, FailureKind::Elapsed);
-            let receipt = attempt.offer(kind);
-            if let Some(budget) = &context.request_budget {
-                budget.publish_reply(&payload, false);
-            }
-            let reply_at = if elapsed {
-                not_after
-            } else {
-                context
-                    .request_budget
-                    .as_ref()
-                    .and_then(|budget| budget.deadline())
-                    .unwrap_or_else(|| attempt.writer.reply_wait_limit())
-            };
-            return Err(attempt
-                .writer
-                .settle_reply(receipt, reply_at, payload)
-                .await);
-        }
-        attempt.receipt.take();
-    }
-    let native =
-        |server: &str, tool: &str| matches!(table.dispatch(server, tool), Dispatch::Native(_));
-    match decided {
-        Ok(Ok(PolicyOutcome::Allow)) if native(&call.server, &call.tool) => {
-            Ok((call, Target::Native))
-        }
-        Ok(Ok(PolicyOutcome::Allow)) => Ok((call, Target::Proxy)),
-        Ok(Ok(PolicyOutcome::Deny(payload))) => Err(payload),
-        Ok(Ok(PolicyOutcome::NativeRewrite { call, scope }))
-            if native(&call.server, &call.tool) =>
-        {
-            context
-                .authorize_native_rewrite(&call, *scope)
-                .map(|()| (call, Target::Native))
-                .map_err(|_| call_tool::failure("policy evaluation refused"))
-        }
-        Ok(Ok(PolicyOutcome::Rewrite {
-            server,
-            tool,
-            arguments,
-        })) => {
-            let (arguments, target) = if native(&server, &tool) {
-                let mut merged = call.arguments;
-                merged.extend(arguments);
-                (merged, Target::Native)
-            } else if proxy {
-                (arguments, Target::Proxy)
-            } else {
-                return Err(call_tool::failure(format!(
-                    "policy rewrote the call to {server}:{tool}, which is not served natively"
-                )));
-            };
-            let call = CanonicalCall {
-                server,
-                tool,
-                arguments,
-            };
-            Ok((call, target))
-        }
-        Ok(Ok(PolicyOutcome::NativeRewrite { .. })) | Ok(Err(PolicyError::Refused)) => {
-            Err(call_tool::failure("policy evaluation refused"))
-        }
-        Ok(Err(PolicyError::Unavailable)) | Err(_) => {
-            Err(call_tool::failure("policy evaluation unavailable"))
         }
     }
 }
@@ -706,7 +656,10 @@ pub(super) fn handler_pair(context: &CallContext) -> (Option<String>, Option<Str
             scope.session_id().map(str::to_owned),
             scope.dispatch_project_id().map(str::to_owned),
         ),
-        None => (Some(context.session_id.clone()), context.project_id.clone()),
+        None => (
+            (!context.session_id.is_empty()).then(|| context.session_id.clone()),
+            context.project_id.clone(),
+        ),
     }
 }
 

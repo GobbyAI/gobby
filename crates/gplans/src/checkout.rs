@@ -28,6 +28,21 @@ pub fn select_plan_root(
     overlays: &[&Path],
     primary: Option<&Path>,
 ) -> Result<PathBuf, PlanPathError> {
+    canonical_checkout_root(select_registered_plan_root(
+        plan_path,
+        caller_workspace,
+        overlays,
+        primary,
+    )?)
+}
+
+/// Return the registry's spelling so callers can open the root without following a final link.
+pub fn select_registered_plan_root<'a>(
+    plan_path: &Path,
+    caller_workspace: Option<&Path>,
+    overlays: &[&'a Path],
+    primary: Option<&'a Path>,
+) -> Result<&'a Path, PlanPathError> {
     let start = if plan_path.is_absolute() {
         collapse_dot_segments(plan_path)
             .parent()
@@ -46,11 +61,11 @@ pub fn select_plan_root(
                 registered_overlay(&canonical, overlays)
             });
             if let Some(root) = registered {
-                return canonical_checkout_root(root);
+                return Ok(root);
             }
         }
     }
-    canonical_checkout_root(primary.ok_or(PlanPathError::MissingCheckout)?)
+    primary.ok_or(PlanPathError::MissingCheckout)
 }
 
 fn registered_overlay<'a>(candidate: &Path, overlays: &[&'a Path]) -> Option<&'a Path> {

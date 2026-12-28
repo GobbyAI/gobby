@@ -677,8 +677,14 @@ async def prepare_agy_spawn(request: SpawnRequest) -> ProviderSpawnPlan | SpawnR
     sandbox_args = list(launch.provider_args)
     if launch.enforced and launch.backend == "srt" and "--sandbox=false" not in sandbox_args:
         sandbox_args.append("--sandbox=false")
+    mode = (
+        "terminal"
+        if (request.resume_metadata_json or {}).get("execution_mode") == "interactive"
+        else "agent"
+    )
     cmd, _cmd_env = build_cli_command(
         cli="agy",
+        mode=mode,
         resume_session_id=request.resume_session_id,
         prompt=request.prompt,
         auto_approve=True,
@@ -695,6 +701,7 @@ async def prepare_agy_spawn(request: SpawnRequest) -> ProviderSpawnPlan | SpawnR
         sandbox_env=launch.provider_env,
         env=env,
         sandbox_launch=launch,
+        provider_cli_mode=mode,
     )
     await asyncio.to_thread(pre_approve_directory, "agy", request.cwd)
     if request.initial_variables and request.session_manager is not None:

@@ -33,6 +33,8 @@ pub mod secret_write;
 pub mod secrets;
 pub mod signed;
 mod signed_family;
+#[cfg(unix)]
+pub mod spawn_grant;
 pub mod validation;
 mod verify;
 pub mod yaml;

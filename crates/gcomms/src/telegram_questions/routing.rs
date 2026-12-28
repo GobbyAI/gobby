@@ -7,8 +7,8 @@ use crate::model::{ChannelConfig, CommsMessage};
 use crate::telegram_formatting::py_strip;
 
 use super::{
-    ALREADY_RESOLVED, ANSWER_REMAINING, ANSWERED, CHOOSE_OTHER, Delivery, Prompt, PromptState,
-    QuestionError, TELEGRAM, TelegramQuestionController, id_text, refresh, registry,
+    AGENT_OFFLINE, ALREADY_RESOLVED, ANSWER_REMAINING, ANSWERED, CHOOSE_OTHER, Delivery, Prompt,
+    PromptState, QuestionError, TELEGRAM, TelegramQuestionController, id_text, refresh, registry,
     same_live_channel, truthy,
 };
 
@@ -165,7 +165,7 @@ impl TelegramQuestionController {
                 AppliedQuestion::Gone | AppliedQuestion::Stale => Feedback::AlreadyResolved,
             },
         };
-        if let Some(text) = feedback_text(feedback) {
+        if let Some(text) = feedback.text() {
             self.feedback(channel, message, text).await;
         }
         Ok(true)
@@ -179,7 +179,7 @@ impl TelegramQuestionController {
         thread_id: Option<&str>,
         feedback: Feedback,
     ) {
-        if let Some(text) = feedback_text(feedback) {
+        if let Some(text) = feedback.text() {
             self.send_feedback(channel, json!(chat_id), thread_id.map(|id| json!(id)), text)
                 .await;
         }
@@ -217,11 +217,15 @@ impl TelegramQuestionController {
     }
 }
 
-fn feedback_text(feedback: Feedback) -> Option<&'static str> {
-    match feedback {
-        Feedback::AlreadyResolved => Some(ALREADY_RESOLVED),
-        Feedback::ChooseOther => Some(CHOOSE_OTHER),
-        Feedback::None => None,
+impl Feedback {
+    /// The fixed text the chat gets, if any.
+    pub fn text(self) -> Option<&'static str> {
+        match self {
+            Self::AgentOffline => Some(AGENT_OFFLINE),
+            Self::AlreadyResolved => Some(ALREADY_RESOLVED),
+            Self::ChooseOther => Some(CHOOSE_OTHER),
+            Self::None => None,
+        }
     }
 }
 

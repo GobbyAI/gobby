@@ -14,7 +14,7 @@ use gobby_comms::attachment_send::ATTACHMENT_CAP_KEY;
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, HubInboundSink, InboundCall, InboundComms, InboundIdentity,
-    OperatorQuestionClaim, OperatorQuestionFeedback, QuestionRoute, Transcriber,
+    OperatorQuestionClaim, OperatorQuestionFeedback, OperatorTarget, QuestionRoute, Transcriber,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
@@ -230,6 +230,13 @@ pub struct State {
     pub concurrent_claim: Option<OperatorQuestionClaim>,
     pub question_controller: Option<Arc<TelegramQuestionController>>,
     pub claim_hook: Option<ClaimHook>,
+    /// Without a live `operator_target`, whether the holder is offline and can resume.
+    pub operator_offline: bool,
+    pub notice_claim_error: bool,
+    /// Runs before the notice claim's write, as another process would.
+    pub notice_claim_hook: Option<ClaimHook>,
+    /// Holds a feedback send after it is recorded: entered, then released.
+    pub feedback_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 #[derive(Clone)]
@@ -517,7 +524,7 @@ impl InboundComms for Backend {
         &'a self,
         _: &'a ChannelConfig,
         conversation_id: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
+    ) -> InboundCall<'a, OperatorTarget> {
         Box::pin(async move {
             let mut state = self.0.lock().unwrap();
             state
@@ -528,7 +535,52 @@ impl InboundComms for Backend {
                     OperatorTargetError(std::io::Error::other(OPERATOR_ERROR_MARKER)).into(),
                 );
             }
-            Ok(state.operator_target)
+            Ok(match state.operator_target {
+                Some(session) => OperatorTarget::Live(session),
+                None if state.operator_offline => OperatorTarget::Offline,
+                None => OperatorTarget::Nobody,
+            })
+        })
+    }
+
+    fn claim_offline_notice<'a>(
+        &'a self,
+        channel_id: Uuid,
+        conversation_id: &'a str,
+        message_id: Uuid,
+    ) -> InboundCall<'a, bool> {
+        Box::pin(async move {
+            let hook = self.0.lock().unwrap().notice_claim_hook.take();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+            let mut state = self.0.lock().unwrap();
+            if state.notice_claim_error {
+                return Err("fixture notice claim write failure".into());
+            }
+            let waits = |row: &CommsMessage| {
+                row.channel_id == channel_id
+                    && row.metadata_json["operator_pending"] == true
+                    && row.metadata_json["chat_id"]
+                        .as_str()
+                        .is_some_and(|chat| format!("dm:{chat}") == conversation_id)
+            };
+            if state
+                .rows
+                .iter()
+                .any(|row| waits(row) && row.metadata_json.get("offline_notice").is_some())
+            {
+                return Ok(false);
+            }
+            let Some(row) = state
+                .rows
+                .iter_mut()
+                .find(|row| row.id == message_id && waits(row))
+            else {
+                return Ok(false);
+            };
+            row.metadata_json["offline_notice"] = json!(true);
+            Ok(true)
         })
     }
 
@@ -700,6 +752,11 @@ impl InboundComms for Backend {
                     thread_id.map(str::to_owned),
                     feedback,
                 ));
+            let gate = self.0.lock().unwrap().feedback_gate.take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
         })
     }
 
@@ -806,6 +863,10 @@ impl Fixture {
             concurrent_claim: None,
             question_controller: None,
             claim_hook: None,
+            operator_offline: false,
+            notice_claim_error: false,
+            notice_claim_hook: None,
+            feedback_gate: None,
         }));
         let (_, config) = config_channel(ConfigEpoch {
             revision: 1,

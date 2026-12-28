@@ -133,9 +133,16 @@ pub(super) enum Call {
 /// A `CreateEffects` that records each call and answers as configured.
 pub(super) struct Recorder {
     at_marker: Mutex<Option<MarkerChange>>,
+    at_pin: Mutex<Option<Arc<PinPause>>>,
     calls: Mutex<Vec<Call>>,
     marker: Effect,
     pin: Effect,
+}
+
+#[derive(Default)]
+pub(super) struct PinPause {
+    pub entered: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
 }
 
 pub(super) enum MarkerChange {
@@ -192,7 +199,14 @@ impl CreateEffects for Recorder {
                 checkout: checkout.to_path_buf(),
             });
         let result = self.pin.apply(checkout);
-        Box::pin(async move { result })
+        let pause = self.at_pin.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
+            result
+        })
     }
 }
 
@@ -395,6 +409,7 @@ impl Fixture {
         let recorder = (setup.effects && !setup.native).then(|| {
             Arc::new(Recorder {
                 at_marker: Mutex::new(None),
+                at_pin: Mutex::new(None),
                 calls: Mutex::new(Vec::new()),
                 marker: setup.marker,
                 pin: setup.pin,
@@ -447,6 +462,12 @@ impl Fixture {
 
     pub fn change_at_marker(&self, change: MarkerChange) {
         *self.recorder.as_ref().unwrap().at_marker.lock().unwrap() = Some(change);
+    }
+
+    pub fn pause_at_pin(&self) -> Arc<PinPause> {
+        let pause = Arc::new(PinPause::default());
+        *self.recorder.as_ref().unwrap().at_pin.lock().unwrap() = Some(Arc::clone(&pause));
+        pause
     }
 
     /// The managed root, `<home>/worktrees`.

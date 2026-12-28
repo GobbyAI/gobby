@@ -359,7 +359,7 @@ impl McpSession {
 }
 
 /// Python's `Session.ref`: `<project name or ID>#<seq>`, or the ID without a sequence.
-pub(crate) fn session_ref(row: &SessionRow) -> String {
+pub fn session_ref(row: &SessionRow) -> String {
     session_ref_text(
         row.id,
         row.project_id,
@@ -385,7 +385,7 @@ pub(crate) fn session_ref_text(
 
 /// Python's `can_proxy_attach`: a terminal session in a live status whose
 /// context names a Gobby terminal.
-fn can_proxy_attach(row: &SessionRow, context: Option<&Value>) -> bool {
+pub fn can_proxy_attach(row: &SessionRow, context: Option<&Value>) -> bool {
     row.session_type == "terminal"
         && row
             .status

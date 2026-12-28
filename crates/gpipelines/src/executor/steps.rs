@@ -331,7 +331,8 @@ impl Executor {
             return self.run_nested(reference, context, run).await;
         }
         if step.get("mcp").is_some_and(|mcp| !mcp.is_null()) {
-            return run_mcp_step(self.tool_host.as_deref(), &rendered, run).await;
+            let host = self.tool_host.as_deref();
+            return run_mcp_step(host, &self.store, &rendered, run).await;
         }
         Ok(Value::Null)
     }

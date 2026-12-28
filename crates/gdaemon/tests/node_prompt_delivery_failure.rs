@@ -5,20 +5,24 @@ use anyhow::Result;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
-use gobby_agents::capture::{CapturedOutput, Held, RunTerminal, StopOutcome, TerminalIncarnation};
-use gobby_agents::effects::EffectFailure;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::node_commands::CONTRACT_VERSION;
-use gobby_daemon::nodes::prompt_delivery_failure::{PromptFailureServices, serve};
+use gobby_daemon::nodes::prompt_delivery_failure::{
+    PromptFailureLanes, PromptFailureServices, serve,
+};
+use gobby_daemon::nodes::{HubNodes, channel::ChannelTiming, registry::Registry};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use uuid::{Uuid, uuid};
 
 use super::fixture_database::ready_database;
+
+#[path = "node_prompt_delivery_failure_exact_stop.rs"]
+mod exact_stop;
 
 const HUB: Uuid = uuid!("90660000-0000-4000-8000-000000000001");
 const NODE: Uuid = uuid!("90660000-0000-4000-8000-000000000002");
@@ -78,44 +82,12 @@ async fn expect_response(response: Response, status: StatusCode, expected: Value
 
 #[derive(Debug, PartialEq, Eq)]
 enum Effect {
-    Stop(TerminalIncarnation, Duration),
     Completion(Uuid),
+    Revoke(Uuid),
 }
 
 #[derive(Default)]
-struct Effects(Mutex<Vec<Effect>>);
-
-impl RunTerminal for Effects {
-    fn present<'a>(
-        &'a self,
-        _: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
-        panic!("prompt failure already has a persisted terminal binding")
-    }
-
-    fn capture<'a>(
-        &'a self,
-        _: Option<&'a TerminalIncarnation>,
-    ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
-        panic!("prompt failure already carries the pane output")
-    }
-
-    fn stop<'a>(
-        &'a self,
-        binding: Option<&'a TerminalIncarnation>,
-        deadline: Duration,
-    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
-        Box::pin(async move {
-            self.0.lock().unwrap().push(Effect::Stop(
-                binding
-                    .expect("stop must be bound to the recorded terminal")
-                    .clone(),
-                deadline,
-            ));
-            Ok(Held::Attempt(StopOutcome::Confirmed))
-        })
-    }
-}
+struct Effects(Arc<Mutex<Vec<Effect>>>);
 
 impl CompletionDelivery for Effects {
     fn deliver_completion(
@@ -134,7 +106,8 @@ impl CompletionDelivery for Effects {
 }
 
 struct Fixture {
-    pool: Pool,
+    pool: Arc<Pool>,
+    lanes: PromptFailureLanes,
     effects: Effects,
     _database: RunDatabase,
 }
@@ -187,7 +160,8 @@ impl Fixture {
         )).await?;
         drop(client);
         Ok(Some(Self {
-            pool,
+            pool: Arc::new(pool),
+            lanes: PromptFailureLanes::default(),
             effects: Effects::default(),
             _database: database,
         }))
@@ -196,10 +170,20 @@ impl Fixture {
     fn services(&self) -> PromptFailureServices<'_> {
         PromptFailureServices {
             pool: &self.pool,
-            terminal: &self.effects,
+            lanes: &self.lanes,
+            nodes: None,
+            revoke: None,
             completion: &self.effects,
             sessions: Arc::new(|_| {}),
             held_terminals: &[],
+        }
+    }
+
+    fn hub(&self) -> HubNodes {
+        HubNodes {
+            db: self.pool.clone(),
+            registry: Registry::default(),
+            timing: ChannelTiming::default(),
         }
     }
 }
@@ -289,7 +273,7 @@ async fn hides_foreign_runs_and_leaves_ineligible_runs_untouched() -> Result<()>
 }
 
 #[tokio::test]
-async fn settles_uninitialized_run_once_and_dispatches_bound_effects() -> Result<()> {
+async fn settles_and_completes_uninitialized_run_once() -> Result<()> {
     let Some(fixture) = Fixture::new().await? else {
         return Ok(());
     };
@@ -320,17 +304,55 @@ async fn settles_uninitialized_run_once_and_dispatches_bound_effects() -> Result
     assert_eq!(row.get::<_, String>(4), "exited");
     assert_eq!(
         *fixture.effects.0.lock().unwrap(),
-        [
-            Effect::Stop(
-                TerminalIncarnation {
-                    terminal_id: TERM,
-                    attempt_generation: 1,
-                    host_epoch: Some(EPOCH.into()),
-                },
-                Duration::from_secs(5)
-            ),
-            Effect::Completion(RUN),
-        ]
+        [Effect::Completion(RUN)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unproven_prompt_failure_stop_retains_the_exact_workspace_hold() -> Result<()> {
+    let Some(fixture) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let client = fixture.pool.get().await?;
+    client
+        .execute(
+            "UPDATE agent_runs SET resume_metadata_json = '{\"fixture\":true}'::jsonb WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    drop(client);
+    let services = fixture.services();
+    for failed in [true, false] {
+        expect_response(
+            submit(failure(RUN), Some(&services)).await,
+            StatusCode::OK,
+            json!({ "failed": failed }),
+        )
+        .await?;
+    }
+
+    let client = fixture.pool.get().await?;
+    let row = client
+        .query_one(
+            "SELECT status, resume_metadata_json::text FROM agent_runs WHERE id = $1",
+            &[&RUN],
+        )
+        .await?;
+    assert_eq!(row.get::<_, String>(0), "error");
+    let metadata: Value = serde_json::from_str(&row.get::<_, String>(1))?;
+    assert_eq!(metadata["fixture"], true);
+    let marker = &metadata["remote_stop"];
+    assert_eq!(marker["run_id"], RUN.to_string());
+    assert_eq!(marker["terminal_id"], TERM.to_string());
+    assert_eq!(marker["machine_id"], NODE.to_string());
+    assert_eq!(marker["attempt_generation"], 1);
+    assert_eq!(marker["expected_host_epoch"], EPOCH);
+    assert_eq!(marker["workspace_held"], true);
+    assert_eq!(marker["terminal_stop_pending"], true);
+    assert_eq!(
+        fixture.effects.0.lock().unwrap().as_slice(),
+        [Effect::Completion(RUN)],
     );
     Ok(())
 }

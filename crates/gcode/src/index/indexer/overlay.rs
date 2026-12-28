@@ -111,76 +111,28 @@ pub(super) fn index_overlay_files(
         anyhow::bail!("overlay indexer requires an overlay project context");
     };
 
-    // Degradations from the parent-first pass belong to this overlay's outcome.
-    let mut parent_degraded = Vec::new();
-    if !parent_code_index_exists(conn, parent_project_id, &ctx.machine_id)? {
-        // An overlay-bound managed grant cannot write the parent's rows, so refuse
-        // before any write rather than attempting the parent-first pass.
-        if !ctx.can_write_project_index(conn, parent_project_id)? {
-            return Err(CliError::parent_index_required(
-                parent_root,
-                parent_project_id,
-                overlay_root,
-            )
-            .into());
-        }
-        // Index the parent first so the overlay pass has its rows to read. Fully
-        // projected unchanged parent files are adopted rather than re-parsed.
-        let parent_ctx = ctx.rebased(
-            parent_root.clone(),
-            parent_project_id.clone(),
-            ProjectIndexScope::Single,
-        );
-        let parent_request = IndexRequest {
-            project_root: parent_root.clone(),
-            path_filter: None,
-            explicit_files: Vec::new(),
-            full: false,
-            require_cpp_semantics: request.require_cpp_semantics,
-            sync_projections: request.sync_projections,
-        };
-        let parent_outcome =
-            primary::index_with_connection(conn, &parent_request, &parent_ctx, options)?;
-        if request.sync_projections {
-            parent_degraded.extend(sync_parent_projections(&parent_ctx, &parent_outcome)?);
-            parent_degraded.extend(hotspot_snapshot::refresh_after_index(&parent_ctx));
-        }
-        parent_degraded.extend(parent_outcome.degraded);
-    }
-
-    timings.phase("overlay.seed");
-
-    let start = Instant::now();
-    let discovery_start = Instant::now();
-    let root_path = &request.project_root;
-    let head_blobs = HeadBlobs::read(root_path);
-    let target = IndexTarget {
-        lease: ctx.index_lease.as_ref(),
-        project_id: overlay_project_id,
-        root_path,
-        mode: api::IndexWriteMode::Overlay,
-        head_blobs: &head_blobs,
-        machine_id: &ctx.machine_id,
-    };
-    let machine_id = ctx.machine_id.as_str();
-    ctx.write_index(conn, |tx| {
-        api::upsert_project_seed(
-            tx,
-            machine_id,
-            overlay_project_id,
-            root_path,
-            api::IndexWriteMode::Overlay,
-        )
-    })?;
     let mut outcome = IndexOutcome::new(overlay_project_id);
-    outcome.degraded = parent_degraded;
     outcome.overlay = Some(OverlayIndexMetadata {
         overlay_project_id: overlay_project_id.clone(),
         overlay_root: overlay_root.to_string_lossy().to_string(),
         parent_project_id: parent_project_id.clone(),
         parent_root: parent_root.to_string_lossy().to_string(),
     });
+    if options.deadline_reached() {
+        return Ok(outcome.defer_overlay_preparation());
+    }
 
+    let machine_id = ctx.machine_id.as_str();
+    let needs_parent = !parent_code_index_exists(conn, parent_project_id, machine_id)?;
+    // An overlay-bound grant cannot populate the parent index.
+    if needs_parent && !ctx.can_write_project_index(conn, parent_project_id)? {
+        return Err(
+            CliError::parent_index_required(parent_root, parent_project_id, overlay_root).into(),
+        );
+    }
+
+    let start = Instant::now();
+    let root_path = &request.project_root;
     timings.phase("overlay.discovery");
     let excludes = effective_excludes(&ctx.indexing.extra_excludes);
     let explicit_request = !request.explicit_files.is_empty();
@@ -197,10 +149,65 @@ pub(super) fn index_overlay_files(
 
     // `None` means complete discovery is required: `--full`, no pin provenance,
     // or a Git failure. Persisted pin gaps are tracked but unpinned, so no diff
-    // names them; they join the divergent candidates to be indexed.
+    // names them. The freshness scan can also find unchanged paths missing from
+    // both pins and gaps, such as when pinning was skipped or a pin was retired.
     let mut divergence = overlay_divergence(request, root_path);
     if let Some(paths) = divergence.as_mut() {
         paths.extend(db::persisted_gaps(conn, machine_id, overlay_project_id)?);
+        let mut widened = false;
+        for path in options.overlay_stale_paths {
+            if paths.insert(path.clone()) && !overlay_files.contains_key(path) {
+                widened = true;
+            }
+        }
+        // A read that adds work must be able to classify all routed paths and
+        // build import context from every provider within the foreground cap.
+        if widened
+            && let Some(budget) = options.overlay_preparation_budget
+            && preparation_exceeds_budget(
+                paths
+                    .iter()
+                    .chain(parent_files.keys())
+                    .chain(overlay_files.keys()),
+                budget,
+            )
+        {
+            return Ok(outcome.defer_overlay_preparation());
+        }
+    }
+    if options.deadline_reached() {
+        return Ok(outcome.defer_overlay_preparation());
+    }
+    if needs_parent {
+        timings.phase("overlay.parent_index");
+        let parent_ctx = ctx.rebased(
+            parent_root.clone(),
+            parent_project_id.clone(),
+            ProjectIndexScope::Single,
+        );
+        let parent_request = IndexRequest {
+            project_root: parent_root.clone(),
+            path_filter: None,
+            explicit_files: Vec::new(),
+            full: false,
+            require_cpp_semantics: request.require_cpp_semantics,
+            sync_projections: request.sync_projections,
+        };
+        let parent_outcome =
+            primary::index_with_connection(conn, &parent_request, &parent_ctx, options)?;
+        if request.sync_projections {
+            outcome
+                .degraded
+                .extend(sync_parent_projections(&parent_ctx, &parent_outcome)?);
+            outcome
+                .degraded
+                .extend(hotspot_snapshot::refresh_after_index(&parent_ctx));
+        }
+        outcome.degraded.extend(parent_outcome.degraded);
+        timings.phase("overlay.discovery");
+    }
+    if options.deadline_reached() {
+        return Ok(outcome.defer_overlay_preparation());
     }
     let candidate_only = !explicit_request && divergence.is_some();
     let (mut ast_by_rel, mut content_by_rel, mut import_candidates) = if explicit_request {
@@ -265,6 +272,9 @@ pub(super) fn index_overlay_files(
     if let Some(filter) = request.path_filter.as_deref() {
         rels.retain(|rel| rel_matches_filter(root_path, filter, rel));
     }
+    if options.deadline_reached() {
+        return Ok(outcome.defer_overlay_preparation());
+    }
     if candidate_only {
         (ast_by_rel, content_by_rel) =
             route_candidates(root_path, &rels, &excludes, ctx.indexing.respect_gitignore);
@@ -275,6 +285,9 @@ pub(super) fn index_overlay_files(
                 .filter(|path| !known.contains(*path))
                 .cloned(),
         );
+    }
+    if options.deadline_reached() {
+        return Ok(outcome.defer_overlay_preparation());
     }
     // Import resolution is only read when an AST candidate is parsed.
     timings.phase("overlay.import_context");
@@ -290,11 +303,26 @@ pub(super) fn index_overlay_files(
     outcome.set_unsupported_file_types(unsupported_file_types(root_path, &unsupported_paths));
 
     outcome.scanned_files = rels.len();
-    outcome.durations.discovery_ms = discovery_start.elapsed().as_millis() as u64;
+    outcome.durations.discovery_ms = start.elapsed().as_millis() as u64;
 
+    if options.deadline_reached() {
+        return Ok(outcome.defer_overlay_preparation());
+    }
+    let head_blobs = HeadBlobs::read(root_path);
+    let target = IndexTarget {
+        lease: ctx.index_lease.as_ref(),
+        project_id: overlay_project_id,
+        root_path,
+        mode: api::IndexWriteMode::Overlay,
+        head_blobs: &head_blobs,
+        machine_id,
+    };
     let mut hash_by_rel = HashMap::new();
     let mut clean_blob_by_rel = HashMap::new();
     for rel in &rels {
+        if options.deadline_reached() {
+            return Ok(outcome.defer_overlay_preparation());
+        }
         let abs = root_path.join(rel);
         if abs.exists()
             && let Ok(snapshot) = selector_blob::read_snapshot(&abs, rel, &head_blobs)
@@ -308,6 +336,9 @@ pub(super) fn index_overlay_files(
 
     let mut ast_reindex = Vec::new();
     for rel in &rels {
+        if options.deadline_reached() {
+            return Ok(outcome.defer_overlay_preparation());
+        }
         let Some(path) = ast_by_rel.get(rel) else {
             continue;
         };
@@ -322,15 +353,25 @@ pub(super) fn index_overlay_files(
     let mut semantic_resolver =
         create_semantic_resolver_if_needed(root_path, &ast_reindex, request.require_cpp_semantics)?;
 
+    if options.deadline_reached() {
+        return Ok(outcome.defer_overlay_preparation());
+    }
+    timings.phase("overlay.seed");
+    ctx.write_index(conn, |tx| {
+        api::upsert_project_seed(
+            tx,
+            machine_id,
+            overlay_project_id,
+            root_path,
+            api::IndexWriteMode::Overlay,
+        )
+    })?;
     timings.phase("overlay.files");
     let indexing_start = Instant::now();
     let mut adopted_paths = Vec::new();
     for rel in rels {
         // Past the deadline the remaining files stay stale for a later run.
-        if options
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if options.deadline_reached() {
             break;
         }
         let abs = root_path.join(&rel);
@@ -578,6 +619,14 @@ fn overlay_divergence(request: &IndexRequest, root_path: &Path) -> Option<HashSe
     }
     let base_commit = read_isolation_marker(root_path)?.pin?.base_commit;
     overlay_divergent_relative_paths(root_path, &base_commit).ok()
+}
+
+fn preparation_exceeds_budget<'a>(
+    mut paths: impl Iterator<Item = &'a String>,
+    budget: usize,
+) -> bool {
+    let mut seen = HashSet::new();
+    paths.any(|path| seen.insert(path) && seen.len() > budget)
 }
 
 /// Paths to reconcile. Divergence plus owned rows when Git can name the

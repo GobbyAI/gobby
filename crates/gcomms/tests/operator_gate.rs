@@ -11,7 +11,7 @@ use gobby_comms::attachment_send::operator::{
     ACTIVE_TELEGRAM_REQUIRED, DIRECTORY_UNAVAILABLE, DirectoryCall, DirectoryError, InstalledAgent,
     NO_LINKED_IDENTITY, NO_RECORDED_DM, NOT_PERMITTED, NOT_PERMITTED_ON_CHANNEL,
     ONE_ENROLLED_OPERATOR_REQUIRED, ONE_PROJECT_CHANNEL_REQUIRED, OperatorDirectory,
-    REGISTERED_CALLER_REQUIRED, operator_destination,
+    OperatorIdentity, REGISTERED_CALLER_REQUIRED, operator_destination,
 };
 use gobby_comms::model::ChannelConfig;
 use serde_json::{Map, Value, json};
@@ -57,6 +57,7 @@ impl Directory {
             agent: Some(InstalledAgent {
                 enabled: true,
                 operator_messaging: true,
+                communications_admin: false,
             }),
             channels: vec![channel.clone()],
             active: vec![channel],
@@ -135,15 +136,18 @@ impl OperatorDirectory for Directory {
         self.answer(Lookup::ActiveChannel, name.to_owned(), channel)
     }
 
-    fn identity_metadata<'a>(
+    fn identity<'a>(
         &'a self,
         channel_id: Uuid,
         external_user_id: &'a str,
-    ) -> DirectoryCall<'a, Option<Map<String, Value>>> {
+    ) -> DirectoryCall<'a, Option<OperatorIdentity>> {
         self.answer(
             Lookup::Identity,
             format!("{channel_id}/{external_user_id}"),
-            self.identity.clone(),
+            self.identity.clone().map(|metadata| OperatorIdentity {
+                id: Uuid::from_u128(1),
+                metadata,
+            }),
         )
     }
 }
@@ -241,6 +245,7 @@ async fn the_grant_comes_only_from_the_installed_definition() {
         agent: Some(InstalledAgent {
             enabled: false,
             operator_messaging: true,
+            communications_admin: false,
         }),
         ..Directory::granted()
     };
@@ -249,6 +254,7 @@ async fn the_grant_comes_only_from_the_installed_definition() {
         agent: Some(InstalledAgent {
             enabled: true,
             operator_messaging: false,
+            communications_admin: false,
         }),
         ..Directory::granted()
     };

@@ -7,9 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{Method, StatusCode, Uri},
-    middleware,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use serde::Deserialize;
@@ -17,6 +18,7 @@ use serde_json::{Value, json};
 
 use self::query::Fields;
 use crate::{
+    projection_repair::Gate,
     search::Search,
     store::{ListFilter, MemoryLookup, MemoryStore, MemoryType, Visibility},
     write::policy::py_strip,
@@ -26,6 +28,7 @@ pub(crate) const PREFIX: &str = "/api/memories";
 const STATS: &str = "/api/memories/stats";
 const SEARCH: &str = "/api/memories/search";
 type StoreState = Arc<OnceLock<MemoryStore>>;
+pub(crate) type ReadyState = (StoreState, Arc<OnceLock<Gate>>);
 type Reply = Result<Json<Value>, (StatusCode, Json<Value>)>;
 
 /// Which of the 11 record rows a method and path name.
@@ -82,16 +85,54 @@ const LITERALS: [&str; 7] = [
     "crossrefs",
 ];
 
-pub(crate) fn router<S: Clone + Send + Sync + 'static>(state: StoreState) -> Router<S> {
-    Router::new()
+pub(crate) fn router<S: Clone + Send + Sync + 'static>(
+    state: StoreState,
+    gate: Option<Arc<OnceLock<Gate>>>,
+) -> Router<S> {
+    let reads = Router::new()
         .route(PREFIX, get(list))
         .route(STATS, get(stats))
         .route(SEARCH, get(search))
-        .route("/api/memories/{memory_id}", get(one))
+        .route("/api/memories/{memory_id}", get(one));
+    let writes = writes::router();
+    let (reads, writes) = if let Some(gate) = gate {
+        let ready = (Arc::clone(&state), gate);
+        (
+            reads.route_layer(middleware::from_fn_with_state(ready.clone(), admit_ready)),
+            writes
+                .route_layer(middleware::from_fn_with_state(ready, admit_ready))
+                .route_layer(middleware::from_fn(writes::admit_write)),
+        )
+    } else {
+        (reads, writes.merge(graph_reads::router()))
+    };
+    reads
         .route_layer(middleware::from_fn(admission::admit_read))
-        .merge(writes::router())
-        .merge(graph_reads::router())
+        .merge(writes)
         .with_state(state)
+}
+
+pub(crate) async fn admit_ready(
+    State((store, gate)): State<ReadyState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if gate.get().is_some_and(Gate::admits)
+        && store
+            .get()
+            .is_some_and(|store| store.family_context().config_epoch().revision > 0)
+    {
+        next.run(request).await
+    } else {
+        not_ready().into_response()
+    }
+}
+
+pub(crate) fn not_ready() -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"code": "memory_unavailable", "detail": "Memory service unavailable"})),
+    )
 }
 
 /// The graph reads' project selector (`graph_reads.rs`).

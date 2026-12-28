@@ -134,6 +134,52 @@ impl fmt::Debug for Redacted {
 }
 
 impl ExecutionStore {
+    /// Appends `entry` to the memory writes the step row names, in `input_json` under
+    /// `_memory_writes`. A reset keeps them, so a resumed step adds to the list.
+    pub(crate) async fn open_memory_write(
+        &self,
+        step_execution_id: i32,
+        entry: &Value,
+    ) -> Result<(), DomainError> {
+        let named = self
+            .write_opt(
+                "UPDATE step_executions
+                 SET input_json = jsonb_set(
+                     COALESCE(input_json, '{}'), '{_memory_writes}',
+                     COALESCE(input_json->'_memory_writes', '[]')
+                         || jsonb_build_array($2::text::jsonb))
+                 WHERE id = $1
+                 RETURNING id",
+                &[&step_execution_id, &entry.to_string()],
+            )
+            .await?;
+        named.map(|_| ()).ok_or_else(|| {
+            DomainError::new(
+                DomainErrorClass::Internal,
+                "Step execution not found for its memory write",
+            )
+        })
+    }
+
+    /// Merges `outcome` into the step row's latest memory write.
+    pub(crate) async fn settle_memory_write(
+        &self,
+        step_execution_id: i32,
+        outcome: &Value,
+    ) -> Result<(), DomainError> {
+        self.write_opt(
+            "UPDATE step_executions
+             SET input_json = jsonb_set(
+                 input_json, '{_memory_writes,-1}',
+                 (input_json #> '{_memory_writes,-1}') || $2::text::jsonb)
+             WHERE id = $1
+             RETURNING id",
+            &[&step_execution_id, &outcome.to_string()],
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Inserts a pending step of `execution_id`; not project scoped.
     pub async fn create_step_execution(
         &self,
@@ -240,12 +286,28 @@ impl ExecutionStore {
         };
         let status_text = status.as_str();
         let waiting = StepStatus::WaitingApproval.as_str();
-        // One conditional UPDATE: the statement that matches the token also clears it,
-        // so concurrent consumers cannot both win. `IS NOT DISTINCT FROM` keeps
-        // Python's `project_id IS NULL` for an unscoped store.
+        // Lock the matching row before consulting the database clock. A decision
+        // that waited on another transaction must still be live when it gets the lock.
+        // Clearing the scoped token in the same statement allows only one consumer.
         let row = self
             .write_opt(
-                "UPDATE step_executions
+                "WITH locked AS MATERIALIZED (
+                     SELECT id, started_at, approval_timeout_seconds
+                     FROM step_executions
+                     WHERE approval_token = $5
+                       AND status = $6
+                       AND execution_id IN (
+                           SELECT id FROM pipeline_executions
+                           WHERE project_id IS NOT DISTINCT FROM $7::uuid
+                       )
+                     FOR UPDATE
+                 ), eligible AS MATERIALIZED (
+                     SELECT id FROM locked
+                     WHERE started_at IS NULL OR approval_timeout_seconds IS NULL
+                        OR started_at + approval_timeout_seconds * INTERVAL '1 second'
+                           > clock_timestamp()
+                 )
+                 UPDATE step_executions
                  SET status = $1,
                      approval_token = NULL,
                      approved_by = $2::text,
@@ -253,12 +315,7 @@ impl ExecutionStore {
                      error = $4::text,
                      completed_at = CASE WHEN $3::boolean THEN NULL
                                          ELSE statement_timestamp() END
-                 WHERE approval_token = $5
-                   AND status = $6
-                   AND execution_id IN (
-                       SELECT id FROM pipeline_executions
-                       WHERE project_id IS NOT DISTINCT FROM $7::uuid
-                   )
+                 WHERE id IN (SELECT id FROM eligible)
                  RETURNING *",
                 &[
                     &status_text,
@@ -281,23 +338,7 @@ impl ExecutionStore {
         &self,
         limit: i64,
     ) -> Result<Vec<StepExecution>, DomainError> {
-        let waiting = StepStatus::WaitingApproval.as_str();
-        let rows = self
-            .read(
-                "SELECT se.* FROM step_executions se
-                 JOIN pipeline_executions pe ON se.execution_id = pe.id
-                 WHERE se.status = $1
-                   AND se.approval_timeout_seconds IS NOT NULL
-                   AND se.started_at IS NOT NULL
-                   AND se.started_at + (se.approval_timeout_seconds * INTERVAL '1 second') < NOW()
-                   AND ($2::uuid IS NULL OR pe.project_id = $2)
-                   AND pe.status NOT IN ('completed', 'failed', 'cancelled')
-                 ORDER BY se.started_at ASC
-                 LIMIT $3",
-                &[&waiting, &self.project_id, &limit],
-            )
-            .await?;
-        steps(&rows)
+        self.expired_approval_steps(limit, None).await
     }
 
     /// Fails an overdue waiting step with `Approval timed out` and cancels its execution in
@@ -448,6 +489,40 @@ impl ExecutionStore {
             .read(
                 "SELECT * FROM step_executions WHERE execution_id = $1 ORDER BY id",
                 &[&execution_id],
+            )
+            .await?;
+        steps(&rows)
+    }
+
+    /// Scan using the periodic attempt's UTC anchor for every approval.
+    pub async fn get_expired_approval_steps_at(
+        &self,
+        limit: i64,
+        at: DateTime<Utc>,
+    ) -> Result<Vec<StepExecution>, DomainError> {
+        self.expired_approval_steps(limit, Some(at)).await
+    }
+
+    async fn expired_approval_steps(
+        &self,
+        limit: i64,
+        at: Option<DateTime<Utc>>,
+    ) -> Result<Vec<StepExecution>, DomainError> {
+        let waiting = StepStatus::WaitingApproval.as_str();
+        let rows = self
+            .read(
+                "SELECT se.* FROM step_executions se
+                 JOIN pipeline_executions pe ON se.execution_id = pe.id
+                 WHERE se.status = $1
+                   AND se.approval_timeout_seconds IS NOT NULL
+                   AND se.started_at IS NOT NULL
+                   AND se.started_at + (se.approval_timeout_seconds * INTERVAL '1 second')
+                       < COALESCE($4::timestamptz, NOW())
+                   AND ($2::uuid IS NULL OR pe.project_id = $2)
+                   AND pe.status NOT IN ('completed', 'failed', 'cancelled')
+                 ORDER BY se.started_at ASC
+                 LIMIT $3",
+                &[&waiting, &self.project_id, &limit, &at],
             )
             .await?;
         steps(&rows)

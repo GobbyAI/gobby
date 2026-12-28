@@ -8,7 +8,7 @@ use gobby_comms::adapter::{
 use gobby_comms::inbound::files::StoredInboundAttachment;
 use gobby_comms::inbound::{
     AppliedQuestion, InboundCall, InboundComms, InboundIdentity, OperatorQuestionClaim,
-    OperatorQuestionFeedback, QuestionRoute,
+    OperatorQuestionFeedback, OperatorTarget, QuestionRoute,
 };
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::runtime::{ActiveChannels, AdapterFactory};
@@ -17,7 +17,7 @@ use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolServer};
 use gobby_runtime::secrets::SecretStore;
 
-use crate::comms_activation::{CommsActivation, NativeCommsInputs};
+use crate::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
 
 use super::{
     Arc, BoxFut, Context, Fixture, HUB, Mutex, PROJECT, Pool, SESSION, USER, Uuid, Value, json,
@@ -45,7 +45,7 @@ impl LiveOwner {
             NativeCommsInputs {
                 pool: Arc::clone(&pool),
                 machine_id: HUB,
-                actions: Arc::new(NoInboundDelivery),
+                actions: CommsActions::Supplied(Arc::new(NoInboundDelivery)),
                 adapters: Arc::new(LocalAdapterFactory),
                 secrets: Arc::new(SecretStore::new(Arc::clone(&pool), home.clone())),
             },
@@ -405,8 +405,12 @@ impl InboundComms for NoInboundDelivery {
         &'a self,
         _channel: &'a ChannelConfig,
         _conversation_id: &'a str,
-    ) -> InboundCall<'a, Option<Uuid>> {
-        Box::pin(async { Ok(None) })
+    ) -> InboundCall<'a, OperatorTarget> {
+        Box::pin(async { Ok(OperatorTarget::Nobody) })
+    }
+
+    fn claim_offline_notice<'a>(&'a self, _: Uuid, _: &'a str, _: Uuid) -> InboundCall<'a, bool> {
+        unreachable!("no offline operator target")
     }
 
     fn recover_operator_messages(&self, _channel_id: Uuid) -> InboundCall<'_, Vec<CommsMessage>> {

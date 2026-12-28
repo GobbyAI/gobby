@@ -890,9 +890,15 @@ async fn observe_armed_stop_drain(
     })
 }
 
-/// Every field of each info event on the lifecycle target, as `name=value` text.
-#[derive(Clone, Default)]
-struct LifecycleInfo(Arc<StdMutex<Vec<String>>>);
+/// Every field of lifecycle events at one level, as `name=value` text.
+#[derive(Clone)]
+struct LifecycleLog(Arc<StdMutex<Vec<String>>>, tracing::Level);
+
+impl LifecycleLog {
+    fn new(level: tracing::Level) -> Self {
+        Self(Arc::default(), level)
+    }
+}
 
 #[derive(Default)]
 struct Fields(Vec<String>);
@@ -903,14 +909,14 @@ impl tracing::field::Visit for Fields {
     }
 }
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LifecycleInfo {
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LifecycleLog {
     fn on_event(
         &self,
         event: &tracing::Event<'_>,
         _context: tracing_subscriber::layer::Context<'_, S>,
     ) {
         let metadata = event.metadata();
-        if *metadata.level() != tracing::Level::INFO || metadata.target() != "gobby.lifecycle" {
+        if *metadata.level() != self.1 || metadata.target() != "gobby.lifecycle" {
             return;
         }
         let mut fields = Fields::default();
@@ -930,7 +936,7 @@ async fn drain_line(
     armed: Option<&str>,
 ) -> Result<(String, u32)> {
     use tracing_subscriber::layer::SubscriberExt as _;
-    let lines = LifecycleInfo::default();
+    let lines = LifecycleLog::new(tracing::Level::INFO);
     let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
     let _guard = tracing::subscriber::set_default(subscriber);
     let observed = observe_armed_stop_drain(command, drain_timeout, armed).await?;
@@ -1911,6 +1917,294 @@ async fn rust_mode_handshake_against_real_python() -> anyhow::Result<()> {
 /// need a held lease run on the isolated test hub under the lease fixtures' key, each with its
 /// own temporary home, token and prefix, in nextest's serial database group.
 mod gate {
+    const PRIVATE_RECOVERY_DETAIL: &str = "fixture-private-recovery-detail";
+
+    struct FatalRecovery {
+        relaunch_could_clear: bool,
+    }
+
+    impl gobby_core::recovery_step::NativeRecoveryStep for FatalRecovery {
+        fn run<'a>(
+            &'a self,
+            _: &'a gobby_core::family::FamilyContext,
+            _: gobby_core::recovery_step::StepInput<'a>,
+        ) -> gobby_core::route_family::BoxFut<
+            'a,
+            std::result::Result<
+                gobby_core::recovery_step::StepOutput,
+                gobby_core::family::lifecycle::HookError,
+            >,
+        > {
+            Box::pin(async move {
+                Err(gobby_core::family::lifecycle::HookError::Fatal {
+                    message: PRIVATE_RECOVERY_DETAIL.into(),
+                    relaunch_could_clear: self.relaunch_could_clear,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_worker_fatal_recovery_omits_private_error_details() -> anyhow::Result<()> {
+        let (exit, lines) = capture_fatal_recovery(false).await?;
+        assert!(matches!(exit?, SupervisorExit::Refused));
+        assert!(lines.iter().any(|line| line.contains("fixture-recovery")));
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains(PRIVATE_RECOVERY_DETAIL)),
+            "a native recovery failure logged its internal message"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_worker_relaunchable_recovery_returns_a_safe_error() -> anyhow::Result<()> {
+        let (exit, _) = capture_fatal_recovery(true).await?;
+        let error = exit.expect_err("relaunchable recovery ends the supervisor");
+        assert!(error.to_string().contains("fixture-recovery"));
+        assert!(!format!("{error:#}").contains(PRIVATE_RECOVERY_DETAIL));
+        Ok(())
+    }
+
+    async fn capture_fatal_recovery(
+        relaunch_could_clear: bool,
+    ) -> anyhow::Result<(anyhow::Result<SupervisorExit>, Vec<String>)> {
+        use crate::lifecycle::recovery::RECOVERY_ORDER;
+        use gobby_core::recovery_step::{RecoveryRegistry, StepTiming};
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let registry = RecoveryRegistry::default();
+        registry
+            .register(
+                "fixture-recovery",
+                RecoverySlot::HookInboxDrain,
+                StepTiming::EveryStart,
+                Arc::new(FatalRecovery {
+                    relaunch_could_clear,
+                }),
+            )
+            .expect("register the refusing recovery step");
+        let driver = Arc::new(RecoveryDriver::new(
+            RECOVERY_ORDER,
+            registry.freeze(),
+            Vec::new(),
+            gobby_core::family::FamilyContext::unconfigured(),
+            RecoveryProgress::new(),
+            gobby_core::bootstrap::RunMode::Standalone,
+            0,
+        ));
+        let home = tempfile::tempdir()?;
+        let mut supervisor = supervisor_over(home.path(), None, RunnerMode::Rust, EXIT_AT_ONCE)
+            .without_child()
+            .with_recovery(driver);
+        let lines = LifecycleLog::new(tracing::Level::ERROR);
+        let subscriber = tracing_subscriber::Registry::default().with(lines.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (_stop, stopped) = watch::channel(false);
+        let exit = timeout(Duration::from_secs(5), supervisor.run(stopped)).await?;
+        let lines = lines.0.lock().expect("captured lifecycle logs").clone();
+        Ok((exit, lines))
+    }
+
+    struct RetryDrain {
+        calls: AtomicUsize,
+        called: Notify,
+    }
+
+    struct RetryClassification;
+
+    impl gobby_core::recovery_step::NativeRecoveryStep for RetryClassification {
+        fn run<'a>(
+            &'a self,
+            _: &'a gobby_core::family::FamilyContext,
+            input: gobby_core::recovery_step::StepInput<'a>,
+        ) -> gobby_core::route_family::BoxFut<
+            'a,
+            std::result::Result<
+                gobby_core::recovery_step::StepOutput,
+                gobby_core::family::lifecycle::HookError,
+            >,
+        > {
+            Box::pin(async move {
+                use gobby_core::recovery_step::{BarrierOutcome, StepOutput};
+
+                assert!(
+                    input.drain.is_some(),
+                    "only a successful drain reaches classification"
+                );
+                Ok(StepOutput::Outcome(BarrierOutcome {
+                    settled: true,
+                    session_recovery_safe: true,
+                    excluded_session_ids: Vec::new(),
+                    queued_run_ids: Vec::new(),
+                    queued_session_ids: Vec::new(),
+                }))
+            })
+        }
+    }
+
+    impl gobby_core::recovery_step::NativeRecoveryStep for RetryDrain {
+        fn run<'a>(
+            &'a self,
+            _: &'a gobby_core::family::FamilyContext,
+            _: gobby_core::recovery_step::StepInput<'a>,
+        ) -> gobby_core::route_family::BoxFut<
+            'a,
+            std::result::Result<
+                gobby_core::recovery_step::StepOutput,
+                gobby_core::family::lifecycle::HookError,
+            >,
+        > {
+            Box::pin(async move {
+                use gobby_core::family::lifecycle::HookError;
+                use gobby_core::recovery_step::{DrainFields, StepOutput};
+
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                self.called.notify_one();
+                if call == 0 {
+                    return Err(HookError::Ordinary {
+                        message: "the first drain failed".into(),
+                    });
+                }
+                Ok(StepOutput::Drain(DrainFields {
+                    replayed: 0,
+                    timed_out: false,
+                    unresolved_run_ids: Vec::new(),
+                    unresolved_session_ids: Vec::new(),
+                    residue_hook_count: 0,
+                    live_hook_count: 0,
+                    receipt_count: 0,
+                }))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn no_worker_retries_failed_native_drain_on_the_same_lease() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (exit, calls) = check_no_worker_drain_retry(hub, false).await?;
+            assert!(matches!(exit, SupervisorExit::Stopped));
+            assert_eq!(calls, 2);
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn no_worker_lease_loss_during_retry_delay_cancels_the_round() -> anyhow::Result<()> {
+        hub_case(async |hub| {
+            let (exit, calls) = check_no_worker_drain_retry(hub, true).await?;
+            assert!(matches!(exit, SupervisorExit::LeaseLost));
+            assert_eq!(calls, 1);
+            Ok(())
+        })
+        .await
+    }
+
+    async fn check_no_worker_drain_retry(
+        hub: &Hub,
+        lose_lease: bool,
+    ) -> anyhow::Result<(SupervisorExit, usize)> {
+        use crate::lifecycle::recovery::RECOVERY_ORDER;
+        use gobby_core::recovery_step::{RecoveryRegistry, StepTiming};
+
+        let (lease, _) = held_lease(hub).await?;
+        let first_fence = lease
+            .lock_as("test capture lease")
+            .await
+            .write_fence()
+            .unwrap();
+        let drain = Arc::new(RetryDrain {
+            calls: AtomicUsize::new(0),
+            called: Notify::new(),
+        });
+        let registry = RecoveryRegistry::default();
+        registry
+            .register(
+                "fixture-hooks",
+                RecoverySlot::HookInboxDrain,
+                StepTiming::EveryStart,
+                drain.clone(),
+            )
+            .expect("register the native drain");
+        registry
+            .register(
+                "fixture-hooks",
+                RecoverySlot::HookBarrierClassification,
+                StepTiming::EveryStart,
+                Arc::new(RetryClassification),
+            )
+            .expect("register the native classification");
+        let progress = RecoveryProgress::new();
+        let driver = Arc::new(RecoveryDriver::new(
+            RECOVERY_ORDER,
+            registry.freeze(),
+            Vec::new(),
+            gobby_core::family::FamilyContext::unconfigured(),
+            progress.clone(),
+            gobby_core::bootstrap::RunMode::Standalone,
+            0,
+        ));
+        let mut supervisor = supervisor_over(
+            hub.home.path(),
+            Some(Arc::clone(&lease)),
+            RunnerMode::Rust,
+            EXIT_AT_ONCE,
+        )
+        .without_child()
+        .with_recovery(driver);
+        supervisor.config.heartbeat_interval = Duration::from_millis(100);
+        let (stop, stopped) = watch::channel(false);
+        let observe = async {
+            let result = async {
+                timeout(Duration::from_secs(5), drain.called.notified())
+                    .await
+                    .context("the no-worker supervisor runs the native drain")?;
+                let first = progress.current();
+                assert!(first.failed.contains(&RecoverySlot::HookInboxDrain));
+                assert!(
+                    !first
+                        .succeeded
+                        .contains(&RecoverySlot::HookBarrierClassification)
+                );
+                if lose_lease {
+                    lease.lock_as("test lose lease").await.loss().publish();
+                } else {
+                    timeout(Duration::from_secs(10), drain.called.notified())
+                        .await
+                        .context("the no-worker supervisor retries the failed native drain")?;
+                    let second = progress.current();
+                    assert_ne!(second.spawn, first.spawn);
+                    assert!(second.succeeded.contains(&RecoverySlot::HookInboxDrain));
+                    assert!(
+                        second
+                            .succeeded
+                            .contains(&RecoverySlot::HookBarrierClassification)
+                    );
+                    let next_fence = lease
+                        .lock_as("test check lease")
+                        .await
+                        .write_fence()
+                        .unwrap();
+                    assert_eq!(next_fence.epoch(), first_fence.epoch());
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if !lose_lease || result.is_err() {
+                stop.send_replace(true);
+            }
+            result
+        };
+        let (exit, observed) = tokio::join!(
+            timeout(Duration::from_secs(20), supervisor.run(stopped)),
+            observe
+        );
+        observed?;
+        Ok((exit??, drain.calls.load(Ordering::SeqCst)))
+    }
+
     use super::*;
     use crate::lease::{LeaseMode, LeaseState};
     use crate::startup::gate::tests::hub::{Hub, Session, hub_case};

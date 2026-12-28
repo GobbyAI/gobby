@@ -6,11 +6,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use anyhow::Context as _;
 use gobby_core::{
     deployment::resolve_links,
     hook_ledger::EpochScope,
     postgres_pool::{LockTarget, Pool, Transaction, TransactionError},
     process_identity::{process_birth_identity, process_matches_record},
+    shell_credit::ShellCredit,
 };
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::{
@@ -35,6 +37,8 @@ use crate::{
 };
 
 mod checkout_calls;
+mod credit;
+mod formatter_proof;
 mod job_tree;
 mod registration;
 mod store;
@@ -42,7 +46,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use checkout_calls::{lock_checkout, overlaps};
+pub(crate) use checkout_calls::{CheckoutTries, lock_checkout, overlaps};
 pub use job_tree::JobTree;
 pub(crate) use registration::HOLD_REGISTRATION;
 pub use store::OwnedPath;
@@ -177,12 +181,22 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                             self.ledger.claimed_paths(txn, store.checkout(&root)).await
                         })
                         .await?;
-                    Some(store::FormatterStart::new(key, task, owned, before))
+                    Some(formatter_proof::FormatterStart::new(
+                        key, task, owned, before,
+                    ))
                 } else {
                     None
                 };
                 store
-                    .register(&root, call_id, before, binding, now(), formatter)
+                    .register_until(
+                        &root,
+                        call_id,
+                        before,
+                        binding,
+                        now(),
+                        formatter,
+                        self.cutoff,
+                    )
                     .await
             }
         }
@@ -261,6 +275,12 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             .get("_verification_pending")
             .and_then(Value::as_bool)
             == Some(true);
+        if receipt.is_none()
+            && !pending
+            && credit::stored(&state.variables, call_id) == ShellCredit::Ended
+        {
+            return self.end_credit(*session, &state.variables, call_id).await;
+        }
         match (
             store::record(root.is_some(), pending, receipt.as_ref()),
             root,
@@ -280,7 +300,9 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 let after = if failed_formatter {
                     None
                 } else {
-                    dirty_digests_until(root.clone(), cutoff).await?
+                    let after = dirty_digests_until(root.clone(), cutoff).await?;
+                    // Settled without a scan, the call would lose its credit with no word.
+                    Some(after.context("the checkout could not be scanned")?)
                 };
                 #[cfg(test)]
                 pause::at(pause::Point::Scanned).await;
@@ -299,6 +321,10 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     store::Completion::Reported,
                 )
                 .await
+            }
+            // The project no longer has the checkout.
+            (store::Record::Settle, Some(_)) => {
+                self.end_credit(*session, &state.variables, call_id).await
             }
             _ => Ok(()),
         }
@@ -333,7 +359,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let (Some(store), Some(call_id)) = (self.store(*session), event_call_id(event)) else {
             return Ok(());
         };
-        store
+        let lost = store
             .adopt_snapshot(
                 call_id,
                 event_receipt(event).as_ref(),
@@ -341,7 +367,11 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 store::Completion::Reported,
                 cutoff,
             )
-            .await
+            .await?;
+        if let Some(root) = lost {
+            credit::log_uncredited(*session, call_id, &root);
+        }
+        Ok(())
     }
 
     /// Settle and return only IDs backed by a stored, verified job tree that is now empty.
@@ -361,6 +391,47 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         Ok(stopped)
     }
 
+    /// The session's variables, read inside the admitted scope. A session of another machine has
+    /// none here.
+    pub(crate) async fn scoped_variables(&self, session: Uuid) -> anyhow::Result<Option<Value>> {
+        let Some(store) = self.store(session) else {
+            return Ok(None);
+        };
+        Ok(Some(store.read_until(self.cutoff).await?.variables))
+    }
+
+    /// Settles the shell entry that `variables` hold for a call whose final result was archived.
+    /// Nothing scanned the checkout when the call ended, so none of its files are credited. An
+    /// entry registered again since that read stays.
+    pub(crate) async fn settle_archived(
+        &self,
+        session: Uuid,
+        variables: &Value,
+        call_id: &str,
+    ) -> anyhow::Result<()> {
+        let (Some(store), Some((root, registration))) =
+            (self.store(session), store::shell_entry(variables, call_id))
+        else {
+            return Ok(());
+        };
+        let now = now();
+        store
+            .settle_recorded(
+                &self.ledger,
+                &root,
+                call_id,
+                None,
+                store::ShellEditTime {
+                    now,
+                    edited_at: now,
+                    cutoff: self.cutoff,
+                },
+                store::Completion::JobsStopped,
+                registration.as_deref(),
+            )
+            .await
+    }
+
     /// Settles each stopped call on its own, so one that fails leaves only itself waiting.
     async fn settle_stopped(
         &self,
@@ -370,12 +441,13 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let calls = store::stopped_calls(&store.read().await?.variables, stopped);
         let mut failed = 0_usize;
         for call_id in &calls.snapshots {
-            failed += usize::from(
-                store
-                    .adopt_snapshot(call_id, None, None, store::Completion::JobsStopped, None)
-                    .await
-                    .is_err(),
-            );
+            let adopted = store
+                .adopt_snapshot(call_id, None, None, store::Completion::JobsStopped, None)
+                .await;
+            if let Ok(Some(root)) = &adopted {
+                credit::log_uncredited(store.session, call_id, root);
+            }
+            failed += usize::from(adopted.is_err());
         }
         for (call_id, root, registration) in &calls.shell {
             let settled = self

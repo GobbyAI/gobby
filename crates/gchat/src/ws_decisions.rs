@@ -62,6 +62,7 @@ pub struct DecisionRequest<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DecisionOutcome {
+    NotPending,
     Quiet,
     PlanResolved { mode: ChatMode, notify_client: bool },
     AttachedDispatched { option_id: String },
@@ -185,6 +186,9 @@ impl ChatRuntime {
                 },
             )
             .await?;
+        if outcome == DecisionOutcome::NotPending {
+            return Ok(None);
+        }
         let target = TurnIdentity {
             conversation_id: conversation_id.to_owned(),
             project_id: live.project_id.clone(),
@@ -206,7 +210,7 @@ impl ChatRuntime {
             }
             return Ok(None);
         };
-        {
+        let effective_mode = {
             let mut state = self.state();
             let Some((current, config)) = state.conversations.get_mut(conversation_id) else {
                 return Ok(None);
@@ -215,8 +219,8 @@ impl ChatRuntime {
                 return Ok(None);
             }
             config.mode = mode;
-            config.plan_waiting = false;
-        }
+            state.effective_mode(conversation_id, mode)
+        };
         // The plan wait resolves once the decision is accepted; AGY's native hook ingress owns
         // it (Python plan_approval.py:76-96).
         let resolution = match decision {
@@ -240,7 +244,7 @@ impl ChatRuntime {
             _ => "plan_approved",
         };
         Ok(Some(json!({
-            "type":"mode_changed","conversation_id":conversation_id,"mode":mode.as_str(),"reason":reason,
+            "type":"mode_changed","conversation_id":conversation_id,"mode":effective_mode.as_str(),"reason":reason,
         })))
     }
 

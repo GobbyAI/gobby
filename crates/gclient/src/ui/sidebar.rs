@@ -52,6 +52,8 @@ pub const GAP_ROWS: u16 = 1;
 /// Rects the sidebar renderers drew, for `ViewState`.
 #[derive(Debug, Clone, Default)]
 pub struct SidebarHits {
+    pub agent_sort: Option<Rect>,
+    pub agent_sort_arrow: Option<Rect>,
     /// Machine rows, by machine id.
     pub machines: Vec<(String, Rect)>,
     /// Project cards, by project id.

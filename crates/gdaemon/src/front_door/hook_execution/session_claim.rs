@@ -18,7 +18,8 @@ use gobby_ingress::envelope::Envelope;
 use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::sessions::claim_hook::{ClaimHookInput, ClaimPorts, claim_hook};
 use gobby_ingress::sessions::cli_claim::{
-    ClaimDecision, ClaimRefusal, Claimant, ProvenCli, SessionRevival, StartupPin,
+    ClaimDecision, ClaimRefusal, Claimant, CliClaimStore, ProvenCli, SessionRevival, StartupPin,
+    same_process,
 };
 use gobby_ingress::sessions::coordinator::StartupKey;
 use gobby_ingress::sessions::credential_settlement::{
@@ -33,7 +34,7 @@ use gobby_workflows::event::SessionSource;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::lanes::{ClearRollout, StartLane, ThreadHook};
+use super::lanes::{ClearRollout, ClearScan, StartLane, ThreadHook};
 use super::unavailable;
 use crate::codex_thread_credential::SessionCredentialStore;
 use crate::codex_thread_hosts::{ThreadHost, ThreadHosts};
@@ -180,6 +181,7 @@ struct WorkerHook<'a> {
     hook_type: String,
     external_id: String,
     peer: &'a VerifiedSocketPeer,
+    scan: &'a ClearScan,
 }
 
 /// Decides a shared worker's hook for its thread (session_claimant.py:411-516). The host is the
@@ -285,6 +287,7 @@ async fn worker_seat(
         kind,
         host_pid,
         clear,
+        scan: hook.scan,
     };
     Some(lane?.thread_seat(rows, hook).await)
 }
@@ -297,6 +300,7 @@ pub(super) async fn claim(
     rows: &HookRows<'_>,
     lane: Option<&StartLane>,
     caller: &HookCaller<'_>,
+    scan: &ClearScan,
     envelope: &mut Envelope,
 ) -> Result<(Option<ProvenClaim>, Option<ThreadSeat>), AdapterExecutionError> {
     // A node's process ids mean nothing on the hub.
@@ -327,6 +331,7 @@ pub(super) async fn claim(
             hook_type,
             external_id,
             peer,
+            scan,
         };
         return claim_for_worker(pool, rows, lane, hook, &mut envelope.input_data).await;
     }
@@ -401,6 +406,50 @@ impl ProvenClaim {
         Uuid::parse_str(&self.machine) == Ok(row.machine_id)
             && self.source == row.source
             && self.external_id == row.external_id
+    }
+
+    /// Snapshot an existing launch binding before SessionStart can materialize a row.
+    pub(super) async fn launch_run(
+        &self,
+        pool: &Pool,
+        rows: &HookRows<'_>,
+        hub: Uuid,
+    ) -> Option<super::replay_evidence::AdmittedLaunchRun> {
+        let cli = self.owner()?;
+        if Uuid::parse_str(&self.machine) != Ok(hub)
+            || !is_session_start_hook(&self.source, &self.hook_type)
+        {
+            return None;
+        }
+        let owner = HookCliClaimStore::new(pool)
+            .live_terminal(StartupKey {
+                machine_id: &self.machine,
+                source: SessionSource::from_wire(&self.source)?,
+                external_id: &self.external_id,
+            })
+            .await
+            .ok()??;
+        if !same_process(
+            StartupPin {
+                cli_pid: cli.cli_pid(),
+                cli_create_time: cli.create_time(),
+            },
+            owner.owner_pid?,
+            owner.owner_create_time.as_ref(),
+        ) {
+            return None;
+        }
+        let row = rows.get(owner.session_id.parse().ok()?).await.ok()??;
+        if !self.matches_row(&row) {
+            return None;
+        }
+        Some(super::replay_evidence::AdmittedLaunchRun {
+            run: row.agent_run_id?,
+            session: row.id,
+            machine: row.machine_id,
+            project: row.project_id,
+            source: row.source,
+        })
     }
 
     /// The CLI proven to own the hook's session. A shared worker's claim proves no CLI.

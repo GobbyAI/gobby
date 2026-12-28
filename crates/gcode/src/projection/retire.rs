@@ -89,7 +89,7 @@ pub(crate) fn retire_unreferenced_path_versions(
     retire_path(graph, conn, project, path, None)
 }
 
-fn retire_path(
+pub(super) fn retire_path(
     graph: &mut CodeGraph<'_>,
     conn: &mut impl GenericClient,
     project: &str,
@@ -110,28 +110,11 @@ fn retire_path(
         &referenced_hashes(conn, &project_param, path)?,
     );
     for hash in &plan.retired_hashes {
-        if let Some(lease) = lease {
-            let mut tx = conn.transaction()?;
-            // The leased caller uses a top-level client. Set the isolation explicitly
-            // so the epoch read sees a fresh snapshot after acquiring the fence.
-            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
-            lease.guard(&mut tx)?;
-            reset_retired_version(&mut tx, &project_param, path, hash)?;
-            lease.check()?;
-            tx.commit()?;
-            lease.check()?;
-            graph.delete_content_version(path, hash)?;
-        } else {
-            retire_version(graph, conn, &project_param, path, hash)?;
-        }
+        retire_version(graph, conn, &project_param, path, hash, lease)?;
     }
     if plan.delete_file_node {
         if let Some(lease) = lease {
-            let mut tx = conn.transaction()?;
-            tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
-            lease.guard(&mut tx)?;
-            tx.rollback()?;
-            lease.check()?;
+            admit_retirement(conn, lease)?;
         }
         graph.delete_bare_file_node(path)?;
     }
@@ -150,9 +133,30 @@ pub(crate) fn retire_version(
     project: &uuid::Uuid,
     path: &str,
     hash: &str,
+    lease: Option<&db::IndexLease>,
 ) -> anyhow::Result<()> {
-    reset_retired_version(conn, project, path, hash)?;
+    if let Some(lease) = lease {
+        let mut tx = conn.transaction()?;
+        // The leased caller uses a top-level client. Set the isolation explicitly
+        // so the epoch read sees a fresh snapshot after acquiring the fence.
+        tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
+        lease.guard(&mut tx)?;
+        reset_retired_version(&mut tx, project, path, hash)?;
+        lease.check()?;
+        tx.commit()?;
+        admit_retirement(conn, lease)?;
+    } else {
+        reset_retired_version(conn, project, path, hash)?;
+    }
     graph.delete_content_version(path, hash)
+}
+
+fn admit_retirement(conn: &mut impl GenericClient, lease: &db::IndexLease) -> anyhow::Result<()> {
+    let mut tx = conn.transaction()?;
+    tx.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")?;
+    lease.guard(&mut tx)?;
+    tx.rollback()?;
+    lease.check()
 }
 
 fn reset_retired_version(

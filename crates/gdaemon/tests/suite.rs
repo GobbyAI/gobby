@@ -15,6 +15,7 @@ mod admin_lifecycle;
 mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod agent_workspaces_routed;
+mod chat_launch;
 mod fixture_database;
 mod hook_session_end_termination;
 
@@ -105,11 +106,18 @@ mod attachment_owner_relay;
 #[path = "auth_family.rs"]
 mod auth_family;
 
+#[path = "bootstrap_mode.rs"]
+mod bootstrap_mode;
+
 #[path = "callers_replay.rs"]
 mod callers_replay;
 
 #[path = "chat_history.rs"]
 mod chat_history;
+
+#[cfg(unix)]
+#[path = "chat_host_claude.rs"]
+mod chat_host_claude;
 
 #[cfg(unix)]
 #[path = "child_watchdog.rs"]
@@ -335,6 +343,9 @@ mod mcp_completion;
 #[cfg(unix)]
 mod mcp_confined_lists;
 
+#[cfg(unix)]
+mod mcp_coordination_wait;
+
 #[path = "mcp_discovery.rs"]
 #[cfg(unix)]
 mod mcp_discovery;
@@ -381,8 +392,14 @@ mod mcp_mount;
 #[path = "mcp_policy_bind.rs"]
 mod mcp_policy_bind;
 
+mod mcp_bridge_routes;
+
 #[path = "mcp_preflight.rs"]
 mod mcp_preflight;
+
+#[cfg(unix)]
+#[path = "mcp_pipeline_tools.rs"]
+mod mcp_pipeline_tools;
 
 #[cfg(unix)]
 #[path = "mcp_proxy_compat.rs"]
@@ -390,6 +407,9 @@ mod mcp_proxy_compat;
 
 #[path = "mcp_registry_hook.rs"]
 mod mcp_registry_hook;
+#[path = "mcp_registry_management.rs"]
+mod mcp_registry_management;
+mod mcp_spawn_preview;
 
 #[path = "mcp_resolve.rs"]
 mod mcp_resolve;
@@ -486,11 +506,48 @@ mod obs_family;
 #[path = "obs_observations.rs"]
 mod obs_observations;
 
+#[path = "obs_feedback.rs"]
+mod obs_feedback;
+#[path = "obs_feedback_routes.rs"]
+mod obs_feedback_routes;
+#[path = "obs_feedback_tools.rs"]
+mod obs_feedback_tools;
+
 #[path = "obs_periodic.rs"]
 mod obs_periodic;
 
 #[path = "obs_status.rs"]
 mod obs_status;
+
+#[path = "oneshot_admission.rs"]
+mod oneshot_admission;
+
+#[path = "oneshot_contract.rs"]
+mod oneshot_contract;
+
+#[path = "oneshot_datastores.rs"]
+mod oneshot_datastores;
+
+#[path = "oneshot_handoff_guard.rs"]
+mod oneshot_handoff_guard;
+
+#[path = "oneshot_hub_backup.rs"]
+mod oneshot_hub_backup;
+
+#[path = "oneshot_pack.rs"]
+mod oneshot_pack;
+
+#[path = "oneshot_postgres_admin.rs"]
+mod oneshot_postgres_admin;
+
+#[path = "oneshot_postgres_backup.rs"]
+mod oneshot_postgres_backup;
+
+#[path = "oneshot_start_proof.rs"]
+mod oneshot_start_proof;
+
+#[path = "oneshot_status_read.rs"]
+mod oneshot_status_read;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
@@ -523,6 +580,8 @@ mod project_purge_serve;
 #[path = "projects_browser_admission.rs"]
 mod projects_browser_admission;
 
+#[cfg(unix)]
+mod plans_registry_mcp;
 #[cfg(unix)]
 #[path = "projects_mcp.rs"]
 mod projects_mcp;
@@ -642,6 +701,7 @@ mod ui_lifecycle;
 
 mod voice_cutover;
 mod voice_registration;
+mod voice_speech;
 
 #[cfg(unix)]
 mod voice_vocab;

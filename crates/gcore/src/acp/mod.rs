@@ -47,6 +47,14 @@ pub struct PreToolRequest {
     pub tool_name: String,
     pub tool_input: Value,
     pub tool_use_id: Option<String>,
+    pub permission: Option<PermissionRequest>,
+}
+
+/// Original wire data for an ACP permission request scoped to a prompt.
+pub struct PermissionRequest {
+    pub tool_call: Value,
+    pub provider_session_id: String,
+    pub prompt_session_id: String,
 }
 
 pub enum PreToolDecision {
@@ -133,6 +141,7 @@ pub mod claude;
 pub mod codex;
 
 mod client;
+pub use client::StartFailure;
 mod content;
 #[cfg(test)]
 mod contracts;
@@ -148,12 +157,13 @@ mod transport;
 
 pub use content::{normalize_acp_tool_name, normalize_available_commands};
 pub use launch::supervisor_main;
-pub use protocol::AcpPrompt;
+pub use protocol::{AcpPrompt, prompt_idle_timeout};
 pub use session::extract_session_infos;
 
 /// A started ACP provider connection.
 pub struct AcpClient {
     conn: Arc<protocol::Connection>,
+    scoped_cancel: Option<tokio::sync::watch::Sender<bool>>,
     #[cfg(any(unix, windows))]
     process: crate::child::OwnedChild,
     sandbox_cleanup: launch::SandboxCleanup,

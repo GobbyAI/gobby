@@ -95,6 +95,30 @@ impl ProjectWriteFence {
         self.shared(Scope::Global, work).await
     }
 
+    /// Run a top-level derived writer on the session holding its project admission.
+    /// The callback owns transaction sequencing and must finish before admission is released.
+    pub async fn writer_on_session<T>(
+        &self,
+        project_id: Option<Uuid>,
+        work: impl AsyncFnOnce(&mut DedicatedSession) -> T,
+    ) -> Result<T, ProjectFenceError> {
+        let parent = ADMISSION.try_with(Arc::clone).ok();
+        if self.owned_admissions(&parent).next().is_some() {
+            return Err(ProjectFenceError::Busy);
+        }
+        let scope = project_id.map_or(Scope::Global, Scope::Project);
+        let mut session = self.session().await?;
+        Self::lock_shared(&session, &shared_key(scope)).await?;
+        Self::require_live_project(&session, scope).await?;
+        let admission = self.admission(scope, None, parent);
+        let result = ADMISSION
+            .scope(admission, work(&mut session.connection))
+            .await;
+        self.release(&session, "SELECT pg_advisory_unlock_all()", &[])
+            .await;
+        Ok(result)
+    }
+
     /// Drain global and target-project writers, then keep both gates until work completes.
     pub async fn exclusive<T>(
         &self,
@@ -108,7 +132,7 @@ impl ProjectWriteFence {
         }
         let started = tokio::time::Instant::now();
         let session = tokio::time::timeout(timeout, async {
-            let session = self.session().await?;
+            let session = Arc::new(self.session().await?);
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(ProjectFenceError::DrainTimeout(project_id));
@@ -254,36 +278,15 @@ impl ProjectWriteFence {
             existing = admission.session.as_ref();
         }
 
-        let key = match scope {
-            Scope::Project(project_id) => project_key(project_id),
-            Scope::Global | Scope::Exclusive => GLOBAL_KEY.to_owned(),
-        };
+        let key = shared_key(scope);
         let nested = existing.is_some();
         let session = match existing {
             Some(session) => Arc::clone(session),
-            None => self.session().await?,
+            None => Arc::new(self.session().await?),
         };
-        let granted: bool = session
-            .connection
-            .query(
-                "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))",
-                &[&key],
-            )
-            .await?[0]
-            .try_get(0)?;
-        if !granted {
-            return Err(ProjectFenceError::Busy);
-        }
+        Self::lock_shared(&session, &key).await?;
         let result = async {
-            if let Scope::Project(project_id) = scope {
-                let live: bool = session.connection.query(
-                    "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL)",
-                    &[&project_id],
-                ).await?[0].try_get(0)?;
-                if !live {
-                    return Err(ProjectFenceError::MissingProject(project_id));
-                }
-            }
+            Self::require_live_project(&session, scope).await?;
             if nested {
                 let admission = self.admission(scope, Some(Arc::clone(&session)), parent);
                 Ok(ADMISSION.scope(admission, work).await)
@@ -305,6 +308,41 @@ impl ProjectWriteFence {
         result
     }
 
+    async fn lock_shared(session: &FenceSession, key: &str) -> Result<(), ProjectFenceError> {
+        let granted: bool = session
+            .connection
+            .query(
+                "SELECT pg_try_advisory_lock_shared(hashtextextended($1, 0))",
+                &[&key],
+            )
+            .await?[0]
+            .try_get(0)?;
+        if !granted {
+            return Err(ProjectFenceError::Busy);
+        }
+        Ok(())
+    }
+
+    async fn require_live_project(
+        session: &FenceSession,
+        scope: Scope,
+    ) -> Result<(), ProjectFenceError> {
+        if let Scope::Project(project_id) = scope {
+            let live: bool = session
+                .connection
+                .query(
+                    "SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND deleted_at IS NULL)",
+                    &[&project_id],
+                )
+                .await?[0]
+                .try_get(0)?;
+            if !live {
+                return Err(ProjectFenceError::MissingProject(project_id));
+            }
+        }
+        Ok(())
+    }
+
     fn owned_admissions<'a>(
         &'a self,
         parent: &'a Option<Arc<Admission>>,
@@ -313,12 +351,12 @@ impl ProjectWriteFence {
             .filter(|admission| Arc::ptr_eq(&admission.pool, &self.pool))
     }
 
-    async fn session(&self) -> Result<Arc<FenceSession>, PoolError> {
+    async fn session(&self) -> Result<FenceSession, PoolError> {
         let (connection, slot) = self.pool.project_fence_session().await?;
-        Ok(Arc::new(FenceSession {
+        Ok(FenceSession {
             connection,
             _slot: slot,
-        }))
+        })
     }
 
     fn admission(
@@ -371,4 +409,11 @@ impl ProjectWriteFence {
 
 fn project_key(project_id: Uuid) -> String {
     format!("{PROJECT_PREFIX}{project_id}")
+}
+
+fn shared_key(scope: Scope) -> String {
+    match scope {
+        Scope::Project(project_id) => project_key(project_id),
+        Scope::Global | Scope::Exclusive => GLOBAL_KEY.to_owned(),
+    }
 }

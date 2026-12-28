@@ -146,6 +146,8 @@ fn apply_rule_fields(response: &mut HookResponse, rule: HookResponse) {
         response.modified_input = rule.modified_input;
         response.auto_approve = rule.auto_approve;
     }
+    // Only the rule pass may set this, so a handler's own value never stands.
+    response.plan_write = rule.plan_write;
     if rule.permission_decision.is_some() {
         response.permission_decision = rule.permission_decision;
     }

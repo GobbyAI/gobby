@@ -228,10 +228,13 @@ pub fn process_cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
+/// Lists the session that `child_pid` leads. Empty when it leads none: a child
+/// that has not called `setsid` yet is still in this process's session.
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
-    let Some(session_id) = process_session_id(child_pid) else {
+    let session_id = child_pid as i32;
+    if child_pid == 0 || process_session_id(child_pid) != Some(session_id) {
         return Vec::new();
-    };
+    }
 
     let mut pids = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {

@@ -95,7 +95,7 @@ pub(crate) async fn serve(state: &AdminState, parts: &Parts, reach: Reach) -> Re
     }
     let started = std::time::Instant::now();
     let deadline = Instant::now() + BUDGET;
-    let hook = hook_runtime::read(state.ctx.home());
+    let hook = hook_runtime::snapshot(&state.ctx);
     let internal = state.ctx.extension::<Arc<dyn InternalCall>>();
     let (python, hub) = join(
         python_reply(internal.as_deref().map(|call| &**call), parts, deadline),

@@ -19,6 +19,7 @@ pub mod admission;
 pub mod bindings;
 pub mod blockers;
 pub mod bodies;
+mod checked;
 pub mod handlers;
 pub mod handoff_guard;
 pub mod native_activation;
@@ -26,23 +27,25 @@ pub mod ports;
 
 pub const RESTART_PATH: &str = "/api/admin/restart";
 pub const SHUTDOWN_PATH: &str = "/api/admin/shutdown";
+const CHECKED_SHUTDOWN_PATH: &str = "/api/admin/shutdown/checked";
 pub const LEASE_HANDOFF_PATH: &str = "/api/admin/lease/handoff";
 
-const fn row(path: &'static str) -> RouteClaim {
+const fn row(path: &'static str, gate: Gate) -> RouteClaim {
     RouteClaim {
         method: Some(Method::POST),
         path: PathMatch::Exact(path),
-        gate: Gate::AfterRefusal,
+        gate,
         credential: Credential::AfterAuthenticate,
         peer: PeerRule::Any,
         kind: Kind::Any,
     }
 }
 
-pub static ADMIN_LIFECYCLE_CLAIMS: [RouteClaim; 3] = [
-    row(LEASE_HANDOFF_PATH),
-    row(RESTART_PATH),
-    row(SHUTDOWN_PATH),
+pub static ADMIN_LIFECYCLE_CLAIMS: [RouteClaim; 4] = [
+    row(LEASE_HANDOFF_PATH, Gate::AfterRefusal),
+    row(RESTART_PATH, Gate::AfterRefusal),
+    row(SHUTDOWN_PATH, Gate::AfterRefusal),
+    row(CHECKED_SHUTDOWN_PATH, Gate::BeforeRefusal),
 ];
 
 pub struct AdminLifecycleFamily;
@@ -83,6 +86,12 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
+            if parts.uri.path() == CHECKED_SHUTDOWN_PATH {
+                return Err(match checked::shutdown(state, &parts).await {
+                    Ok(body) => bodies::response(StatusCode::OK, body),
+                    Err(response) => *response,
+                });
+            }
             // The signed verifier's shape check reads only the request head, so a malformed
             // signed set is refused as signed ahead of every availability answer.
             admission::refuse_malformed_signed(&parts).map_err(|refusal| *refusal)?;
@@ -118,7 +127,9 @@ impl RouteFamily<FrontDoorState> for AdminLifecycleFamily {
                 .map_err(|refusal| *refusal)?;
             let result = match parts.uri.path() {
                 RESTART_PATH => handlers::restart(state, &ports, &parts, &caller, admitted).await,
-                SHUTDOWN_PATH => handlers::shutdown(state, &ports, &parts, &caller, admitted).await,
+                SHUTDOWN_PATH => {
+                    handlers::shutdown(state, &ports, &parts, &caller, admitted, None).await
+                }
                 LEASE_HANDOFF_PATH => handlers::lease_handoff(state, &ports, admitted).await,
                 _ => return Err(bodies::not_implemented()),
             };

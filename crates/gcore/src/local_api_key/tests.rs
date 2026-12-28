@@ -6,14 +6,16 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
 use gobby_test_support::database::{RunDatabase, start_run_database};
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_yaml::{Mapping, Value};
 use uuid::Uuid;
 
-use super::{AdoptionOutcome, adopt_local_api_key, publish_bootstrap_locked};
+use super::{
+    AdoptionOutcome, adopt_local_api_key, publish_bootstrap_expecting, publish_bootstrap_locked,
+};
 use crate::api_key_format::parse;
 use crate::bootstrap::{parse_files_home_view, parse_hub_database_bootstrap};
-use crate::durable_file::exclusive_file_lock;
+use crate::durable_file::{FileLock, exclusive_file_lock};
 use crate::postgres::connect_readwrite_without_grant;
 use crate::schema::SchemaRunner;
 use crate::test_log::Captured;
@@ -48,14 +50,7 @@ struct Fixture {
 }
 
 fn fixture() -> Option<Fixture> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return None;
-        }
-        Err(error) => panic!("{error}"),
-    };
+    let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = start_run_database(&guard).expect("start a run database");
@@ -336,6 +331,125 @@ fn credential_state_change_is_refused_with_pythons_text() {
         Some(original),
         "the file is unchanged"
     );
+}
+
+#[test]
+fn a_publication_needs_the_expected_credentials() {
+    let home = tempfile::tempdir().expect("home");
+    let path = home.path().join("bootstrap.yaml");
+    let files_home = home.path().join("files");
+    let mut first = Mapping::new();
+    set(&mut first, "database_url", text(FIXTURE_DATABASE_URL));
+    set(&mut first, "hub_backend", text("postgres"));
+    set(
+        &mut first,
+        "files_home",
+        text(files_home.to_str().expect("a UTF-8 path")),
+    );
+    let write = |mapping: &Mapping| {
+        let yaml = serde_yaml::to_string(mapping).expect("YAML");
+        fs::write(&path, &yaml).expect("bootstrap");
+        yaml.into_bytes()
+    };
+    let lock = exclusive_file_lock(&path).expect("lock");
+    let mut next = first.clone();
+    set(&mut next, "database_url", text(OTHER_DATABASE_URL));
+
+    // The expected credentials are on disk: the new ones replace them, private to the owner.
+    write(&first);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("mode");
+    publish_bootstrap_expecting(&lock, &path, &next, &first).expect("a publication");
+    let written: Mapping =
+        serde_yaml::from_slice(&fs::read(&path).expect("bootstrap")).expect("YAML");
+    assert_eq!(
+        string_at(&written, "database_url"),
+        Some(OTHER_DATABASE_URL)
+    );
+    let mode = fs::metadata(&path).expect("bootstrap").permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // Another writer changed the URL, or began a rotation, after the caller's first read.
+    let mut moved = first.clone();
+    set(
+        &mut moved,
+        "database_url",
+        text("postgresql://fixture@127.0.0.1:60892/moved"),
+    );
+    let mut rotating = first.clone();
+    set(
+        &mut rotating,
+        "credential_rotation",
+        rotation(&[
+            ("role", "fixture"),
+            ("pending_password", PENDING_PASSWORD),
+            ("previous_password", PREVIOUS_PASSWORD),
+        ]),
+    );
+    for changed in [moved, rotating] {
+        let original = write(&changed);
+        let refused = publish_bootstrap_expecting(&lock, &path, &next, &first);
+        assert_eq!(
+            refused.map_err(|error| error.to_string()),
+            Err(CREDENTIAL_STATE_CHANGED.to_owned())
+        );
+        assert_eq!(fs::read(&path).expect("bootstrap"), original);
+    }
+
+    // A file that is gone holds no expected credentials.
+    fs::remove_file(&path).expect("remove");
+    let refused = publish_bootstrap_expecting(&lock, &path, &next, &first);
+    assert_eq!(
+        refused.map_err(|error| error.to_string()),
+        Err(CREDENTIAL_STATE_CHANGED.to_owned())
+    );
+    assert!(!path.exists(), "a refusal made the file");
+}
+
+#[test]
+fn a_publication_needs_its_own_lock_and_a_regular_file() {
+    let home = tempfile::tempdir().expect("home");
+    let path = home.path().join("bootstrap.yaml");
+    let mut mapping = Mapping::new();
+    set(&mut mapping, "database_url", text(FIXTURE_DATABASE_URL));
+    set(&mut mapping, "hub_backend", text("postgres"));
+    let files_home = home.path().join("files");
+    set(
+        &mut mapping,
+        "files_home",
+        text(files_home.to_str().expect("a UTF-8 path")),
+    );
+    let publish = |lock: &FileLock| {
+        publish_bootstrap_expecting(lock, &path, &mapping, &mapping)
+            .map_err(|error| error.to_string())
+    };
+
+    // The file is no YAML, so an answer about its text would show that it was read.
+    fs::write(&path, "[").expect("bootstrap");
+    let other = exclusive_file_lock(&home.path().join("other.yaml")).expect("lock");
+    let unnamed = FileLock::from_locked(fs::File::open(&path).expect("bootstrap"));
+    for lock in [other, unnamed] {
+        assert_eq!(
+            publish(&lock),
+            Err("the lock is not the lock of this bootstrap.yaml".to_owned())
+        );
+        assert_eq!(fs::read(&path).expect("bootstrap"), b"[");
+    }
+
+    let lock = exclusive_file_lock(&path).expect("lock");
+    let irregular = Err("bootstrap.yaml must be a regular file".to_owned());
+    fs::remove_file(&path).expect("remove");
+    let target = home.path().join("target.yaml");
+    let original = serde_yaml::to_string(&mapping).expect("YAML");
+    fs::write(&target, &original).expect("target");
+    std::os::unix::fs::symlink(&target, &path).expect("symlink");
+    assert_eq!(publish(&lock), irregular);
+    assert_eq!(fs::read_link(&path).expect("the link"), target);
+    assert_eq!(fs::read_to_string(&target).expect("target"), original);
+
+    fs::remove_file(&path).expect("remove");
+    fs::create_dir(&path).expect("directory");
+    assert_eq!(publish(&lock), irregular);
+    assert!(path.is_dir());
 }
 
 #[test]

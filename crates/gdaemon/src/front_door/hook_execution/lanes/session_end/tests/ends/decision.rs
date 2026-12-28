@@ -33,6 +33,7 @@ async fn decide_in(
         .end_services()
         .decision(owner, uuid(RUN), turns)
         .await
+        .map_err(|error| error.handler())
 }
 
 async fn settle(fixture: &Fixture, turns: Option<u32>) -> anyhow::Result<EndDecision> {
@@ -80,7 +81,7 @@ async fn seed_activity(fixture: &Fixture) -> anyhow::Result<()> {
         .await
 }
 
-async fn seed_step(fixture: &Fixture, snapshot: &str) -> anyhow::Result<()> {
+pub(super) async fn seed_step(fixture: &Fixture, snapshot: &str) -> anyhow::Result<()> {
     fixture
         .sql(&format!(
             "INSERT INTO agent_step_instances

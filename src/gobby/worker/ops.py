@@ -111,7 +111,7 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
     DomainOp(
         name="composer.record_submit",
         func="gobby.worker.composer_ops:record_submit",
-        params=_TERMINAL_IDENTITY,
+        params={**_TERMINAL_IDENTITY, "submitted_at": Optional(IsoDatetime())},
     ),
     DomainOp(
         name="composer.record_queued_submit",
@@ -530,6 +530,19 @@ _REGISTRATIONS: tuple[DomainOp, ...] = (
         name="terminal_spawns_in_doubt",
         func="gobby.worker.terminal_ops:terminal_spawns_in_doubt",
         params={"terminal_ids": StrArray()},
+    ),
+    DomainOp(
+        name="terminal_focus_changed",
+        func="gobby.worker.terminal_ops:terminal_focus_changed",
+        params={
+            "kind": Literal(("refill_pending", "snapshot", "change")),
+            "epoch": Str(),
+            "generation": Int(),
+            "sequence": Int(),
+            "focused_terminals": Optional(StrArray()),
+            "terminal_id": Optional(Str()),
+            "focused": Optional(Bool()),
+        },
     ),
     DomainOp(
         name="terminal_operator_write",

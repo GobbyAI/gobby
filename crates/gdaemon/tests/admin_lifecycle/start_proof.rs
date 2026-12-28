@@ -141,6 +141,12 @@ impl Start {
     }
 }
 
+macro_rules! assert_refuses {
+    ($start:expr, $message:expr $(,)?) => {{
+        $start.refuses($message).await;
+    }};
+}
+
 #[tokio::test]
 async fn sound_start_is_proven_then_restarts() {
     let start = Start::new();
@@ -159,12 +165,11 @@ async fn node_bootstrap_refuses_before_any_probe() {
     let start = Start::new();
     start.member("gcode", DRIFTED);
     start.bootstrap("datastore_mode: remote\nhub_daemon_url: http://hub.example.test:60887\n");
-    start
-        .refuses(
-            "datastore_mode: remote is a node; a node runs no Python daemon and never takes the \
-             hub lease. See docs/guides/shared-stack.md (Client setup).",
-        )
-        .await;
+    assert_refuses!(
+        start,
+        "datastore_mode: remote is a node; a node runs no Python daemon and never takes the \
+         hub lease. See docs/guides/shared-stack.md (Client setup).",
+    );
 }
 
 #[tokio::test]
@@ -190,42 +195,44 @@ async fn mixed_installed_set_refuses() {
 async fn invalid_build_root_refuses_with_python_message() {
     let mut start = Start::new();
     start.config.build_root = Ok(Some("relative/builds".into()));
-    start
-        .refuses(
-            "agent_build.build_root is invalid: agent build root must be absolute: \
+    assert_refuses!(
+        start,
+        "agent_build.build_root is invalid: agent build root must be absolute: \
              relative/builds",
-        )
-        .await;
+    );
 }
 
 #[tokio::test]
 async fn build_root_read_error_refuses() {
     let mut start = Start::new();
     start.config.build_root = Err("no config service".into());
-    start
-        .refuses("agent_build.build_root is invalid: no config service")
-        .await;
+    assert_refuses!(
+        start,
+        "agent_build.build_root is invalid: no config service"
+    );
 }
 
 #[tokio::test]
 async fn sandbox_flag_read_error_refuses() {
     let mut start = Start::new();
     start.config.sandbox = Err("no config service".into());
-    start
-        .refuses("Managed SRT sandbox preflight failed: no config service")
-        .await;
+    assert_refuses!(
+        start,
+        "Managed SRT sandbox preflight failed: no config service"
+    );
 }
 
 #[tokio::test]
 async fn srt_verify_failure_with_sandbox_on_refuses() {
     let mut start = Start::new();
     start.config.sandbox = Ok(true);
-    start
-        .refuses(&format!(
+    assert_refuses!(
+        start,
+        &format!(
             "Managed SRT sandbox preflight failed: managed SRT {SRT_VERSION} is missing or \
              invalid; rerun `gobby install`"
-        ))
-        .await;
+        ),
+    );
 }
 
 /// The fields of Python's `SRT_RELEASE` pin, read from the source that declares it. A value is
@@ -280,6 +287,7 @@ async fn drifted_runner_refuses_with_sandbox_preflight_wrapper() {
              `gobby install srt`",
         )
         .await;
+    assert_eq!(fs::read(root.join("runner.mjs")).unwrap(), b"// drifted\n");
 }
 
 #[tokio::test]
@@ -301,9 +309,10 @@ async fn bootstrap_without_a_hub_url_refuses() {
 async fn missing_gdaemon_refuses() {
     let start = Start::new();
     fs::remove_file(start.bin().join("gdaemon")).unwrap();
-    start
-        .refuses("gdaemon is required to schema plan; run `gobby install` to install it")
-        .await;
+    assert_refuses!(
+        start,
+        "gdaemon is required to schema plan; run `gobby install` to install it",
+    );
 }
 
 #[tokio::test]
@@ -360,10 +369,11 @@ async fn proof_past_bound_refuses() {
     // The plan child is killed with the proof.
     let pid: i32 = start.read("pid").trim().parse().expect("the plan's pid");
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reap_checks = tokio::time::interval(Duration::from_millis(20));
     // SAFETY: signal 0 only asks whether the process exists.
     while unsafe { libc::kill(pid, 0) } == 0 {
         assert!(Instant::now() < deadline, "the plan outlived the proof");
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        reap_checks.tick().await;
     }
 }
 

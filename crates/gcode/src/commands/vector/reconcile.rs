@@ -458,8 +458,11 @@ pub(crate) fn apply_with_persist(
 
     let versions = db::id_params(&planned_versions_reset)?;
     let mut writer = db::connect_readwrite(&ctx.database_url)?;
-    let mut tx = writer.transaction()?;
+    let mut tx = ctx.index_transaction(&mut writer)?;
     let reset = reset_synced_versions(&mut tx, versions)?;
+    if let Some(lease) = &ctx.index_lease {
+        lease.check()?;
+    }
     if let Err(error) = tx.commit() {
         return Err(unconfirmed(
             receipt_path,
@@ -471,6 +474,7 @@ pub(crate) fn apply_with_persist(
     persist(&progress).map_err(|error| unconfirmed(receipt_path, &progress, error))?;
 
     for batch in orphan_ids.chunks(DELETE_BATCH_SIZE) {
+        ctx.admit_index_effect()?;
         if let Err(error) = code_symbols::delete_symbol_vectors(qdrant, &ctx.project_id, batch) {
             return Err(anyhow::Error::from(error).context(format!(
                 "Qdrant delete failed; receipt {} is partial",
@@ -582,7 +586,7 @@ pub(crate) fn reset_synced_missing_versions(
     let report = inventory_in_scope(ctx, scope)?;
     let versions = db::id_params(&synced_missing_ids(&report.missing))?;
     let mut writer = db::connect_readwrite(&ctx.database_url)?;
-    reset_synced_versions(&mut writer, versions)
+    ctx.write_index(&mut writer, |tx| reset_synced_versions(tx, versions))
 }
 
 /// Clears `vectors_synced` on each named version that is still synced. The reconcile

@@ -1,7 +1,10 @@
 use super::*;
+use gobby_agents::effects::LocalRemovalSurface;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::agent_effects::AgentEffects;
 
-struct FailingCloneEffects;
+#[derive(Default)]
+struct FailingCloneEffects(std::sync::OnceLock<AgentEffects>);
 
 impl MachineEffects for FailingCloneEffects {
     fn workspace_merge(
@@ -42,6 +45,16 @@ impl MachineEffects for FailingCloneEffects {
     ) -> BoxFut<'_, LocalRemoveOutcome> {
         Box::pin(async move {
             assert_eq!(request.mode, WorkspaceMode::Clone);
+            if request.surface == LocalRemovalSurface::Recovery {
+                return self
+                    .0
+                    .get()
+                    .expect("recovery effects")
+                    .local_workspace_remove(request)
+                    .await;
+            }
+            std::fs::remove_file(request.path.join("already-removed"))
+                .expect("partial clone removal");
             LocalRemoveOutcome::Incomplete {
                 error: "fixture removal error".into(),
                 error_code: "clone_removal_incomplete".into(),
@@ -52,17 +65,38 @@ impl MachineEffects for FailingCloneEffects {
 }
 
 #[tokio::test]
-async fn clone_file_removal_failure_restores_status_and_python_body() -> Result<()> {
-    let fixture =
-        Fixture::open_with_effects(Kind::Clone, Some(Arc::new(FailingCloneEffects))).await?;
-    let prior = fixture.row_status().await?;
-    assert!(prior.is_some());
+async fn clone_file_removal_failure_retains_reservation_and_python_body() -> Result<()> {
+    let effects = Arc::new(FailingCloneEffects::default());
+    let fixture = Fixture::open_with_effects(Kind::Clone, Some(effects.clone())).await?;
+    assert!(
+        effects
+            .0
+            .set(AgentEffects::new(
+                fixture.context.home().into(),
+                None,
+                fixture.pool.clone(),
+            ))
+            .is_ok()
+    );
+    let partially_removed = fixture.checkout.join("already-removed");
+    std::fs::write(&partially_removed, "fixture")?;
     let reply = fixture.mcp_delete(&json!({"clone_id": fixture.id})).await;
     assert_eq!(
         reply,
         json!({"success":false,"error":"Failed to delete clone files: fixture removal error"})
     );
-    assert_eq!(fixture.row_status().await?, prior);
+    assert_eq!(fixture.row_status().await?.as_deref(), Some("deleting"));
+    let receipt = fixture
+        .context
+        .home()
+        .join("state/checkout-removal")
+        .join(format!("{}.json", fixture.id));
+    assert!(receipt.is_file());
+    assert!(!partially_removed.exists());
     assert!(fixture.checkout.join("tracked.txt").is_file());
+    let recovery = gobby_agents::recovery::recover_deleting(&fixture.context).await;
+    assert_eq!(recovery.completed, 1);
+    fixture.assert_deleted().await?;
+    assert!(!receipt.exists());
     Ok(())
 }

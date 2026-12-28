@@ -88,6 +88,9 @@ pub(super) async fn resize(request: Request<'_>) -> Result<(), WsHandlerError> {
         return stale(&request).await;
     };
     let _terminal = lease.registry().lock(token.terminal_id).await;
+    if lease.effects().authority_lost() {
+        return attachment_error(&request, "runtime_unavailable").await;
+    }
     let (rows, cols) = size(request.data);
     if dimensions(rows, cols).is_err() {
         return attachment_error(&request, "invalid_dimensions").await;
@@ -97,11 +100,17 @@ pub(super) async fn resize(request: Request<'_>) -> Result<(), WsHandlerError> {
         Err(Error::StaleAttachment) => return stale(&request).await,
         Err(_) => return Err(WsHandlerError),
     };
+    // The registry can make this wait, so the loss is checked again before the first frame.
+    if lease.effects().authority_lost() {
+        return attachment_error(&request, "runtime_unavailable").await;
+    }
     set_viewport(lease, request.connection.id, token, requester, rows, cols)
         .await
         .map_err(|_| WsHandlerError)?;
     if sizing.applied {
-        apply(lease, token.terminal_id, &sizing).await;
+        if let Err(code) = apply(lease, token.terminal_id, &sizing).await {
+            return attachment_error(&request, code).await;
+        }
     } else {
         let _ = request
             .reply(&json!({
@@ -115,22 +124,33 @@ pub(super) async fn resize(request: Request<'_>) -> Result<(), WsHandlerError> {
     Ok(())
 }
 
-async fn apply(lease: &TerminalLease, terminal: Uuid, sizing: &Sizing) {
+/// Resizes the host and records its size. The error is the reply code of a resize the lost
+/// lease refused, or of a resized host whose new size was not recorded.
+async fn apply(lease: &TerminalLease, terminal: Uuid, sizing: &Sizing) -> Result<(), &'static str> {
     let (Some(rows), Some(cols)) = (sizing.rows, sizing.cols) else {
-        return;
+        return Ok(());
     };
     let effects = lease.effects();
     let Ok(Some(row)) = effects.terminal(terminal).await else {
-        return;
+        return Ok(());
     };
     if row.state != State::Live
         || (row.rows, row.cols) == (Some(i32::from(rows)), Some(i32::from(cols)))
     {
-        return;
+        return Ok(());
     }
-    if effects.resize(&row, rows, cols).await.is_ok() {
-        let _ = effects.record_dimensions_for(&row, rows, cols).await;
+    if effects.resize(&row, rows, cols).await.is_err() {
+        return if effects.authority_lost() {
+            Err("runtime_unavailable")
+        } else {
+            Ok(())
+        };
     }
+    effects
+        .record_dimensions_for(&row, rows, cols)
+        .await
+        .map(|_| ())
+        .map_err(|_| "indeterminate_backend")
 }
 
 pub(super) async fn reelected(lease: &TerminalLease, terminal: Uuid, decision: Option<&Sizing>) {
@@ -138,7 +158,8 @@ pub(super) async fn reelected(lease: &TerminalLease, terminal: Uuid, decision: O
         let _terminal = lease.registry().lock(terminal).await;
         let sizing = lease.registry().current_sizing(terminal).await;
         if let Some(sizing) = sizing {
-            apply(lease, terminal, &sizing).await;
+            // No viewer asked for this resize, so nobody waits for its answer.
+            let _ = apply(lease, terminal, &sizing).await;
         }
     }
 }

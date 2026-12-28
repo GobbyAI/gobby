@@ -24,9 +24,14 @@ const SENSITIVE_SEGMENTS: [&str; 9] = [
     "TOKEN",
 ];
 
-/// Database credentials, withheld even from an explicit allowlist (`renderer.py:63`).
-const DATABASE_CREDENTIAL_NAMES: [&str; 3] =
-    ["DATABASE_URL", "GCODE_DATABASE_URL", "GOBBY_POSTGRES_DSN"];
+/// Database credentials, withheld even from an explicit allowlist (`renderer.py:63`, which
+/// lacks `GOBBY_DATABASE_URL`).
+const DATABASE_CREDENTIAL_NAMES: [&str; 4] = [
+    "DATABASE_URL",
+    "GCODE_DATABASE_URL",
+    "GOBBY_POSTGRES_DSN",
+    "GOBBY_DATABASE_URL",
+];
 
 /// Other names withheld by default (`renderer.py:66-73`).
 const SENSITIVE_NAMES: [&str; 4] = [

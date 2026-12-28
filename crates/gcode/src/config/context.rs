@@ -340,13 +340,7 @@ impl Context {
         conn: &mut postgres::Client,
         write: impl FnOnce(&mut postgres::Transaction<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut tx = self.index_transaction(conn)?;
-        let value = write(&mut tx)?;
-        if let Some(lease) = &self.index_lease {
-            lease.check()?;
-        }
-        tx.commit()?;
-        Ok(value)
+        crate::db::write_index(conn, self.index_lease.as_ref(), write)
     }
 
     pub(crate) fn admit_index_effect(&self) -> anyhow::Result<()> {

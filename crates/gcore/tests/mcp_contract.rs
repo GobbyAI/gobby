@@ -460,6 +460,245 @@ fn invalid_descriptors_fail_startup() {
         .is_ok()
     );
 }
+
+// Exposed tools: names that are data ------------------------------------
+
+/// A server whose tools are named by data, beside a compiled tool.
+struct Exposed(Vec<(String, Value)>);
+
+impl ToolFamily for Exposed {
+    fn server(&self) -> ToolServer {
+        let mut tools = vec![list_tool()];
+        for (name, schema) in &self.0 {
+            tools.push(expose(name, schema.clone()).expect("an exposed tool"));
+        }
+        ToolServer::new("fixture-exposed", "Exposed.", tools)
+    }
+}
+
+/// Answers with its caller's session and its arguments.
+fn expose(name: &str, schema: Value) -> Result<ToolDefinition, RegistryError> {
+    ToolDefinition::exposed(
+        name.to_owned(),
+        "Echo a message back.".to_owned(),
+        schema,
+        |ctx: ToolContext, arguments| async move {
+            Ok(json!({"caller": ctx.session_id, "arguments": arguments}))
+        },
+    )
+}
+
+fn exposed_registry(tools: &[(&str, Value)]) -> Result<ToolRegistry, RegistryError> {
+    let tools = tools
+        .iter()
+        .map(|(name, schema)| ((*name).to_owned(), schema.clone()))
+        .collect();
+    ToolRegistry::new(vec![Box::new(Exposed(tools))])
+}
+
+async fn call_exposed(
+    registry: &ToolRegistry,
+    tool: &str,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let context = ToolContext {
+        session_id: Some("fixture-session".into()),
+        ..ToolContext::default()
+    };
+    registry
+        .call("fixture-exposed", tool, context, arguments)
+        .await
+}
+
+#[tokio::test]
+async fn an_exposed_name_is_found_only_as_written() {
+    let object = json!({"type": "object"});
+    // The bound counts characters, not bytes.
+    let longest = format!("pipeline:{}", "é".repeat(128 - "pipeline:".len()));
+    let written = [
+        "pipeline:plain",
+        "pipeline:two words",
+        "pipeline:with/slash",
+        "pipeline:nested:colon",
+        "pipeline: padded ",
+        longest.as_str(),
+    ];
+    let tools: Vec<_> = written.map(|name| (name, object.clone())).into();
+    let registry = exposed_registry(&tools).expect("registry");
+
+    let listed: Vec<_> = registry
+        .tools("fixture-exposed")
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert_eq!(listed[0], "list");
+    assert_eq!(listed[1..], written);
+    for name in written {
+        let reply = call_exposed(&registry, name, json!({"value": 7})).await;
+        assert_eq!(
+            reply.unwrap_or_else(|error| panic!("{name}: {error}")),
+            json!({"caller": "fixture-session", "arguments": {"value": 7}}),
+            "{name}"
+        );
+    }
+    for other in [
+        "pipeline:two",
+        "pipeline:padded",
+        "pipeline:with",
+        "slash",
+        "plain",
+        "PIPELINE:plain",
+    ] {
+        let reply = call_exposed(&registry, other, json!({})).await;
+        assert!(
+            matches!(reply, Err(ToolError::UnknownTool { .. })),
+            "{other}: {reply:?}"
+        );
+    }
+}
+
+#[test]
+fn an_exposed_name_is_prefixed_bounded_and_free_of_control_characters() {
+    let object = json!({"type": "object"});
+    // Python lists a pipeline with an empty name under the bare prefix.
+    for name in ["pipeline:usable", "pipeline:"] {
+        assert!(expose(name, object.clone()).is_ok(), "{name}");
+    }
+    let too_long = format!("pipeline:{}", "x".repeat(129 - "pipeline:".len()));
+    for name in [
+        "",
+        "usable",
+        "Pipeline:usable",
+        " pipeline:usable",
+        "pipeline",
+        "pipeline:line\nbreak",
+        "pipeline:escape\u{1b}",
+        "pipeline:next\u{85}line",
+        too_long.as_str(),
+    ] {
+        assert_eq!(
+            expose(name, object.clone()).err(),
+            Some(RegistryError::InvalidName { name: name.into() }),
+            "{name:?}"
+        );
+    }
+}
+
+/// Only the exposed constructor takes such names, and it takes each once.
+#[test]
+fn exposed_names_change_no_other_rule() {
+    let object = json!({"type": "object"});
+    assert_eq!(
+        exposed_registry(&[
+            ("pipeline:same name", object.clone()),
+            ("pipeline:same name", object),
+        ])
+        .err(),
+        Some(RegistryError::DuplicateTool {
+            server: "fixture-exposed".into(),
+            tool: "pipeline:same name".into()
+        })
+    );
+    let compiled: [fn() -> ToolServer; 2] = [
+        || ToolServer::new("fixture", "Fixture.", vec![noop("pipeline:two words")]),
+        || {
+            let definition = ToolDefinition::from_input_schema(
+                "pipeline:with/slash",
+                "Does nothing.",
+                json!({"type": "object"}),
+                |_, _| async { Ok(Value::Null) },
+            );
+            ToolServer::new("fixture", "Fixture.", vec![definition])
+        },
+    ];
+    for family in compiled {
+        assert!(matches!(
+            registry(vec![family]).err(),
+            Some(RegistryError::InvalidName { .. })
+        ));
+    }
+}
+
+/// An exposed tool's schema is published as given. Python checks a declared type only when
+/// every type in it is one JSON has, and never checks a description or a default.
+#[tokio::test]
+async fn an_exposed_schema_is_published_whole_and_checked_as_python_does() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "count": {"type": "integer"},
+            "either": {"type": ["integer", "null", "integer"], "default": null},
+            "unknown": {"type": "synthetic"},
+            "partly": {"type": ["integer", "synthetic"], "default": 1},
+            "shaped": {"type": {"synthetic": true}, "default": 1},
+            "none": {"type": [], "default": 1},
+            "noted": {
+                "type": "string",
+                "description": 7,
+                "default": {"title": "ToolContext"}
+            },
+        },
+        "required": ["count", "unknown"],
+    });
+    let tool = "pipeline:typed";
+    let registry = exposed_registry(&[(tool, schema.clone())]).expect("registry");
+    let registered = registry.tool("fixture-exposed", tool).expect("exposed");
+    assert_eq!(*registered.input_schema(), schema);
+    assert_eq!(
+        registered.definition_hash(),
+        definition_hash("Echo a message back.", &schema)
+    );
+
+    let unchecked = json!({
+        "count": 7, "either": null, "unknown": {"nested": 1}, "partly": "text",
+        "shaped": "text", "none": "text", "noted": "text",
+    });
+    let reply = call_exposed(&registry, tool, unchecked.clone()).await;
+    assert_eq!(reply.expect("a valid call")["arguments"], unchecked);
+    for (case, arguments) in [
+        ("wrong type", json!({"count": "7", "unknown": 1})),
+        (
+            "wrong type in a list",
+            json!({"count": 7, "unknown": 1, "either": "7"}),
+        ),
+        (
+            "wrong type beside a default",
+            json!({"count": 7, "unknown": 1, "noted": 7}),
+        ),
+        ("missing", json!({"unknown": 1})),
+        ("missing unknown type", json!({"count": 7})),
+        ("no object", json!([7])),
+    ] {
+        let reply = call_exposed(&registry, tool, arguments).await;
+        assert!(
+            matches!(reply, Err(ToolError::InvalidArguments(_))),
+            "{case}: {reply:?}"
+        );
+    }
+}
+
+/// The recorded Python hash of one definition holds however it is registered, and a compiled
+/// tool's hash stays the same beside exposed tools.
+#[test]
+fn exposed_tools_leave_definition_hashes_alone() {
+    let (_, description, schema, recorded) = python_vectors().swap_remove(1);
+    let mixed = exposed_registry(&[("pipeline:hashed", schema)]).expect("registry");
+    let exposed = mixed.tool("fixture-exposed", "pipeline:hashed").unwrap();
+    assert_eq!(exposed.description(), description);
+    assert_eq!(exposed.definition_hash(), recorded);
+
+    let alone = registry(vec![|| {
+        ToolServer::new("alone", "Alone.", vec![list_tool()])
+    }])
+    .expect("registry");
+    assert_eq!(
+        mixed
+            .tool("fixture-exposed", "list")
+            .unwrap()
+            .canonical_json(),
+        alone.tool("alone", "list").unwrap().canonical_json()
+    );
+}
+
 #[test]
 fn python_float_and_escape_boundaries() {
     use gobby_core::mcp::canonical_definition_json;

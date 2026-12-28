@@ -15,6 +15,7 @@ use deadpool_postgres::{ClientWrapper, Transaction};
 use futures_util::future::BoxFuture;
 use gobby_core::bootstrap::DEFAULT_LEASE_HEARTBEAT_TIMEOUT;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::write_fence::WriteFence;
 use rand::RngCore;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,6 +48,8 @@ pub struct Fence {
 struct Authority {
     client: ClientWrapper,
     fence: Fence,
+    /// Every write fence handed out for this acquisition is a clone, so one mark reaches all.
+    write_fence: WriteFence,
     /// The lease session's server process and lock keys, which a lock check looks up.
     pid: i32,
     keys: (i32, i32),
@@ -65,23 +68,46 @@ pub enum FencedError<E> {
 /// still fails closed. Authority published as lost is never reused: the next acquisition
 /// discards it and acquires afresh.
 #[derive(Clone)]
-pub struct LeaseLoss(watch::Sender<LeaseState>);
+pub struct LeaseLoss {
+    state: watch::Sender<LeaseState>,
+    /// The held authority's write fence, which a real loss marks.
+    fence: Option<WriteFence>,
+}
 
 impl LeaseLoss {
-    /// Lost only ever replaces Active, so a publish after the release leaves Standby.
+    /// Publishes a deliberate end. Its last writes still pass the write fence, so it leaves the
+    /// fence unmarked. Lost only ever replaces Active, so a publish after the release leaves
+    /// Standby.
     pub fn publish(&self) {
-        self.0.send_if_modified(|state| {
+        self.replace_active(|| {});
+    }
+
+    /// Publishes a lease that could no longer be verified, and marks its write fence before any
+    /// watcher sees Lost. It marks nothing after a deliberate end.
+    pub(crate) fn publish_unverified(&self) {
+        self.replace_active(|| self.mark());
+    }
+
+    fn replace_active(&self, before: impl FnOnce()) {
+        self.state.send_if_modified(|state| {
             let held = *state == LeaseState::Active;
             if held {
+                before();
                 *state = LeaseState::Lost;
             }
             held
         });
     }
 
+    fn mark(&self) {
+        if let Some(fence) = &self.fence {
+            fence.mark_lost();
+        }
+    }
+
     /// A receiver of the lease watch with its current value marked seen.
     pub fn watch(&self) -> watch::Receiver<LeaseState> {
-        self.0.subscribe()
+        self.state.subscribe()
     }
 }
 
@@ -110,11 +136,13 @@ impl Drop for LeaseLifetime {
     }
 }
 
+/// The lease session failed or its operation was cut: marks the write fence, then publishes.
 struct LossOnDrop(Option<LeaseLoss>);
 
 impl Drop for LossOnDrop {
     fn drop(&mut self) {
         if let Some(loss) = &self.0 {
+            loss.mark();
             loss.publish();
         }
     }
@@ -218,7 +246,10 @@ impl ActiveDaemonLease {
 
     /// The handle that publishes this lease as lost; it needs no lease lock to publish.
     pub fn loss(&self) -> LeaseLoss {
-        LeaseLoss(self.state.clone())
+        LeaseLoss {
+            state: self.state.clone(),
+            fence: self.write_fence(),
+        }
     }
 
     pub fn application_name(&self) -> &str {
@@ -236,12 +267,12 @@ impl ActiveDaemonLease {
 
     /// The write fence a lifetime admitted on this lease binds its guarded transactions to:
     /// the deployment's token and the epoch its installed authority holds. None only without an
-    /// authority. A loss published since the last heartbeat leaves it: the epoch is the one the
-    /// heartbeat verified, and a successor's rotation refuses every write bound to it.
-    pub fn write_fence(&self) -> Option<gobby_core::write_fence::WriteFence> {
-        self.authority.as_ref().map(|owner| {
-            gobby_core::write_fence::WriteFence::new(&self.deployment_token, owner.fence.epoch)
-        })
+    /// authority. Every fence of one acquisition shares its mark, so a lost lease refuses their
+    /// writes at once. A deliberate end leaves them passing until a successor rotates the epoch.
+    pub fn write_fence(&self) -> Option<WriteFence> {
+        self.authority
+            .as_ref()
+            .map(|owner| owner.write_fence.clone())
     }
 
     /// Uses gcore's bounded connection/TLS contract, then detaches the session.
@@ -326,6 +357,7 @@ impl ActiveDaemonLease {
             transaction.commit().await?;
             anyhow::Ok(Some(Authority {
                 client,
+                write_fence: WriteFence::new(&self.deployment_token, fence.epoch),
                 fence,
                 pid,
                 keys,
@@ -363,7 +395,7 @@ impl ActiveDaemonLease {
     ) -> Result<Option<LeaseLifetime>> {
         match &previous {
             None if self.lifetime_open => bail!(LIFETIME_OPEN),
-            Some(token) if !token.loss.0.same_channel(&self.state) => {
+            Some(token) if !token.loss.state.same_channel(&self.state) => {
                 bail!("the lease lifetime passed to begin_lifetime was issued by another lease")
             }
             _ => {}
@@ -401,12 +433,13 @@ impl ActiveDaemonLease {
         transition: Option<watch::Receiver<bool>>,
     ) -> Result<()> {
         if self.authority.is_some() && *self.state.borrow() == LeaseState::Lost {
-            bail!("active-daemon lease was published as lost");
+            return Err(LeaseFailure::PublishedLost.into());
         }
+        let loss = self.loss();
         let Some(owner) = self.authority.take() else {
-            bail!("active-daemon lease is not held");
+            return Err(LeaseFailure::NotHeld.into());
         };
-        let mut loss = LossOnDrop(Some(self.loss()));
+        let mut loss = LossOnDrop(Some(loss));
         let started = Instant::now();
         let reply = async {
             owner.client.simple_query("SELECT 1").await?;
@@ -455,17 +488,14 @@ impl ActiveDaemonLease {
         f: impl for<'t> FnOnce(&'t Transaction<'t>, &'t Fence) -> BoxFuture<'t, Result<T, E>>,
     ) -> Result<T, FencedError<E>> {
         if self.authority.is_some() && *self.state.borrow() == LeaseState::Lost {
-            return Err(FencedError::Lost(anyhow::anyhow!(
-                "active-daemon lease was published as lost"
-            )));
+            return Err(FencedError::Lost(LeaseFailure::PublishedLost.into()));
         }
+        let loss = self.loss();
         let Some(mut owner) = self.authority.take() else {
-            return Err(FencedError::Lost(anyhow::anyhow!(
-                "active-daemon lease is not held"
-            )));
+            return Err(FencedError::Lost(LeaseFailure::NotHeld.into()));
         };
         // Dropped with the owner on any loss, so the session and its lock end together.
-        let mut loss = LossOnDrop(Some(self.loss()));
+        let mut loss = LossOnDrop(Some(loss));
         let outcome = fenced(&mut owner, statement_timeout, lock_timeout, f).await;
         if !matches!(outcome, Err(FencedError::Lost(_))) && !owner.client.is_closed() {
             self.authority = Some(owner);
@@ -474,9 +504,7 @@ impl ActiveDaemonLease {
         }
         match outcome {
             Err(FencedError::Lost(error)) => Err(FencedError::Lost(error)),
-            _ => Err(FencedError::Lost(anyhow::anyhow!(
-                "the lease session closed during a fenced transaction"
-            ))),
+            _ => Err(FencedError::Lost(LeaseFailure::SessionClosed.into())),
         }
     }
 
@@ -484,7 +512,7 @@ impl ActiveDaemonLease {
     #[cfg(test)]
     pub(crate) async fn session_setting(&mut self, name: &str) -> Result<String> {
         let Some(owner) = &self.authority else {
-            bail!("active-daemon lease is not held");
+            return Err(LeaseFailure::NotHeld.into());
         };
         Ok(owner
             .client
@@ -553,12 +581,10 @@ async fn fenced<T, E>(
         Err(inner) => match timeout(OPERATION_TIMEOUT, transaction.rollback()).await {
             Ok(Ok(())) => Err(FencedError::Inner(inner)),
             Ok(Err(error)) => Err(lost(
-                anyhow::Error::from(error)
-                    .context("the lease session failed during a fenced transaction"),
+                anyhow::Error::from(error).context(LeaseFailure::RollbackFailed),
             )),
             Err(elapsed) => Err(lost(
-                anyhow::Error::from(elapsed)
-                    .context("the lease session did not roll back a fenced transaction"),
+                anyhow::Error::from(elapsed).context(LeaseFailure::RollbackTimedOut),
             )),
         },
     }
@@ -575,6 +601,12 @@ enum LockCheck {
     Absent,
     /// The check did not answer; never read as absence.
     Inconclusive(String),
+}
+
+impl LockCheck {
+    fn failed(error: &anyhow::Error) -> Self {
+        Self::Inconclusive(gobby_core::postgres::error_class(error.as_ref()))
+    }
 }
 
 /// Looks up the lease session's lock in `pg_locks` on a fresh pooled connection to the same
@@ -597,9 +629,66 @@ async fn lock_check(pool: Arc<Pool>, pid: i32, keys: (i32, i32), deadline: Insta
     match timeout_at(deadline, check).await {
         Ok(Ok(true)) => LockCheck::Alive,
         Ok(Ok(false)) => LockCheck::Absent,
-        Ok(Err(error)) => LockCheck::Inconclusive(format!("{error:#}")),
+        Ok(Err(error)) => LockCheck::failed(&error),
         Err(_) => LockCheck::Inconclusive("timed out".into()),
     }
+}
+
+#[derive(Debug)]
+enum LeaseFailure {
+    PublishedLost,
+    NotHeld,
+    SessionClosed,
+    RollbackFailed,
+    RollbackTimedOut,
+    Deadline {
+        kind: &'static str,
+        elapsed_ms: u128,
+    },
+    LockAbsent(u128),
+}
+
+impl std::fmt::Display for LeaseFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PublishedLost => formatter.write_str("active-daemon lease was published as lost"),
+            Self::NotHeld => formatter.write_str("active-daemon lease is not held"),
+            Self::SessionClosed => {
+                formatter.write_str("the lease session closed during a fenced transaction")
+            }
+            Self::RollbackFailed => {
+                formatter.write_str("the lease session failed during a fenced transaction")
+            }
+            Self::RollbackTimedOut => {
+                formatter.write_str("the lease session did not roll back a fenced transaction")
+            }
+            Self::Deadline { kind, elapsed_ms } => write!(
+                formatter,
+                "lease heartbeat unanswered at its {kind} deadline ({elapsed_ms} ms)"
+            ),
+            Self::LockAbsent(elapsed_ms) => write!(
+                formatter,
+                "lease heartbeat unanswered after {elapsed_ms} ms; the lease session no longer holds the lock"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LeaseFailure {}
+
+pub(crate) fn failure_class(error: &anyhow::Error) -> String {
+    if let Some(failure) = error.downcast_ref::<LeaseFailure>() {
+        if matches!(failure, LeaseFailure::RollbackFailed)
+            && let Some(source) = error.chain().nth(1)
+        {
+            return format!("{failure}: {}", gobby_core::postgres::error_class(source));
+        }
+        return failure.to_string();
+    }
+    if error.is::<tokio::time::error::Elapsed>() {
+        return "timed out".to_owned();
+    }
+    gobby_core::postgres::error_class(error.as_ref())
 }
 
 /// Waits for a supervised heartbeat's one reply. The query is never reissued. Each expired round
@@ -627,11 +716,12 @@ where
     let mut next_round = started + round;
     let mut pending: Option<std::pin::Pin<Box<F>>> = None;
     tokio::pin!(reply);
-    let deadline = |which: &str| {
-        anyhow::anyhow!(
-            "lease heartbeat unanswered at its {which} deadline ({} ms)",
-            started.elapsed().as_millis()
-        )
+    let deadline = |kind| {
+        LeaseFailure::Deadline {
+            kind,
+            elapsed_ms: started.elapsed().as_millis(),
+        }
+        .into()
     };
     loop {
         tokio::select! {
@@ -668,8 +758,7 @@ where
                          the lease session still holds the lock"
                     ),
                     LockCheck::Absent => {
-                        bail!("lease heartbeat unanswered after {waited} ms; \
-                               the lease session no longer holds the lock")
+                        return Err(LeaseFailure::LockAbsent(waited).into());
                     }
                     LockCheck::Inconclusive(kind) => tracing::warn!(
                         target: "gobby.lease",
@@ -708,6 +797,59 @@ mod supervised_reply_tests {
 
     fn hard(started: Instant) -> Instant {
         started + ROUND * HEARTBEAT_HARD_ROUNDS
+    }
+
+    #[test]
+    fn fixed_lease_loss_reasons_remain_diagnostic() {
+        for (failure, expected) in [
+            (
+                LeaseFailure::PublishedLost,
+                "active-daemon lease was published as lost",
+            ),
+            (LeaseFailure::NotHeld, "active-daemon lease is not held"),
+            (
+                LeaseFailure::SessionClosed,
+                "the lease session closed during a fenced transaction",
+            ),
+            (
+                LeaseFailure::RollbackFailed,
+                "the lease session failed during a fenced transaction",
+            ),
+            (
+                LeaseFailure::RollbackTimedOut,
+                "the lease session did not roll back a fenced transaction",
+            ),
+        ] {
+            assert_eq!(failure_class(&failure.into()), expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inconclusive_lock_warning_omits_source_details() -> Result<()> {
+        use tracing::instrument::WithSubscriber as _;
+
+        let log = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.reopen()?))
+            .finish();
+        let marker = "synthetic lock check source detail";
+        let (_transition, quiet) = watch::channel(false);
+        let result = await_supervised_reply(
+            std::future::pending::<Result<()>>(),
+            |_| async { LockCheck::failed(&std::io::Error::other(marker).into()) },
+            quiet,
+            Instant::now(),
+            ROUND,
+        )
+        .with_subscriber(subscriber)
+        .await;
+
+        assert!(result.is_err());
+        let rendered = std::fs::read_to_string(log.path())?;
+        assert!(rendered.contains("the lock check was inconclusive: I/O Other"));
+        assert!(!rendered.contains(marker));
+        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
@@ -758,8 +900,12 @@ mod supervised_reply_tests {
             tokio::time::sleep_until(end - Duration::from_millis(1)).await;
             anyhow::Ok(())
         };
-        await_supervised_reply(reply, |_| async { LockCheck::Alive }, quiet, started, ROUND)
-            .await
-            .expect("a reply before the deadline is an answer");
+        let result =
+            await_supervised_reply(reply, |_| async { LockCheck::Alive }, quiet, started, ROUND)
+                .await;
+        assert!(
+            result.is_ok(),
+            "a reply before the deadline is an answer: {result:?}"
+        );
     }
 }

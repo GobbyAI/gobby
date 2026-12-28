@@ -1,10 +1,11 @@
 use std::{
     future::ready,
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
+use gobby_core::mcp::ToolContext;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -44,32 +45,131 @@ impl BackupTool {
         if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
             return failure("Memory backup tools take no arguments");
         }
+        if !manager.enabled {
+            return self.outcome(Ok(0));
+        }
+        let path = match self {
+            Self::Backup => &manager.backup_target,
+            Self::Restore => &manager.restore_source,
+        };
+        self.run(path, manager.backup_project, state, store).await
+    }
 
-        let count = if manager.enabled {
-            match self {
-                Self::Backup => {
-                    let project = manager.backup_project.to_string();
-                    backup::export(store, &manager.backup_target, Some(&project), ready(())).await
-                }
-                Self::Restore => {
-                    match backup::restore(Arc::clone(state), &manager.restore_source).await {
-                        // Restore emits an I/O error only when reading the configured source.
-                        Err(backup::Error::Io(error)) if error.kind() == ErrorKind::NotFound => {
-                            Ok(0)
-                        }
-                        result => result,
-                    }
+    pub(crate) async fn serve(
+        self,
+        state: &Arc<OnceLock<MemoryStore>>,
+        store: &MemoryStore,
+        context: &ToolContext,
+        arguments: Value,
+        startup_directory: Option<&Path>,
+    ) -> Value {
+        if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+            return failure("Memory backup tools take no arguments");
+        }
+        let Some(project) = context
+            .project_id
+            .as_deref()
+            .filter(|_| context.caller.is_some())
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            return failure("Memory backup requires a verified project");
+        };
+        let family = store.family_context();
+        let values = family.config_epoch().active_values;
+        let enabled = values
+            .get("memory_backup.enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !enabled {
+            return self.outcome(Ok(0));
+        }
+        let path = match self {
+            Self::Backup => {
+                let home = family.home();
+                backup::default_backup_path(home, startup_directory.unwrap_or(home), Some(project))
+            }
+            Self::Restore => {
+                let configured = values
+                    .get("memory_backup.backup_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(".gobby/memories.jsonl");
+                match restore_path(
+                    store,
+                    context,
+                    project,
+                    startup_directory,
+                    Path::new(configured),
+                )
+                .await
+                {
+                    Some(path) => path,
+                    None => return failure("Memory restore source not available"),
                 }
             }
-        } else {
-            Ok(0)
         };
+        self.run(&path, project, state, store).await
+    }
+
+    async fn run(
+        self,
+        path: &Path,
+        project: Uuid,
+        state: &Arc<OnceLock<MemoryStore>>,
+        store: &MemoryStore,
+    ) -> Value {
+        let count = match self {
+            Self::Backup => {
+                backup::export(store, path, Some(&project.to_string()), ready(())).await
+            }
+            Self::Restore => {
+                match backup::restore(Arc::clone(state), path).await {
+                    // Restore emits an I/O error only when reading the configured source.
+                    Err(backup::Error::Io(error)) if error.kind() == ErrorKind::NotFound => Ok(0),
+                    result => result,
+                }
+            }
+        };
+        self.outcome(count)
+    }
+
+    fn outcome(self, count: Result<usize, backup::Error>) -> Value {
         match (self, count) {
             (Self::Backup, Ok(count)) => json!({"success": true, "backed_up": count}),
             (Self::Restore, Ok(count)) => json!({"success": true, "restored": count}),
             (_, Err(_)) => failure("Memory backup operation failed"),
         }
     }
+}
+
+async fn restore_path(
+    store: &MemoryStore,
+    context: &ToolContext,
+    project: Uuid,
+    startup_directory: Option<&Path>,
+    configured: &Path,
+) -> Option<PathBuf> {
+    if configured.is_absolute() {
+        return Some(configured.to_owned());
+    }
+    if let Some(machine) = context
+        .machine_id
+        .as_deref()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    {
+        let connection = store.pool().get().await.ok()?;
+        let row = connection
+            .query_opt(
+                "SELECT root_path FROM project_checkouts WHERE project_id = $1 AND machine_id = $2",
+                &[&project, &machine],
+            )
+            .await
+            .ok()?;
+        if let Some(row) = row {
+            let root = PathBuf::from(row.try_get::<_, String>(0).ok()?);
+            return root.is_absolute().then(|| root.join(configured));
+        }
+    }
+    startup_directory.map(|root| root.join(configured))
 }
 
 fn failure(error: &'static str) -> Value {

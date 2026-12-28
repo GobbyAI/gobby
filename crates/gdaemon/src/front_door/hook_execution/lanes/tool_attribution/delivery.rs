@@ -101,10 +101,12 @@ impl Lanes {
         };
         let reads = fact_reads(pool, handles.hub, delivery);
         let git = git_host(pool, &reads, handles.hub, delivery);
-        let cutoff = (event.event_type == HookEventType::AfterTool).then(|| {
-            shell_settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
-        });
-        let receipts = receipts.with_cutoff(cutoff);
+        let cutoff = if event.event_type == HookEventType::AfterTool {
+            settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
+        } else {
+            delivery.deadline
+        };
+        let receipts = receipts.with_cutoff(Some(cutoff));
         let tools = NativeTools {
             pool,
             turns: self.turns(),
@@ -132,14 +134,18 @@ impl Lanes {
     }
 }
 
-/// The delivery's own reads: its session, project and machine, within its deadline.
-fn shell_settlement_cutoff(delivery_deadline: Instant, values: &Map<String, Value>) -> Instant {
+/// The end of a delivery's waits, which leaves the configured reserve to finish in.
+pub(in super::super) fn settlement_cutoff(
+    delivery_deadline: Instant,
+    values: &Map<String, Value>,
+) -> Instant {
     let reserve = RuleConfig::from_values(values).blocking_call_reserve;
     delivery_deadline
         .checked_sub(reserve)
         .unwrap_or_else(Instant::now)
 }
 
+/// The delivery's own reads: its session, project and machine, within its deadline.
 fn fact_reads(
     pool: &Arc<Pool>,
     hub: Uuid,

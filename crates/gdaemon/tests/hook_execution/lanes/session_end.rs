@@ -11,7 +11,9 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::front_door::hook_execution::lanes::{LaneOverrides, Lanes};
-use gobby_daemon::hook_handlers::composer::end_ports::{EndDecision, EndRun, EndServices};
+use gobby_daemon::hook_handlers::composer::end_ports::{
+    EndDecision, EndDecisionError, EndRun, EndServices,
+};
 use gobby_daemon::hook_handlers::composer::provider_recovery::WakeBinding;
 use gobby_daemon::hook_handlers::session_end::{SessionEndStep, SessionEndTerminal};
 use gobby_ingress::adapter_execution::AdapterExecution;
@@ -163,7 +165,7 @@ impl EndServices for FailingAutoLink {
         owner: WakeBinding<'a>,
         run_id: uuid::Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         self.0
             .end_services()
             .decision(owner, run_id, attested_turns)
@@ -231,7 +233,7 @@ impl EndServices for MovedProject {
         owner: WakeBinding<'a>,
         run_id: uuid::Uuid,
         attested_turns: Option<u32>,
-    ) -> BoxFut<'a, Result<EndDecision, HandlerError>> {
+    ) -> BoxFut<'a, Result<EndDecision, EndDecisionError>> {
         self.lanes
             .end_services()
             .decision(owner, run_id, attested_turns)

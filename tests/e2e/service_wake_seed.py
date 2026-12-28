@@ -107,6 +107,14 @@ def live_wake(home: Path, session_id: str) -> dict[str, Any]:
     return {"live_wake_sent_at": None if row is None else row["sent_at"]}
 
 
+def clear_live_wake(home: Path, session_id: str) -> dict[str, Any]:
+    _database(home).execute(
+        "UPDATE session_variables SET variables = variables - %s::text WHERE session_id = %s",
+        (LIVE_WAKE_VARIABLE, session_id),
+    )
+    return live_wake(home, session_id)
+
+
 def message(home: Path, session_id: str) -> dict[str, Any]:
     from gobby.storage.inter_session_messages import InterSessionMessageManager
 
@@ -167,6 +175,22 @@ def receipt_state(home: Path, session_id: str, envelope_id: str) -> dict[str, An
     if row is None:
         return {}
     return {**row, "staged_payload": _decode_jsonb(row["staged_payload"])}
+
+
+def receipt_budgets(home: Path, envelope_id: str) -> dict[str, Any]:
+    rows = _database(home).fetchall(
+        """
+        SELECT receipt.session_id::text, receipt.original_envelope_id,
+               receipt.current_envelope_id, receipt.state, receipt.delivery_generation,
+               budget.execution_num, budget.count
+        FROM hook_receipt_effects AS receipt
+        LEFT JOIN hook_force_continue_budgets AS budget ON budget.session_id = receipt.session_id
+        WHERE receipt.original_envelope_id = %s
+        ORDER BY receipt.session_id, receipt.receipt_id, budget.execution_num
+        """,
+        (envelope_id,),
+    )
+    return {"rows": rows}
 
 
 def latest_message(home: Path, session_id: str) -> dict[str, Any]:
@@ -363,11 +387,13 @@ COMMANDS: dict[str, Callable[..., dict[str, Any]]] = {
     "session": session,
     "pane-session": pane_session,
     "live-wake": live_wake,
+    "clear-live-wake": clear_live_wake,
     "message": message,
     "message-state": message_state,
     "grok-briefing": grok_briefing,
     "old-receipt": old_receipt,
     "receipt-state": receipt_state,
+    "receipt-budgets": receipt_budgets,
     "latest-message": latest_message,
     "channel": channel,
     "inbound-state": inbound_state,

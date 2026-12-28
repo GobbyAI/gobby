@@ -18,6 +18,8 @@
 mod attention;
 #[path = "a1_native_replay/seed.rs"]
 mod seed;
+#[path = "a1_native_replay/spawn_http.rs"]
+mod spawn_http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -64,7 +66,7 @@ use gobby_test_support::corpus_v2::{RESPONSE_HEADER_ALLOWLIST, is_json, request_
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use rand::RngCore as _;
 use serde_json::{Value, json};
@@ -1665,11 +1667,7 @@ pub(super) fn in_fresh_run<T>(
     claimant: Option<&'static GrantClaimant>,
     body: impl AsyncFnOnce(&RunContext<'_>) -> Result<T, String>,
 ) -> T {
-    let hub = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => panic!("DATABASE_URL must name the isolated test hub"),
-        Err(error) => panic!("{error}"),
-    };
+    let hub = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
     let guard = check_test_hub(Some(&hub), &|name| std::env::var(name).ok(), None)
         .expect("DATABASE_URL names the isolated test hub");
     let run = migrated_database(&guard).expect("start a migrated run database");

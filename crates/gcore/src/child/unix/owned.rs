@@ -141,6 +141,17 @@ impl Watched {
     /// Cancel-safe: a dropped call keeps the request bytes written and the reply bytes read so
     /// far, and the next call resumes the same exchange; its ladder is the first call's.
     pub(in crate::child) async fn stop(&mut self, ladder: StopLadder) -> Result<(), ChildError> {
+        self.stop_inner(ladder, false).await
+    }
+
+    pub(in crate::child) async fn stop_checked(
+        &mut self,
+        ladder: StopLadder,
+    ) -> Result<(), ChildError> {
+        self.stop_inner(ladder, true).await
+    }
+
+    async fn stop_inner(&mut self, ladder: StopLadder, checked: bool) -> Result<(), ChildError> {
         if let Some(channel) = self.channel.as_mut() {
             if matches!(self.stop, StopState::Unsent) {
                 let frame = serde_json::to_vec(&StopRequest {
@@ -157,6 +168,11 @@ impl Watched {
                 match &mut self.stop {
                     StopState::Writing(frame, written) => {
                         match channel.write(&frame[*written..]).await {
+                            Ok(0) | Err(_) if checked => {
+                                // A self-ended provider may have left its receipt in the socket.
+                                self.stop = StopState::Reading(Vec::new());
+                                continue;
+                            }
                             Ok(0) | Err(_) => break Err(ChildError::IoFailed),
                             Ok(count) => *written += count,
                         }
@@ -165,29 +181,52 @@ impl Watched {
                         }
                     }
                     StopState::Reading(line) => break read_reply(channel, line).await,
+                    StopState::Unconfirmed(line) if checked => {
+                        // Read any buffered progress without imposing a second stop budget.
+                        break tokio::select! {
+                            biased;
+                            reply = read_reply(channel, line) => reply,
+                            () = std::future::ready(()) => return Err(ChildError::CleanupFailed),
+                        };
+                    }
                     _ => break Err(ChildError::IoFailed),
                 }
             };
-            // Closing the channel ends the exchange. Without a reply the watchdog sees owner
-            // loss, and it stops the tree with the spec's ladder.
-            self.channel = None;
             match reply {
-                Ok(LaunchReply::Stopped { confirmed: true }) => return Ok(()),
+                Ok(LaunchReply::Stopped { confirmed: true }) => {
+                    self.stop = StopState::Confirmed;
+                    self.channel = None;
+                    return Ok(());
+                }
                 Ok(LaunchReply::Stopped { confirmed: false }) => {
-                    self.stop = StopState::Unconfirmed;
+                    self.stop = StopState::Unconfirmed(Vec::new());
+                    if !checked {
+                        self.channel = None;
+                    }
                     return Err(ChildError::CleanupFailed);
                 }
                 _ => {}
             }
+            // Without a reply the watchdog sees owner loss and uses the spec's ladder.
+            self.channel = None;
+        }
+        if checked {
+            return match self.stop {
+                StopState::Confirmed => Ok(()),
+                _ => Err(ChildError::CleanupFailed),
+            };
         }
         // The watchdog settles the tree before it exits.
         self.duty.wait().await?;
         match self.stop {
-            StopState::Unconfirmed => Err(ChildError::CleanupFailed),
+            StopState::Unconfirmed(_) => Err(ChildError::CleanupFailed),
             _ => Ok(()),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 /// Where a stop request stands on the channel.
 enum StopState {
@@ -199,7 +238,8 @@ enum StopState {
     /// The request could not be built.
     Failed,
     /// The watchdog reported that it could not confirm the tree gone.
-    Unconfirmed,
+    Unconfirmed(Vec<u8>),
+    Confirmed,
 }
 
 /// Reads one reply line into `line`, bounded at [`FRAME_LIMIT`]. Cancel-safe: every byte read

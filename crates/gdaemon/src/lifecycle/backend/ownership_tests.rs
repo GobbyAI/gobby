@@ -639,6 +639,83 @@ fn forced_active() -> Vec<OwnerRow> {
         .collect()
 }
 
+#[test]
+fn production_cron_selects_the_whole_scheduler_cohort_only_on_native() -> anyhow::Result<()> {
+    let cron: &'static dyn RouteFamily<()> = &gobby_cron::family::CRON;
+    let context = FamilyContext::unconfigured();
+    let table = forced_active();
+    let keys = [
+        OwnerKey::Recovery(RecoverySlot::CronScheduler),
+        OwnerKey::PeriodicStep("check-due-jobs"),
+        OwnerKey::PeriodicStep("run-history-cleanup"),
+    ];
+    for (backend, native) in [
+        (cron.default_backend(), false),
+        (RouteBackend::Proxy, false),
+        (RouteBackend::Compare, false),
+        (RouteBackend::Native, true),
+    ] {
+        let owners = OwnerSnapshot::resolve(
+            &table,
+            &[ActivationEntry {
+                family: cron,
+                backend,
+            }],
+            &context,
+        )?;
+        for key in keys {
+            assert_eq!(owners.native_owns(key), native, "{backend:?}: {key:?}");
+        }
+    }
+    let owners = OwnerSnapshot::resolve(
+        OWNER_TABLE,
+        &[ActivationEntry {
+            family: cron,
+            backend: RouteBackend::Native,
+        }],
+        &context,
+    )?;
+    for key in keys {
+        assert!(
+            owners.native_owns(key),
+            "Native must reserve {key:?} even when unbound"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cron_degrades_on_missing_pool_or_invalid_machine() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let activation = [ActivationEntry::<()> {
+        family: &gobby_cron::family::CRON,
+        backend: RouteBackend::Native,
+    }];
+    let machine = uuid::Uuid::new_v4().to_string();
+    for (id, reason) in [
+        (None, "native_cron_invalid_machine"),
+        (Some("invalid"), "native_cron_invalid_machine"),
+        (Some(machine.as_str()), "native_cron_missing_pool"),
+    ] {
+        let ctx = FamilyContext::unconfigured();
+        let supervisor = rust_mode_supervisor(&home).with_worker_owners(&ctx, &activation)?;
+        let supervisor =
+            crate::cron_runtime::bind_production(supervisor, &ctx, &activation, id, None);
+        assert!(ctx.degraded().contains("cron"));
+        assert!(ctx.degraded().contains(reason));
+        let owners = supervisor.owners.as_ref().expect("worker ownership");
+        for key in [
+            OwnerKey::Recovery(RecoverySlot::CronScheduler),
+            OwnerKey::PeriodicStep("check-due-jobs"),
+            OwnerKey::PeriodicStep("run-history-cleanup"),
+        ] {
+            assert!(owners.native_owns(key));
+        }
+    }
+    Ok(())
+}
+
 /// Row 11: one production row claims the whole cohort for the chat family, and the table
 /// validates.
 #[test]
@@ -701,6 +778,29 @@ fn start_web_chat_runtime_stays_worker_owned() {
 // #26007 P3: the memory family's dormant claim on the interrupted dream run reconcile.
 
 const DREAM_RECONCILE: OwnerKey = OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile);
+
+#[test]
+fn duplicate_memory_recovery_owner_is_refused_before_worker_start() {
+    // front_door.routes.memory and compiled MCP keys select routes and tools.
+    // Neither can supply duplicate owner rows. Inject that inconsistency at the
+    // same ownership seam the supervisor uses before spawning a worker.
+    let row = OwnerRow {
+        family: "memory",
+        cut: active_cut,
+        keys: &[DREAM_RECONCILE],
+    };
+    let duplicate = OwnerRow { ..row };
+    let home = tempfile::tempdir().expect("isolated supervisor home");
+    let refused = rust_mode_supervisor(&home).with_owner_table(
+        &[row, duplicate],
+        &memory_activation(RouteBackend::Native),
+        &FamilyContext::unconfigured(),
+    );
+    match refused {
+        Err(error) => assert!(error.to_string().contains("duplicate key"), "{error}"),
+        Ok(_) => panic!("front_door.routes.memory accepted duplicate recovery owners"),
+    }
+}
 
 fn memory_activation(backend: RouteBackend) -> [ActivationEntry<()>; 1] {
     [ActivationEntry {

@@ -19,6 +19,7 @@ use gobby_voice::VOICE;
 use gobby_voice::VoiceFamily;
 use gobby_voice::attached::AttachedSpeech;
 use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerWire};
+use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWsHost, VoiceWsHostPort};
 use serde_json::{Map, Value, json};
 
@@ -301,6 +302,158 @@ async fn voice_ws_shares_the_lane_attached_speech() {
         !speech.is_voice_mode("session"),
         "the detach releases the inserted AttachedSpeech"
     );
+}
+
+#[derive(Default)]
+struct RecordingStt(Mutex<Vec<(Vec<u8>, String)>>);
+
+impl SttEngine for RecordingStt {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        request: TranscribeRequest<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .push((request.audio.to_vec(), request.mime_type.to_owned()));
+            Ok(Transcription {
+                text: "Fixture transcript.".into(),
+                segments: Vec::new(),
+                language: None,
+                task: request.task,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn registered_voice_audio_uses_the_context_engine() {
+    let host = Arc::new(Host::default());
+    let speech = speech();
+    let engine = Arc::new(RecordingStt::default());
+    let mut services = extensions(Some(&host), Some(&speech));
+    services.insert(engine.clone() as Arc<dyn SttEngine>);
+    let context = context(services);
+    let voice = ports(&context);
+    let socket = Arc::new(Socket::default());
+    let claims = voice.claims.expect("Voice registers its claim port");
+    let frame = json!({
+        "conversation_id": "conversation",
+        "audio_data": "YQ==",
+        "mime_type": "audio/ogg",
+        "request_id": "fixture-request"
+    });
+    claims
+        .handle(
+            &connection(browser(), &socket),
+            "voice_audio",
+            frame.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(engine.0.lock().unwrap().is_empty());
+    assert_eq!(socket.0.lock().unwrap().remove(0)["status"], "error");
+
+    context
+        .config_publisher()
+        .reload(|| async {
+            Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(Map::from_iter([
+                    ("voice.enabled".into(), Value::Bool(true)),
+                    ("voice.stt_enabled".into(), Value::Bool(true)),
+                ])),
+            })
+        })
+        .await
+        .unwrap();
+    claims
+        .handle(&connection(browser(), &socket), "voice_audio", frame)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *engine.0.lock().unwrap(),
+        [(b"a".to_vec(), "audio/ogg".to_owned())]
+    );
+    let sent = socket.0.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["status"], "transcribing");
+    assert_eq!(sent[1]["type"], "voice_transcription");
+    assert_eq!(sent[1]["text"], "Fixture transcript.");
+    assert_eq!(sent[1]["request_id"], "fixture-request");
+    assert_eq!(host.events().last(), Some(&"submit"));
+}
+
+#[tokio::test]
+async fn native_voice_audio_reports_sanitized_unavailability() {
+    struct UnavailableStt(Option<&'static str>);
+
+    impl SttEngine for UnavailableStt {
+        fn is_available(&self) -> bool {
+            false
+        }
+
+        fn transcribe<'a>(
+            &'a self,
+            _request: TranscribeRequest<'a>,
+        ) -> BoxFut<'a, Result<Transcription, SttError>> {
+            Box::pin(async { Err(SttError::Unavailable) })
+        }
+
+        fn cache_permissions_reason(&self) -> Option<&'static str> {
+            self.0
+        }
+    }
+
+    let permission_reason =
+        "Whisper cache folder permissions are unsafe. Restrict access to the daemon user.";
+    for (diagnostic, expected) in [
+        (
+            None,
+            "Native speech-to-text is unavailable. Check ffmpeg and Whisper model availability.",
+        ),
+        (Some(permission_reason), permission_reason),
+    ] {
+        let host = Arc::new(Host::default());
+        let mut services = extensions(Some(&host), Some(&speech()));
+        services.insert(Arc::new(UnavailableStt(diagnostic)) as Arc<dyn SttEngine>);
+        let context = context(services);
+        context
+            .config_publisher()
+            .reload(|| async {
+                Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                    revision: 1,
+                    active_values: Arc::new(Map::from_iter([
+                        ("voice.enabled".into(), Value::Bool(true)),
+                        ("voice.stt_enabled".into(), Value::Bool(true)),
+                    ])),
+                })
+            })
+            .await
+            .unwrap();
+        let socket = Arc::new(Socket::default());
+        ports(&context)
+            .claims
+            .expect("Voice registers its claim port")
+            .handle(
+                &connection(browser(), &socket),
+                "voice_audio",
+                json!({"conversation_id": "conversation", "audio_data": "YQ=="}),
+            )
+            .await
+            .unwrap();
+
+        let frames = socket.0.lock().unwrap();
+        let reply = frames.last().expect("native unavailable status");
+        assert_eq!(reply["status"], "error");
+        assert_eq!(reply["error"], expected);
+    }
 }
 
 #[tokio::test]

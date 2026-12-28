@@ -455,41 +455,52 @@ impl<'a> HookRows<'a> {
                         .await?;
                 }
                 let current = locked_row(tx, session_id).await?;
-                if let Some(status) = patch.status {
-                    validate_transition(
-                        current.as_ref().and_then(|row| row.status.as_deref()),
-                        status,
-                    )?;
-                }
                 let Some(current) = current else {
+                    if let Some(status) = patch.status {
+                        validate_transition(None, status)?;
+                    }
                     return Ok(None);
                 };
-                let now = Utc::now();
-                tx.execute(
-                    "UPDATE sessions SET external_id = COALESCE($2, external_id),
+                Ok(self.update_in(tx, &current, patch).await?)
+            })
+            .await
+            .map_err(|error| error.0)
+    }
+
+    /// Update a session row read while holding its row lock in `tx`.
+    pub async fn update_in(
+        &self,
+        tx: &Transaction<'_>,
+        current: &SessionRow,
+        patch: HookSessionPatch<'_>,
+    ) -> Row {
+        if let Some(status) = patch.status {
+            validate_transition(current.status.as_deref(), status)?;
+        }
+        let now = Utc::now();
+        tx.execute(
+            "UPDATE sessions SET external_id = COALESCE($2, external_id),
                     transcript_path = CASE WHEN $3 THEN $4 ELSE transcript_path END,
                     status = COALESCE($5, status), model = COALESCE($6, model),
                     reasoning_effort = CASE WHEN $7 THEN $8 ELSE reasoning_effort END,
                     updated_at = $9 WHERE id = $1",
-                    &[
-                        &session_id,
-                        &patch.external_id,
-                        &patch.transcript_path.is_some(),
-                        &patch.transcript_path.flatten(),
-                        &patch.status,
-                        &patch.model,
-                        &patch.reasoning_effort.is_some(),
-                        &patch.reasoning_effort.flatten(),
-                        &now,
-                    ],
-                )
-                .await?;
-                Ok(self
-                    .updated_status_row(tx, &current, patch.status, now)
-                    .await?)
-            })
+            &[
+                &current.id,
+                &patch.external_id,
+                &patch.transcript_path.is_some(),
+                &patch.transcript_path.flatten(),
+                &patch.status,
+                &patch.model,
+                &patch.reasoning_effort.is_some(),
+                &patch.reasoning_effort.flatten(),
+                &now,
+            ],
+        )
+        .await
+        .map_err(|error| StatusMutationError::from(error).0)?;
+        self.updated_status_row(tx, current, patch.status, now)
             .await
-            .map_err(|error| error.0)
+            .map_err(|error| StatusMutationError::from(error).0)
     }
 
     pub async fn update_status(&self, session_id: Uuid, status: &str) -> Row {

@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 use super::*;
 
+#[path = "tests/guard.rs"]
+mod guard;
 #[path = "tests/operations.rs"]
 mod operations;
 
@@ -43,7 +45,7 @@ fn repository() -> Result<TempDir> {
     Ok(repo)
 }
 
-fn divergent_checkout() -> Result<TempDir> {
+pub(super) fn divergent_checkout() -> Result<TempDir> {
     let repo = repository()?;
     let root = repo.path();
     let path = root.join("conflict.txt");
@@ -79,7 +81,7 @@ impl Fixture {
         Self::open(conflict_checkout).await
     }
 
-    async fn open(checkout: fn() -> Result<TempDir>) -> Result<Self> {
+    async fn open(checkout: impl FnOnce() -> Result<TempDir> + Send + 'static) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             let repo = checkout()?;
             let root = repo.path().canonicalize()?;
@@ -203,7 +205,7 @@ async fn merge_abort_refuses_pending_merge_without_changing_git_or_storage() -> 
 }
 
 #[test]
-fn git_status_verification_refuses_pending_metadata_and_closed_execution() -> Result<()> {
+fn git_status_verification_refuses_pending_metadata_then_reads_the_checkout() -> Result<()> {
     let repo = repository()?;
     let root = repo.path();
     let metadata_dir = root.join(".gobby");
@@ -221,9 +223,14 @@ fn git_status_verification_refuses_pending_metadata_and_closed_execution() -> Re
         ))
     );
     fs::remove_file(journal)?;
+    fs::write(root.join("untracked.txt"), "verification fixture")?;
+    let output = verify_git(root, &args, TIMEOUT).expect("recovery complete");
+    assert_eq!(output.status, GitExit::Code(0));
+    assert_eq!(output.stdout, b"?? .gobby/\n?? untracked.txt\n");
+    assert!(output.stderr.is_empty());
     assert_eq!(
-        verify_git(root, &args, TIMEOUT),
-        Err(GitVerificationError::ExecutionUnavailable)
+        verify_git(root, &[OsString::from("reset")], TIMEOUT),
+        Err(GitVerificationError::RefusedCommand)
     );
     Ok(())
 }

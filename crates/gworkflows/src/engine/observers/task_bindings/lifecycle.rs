@@ -19,7 +19,7 @@ use super::super::claimed_tasks::isoformat_utc;
 use super::super::normalize_task_checkout_root;
 use super::{
     BINDINGS, HookEvent, SELECTIONS, SessionSource, TURN, continuation_alias, execution_id,
-    is_true, matching_binding, py_str, truthy,
+    is_true, matching_binding, named_bindings, py_str, truthy,
 };
 use crate::evidence::receipt::background_job_receipt;
 
@@ -461,6 +461,48 @@ pub fn complete_denied(variables: &mut Map<String, Value>, source: &str, call_id
     call.insert("pending".into(), json!(false));
     call.insert("background".into(), json!(false));
     true
+}
+
+/// The stored call has no readable start, so nothing proves that a late hook belongs to it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnreadableStart;
+
+/// Completes the one pending call that an archived after-tool hook proves ended, and answers
+/// its call id. A call that started after the hook's own time reused the id and stays open, and
+/// so does a job that the hook reports as still running. An anonymous match never counts.
+pub fn complete_archived(
+    variables: &mut Map<String, Value>,
+    event: &HookEvent,
+) -> Result<Option<String>, UnreadableStart> {
+    let Some(calls) = variables.get(BINDINGS).and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let named = named_bindings(calls, event);
+    let &[(key, call)] = named.as_slice() else {
+        return Ok(None);
+    };
+    if !is_true(call, "pending") || is_true(call, "abandoned") {
+        return Ok(None);
+    }
+    let key = key.to_owned();
+    let started = call.get("started_at").and_then(Value::as_f64);
+    let mut trial = Map::from_iter([(BINDINGS.to_owned(), json!({ key.as_str(): call }))]);
+    let ended = complete_in(&mut trial, event)
+        && trial
+            .get(BINDINGS)
+            .and_then(|calls| calls.get(&key))
+            .is_some_and(|call| !is_true(call, "pending"));
+    if !ended {
+        return Ok(None);
+    }
+    if started.ok_or(UnreadableStart)? > epoch_seconds(event.timestamp) {
+        return Ok(None);
+    }
+    let Some((_, call_id)) = key.split_once(':') else {
+        return Ok(None);
+    };
+    let call_id = call_id.to_owned();
+    Ok(complete_in(variables, event).then_some(call_id))
 }
 
 fn bindings(variables: &Map<String, Value>) -> Map<String, Value> {

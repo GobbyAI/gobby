@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_workflows::condition::helpers::paths::PathHost;
+use gobby_workflows::condition::helpers::paths::{PathHost, PlanConversation};
 use gobby_workflows::condition::helpers::read_path_patterns::HostEnvironment;
 use gobby_workflows::normalize::{EXTRA_TEMP_ROOTS, PROVIDER_USER_DIRECTORIES};
 use gobby_workflows::seams::{CheckoutReads, LocalCheckout};
@@ -113,5 +113,8 @@ pub fn path_host(facts: HubPathFacts) -> PathHost {
             .map(|(name, directory)| ((*name).to_owned(), (*directory).to_owned()))
             .collect(),
         plan_temp_root: Some(temp_dir),
+        // A terminal's hook does not say which conversation writes. The driver narrows this
+        // for a web chat.
+        plan_conversation: PlanConversation::Unchecked,
     }
 }

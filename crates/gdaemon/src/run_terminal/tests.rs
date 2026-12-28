@@ -25,6 +25,7 @@ use gobby_core::process_identity::table;
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_terminals::control::{ControlClient, ControlError};
+use gobby_terminals::repository;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -649,6 +650,35 @@ async fn a_listed_slot_is_present_captured_and_stopped_once_its_group_is_dead() 
     );
     assert_eq!(host.kills(), 1);
     assert_eq!(groups.signals(), Vec::new());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_capture_checks_binding_before_requesting_bounded_tail() -> Result<()> {
+    let hub = hub().await?;
+    live_row(&hub.pool, fixture_process()).await?;
+    let host = Arc::new(FakeHost::new());
+    let groups = Arc::new(FakeGroups::alive(Some(TABLE_BORN)));
+    let terminal = port(&hub.pool, &host, faked(&groups));
+    let mut bound = hub
+        .pool
+        .transaction(None, async |tx| repository::get(tx, TERMINAL).await)
+        .await?
+        .expect("seeded terminal");
+
+    assert!(matches!(
+        terminal.capture_tail(&bound, 200).await,
+        Ok(Held::Attempt(Some(output))) if output.text == "hello"
+    ));
+    bound.locator = Some(json!({"host_terminal_id": "stale-slot"}));
+    assert_eq!(
+        terminal.capture_tail(&bound, 200).await,
+        Ok(Held::OtherAttempt)
+    );
+    let asked = host.snapshots_asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["max_lines"], 200);
+    assert_eq!(asked[0]["max_bytes"], 262_144);
     Ok(())
 }
 

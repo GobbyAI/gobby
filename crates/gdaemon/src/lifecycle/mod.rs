@@ -4,6 +4,7 @@ pub mod cron_guard;
 
 pub mod pid_file;
 
+pub(crate) mod no_worker;
 pub mod ownership;
 
 pub mod recovery;
@@ -23,6 +24,8 @@ pub mod worker_exchange;
 pub mod worker_handshake;
 
 pub mod worker_ops;
+
+pub mod worker_queue;
 
 #[cfg(test)]
 pub(crate) mod test_channel;

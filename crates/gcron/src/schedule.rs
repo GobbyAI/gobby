@@ -254,7 +254,7 @@ mod tests {
     #[test]
     fn day_of_week_grammar_matches_croniter() -> anyhow::Result<()> {
         let corpus: DayOfWeekCorpus = serde_json::from_str(include_str!(
-            "../../../tests/contracts/catalog/catalog_cron/day_of_week.json"
+            "../../../tests/fixtures/croniter_day_of_week.json"
         ))?;
         assert!(!corpus.cases.is_empty());
         let mut mismatches = Vec::new();

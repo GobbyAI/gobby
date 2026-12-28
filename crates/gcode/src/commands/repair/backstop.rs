@@ -117,7 +117,7 @@ pub(super) struct BackstopSummary {
 /// deleted.
 pub(super) fn run_backstop(
     ctx: &Context,
-    conn: &mut impl GenericClient,
+    conn: &mut postgres::Client,
     graph: &ProjectGraphHashes,
 ) -> anyhow::Result<BackstopSummary> {
     let project = db::id_param(&ctx.project_id)?;
@@ -139,7 +139,7 @@ pub(super) fn run_backstop(
         read_projected_pins(conn, &machine, &project)
     })? {
         for pin in &pins {
-            requeue_pin(conn, &machine, &project, pin)?;
+            ctx.write_index(conn, |tx| requeue_pin(tx, &machine, &project, pin))?;
         }
         summary.requeued_pins = Some(pins.len());
     }
@@ -166,6 +166,7 @@ fn retire_planned(
                 project,
                 &version.file_path,
                 &version.content_hash,
+                ctx.index_lease.as_ref(),
             )?;
         }
         let touched: BTreeSet<&str> = versions
@@ -184,6 +185,7 @@ fn retire_planned(
                 })
             });
             if emptied {
+                ctx.admit_index_effect()?;
                 session.delete_bare_file_node(path)?;
             }
         }

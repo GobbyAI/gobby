@@ -31,7 +31,8 @@ pub use json_body::{
 pub use node::{
     ApiKeyIdentity, AuthorityUnavailable, ClassBLookup, NODE_ADMISSION_PATH,
     NodeAdmissionAuthority, NodeAdmissionReply, NodeAdmissionRequest, NodeAdmissionTransport,
-    NodeAdmitted, NodeCredential, NodeCredentialKind, NodeTransportError, browser_route_allowed,
+    NodeAdmitted, NodeCheckoutBinding, NodeCredential, NodeCredentialKind, NodeTransportError,
+    browser_route_allowed,
 };
 pub use peer::{
     PeerClaimant, PendingSocketPeer, ProcessStart, SocketPeerProbe, VerifiedCredentialIssuer,

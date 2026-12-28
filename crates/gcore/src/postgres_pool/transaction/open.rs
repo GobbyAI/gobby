@@ -41,9 +41,38 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
+        self.fenced_transaction_on_with_deadline(session, None, f)
+            .await
+    }
+
+    /// Run a fenced transaction on an existing dedicated session with an absolute deadline.
+    pub async fn fenced_transaction_on_until<T, E, F>(
+        &self,
+        session: &mut DedicatedSession,
+        deadline: Instant,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
+        self.fenced_transaction_on_with_deadline(session, Some(deadline), f)
+            .await
+    }
+
+    async fn fenced_transaction_on_with_deadline<T, E, F>(
+        &self,
+        session: &mut DedicatedSession,
+        deadline: Option<Instant>,
+        f: F,
+    ) -> Result<T, E>
+    where
+        F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
+        E: From<TransactionError>,
+    {
         let terms = Terms {
             local: None,
-            deadline: None,
+            deadline,
             finalization: None,
             fence: self.bound_fence(true)?,
             lock: None,
@@ -66,8 +95,8 @@ impl Pool {
         match self.binding() {
             Binding::Dormant if required => Err(TransactionError::Unfenced),
             Binding::Dormant => Ok(None),
-            Binding::Armed(fence) => Ok(Some(fence)),
-            Binding::Revoked => {
+            Binding::Armed(fence) if !fence.is_lost() => Ok(Some(fence)),
+            Binding::Armed(_) | Binding::Revoked => {
                 self.note_refused();
                 Err(StaleAuthority::revoked().into())
             }

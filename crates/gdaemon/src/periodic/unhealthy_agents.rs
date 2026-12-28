@@ -151,7 +151,7 @@ impl NativeStep for SweepStep {
                     Err(stale) => Err(RunReadError::Transaction(TransactionError::Stale(stale))),
                 }
             };
-            monitor_pass(pass, ops.as_deref()).await
+            monitor_pass(pass, lease.pool(), ops.as_deref()).await
         }))
     }
 }
@@ -248,11 +248,13 @@ pub(crate) async fn held_terminals<S: SpawnOwners>(
 /// The outcome counts the runs the pass ended and the remote runs the reconcile cleaned.
 pub(crate) async fn monitor_pass<C>(
     pass: impl Future<Output = Result<SweepPass, RunReadError>>,
+    pool: &Pool,
     ops: Option<&WorkerOps<C>>,
 ) -> NativeOutcome
 where
     C: WorkerChannel + Send + 'static,
 {
+    let ops = ops.map(|ops| ops.under_lease(pool));
     let pass = match pass.await {
         // The op ends runs of its own, so a pass that lost its lease must not call it.
         Ok(_) if FenceCapture::current_refused() => return run_lease::lost(),
@@ -276,7 +278,7 @@ where
             "the unhealthy-run sweep could not check a run"
         );
     }
-    let cleaned = match ops {
+    let cleaned = match &ops {
         Some(ops) => reconcile(ops).await,
         None => {
             tracing::warn!(

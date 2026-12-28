@@ -26,8 +26,10 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 mod system_probe;
+mod window_code;
 
 pub use system_probe::SystemProbe;
+pub(crate) use window_code::WindowClaim;
 
 /// How a repair reached its binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,12 @@ pub enum Refusal {
     Competitor,
     /// A competing session's CLI identity cannot be read.
     CompetitorUnverifiable,
+    /// The printed code is spent, replaced or past its lifetime.
+    CodeEnded,
+    /// The pane's thread has an open turn, or its hook arrived after the code was made.
+    HolderBusy,
+    /// The lease changed since the search for the code started.
+    LeaseChanged,
 }
 
 /// The result of one repair attempt.
@@ -256,10 +264,11 @@ impl NativeSeatRepair {
             .pop()
             .filter(|locked| unchanged(locked, session))
             .ok_or(Abort::Refused(Refusal::SessionChanged))?;
-        let terminal = repository::get_for_update(tx, proven.terminal.id)
-            .await?
-            .filter(|row| eligible(row, seat) && row.host_epoch == proven.terminal.host_epoch)
-            .ok_or(Abort::Refused(Refusal::TerminalChanged))?;
+        let terminal =
+            session_binding::lock_open_panes(tx, proven.terminal.id, session.id, self.machine)
+                .await?
+                .filter(|row| eligible(row, seat) && row.host_epoch == proven.terminal.host_epoch)
+                .ok_or(Abort::Refused(Refusal::TerminalChanged))?;
         let previous = self.stale_holder(tx, terminal.id, session.id).await?;
         self.check_competitors(tx, session, proven).await?;
         let fresh = match inspect_foreground(probe, &seat.terminal_context) {
@@ -284,6 +293,8 @@ impl NativeSeatRepair {
         if outcome == session_binding::BindOutcome::Refused {
             return Err(Abort::Refused(Refusal::LiveHolder));
         }
+        session_binding::release_other_open_panes(tx, terminal.id, session.id, self.machine)
+            .await?;
         let rows = HookRows::new(&self.pool, &self.status, None, self.machine);
         rows.backfill_terminal_context_in(tx, session.id, &proven.context, &locked)
             .await?
@@ -311,17 +322,19 @@ impl NativeSeatRepair {
         if owner_status(holder.status.as_deref())
             && let Some((pid, recorded_start)) = recorded
         {
-            match self.probe.start_time(pid) {
-                Ok(start) if (start - recorded_start).abs() < 1.0 => {
-                    return Err(Abort::Refused(Refusal::LiveHolder));
-                }
-                Err(ProbeError::Unreadable) => {
-                    return Err(Abort::Refused(Refusal::HolderUnverifiable));
-                }
-                Ok(_) | Err(ProbeError::Gone) => {}
-            }
+            self.process_gone(pid, recorded_start)
+                .map_err(Abort::Refused)?;
         }
         Ok(Some(holder.session_id))
+    }
+
+    /// Refuses while a holder's recorded process runs, or may run.
+    fn process_gone(&self, pid: u32, recorded_start: f64) -> Result<(), Refusal> {
+        match self.probe.start_time(pid) {
+            Ok(start) if (start - recorded_start).abs() < 1.0 => Err(Refusal::LiveHolder),
+            Err(ProbeError::Unreadable) => Err(Refusal::HolderUnverifiable),
+            Ok(_) | Err(ProbeError::Gone) => Ok(()),
+        }
     }
 
     /// Refuse when another live terminal session on this machine, in any project, records

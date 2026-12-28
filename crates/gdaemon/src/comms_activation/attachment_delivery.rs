@@ -292,7 +292,9 @@ impl AttachmentDelivery {
             .await
             .map_err(|unsent| match unsent {
                 Unsent::NotRecorded => DeliveryError::NotRecorded,
-                Unsent::Invalid(_) | Unsent::Unavailable => DeliveryError::Refused,
+                Unsent::Invalid(_) | Unsent::Inactive | Unsent::Unavailable => {
+                    DeliveryError::Refused
+                }
                 Unsent::Unknown => DeliveryError::ProviderRefused,
             })?;
         if message.status == "sent" {
@@ -346,10 +348,10 @@ impl AttachmentSend for DeliverySend {
         Box::pin(async move {
             let delivery = &self.delivery;
             let name = &request.channel_name;
+            let not_found =
+                || AttachmentOutcome::NotFound(format!("Channel '{name}' not found or not active"));
             let Some(channel) = delivery.channel(name) else {
-                return Ok(AttachmentOutcome::NotFound(format!(
-                    "Channel '{name}' not found or not active"
-                )));
+                return Ok(not_found());
             };
             if !takes_local_bytes(&channel) {
                 return Err(raised(DeliveryError::Refused));
@@ -380,6 +382,7 @@ impl AttachmentSend for DeliverySend {
                     error,
                     error_type: "ValueError".to_owned(),
                 }),
+                Err(Unsent::Inactive) => Ok(not_found()),
                 Err(Unsent::NotRecorded) => Err(raised(DeliveryError::NotRecorded)),
                 Err(Unsent::Unavailable) => Err(raised(DeliveryError::Refused)),
                 Err(Unsent::Unknown) => Err(SendError::Unknown),

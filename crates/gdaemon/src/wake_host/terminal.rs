@@ -11,7 +11,7 @@ use gobby_agents::host::{
     WakeTerminal, WakeWrite,
 };
 use gobby_agents::messaging::wake::WAKE_PROMPT;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::leases::Registry;
@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 use super::{NativeAttentionHost, TARGET};
 use crate::run_terminal::RunHost;
+
+pub(crate) mod launch;
 
 #[cfg(test)]
 #[path = "terminal/tests.rs"]
@@ -56,6 +58,12 @@ pub trait PaneForeground: Send + Sync {
 pub trait TerminalRoute: Send + Sync {
     /// `None` while no write route is published: the wake answers unconfirmed.
     fn resolve(&self) -> Option<ResolvedRoute>;
+
+    fn capture_launch_route(
+        &self,
+    ) -> Option<(Arc<Coordinator>, gobby_terminals::write_api::Fence)> {
+        None
+    }
 }
 
 /// A published write route's coordinator, with the registry it was built with.
@@ -248,7 +256,14 @@ pub(super) struct LocalWake<'a> {
 
 impl WakeTerminal for LocalWake<'_> {
     fn activity(&mut self, session: Uuid) -> BoxFut<'_, ComposerActivity> {
-        Box::pin(self.handles.activity(self.terminal.id, session))
+        Box::pin(async move {
+            let mut activity = self.handles.activity(self.terminal.id, session).await;
+            if gobby_terminals::write::has_pending_launch_prompt(&self.terminal) {
+                activity.state = ComposerState::Unknown;
+                activity.blocked_reason = Some("launch_prompt_pending".into());
+            }
+            activity
+        })
     }
 
     fn sync_composer_attention<'a>(
@@ -398,11 +413,21 @@ impl WakeGuard<'_, '_> {
             }
             VerifiedWrite::Drain => false,
         };
-        if proven {
-            Ok(())
-        } else {
-            Err("composer_unconfirmed")
+        if !proven {
+            return Err("composer_unconfirmed");
         }
+        // Replay scopes its original lease through the dispatcher. Verify it again after
+        // the composer and foreground probes, at the verified submit's per-write boundary.
+        if FenceCapture::current_for(&self.host.pool)
+            .is_some_and(|fence| fence.is_armed_for(&self.host.pool))
+        {
+            self.host
+                .pool
+                .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
+                .await
+                .map_err(|_| "wake_lease_lost")?;
+        }
+        Ok(())
     }
 }
 

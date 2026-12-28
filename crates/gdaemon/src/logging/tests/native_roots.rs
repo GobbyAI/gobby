@@ -25,6 +25,7 @@ const PENDING_LOG: &[&str] = &[
 const NO_NATIVE_WARNINGS: &[&str] = &[
     "gobby_assets",
     "gobby_chat",
+    "gobby_maintenance",
     "gobby_obs",
     "gobby_pipelines",
     "gobby_plans",

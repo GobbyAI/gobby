@@ -286,10 +286,22 @@ async fn tpl_retention_keeps_processing_definitions_after_one_kind_fails() {
     let before = revisions(&client).await;
 
     let outcome = purge(database.url(), EPOCH).await;
-    assert!(
-        outcome.ok,
-        "a single kind's failure leaves the periodic step successful"
-    );
+    assert!(!outcome.ok);
+    let failures = outcome
+        .error
+        .as_deref()
+        .and_then(|error| error.strip_prefix("soft-deleted definition purge failed: "))
+        .expect("the step reports which definition kinds failed to purge");
+    let kinds: Vec<_> = failures
+        .split("; ")
+        .map(|failure| {
+            failure
+                .split_once(": ")
+                .expect("definition kind and error")
+                .0
+        })
+        .collect();
+    assert_eq!(kinds, ["rules"]);
     assert_remaining(&client, ALL_ROWS, SURVIVORS).await;
     let after = revisions(&client).await;
     assert_eq!(after[0], before[0]);

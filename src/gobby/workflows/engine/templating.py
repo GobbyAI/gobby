@@ -72,7 +72,11 @@ def build_rule_condition_helpers(
             ),
             "get_touched_file_paths": get_touched_file_paths,
             "plan_write_paths_allowed": (
-                lambda tool_input, provider, artifact_path=None, require_current_artifact=False: (
+                lambda tool_input,
+                provider,
+                artifact_path=None,
+                require_current_artifact=False,
+                plan_files=None: (
                     plan_write_paths_allowed(
                         tool_input,
                         provider,
@@ -82,6 +86,7 @@ def build_rule_condition_helpers(
                         event_data=(
                             ctx["event"].data if isinstance(ctx.get("event"), HookEvent) else None
                         ),
+                        plan_files=plan_files,
                     )
                 )
             ),

@@ -9,40 +9,53 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gobby_agents::attention::AttentionStore;
 use gobby_agents::host::SharedAttentionHost;
-use gobby_agents::messaging::wake::LiveWakeDispatcher;
+use gobby_agents::messaging::WakeDispatcher;
+use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest};
+use gobby_agents::turn::DatabaseTurnReducer;
 use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_core::recovery_step::RecoveryRegistry;
+use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_sessions::processor::Processor;
 use gobby_sessions::transcript_service::TranscriptHost;
-use gobby_sessions::{StatusWorker, status_sink};
+use gobby_sessions::{StatusWorker, status_sink, status_sink_from};
 use gobby_terminals::write_api::Route;
 use gobby_terminals::ws::TerminalHandle;
+use gobby_voice::attached::AttachedSpeech;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
-use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles, Lanes};
+use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
+use crate::front_door::hook_execution::registered_processor;
 use crate::front_door::hook_runtime::gateway_slot;
 use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions_with_backend,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
+use crate::hold_open_interactions::ConversationLookup;
+use crate::hold_open_interactions::startup::{self, StartedInteractions, WebChatStart};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
 use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
-use crate::lifecycle::ownership::ProcessorOwner;
+use crate::lifecycle::ownership::{ProcessorOwner, pending_interaction_cut};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
 use crate::mcp::registry_hook::NativeToolsSlot;
 use crate::native_seat_repair::SystemProbe;
 use crate::run_terminal::GtermRunHost;
+use crate::wake_host::replay::{self, Dispatch, WakeReplay};
 use crate::wake_host::{
     ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
     TerminalHandles, TranscriptTurn, focus_observer,
 };
-use crate::websocket::broker::BroadcastBroker;
+use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
+
+#[cfg(test)]
+#[cfg(unix)]
+mod composer_ledger_tests;
 
 const TARGET: &str = "gobby.hooks";
 // The worker still has direct ingest callers. The cut is exercised only in isolated fixtures.
@@ -59,6 +72,8 @@ pub(super) struct ServedDoor {
     door: Option<HookDoor>,
     drain: Option<Arc<HubInboxDrain>>,
     processor: Option<Arc<Processor>>,
+    replay: Option<Arc<WakeReplay>>,
+    holds: Option<Arc<WebChatStart>>,
     /// Rebuilt by the drop for its one spawned shutdown.
     dropped: bool,
 }
@@ -71,15 +86,19 @@ impl Drop for ServedDoor {
         if self.dropped {
             return;
         }
-        let Some(door) = self.door.take() else {
+        let door = self.door.take();
+        let replay = self.replay.take();
+        if door.is_none() && replay.is_none() && self.processor.is_none() {
             return;
-        };
+        }
         let drain = self.drain.take();
         if let Ok(runtime) = Handle::try_current() {
             runtime.spawn(shutdown(Some(ServedDoor {
-                door: Some(door),
+                door,
                 drain,
                 processor: self.processor.take(),
+                replay,
+                holds: self.holds.take(),
                 dropped: true,
             })));
         }
@@ -116,18 +135,21 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         }
         return;
     };
-    let handles = lane_handles(ctx, parts, &inputs);
+    let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
+    let mut replay = None;
     let wake_host = Arc::new_cyclic(|host| {
         let terminal = handles
             .as_ref()
             .and_then(|handles| terminal_handles(ctx, handles, host.clone(), &mut composer_feed));
-        NativeAttentionHost::new(
-            Arc::clone(&inputs.pool),
-            inputs.hub,
-            terminal,
-            status_sink(ctx),
-        )
+        let sink = match bind_wake_replay(ctx, parts, &inputs, host.clone(), handles.as_mut()) {
+            Some((coordinator, worker)) => {
+                replay = Some(coordinator);
+                status_sink_from(ctx.publisher(), Some(worker), ctx.extension())
+            }
+            None => status_sink(ctx),
+        };
+        NativeAttentionHost::new(Arc::clone(&inputs.pool), inputs.hub, terminal, sink)
     });
     let door = hook_extensions_with_backend(inputs, &mut parts.extensions, backend).await;
     parts.extensions.insert_shared(Arc::clone(&wake_host));
@@ -136,10 +158,12 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         parts.extensions.insert(feed);
     }
     let mut lane_drain = None;
-    let served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
+    let mut served = bind_drain_consumers(ctx, parts, door, |_, _, drain| {
         lane_drain = drain;
     });
+    served.replay = replay;
     let hold_open_interactions = interactions(ctx, parts).await;
+    served.holds = parts.extensions.get::<WebChatStart>();
     if let Some(handles) = handles {
         parts
             .extensions
@@ -150,7 +174,10 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
             ..handles
         });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        crate::unhealthy_ports::install(&mut parts.extensions);
+        {
+            crate::unhealthy_ports::install(&mut parts.extensions);
+            crate::codex_window_code::install::install(&mut parts.extensions);
+        }
     }
     if let Some(door) = &served.door {
         lifecycle_feeds(ctx, parts, door);
@@ -169,6 +196,66 @@ async fn publish_door(mut served: ServedDoor, parts: &mut ContextParts, native: 
         .insert(HookDoorHandoff(Mutex::new(Some(served))));
 }
 
+fn bind_wake_replay(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    inputs: &HookExtensionInputs,
+    host: Weak<NativeAttentionHost>,
+    handles: Option<&mut LaneHandles>,
+) -> Option<(Arc<WakeReplay>, Arc<StatusWorker>)> {
+    if !replay::owner_cut(ctx) {
+        return None;
+    }
+    let registry = parts.extensions.get::<RecoveryRegistry>()?;
+    let dispatcher = handles
+        .as_ref()
+        .map(|handles| Arc::clone(&handles.wake))
+        .unwrap_or_default();
+    let dispatch: Arc<Dispatch> = Arc::new(move |session| -> BoxFut<'static, _> {
+        let host = host.clone();
+        let dispatcher = Arc::clone(&dispatcher);
+        Box::pin(async move {
+            let host = host.upgrade().ok_or_else(|| {
+                DomainError::internal(std::io::Error::other("attention host has stopped"))
+            })?;
+            dispatcher
+                .dispatch(
+                    host.as_ref(),
+                    &NativeWebChatWake,
+                    WakeRequest {
+                        session,
+                        prompt: WAKE_PROMPT,
+                        require_unread: true,
+                        bypass_debounce: false,
+                        expected_terminal: None,
+                    },
+                )
+                .await
+        })
+    });
+    let replay = Arc::new(WakeReplay::new(
+        Arc::clone(&inputs.pool),
+        inputs.hub,
+        dispatch,
+    ));
+    if let Err(error) = replay.register(&registry) {
+        tracing::warn!(target: TARGET, ?error, "native wake replay registration refused");
+        return None;
+    }
+    let downstream = ctx
+        .extension::<StatusWorker>()
+        .unwrap_or_else(|| Arc::new(StatusWorker(Arc::new(|_, _| {}))));
+    let worker = replay.subscribe(downstream);
+    if let Some(handles) = handles {
+        handles.status = Arc::clone(&worker);
+    }
+    parts.extensions.insert_shared(Arc::clone(&worker));
+    parts.extensions.insert_shared(Arc::clone(&replay));
+    let wakes: Arc<dyn WakeDispatcher> = replay.clone();
+    parts.extensions.insert(wakes);
+    Some((replay, worker))
+}
+
 fn bind_drain_consumers(
     ctx: &FamilyContext,
     parts: &mut ContextParts,
@@ -185,7 +272,11 @@ fn bind_drain_consumers(
                         tracing::warn!(target: TARGET, ?error, "native inbox recovery registration refused")
                     }
                 }
-                if let Err(error) = drain.register_classification(&registry) {
+                let pool = parts
+                    .extensions
+                    .get::<crate::hook_inbox_drain::HookRecoveryPool>()
+                    .unwrap_or_default();
+                if let Err(error) = HubInboxDrain::register_classification(&registry, pool) {
                     tracing::warn!(target: TARGET, ?error, "native hook barrier classification registration refused");
                 }
             }
@@ -197,6 +288,8 @@ fn bind_drain_consumers(
         door: Some(door),
         drain,
         processor: None,
+        replay: None,
+        holds: None,
         dropped: false,
     }
 }
@@ -289,6 +382,8 @@ fn lane_handles(
     );
     Some(LaneHandles {
         comms_mirror_read: None,
+        // Installed only when Voice runs natively, so None until then.
+        attached_speech: ctx.extension::<AttachedSpeech>(),
         pool: Arc::clone(&inputs.pool),
         home: inputs.home.clone(),
         user_home: inputs.observer.user_home.clone(),
@@ -329,9 +424,24 @@ fn terminal_handles(
         "TerminalRouteSlot",
     )?;
     let observer = focus_observer(host, Arc::clone(&handles.wake), Arc::new(NativeWebChatWake));
-    let (receiver, ledger, probe) =
-        ComposerFeed::start(handles.home.clone(), Arc::clone(&handles.pool), handles.hub);
-    *feed = Some(receiver);
+    let (ledger, probe) =
+        if let Some(owner) = ctx.extension::<crate::wake_host::NativeComposerLedger>() {
+            let ledger = Arc::clone(&owner.0);
+            let probe = Arc::new(crate::wake_host::LedgerProbe(Arc::clone(&ledger)));
+            (ledger, probe)
+        } else {
+            let (receiver, ledger, probe) =
+                ComposerFeed::start(handles.home.clone(), Arc::clone(&handles.pool), handles.hub);
+            *feed = Some(receiver);
+            (ledger, probe)
+        };
+    #[cfg(unix)]
+    if let Some(gate) = ctx.extension::<crate::terminal_tools::target_gate::NativeTargetGate>()
+        && !gate.attach_ledger(Arc::clone(&ledger))
+    {
+        tracing::error!(target: TARGET, "Composer ledger already attached");
+        return None;
+    }
     Some(TerminalHandles {
         route: Arc::new(SlotRoute::new(slot, observer)),
         ledger,
@@ -358,6 +468,8 @@ fn terminal_handles(
 
 const DOOR_UNBOUND: &str = "the hook door needs a serve handle that is missing; it stays unbound";
 const LANES_UNBOUND: &str = "the hook lanes need a serve handle that is missing; they stay unbound";
+const HOLDS_UNBOUND: &str =
+    "the held interactions need a serve handle that is missing; every hold is refused";
 
 /// `value`, warning with `unbound` and the handle's type name when it is missing.
 fn present<T>(value: Option<T>, unbound: &str, handle: &str) -> Option<T> {
@@ -385,17 +497,69 @@ fn lifecycle_feeds(ctx: &FamilyContext, parts: &mut ContextParts, door: &HookDoo
     let (Some(pool), Some(hub)) = (ctx.serve_pool(), hub) else {
         return;
     };
+    crate::completion_delivery::native::install(ctx, &parts.extensions, Arc::clone(&pool), hub);
+    crate::wake_host::install_restart_reconciliation(&parts.extensions);
     let port: Arc<dyn LifecyclePort> =
         Arc::new(DoorLifecycle::new(door.lifecycle_execution(), pool, hub));
     parts.extensions.insert(port);
 }
 
-/// The pending interactions the bound door holds open. Unbound: none.
+/// The pending interactions the bound door holds open. Unbound, or while the worker still serves
+/// them: none.
 async fn interactions(
-    _ctx: &FamilyContext,
-    _parts: &mut ContextParts,
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
 ) -> Option<Arc<dyn Interactions>> {
-    None
+    interactions_with(ctx, parts, pending_interaction_cut(ctx)).await
+}
+
+async fn interactions_with(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    cut: bool,
+) -> Option<Arc<dyn Interactions>> {
+    if !cut {
+        return None;
+    }
+    let start = web_chat_start(ctx, parts);
+    if let Some(start) = &start {
+        parts.extensions.insert_shared(Arc::clone(start));
+    }
+    Some(Arc::new(StartedInteractions(start)))
+}
+
+/// The process's one web-chat start, registered for its recovery slot. With a piece missing
+/// nothing is registered: the slot fails and the lane refuses every hold.
+fn web_chat_start(ctx: &FamilyContext, parts: &ContextParts) -> Option<Arc<WebChatStart>> {
+    let pool = present(ctx.serve_pool(), HOLDS_UNBOUND, "serve pool")?;
+    let broker = present(
+        ctx.extension::<BroadcastBroker>(),
+        HOLDS_UNBOUND,
+        "BroadcastBroker",
+    )?;
+    let lookup = present(
+        parts.extensions.get::<Arc<dyn ConversationLookup>>(),
+        HOLDS_UNBOUND,
+        "ConversationLookup",
+    )?;
+    let registry = present(
+        parts.extensions.get::<RecoveryRegistry>(),
+        HOLDS_UNBOUND,
+        "RecoveryRegistry",
+    )?;
+    let start = WebChatStart::new(
+        Arc::clone(&pool),
+        Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::clone(
+            &*broker,
+        ))),
+        Some(Arc::clone(&*lookup)),
+        Arc::new(DatabaseTurnReducer::new(pool, status_sink(ctx))),
+    );
+    if let Err(error) = startup::register(&registry, Arc::clone(&start)) {
+        tracing::warn!(target: TARGET, ?error, "web-chat start registration refused");
+        return None;
+    }
+    Some(start)
 }
 
 /// The gateway's pre-dispatch policy for the front door's routes: this door's when hooks are
@@ -416,13 +580,25 @@ pub(super) fn bind(ctx: &FamilyContext) -> Option<ServedDoor> {
     Some(served)
 }
 
-/// Drains the allow audit once the doors have closed, then stops the hub's recovery. Logs
+/// Once the doors have closed: ends the held interactions within the allow audit's own limit,
+/// drains that audit, then stops the hub's recovery. Logs
 /// counts only.
 pub(super) async fn shutdown(served: Option<ServedDoor>) {
     let Some(mut served) = served else {
         return;
     };
+    if let Some(replay) = served.replay.take()
+        && let Err(error) = replay.close().await
+    {
+        tracing::error!(target: TARGET, %error, "wake replay did not stop");
+    }
     let drain = served.drain.take();
+    if let Some(holds) = served.holds.take() {
+        let bound = served.door.as_ref().map_or(AUDIT_DRAIN_BOUND, |door| {
+            door.audit_timeout().min(AUDIT_DRAIN_BOUND)
+        });
+        holds.stop(bound).await;
+    }
     if let Some(door) = served.door.take() {
         let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
         tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
@@ -472,27 +648,9 @@ async fn install_processor(
     if !pool.capture_fence().is_armed_for(pool) || served.door.is_none() {
         return Err("native processor requires an armed hook door");
     }
-    if parts.extensions.get::<Lanes>().is_none() {
-        let handles = parts
-            .extensions
-            .get::<LaneHandles>()
-            .ok_or("missing processor ports")?;
-        let lanes = Lanes::build(LaneHandles::clone(&handles), None)
-            .announcing_labels(parts.extensions.get());
-        parts.extensions.insert(lanes);
-    }
-    let lanes = parts
-        .extensions
-        .get::<Lanes>()
-        .ok_or("missing processor lanes")?;
-    if !Arc::ptr_eq(pool, &lanes.handles().pool) {
-        return Err("processor lanes use a different serve pool");
-    }
-    let processor = lanes.processor().ok_or("missing registered processor")?;
+    let processor = registered_processor(&mut parts.extensions, pool)?;
     processor.start().await;
-    served.processor = Some(Arc::clone(processor));
-    parts
-        .extensions
-        .insert(ProcessorOwner::Native(Arc::clone(processor)));
+    served.processor = Some(Arc::clone(&processor));
+    parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())
 }

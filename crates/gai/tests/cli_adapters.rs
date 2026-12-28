@@ -47,7 +47,7 @@ async fn codex_responses_endpoint_matches_python() {
     let prefix = format!("ai.generation.endpoints.{ENDPOINT}");
     let fixture = Fixture::with_values(
         "codex",
-        "launch *\nread-stdin\nwrite last-message.txt The synthetic fixture is ready.\nexit 0\n",
+        "launch 1\nread-stdin\nwrite last-message.txt The synthetic fixture is ready.\nexit 0\nlaunch 2\nread-stdin\nwrite last-message.txt {\"block\":true}\nexit 0\n",
         json!({
             (format!("{prefix}.api_base")): "https://synthetic-endpoint.example.test/v1",
             (format!("{prefix}.wire_api")): "responses",
@@ -115,6 +115,26 @@ async fn codex_responses_endpoint_matches_python() {
             .any(|arg| arg.to_str().is_some_and(|arg| arg.contains(KEY))),
         "the endpoint credential never appears in argv"
     );
+
+    let object = fixture
+        .service
+        .generate_json(TextGenerationRequest {
+            provider: Some(format!("endpoint:{ENDPOINT}")),
+            model: Some(MODEL.into()),
+            prompt: PROMPT.into(),
+            ..Default::default()
+        })
+        .await
+        .expect("Responses-wire endpoint uses Codex for JSON");
+    assert_eq!(object.get("block"), Some(&Value::Bool(true)));
+    let json_call = Record::read(fixture.dir.path(), 2).expect("JSON Codex invocation");
+    assert_ordinary_args(
+        &json_call,
+        &["exec", "--output-last-message", "last-message.txt", "-"],
+    );
+    let stdin =
+        String::from_utf8(json_call.stdin.expect("JSON prompt over stdin")).expect("UTF-8 prompt");
+    assert!(stdin.contains(JSON_INSTRUCTION) && stdin.ends_with(PROMPT));
 }
 
 #[tokio::test]
@@ -460,5 +480,196 @@ async fn stdin_adapters_fail_when_the_cli_exits_without_reading() {
                 .iter()
                 .all(|arg| !arg.to_string_lossy().contains(PROMPT))
         );
+    }
+}
+
+const JSON_INSTRUCTION: &str = "Respond with a single valid JSON object. Do not include markdown.";
+
+fn agy_json_reply(text: &str) -> String {
+    let event = json!({"event":"result", "result":{"status":"SUCCESS", "response":text}});
+    format!("read-stdin\nstdout {event}\nexit 0\n")
+}
+
+#[tokio::test]
+async fn cli_json_uses_existing_transport_with_a_json_system_instruction() {
+    let agy_reply = agy_json_reply(r#"{"block":true}"#);
+    let rows = [
+        (
+            "codex",
+            "gpt-5",
+            "read-stdin\nwrite last-message.txt {\"block\":true}\nexit 0\n",
+        ),
+        (
+            "droid",
+            "claude-sonnet-4-6",
+            "read-stdin\nstdout {\"block\":true}\nexit 0\n",
+        ),
+        ("grok", "grok-4", "stdout {\"block\":true}\nexit 0\n"),
+        ("agy", "gemini-3.7-flash", agy_reply.as_str()),
+    ];
+    let system = format!("Classify the response.\n\n{JSON_INSTRUCTION}");
+    for (provider, model, steps) in rows {
+        let script = format!("launch *\n{steps}");
+        let fixture = if provider == "grok" {
+            grok_file_fixture(&script)
+        } else {
+            Fixture::new(provider, &script)
+        };
+        let object = fixture
+            .service
+            .generate_json(TextGenerationRequest {
+                provider: Some(provider.into()),
+                model: Some(model.into()),
+                prompt: PROMPT.into(),
+                system_prompt: Some("Classify the response.".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{provider} JSON generation: {error:?}"));
+        assert_eq!(object.get("block"), Some(&Value::Bool(true)), "{provider}");
+        let record = fixture.record();
+        match provider {
+            "grok" => {
+                assert_grok_file_receipt(&fixture, &format!("{system}\n\n{}", composed_prompt()));
+            }
+            "agy" => {
+                let stdin = record.stdin.expect("AGY prompt over stdin");
+                let input: Value = serde_json::from_slice(&stdin).expect("AGY user message");
+                let content = input["message"]["content"].as_str().expect("AGY prompt");
+                assert!(content.contains(&system) && content.ends_with(PROMPT));
+            }
+            _ => {
+                let stdin = String::from_utf8(record.stdin.expect("JSON prompt over stdin"))
+                    .expect("UTF-8 prompt");
+                assert!(stdin.contains(&system) && stdin.ends_with(PROMPT));
+                assert_prompt_not_in_environment(&fixture.record());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_json_accepts_one_fenced_object() {
+    let fixture = Fixture::new(
+        "agy",
+        &format!(
+            "launch *\n{}",
+            agy_json_reply("```json\n{\"block\":false}\n```")
+        ),
+    );
+    let object = fixture
+        .service
+        .generate_json(agy_json_request())
+        .await
+        .expect("fenced object");
+    assert_eq!(object.get("block"), Some(&Value::Bool(false)));
+}
+
+#[tokio::test]
+async fn cli_json_outcome_preserves_the_first_valid_non_object() {
+    use gobby_ai::llm::generation::{JsonGenerationOutcome, JsonReplyKind};
+
+    let fixture = Fixture::new("agy", &format!("launch *\n{}", agy_json_reply("[true]")));
+    let result = fixture
+        .service
+        .generate_json_outcome(agy_json_request())
+        .await;
+    assert_eq!(
+        result.expect("typed non-object outcome"),
+        JsonGenerationOutcome::NonObject(JsonReplyKind::Array)
+    );
+}
+
+#[tokio::test]
+async fn cli_json_rejects_prose_multiple_objects_and_fenced_non_objects() {
+    for reply in [
+        "private-marker {\"block\":true} trailing prose",
+        "{\"private-marker\":true} {\"block\":true}",
+        "```json\n[\"private-marker\"]\n```",
+    ] {
+        let fixture = Fixture::new("agy", &format!("launch *\n{}", agy_json_reply(reply)));
+        let error = fixture
+            .service
+            .generate_json(agy_json_request())
+            .await
+            .expect_err("reply refused");
+        assert!(!format!("{error:?}").contains("private-marker"));
+        fixture.record();
+    }
+}
+
+#[tokio::test]
+async fn cli_json_checked_advances_after_a_refused_object() {
+    let fixture = Fixture::new(
+        "agy",
+        &format!(
+            "launch 1\n{}launch 2\n{}",
+            agy_json_reply(r#"{"block":"wrong type"}"#),
+            agy_json_reply(r#"{"block":true}"#),
+        ),
+    );
+    let request = TextGenerationRequest {
+        candidates: vec![
+            json!("agy/gemini-3.7-flash"),
+            json!("agy/gemini-3.7-flash-low"),
+        ],
+        provider: None,
+        model: None,
+        ..agy_json_request()
+    };
+    let object = fixture
+        .service
+        .generate_json_checked(request, |object| {
+            object
+                .get("block")
+                .and_then(Value::as_bool)
+                .map(|_| ())
+                .ok_or_else(|| "block must be a boolean".to_owned())
+        })
+        .await
+        .expect("second candidate passes the check");
+    assert_eq!(object.get("block"), Some(&Value::Bool(true)));
+}
+
+#[tokio::test]
+async fn cli_json_deadline_skips_do_not_open_the_provider_breaker() {
+    let fixture = Fixture::new(
+        "agy",
+        &format!("launch *\n{}", agy_json_reply(r#"{"block":true}"#)),
+    );
+    let now = tokio::time::Instant::now();
+    for _ in 0..12 {
+        let error = fixture
+            .service
+            .generate_json_before(
+                agy_json_request(),
+                now + Duration::from_secs(2),
+                Duration::from_secs(8),
+            )
+            .await
+            .expect_err("the hard deadline cannot accommodate CLI cleanup");
+        assert!(
+            matches!(error, gobby_ai::llm::GenerationError::Failed(message) if message.contains("timed out"))
+        );
+    }
+    assert!(
+        Record::read(fixture.dir.path(), 1).is_none(),
+        "short calls did not launch"
+    );
+    let object = fixture
+        .service
+        .generate_json(agy_json_request())
+        .await
+        .expect("the breaker is still closed");
+    assert_eq!(object.get("block"), Some(&Value::Bool(true)));
+    fixture.record();
+}
+
+fn agy_json_request() -> TextGenerationRequest {
+    TextGenerationRequest {
+        provider: Some("agy".into()),
+        model: Some("gemini-3.7-flash".into()),
+        prompt: PROMPT.into(),
+        ..Default::default()
     }
 }

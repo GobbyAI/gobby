@@ -1,0 +1,224 @@
+//! The operator command table, read only when the program is called `gobby`.
+//!
+//! The name selects a presentation and keeps these verbs dormant until the operator switch. It
+//! is never an authority: a verb that changes something asks for its caller's admission itself.
+//!
+//! Each verb owns one module with
+//! `pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput`,
+//! where `arguments` holds the words after the verb. A verb that is not ported yet answers
+//! through [`not_ported`].
+
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use super::comms::Console;
+use super::gdaemon_exec::Gdaemon;
+use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
+use super::rollback::python_repr;
+use super::{
+    comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
+    pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
+    service, sessions, skills, start, status, stop, CommandError,
+};
+
+/// The program name that reads operator verbs.
+const OPERATOR_PROGRAM: &str = "gobby";
+
+/// What a verb reads from its process. Tests build one instead of changing the environment.
+#[derive(Debug, Clone)]
+pub struct OperatorContext {
+    pub cwd: PathBuf,
+    pub gobby_home: PathBuf,
+    /// The managed binaries that promotions replace, as Python's `native_bin_dir`.
+    pub bin_dir: PathBuf,
+    /// `PATH`, searched for a `gdaemon` that `bin_dir` does not hold.
+    pub search_path: Option<OsString>,
+    /// `$GOBBY_SESSION_ID`.
+    pub session: Option<String>,
+    /// The daemon to ask, instead of the one that the environment and bootstrap file name.
+    pub daemon_url: Option<String>,
+}
+
+impl OperatorContext {
+    /// # Errors
+    ///
+    /// Fails when the working directory or the user's home cannot be found.
+    pub fn from_process() -> Result<Self, CommandError> {
+        let failed = |error: String| CommandError::connection(format!("Error: {error}"));
+        Ok(Self {
+            cwd: std::env::current_dir().map_err(|error| failed(error.to_string()))?,
+            gobby_home: gobby_core::gobby_home().map_err(|error| failed(error.to_string()))?,
+            bin_dir: gobby_core::installed_set::native_bin_dir()
+                .ok_or_else(|| failed("cannot determine home directory".into()))?,
+            search_path: std::env::var_os("PATH"),
+            session: std::env::var("GOBBY_SESSION_ID").ok(),
+            daemon_url: None,
+        })
+    }
+
+    /// The daemon's address.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the bootstrap file names no usable address.
+    pub fn daemon_url(&self) -> Result<String, CommandError> {
+        match &self.daemon_url {
+            Some(url) => Ok(url.clone()),
+            None => gobby_core::daemon_url::daemon_url()
+                .map_err(|error| CommandError::connection(format!("Error: {error}"))),
+        }
+    }
+
+    /// A client for the daemon. Without a readable credential its requests carry none and the
+    /// daemon refuses them, so a verb's help and usage errors need no credential.
+    ///
+    /// # Errors
+    ///
+    /// Fails on an unusable daemon address or credential.
+    pub fn client(&self) -> Result<OperatorClient, CommandError> {
+        let token = gobby_core::local_token::read_api_key_for(&self.gobby_home).ok();
+        OperatorClient::new(&self.daemon_url()?, token.as_deref().map(str::trim))
+    }
+
+    /// The installed `gdaemon`, for its one-shot subcommands. It is the one that a promotion
+    /// replaces, so that both use the same generation.
+    ///
+    /// # Errors
+    ///
+    /// Exits 3 when there is none.
+    pub fn gdaemon(&self) -> Result<Gdaemon, CommandError> {
+        Gdaemon::find(&self.bin_dir, self.search_path.as_deref())
+    }
+}
+
+/// Whether `program`, the first word of the process's command line, reads operator verbs.
+pub fn is_operator_program(program: &OsStr) -> bool {
+    let Some(name) = Path::new(program).file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    if cfg!(windows) {
+        let name = name.to_ascii_lowercase();
+        return name.strip_suffix(".exe").unwrap_or(&name) == OPERATOR_PROGRAM;
+    }
+    name == OPERATOR_PROGRAM
+}
+
+/// Runs `gobby ARGUMENTS`, prints its output and returns its exit code.
+pub fn dispatch(arguments: &[String]) -> i32 {
+    let output = OperatorContext::from_process()
+        .and_then(|context| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| CommandError::connection(format!("Error: {error}")))?;
+            Ok(runtime.block_on(run(arguments, &context)))
+        })
+        .unwrap_or_else(OperatorOutput::from_error);
+    // A reader that closed the pipe has all it wants; the verb's exit code still stands.
+    let _ = std::io::stdout().write_all(output.stdout.as_bytes());
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().write_all(output.stderr.as_bytes());
+    output.exit
+}
+
+/// Runs one operator command line.
+pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    let Some((verb, rest)) = arguments.split_first() else {
+        return not_ported("without a command");
+    };
+    if verb.starts_with('-') {
+        let option = verb.split_once('=').map_or(verb.as_str(), |(name, _)| name);
+        return match option {
+            "--help" | "--version" | "--config" => not_ported(option),
+            _ => misused(&format!("No such option {}.", python_repr(option))),
+        };
+    }
+    match verb.as_str() {
+        "config" => config::run(rest, context).await,
+        "cutover" => cutover::run(rest, context).await,
+        "datastores" => datastores::run(rest, context).await,
+        "health" => health::run(rest, context).await,
+        "hub-backup" => hub_backup::run(rest, context).await,
+        "lease" => lease::run(rest, context).await,
+        "pack" => pack::run(rest, context).await,
+        // Three modules answer for this group, so that each has one owner. `postgres` owns the
+        // group's own help and usage errors.
+        "postgres" => match rest.first().map(String::as_str) {
+            Some("backup" | "restore") => postgres_backup::run(rest, context).await,
+            Some("force-revoke-run" | "repair-code-index" | "scoped-roles") => {
+                postgres_admin::run(rest, context).await
+            }
+            _ => postgres::run(rest, context).await,
+        },
+        "qdrant" => qdrant::run(rest, context).await,
+        "restart" => restart::run(rest, context).await,
+        "rollback" => rollback::run(
+            rest,
+            &context.bin_dir,
+            context.session.as_deref(),
+            SystemTime::now(),
+        ),
+        "schema" => schema::run(rest, context).await,
+        "service" => service::run(rest, context).await,
+        "start" => start::run(rest, context).await,
+        "status" => status::run(rest, context).await,
+        "stop" => stop::run(rest, context).await,
+        "unpack" => pack::run_unpack(rest, context).await,
+        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "projects" | "rules" | "sessions"
+        | "skills" | "tasks" => match context.client() {
+            Ok(client) => run_with_client(verb, rest, context, &client).await,
+            Err(error) => OperatorOutput::from_error(error),
+        },
+        _ => misused(&format!("No such command {}.", python_repr(verb))),
+    }
+}
+
+/// The verbs that were ported before this table and take a ready client.
+async fn run_with_client(
+    verb: &str,
+    arguments: &[String],
+    context: &OperatorContext,
+    client: &OperatorClient,
+) -> OperatorOutput {
+    let cwd = &context.cwd;
+    match verb {
+        "comms" => match Console::stdin() {
+            Ok(mut console) => comms::run(arguments, client, &mut console).await,
+            Err(error) => {
+                OperatorOutput::from_error(CommandError::connection(format!("Error: {error}")))
+            }
+        },
+        "cron" => cron::run(arguments, cwd, client).await,
+        "hooks" => hooks::run(arguments, cwd, client).await,
+        "mcp-proxy" => mcp_proxy::run(arguments, cwd, client).await,
+        "memory" => memory::run(arguments, cwd, client).await,
+        "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
+        "rules" => rules::run(arguments, cwd, client).await,
+        "sessions" => sessions::run(arguments, cwd, client).await,
+        "skills" => skills::run(arguments, client).await,
+        _ => tasks::run(arguments, cwd, client).await,
+    }
+}
+
+/// The answer of a command whose native code has not landed. `command` follows `gobby`.
+pub(super) fn not_ported(command: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 1,
+        stderr: format!("Error: gobby {command} is not ported yet.\n"),
+        ..OperatorOutput::default()
+    }
+}
+
+/// Click's usage error for the top-level command.
+fn misused(message: &str) -> OperatorOutput {
+    OperatorOutput {
+        exit: 2,
+        stderr: format!(
+            "Usage: gobby [OPTIONS] COMMAND [ARGS]...\n\
+             Try 'gobby --help' for help.\n\nError: {message}\n"
+        ),
+        ..OperatorOutput::default()
+    }
+}

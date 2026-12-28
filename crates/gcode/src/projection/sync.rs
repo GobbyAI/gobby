@@ -9,7 +9,8 @@ use crate::config::Context;
 use crate::db;
 use crate::graph::code_graph::{self, BatchGate, GraphReadError, SnapshotHold};
 use crate::vector::code_symbols::{
-    self, CodeSymbolVectorLifecycle, VectorLifecycleError, embedding_source_from_context,
+    self, CodeSymbolVectorLifecycle, CodeSymbolVectorLifecycleOutput, VectorLifecycleError,
+    embedding_source_from_context,
 };
 use serde::{Deserialize, Serialize};
 
@@ -678,11 +679,24 @@ fn sync_graph_file(
     graph: &mut code_graph::CodeGraph<'_>,
     file_path: &str,
 ) -> anyhow::Result<ProjectionFileSyncOutcome> {
-    let Some(attempt) = db::mark_graph_sync_attempted(conn, &ctx.project_id, file_path)? else {
-        let Some(pin) = pinned::begin_graph_attempt(conn, &ctx.project_id, file_path)? else {
+    let Some(attempt) = ctx.write_index(conn, |tx| {
+        db::mark_graph_sync_attempted(tx, &ctx.project_id, file_path)
+    })?
+    else {
+        let Some(pin) = ctx.write_index(conn, |tx| {
+            pinned::begin_graph_attempt(tx, &ctx.project_id, file_path)
+        })?
+        else {
             return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
         };
-        let written = pinned::sync_graph_attempt(graph, conn, &ctx.project_id, file_path, &pin)?;
+        let written = pinned::sync_graph_attempt(
+            graph,
+            conn,
+            &ctx.project_id,
+            file_path,
+            &pin,
+            ctx.index_lease.as_ref(),
+        )?;
         return Ok(match written {
             Some(write) => ProjectionFileSyncOutcome::Synced {
                 symbols: write.symbols_synced,
@@ -691,6 +705,9 @@ fn sync_graph_file(
         });
     };
     let facts = db::read_graph_file_facts(conn, &ctx.project_id, file_path)?;
+    if let Some(lease) = &ctx.index_lease {
+        lease.admit(conn)?;
+    }
     graph.sync_file(
         &facts.file_path,
         &facts.content_hash,
@@ -700,13 +717,15 @@ fn sync_graph_file(
         &facts.inheritance,
         false,
     )?;
-    if !db::mark_graph_synced(
-        conn,
-        &ctx.project_id,
-        file_path,
-        &attempt.content_hash,
-        attempt.attempted_at,
-    )? {
+    if !ctx.write_index(conn, |tx| {
+        db::mark_graph_synced(
+            tx,
+            &ctx.project_id,
+            file_path,
+            &attempt.content_hash,
+            attempt.attempted_at,
+        )
+    })? {
         return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
     }
     // An overlay edit replaces the path's version; the new selector keeps the synced one.
@@ -725,11 +744,13 @@ struct VectorProjectionState<'a> {
 
 impl VectorProjectionState<'_> {
     fn sync_file(&mut self, file_path: &str) -> anyhow::Result<ProjectionFileSyncOutcome> {
-        let Some(attempt) =
-            db::mark_vector_sync_attempted(&mut self.conn, &self.ctx.project_id, file_path)?
+        let Some(attempt) = self.ctx.write_index(&mut self.conn, |tx| {
+            db::mark_vector_sync_attempted(tx, &self.ctx.project_id, file_path)
+        })?
         else {
-            let Some(pin) =
-                pinned::begin_vector_attempt(&mut self.conn, &self.ctx.project_id, file_path)?
+            let Some(pin) = self.ctx.write_index(&mut self.conn, |tx| {
+                pinned::begin_vector_attempt(tx, self.ctx, file_path)
+            })?
             else {
                 return Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile);
             };
@@ -758,11 +779,25 @@ impl VectorProjectionState<'_> {
         let symbols =
             code_symbols::fetch_symbols_for_file(&mut self.conn, &self.ctx.project_id, file_path)?;
         let symbol_count = symbols.len();
-        let sync = self.lifecycle.sync_file_symbols(file_path, &symbols);
-        if matches!(sync, Err(VectorLifecycleError::IndexedSourceChanged { .. })) {
-            return Ok(ProjectionFileSyncOutcome::SkippedSourceChanged);
+        let sync = sync_vector_symbols(
+            self.ctx,
+            &mut self.conn,
+            &mut self.lifecycle,
+            file_path,
+            &symbols,
+        );
+        if let Err(error) = sync {
+            if matches!(
+                error.downcast_ref(),
+                Some(VectorLifecycleError::IndexedSourceChanged { .. })
+            ) {
+                return Ok(ProjectionFileSyncOutcome::SkippedSourceChanged);
+            }
+            return Err(error);
         }
-        sync?;
+        if let Some(lease) = &self.ctx.index_lease {
+            lease.admit(&mut self.conn)?;
+        }
         code_symbols::prune_stale_file_points(
             &self.lifecycle,
             &mut self.conn,
@@ -770,13 +805,15 @@ impl VectorProjectionState<'_> {
             file_path,
             &symbols,
         )?;
-        if db::mark_vectors_synced(
-            &mut self.conn,
-            &self.ctx.project_id,
-            file_path,
-            &attempt.content_hash,
-            attempt.attempted_at,
-        )? {
+        if self.ctx.write_index(&mut self.conn, |tx| {
+            db::mark_vectors_synced(
+                tx,
+                &self.ctx.project_id,
+                file_path,
+                &attempt.content_hash,
+                attempt.attempted_at,
+            )
+        })? {
             Ok(ProjectionFileSyncOutcome::Synced {
                 symbols: symbol_count,
             })
@@ -784,6 +821,21 @@ impl VectorProjectionState<'_> {
             Ok(ProjectionFileSyncOutcome::SkippedMissingIndexedFile)
         }
     }
+}
+
+fn sync_vector_symbols(
+    ctx: &Context,
+    conn: &mut postgres::Client,
+    lifecycle: &mut CodeSymbolVectorLifecycle,
+    file_path: &str,
+    symbols: &[crate::models::Symbol],
+) -> anyhow::Result<CodeSymbolVectorLifecycleOutput> {
+    lifecycle.sync_file_symbols_with_admission(file_path, symbols, || {
+        if let Some(lease) = &ctx.index_lease {
+            lease.admit(conn)?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn vector_lifecycle_from_context(

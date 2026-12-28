@@ -22,7 +22,7 @@ use gobby_core::grant::{
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
 use gobby_runtime::RuntimeFamily;
-use gobby_test_support::hub_guard::{GuardMode, check_test_hub};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
@@ -302,10 +302,7 @@ impl TestDb {
 }
 
 async fn database_case(case: impl AsyncFnOnce(&TestDb) -> Result<()>) -> Result<()> {
-    let Ok(url) = std::env::var("DATABASE_URL") else {
-        eprintln!("DATABASE_URL unset; skipping isolated PostgreSQL grant test");
-        return Ok(());
-    };
+    let url = database_url_for_tests()?;
     ensure!(
         std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "grant tests require the protected isolated test hub"

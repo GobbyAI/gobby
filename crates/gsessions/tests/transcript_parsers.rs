@@ -388,7 +388,7 @@ fn decode_and_diagnostics_match_python() {
             .iter()
             .filter_map(|record| match record {
                 TranscriptRecord::Message(message) => message.content.as_str(),
-                TranscriptRecord::ToolEvent(_) => None,
+                TranscriptRecord::ToolEvent(_) | TranscriptRecord::GroupEnd => None,
             })
             .collect();
 
@@ -512,7 +512,7 @@ fn claude_record_diagnostics(kind: &str) -> Vec<Diagnostic> {
         .iter()
         .map(|record| match record {
             TranscriptRecord::Message(message) => message.content.as_str(),
-            TranscriptRecord::ToolEvent(_) => None,
+            TranscriptRecord::ToolEvent(_) | TranscriptRecord::GroupEnd => None,
         })
         .collect();
     assert_eq!(contents, [Some("made-up prompt")]);
@@ -824,7 +824,7 @@ fn codex_evidence_is_attributed_once() {
                 event.call_id.as_deref(),
                 event.arguments["content"].as_str(),
             )),
-            TranscriptRecord::Message(_) => None,
+            TranscriptRecord::Message(_) | TranscriptRecord::GroupEnd => None,
         })
         .collect();
     assert_eq!(

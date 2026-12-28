@@ -56,17 +56,25 @@ pub fn is_bundled_pipeline_path(path: &Path) -> bool {
 
 /// Publish pipelines from the embedded workflow tree.
 pub async fn sync_embedded_pipelines(pool: &Pool) -> PipelineSyncReport {
-    let files: Vec<_> = BUNDLED
-        .under(WORKFLOWS_ROOT)
-        .filter_map(|(key, bytes)| {
-            let relative_path = Path::new(key);
-            is_bundled_pipeline_path(relative_path).then(|| PipelineFile {
-                relative_path,
-                contents: std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8"),
-            })
-        })
-        .collect();
+    let files: Vec<_> = embedded_pipeline_files().collect();
     sync_bundled_pipelines(pool, &files).await
+}
+
+/// Bundled pipeline bodies used to detect drift and restore a definition.
+pub fn embedded_pipeline_templates() -> impl Iterator<Item = (String, Value)> {
+    embedded_pipeline_files()
+        .filter_map(|file| prepare_bundled_pipeline(file.contents.ok()?).ok().flatten())
+        .map(|template| (template.name, template.body))
+}
+
+fn embedded_pipeline_files() -> impl Iterator<Item = PipelineFile<'static>> {
+    BUNDLED.under(WORKFLOWS_ROOT).filter_map(|(key, bytes)| {
+        let relative_path = Path::new(key);
+        is_bundled_pipeline_path(relative_path).then(|| PipelineFile {
+            relative_path,
+            contents: std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8"),
+        })
+    })
 }
 
 /// Reconcile installed pipeline rows from an enumerated bundle. Callers must

@@ -17,15 +17,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use super::child::redact;
+use super::sync::{FailureKind, ProjectionFailure};
 
 /// Python's `_MAX_LOG_FILE_BYTES`.
 pub const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// Python's `backupCount`.
 pub const BACKUP_COUNT: u32 = 5;
+
+// Prune and nightly repair can write the same rotating log through different instances.
+static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The sweep step whose failure a record reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +142,45 @@ impl MaintenanceLog {
         project_id: &str,
         failure: LoggedFailure<'_>,
     ) -> Result<(), MaintenanceLogError> {
-        let line = render_failure(event, project_id, failure) + "\n";
+        self.record_line(render_failure(event, project_id, failure))
+    }
+
+    pub(super) fn record_nightly_repair(
+        &self,
+        run_id: &str,
+        project_id: &str,
+        root: &Path,
+        duration: Duration,
+        result: Result<(), &ProjectionFailure>,
+    ) -> Result<(), MaintenanceLogError> {
+        let status = match result {
+            Ok(()) => "completed",
+            Err(error) if error.kind == FailureKind::Timeout => "timed_out",
+            Err(_) => "failed",
+        };
+        let mut line = serde_json::json!({
+            "event": "nightly_repair",
+            "run_id": run_id,
+            "project_id": project_id,
+            "root_path": root.to_string_lossy(),
+            "duration_seconds": duration.as_secs_f64(),
+            "status": status,
+        });
+        if let Err(error) = result {
+            const DETAIL_LIMIT_BYTES: usize = 4096;
+            let mut detail = redact(&error.detail);
+            let mut end = DETAIL_LIMIT_BYTES.min(detail.len());
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            detail.truncate(end);
+            line["detail"] = Value::String(detail);
+        }
+        self.record_line(line.to_string())
+    }
+
+    fn record_line(&self, mut line: String) -> Result<(), MaintenanceLogError> {
+        line.push('\n');
         let size = line.len() as u64;
         if size > MAX_LOG_FILE_BYTES {
             return Err(MaintenanceLogError::TooLarge {
@@ -147,6 +190,9 @@ impl MaintenanceLog {
         }
         let mut fallback = self.fallback.lock().unwrap_or_else(PoisonError::into_inner);
         if !*fallback {
+            let _write = LOG_WRITE_LOCK
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let opened = self.open();
             *fallback = opened.is_err();
             match opened.and_then(|file| self.append(file, &line)) {
@@ -196,5 +242,37 @@ fn rename_if_present(from: &Path, to: &Path) -> io::Result<()> {
     match fs::rename(from, to) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         renamed => renamed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nightly_repair_records_duration_and_bounded_redacted_detail() {
+        let dir = tempfile::tempdir().expect("temporary log directory");
+        let log = MaintenanceLog::new(dir.path().join("maintenance.jsonl"));
+        let failure = ProjectionFailure::new(
+            FailureKind::Timeout,
+            format!("password=fixture-secret {}", "界".repeat(4096)),
+        );
+        log.record_nightly_repair(
+            "run",
+            "project",
+            dir.path(),
+            Duration::from_millis(1250),
+            Err(&failure),
+        )
+        .expect("write nightly record");
+
+        let line = fs::read_to_string(log.path()).expect("read nightly record");
+        let record: Value = serde_json::from_str(&line).expect("valid JSONL record");
+        let detail = record["detail"].as_str().expect("failure detail");
+        assert_eq!(record["status"], "timed_out");
+        assert_eq!(record["duration_seconds"], 1.25);
+        assert!((4094..=4096).contains(&detail.len()));
+        assert!(detail.ends_with('界'));
+        assert!(!line.contains("fixture-secret"));
     }
 }

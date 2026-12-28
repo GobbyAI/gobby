@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::front_door::FrontDoorState;
+use crate::front_door::hook_execution::HookExecution;
 use crate::front_door::hook_execution::lanes::{LaneOverrides, Lanes, fixture_handles};
 use crate::lifecycle::backend::{BackendConfig, BackendSupervisor};
 use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey};
@@ -135,6 +136,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(backend: RouteBackend) -> Result<Self> {
+        Self::with_processor_override(backend, true).await
+    }
+
+    async fn with_processor_override(
+        backend: RouteBackend,
+        override_processor: bool,
+    ) -> Result<Self> {
         let home = tempfile::tempdir()?;
         let root = home.path().to_path_buf();
         let pool = Arc::new(
@@ -197,8 +205,12 @@ impl Fixture {
             hub: MACHINE,
             ..fixture_handles(pool, Arc::clone(&parts.publisher))
         };
-        let lanes = Lanes::build(handles, Some(Arc::new(TestProcessor(processor.clone()))));
-        parts.extensions.insert(lanes);
+        if override_processor {
+            let lanes = Lanes::build(handles, Some(Arc::new(TestProcessor(processor.clone()))));
+            parts.extensions.insert(lanes);
+        } else {
+            parts.extensions.insert(handles);
+        }
         Ok(Self {
             home,
             host,
@@ -461,6 +473,40 @@ async fn native_processor_owns_cold_start_and_worker_respawn() -> Result<()> {
         assert_eq!(fixture.host.completed.load(Ordering::SeqCst), 1);
         assert!(!fixture.processor.is_running());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_processor_and_hook_execution_share_the_registered_lanes() -> Result<()> {
+    let Fixture {
+        home: _home,
+        mut parts,
+        served,
+        ..
+    } = Fixture::with_processor_override(RouteBackend::Native, false).await?;
+    let requested = processor_requested(&parts, RouteBackend::Native, true);
+    assert!(requested);
+    publish_door(served, &mut parts, requested).await;
+
+    let lanes = parts
+        .extensions
+        .get::<Lanes>()
+        .context("registered lanes")?;
+    let owner = parts
+        .extensions
+        .get::<ProcessorOwner>()
+        .context("processor owner")?;
+    let ProcessorOwner::Native(processor) = owner.as_ref() else {
+        anyhow::bail!("the native processor owns this generation");
+    };
+    let ctx = FamilyContext::new(parts);
+    let execution = HookExecution::new(ctx.clone());
+    let shared_lanes = execution.shares_lanes(&lanes);
+    let shared_processor = Arc::ptr_eq(processor, lanes.processor().context("lane processor")?);
+    let served = bind(&ctx).context("published hook door")?;
+    shutdown(Some(served)).await;
+    assert!(shared_lanes);
+    assert!(shared_processor);
     Ok(())
 }
 

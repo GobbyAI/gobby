@@ -30,10 +30,15 @@ pub(super) fn literal_files(
     let selectors = crate::visibility::visible_selectors_sql(ctx, "$1", "$2");
     let rows = conn.query(
         &format!(
-            "SELECT DISTINCT c.file_path FROM code_content_chunks c
-                  JOIN ({selectors}) visible ON visible.project_id = c.project_id
-                   AND visible.file_path = c.file_path AND visible.content_hash = c.content_hash
-                  WHERE strpos(c.content, $3) > 0"
+            "SELECT DISTINCT visible.file_path FROM ({selectors}) visible
+                  JOIN LATERAL (
+                      SELECT 1 FROM code_content_chunks c
+                      WHERE c.project_id = visible.project_id
+                        AND c.file_path = visible.file_path
+                        AND c.content_hash = visible.content_hash
+                        AND strpos(c.content, $3) > 0
+                      LIMIT 1
+                  ) matched ON TRUE"
         ),
         &[
             &db::id_param(&ctx.machine_id)?,

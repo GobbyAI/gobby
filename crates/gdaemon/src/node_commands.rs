@@ -47,13 +47,14 @@ literal_string!(CommandTag, "command");
 literal_string!(ReplyTag, "reply");
 literal_string!(SpawnCommandName, "agent.spawn");
 literal_string!(CancelCommandName, "agent.cancel");
+literal_string!(StopExactCommandName, "agent.stop_exact");
 literal_string!(WriteCommandName, "terminal.write");
 literal_string!(WorkspaceMergeName, "workspace.merge");
 literal_string!(WorkspaceRemoveName, "workspace.remove");
 literal_string!(CheckoutStatusName, "checkout.status");
 literal_string!(StaleReportCode, "stale_report");
 
-mod checkout_read;
+pub(crate) mod checkout_read;
 mod frame_dispatch;
 pub mod skills;
 mod workspace;
@@ -316,6 +317,12 @@ pub struct SpawnMonitor {
     pub init_timeout_seconds: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptTransport {
+    PrivateV1,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnPayload {
@@ -334,6 +341,8 @@ pub struct SpawnPayload {
     #[serde(deserialize_with = "Option::deserialize")]
     pub model: Option<String>,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_transport: Option<PromptTransport>,
     pub provider_args: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub reasoning_effort: Option<String>,
@@ -368,6 +377,20 @@ pub struct SpawnPayload {
     pub droid_mode: DroidMode,
     pub prewarm_pre_commit_store: bool,
     pub monitor: SpawnMonitor,
+}
+
+impl SpawnPayload {
+    pub(crate) fn has_private_composer_prompt(&self) -> bool {
+        if self.prompt_transport.is_none() || self.prompt.is_empty() {
+            return false;
+        }
+        match self.provider.as_str() {
+            "claude" => true,
+            "droid" => self.droid_mode == DroidMode::Interactive,
+            "grok" | "agy" => self.execution_mode.as_deref() == Some("interactive"),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,11 +452,34 @@ pub struct WriteCommand {
     pub payload: WritePayload,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopExactPayload {
+    pub run_id: String,
+    pub terminal_id: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub expected_host_epoch: Option<String>,
+    pub signal: CancelSignal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopExactCommand {
+    #[serde(rename = "type")]
+    pub frame_type: CommandTag,
+    #[serde(deserialize_with = "positive_u64")]
+    pub v: u64,
+    pub request_id: String,
+    pub command: StopExactCommandName,
+    pub payload: StopExactPayload,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum CommandFrame {
     Spawn(Box<SpawnCommand>),
     Cancel(CancelCommand),
+    StopExact(StopExactCommand),
     Write(WriteCommand),
     Merge(MergeCommand),
     Remove(RemoveCommand),
@@ -456,6 +502,22 @@ pub struct StoppedResult {
     pub stopped: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopExactStatus {
+    Stopped,
+    Absent,
+    Unproven,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopExactResult {
+    pub status: StopExactStatus,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub observed_host_epoch: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyResult {}
@@ -465,6 +527,7 @@ pub struct EmptyResult {}
 pub enum ReplyResult {
     Accepted(AcceptedResult),
     Stopped(StoppedResult),
+    StopExact(StopExactResult),
     Empty(EmptyResult),
     Merge(MergeResult),
     Remove(RemoveResult),

@@ -23,8 +23,8 @@ pub struct NativePools {
     pub terminal_authority: Option<Pool>,
 }
 
-/// How long a lease-scoped checkout may wait.
-const LEASE_ACQUIRE: Duration = Duration::from_secs(2);
+/// Database wait bound for native lease checkouts and front-door key lookups.
+pub(crate) const CONTROL_DB_WAIT: Duration = Duration::from_secs(2);
 
 /// The degraded name of a pool budget that could not be read.
 const DEGRADED_POOL: &str = "database_pool";
@@ -135,7 +135,7 @@ pub fn build_set(
 ) -> Result<NativePools> {
     let max_size = usize::try_from(share)?;
     let lease_pool = |name: &str| -> Result<Pool> {
-        let pool = build(url, name, LEASE_ACQUIRE)?;
+        let pool = build(url, name, CONTROL_DB_WAIT)?;
         pool.grow_at_startup(max_size)?;
         Ok(match fence {
             Some(fence) => pool.with_fence(fence.clone()),

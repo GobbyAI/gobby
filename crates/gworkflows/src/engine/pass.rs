@@ -54,6 +54,7 @@ mod wait_facts_tests;
 
 #[path = "pass/context.rs"]
 mod context;
+mod plan_note;
 mod rule_eval;
 
 pub mod tool_scope;
@@ -376,6 +377,7 @@ impl PassDriver {
             inline_blocks: Vec::new(),
             rule_name: String::new(),
             source: scope.source,
+            plan: Default::default(),
         };
         let mut gates = Vec::new();
         let mut matched = Vec::new();
@@ -450,6 +452,7 @@ pub(super) struct Run<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend> {
     /// The rule being evaluated, named by a failed condition or template's log line.
     rule_name: String,
     source: Option<&'static str>,
+    plan: plan_note::PlanNote,
 }
 
 impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, B> {
@@ -476,8 +479,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
             return Ok(false);
         }
         self.select_rule(&rule.name);
-        let fail_closed = rule.effects.iter().any(is_block);
-        if !self.condition(rule.when.as_ref(), fail_closed).await? {
+        if !self.rule_condition(rule).await? {
             return Ok(false);
         }
         // The replay and the retry-limit lane run block effects only.
@@ -564,6 +566,7 @@ impl<'p, 'q, 't, 'i, 'c, B: NodeCheckoutBackend + Send> Run<'p, 'q, 't, 'i, 'c, 
     fn finish(mut self, gates: Vec<BlockGate>, matched: Vec<Uuid>) -> PassOutcome {
         let context = std::mem::take(&mut self.context);
         self.response.add_context(context, false);
+        self.response.plan_write = self.plan.into_write().filter(|_| gates.is_empty());
         let outcome = if !gates.is_empty() {
             self.response.decision = HookDecision::Block;
             // The lifecycle renders the aggregate from `gates`; each gate keeps its own text here.

@@ -34,7 +34,7 @@ def _seed_resolved_tool_ids(state: RenderState, index: TranscriptIndex) -> None:
 
 
 def _seed_current_message_stub(state: RenderState, index: TranscriptIndex) -> str | None:
-    if not index.boundaries:
+    if not index.boundaries or index.last_group_closed:
         return None
     boundary = index.boundaries[-1]
     message_id = boundary.rendered_id or (

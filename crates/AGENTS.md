@@ -23,19 +23,36 @@ GOBBY_SCHEMA_TEST_DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:6089
 # Lint & format — match repo config; never relax lints to pass
 cargo clippy -p <package>                 # e.g. gobby-code, gobby-core, gobby-daemon, gobby-hooks
 cargo fmt -p <package> -- --check         # drop --check to auto-format
+```
 
+## Testing
+
+Run the setup check from the worktree root before every test run. It defines the
+required preflight for a valid test setup and prints a repair for each failure.
+
+    uv run --no-project --offline --no-python-downloads python -I -B scripts/test_setup_check.py rust
+
+Use `rust-db` for a run that needs the isolated hub named by `DATABASE_URL`.
+The check compares the recorded HTTP handshake with the checkout schema pin.
+Backup replay fixtures lack a schema stamp. Cutover's catalog preflight
+separately requires `GOBBY_SCHEMA_TEST_DATABASE_URL` as shown above.
+
+```bash
 # Tests — run through nextest, the repo's configured runner
 # (.config/nextest.toml routes DB-backed tests into a serial group; bare
 # `cargo test` bypasses that and flakes). Scope with -p or a filter —
 # workspace-wide runs are slow and mostly irrelevant to your change.
-cargo nextest run -p gobby-code
+# A test that needs a store fails when its setting is missing: DATABASE_URL for the
+# isolated test hub, GOBBY_TEST_FALKOR_PASSWORD for the isolated graph store and, for three
+# gcode tests, GCODE_RETIRE_TEST_QDRANT_URL for the isolated vector store. Without the
+# stores, select tests that need none with a filter, as here:
 cargo nextest run -p gobby-core -E 'test(grant)'
 cargo test --doc -p <package>             # nextest does not run doctests
 
 # PostgreSQL-backed gcore schema tests need the postgres feature and the test hub:
 DATABASE_URL=postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test cargo nextest run -p gobby-core --features postgres
 
-# gcode DB tests compile when DATABASE_URL is set at build time (GOBBY_POSTGRES_TEST_*
+# gcode DB tests always compile and fail without DATABASE_URL (GOBBY_POSTGRES_TEST_*
 # are ignored). The fixture applies the schema and seeds this machine's row itself, so
 # it works only in the `gobby_gcode_test` namespace on the hub DATABASE_URL names, never
 # gobby_test's pytest-managed schema. The fixture selects `gobby_gcode_test_v<compiled schema>_<root hash prefix>`

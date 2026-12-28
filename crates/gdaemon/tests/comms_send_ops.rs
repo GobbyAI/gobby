@@ -103,6 +103,7 @@ fn message_request(session_id: Option<&str>, metadata: Option<Map<String, Value>
         content: "hello".to_owned(),
         session_id: session_id.map(str::to_owned),
         metadata,
+        callback_project_id: None,
     }
 }
 

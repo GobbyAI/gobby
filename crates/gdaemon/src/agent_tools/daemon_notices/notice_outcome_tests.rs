@@ -17,9 +17,7 @@ use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{
-    DbUrlError, GuardMode, check_test_hub, database_url_for_tests,
-};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::json;
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
@@ -97,11 +95,7 @@ struct Rig {
 
 impl Rig {
     async fn open(stall: bool) -> Result<Option<Self>> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+        let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
         ensure!(
             guard.mode == GuardMode::TestHub,
@@ -266,9 +260,9 @@ impl<S: Subscriber> Layer<S> for Events {
     }
 }
 
-async fn assert_logged_outcomes(notice: Notice, stall: bool) -> Result<()> {
+async fn logged_outcome_count(notice: Notice, stall: bool) -> Result<Option<usize>> {
     let Some(rig) = Rig::open(stall).await? else {
-        return Ok(());
+        return Ok(None);
     };
     if !stall {
         rig.pool
@@ -328,12 +322,6 @@ async fn assert_logged_outcomes(notice: Notice, stall: bool) -> Result<()> {
                 && fields.contains_key("reason")
         })
         .collect();
-    assert_eq!(
-        outcomes.len(),
-        expected.len(),
-        "{notice:?} needs one outcome per accepted recipient; expected {expected:?} for rows \
-         {rows:?}; records seen: {records:?}"
-    );
     for &(session, reasons) in expected {
         let session_id = session.to_string();
         let message_id = rows[&session].0.to_string();
@@ -346,22 +334,62 @@ async fn assert_logged_outcomes(notice: Notice, stall: bool) -> Result<()> {
         assert_eq!(fields["message_id"], message_id, "{records:?}");
         assert!(reasons.contains(&fields["reason"].as_str()), "{records:?}");
     }
-    Ok(())
+    Ok(Some(outcomes.len()))
 }
 
 #[tokio::test]
 async fn daemon_back_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    assert_logged_outcomes(Notice::Back, true).await
+    if let Some(count) = logged_outcome_count(Notice::Back, true).await? {
+        assert_eq!(count, 4);
+    }
+    Ok(())
 }
 
+/// HOLD wakes nobody: each recipient keeps one unread row, and its log line says so.
 #[tokio::test]
-async fn daemon_hold_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    assert_logged_outcomes(Notice::Hold, true).await
+async fn daemon_hold_queues_one_row_per_accepted_recipient_without_a_wake() -> Result<()> {
+    let Some(rig) = Rig::open(false).await? else {
+        return Ok(());
+    };
+    let events = Events::default();
+    rig.send(Notice::Hold, Utc::now(), &StopFlag::new())
+        .with_subscriber(tracing_subscriber::registry().with(events.clone()))
+        .await;
+
+    assert!(rig.dispatcher.batches.lock().unwrap().is_empty());
+    let rows = rig.rows().await?;
+    assert_eq!(rows.keys().copied().collect::<Vec<_>>(), ACCEPTED);
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(session, (message, delivered))| {
+            assert!(!delivered, "{session} must keep its notice unread");
+            (
+                session.to_string(),
+                message.to_string(),
+                "queued".to_owned(),
+            )
+        })
+        .collect();
+    let records = events.0.lock().unwrap();
+    let mut outcomes: Vec<_> = records
+        .iter()
+        .filter(|Fields(fields)| fields.contains_key("message_id"))
+        .map(|Fields(fields)| {
+            let field = |name: &str| fields[name].clone();
+            (field("session_id"), field("message_id"), field("reason"))
+        })
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, expected, "{records:?}");
+    Ok(())
 }
 
 #[tokio::test]
 async fn notice_batch_completed_logs_delivered_and_declined() -> Result<()> {
-    assert_logged_outcomes(Notice::Back, false).await
+    if let Some(count) = logged_outcome_count(Notice::Back, false).await? {
+        assert_eq!(count, 3);
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -466,7 +494,11 @@ impl SendFacts for RestrictedRecipient {
         })
     }
 
-    fn seats<'a>(&'a self, _: &'a [Uuid]) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
+    fn seats<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a [Uuid],
+    ) -> BoxFut<'a, Result<Vec<SeatFacts>, DomainError>> {
         Box::pin(async {
             Ok(vec![
                 SeatFacts {

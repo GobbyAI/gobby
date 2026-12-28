@@ -8,13 +8,14 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Builder;
 use gobby_core::admission::AgentClaims;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::FrontDoorState;
-use gobby_daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
 
-const KEY: [u8; 32] = [41; 32];
+use super::daemon::front_door::FrontDoorState;
+use super::daemon::front_door::admission::agent::{AgentAuthority, AuthorityUnavailable};
+
+pub(super) const KEY: [u8; 32] = [41; 32];
 const SESSION: &str = "sess-1";
 const PROJECT: &str = "proj-a";
 const RUN: &str = "run-1";
@@ -54,28 +55,32 @@ pub(crate) fn seat_bearer(builder: Builder) -> Builder {
 
 /// [`seat_bearer`] with `separator` between the scheme and the token.
 pub(crate) fn seat_bearer_separated(builder: Builder, separator: &str) -> Builder {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        .cast_signed();
-    let token = mint_agent_token(
-        &KEY,
-        &AgentTokenClaims {
-            session_id: SESSION,
-            project_id: PROJECT,
-            machine_id: "machine-1",
-            iat: now - 60,
-            exp: now + 3600,
-            agent_run_id: Some(RUN),
-            managed_execution_id: None,
-            kind: Some("agent_run"),
-        },
-    );
+    let token = seat_token(&KEY, 3600);
     builder
         .header(AUTHORIZATION, format!("Bearer{separator}{token}"))
         .header("x-gobby-session-id", SESSION)
         .header("x-gobby-project-id", PROJECT)
         .header("x-gobby-caller-project-id", PROJECT)
         .header("x-gobby-agent-run-id", RUN)
+}
+
+pub(super) fn seat_token(signing_key: &[u8; 32], expires_in: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .cast_signed();
+    mint_agent_token(
+        signing_key,
+        &AgentTokenClaims {
+            session_id: SESSION,
+            project_id: PROJECT,
+            machine_id: "machine-1",
+            iat: now - 60,
+            exp: now + expires_in,
+            agent_run_id: Some(RUN),
+            managed_execution_id: None,
+            kind: Some("agent_run"),
+        },
+    )
 }

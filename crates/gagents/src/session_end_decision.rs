@@ -48,6 +48,8 @@ pub struct SessionEndFacts<'a> {
     /// The counters of the refreshed session row when there is one, else of the ended one.
     pub session_counters: [i64; 2],
     pub transcript_counters: Option<[i64; 2]>,
+    /// The caller ended the count for lack of time, so the transcript's activity is unknown.
+    pub transcript_cut: bool,
     pub attested_turns: u32,
     pub closed_task: Option<ClosedTask<'a>>,
     pub incomplete_step: Option<IncompleteStep<'a>>,
@@ -69,6 +71,9 @@ pub struct SessionEndDecision {
 }
 
 const NO_ACTIVITY_ERROR: &str = "Agent completed with no activity (0 tool calls, 0 turns)";
+/// Names no result text, unlike the no-activity error.
+const UNKNOWN_ACTIVITY_ERROR: &str =
+    "Agent transcript could not be counted in time, activity unknown";
 const INCOMPLETE_STEP_WORKFLOW_ERROR: &str = "Agent session ended before step workflow completed";
 /// `_AUTH_PROMPT_RE`'s literals, matched case-insensitively.
 const AUTH_PROMPTS: [&str; 5] = [
@@ -103,11 +108,11 @@ pub fn decide_session_end(facts: &SessionEndFacts<'_>) -> SessionEndDecision {
         let mut reason = incomplete_step_error(step);
         if idle {
             reason.push_str("\n\n");
-            reason.push_str(&no_activity_error(result));
+            reason.push_str(&idle_error(facts, result));
         }
         (SessionEndAction::Fail { reason }, result.to_owned())
-    } else if idle {
-        let reason = no_activity_error(result);
+    } else if idle && !(facts.transcript_cut && shows_work(result)) {
+        let reason = idle_error(facts, result);
         (SessionEndAction::Fail { reason }, result.to_owned())
     } else {
         (SessionEndAction::Complete, result.to_owned())
@@ -206,15 +211,41 @@ fn incomplete_step_error(step: &IncompleteStep<'_>) -> String {
     reason
 }
 
+/// Why a run without any counted activity failed.
+fn idle_error(facts: &SessionEndFacts<'_>, result: &str) -> String {
+    if facts.transcript_cut {
+        UNKNOWN_ACTIVITY_ERROR.to_owned()
+    } else {
+        no_activity_error(result)
+    }
+}
+
+/// A result that stands for a run whose activity is unknown. An auth prompt does not.
+fn shows_work(result: &str) -> bool {
+    !is_blank(result) && !has_auth_prompt(&last_lines(result))
+}
+
+fn is_blank(text: &str) -> bool {
+    text.trim_matches(is_python_space).is_empty()
+}
+
+fn last_lines(result: &str) -> String {
+    let lines = python_lines(result);
+    lines[lines.len().saturating_sub(20)..].join("\n")
+}
+
+fn has_auth_prompt(tail: &str) -> bool {
+    let folded = tail.to_lowercase();
+    AUTH_PROMPTS.iter().any(|prompt| folded.contains(prompt))
+}
+
 /// `format_no_activity_error` (`session_completion.py:32-42`).
 fn no_activity_error(result: &str) -> String {
-    if result.trim_matches(is_python_space).is_empty() {
+    if is_blank(result) {
         return NO_ACTIVITY_ERROR.to_owned();
     }
-    let lines = python_lines(result);
-    let tail = lines[lines.len().saturating_sub(20)..].join("\n");
-    let folded = tail.to_lowercase();
-    if AUTH_PROMPTS.iter().any(|prompt| folded.contains(prompt)) {
+    let tail = last_lines(result);
+    if has_auth_prompt(&tail) {
         return format!(
             "{NO_ACTIVITY_ERROR} - auth/trust prompt detected in pane output. Check \
              daemon-visible API/provider credentials or Claude Code login state."

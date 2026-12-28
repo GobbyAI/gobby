@@ -46,6 +46,20 @@
       ]
     },
     {
+      "path": "docs/guides/configuration-keys.md",
+      "anchors": [
+        "exact-keys",
+        "key-patterns"
+      ],
+      "evidence": [
+        "source-audit",
+        "focused-final-alias",
+        "config-package",
+        "docs-review",
+        "docs-final-review"
+      ]
+    },
+    {
       "path": "docs/guides/ai-configuration.md",
       "anchors": [
         "search-and-embedding-behavior",

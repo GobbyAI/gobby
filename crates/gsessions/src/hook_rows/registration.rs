@@ -1,3 +1,6 @@
+use gobby_core::checkout_admission::Error as CheckoutError;
+
+use crate::model::SessionRow;
 use crate::register::{
     LIVE_STATUSES, MissingTranscript, RegisterError, Registration, RegistrationDetails,
     register_with_details, retry_disappeared,
@@ -80,33 +83,26 @@ impl HookRows<'_> {
             terminal_context: hook.terminal_context.filter(|context| !context.is_empty()),
             workflow_name: hook.workflow_name,
             workspace_path: hook.project_path,
+            refused_workspace: None,
             run: self.run.run(),
         };
-        let result = retry_disappeared(|| async {
-            self.pool
-                .transaction(None, async |tx| -> Result<_, RegisterError> {
-                    let registered = register_with_details(
-                        tx,
-                        &registration,
-                        MissingTranscript::Clear,
-                        &details,
-                    )
-                    .await?;
-                    dispatch_after_commit(
-                        tx,
-                        self.status.clone(),
-                        StatusEffects {
-                            session_id: registered.row.id,
-                            project_id: registered.row.project_id,
-                            event: registered.event,
-                            transition: None,
-                        },
-                    );
-                    Ok(registered.row)
-                })
-                .await
-        })
-        .await;
+        let mut result = self.register_attempt(&registration, &details).await;
+        if bound_session.is_none()
+            && matches!(
+                &result,
+                Err(RegisterError::Checkout(
+                    CheckoutError::Busy | CheckoutError::Stale
+                ))
+            )
+        {
+            // Continue live hook processing after the refused transaction rolls back.
+            let detached = RegistrationDetails {
+                workspace_path: None,
+                refused_workspace: details.workspace_path,
+                ..details
+            };
+            result = self.register_attempt(&registration, &detached).await;
+        }
         let row = match result {
             Ok(row) => row,
             Err(RegisterError::BindingChanged) => return Ok(None),
@@ -147,6 +143,34 @@ impl HookRows<'_> {
         };
         self.cache_row(&row, &row.source);
         Ok(Some(row.id))
+    }
+
+    async fn register_attempt(
+        &self,
+        registration: &Registration<'_>,
+        details: &RegistrationDetails<'_>,
+    ) -> Result<SessionRow, RegisterError> {
+        retry_disappeared(|| async {
+            self.pool
+                .transaction(None, async |tx| -> Result<_, RegisterError> {
+                    let registered =
+                        register_with_details(tx, registration, MissingTranscript::Clear, details)
+                            .await?;
+                    dispatch_after_commit(
+                        tx,
+                        self.status.clone(),
+                        StatusEffects {
+                            session_id: registered.row.id,
+                            project_id: registered.row.project_id,
+                            event: registered.event,
+                            transition: None,
+                        },
+                    );
+                    Ok(registered.row)
+                })
+                .await
+        })
+        .await
     }
 
     async fn recover_registration(&self, query: HookExternalSession<'_>) -> Row {

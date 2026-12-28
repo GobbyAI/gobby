@@ -443,10 +443,7 @@ fn manifest_entry(row: ManifestRow, source_line: usize) -> Result<PlanManifestEn
     }
     let tdd = manifest_tdd(row.tdd)?;
     let task_type = normalize_task_type(&task_type)?;
-    if !matches!(
-        category.as_str(),
-        "code" | "config" | "docs" | "refactor" | "test"
-    ) {
+    if !is_expansion_category(&category) {
         return Err(Error::UnsupportedCategory(category));
     }
     if tdd && !matches!(category.as_str(), "code" | "config") {
@@ -455,7 +452,7 @@ fn manifest_entry(row: ManifestRow, source_line: usize) -> Result<PlanManifestEn
     let implementation_domain =
         optional_text(row.implementation_domain, Field::ImplementationDomain)?;
     match &implementation_domain {
-        Some(domain) if !matches!(domain.as_str(), "backend" | "frontend" | "fullstack") => {
+        Some(domain) if !is_implementation_domain(domain) => {
             return Err(Error::UnsupportedImplementationDomain(domain.clone()));
         }
         None if category == "code" => return Err(Error::MissingImplementationDomain),
@@ -521,9 +518,32 @@ fn normalize_task_type(value: &str) -> Result<String, Error> {
         "fix" | "nit" => "simple_fix",
         "performance" | "test" => "task",
         "research" => "research_spike",
-        "task" | "bug" | "feature" | "epic" | "chore" | "refactor" | "simple_fix"
-        | "research_spike" | "architecture_doc" | "prd_doc" => return Ok(task_type),
+        kind if is_normalized_task_type(kind) => return Ok(task_type),
         _ => return Err(Error::UnsupportedTaskType(value.to_owned())),
     };
     Ok(alias.to_owned())
+}
+
+pub(crate) fn is_normalized_task_type(kind: &str) -> bool {
+    matches!(
+        kind,
+        "task"
+            | "bug"
+            | "feature"
+            | "epic"
+            | "chore"
+            | "refactor"
+            | "simple_fix"
+            | "research_spike"
+            | "architecture_doc"
+            | "prd_doc"
+    )
+}
+
+pub(crate) fn is_expansion_category(category: &str) -> bool {
+    matches!(category, "code" | "config" | "docs" | "refactor" | "test")
+}
+
+pub(crate) fn is_implementation_domain(domain: &str) -> bool {
+    matches!(domain, "backend" | "frontend" | "fullstack")
 }

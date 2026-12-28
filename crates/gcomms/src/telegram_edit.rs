@@ -30,8 +30,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::telegram_adapter::{
-    MessageKey, NOT_CONNECTED, PendingKeyboard, TelegramAdapter, py_str, rate_limited,
-    remember_last, truthy,
+    MessageKey, NOT_CONNECTED, PendingKeyboard, TelegramAdapter, py_str, remember_last, truthy,
 };
 use crate::telegram_callbacks::KeyboardScope;
 use crate::telegram_decisions::{ChunkRecorder, EditError, StoredEdit};
@@ -116,6 +115,7 @@ impl TelegramAdapter {
         }
 
         let calls = Calls {
+            adapter: self,
             http: &http,
             chat_id: &key.0,
             message: edit.source.id,
@@ -328,6 +328,7 @@ struct Plan<'a> {
 
 /// The Bot API calls of one edit, all in one chat.
 struct Calls<'a> {
+    adapter: &'a TelegramAdapter,
     http: &'a TelegramHttp,
     chat_id: &'a str,
     /// The stored message, named in logs.
@@ -381,7 +382,9 @@ impl Calls<'_> {
         payload: &Value,
     ) -> Result<Map<String, Value>, TelegramHttpError> {
         self.http
-            .post_json(method, payload, None, &rate_limited)
+            .post_json(method, payload, None, &|wait| {
+                self.adapter.rate_limited(wait)
+            })
             .await
     }
 

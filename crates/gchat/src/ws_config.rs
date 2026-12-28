@@ -6,9 +6,10 @@ use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsClaim, WsConnection, WsFrame, WsHandlerError, WsSchedule};
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, LiveConversation, caller_permits};
+use crate::ws_turn::TurnIdentity;
 
 pub(crate) const fn config_claim(message_type: &'static str) -> WsClaim {
     WsClaim {
@@ -26,7 +27,7 @@ pub enum ChatMode {
 }
 
 impl ChatMode {
-    pub(crate) fn parse(value: &str) -> Option<Self> {
+    pub fn parse(value: &str) -> Option<Self> {
         match value {
             "normal" | "accept_edits" => Some(Self::Normal),
             "bypass" => Some(Self::Bypass),
@@ -58,7 +59,6 @@ pub struct LiveConfig {
     pub provider: Option<String>,
     pub agent_name: Option<String>,
     pub workspace_generation: u64,
-    pub plan_waiting: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -69,6 +69,7 @@ pub struct PendingChatConfig {
     pub project_id: Option<String>,
     pub worktree_path: Option<String>,
     session_id: Option<String>,
+    pub(crate) reset_plan_target: Option<TurnIdentity>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,6 +237,14 @@ enum Request<'a> {
     Switch(Switch<'a>),
 }
 
+/// Own the validated selector until the switch finishes, even if its frame is dropped.
+enum IdleChange {
+    Status,
+    Project(String),
+    Provider(String),
+    Worktree(String),
+}
+
 fn field<'a>(frame: &'a Value, name: &str) -> Option<&'a str> {
     frame
         .get(name)
@@ -377,10 +386,11 @@ impl ChatRuntime {
         let result = match parse_request(kind, frame) {
             Ok(Some((target, request))) => {
                 let lock = self.configuration_lock(&target);
-                let _guard = lock.lock().await;
+                let guard = lock.lock_owned().await;
                 match target {
                     ConfigTarget::Conversation(id) => {
-                        self.configure_conversation(connection, &id, request).await
+                        self.configure_conversation(connection, &id, request, guard)
+                            .await
                     }
                     ConfigTarget::AttachedSession(id) => {
                         self.configure_attached(&connection.caller, &id, request)
@@ -408,6 +418,7 @@ impl ChatRuntime {
         connection: &WsConnection,
         id: &str,
         request: Request<'_>,
+        guard: OwnedMutexGuard<()>,
     ) -> Result<Option<Value>, ConfigError> {
         let (live, mut pending) = {
             let state = self.state();
@@ -420,12 +431,19 @@ impl ChatRuntime {
                     .unwrap_or_default(),
             )
         };
+        let preparing = self.pending_turn_target(id);
         let caller = &connection.caller;
         let old_project = live.as_ref().map(|(live, _)| live.project_id.as_str());
-        let project = old_project.or(pending.project_id.as_deref());
-        let session = live
-            .as_ref()
-            .map(|(live, _)| live.session_id.as_str())
+        let reset_target = pending.reset_plan_target.as_ref();
+        let project = reset_target
+            .map(|target| target.project_id.as_str())
+            .or(old_project)
+            .or(preparing.as_ref().map(|turn| turn.project_id.as_str()))
+            .or(pending.project_id.as_deref());
+        let session = reset_target
+            .map(|target| target.session_id.as_str())
+            .or_else(|| live.as_ref().map(|(live, _)| live.session_id.as_str()))
+            .or(preparing.as_ref().map(|turn| turn.session_id.as_str()))
             .or(pending.session_id.as_deref());
         if !caller_permits(caller, project, session) {
             return Err(ConfigError::denied());
@@ -434,10 +452,11 @@ impl ChatRuntime {
         let change = match request {
             Request::Mode(mode) => {
                 if let Some((live, config)) = &live {
-                    self.change_live_mode(caller, id, live, config, mode)
+                    self.change_live_mode(caller, id, live, config, mode, preparing.is_some())
                         .await?;
                 } else {
                     pending.mode = Some(mode.as_str().into());
+                    pending.reset_plan_target = None;
                     self.state()
                         .pending_configuration
                         .insert(id.into(), pending);
@@ -451,7 +470,6 @@ impl ChatRuntime {
         let generation = live.as_ref().map_or(0, |(_, config)| {
             config.workspace_generation.saturating_add(1)
         });
-        let worktree;
         let (update, reply) = match change {
             Switch::Agent(name) => {
                 let old_name = live
@@ -467,12 +485,14 @@ impl ChatRuntime {
                 }
                 pending.agent_name = Some(name.into());
                 (
-                    IdleUpdate::Status,
+                    IdleChange::Status,
                     json!({"type": "agent_changed", "conversation_id": id, "agent_name": name}),
                 )
             }
             Switch::Project(next) => {
-                if !caller_permits(caller, Some(next), session) {
+                if !caller_permits(caller, Some(next), session)
+                    || reset_target.is_some_and(|target| target.project_id != next)
+                {
                     return Err(ConfigError::denied());
                 }
                 if old_project == Some(next) {
@@ -481,10 +501,7 @@ impl ChatRuntime {
                 }
                 pending.worktree_path = None;
                 (
-                    IdleUpdate::Project {
-                        project_id: next,
-                        workspace_generation: generation,
-                    },
+                    IdleChange::Project(next.into()),
                     json!({"type": "project_switched", "conversation_id": id, "old_project_id": old_project, "new_project_id": next}),
                 )
             }
@@ -497,52 +514,23 @@ impl ChatRuntime {
                 }
                 pending.provider = Some(provider.into());
                 (
-                    IdleUpdate::Provider(provider),
+                    IdleChange::Provider(provider.into()),
                     json!({"type": "provider_switched", "conversation_id": id, "old_provider": old_provider, "provider": provider}),
                 )
             }
             Switch::Worktree(selector) => {
-                worktree = self
+                let worktree = self
                     .config_host()?
                     .worktree(caller, project, selector)
                     .await?;
                 pending.worktree_path = Some(worktree.path.clone());
                 (
-                    IdleUpdate::Worktree {
-                        path: &worktree.path,
-                        workspace_generation: generation,
-                    },
+                    IdleChange::Worktree(worktree.path.clone()),
                     json!({"type": "worktree_switched", "conversation_id": id, "worktree_path": worktree.path, "new_branch": worktree.branch}),
                 )
             }
         };
 
-        if let Some((live, _)) = &live {
-            let host = self.config_host()?;
-            host.apply(
-                caller,
-                ConfigEffect::CancelTurn {
-                    conversation_id: id,
-                },
-            )
-            .await?;
-            self.cancel_configured_turn(id, live).await;
-            host.apply(
-                caller,
-                ConfigEffect::PersistIdle {
-                    session_id: &live.session_id,
-                    update,
-                },
-            )
-            .await?;
-            host.apply(
-                caller,
-                ConfigEffect::StopConversation {
-                    conversation_id: id,
-                },
-            )
-            .await?;
-        }
         let project_changed = matches!(change, Switch::Project(next) if project != Some(next));
         pending.session_id = if project_changed {
             None
@@ -553,20 +541,91 @@ impl ChatRuntime {
             Switch::Project(next) => Some(next.into()),
             _ => project.map(str::to_owned),
         };
-        {
-            let mut state = self.state();
-            if live.is_some() {
-                state.conversations.remove(id);
-                state.unsettled_modes.remove(id);
+        let rebind = matches!(update, IdleChange::Project(_));
+        let runtime = self.teardown_handle();
+        let caller = caller.clone();
+        let conversation = id.to_owned();
+        let task = tokio::spawn(async move {
+            let id = conversation;
+            let result = async {
+                if let Some(target) = &preparing {
+                    runtime
+                        .interrupt_preparation(target)
+                        .await
+                        .map_err(ConfigError::invalid)?;
+                }
+                if let Some((live, _)) = &live {
+                    let host = runtime.config_host()?;
+                    host.apply(
+                        &caller,
+                        ConfigEffect::CancelTurn {
+                            conversation_id: &id,
+                        },
+                    )
+                    .await?;
+                    runtime
+                        .cancel_configured_turn(&id, live)
+                        .await
+                        .map_err(ConfigError::invalid)?;
+                    host.apply(
+                        &caller,
+                        ConfigEffect::StopConversation {
+                            conversation_id: &id,
+                        },
+                    )
+                    .await?;
+                    let update = match &update {
+                        IdleChange::Status => IdleUpdate::Status,
+                        IdleChange::Provider(provider) => IdleUpdate::Provider(provider),
+                        IdleChange::Project(project_id) => IdleUpdate::Project {
+                            project_id,
+                            workspace_generation: generation,
+                        },
+                        IdleChange::Worktree(path) => IdleUpdate::Worktree {
+                            path,
+                            workspace_generation: generation,
+                        },
+                    };
+                    host.apply(
+                        &caller,
+                        ConfigEffect::PersistIdle {
+                            session_id: &live.session_id,
+                            update,
+                        },
+                    )
+                    .await?;
+                }
+                Ok::<_, ConfigError>(())
             }
-            if project_changed {
-                state
-                    .connections
-                    .retain(|_, binding| binding.conversation_id != id);
+            .await;
+            if result.is_err() {
+                tracing::warn!("Chat configuration switch failed");
             }
-            state.pending_configuration.insert(id.into(), pending);
-        }
-        if matches!(change, Switch::Project(_)) {
+            result?;
+            {
+                let mut state = runtime.state();
+                if live.is_some() {
+                    state.conversations.remove(&id);
+                    state.provider_modes.remove(&id);
+                    state.tool_contexts.remove(&id);
+                    if state.unsettled_modes.remove(&id) {
+                        pending.mode = Some(ChatMode::Plan.as_str().into());
+                    }
+                }
+                if project_changed {
+                    state.clear_continuation_context(&id);
+                    state
+                        .connections
+                        .retain(|_, binding| binding.conversation_id != id);
+                }
+                state.pending_configuration.insert(id.clone(), pending);
+            }
+            Ok::<_, ConfigError>(guard)
+        });
+        let _guard = task
+            .await
+            .map_err(|_| ConfigError::invalid("Chat configuration switch failed"))??;
+        if rebind {
             self.bind_configuration(connection, id);
         }
         Ok(Some(reply))
@@ -574,22 +633,25 @@ impl ChatRuntime {
 
     fn bind_configuration(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
-        let project_id = state
-            .conversations
-            .get(id)
-            .map(|(live, _)| live.project_id.clone())
-            .or_else(|| {
+        let (project_id, session_id) = match state.conversations.get(id) {
+            Some((live, _)) => (Some(live.project_id.clone()), Some(live.session_id.clone())),
+            None => (
                 state
                     .pending_configuration
                     .get(id)
-                    .and_then(|pending| pending.project_id.clone())
-            });
+                    .and_then(|pending| pending.project_id.clone()),
+                None,
+            ),
+        };
         state.connections.insert(
             connection.id,
-            ChatBinding {
-                conversation_id: id.into(),
+            ChatBinding::for_connection(
+                id.into(),
                 project_id,
-            },
+                session_id,
+                &connection.caller,
+                &connection.sender,
+            ),
         );
     }
 
@@ -600,25 +662,28 @@ impl ChatRuntime {
         live: &LiveConversation,
         config: &LiveConfig,
         mode: ChatMode,
+        preparing: bool,
     ) -> Result<(), ConfigError> {
         if config.mode == mode && !self.state().unsettled_modes.contains(id) {
+            self.state().provider_modes.remove(id);
             return Ok(());
         }
-        let host = self.config_host()?;
         // An error or cancellation can occur after the provider applies the change.
         // Keep reconciling requests, including requests for the old mode, until
         // provider permissions and stored variables have both been updated.
         self.state().unsettled_modes.insert(id.into());
-        host.apply(
-            caller,
-            ConfigEffect::SyncLiveMode {
-                conversation_id: id,
-                mode,
-            },
-        )
-        .await?;
-        let release = mode != ChatMode::Plan && config.plan_waiting;
-        if release {
+        let host = self.config_host()?;
+        if !preparing {
+            host.apply(
+                caller,
+                ConfigEffect::SyncLiveMode {
+                    conversation_id: id,
+                    mode,
+                },
+            )
+            .await?;
+        }
+        if mode != ChatMode::Plan {
             host.apply(
                 caller,
                 ConfigEffect::ReleasePlanAsRequestChanges {
@@ -626,24 +691,30 @@ impl ChatRuntime {
                 },
             )
             .await?;
-            if let Some((_, config)) = self.state().conversations.get_mut(id) {
-                config.plan_waiting = false;
-            }
         }
-        host.apply(
-            caller,
-            ConfigEffect::PersistModeVariables {
-                session_id: &live.session_id,
-                mode,
-            },
-        )
-        .await?;
+        self.persist_turn_mode(caller, &live.session_id, mode)
+            .await?;
         let mut state = self.state();
         if let Some((_, config)) = state.conversations.get_mut(id) {
             config.mode = mode;
         }
+        state.provider_modes.remove(id);
         state.unsettled_modes.remove(id);
         Ok(())
+    }
+
+    pub(crate) async fn persist_turn_mode(
+        &self,
+        caller: &Caller,
+        session_id: &str,
+        mode: ChatMode,
+    ) -> Result<(), ConfigError> {
+        self.config_host()?
+            .apply(
+                caller,
+                ConfigEffect::PersistModeVariables { session_id, mode },
+            )
+            .await
     }
 
     async fn validate_agent(
