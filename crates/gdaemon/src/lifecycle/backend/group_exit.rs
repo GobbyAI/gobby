@@ -231,7 +231,66 @@ fn live_member(stat: &[u8], group: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::live_member;
+    use super::{POLL, leader_exit, live_member};
+    use anyhow::{Context, Result};
+    use std::{io, time::Duration};
+    use tokio::{
+        process::Command,
+        time::{sleep, timeout},
+    };
+
+    #[tokio::test]
+    async fn stopped_leader_is_not_treated_as_exited() -> Result<()> {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exit 7"])
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = i32::try_from(child.id().context("spawned fixture has no PID")?)?;
+        let id = libc::id_t::try_from(pid)?;
+        let event = timeout(Duration::from_secs(5), async {
+            loop {
+                // SAFETY: siginfo_t is a C POD type; waitid fills it below.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: info is a valid out-parameter and WNOWAIT leaves the child waitable.
+                let waited = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        id,
+                        &raw mut info,
+                        libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+                    )
+                };
+                if waited != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if info.si_code != 0 {
+                    return Ok(info.si_code);
+                }
+                sleep(POLL).await;
+            }
+        })
+        .await??;
+        assert_eq!(event, libc::CLD_STOPPED);
+
+        let mut exited = std::pin::pin!(leader_exit(pid));
+        assert!(
+            timeout(Duration::from_millis(500), &mut exited)
+                .await
+                .is_err(),
+            "a stopped leader was reported as exited"
+        );
+        // SAFETY: pid belongs to the test's own unreaped child.
+        if unsafe { libc::kill(pid, libc::SIGCONT) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        assert!(timeout(Duration::from_secs(5), &mut exited).await??);
+        assert_eq!(
+            timeout(Duration::from_secs(5), child.wait()).await??.code(),
+            Some(7)
+        );
+        Ok(())
+    }
 
     /// A stat line for pid 42 with the given command name bytes, state, pgrp and thread count.
     fn line(comm: &[u8], state: &str, pgrp: i32, threads: u32) -> Vec<u8> {
