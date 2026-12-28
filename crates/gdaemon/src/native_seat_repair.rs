@@ -264,10 +264,11 @@ impl NativeSeatRepair {
             .pop()
             .filter(|locked| unchanged(locked, session))
             .ok_or(Abort::Refused(Refusal::SessionChanged))?;
-        let terminal = repository::get_for_update(tx, proven.terminal.id)
-            .await?
-            .filter(|row| eligible(row, seat) && row.host_epoch == proven.terminal.host_epoch)
-            .ok_or(Abort::Refused(Refusal::TerminalChanged))?;
+        let terminal =
+            session_binding::lock_open_panes(tx, proven.terminal.id, session.id, self.machine)
+                .await?
+                .filter(|row| eligible(row, seat) && row.host_epoch == proven.terminal.host_epoch)
+                .ok_or(Abort::Refused(Refusal::TerminalChanged))?;
         let previous = self.stale_holder(tx, terminal.id, session.id).await?;
         self.check_competitors(tx, session, proven).await?;
         let fresh = match inspect_foreground(probe, &seat.terminal_context) {
@@ -292,6 +293,8 @@ impl NativeSeatRepair {
         if outcome == session_binding::BindOutcome::Refused {
             return Err(Abort::Refused(Refusal::LiveHolder));
         }
+        session_binding::release_other_open_panes(tx, terminal.id, session.id, self.machine)
+            .await?;
         let rows = HookRows::new(&self.pool, &self.status, None, self.machine);
         rows.backfill_terminal_context_in(tx, session.id, &proven.context, &locked)
             .await?

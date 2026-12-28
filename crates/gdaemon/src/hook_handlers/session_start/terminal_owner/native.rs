@@ -24,6 +24,7 @@ use crate::front_door::hook_execution::lanes::TurnComposer;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
 
 mod proven_pane;
+pub mod reported_pane;
 pub use proven_pane::ProvenPane;
 
 /// Database and composer services for the dormant, local SessionStart owner.
@@ -303,15 +304,16 @@ impl NativeTerminalStore {
                 let Some(stored) = lock_admitted(tx, row, false, statuses).await? else {
                     return Ok(TerminalBindOutcome::NoCandidate);
                 };
-                let Some(terminal) = repository::get_for_update(tx, terminal_id)
-                    .await?
-                    .filter(|terminal| in_scope(terminal, row))
+                let Some(terminal) =
+                    session_binding::lock_open_panes(tx, terminal_id, row.id, self.machine)
+                        .await?
+                        .filter(|terminal| in_scope(terminal, row))
                 else {
                     return Ok(TerminalBindOutcome::NoCandidate);
                 };
                 let previous = terminal.session_id.filter(|id| *id != row.id);
                 let held = if let Some(holder) = previous {
-                    held_by_other(tx, holder, row).await?
+                    held_by_other(tx, holder, row.project_id, row.machine_id).await?
                 } else {
                     false
                 };
@@ -345,7 +347,16 @@ impl NativeTerminalStore {
                 .await?;
                 self.announce_cleared(tx, &outcome);
                 Ok(match outcome {
-                    session_binding::BindOutcome::Bound { .. } => TerminalBindOutcome::Bound,
+                    session_binding::BindOutcome::Bound { .. } => {
+                        session_binding::release_other_open_panes(
+                            tx,
+                            terminal.id,
+                            row.id,
+                            self.machine,
+                        )
+                        .await?;
+                        TerminalBindOutcome::Bound
+                    }
                     session_binding::BindOutcome::Refused => {
                         clear_evaluated_refusal(tx, row, &terminal, stored, proof, &self.status)
                             .await?;
@@ -405,13 +416,18 @@ async fn lock_admitted(
     .transpose()
 }
 
-async fn held_by_other(tx: &Transaction<'_>, holder: Uuid, row: &StartRow) -> anyhow::Result<bool> {
+async fn held_by_other(
+    tx: &Transaction<'_>,
+    holder: Uuid,
+    project: Uuid,
+    machine: Uuid,
+) -> anyhow::Result<bool> {
     let previous = tx
         .query_opt(
             "SELECT status, terminal_context FROM sessions
          WHERE id = $1 AND project_id = $2 AND machine_id = $3 AND session_type = 'terminal'
          FOR SHARE SKIP LOCKED",
-            &[&holder, &row.project_id, &row.machine_id],
+            &[&holder, &project, &machine],
         )
         .await?;
     let Some(previous) = previous else {
@@ -509,6 +525,7 @@ async fn clear_context(
         return Ok(());
     }
     context.remove("gobby_terminal_id");
+    context.remove("gobby_pane_ref");
     tx.execute(
         "UPDATE sessions SET terminal_context = $2, updated_at = now() WHERE id = $1",
         &[&row.id, &Value::Object(context)],

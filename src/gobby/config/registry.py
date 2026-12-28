@@ -614,6 +614,7 @@ def is_removed_config_store_key(key: str) -> bool:
 _RESTART_PATHS = frozenset(
     {
         "cors_origins",
+        "hooks.terminal_probe_max_threads",
         "http_body_drain_timeout_ms",
         "mcp_allowed_hosts",
         "test_mode",

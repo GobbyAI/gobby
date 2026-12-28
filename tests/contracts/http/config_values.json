@@ -663,7 +663,9 @@
           "pre_dispatch_error_deadline_ms": 5000,
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
-          "provider_timeout": 120
+          "provider_timeout": 120,
+          "terminal_probe_max_threads": 4,
+          "terminal_probe_timeout_ms": 100
         },
         "import_mcp_server": {
           "candidates": [
@@ -1864,7 +1866,9 @@
           "pre_dispatch_error_deadline_ms": 5000,
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
-          "provider_timeout": 120
+          "provider_timeout": 120,
+          "terminal_probe_max_threads": 4,
+          "terminal_probe_timeout_ms": 100
         },
         "import_mcp_server": {
           "candidates": [

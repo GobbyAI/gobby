@@ -10,6 +10,9 @@ use serde_json::json;
 use super::*;
 use crate::hook_handlers::session_start::admission::StartRowKind;
 
+#[cfg(unix)]
+mod reported_pane;
+
 const SESSION: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
 const PROJECT: Uuid = Uuid::from_u128(3);
@@ -339,7 +342,9 @@ fn reuse_expires_holder_without_birth_and_transfers_binding() -> anyhow::Result<
                         expired.try_get::<_, Option<&str>>(1)?,
                         Some("context_reuse")
                     );
-                    assert!(!held_by_other(tx, old.id, &caller).await?);
+                    assert!(
+                        !held_by_other(tx, old.id, caller.project_id, caller.machine_id).await?
+                    );
                     Ok(session_binding::bind_session(
                         tx,
                         TERMINAL,
