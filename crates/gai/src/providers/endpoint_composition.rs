@@ -631,6 +631,14 @@ mod epoch_tests {
     }
 
     fn sealed_snapshot(revision: i64) -> Arc<AiConfigSnapshot> {
+        bound_snapshot(revision, "synthetic-fingerprint", Some("synthetic-sealed"))
+    }
+
+    fn bound_snapshot(
+        revision: i64,
+        fingerprint: &str,
+        sealed: Option<&str>,
+    ) -> Arc<AiConfigSnapshot> {
         let document = serde_json::from_value(json!({
             "active_values": {
                 (embedding_keys::AI_MODEL): "synthetic-embed",
@@ -642,8 +650,8 @@ mod epoch_tests {
             },
             "active_bindings": {"ai.generation.endpoints.synthetic.api_key": {
                 "reference": "$secret:synthetic-endpoint-key",
-                "fingerprint": "synthetic-fingerprint",
-                "sealed": "synthetic-sealed",
+                "fingerprint": fingerprint,
+                "sealed": sealed,
             }},
             "desired_values": {}, "desired_bindings": {}, "desired_overrides": {},
             "pending_restart_keys": [], "failed_live_keys": {},
@@ -653,6 +661,27 @@ mod epoch_tests {
             AiConfigSnapshot::from_active(ActiveState { revision, document }, "fixture")
                 .expect("valid synthetic configuration"),
         )
+    }
+
+    /// Every publication seals the same key again, with other bytes.
+    #[test]
+    fn only_another_key_renews_a_target_with_a_secret_key() {
+        let keys = RandomState::new();
+        let first = sealed_snapshot(1);
+        let target = project(&first, &keys).pop().expect("synthetic target");
+        let revision = |snapshot: &AiConfigSnapshot| {
+            snapshot.generation_endpoint_key_identity("synthetic", &keys)
+        };
+        let again = bound_snapshot(2, "synthetic-fingerprint", Some("other-sealed"));
+        assert_eq!(revision(&again), revision(&first), "the same key");
+        assert!(projects(&again, &keys, &target), "the target stays");
+
+        let rotated = bound_snapshot(2, "other-fingerprint", Some("other-sealed"));
+        let unsealed = bound_snapshot(2, "synthetic-fingerprint", None);
+        for changed in [rotated, unsealed] {
+            assert_ne!(revision(&changed), revision(&first));
+            assert!(!projects(&changed, &keys, &target));
+        }
     }
 
     #[test]

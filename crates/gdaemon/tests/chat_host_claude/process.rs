@@ -2,15 +2,15 @@
 use std::ffi::OsString;
 use std::os::unix::fs::symlink;
 
+use gobby_ai::llm::endpoint_prepare::{CREDENTIAL, MODEL_NAME, REMOVED, SELECTOR, UNKNOWN};
 use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
 use gobby_core::acp::ChildEnvironment;
-use gobby_daemon::chat_hosts::claude::{
-    ENDPOINT_MODEL, LOCAL_MODEL, NO_CLI, NO_FOLDER, NO_GMCP, SANDBOX,
-};
+use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP, SANDBOX};
 use serde_json::json;
 
+use super::endpoint::{BASE, Endpoints, KEY, LOCKED, LOST};
 use super::*;
 
 /// A daemon folder with a CLI, the managed helper and a workspace.
@@ -42,24 +42,13 @@ impl Files {
     }
 
     fn launch(&self) -> ProviderLaunch {
+        launch(self.at("workspace"))
+    }
+
+    fn launch_on(&self, model: &str) -> ProviderLaunch {
         ProviderLaunch {
-            cwd: self.at("workspace"),
-            workspace_generation: 1,
-            model: Some("claude-fixture".into()),
-            reasoning_effort: None,
-            permission_mode: ChatMode::Normal,
-            sandbox: SandboxSnapshot {
-                policy_hash: String::new(),
-                policy: SandboxPolicy::Disabled,
-            },
-            daemon_port: 1,
-            websocket_port: 2,
-            provider_resume_id: None,
-            session_ref: Some("#7".into()),
-            source_session_id: None,
-            history: LaunchHistory::None,
-            system_prompt_override: None,
-            agy_hook_proof: None,
+            model: Some(model.into()),
+            ..self.launch()
         }
     }
 
@@ -83,6 +72,28 @@ impl Files {
 
     fn ambient(&mut self, name: &str, value: &str) {
         self.port.ambient.insert(name.into(), value.into());
+    }
+}
+
+pub(super) fn launch(cwd: PathBuf) -> ProviderLaunch {
+    ProviderLaunch {
+        cwd,
+        workspace_generation: 1,
+        model: Some("claude-fixture".into()),
+        reasoning_effort: None,
+        permission_mode: ChatMode::Normal,
+        sandbox: SandboxSnapshot {
+            policy_hash: String::new(),
+            policy: SandboxPolicy::Disabled,
+        },
+        daemon_port: 1,
+        websocket_port: 2,
+        provider_resume_id: None,
+        session_ref: Some("#7".into()),
+        source_session_id: None,
+        history: LaunchHistory::None,
+        system_prompt_override: None,
+        agy_hook_proof: None,
     }
 }
 
@@ -230,20 +241,139 @@ async fn a_missing_gmcp_refuses() -> Result<()> {
 }
 
 #[tokio::test]
-async fn local_and_endpoint_models_are_refused() -> Result<()> {
+async fn a_model_that_cannot_be_prepared_is_refused() -> Result<()> {
     let files = Files::new()?;
     for (model, text) in [
-        ("local", LOCAL_MODEL),
-        ("endpoint:fixture", ENDPOINT_MODEL),
-        ("endpoint:fixture/model", ENDPOINT_MODEL),
+        ("local", REMOVED),
+        ("endpoint:", SELECTOR),
+        ("endpoint:absent", UNKNOWN),
+        // A plain model that the CLI would take for an option.
+        ("-p", MODEL_NAME),
     ] {
-        let mut launch = files.launch();
-        launch.model = Some(model.into());
-        assert_eq!(files.refusal(&launch).await.as_deref(), Some(text));
+        let refusal = files.refusal(&files.launch_on(model)).await;
+        assert_eq!(refusal.as_deref(), Some(text), "{model}");
+        let switch = files.port.prepare(&files.target, model).await;
+        assert_eq!(switch.err().as_deref(), Some(text), "{model}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plain_model_is_passed_on_as_it_is() -> Result<()> {
+    let files = Files::new()?;
     let mut launch = files.launch();
+    let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    let model = process.model.context("a model")?;
+    assert_eq!(model.name, "claude-fixture");
+    assert!(model.endpoint.is_none());
     launch.model = None;
-    assert_eq!(files.refusal(&launch).await, None);
+    let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert!(process.model.is_none());
+    Ok(())
+}
+
+/// The variables of a Claude provider. A chat on an endpoint gets none of the daemon's own.
+const PROVIDER: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_MODEL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "AWS_PROFILE",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
+];
+
+fn with_provider_variables() -> Result<Files> {
+    let mut files = Files::new()?;
+    for name in PROVIDER {
+        files.ambient(name, &format!("daemon-{name}"));
+    }
+    files.ambient("DISABLE_AUTOUPDATER", "1");
+    Ok(files)
+}
+
+#[tokio::test]
+async fn an_endpoint_chat_gets_the_endpoints_credential_and_no_other() -> Result<()> {
+    for (key, token) in [(Some(KEY), KEY), (None, NO_ENDPOINT_KEY)] {
+        let mut files = with_provider_variables()?;
+        let _endpoints = Endpoints::serve(&mut files.port, key, false);
+        let launch = files.launch_on("endpoint:fixture");
+        let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+        let env = child(&process);
+        let names: Vec<&str> = env.keys().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "DISABLE_AUTOUPDATER",
+                "GOBBY_HOME",
+                "GOBBY_PROJECT_ID",
+                "GOBBY_SESSION_ID",
+                "GOBBY_SOURCE",
+                "HOME",
+                "MCP_TIMEOUT",
+                "PATH",
+            ]
+        );
+        assert_eq!(env["ANTHROPIC_BASE_URL"], BASE);
+        assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], token);
+        assert!(!env.values().any(|value| value.contains("daemon-")));
+
+        let model = process.model.context("a model")?;
+        assert_eq!(model.name, "served");
+        assert!(model.endpoint.is_some());
+        let elsewhere = format!(
+            "{:?} {} {:?} {} {}",
+            process.cli_path,
+            process.mcp_servers,
+            process.settings,
+            process.system_prompt,
+            model.name
+        );
+        assert!(!elsewhere.contains(token), "only the environment has it");
+    }
+    Ok(())
+}
+
+/// The placeholder is only for an endpoint without a configured key.
+#[tokio::test]
+async fn a_key_that_cannot_be_read_starts_no_process() -> Result<()> {
+    let mut files = with_provider_variables()?;
+    for key in [LOCKED, LOST] {
+        let _endpoints = Endpoints::serve(&mut files.port, Some(key), false);
+        let refusal = files.refusal(&files.launch_on("endpoint:fixture")).await;
+        assert_eq!(refusal.as_deref(), Some(CREDENTIAL), "{key}");
+        let switch = files.port.prepare(&files.target, "endpoint:fixture").await;
+        assert_eq!(switch.err().as_deref(), Some(CREDENTIAL), "{key}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plain_model_keeps_the_daemons_provider_variables() -> Result<()> {
+    let mut files = with_provider_variables()?;
+    let _endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    let env = child(&files.started().await?);
+    for name in PROVIDER {
+        assert_eq!(env[*name], format!("daemon-{name}"));
+    }
+    assert!(!env.values().any(|value| value == KEY));
     Ok(())
 }
 
@@ -379,26 +509,32 @@ async fn claude_config_dir_is_kept() -> Result<()> {
 }
 
 #[tokio::test]
-async fn only_plain_models_are_accepted_and_share_an_endpoint() -> Result<()> {
-    let files = Files::new()?;
-    for (model, accepted) in [
-        ("claude-fixture", true),
-        ("local", false),
-        ("endpoint:fixture", false),
-        ("endpoint:fixture/model", false),
-    ] {
-        assert_eq!(files.port.accepts_model(model), accepted, "{model}");
-    }
-    for (from, to, same) in [
-        (Some("claude-one"), "claude-two", true),
-        (None, "claude-two", true),
-        (Some("claude-one"), "endpoint:fixture", false),
-        (Some("endpoint:fixture"), "claude-two", false),
-        (Some("endpoint:fixture"), "endpoint:fixture", false),
-        (Some("local"), "claude-two", false),
-        (Some("claude-one"), "local", false),
-    ] {
-        assert_eq!(files.port.same_endpoint(from, to), same, "{from:?} {to}");
-    }
+async fn the_identity_tells_one_configured_endpoint_from_another() -> Result<()> {
+    let mut files = Files::new()?;
+    let endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    let identity = async |model: &str| {
+        let prepared = files.port.prepare(&files.target, model).await;
+        let endpoint = prepared.map_err(anyhow::Error::msg)?.endpoint;
+        anyhow::Ok(endpoint.context("an endpoint")?.identity)
+    };
+    let first = identity("endpoint:fixture").await?;
+    assert_eq!(identity("endpoint:fixture").await?, first);
+    assert_eq!(identity("endpoint:fixture/other").await?, first);
+    assert_ne!(identity("endpoint:second").await?, first);
+
+    endpoints.configure("http://127.0.0.1:9125/v1", Some(KEY));
+    assert_ne!(identity("endpoint:fixture").await?, first);
+    endpoints.configure(BASE, Some("another-synthetic-key"));
+    assert_ne!(identity("endpoint:fixture").await?, first);
+    endpoints.configure(BASE, Some(KEY));
+    assert_eq!(identity("endpoint:fixture").await?, first);
+
+    // What a running chat is compared with at each turn.
+    let current = |model: &str| files.port.endpoint_identity(model);
+    assert_eq!(current("endpoint:fixture/other"), Some(first));
+    assert_eq!(current("endpoint:absent"), None);
+    endpoints.configure(BASE, Some("another-synthetic-key"));
+    let changed = current("endpoint:fixture").context("still configured")?;
+    assert_ne!(changed, first);
     Ok(())
 }

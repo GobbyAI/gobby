@@ -22,6 +22,23 @@ pub(super) struct Script {
     /// Leases, reads of the stored queue and commits, in order.
     pub order: Vec<&'static str>,
     pub provider_sessions: Vec<String>,
+    /// The model of the stored chat, when it is another one than `old`.
+    pub stored_model: Option<&'static str>,
+    pub prepare_fails: bool,
+    /// Every preparation waits for `release_prepare`.
+    pub prepare_held: bool,
+    /// Counts the changes of the endpoints' addresses and keys.
+    pub revision: u64,
+    /// The operator removed or forbade every endpoint.
+    pub withdrawn: bool,
+    /// The model of every look at an endpoint's current configuration.
+    pub compared: Vec<String>,
+    /// The endpoint key in the environment of the next process.
+    pub key: &'static str,
+    /// The model of every preparation, for a switch or a start.
+    pub prepared: Vec<String>,
+    /// The name and the observed limit of every model whose window was looked up.
+    pub windows: Vec<(String, Option<u64>)>,
 }
 
 pub(super) fn unconnected_pool() -> Pool {
