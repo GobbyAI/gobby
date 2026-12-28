@@ -430,6 +430,8 @@ pub(super) fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
 /// gateway authorized under `scope`. A confined browser caller is refused 403
 /// `browser_authority_refused` on every method, break-glass has no outbound form, and any
 /// other caller with no in-process form, or a scope of another class, mints nothing.
+/// Test-only: a request binds through `bind_native_dispatch`.
+#[cfg(test)]
 pub(crate) fn bind_verified_dispatch(
     parts: &Parts,
     scope: &AuthorizedScope,
