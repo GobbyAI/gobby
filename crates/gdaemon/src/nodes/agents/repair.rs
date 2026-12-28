@@ -506,6 +506,39 @@ fn write_temp(path: &Path, bytes: &[u8], mode: u32) -> Result<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_isolation_requires_project_mcp_registration() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let workspace = root.path().join("workspace");
+        let claude_json = root.path().join("claude.json");
+        fs::create_dir(&source)?;
+        fs::create_dir(&workspace)?;
+        fs::create_dir(&claude_json)?;
+        let env = RepairEnv {
+            home: root.path(),
+            hooks_dir: root.path(),
+            claude_json: &claude_json,
+            uv: None,
+            seed_timeout: Duration::from_secs(1),
+        };
+
+        repair(&source, &workspace, "droid", &env).await?;
+        let prepared = repair(&source, &workspace, "claude", &env).await;
+
+        let mcp = load_json_object(&workspace.join(".mcp.json"))?;
+        assert_eq!(
+            mcp["mcpServers"]["gobby"],
+            json!({"command": root.path().join("bin/gmcp"), "args": []})
+        );
+        assert!(
+            prepared.is_err(),
+            "readiness accepted an unregistered Claude project"
+        );
+        Ok(())
+    }
+
     #[test]
     fn rewrite_keeps_foreign_commands_and_flags() {
         assert_eq!(

@@ -164,6 +164,18 @@ impl CommandsFixture {
         .expect("dispatcher must settle durable state");
     }
 
+    async fn wait_for_launch_or_exit(&self) {
+        let id = &self.launch.payload.run_id;
+        self.wait_state(|state| {
+            state.exits.iter().any(|entry| &entry.exit.run_id == id)
+                || state
+                    .runs
+                    .get(id)
+                    .is_some_and(|run| run.phase == RunPhase::Launched)
+        })
+        .await;
+    }
+
     async fn exit(&self, reason: ExitReason, launched: bool) -> Result<ReportExit> {
         let id = &self.launch.payload.run_id;
         self.wait_state(|state| state.exits.iter().any(|entry| &entry.exit.run_id == id))
@@ -473,6 +485,189 @@ async fn spawn_accepts_before_preparing() -> Result<()> {
         json!({"accepted":true}),
     );
     assert_eq!(persisted_state(&fixture.launch.agents.home)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_refuses_claude_launch_and_retires_unready_isolation() -> Result<()> {
+    let fixture = CommandsFixture::new(true).await?;
+    let claude_config = fixture.launch.context.home.join(".claude.json");
+    if claude_config.is_file() {
+        fs::remove_file(&claude_config)?;
+    }
+    fs::create_dir(&claude_config)?;
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    fixture.seed_entered().await;
+    let id = &fixture.launch.payload.run_id;
+    let workspace = workspace_path(&fixture, id)?;
+    fixture.release()?;
+    fixture.wait_for_launch_or_exit().await;
+
+    assert_eq!(count(&fixture.launch.host, "spawn"), 0);
+    fixture.exit(ExitReason::PrepareFailed, false).await?;
+    assert!(!workspace.try_exists()?, "unusable worktree was retained");
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_probes_the_prepared_workspace_with_the_run_identity_before_launch() -> Result<()> {
+    let mut fixture = CommandsFixture::new(false).await?;
+    let (gcode, envelope) = fixture.launch.code_index_probe_paths()?;
+    let root = fixture.launch._root.path();
+    let phases = root.join("preflight-phases");
+    let waiting = root.join("preflight-waiting");
+    let release = root.join("preflight-release");
+    let machine = CODE_INDEX_FIXTURE_MACHINE;
+    let payload = &fixture.launch.payload;
+    executable(
+        &gcode,
+        &format!(
+            "test -f .gobby/isolation.json || exit 1
+             test \"$GOBBY_AGENT_RUN_ID\" = '{}' || exit 2
+             test \"$GOBBY_PROJECT_ID\" = '{}' || exit 3
+             test \"$GOBBY_SESSION_ID\" = '{}' || exit 4
+             test \"$GOBBY_MACHINE_ID\" = '{machine}' || exit 5
+             test \"$GOBBY_MANAGED_EXECUTION_BOOTSTRAP\" = '{}' || exit 6
+             case \"$1\" in
+               status) label=connected ;;
+               pin) label=pinned ;;
+               index) label=indexed ;;
+               search-content) label=searched ;;
+               *) exit 7 ;;
+             esac
+             printf '%s\\n' \"$label\" >> '{}'
+             if [ \"$label\" = searched ]; then
+               : > '{}'
+               while [ ! -f '{}' ]; do /bin/sleep 0.01; done
+             fi",
+            payload.run_id,
+            payload.project_id,
+            payload.session_id,
+            envelope.display(),
+            phases.display(),
+            waiting.display(),
+            release.display(),
+        ),
+    )?;
+
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    let entered = tokio::select! {
+        () = fixture.wait_for_launch_or_exit() => false,
+        result = tokio::time::timeout(WAIT, async {
+            while !waiting.try_exists()? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, std::io::Error>(())
+        }) => result.is_ok_and(|waiting| waiting.is_ok()),
+    };
+    let launches_before_probe_finished = count(&fixture.launch.host, "spawn");
+    fs::write(release, "release")?;
+    assert!(entered, "node settled without its scoped code-index probe");
+    assert_eq!(launches_before_probe_finished, 0);
+    fixture.wait_for_launch_or_exit().await;
+    assert_eq!(
+        fs::read_to_string(phases)?,
+        "connected\npinned\nindexed\nsearched\n"
+    );
+    assert_eq!(count(&fixture.launch.host, "spawn"), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn node_launch_uses_the_hub_prompt_after_code_index_preflight_fails() -> Result<()> {
+    use crate::node_support::{fake_hub, node_home};
+    use gobby_daemon::{
+        front_door::relay::HubRelay, nodes::hooks::ledger::Ledger, state::NodeServices,
+    };
+
+    let mut fixture = CommandsFixture::new(false).await?;
+    let (gcode, _) = fixture.launch.code_index_probe_paths()?;
+    let hub = fake_hub::FakeHub::start().await?;
+    let node_home = node_home::NodeHome::new(&hub)?;
+    let route = "/api/nodes/runs/code-index-warning";
+    let notice = "Synthetic hub index warning";
+    let prompt = fixture.launch.payload.prompt.clone();
+    hub.script(
+        route,
+        vec![(
+            axum::http::StatusCode::OK,
+            json!({"prompt": format!("{prompt}\n{notice}")}),
+        )],
+    );
+    let home = &fixture.launch.agents.home;
+    let raw_probe_output = "private fixture probe output";
+    let probed = home.join("preflight-probe-ran");
+    executable(
+        &gcode,
+        &format!(
+            ": > '{}'\nprintf '%s\\n' '{raw_probe_output}' >&2\nexit 1",
+            probed.display()
+        ),
+    )?;
+    let id = &fixture.launch.payload.run_id;
+    let prompt_path = home.join("node/prompts").join(format!("{id}.md"));
+    let prompt_seen = home.join("hub-warning-seen");
+    let node = monitor_node(
+        &fixture.launch.tree,
+        &format!(
+            "/usr/bin/grep -Fq '{notice}' '{}' && : > '{}'\nexit 0\n",
+            prompt_path.display(),
+            prompt_seen.display(),
+        ),
+    )?;
+    fixture.launch.context.installation = srt_installation(&fixture.launch.tree, node);
+    let services = Arc::new(NodeServices {
+        bootstrap_path: node_home.node.bootstrap_path.clone(),
+        relay: HubRelay::new(&hub.origin, None)?,
+        serves_attachments: false,
+        serves_chat_history: false,
+        hook_ledger: Ledger::new(home.join("hooks/inbox")),
+        agents: Arc::clone(&fixture.launch.agents),
+        launch: Arc::new(fixture.launch.context.clone()),
+    });
+    services
+        .agents
+        .services
+        .set(Arc::downgrade(&services))
+        .ok()
+        .context("fixture services")?;
+
+    ok(
+        &fixture.call(fixture.spawn("spawn")).await,
+        "spawn",
+        json!({"accepted":true}),
+    );
+    fixture.wait_for_launch_or_exit().await;
+
+    let requests = hub.requests();
+    let warnings: Vec<_> = requests
+        .iter()
+        .filter(|request| request.path == route)
+        .collect();
+    assert!(probed.try_exists()?, "node never ran the failed probe");
+    assert_eq!(warnings.len(), 1);
+    let warning = warnings[0];
+    assert!(warning.headers.contains_key("authorization"));
+    assert_eq!(warning.body["run_id"], *id);
+    assert_eq!(warning.body["warning"]["preflight"], "best_effort");
+    assert_eq!(warning.body["prompt"], prompt);
+    assert!(
+        !warning.body["warning"]["message"]
+            .as_str()
+            .context("warning")?
+            .contains(raw_probe_output)
+    );
+    assert!(prompt_seen.try_exists()?, "launch ignored the hub's prompt");
+    assert_eq!(count(&fixture.launch.host, "spawn"), 1);
+    hub.shutdown().await;
     Ok(())
 }
 

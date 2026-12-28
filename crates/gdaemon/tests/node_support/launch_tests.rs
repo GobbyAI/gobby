@@ -700,6 +700,9 @@ struct LaunchFixture {
 }
 
 #[cfg(unix)]
+const CODE_INDEX_FIXTURE_MACHINE: &str = "8c1c9d1d-8ad8-417b-bfa8-db226fcbc1df";
+
+#[cfg(unix)]
 impl LaunchFixture {
     async fn new() -> Result<Self> {
         Self::build(false).await
@@ -812,6 +815,116 @@ impl LaunchFixture {
         .await
         .map_err(|failure| anyhow::anyhow!("{failure:?}"))
     }
+
+    fn code_index_probe_paths(&mut self) -> Result<(PathBuf, PathBuf)> {
+        self.payload.code_index_preflight = Some("best_effort".into());
+        let home = &self.agents.home;
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin)?;
+        let envelope = home.join("fixture-grant");
+        fs::write(&envelope, "opaque fixture envelope")?;
+        self.context.cache_env.insert(
+            "GOBBY_MANAGED_EXECUTION_BOOTSTRAP".into(),
+            envelope.display().to_string(),
+        );
+        self.context
+            .cache_env
+            .insert("GOBBY_MACHINE_ID".into(), CODE_INDEX_FIXTURE_MACHINE.into());
+        Ok((bin.join("gcode"), envelope))
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn isolated_launch_requires_the_managed_mcp_entry() -> Result<()> {
+    let mut outcomes = Vec::new();
+    for entry in [
+        None,
+        Some(json!({"command": "/fixture/unmanaged", "args": []})),
+    ] {
+        let mut fixture = LaunchFixture::new().await?;
+        fixture.payload.workspace.mode = gobby_daemon::node_commands::SpawnMode::Worktree;
+        let path = fixture.tree.path("workspace").join(".mcp.json");
+        if let Some(entry) = entry {
+            fs::write(
+                path,
+                serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
+            )?;
+        } else if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+        let refused = fixture.launch().await.is_err();
+        let spawned = fixture
+            .host
+            .requests()
+            .iter()
+            .any(|request| request["method"] == "spawn");
+        outcomes.push((refused, spawned));
+    }
+    assert_eq!(outcomes, [(true, false), (true, false)]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() -> Result<()> {
+    let mut fixture = LaunchFixture::new().await?;
+    let (gcode, _) = fixture.code_index_probe_paths()?;
+    let home = &fixture.agents.home;
+    let workspace = fixture.tree.path("workspace");
+    fixture.payload.workspace.mode = gobby_daemon::node_commands::SpawnMode::Worktree;
+    let entry = json!({"command": home.join("bin/gmcp"), "args": []});
+    fs::write(
+        workspace.join(".mcp.json"),
+        serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
+    )?;
+    fs::write(
+        fixture.context.home.join(".claude.json"),
+        serde_json::to_vec(&json!({
+            "projects": {workspace.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
+        }))?,
+    )?;
+    let probe = home.join("probe-ran");
+    let raw_output = "private fixture probe output";
+    executable(
+        &gcode,
+        &format!(
+            ": > '{}'\nprintf '%s\\n' '{raw_output}' >&2\nexit 1",
+            probe.display(),
+        ),
+    )?;
+    let prompt = home
+        .join("node/prompts")
+        .join(format!("{}.md", fixture.payload.run_id));
+    let warning_seen = home.join("warning-seen");
+    let node = monitor_node(
+        &fixture.tree,
+        &format!(
+            "/usr/bin/grep -Fq 'Code-index preflight failed' '{prompt}' && \
+             ! /usr/bin/grep -Fq '{raw_output}' '{prompt}' && : > '{}'\nexit 0\n",
+            warning_seen.display(),
+            prompt = prompt.display(),
+        ),
+    )?;
+    fixture.context.installation = srt_installation(&fixture.tree, node);
+
+    fixture.launch().await?;
+
+    assert!(probe.try_exists()?, "launch skipped the scoped probe");
+    assert!(
+        warning_seen.try_exists()?,
+        "launch lacked a sanitized warning"
+    );
+    assert_eq!(
+        fixture
+            .host
+            .requests()
+            .iter()
+            .filter(|r| r["method"] == "spawn")
+            .count(),
+        1
+    );
+    Ok(())
 }
 
 #[cfg(unix)]
