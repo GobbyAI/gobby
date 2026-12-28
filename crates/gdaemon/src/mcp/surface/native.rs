@@ -129,9 +129,10 @@ pub(super) async fn serve(
                 "ping" => sse(&id, &session, json!({})).into_body(),
                 "tools/list" => sse(&id, &session, handshake::tools()).into_body(),
                 "tools/call" => {
+                    // Keep the dispatch future out of the credential and response stream state.
                     if let Some(call) = call
                         && let Some(reply) =
-                            call.serve(&parts, &session, entry.ticket, &bytes).await
+                            Box::pin(call.serve(&parts, &session, entry.ticket, &bytes)).await
                     {
                         return reply.into_body();
                     }
