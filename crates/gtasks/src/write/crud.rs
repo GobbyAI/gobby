@@ -116,16 +116,8 @@ pub async fn delete_task(
                         closure_intent: None,
                     });
                 };
-                let tasks = graph.task_ids();
-                let holders = claim_holders(tx, &tasks.iter().cloned().collect::<Vec<_>>()).await?;
-                lock_holders(tx, &holders).await?;
-                delete_in(
-                    tx,
-                    &graph.origin.to_string(),
-                    mode,
-                    &Checked { tasks, holders },
-                )
-                .await
+                let checked = lock_delete_holders(tx, graph.task_ids()).await?;
+                delete_in(tx, &graph.origin.to_string(), mode, &checked).await
             })
             .await
         },
@@ -147,6 +139,16 @@ const HOLDERS_CHANGED: &str = "The sessions holding claims on the tasks this del
 pub(super) struct Checked {
     tasks: HashSet<String>,
     holders: Vec<Uuid>,
+}
+
+/// Prepare deletion after the caller has locked every task in `tasks`.
+pub(super) async fn lock_delete_holders(
+    tx: &Transaction<'_>,
+    tasks: HashSet<String>,
+) -> Result<Checked, WriteError> {
+    let holders = claim_holders(tx, &tasks.iter().cloned().collect::<Vec<_>>()).await?;
+    lock_holders(tx, &holders).await?;
+    Ok(Checked { tasks, holders })
 }
 
 fn graph_changed(error: &WriteError) -> bool {
@@ -350,13 +352,10 @@ async fn authorized_delete_in(
     };
     let seq = graph.origin_seq;
     let stopped = |kind| DeleteRefusal::Stopped(DeleteOutcome { seq, kind });
-    let tasks = graph.task_ids();
     // The grant read below may hold session_variables in SHARE mode, which a holder's variable
     // write waits on while it holds that holder's mutation lock. Every holder is therefore
     // locked first, in reopen_claimed's order, and the release takes no lock after the grant.
-    let holders = claim_holders(tx, &tasks.iter().cloned().collect::<Vec<_>>()).await?;
-    lock_holders(tx, &holders).await?;
-    let checked_set = Checked { tasks, holders };
+    let checked_set = lock_delete_holders(tx, graph.task_ids()).await?;
     // Preserve origin-first refusal, then the remaining members in ID order.
     let members = graph
         .members
