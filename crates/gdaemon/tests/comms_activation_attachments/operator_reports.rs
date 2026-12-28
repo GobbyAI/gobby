@@ -623,17 +623,20 @@ async fn failed_send_and_failed_acknowledgement_leave_no_delivered_baseline() ->
     assert_eq!(acknowledgement(&rig, run).await?, (false, None));
     assert_eq!(rig.adapter.sent().len(), 1);
 
-    rig.pool
-        .get()
-        .await?
-        .batch_execute(
+    let url = rig.database.url().to_owned();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut client = gobby_core::postgres::connect_readwrite_without_grant(&url)?;
+        client.batch_execute(
             "CREATE FUNCTION reject_report_ack() RETURNS trigger LANGUAGE plpgsql AS $$
                  BEGIN RAISE EXCEPTION 'synthetic-private-db-detail'; END;
              $$;
              CREATE TRIGGER reject_report_ack BEFORE UPDATE OF delivered_at ON status_report_runs
                  FOR EACH ROW EXECUTE FUNCTION reject_report_ack();",
-        )
-        .await?;
+        )?;
+        Ok(())
+    })
+    .await?
+    .context("install the acknowledgement fault in the isolated database")?;
     let unacknowledged = rig.tool(OPERATOR, caller, arguments).await?;
     assert_eq!(
         unacknowledged,
