@@ -43,6 +43,9 @@ use uuid::Uuid;
 #[path = "startup_no_worker/memory_coordination.rs"]
 mod memory_coordination;
 
+#[path = "startup_no_worker/active_config.rs"]
+mod active_config;
+
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };
