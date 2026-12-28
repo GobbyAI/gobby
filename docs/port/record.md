@@ -11441,6 +11441,20 @@ while checkpoint and failure cleanup wait for the review row. Carry forward
 #27417's project and directory admission, input bounds, platform support, and
 report recovery conditions.
 
+### #27436 Dormant native feedback reviewer
+
+The native reviewer resolves an enabled definition in the review project, waits
+for the reserved run, and reads the durable report for that assignment. A valid
+submission takes precedence over a later agent failure. The successor's orphan
+operation marks unfinished review rows interrupted and leaves their observations
+eligible for a later review.
+
+Keep the cron action and orphan recovery slot on their Python owners. Activation
+requires #27399 to expose a per-spawn callback for both hub and node dispatch.
+The callback receives the committed run and child session IDs and records the
+assignment under the captured lease before execution starts. Assignment refusal,
+deadline expiry, or lease loss prevents dispatch. The #27418 launch hold applies.
+
 ### #27424 Native merge verification and AI tiers
 
 - Native verification accepts exact argv from the registered primary checkout's
