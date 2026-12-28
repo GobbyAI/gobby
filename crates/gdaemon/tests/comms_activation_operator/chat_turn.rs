@@ -858,7 +858,7 @@ async fn telegram_reset_after_an_unsaved_plan_never_runs_the_next_message_in_nor
     deliver_telegram_update(&native.rig, &channel, &message_of(MEMBER, 902, "/reset")).await?;
     drained(&native).await?;
     assert_eq!(native.sent("Conversation reset."), 1);
-    assert_eq!(host.ended(), [id.clone()]);
+    assert_eq!(host.ended().as_slice(), std::slice::from_ref(id));
     assert_eq!(
         runtime
             .pending_configuration(id)
