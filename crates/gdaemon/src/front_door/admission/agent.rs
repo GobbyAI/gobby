@@ -239,8 +239,8 @@ async fn identity_matches(
 }
 
 /// [`identity_matches`] with a failed session-reference query kept apart from an unresolved
-/// reference, for the runtime-grant adapter.
-pub(super) async fn identity_matches_checked(
+/// reference, for native activation and runtime grants.
+pub(crate) async fn identity_matches_checked(
     authority: &dyn AgentAuthority,
     claims: &AgentClaims,
     headers: &HeaderMap,
