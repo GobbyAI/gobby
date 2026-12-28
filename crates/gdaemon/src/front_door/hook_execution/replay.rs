@@ -253,7 +253,7 @@ impl ReplayDispatch for InboxReplay {
             let Some(_admission) = self
                 .door
                 .admission()
-                .acquire(&session, budget, deadline)
+                .acquire(&session, self.budget, deadline)
                 .await
             else {
                 return DispatchOutcome::Duplicate;
