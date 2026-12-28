@@ -607,7 +607,7 @@ async fn discord_gateway_stores_inbound_after_a_sustained_outage() -> Result<()>
         frame(&mut socket, json!({"op": 9, "d": false})).await?;
         assert!(next_op(&mut socket).await?.is_none());
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::advance(MAX_RETRY_WAIT + Duration::from_secs(1)).await;
         tokio::time::resume();
     }
 
