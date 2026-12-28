@@ -26,7 +26,7 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{ContextPart, HookEvent, HookEventType, HookResponse};
+use gobby_workflows::event::{ContextPart, HookDecision, HookEvent, HookEventType, HookResponse};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
