@@ -139,7 +139,7 @@ impl Entry {
         let Origin::Native(closed) = &self.origin else {
             return None;
         };
-        (self.owner.user() == owner.user() && self.state == EntryState::Open && self.alive(now))
+        (&self.owner == owner && self.state == EntryState::Open && self.alive(now))
             .then_some(closed)
     }
 }
