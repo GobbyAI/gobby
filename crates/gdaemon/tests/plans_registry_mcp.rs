@@ -481,10 +481,7 @@ fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() ->
     assert_eq!(standard["valid"], true, "{standard}");
     let expansion = call(json!({"plan_file": path, "mode": "expansion"}))?;
     assert_eq!(expansion["valid"], false, "{expansion}");
-    assert_eq!(
-        expansion["symbol_validation"]["status"], "failed",
-        "{expansion}"
-    );
+    assert!(expansion["errors"].to_string().contains("missing manifest"));
     let selected = call(json!({"plan_file": path, "mode": "standard", "project": fixture.root()}))?;
     assert_eq!(
         selected["symbol_validation"]["status"], "failed",
@@ -507,7 +504,10 @@ fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() ->
     fs::copy(fixture.root().join(path), foreign.root().join(path))?;
     let outside = call(json!({"plan_file": foreign.root().join(path), "mode": "standard"}))?;
     assert_eq!(outside["valid"], false, "{outside}");
-    assert!(outside["symbol_validation"].is_null(), "{outside}");
+    assert!(
+        outside["errors"].to_string().contains("outside"),
+        "{outside}"
+    );
     let mut agent = fixture.context.clone();
     let Some(ToolCaller::Session {
         session_id,
@@ -530,10 +530,7 @@ fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() ->
         json!({"plan_file": path, "project": foreign_project, "mode": "standard"}),
     ))?;
     assert_eq!(foreign_selection["valid"], false, "{foreign_selection}");
-    assert!(
-        foreign_selection["symbol_validation"].is_null(),
-        "{foreign_selection}"
-    );
+    assert!(foreign_selection["errors"].to_string().contains("project"));
     hub.harness.teardown();
     Ok(())
 }

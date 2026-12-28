@@ -356,8 +356,10 @@ fn review_rounds_list_recent_own_project_evidence() -> Result<()> {
         list(json!({"plan_path": own.plan(), "live": true}))?["evidence"],
         json!([rows[0]])
     );
+    let unmatched = own.plan().with_file_name("unmatched.md");
+    fs::copy(own.plan(), &unmatched)?;
     assert_eq!(
-        list(json!({"plan_path": ".gobby/plans/absent.md"}))?["evidence"],
+        list(json!({"plan_path": unmatched}))?["evidence"],
         json!([])
     );
     hub.harness.teardown();
