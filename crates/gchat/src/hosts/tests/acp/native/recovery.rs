@@ -5,6 +5,7 @@ use super::{
     chat_error_text, fixture, fs, json, send_turn, target,
 };
 use crate::acp_lifecycle::LifecycleError;
+use crate::hosts::StopOutcome;
 use crate::hosts::tests::storage;
 use crate::ws_turn::TurnHost;
 use gobby_core::family::websocket::WsClaimPort;
@@ -608,6 +609,50 @@ async fn change_effort_without_resume_or_load_keeps_old_peer() -> anyhow::Result
     assert_eq!(prompts(root), 2);
     assert_eq!(read_chat().await?.reasoning_effort.as_deref(), Some("high"));
     Ok(())
+}
+
+#[tokio::test]
+async fn change_effort_after_the_acp_peer_is_gone_relaunches_with_history() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("resume-only"), "").unwrap();
+    release_turn(root);
+    send_turn(&rig, TURN).await;
+    let first = outcome(&rig, TURN).await;
+    assert!(first.iter().any(|frame| frame["done"] == true), "{first:?}");
+    assert_eq!(launches(root).len(), 1);
+    assert!(matches!(
+        host.stop(&target()).await.unwrap(),
+        StopOutcome::Stopped
+    ));
+    assert!(matches!(
+        host.stop(&target()).await.unwrap(),
+        StopOutcome::AlreadyGone
+    ));
+    *rig.fake.launch_resume_id.lock().unwrap() = Some("local-acp".into());
+
+    let request = "effort-change-after-stop";
+    rig.runtime
+        .handle(
+            &rig.connection,
+            "chat_message",
+            json!({
+                "type": "chat_message", "conversation_id": ID, "request_id": request,
+                "content": "send once", "provider": "grok", "reasoning_effort": "low",
+            }),
+        )
+        .await
+        .unwrap();
+    let next = outcome(&rig, request).await;
+    host.stop(&target()).await.unwrap();
+    assert!(next.iter().any(|frame| frame["done"] == true), "{next:?}");
+    let starts = launches(root);
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].contains("--reasoning-effort low"));
+    let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
+    assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
+    assert_eq!(requests.matches("\"method\":\"session/resume\"").count(), 1);
+    assert_eq!(prompts(root), 2);
 }
 
 #[tokio::test]
