@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::{control::ControlClient, host::HostFailure, settler::Ready};
+use crate::{control::ControlClient, host::HostFailure, repository::Terminal, settler::Ready};
 
 /// Opens authenticated control connections to the terminal host. It never starts a host.
 pub trait Dial: Send + Sync + 'static {
@@ -31,6 +31,22 @@ pub struct LocalSpawn {
     pub clear_env: bool,
     pub cols: u16,
     pub rows: u16,
+    /// The pane whose colours the child starts on, if it is on the same host.
+    pub theme_from: Option<ThemeSource>,
+}
+
+/// A native pane, named within its host epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeSource {
+    pub host_epoch: String,
+    pub host_terminal_id: String,
+}
+
+impl ThemeSource {
+    /// The pane of the spawning session's terminal, if it has one.
+    pub fn of(_spawner: &Terminal) -> Option<Self> {
+        None
+    }
 }
 
 /// How a launch ended.

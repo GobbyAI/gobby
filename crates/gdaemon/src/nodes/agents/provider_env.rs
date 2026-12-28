@@ -8,6 +8,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// What the native host spawns with: the argv prefix that unsets denied ambient keys and
 /// the Cargo wrapper, incremental and sccache keys, and the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +100,18 @@ pub fn build_env(payload: &SpawnPayload, inputs: &EnvInputs<'_>) -> Result<Provi
         env.insert(key.to_string(), String::new());
     }
     Ok(ProviderEnv { argv_prefix, env })
+}
+
+/// Python's `apply_native_env_policy` for a launch whose own variables are complete.
+pub fn native_env_policy(
+    _cli: &str,
+    env: BTreeMap<String, String>,
+    _ambient: &BTreeMap<String, String>,
+) -> ProviderEnv {
+    ProviderEnv {
+        argv_prefix: Vec::new(),
+        env,
+    }
 }
 
 fn insert_identity(

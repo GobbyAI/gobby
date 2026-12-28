@@ -4,12 +4,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
-use gobby_terminals::local_spawn::{LocalSpawn, SpawnOutcome};
+use gobby_terminals::local_spawn::{LocalSpawn, SpawnOutcome, ThemeSource};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::*;
-use crate::hub_launch::native::{NativeRuntime, launch_natively};
+use crate::hub_launch::native::{NativeRuntime, Surroundings, launch_natively};
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
 use crate::node_commands::{CONTRACT_VERSION, CommandFrame, ReplyFrame, SpawnCommand};
 use crate::nodes::registry::CommandReceiver;
@@ -299,6 +299,13 @@ impl NativeRuntime for ScriptedHost {
     }
 }
 
+fn spawner_pane() -> ThemeSource {
+    ThemeSource {
+        host_epoch: "epoch-E".into(),
+        host_terminal_id: "slot-0".into(),
+    }
+}
+
 async fn native_receipt(
     outcome: SpawnOutcome,
     machine: Uuid,
@@ -312,12 +319,20 @@ async fn native_receipt(
     let argv = ["/fixture/sandbox".to_owned()];
     let env = BTreeMap::from([("FIXTURE_ENV".to_owned(), "literal value".to_owned())]);
     let hub = HUB.to_string();
+    let ambient = BTreeMap::from([
+        ("HOME".to_owned(), "/fixture/home".to_owned()),
+        ("UNRELATED".to_owned(), "stays here".to_owned()),
+    ]);
     let receipt = launch_natively(
         &host,
         HUB,
         AdmittedLaunch {
             identity: identity(machine, &frame),
             route: LaunchRoute::Hub(local_request(&frame.payload, &hub, &argv, &env)),
+        },
+        Surroundings {
+            ambient: &ambient,
+            theme_from: Some(spawner_pane()),
         },
         deadline,
     )
@@ -355,12 +370,32 @@ async fn a_native_launch_answers_like_the_worker() {
         launched,
         [LocalSpawn {
             terminal_id: payload.terminal_id.parse().unwrap(),
-            argv: vec!["/fixture/sandbox".into()],
+            argv: [
+                "/usr/bin/env",
+                "-u",
+                "CARGO_INCREMENTAL",
+                "-u",
+                "RUSTC_WRAPPER",
+                "-u",
+                "SCCACHE_DIR",
+                "-u",
+                "SCCACHE_SERVER_UDS",
+                "--",
+                "/fixture/sandbox",
+            ]
+            .map(String::from)
+            .to_vec(),
             cwd: "/fixture/checkout".into(),
-            env: BTreeMap::from([("FIXTURE_ENV".into(), "literal value".into())]),
+            env: BTreeMap::from([
+                ("FIXTURE_ENV".into(), "literal value".into()),
+                ("HOME".into(), "/fixture/home".into()),
+                ("VIRTUAL_ENV".into(), String::new()),
+                ("VIRTUAL_ENV_PROMPT".into(), String::new()),
+            ]),
             clear_env: true,
             cols: 80,
             rows: 24,
+            theme_from: Some(spawner_pane()),
         }]
     );
 }

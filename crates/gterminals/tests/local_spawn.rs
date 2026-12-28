@@ -12,7 +12,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_terminals::{
     control::ControlClient,
     host::HostFailure,
-    local_spawn::{Dial, LocalSpawn, LocalSpawner, SpawnOutcome},
+    local_spawn::{Dial, LocalSpawn, LocalSpawner, SpawnOutcome, ThemeSource},
     repository::{State, Terminal},
     settler::Ready,
 };
@@ -260,11 +260,16 @@ impl Case {
             clear_env: true,
             cols: 120,
             rows: 40,
+            theme_from: None,
         }
     }
 
     async fn launch(&self) -> anyhow::Result<SpawnOutcome> {
-        timeout(PATIENCE, self.spawner.launch(self.request()))
+        self.launch_request(self.request()).await
+    }
+
+    async fn launch_request(&self, request: LocalSpawn) -> anyhow::Result<SpawnOutcome> {
+        timeout(PATIENCE, self.spawner.launch(request))
             .await
             .context("the launch did not end")
     }
@@ -381,6 +386,37 @@ async fn a_replaced_daemon_never_reaches_the_host() -> anyhow::Result<()> {
 
     assert!(is_refused(&outcome), "{outcome:?}");
     assert!(case.host.methods().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_child_starts_on_its_spawners_colours_on_the_same_host_only() -> anyhow::Result<()> {
+    let mut spawner = terminal();
+    assert_eq!(ThemeSource::of(&spawner), None);
+    spawner.host_epoch = Some(EPOCH.into());
+    assert_eq!(ThemeSource::of(&spawner), None);
+    spawner.locator = Some(json!({"host_terminal_id": "slot-0"}));
+    let same_host = ThemeSource::of(&spawner).context("the spawner has a pane")?;
+    let other_host = ThemeSource {
+        host_epoch: "epoch-D".into(),
+        ..same_host.clone()
+    };
+
+    for (source, sent) in [(same_host, json!("slot-0")), (other_host, Value::Null)] {
+        let case = Case::new(Script::default()).await?;
+        let request = LocalSpawn {
+            theme_from: Some(source),
+            ..case.request()
+        };
+
+        let outcome = case.launch_request(request).await?;
+
+        assert!(
+            matches!(outcome, SpawnOutcome::Live { .. }),
+            "{sent}: {outcome:?}"
+        );
+        assert_eq!(case.host.script().requests[1]["theme_from"], sent);
+    }
     Ok(())
 }
 
