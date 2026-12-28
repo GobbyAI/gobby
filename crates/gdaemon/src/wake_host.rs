@@ -41,7 +41,9 @@ pub use production::{
     LedgerProbe, SeatForeground, SlotRoute, TranscriptTurn, focus_observer, load_ledger,
 };
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
-pub(crate) use recovery_steps::{install_restart_reconciliation, restart_reconciliation_cut};
+pub(crate) use recovery_steps::{
+    barrier_ids, install_restart_reconciliation, restart_reconciliation_cut,
+};
 pub(crate) use subscription::{ComposerFeed, NativeComposerLedger};
 use terminal::PaneIdentity;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};

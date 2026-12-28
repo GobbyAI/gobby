@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use crate::fixture_database::migrated_database;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "mcp_agent_waits/capture.rs"]
+mod capture;
 #[path = "mcp_agent_waits/corpus.rs"]
 mod corpus;
 
@@ -33,6 +36,14 @@ const OTHER_SESSION: &str = "72000000-0000-4000-8000-000000000003";
 const TERMINAL: &str = "76000000-0000-4000-8000-000000000001";
 
 fn fixture(test: impl AsyncFnOnce(Arc<Pool>, ToolRegistry, &RunDatabase)) -> anyhow::Result<()> {
+    fixture_with(|_, _| {}, test)
+}
+
+/// [`fixture`], with the services `serve` adds before the registry is built.
+fn fixture_with(
+    serve: impl FnOnce(&Arc<Pool>, &mut Extensions),
+    test: impl AsyncFnOnce(Arc<Pool>, ToolRegistry, &RunDatabase),
+) -> anyhow::Result<()> {
     let url = database_url_for_tests().expect("DATABASE_URL names the isolated hub");
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = migrated_database(&guard)?;
@@ -75,6 +86,7 @@ VALUES ('{ACTIVE}', '{MACHINE}', '{SESSION}', 'claude', '', 'running', NULL),
                 .expect("seed running and terminal runs");
             drop(client);
             let mut services = Extensions::new();
+            serve(&pool, &mut services);
             let registry = production_registry(&mut ServeDeps {
                 composer_release: None,
                 pool: Arc::clone(&pool),
