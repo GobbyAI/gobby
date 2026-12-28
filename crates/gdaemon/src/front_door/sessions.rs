@@ -206,7 +206,10 @@ impl TranscriptProcessorSlot {
         Arc::new(move |session| slot.flush(session))
     }
 
-    pub(crate) fn refresh_for_wake(&self, session: Uuid) -> BoxFut<'static, Result<(), DomainError>> {
+    pub(crate) fn refresh_for_wake(
+        &self,
+        session: Uuid,
+    ) -> BoxFut<'static, Result<(), DomainError>> {
         let flush = self.flush(session);
         Box::pin(async move {
             match flush.await {
@@ -219,7 +222,11 @@ impl TranscriptProcessorSlot {
     }
 
     fn flush(&self, session: Uuid) -> BoxFut<'static, TranscriptFlush> {
-        let processor = self.0.read().unwrap_or_else(PoisonError::into_inner).upgrade();
+        let processor = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
         Box::pin(async move {
             let Some(processor) = processor else {
                 return TranscriptFlush::Unavailable;
