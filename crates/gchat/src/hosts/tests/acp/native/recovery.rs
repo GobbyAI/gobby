@@ -1,6 +1,6 @@
 use super::{
-    Duration, ID, Ordering, Path, ProviderHost, Rig, TURN, Value, fixture, fs, json, send_turn,
-    target,
+    Duration, ID, Ordering, Path, ProviderHost, Rig, TURN, Value, assert_internal_chat_error,
+    chat_error_text, fixture, fs, json, send_turn, target,
 };
 use crate::acp_lifecycle::LifecycleError;
 use crate::ws_turn::TurnHost;
@@ -10,7 +10,8 @@ use tokio::time::timeout;
 async fn outcome(rig: &Rig, request_id: &str) -> Vec<Value> {
     let mut frames = Vec::new();
     rig.receive_frames(&mut frames, |frame| {
-        frame["request_id"] == request_id && (frame["type"] == "error" || frame["done"] == true)
+        frame["request_id"] == request_id
+            && (frame["type"] == "chat_error" || frame["done"] == true)
     })
     .await
     .expect("turn outcome");
@@ -42,7 +43,7 @@ async fn lose_provider_during_turn(root: &Path, rig: &Rig) {
     fs::write(root.join("die-after-prompt"), "").unwrap();
     send_turn(rig, "provider-exit").await;
     let frames = outcome(rig, "provider-exit").await;
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&frames, "CONNECTION_ERROR");
     fs::remove_file(root.join("die-after-prompt")).unwrap();
 }
 
@@ -74,7 +75,7 @@ async fn provider_death_does_not_replay_and_next_turn_launches() {
     send_turn(&rig, TURN).await;
     release_turn(root);
     let first = outcome(&rig, TURN).await;
-    assert!(first.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&first, "CONNECTION_ERROR");
     assert_eq!(port.acknowledgements.load(Ordering::SeqCst), 0);
     assert_eq!(launches(root).len(), 1);
     assert_eq!(prompts(root), 1);
@@ -107,7 +108,7 @@ async fn unapproved_tool_retires_the_peer_and_next_turn_launches() {
     send_turn(&rig, TURN).await;
     release_turn(root);
     let first = outcome(&rig, TURN).await;
-    assert!(first.iter().any(|frame| frame["type"] == "error"));
+    assert_internal_chat_error(&first);
     let starts = launches(root);
     assert_eq!(starts.len(), 1);
     let first_pid = starts[0].split_whitespace().next().unwrap();
@@ -237,7 +238,7 @@ async fn failed_first_prompt_write_does_not_replace_refused_history() {
         .await
         .unwrap();
     let first = outcome(&rig, TURN).await;
-    assert!(first.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&first, "CONNECTION_ERROR");
     assert_eq!(fs::read(root.join("prompt-write-byte")).unwrap(), b"{");
     assert_eq!(prompts(root), 0);
     fs::remove_file(interrupt).unwrap();
@@ -252,7 +253,7 @@ async fn failed_first_prompt_write_does_not_replace_refused_history() {
     assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
     assert_eq!(requests.matches("\"method\":\"session/resume\"").count(), 1);
     assert!(!requests.contains("\"method\":\"session/load\""));
-    assert!(second.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&second, "INTERNAL_ERROR");
     assert_eq!(prompts(root), 0);
 }
 
@@ -275,7 +276,7 @@ async fn lost_provider_cannot_replace_completed_history_with_an_empty_session() 
     send_turn(&rig, "history-unavailable").await;
     let frames = outcome(&rig, "history-unavailable").await;
     host.stop(&target()).await.unwrap();
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&frames, "INTERNAL_ERROR");
     let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
     assert_eq!(launches(root).len(), 2);
     assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
@@ -293,7 +294,7 @@ async fn provider_death_after_first_dispatch_cannot_replace_history() {
     send_turn(&rig, "history-unavailable").await;
     let frames = outcome(&rig, "history-unavailable").await;
     host.stop(&target()).await.unwrap();
-    assert!(frames.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&frames, "INTERNAL_ERROR");
     let requests = fs::read_to_string(root.join("provider-input.jsonl")).unwrap();
     assert_eq!(launches(root).len(), 2);
     assert_eq!(requests.matches("\"method\":\"session/new\"").count(), 1);
@@ -378,7 +379,7 @@ async fn unconfirmed_lifecycle_peer_blocks_chat_with_a_different_conversation_id
 
         send_turn(&rig, "operation-unconfirmed").await;
         let refused = outcome(&rig, "operation-unconfirmed").await;
-        assert!(refused.iter().any(|frame| frame["type"] == "error"));
+        chat_error_text(&refused, "INTERNAL_ERROR");
         assert_eq!(launches(root).len(), starts);
 
         send_turn(&rig, "operation-confirmed").await;
@@ -734,7 +735,7 @@ async fn handshake_refusal_with_confirmed_stop_allows_one_fresh_start() {
     fs::write(root.join("fail-initialize"), "").unwrap();
     send_turn(&rig, TURN).await;
     let first = outcome(&rig, TURN).await;
-    assert!(first.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&first, "INTERNAL_ERROR");
     assert_eq!(launches(root).len(), 1);
     assert_eq!(prompts(root), 0);
     let first_exit = fs::read_to_string(root.join("exits"));
@@ -761,14 +762,14 @@ async fn unconfirmed_handshake_stop_keeps_the_provider_slot() {
     fs::write(root.join("lose-watchdog"), "").unwrap();
     send_turn(&rig, TURN).await;
     let first = outcome(&rig, TURN).await;
-    assert!(first.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&first, "INTERNAL_ERROR");
     assert_eq!(launches(root).len(), 1);
 
     fs::remove_file(root.join("fail-initialize")).unwrap();
     release_turn(root);
     send_turn(&rig, "after-unconfirmed-handshake").await;
     let next = outcome(&rig, "after-unconfirmed-handshake").await;
-    assert!(next.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&next, "INTERNAL_ERROR");
     assert_eq!(launches(root).len(), 1);
     assert_eq!(prompts(root), 0);
 }
@@ -781,14 +782,14 @@ async fn unconfirmed_attach_stop_blocks_start_switch_and_delete_until_confirmati
     host.stop_failures.store(4, Ordering::SeqCst);
     send_turn(&rig, TURN).await;
     let first = outcome(&rig, TURN).await;
-    assert!(first.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&first, "INTERNAL_ERROR");
     assert_eq!(launches(root).len(), 1);
 
     fs::remove_file(root.join("fail-attach")).unwrap();
     release_turn(root);
     send_turn(&rig, "while-stopping").await;
     let refused = outcome(&rig, "while-stopping").await;
-    assert!(refused.iter().any(|frame| frame["type"] == "error"));
+    chat_error_text(&refused, "INTERNAL_ERROR");
     assert_eq!(host.stop_failures.load(Ordering::SeqCst), 2);
     assert_eq!(launches(root).len(), 1);
 
