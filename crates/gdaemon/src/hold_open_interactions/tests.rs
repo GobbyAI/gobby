@@ -453,10 +453,10 @@ async fn connect(runtime: &ChatRuntime, connection: WsConnectionId, caller: Call
     assert!(runtime.connected(&connection).await.is_ok());
 }
 
-/// Unlike Python, which sends the frame to every unbound client: an unbound client gets a held
-/// tool's arguments only when it may answer for that project and session.
+/// As in Python (`server.py` `_handle_connection`), a confined browser starts bound to the
+/// session of its credential. One confined to a project alone is unbound and hears every session.
 #[tokio::test]
-async fn held_tool_frame_reaches_only_clients_that_may_answer() {
+async fn held_tool_frame_follows_the_session_of_a_confined_browser() {
     const PROJECT: &str = "10000000-0000-4000-8000-000000000001";
     const OTHER_PROJECT: &str = "20000000-0000-4000-8000-000000000002";
     let runtime = Arc::new(ChatRuntime::default());
@@ -468,19 +468,19 @@ async fn held_tool_frame_reaches_only_clients_that_may_answer() {
             last_activity: Utc::now(),
         },
     );
-    let confined = |project: &str| {
+    let confined = |project: &str, session: Option<Uuid>| {
         Caller::BrowserConfined(Confinement {
             user_id: "user".to_owned(),
             project_id: project.to_owned(),
-            session_id: None,
+            session_id: session.map(|session| session.to_string()),
             run_id: None,
             expires_at: i64::MAX,
         })
     };
-    // The three clients of the broker double; none is bound to a conversation.
-    connect(&runtime, UNSET, Caller::BreakGlass).await;
-    connect(&runtime, EQUAL, confined(PROJECT)).await;
-    connect(&runtime, OTHER, confined(OTHER_PROJECT)).await;
+    // The three clients of the broker double; none has opened a conversation.
+    connect(&runtime, UNSET, confined(OTHER_PROJECT, None)).await;
+    connect(&runtime, EQUAL, confined(PROJECT, Some(SESSION))).await;
+    connect(&runtime, OTHER, confined(PROJECT, Some(OTHER_SESSION))).await;
 
     let connections = Connections::new(false);
     let lookup: Arc<dyn ConversationLookup> = runtime;
