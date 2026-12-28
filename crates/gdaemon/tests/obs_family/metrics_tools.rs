@@ -128,7 +128,7 @@ fn assert_failure(answer: Result<Value, ToolError>, expected: &str) {
     }
 }
 
-fn metric_registry(db: &TestDb) -> Result<ToolRegistry> {
+pub(super) fn metric_registry(db: &TestDb) -> Result<ToolRegistry> {
     Ok(production_registry(&mut ServeDeps {
         pool: Arc::clone(&db.pool),
         services: &mut Extensions::new(),

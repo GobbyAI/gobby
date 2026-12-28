@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any, TypeVar
@@ -82,12 +83,31 @@ def _published_seq(result: object) -> int | None:
 
 _T = TypeVar("_T")
 
-PANE_SHELL_COMMAND = ("zsh",)
 PANE_ROWS, PANE_COLS = 24, 80
 PANE_SPAWN_TIMEOUT_SECONDS = 30.0
 SLOW_WORKSPACE_SNAPSHOT_SECONDS = 1.0
 # An orphaned terminal's process may still run, so closing its pane retries the kill.
 _KILLABLE_STATES = frozenset({"pending", "live", "orphaned"})
+
+
+def _default_pane_shell() -> str:
+    """Resolve the daemon account's shell for a new workspace pane."""
+    if os.name == "nt":
+        return "zsh"
+
+    import pwd
+
+    def usable(path: str) -> bool:
+        return os.path.isabs(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+    shell = os.environ.get("SHELL", "")
+    if usable(shell):
+        return shell
+    try:
+        shell = pwd.getpwuid(os.getuid()).pw_shell
+    except KeyError:
+        return "/bin/sh"
+    return shell if usable(shell) else "/bin/sh"
 
 
 def _spawn_size(rows: int | None, cols: int | None) -> tuple[int, int]:
@@ -860,7 +880,7 @@ class WorkspaceOps(WorkspacePaneIOMixin):
                     rows=rows,
                     cols=cols,
                     cwd=source.cwd,
-                    command=list(PANE_SHELL_COMMAND),
+                    command=[_default_pane_shell()],
                     env=_identity_env(node, workspace, tab, pane),
                     # Bounds the host spawn, so a wedged host cannot hold the pane
                     # in flight (and every close of its workspace busy) forever.

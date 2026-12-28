@@ -15,6 +15,8 @@ use crate::hosts::state::Callbacks;
 use crate::ws_decisions::{ChatDecision, DecisionOutcome, ToolDecision};
 
 mod hook_gate;
+#[cfg(unix)]
+mod native;
 
 async fn start_grok(rig: &Rig) -> Callbacks {
     rig.fake.normal_mode.store(true, Ordering::SeqCst);

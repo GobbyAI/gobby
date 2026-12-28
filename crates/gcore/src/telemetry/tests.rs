@@ -58,6 +58,10 @@ fn histogram_observation_reads_back_count_and_sum() {
             value: SampleValue::Histogram { count: 2, sum: 1.0 },
         }]
     );
+    assert_eq!(
+        telemetry.snapshot_with_buckets()[0].1.as_deref(),
+        Some(&[0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2]),
+    );
 }
 
 #[test]

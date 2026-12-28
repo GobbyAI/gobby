@@ -55,6 +55,7 @@ fn handles() -> Result<LaneHandles> {
     let (_publisher, config) = config_channel(ConfigEpoch::unpublished());
     Ok(LaneHandles {
         comms_mirror_read: None,
+        attached_speech: None,
         transcripts: Arc::new(TranscriptHost::new(Arc::clone(&pool), home.clone())),
         attention: Arc::new(AttentionStore::new(
             Arc::clone(&pool),

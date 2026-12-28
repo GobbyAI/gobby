@@ -1,7 +1,9 @@
 //! The live check of the printed one-time code: an isolated daemon, its gterm host, real panes
 //! and the real ghook. Only Codex is a stand-in, a signed bash that the kernel names `codex`.
 
+use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -37,6 +39,7 @@ const LOST_THREAD: &str = "019b5000-0000-7000-8000-00000000000c";
 const WRONG_CODE: &str = "00000000000000000000000000000000";
 /// Longer than one search of the panes, which ends after two seconds.
 const SEARCHED: Duration = Duration::from_secs(3);
+const PEER_LOGS: [&str; 2] = ["errors.log", "daemon_error.log"];
 
 /// The shared host: runs one ghook in the project, as its own child, for each hook the test
 /// hands it.
@@ -46,7 +49,7 @@ for step in SessionStart:start UserPromptSubmit:first UserPromptSubmit:second \
   name="${step#*:}"
   while [ ! -e "$name.in" ]; do [ -e done ] && exit; /bin/sleep 0.02; done
   (cd "$PROJECT" && exec "$GOBBY_HOME/bin/ghook" --gobby-owned --cli=codex "--type=${step%%:*}") \
-    < "$name.in" > "$name.tmp" 2> "$name.err"
+    < "$name.in" > "$name.tmp" 2>/dev/null
   /bin/mv "$name.tmp" "$name.out"
 done
 while [ ! -e done ]; do /bin/sleep 0.1; done
@@ -101,6 +104,43 @@ fn code_in(answer: &str) -> Option<String> {
         .take_while(char::is_ascii_alphanumeric)
         .collect();
     (code.len() == WRONG_CODE.len()).then_some(code)
+}
+
+fn peer_log_ends(logs: &Path) -> [u64; 2] {
+    PEER_LOGS.map(|name| fs::metadata(logs.join(name)).map_or(0, |file| file.len()))
+}
+
+fn peer_proof_classes(logs: &Path, before: [u64; 2], after: [u64; 2]) -> BTreeSet<&'static str> {
+    const CLASSES: [&str; 6] = [
+        "incomplete_scan",
+        "no_owner",
+        "several_owners",
+        "start_unread",
+        "owner_changed",
+        "claimant_unread",
+    ];
+    let mut classes = BTreeSet::new();
+    for (index, name) in PEER_LOGS.into_iter().enumerate() {
+        let Ok(mut file) = fs::File::open(logs.join(name)) else {
+            continue;
+        };
+        let mut text = String::new();
+        let count = after[index].saturating_sub(before[index]);
+        if file.seek(SeekFrom::Start(before[index])).is_err()
+            || file.take(count).read_to_string(&mut text).is_err()
+        {
+            continue;
+        }
+        classes.extend(
+            text.lines()
+                .filter(|line| {
+                    line.contains("could not prove the socket peer")
+                        || line.contains("could not read the socket peer's CLI")
+                })
+                .filter_map(|line| CLASSES.into_iter().find(|class| line.contains(class))),
+        );
+    }
+    classes
 }
 
 fn input(daemon: &FullDaemon, thread: &str, hook_type: &str) -> Value {
@@ -208,16 +248,19 @@ fn a_prompt_links_its_window_among_real_panes() {
             window = created["terminal_id"].as_str().expect("a pane id").into();
         }
 
-        let start = host.hook("start", &input(&daemon, THREAD, "SessionStart"));
+        let logs = home.join("logs");
+        let before_start = peer_log_ends(&logs);
+        host.hook("start", &input(&daemon, THREAD, "SessionStart"));
+        let after_start = peer_log_ends(&logs);
         let answer = host.hook("first", &input(&daemon, THREAD, "UserPromptSubmit"));
         let answered = Instant::now();
         let code = code_in(&answer).unwrap_or_else(|| {
-            let errors = |name| fs::read_to_string(dir.join(name)).unwrap_or_default();
-            panic!(
-                "the first prompt's answer brings a code: start {start:?} {:?}, first {answer:?} {:?}",
-                errors("start.err"),
-                errors("first.err"),
-            )
+            let after_first = peer_log_ends(&logs);
+            let start = peer_proof_classes(&logs, before_start, after_start);
+            let first = peer_proof_classes(&logs, after_start, after_first);
+            eprintln!("live pane socket proof (start): {start:?}");
+            eprintln!("live pane socket proof (first prompt): {first:?}");
+            panic!("the first prompt's answer brings a code");
         });
 
         let bound = "SELECT t.id::text FROM terminals t JOIN sessions s ON s.id = t.session_id \
@@ -281,7 +324,10 @@ fn a_prompt_links_its_window_among_real_panes() {
 
         // Now the panes show a wrong code and the used one, then the lost thread's replaced one.
         host.hook("lost", &input(&daemon, LOST_THREAD, "SessionStart"));
-        for (prompt, showing) in [("wrong", "a wrong or used code"), ("old", "a replaced code")] {
+        for (prompt, showing) in [
+            ("wrong", "a wrong or used code"),
+            ("old", "a replaced code"),
+        ] {
             let answer = host.hook(prompt, &input(&daemon, LOST_THREAD, "UserPromptSubmit"));
             let open = code_in(&answer).expect("an unlinked thread gets a code");
             tokio::time::sleep(SEARCHED).await;

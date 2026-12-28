@@ -1,5 +1,7 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
@@ -293,6 +295,7 @@ async fn worktree_of_a_foreign_project_cannot_recover() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn link_at_the_registered_root_cannot_recover() -> Result<()> {
     let checkouts = Checkouts::new().await?;

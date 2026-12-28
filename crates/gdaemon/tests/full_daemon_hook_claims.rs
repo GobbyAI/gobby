@@ -2,8 +2,7 @@
 //! claim and release are written by gobby-tasks instead of the Python HTTP routes, and the hook
 //! route must answer and project session variables as it does over Python's own writes. The two
 //! stop rows replay recorded cases; the claim row compares a natively claimed seat with a
-//! Python-claimed one. Each of those tests prints the skip line and returns when `DATABASE_URL`
-//! is unset.
+//! Python-claimed one. Each of those tests fails when `DATABASE_URL` is unset.
 //!
 //! The daemon runs the explicit-Proxy configuration (`front_door.routes.hooks: proxy`), because
 //! these rows are about the Python hook route, not the compiled Native default.
@@ -36,7 +35,7 @@ use gobby_test_support::corpus_v2::apply_masks;
 use gobby_test_support::credentials::{
     AgentTokenClaims, mint_agent_token, write_capability_signing_key,
 };
-use gobby_test_support::full_daemon::{FullDaemon, SeedContext, test_hub_url_or_skip};
+use gobby_test_support::full_daemon::{FullDaemon, SeedContext, required_test_hub_url};
 use gobby_test_support::http_sender::{Credentials, agent, send_case};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -212,9 +211,9 @@ struct Harness {
 }
 
 impl Harness {
-    /// `None`, after the skip line, when `DATABASE_URL` is unset.
+    /// Always `Some`: a missing hub panics.
     fn start() -> Option<Self> {
-        test_hub_url_or_skip(&|name| std::env::var(name).ok())?;
+        required_test_hub_url();
         let daemon = FullDaemon::builder(Path::new(GDAEMON), Path::new(REPO_ROOT))
             .seed(seed_hooks)
             .start()

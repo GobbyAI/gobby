@@ -40,23 +40,13 @@ pub(super) async fn resolve(
     let label = match source.as_str() {
         "comms" | "web-chat" | "web_chat" => "Responder".to_owned(),
         "system" => "System".to_owned(),
-        _ => {
-            let seat = seat
-                .as_deref()
-                .filter(|seat| *seat != "default")
-                .map(str::trim);
-            let label = match seat {
-                None | Some("") => provider_label(&source).to_owned(),
-                Some(seat) => definition_label(seat),
-            };
-            label
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(80)
-                .collect()
-        }
+        _ => agent_label(&source, seat.as_deref())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect(),
     };
     let reference = if let Some(number) = sequence {
         let project_name: Option<String> = row.try_get("project_name")?;
@@ -75,6 +65,50 @@ pub(super) async fn resolve(
         session_id.to_string()
     };
     Ok(Some(format!("{label} ({reference})")))
+}
+
+/// A session as the operator's agent menu names it.
+pub(in crate::comms_activation) struct Seat {
+    pub(in crate::comms_activation) id: Uuid,
+    pub(in crate::comms_activation) name: String,
+    pub(in crate::comms_activation) number: Option<i32>,
+}
+
+pub(in crate::comms_activation) async fn seats(
+    pool: &Pool,
+    sessions: &[Uuid],
+) -> Result<Vec<Seat>, StoreError> {
+    let rows = pool
+        .get()
+        .await?
+        .query(
+            "SELECT s.id, s.source, s.seq_num, \
+             CASE WHEN jsonb_typeof(v.variables->'_agent_type') = 'string' \
+             THEN v.variables->>'_agent_type' END AS seat \
+             FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id \
+             WHERE s.id = ANY($1)",
+            &[&sessions],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| {
+            let source: String = row.try_get("source")?;
+            let seat: Option<String> = row.try_get("seat")?;
+            Ok(Seat {
+                id: row.try_get("id")?,
+                name: agent_label(&source, seat.as_deref()),
+                number: row.try_get("seq_num")?,
+            })
+        })
+        .collect()
+}
+
+/// A seat's definition, else its provider (Python's `agent_label`).
+fn agent_label(source: &str, seat: Option<&str>) -> String {
+    match seat.filter(|seat| *seat != "default").map(str::trim) {
+        None | Some("") => provider_label(source).to_owned(),
+        Some(seat) => definition_label(seat),
+    }
 }
 
 fn definition_label(name: &str) -> String {

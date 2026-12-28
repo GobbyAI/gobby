@@ -43,6 +43,11 @@ class CommunicationsConfig(BaseModel):
         ge=1,
         description="Webhook signature checks the native webhook route runs at once",
     )
+    chat_stop_timeout_seconds: int = Field(
+        default=30,
+        ge=1,
+        description="Seconds a native chat command waits for a stopped turn to end",
+    )
 
     @field_validator("webhook_base_url")
     @classmethod

@@ -230,104 +230,43 @@ fn refused_config() -> io::Error {
 /// user directly in the root.
 #[cfg(unix)]
 fn config_file(root: &Path, source: &LaunchConfigSource<'_>) -> io::Result<PathBuf> {
-    use std::fs::{DirBuilder, File, Permissions};
-    use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use gobby_core::held_directory;
-    use rustix::fs::{AtFlags, Mode, OFlags, openat, renameat, unlinkat};
+    use rustix::fs::OFlags;
     use sha2::{Digest as _, Sha256};
+    use std::os::unix::fs::MetadataExt as _;
 
-    static WRITES: AtomicU64 = AtomicU64::new(0);
+    use super::launch_files::{LaunchDirectory, publish_private_file};
 
-    match DirBuilder::new().mode(0o700).create(root) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
-        _ => {}
-    }
-    let directory = held_directory::open(root).map_err(|_| refused_config())?;
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    let user = unsafe { libc::geteuid() };
-    let held = directory.metadata()?;
-    if held.uid() != user || held.mode() & 0o022 != 0 {
+    if root.to_str().is_none() {
         return Err(refused_config());
     }
-    if held.mode() & 0o077 != 0 {
-        directory.set_permissions(Permissions::from_mode(0o700))?;
-    }
-    let trusted = fs::canonicalize(root).map_err(|_| refused_config())?;
-    let ancestry_trusted = trusted.ancestors().skip(1).all(|ancestor| {
-        fs::symlink_metadata(ancestor).is_ok_and(|found| {
-            (found.uid() == 0 || found.uid() == user)
-                && (found.mode() & 0o022 == 0 || found.mode() & 0o1000 != 0)
-        })
-    });
-    if !ancestry_trusted {
-        return Err(refused_config());
-    }
-    // Only after the ancestry is trusted can the name no longer move: it must still name the
-    // held directory.
-    let named = fs::symlink_metadata(&trusted)?;
-    if named.dev() != held.dev() || named.ino() != held.ino() {
-        return Err(refused_config());
-    }
-    match source {
+    let directory = LaunchDirectory::inspect(root).map_err(|_| refused_config())?;
+    let (path, contents) = match source {
         LaunchConfigSource::Content(content) => {
             let bytes = serde_json::to_vec(content)?;
             let name = format!("launch-{:x}.json", Sha256::digest(&bytes));
-            let temporary = format!(
-                ".{name}.{}.{}",
-                std::process::id(),
-                WRITES.fetch_add(1, Ordering::Relaxed)
-            );
-            let flags = OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::EXCL
-                | OFlags::NOFOLLOW
-                | OFlags::NONBLOCK
-                | OFlags::CLOEXEC;
-            let mut file = File::from(openat(
-                &directory,
-                temporary.as_str(),
-                flags,
-                Mode::RUSR | Mode::WUSR,
-            )?);
-            let opened = file.metadata()?;
-            let written = if opened.is_file()
-                && opened.uid() == user
-                && opened.nlink() == 1
-                && opened.mode() & 0o077 == 0
-            {
-                file.write_all(&bytes)
-                    .and_then(|()| file.sync_all())
-                    .and_then(|()| {
-                        renameat(&directory, temporary.as_str(), &directory, name.as_str())
-                            .map_err(io::Error::from)
-                    })
-            } else {
-                Err(refused_config())
-            };
-            if written.is_err() {
-                // Best effort: the temporary name is private to this write.
-                let _ = unlinkat(&directory, temporary.as_str(), AtFlags::empty());
-            }
-            written?;
-            Ok(trusted.join(name))
+            (root.join(name), Some(bytes))
         }
-        LaunchConfigSource::Path(path) => {
-            let file = fs::canonicalize(trusted.join(path)).map_err(|_| refused_config())?;
-            let found = fs::metadata(&file)?;
-            // Directly in the root: no component sits between the checked root and the file.
-            if file.parent() != Some(trusted.as_path())
-                || !found.is_file()
-                || found.uid() != user
-                || found.mode() & 0o077 != 0
-            {
-                return Err(refused_config());
-            }
-            Ok(file)
-        }
+        LaunchConfigSource::Path(path) => (root.join(path), None),
+    };
+    if path.parent() != Some(root) {
+        return Err(refused_config());
     }
+    let name = path.file_name().ok_or_else(refused_config)?;
+    let existing = directory
+        .existing_file(name, OFlags::RDONLY)
+        .map_err(|_| refused_config())?;
+    if let Some(file) = existing {
+        if file.metadata()?.mode() & 0o077 != 0 {
+            return Err(refused_config());
+        }
+    } else if contents.is_none() {
+        return Err(refused_config());
+    }
+    let directory = directory.make_private().map_err(|_| refused_config())?;
+    if let Some(contents) = contents {
+        publish_private_file(&directory, name, &contents).map_err(|_| refused_config())?;
+    }
+    Ok(path)
 }
 
 /// This platform has no owner-only check for the config file yet, so a declaration is refused.

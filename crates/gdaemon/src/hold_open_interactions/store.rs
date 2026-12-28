@@ -59,6 +59,12 @@ const INSERT: &str = "INSERT INTO pending_interactions \
 const RESOLVE: &str = "UPDATE pending_interactions SET status = 'resolved', decision = $2, \
     response_json = $3, resolved_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'pending' \
     RETURNING session_id, kind, provider";
+/// [`RESOLVE`] for a held tool of session `$4` in project `$5`.
+const RESOLVE_TOOL: &str = "UPDATE pending_interactions SET status = 'resolved', decision = $2, \
+    response_json = $3, resolved_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'pending' \
+    AND kind = 'tool' AND session_id = $4 \
+    AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = $4 AND sessions.project_id = $5) \
+    RETURNING session_id, kind, provider";
 const EXPIRE: &str = "UPDATE pending_interactions SET status = 'expired', \
     decision = 'timeout', resolved_at = CURRENT_TIMESTAMP WHERE id = $1 AND status = 'pending' \
     RETURNING session_id, provider";
@@ -66,6 +72,7 @@ const COUNT_PENDING: &str = "SELECT count(*) FROM pending_interactions \
     WHERE session_id = $1 AND status = 'pending'";
 const PENDING_ROWS: &str = "SELECT id, kind, provider, tool_name, payload_json \
     FROM pending_interactions WHERE session_id = $1 AND status = 'pending' \
+    AND EXISTS (SELECT 1 FROM sessions WHERE sessions.id = $1 AND sessions.project_id = $2) \
     ORDER BY created_at DESC";
 const EXPIRE_ALL: &str = "WITH expired AS (UPDATE pending_interactions SET status = 'expired', \
     decision = 'timeout', resolved_at = CURRENT_TIMESTAMP WHERE status = 'pending' \
@@ -250,7 +257,6 @@ impl Held {
     }
 
     /// Keeps the waiter for a later [`PendingInteractionStore::wait`] by id.
-    #[cfg(test)]
     pub(super) fn detach(mut self) -> Uuid {
         self.armed = false;
         self.id
@@ -296,7 +302,10 @@ pub struct PendingInteractionStore {
     live: Mutex<Live>,
     /// Held from before a row statement until its turn write and waiter wake are done.
     gate: tokio::sync::Mutex<()>,
+    /// An insert whose commit is unknown: no new hold, but running ones still settle.
     withdrawn: AtomicBool,
+    /// Shut down by [`Self::stop`]: no new hold and no settle.
+    stopped: AtomicBool,
     #[cfg(test)]
     contenders: std::sync::atomic::AtomicUsize,
 }
@@ -309,6 +318,7 @@ impl PendingInteractionStore {
             live: Mutex::new(Live::default()),
             gate: tokio::sync::Mutex::new(()),
             withdrawn: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             #[cfg(test)]
             contenders: std::sync::atomic::AtomicUsize::new(0),
         })
@@ -349,7 +359,7 @@ impl PendingInteractionStore {
     }
 
     /// Forgets the waiter of an interaction whose creator never waited on it.
-    fn forget_unclaimed(&self, id: Uuid) {
+    pub(super) fn forget_unclaimed(&self, id: Uuid) {
         let mut live = self.live();
         if live
             .waiters
@@ -410,7 +420,11 @@ impl PendingInteractionStore {
     }
 
     pub(super) fn available(&self) -> bool {
-        !self.withdrawn.load(Ordering::Acquire)
+        !self.withdrawn.load(Ordering::Acquire) && !self.stopped()
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
     }
 
     async fn create_owned(
@@ -506,6 +520,10 @@ impl PendingInteractionStore {
             Self::time_out(&store, id, session_id, &provider).await;
         });
         live.timeouts.insert(id, timeout.abort_handle());
+        // A stop at its bound may already have woken the waiters that existed then.
+        if self.stopped() {
+            live.settle(id, deny("daemon_shutdown"));
+        }
         drop(live);
         Ok(Held {
             store: Arc::clone(&self),
@@ -621,6 +639,9 @@ impl PendingInteractionStore {
         // This task is ending; a later settle must not abort it mid-expire.
         store.live().timeouts.remove(&id);
         let _gate = store.enter_gate().await;
+        if store.stopped() {
+            return;
+        }
         if store.expire_locked(id).await.is_err() {
             // The error is left out: its text can name the hub's address.
             tracing::warn!(
@@ -656,21 +677,52 @@ impl PendingInteractionStore {
     /// Resolves a pending row, resolves its turn wait by [`wait_resolution`], and wakes its
     /// waiter with `{"decision", "response"}`; `false` when the row is no longer pending or its
     /// timeout already answered. An absent or empty response is stored as NULL, as Python's
-    /// `json.dumps(response) if response else None`.
+    /// `json.dumps(response) if response else None`. The work runs in its own task under the
+    /// caller's lease, so an answer admitted under a lost lease resolves nothing.
     pub async fn resolve(
         self: &Arc<Self>,
         interaction_id: Uuid,
         decision: &str,
         response: Option<Value>,
     ) -> anyhow::Result<bool> {
+        self.resolve_owned(interaction_id, decision, response, None)
+            .await
+    }
+
+    /// [`Self::resolve`] for a tool held by `session_id` in `project_id`. Any other row, or one
+    /// no longer pending, answers `false` and keeps its state.
+    pub async fn resolve_tool(
+        self: &Arc<Self>,
+        interaction_id: Uuid,
+        decision: &str,
+        session_id: Uuid,
+        project_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        self.resolve_owned(
+            interaction_id,
+            decision,
+            None,
+            Some((session_id, project_id)),
+        )
+        .await
+    }
+
+    async fn resolve_owned(
+        self: &Arc<Self>,
+        interaction_id: Uuid,
+        decision: &str,
+        response: Option<Value>,
+        tool_of: Option<(Uuid, Uuid)>,
+    ) -> anyhow::Result<bool> {
         let store = Arc::clone(self);
         let decision = decision.to_owned();
-        tokio::spawn(async move {
+        tokio::spawn(FenceCapture::carry(async move {
             let _gate = store.enter_gate().await;
+            anyhow::ensure!(!store.stopped(), "pending interaction store stopped");
             store
-                .resolve_locked(interaction_id, &decision, response)
+                .resolve_locked(interaction_id, &decision, response, tool_of)
                 .await
-        })
+        }))
         .await
         .map_err(|_| anyhow::anyhow!("pending interaction resolve stopped"))?
     }
@@ -680,6 +732,7 @@ impl PendingInteractionStore {
         interaction_id: Uuid,
         decision: &str,
         response: Option<Value>,
+        tool_of: Option<(Uuid, Uuid)>,
     ) -> anyhow::Result<bool> {
         if self.live().timed_out.contains(&interaction_id) {
             return Ok(false);
@@ -687,9 +740,18 @@ impl PendingInteractionStore {
         let stored = response.as_ref().filter(|response| truthy(response));
         let row = self
             .pool
-            .transaction(None, async |txn| {
-                txn.query_opt(RESOLVE, &[&interaction_id, &decision, &stored])
+            .transaction(None, async |txn| match &tool_of {
+                Some((session, project)) => {
+                    txn.query_opt(
+                        RESOLVE_TOOL,
+                        &[&interaction_id, &decision, &stored, session, project],
+                    )
                     .await
+                }
+                None => {
+                    txn.query_opt(RESOLVE, &[&interaction_id, &decision, &stored])
+                        .await
+                }
             })
             .await
             .context("pending interaction resolve failed")?;
@@ -719,6 +781,9 @@ impl PendingInteractionStore {
         let store = Arc::clone(self);
         tokio::spawn(async move {
             let _gate = store.enter_gate().await;
+            if store.stopped() {
+                return Ok(());
+            }
             store.expire_locked(interaction_id).await
         })
         .await
@@ -773,12 +838,16 @@ impl PendingInteractionStore {
 
     /// The latest pending row of each kind for the session, newest first, as Python's
     /// `rebroadcast` shapes it: `interaction_id`, `kind`, `provider`, `tool_name`, then the
-    /// payload's own keys.
-    pub async fn rebroadcast(&self, session_id: Uuid) -> anyhow::Result<Vec<Map<String, Value>>> {
+    /// payload's own keys. A session of another project has none.
+    pub async fn rebroadcast(
+        &self,
+        session_id: Uuid,
+        project_id: Uuid,
+    ) -> anyhow::Result<Vec<Map<String, Value>>> {
         let rows = self
             .pool
             .transaction(None, async |txn| {
-                txn.query(PENDING_ROWS, &[&session_id]).await
+                txn.query(PENDING_ROWS, &[&session_id, &project_id]).await
             })
             .await
             .context("pending interaction rebroadcast failed")?;
@@ -865,6 +934,15 @@ impl PendingInteractionStore {
     /// stops every timeout task. Rows and turn waits are left as they are.
     pub fn cleanup(&self) {
         self.live().settle_all(&deny("daemon_shutdown"));
+    }
+
+    /// Shutdown within `bound`: ends the running work, refuses later work and wakes every
+    /// remaining waiter as [`Self::cleanup`] does. Work still running at `bound` is not waited
+    /// for.
+    pub async fn stop(&self, bound: Duration) {
+        let _gate = tokio::time::timeout(bound, self.enter_gate()).await;
+        self.stopped.store(true, Ordering::Release);
+        self.cleanup();
     }
 }
 

@@ -67,7 +67,7 @@ use gobby_tasks::mcp::{
 };
 use gobby_tasks::write::claim_transfer::{CheckoutProbe, CheckoutState, HolderEvidence};
 use gobby_test_support::database::start_migrated_run_database;
-use gobby_test_support::hub_guard::{DbUrlError, check_test_hub, database_url_for_tests};
+use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio_postgres::{Client, NoTls};
 
@@ -78,14 +78,7 @@ const HUB_PEER: &str = "4f5968af-5650-5aa3-a186-82556bab850b";
 /// Run `test` against an empty migrated run database on the isolated test hub, with its URL
 /// for the pool. Hub reads span every project, so no shared rows are seeded.
 fn with_database_url(test: impl AsyncFnOnce(String, Client) -> Result<()>) -> Result<()> {
-    let url = match database_url_for_tests() {
-        Ok(url) => url,
-        Err(DbUrlError::Unset) => {
-            eprintln!("skipped: DATABASE_URL is not set");
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    };
+    let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
     let database = start_migrated_run_database(
@@ -3497,8 +3490,7 @@ fn transfer_ok_cases() -> [(Case, &'static str, &'static str); 2] {
 /// transfer. Each outcome is the answer (as JSON and as text), the probe's call count, the
 /// task's owner, the frames published and the lifecycle events written.
 fn locked_recheck_outcomes(change: impl Fn(&Case) -> String) -> Result<Vec<Value>> {
-    // Without a database the callers fail here by name; the shared helper would skip it and
-    // leave them no outcomes to compare.
+    // Without a database the callers fail here, before any case runs.
     database_url_for_tests()?;
     let mut outcomes = Vec::new();
     for (case, task, _) in transfer_ok_cases() {

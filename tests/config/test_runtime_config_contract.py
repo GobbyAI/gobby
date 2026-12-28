@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from gobby.config.app import DaemonConfig
+from gobby.config.cron import CronConfig
 from gobby.config.registry import (
     CONFIG_REGISTRY,
     ConfigVisibility,
@@ -24,6 +25,7 @@ from gobby.hooks.pending_messages import (
     PENDING_MESSAGE_CONTEXT_BUDGET,
     PENDING_MESSAGE_INLINE_LIMIT,
 )
+from gobby.storage.config_mutations import ConfigMutations, ConfigValidationError
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_runtime_config_contract.py"
@@ -63,6 +65,19 @@ def test_checked_in_contract_matches_registry() -> None:
     assert _generated("--stdout") == CONTRACT.read_bytes()
 
 
+def test_cron_shell_pipe_drain_grace_contract() -> None:
+    field = "shell_pipe_drain_grace_ms"
+    key = f"cron.{field}"
+    entry = next(entry for entry in _entries(_contract()) if entry["key"] == key)
+    assert entry["activation"] == "live"
+    assert entry["default"] == CronConfig().shell_pipe_drain_grace_ms == 50
+    for value in (0, 250):
+        assert CronConfig.model_validate({field: value}).shell_pipe_drain_grace_ms == value
+    for invalid in (-1, 251, "50", 50.0, True, None):
+        with pytest.raises(ValidationError, match=field):
+            CronConfig.model_validate({field: invalid})
+
+
 def test_native_hook_mailbox_defaults_match_python() -> None:
     expected = {
         "hooks.pending_message_context_budget": PENDING_MESSAGE_CONTEXT_BUDGET,
@@ -85,6 +100,16 @@ def test_spawn_cap_default_and_minimum() -> None:
         DaemonConfig(max_active_agents=1001)
     with pytest.raises(ValidationError, match="max_active_agents"):
         DaemonConfig(max_active_agents=0)
+
+
+@pytest.mark.parametrize("limit", ["description_prompt_bytes", "description_output_bytes"])
+def test_mcp_description_limits_require_positive_bytes(limit: str) -> None:
+    key = f"mcp_client_proxy.{limit}"
+    spec = CONFIG_REGISTRY.resolve(key)
+    assert ConfigMutations._validate_value(spec, key, 1) == 1
+    for invalid in (0, -1):
+        with pytest.raises(ConfigValidationError, match=limit):
+            ConfigMutations._validate_value(spec, key, invalid)
 
 
 def test_workflow_tdd_skill_default_matches_native_contract() -> None:

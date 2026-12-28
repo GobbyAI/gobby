@@ -166,6 +166,15 @@ impl RouteReplay {
     }
 
     async fn for_case(pool: Arc<Pool>, row: &Value, epoch: ConfigEpoch) -> Result<Self> {
+        Self::for_case_with_attention(pool, row, epoch, None).await
+    }
+
+    async fn for_case_with_attention(
+        pool: Arc<Pool>,
+        row: &Value,
+        epoch: ConfigEpoch,
+        attention: Option<Arc<gobby_agents::attention::AttentionStore>>,
+    ) -> Result<Self> {
         let (cli, peer) = LocalCli::start()?;
         let root = tempfile::tempdir()?;
         let home = root.path().join("gobby-home");
@@ -204,7 +213,7 @@ impl RouteReplay {
         parts.config_publisher = Arc::clone(&config_publisher);
         let inbox = home.join("hooks/inbox");
         use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
-        let handles = LaneHandles {
+        let mut handles = LaneHandles {
             transcripts,
             home,
             user_home,
@@ -215,6 +224,9 @@ impl RouteReplay {
             tools,
             ..fixture_handles(pool, Arc::clone(&parts.publisher))
         };
+        if let Some(attention) = attention {
+            handles.attention = attention;
+        }
         let observation = ReplayObservation::default();
         let lanes = observation
             .bind(handles.clone())
@@ -257,6 +269,26 @@ impl RouteReplay {
         machine: Uuid,
         envelope_id: Option<&str>,
     ) -> Result<(StatusCode, Value)> {
+        let peer = (machine == self.hub).then(|| self.peer.clone());
+        self.deliver_request(row, machine, peer, envelope_id).await
+    }
+
+    async fn deliver_with_peer(
+        &mut self,
+        row: &Value,
+        machine: Uuid,
+        peer: Option<PendingSocketPeer>,
+    ) -> Result<(StatusCode, Value)> {
+        self.deliver_request(row, machine, peer, None).await
+    }
+
+    async fn deliver_request(
+        &mut self,
+        row: &Value,
+        machine: Uuid,
+        peer: Option<PendingSocketPeer>,
+        envelope_id: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
         let source = row["source"].as_str().context("route source")?;
         let hook = row["hook_type"].as_str().context("route hook type")?;
         let payload = expand_payload(
@@ -287,8 +319,8 @@ impl RouteReplay {
                 machine_id: machine.to_string(),
                 key_id: "synthetic-key".into(),
             }));
-        if machine == self.hub {
-            request.extensions_mut().insert(self.peer.clone());
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(peer);
         }
         let response = self.router.call(request).await?;
         let (parts, body) = response.into_parts();

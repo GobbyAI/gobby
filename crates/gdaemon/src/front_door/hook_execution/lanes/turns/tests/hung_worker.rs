@@ -229,8 +229,8 @@ fn a_dropped_callers_frame_still_holds_the_link() -> Result<()> {
     let worker = worker(&runtime, held_then_true(json!(true)));
     let composer = unreduced(&worker)?;
     runtime.block_on(async {
-        let dropped =
-            tokio::time::timeout(Duration::from_secs(1), composer.submitted(other_seat()?)).await;
+        let submit = composer.submitted(other_seat()?, at(5));
+        let dropped = tokio::time::timeout(Duration::from_secs(1), submit).await;
         assert!(dropped.is_err(), "the caller gave up on a written frame");
         assert_one_limit(resume(&composer, binding()?).await?, "the first resume");
         assert_at_once(resume(&composer, binding()?).await?, "the second resume");
@@ -297,7 +297,7 @@ fn an_approval_behind_a_hung_frame_still_enters_the_hubs_wait() -> Result<()> {
     let worker = worker(&runtime, vec![Answer::Wedged]);
     let composer = composer(&hub, &worker);
     let waited = runtime.block_on(async {
-        composer.submitted(binding()?).await?;
+        composer.submitted(binding()?, at(5)).await?;
         // The reducer's half needs a real database, and so a real clock.
         tokio::time::resume();
         composer.begin(binding()?, evidence("prompt-1", 0)).await?;
@@ -324,7 +324,9 @@ fn an_approval_behind_a_hung_frame_still_enters_the_hubs_wait() -> Result<()> {
 fn an_op_nothing_repeats_still_waits_its_limit() -> Result<()> {
     type Call = for<'a> fn(&'a WorkerTurnComposer<FakeWorker>) -> Result<BoxFut<'a, Result<()>>>;
     let calls: [(&str, Call); 5] = [
-        ("submit", |composer| Ok(composer.submitted(binding()?))),
+        ("submit", |composer| {
+            Ok(composer.submitted(binding()?, at(5)))
+        }),
         ("end", |composer| {
             Ok(composer.end(
                 binding()?,
@@ -580,7 +582,7 @@ fn an_answered_submit_settles_an_owed_close() -> Result<()> {
         hold_link(&worker).await;
         resume(&composer, binding()?).await?;
         answer(&worker).await;
-        composer.submitted(binding()?).await?;
+        composer.submitted(binding()?, at(5)).await?;
         resume(&composer, binding()?).await
     })?;
     assert_eq!(
@@ -621,7 +623,7 @@ fn a_close_stays_owed_until_one_is_answered() -> Result<()> {
     let cases: [Case; 3] = [
         (
             "a false submit",
-            |composer| Ok(composer.submitted(binding()?)),
+            |composer| Ok(composer.submitted(binding()?, at(5))),
             vec![Answer::Reply(json!(false))],
             vec![submit],
         ),

@@ -11,11 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
+use gobby_codeindex::jobs::prune as code_index_prune;
 use gobby_core::bootstrap::{RouteBackend, RunMode, read_hub_database_bootstrap_file};
 use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::ActivationEntry;
 use gobby_core::recovery_step::RecoverySlot;
 use gobby_core::write_fence::WriteFence;
+use gobby_cron::jobs::Jobs;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout_at};
@@ -34,10 +36,12 @@ use crate::lifecycle::worker_handshake::RunnerMode;
 #[cfg(unix)]
 use crate::lifecycle::worker_ops::StopFlag;
 use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
+use crate::lifecycle::worker_queue::QueueCapacity;
 #[cfg(unix)]
 use crate::periodic::Attachment;
 use crate::periodic::driver::{DRAIN_BOUND, LEASE_LOSS_BOUND, NATIVE_STOP_BOUND};
 use crate::periodic::natives::{self, NativeContext, NativeEntry};
+use crate::periodic::registry::BoundStep;
 use crate::periodic::{
     self, AdmissionDeps, DriverHandle, GroupSpec, NativeStep, Registry, agent_monitor,
 };
@@ -113,6 +117,8 @@ pub(super) struct LeaseWork {
     /// The process's family context, which every native constructor receives.
     family: Option<FamilyContext>,
     embedding_serving: Option<ServingRegistration>,
+    /// The queue size of every generation's exchange.
+    queue_capacity: QueueCapacity,
 }
 
 impl LeaseWork {
@@ -134,6 +140,7 @@ impl LeaseWork {
             native_families: BTreeSet::new(),
             family: None,
             embedding_serving: None,
+            queue_capacity: QueueCapacity::default(),
         }
     }
 }
@@ -196,9 +203,16 @@ fn daemon_lease(
         );
         return (registry, deps);
     };
+    // A Python scheduler can recreate the legacy system row. Admit the replacement
+    // only when this lease can run native Cron as well.
+    let entries: Vec<_> = entries
+        .iter()
+        .copied()
+        .filter(|entry| native_cron || entry.step != code_index_prune::STEP)
+        .collect();
     bind_natives(
         &registry,
-        entries,
+        &entries,
         &NativeContext {
             database_url: &database_url,
             home,
@@ -452,9 +466,12 @@ impl BackendSupervisor {
     /// It takes `&self`, not `&mut self`: at its call site the lease guard still borrows the
     /// supervisor's lease, so a mutable borrow of the whole supervisor cannot be taken there.
     /// The lease work keeps its state behind interior mutability instead.
-    pub fn start_lease_work(&self) -> Result<()> {
+    pub async fn start_lease_work(&self) -> Result<()> {
         if self.mode != RunnerMode::Rust {
             return Ok(());
+        }
+        if let Some(owners) = &self.owners {
+            owners.set_code_index_prune_handoff(false);
         }
         let source = self.lease_work.cron_source.as_ref().filter(|_| {
             self.fence.is_some()
@@ -478,9 +495,9 @@ impl BackendSupervisor {
             agent_monitor::bind(&registry, recovery)?;
             recovery.monitor_readiness.set_registry(&registry);
             if let Some((machine_id, binding)) = source.filter(|_| deps.hub) {
-                let mut previous = lock(&self.lease_work.cron_lease);
                 let owner_id = Uuid::new_v4();
-                let runtime = match previous.as_ref() {
+                let previous = lock(&self.lease_work.cron_lease).clone();
+                let runtime = match previous {
                     Some(predecessor) => predecessor.successor(owner_id)?,
                     None => CronRuntime::prepare(
                         self.mode,
@@ -499,19 +516,69 @@ impl BackendSupervisor {
                 let fence = self.fence.as_ref().context("missing native cron lease")?;
                 let cron = CronLease::new(Arc::clone(binding), runtime, worker_proof, fence)?;
                 cron.bind(&registry)?;
+                self.handoff_code_index_prune(&registry).await?;
                 recovery.set_cron_lease(Some(Arc::clone(&cron)));
-                *previous = Some(cron);
+                *lock(&self.lease_work.cron_lease) = Some(cron);
             }
         }
+        let report = self
+            .lease_work
+            .family
+            .as_ref()
+            .and_then(|family| family.extension::<periodic::owners::PeriodicHealth>())
+            .map(|health| {
+                let missing_slots = if self.spawns {
+                    Vec::new()
+                } else {
+                    self.recovery
+                        .as_ref()
+                        .map_or_else(Vec::new, |recovery| recovery.missing_periodic_slots())
+                };
+                registry.install_report(periodic::owners::ReportInputs {
+                    hub: deps.hub,
+                    no_worker: !self.spawns,
+                    missing_slots,
+                    lease: self.loss.as_ref().map(|loss| loss.watch()),
+                });
+                health.install(&registry)
+            });
         let started = match self.fence.as_ref().filter(|_| !self.spawns) {
             Some(fence) => Some(DriverHandle::spawn_fenced(registry, deps, fence.clone())),
             None => periodic::start(self.mode, registry, deps),
-        };
+        }
+        .map(|driver| driver.with_report(report));
         // A driver a previous lifetime did not end stops as its command channel closes.
         drop(std::mem::replace(
             &mut *lock(&self.lease_work.driver),
             started,
         ));
+        Ok(())
+    }
+
+    async fn handoff_code_index_prune(&self, registry: &Registry) -> Result<()> {
+        if !matches!(
+            registry.native(code_index_prune::STEP),
+            Some(BoundStep::Shared(_))
+        ) {
+            return Ok(());
+        }
+        let owners = self
+            .owners
+            .as_ref()
+            .context("missing prune worker ownership")?;
+        let pool = self
+            .lease_work
+            .family
+            .as_ref()
+            .and_then(FamilyContext::serve_pool)
+            .context("missing prune serve pool")?;
+        let capture = self
+            .fence
+            .as_ref()
+            .and_then(|fence| pool.capture_fence_for(fence))
+            .context("missing prune write authority")?;
+        capture.scope(Jobs::retire_code_index_prune(&pool)).await?;
+        owners.set_code_index_prune_handoff(true);
         Ok(())
     }
 
@@ -532,6 +599,7 @@ impl BackendSupervisor {
             session,
             self.lease_work.retire.clone(),
             flag.clone(),
+            self.lease_work.queue_capacity.get(),
         );
         if let Some(cron) = lock(&self.lease_work.cron_lease).as_ref()
             && let Some(owners) = self
@@ -561,6 +629,9 @@ impl BackendSupervisor {
             flag,
             self.lease_work.retire.clone(),
         )));
+        if let Some(focus) = &self.terminal_focus {
+            focus.forward(self.lease_work.ops.subscribe(), generation);
+        }
         let recovery = self.recovery_driver();
         if let Some(driver) = lock(&self.lease_work.driver).as_ref() {
             let (succeeded, held) = recovery
@@ -781,6 +852,11 @@ impl BackendSupervisor {
     /// `None` after its Retire, after a lost lease and after the lease work ends.
     pub fn exchange_watch(&self) -> watch::Receiver<Option<ExchangeClient>> {
         self.lease_work.exchange.subscribe()
+    }
+
+    /// The queue size this supervisor's workers use, for startup readiness to store.
+    pub fn queue_capacity(&self) -> QueueCapacity {
+        self.lease_work.queue_capacity.clone()
     }
 
     /// The handle lifecycle callers invoke worker ops through: the current generation's op

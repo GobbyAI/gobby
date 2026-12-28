@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 mod front_door;
 mod lease_heartbeat;
 pub(crate) mod run_mode;
+mod yaml;
 
 pub use front_door::{
     DEFAULT_FRONT_DOOR_CERT, DEFAULT_FRONT_DOOR_KEY, FrontDoorBootstrap, RouteBackend,
@@ -233,7 +234,7 @@ pub fn parse_hub_database_bootstrap(
     if contents.trim().is_empty() {
         return Ok(None);
     }
-    let yaml: serde_yaml::Value = serde_yaml::from_str(contents)?;
+    let yaml = yaml::parse(contents)?;
     if yaml.is_null() {
         return Ok(None);
     }

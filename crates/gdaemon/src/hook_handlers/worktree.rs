@@ -209,6 +209,13 @@ pub trait WorktreePorts: Sync {
         &self,
         request: &RemoveCheckout<'_>,
     ) -> impl Future<Output = Effect<()>> + Send;
+    /// Own the whole removal, including registry finalization, when admission is active.
+    fn remove_via_admission(
+        &self,
+        _request: &RemoveCheckout<'_>,
+    ) -> impl Future<Output = Option<Effect<()>>> + Send {
+        std::future::ready(None)
+    }
     /// Wait for an in-flight checkout operation before a detached retry inspects its state.
     fn wait_for_checkout(
         &self,
@@ -571,6 +578,9 @@ async fn remove_checkout(
     request: &RemoveCheckout<'_>,
     registry: bool,
 ) -> Effect<bool> {
+    if let Some(result) = ports.remove_via_admission(request).await {
+        return result.map(|()| true);
+    }
     let already_deleted = match request.record {
         Some(record) => ports.probe_deleted(request.repo, record).await?,
         None => false,

@@ -17,6 +17,8 @@ use gobby_core::child::{
 };
 use serde_json::{Value, json};
 
+use super::adapters::env::INHERITED_CREDENTIALS;
+
 const READ_ONLY_COMMANDS: &[&str] = &[
     "search",
     "search-symbol",
@@ -39,12 +41,6 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "graph",
 ];
 const METACHARACTERS: &str = ";&|\x60$<>\n\r\0";
-const STRIPPED_ENV: &[&str] = &[
-    "DATABASE_URL",
-    "GCODE_DATABASE_URL",
-    "GOBBY_POSTGRES_DSN",
-    "GOBBY_AGENT_API_TOKEN",
-];
 const STDERR_CAP: usize = 2048;
 
 pub(super) fn validate_read_only_policy(policy: &ToolPolicy) -> Result<(), ToolError> {
@@ -199,7 +195,7 @@ impl ToolRuntime {
             .env(
                 self.environment.clone(),
                 EnvPolicy::Inherit {
-                    remove: STRIPPED_ENV,
+                    remove: INHERITED_CREDENTIALS,
                     overlay: ProviderEnvironment::new(),
                 },
             );

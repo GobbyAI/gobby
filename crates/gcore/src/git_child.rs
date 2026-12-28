@@ -64,6 +64,16 @@ pub fn run_git_for_local_removal(
     args: &[OsString],
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
+    run_git_for_local_removal_with_input(root, args, None, timeout)
+}
+
+/// Use the same removal environment for a Git reference transaction on stdin.
+pub fn run_git_for_local_removal_with_input(
+    root: &Path,
+    args: &[OsString],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOutput, GitChildError> {
     let overlay = [
         ("GIT_CONFIG_NOSYSTEM", "1"),
         ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
@@ -84,7 +94,7 @@ pub fn run_git_for_local_removal(
     .into_iter()
     .chain(args.iter().cloned())
     .collect::<Vec<_>>();
-    run_git_with_overlay(root, &args, None, timeout, overlay)
+    run_git_with_overlay(root, &args, stdin, timeout, overlay)
 }
 
 /// Run Git with a child-local C locale for callers parsing human-readable output.

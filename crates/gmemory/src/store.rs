@@ -34,6 +34,8 @@ pub(crate) enum StoreError {
     TimestampOutOfRange(&'static str),
     #[error("memory embedding failed")]
     Embedding,
+    #[error("memory embedding dimension is invalid")]
+    InvalidEmbeddingDimension,
     #[error("memory transaction failed: {0}")]
     Transaction(#[from] TransactionError),
     #[error("memory projection state failed: {0}")]
@@ -44,6 +46,8 @@ pub(crate) enum StoreError {
     Variables(#[from] SessionVariableError),
     #[error("memory not found")]
     NotFound,
+    #[error("{0}")]
+    RestoreScope(&'static str),
     /// A write rule refused the values. The message is safe to return to the caller.
     #[error("memory write rejected")]
     Rejected(String),
@@ -141,6 +145,10 @@ impl MemoryStore {
 
     pub(crate) fn pool(&self) -> &Pool {
         &self.pool
+    }
+
+    pub(crate) fn family_context(&self) -> &FamilyContext {
+        &self.context
     }
 
     pub(crate) fn lease_state(&self) -> Option<LeaseState> {

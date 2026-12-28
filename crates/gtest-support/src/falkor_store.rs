@@ -1,7 +1,7 @@
 //! The isolated FalkorDB store every graph test reaches, and nothing else.
 //!
 //! Tests read `GOBBY_TEST_FALKOR_HOST` (default 127.0.0.1), `GOBBY_TEST_FALKOR_PORT` (default
-//! 26379) and `GOBBY_TEST_FALKOR_PASSWORD`. An unset password means the test skips. A host other
+//! 26379) and `GOBBY_TEST_FALKOR_PASSWORD`. An unset password fails the test. A host other
 //! than loopback, or a port the live stack owns, is refused so no test can touch the live store.
 
 /// The loopback host the isolated store listens on.
@@ -35,14 +35,23 @@ impl std::fmt::Debug for IsolatedFalkor {
     }
 }
 
-/// The isolated store from the process environment. `Ok(None)` means skip the test.
-pub fn isolated_falkor() -> anyhow::Result<Option<IsolatedFalkor>> {
-    isolated_falkor_from(&|name| std::env::var(name).ok())
+/// The isolated store from the process environment.
+///
+/// Panics when the password is not set, so a test without its store fails and never passes by
+/// returning early.
+#[track_caller]
+pub fn isolated_falkor() -> anyhow::Result<IsolatedFalkor> {
+    match isolated_falkor_from(&|name| std::env::var(name).ok())? {
+        Some(store) => Ok(store),
+        None => panic!(
+            "GOBBY_TEST_FALKOR_PASSWORD is not set: this test needs the isolated graph store"
+        ),
+    }
 }
 
 /// The isolated store from `lookup`, an environment reader. `Err` for a non-loopback host or a
-/// refused port, checked before the password so a live address never passes as a skip; `Ok(None)`
-/// when the password is unset or empty.
+/// refused port, checked before the password so a live address is always named; `Ok(None)` when the
+/// password is unset or empty.
 pub fn isolated_falkor_from(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> anyhow::Result<Option<IsolatedFalkor>> {

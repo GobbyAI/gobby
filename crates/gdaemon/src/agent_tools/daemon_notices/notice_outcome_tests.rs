@@ -17,9 +17,7 @@ use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
-use gobby_test_support::hub_guard::{
-    DbUrlError, GuardMode, check_test_hub, database_url_for_tests,
-};
+use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::json;
 use tracing::field::{Field, Visit};
 use tracing::instrument::WithSubscriber;
@@ -97,11 +95,7 @@ struct Rig {
 
 impl Rig {
     async fn open(stall: bool) -> Result<Option<Self>> {
-        let url = match database_url_for_tests() {
-            Ok(url) => url,
-            Err(DbUrlError::Unset) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+        let url = database_url_for_tests()?;
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
         ensure!(
             guard.mode == GuardMode::TestHub,
@@ -351,11 +345,42 @@ async fn daemon_back_logs_one_outcome_per_accepted_recipient() -> Result<()> {
     Ok(())
 }
 
+/// HOLD wakes nobody: each recipient keeps one unread row, and its log line says so.
 #[tokio::test]
-async fn daemon_hold_logs_one_outcome_per_accepted_recipient() -> Result<()> {
-    if let Some(count) = logged_outcome_count(Notice::Hold, true).await? {
-        assert_eq!(count, 4);
-    }
+async fn daemon_hold_queues_one_row_per_accepted_recipient_without_a_wake() -> Result<()> {
+    let Some(rig) = Rig::open(false).await? else {
+        return Ok(());
+    };
+    let events = Events::default();
+    rig.send(Notice::Hold, Utc::now(), &StopFlag::new())
+        .with_subscriber(tracing_subscriber::registry().with(events.clone()))
+        .await;
+
+    assert!(rig.dispatcher.batches.lock().unwrap().is_empty());
+    let rows = rig.rows().await?;
+    assert_eq!(rows.keys().copied().collect::<Vec<_>>(), ACCEPTED);
+    let expected: Vec<_> = rows
+        .iter()
+        .map(|(session, (message, delivered))| {
+            assert!(!delivered, "{session} must keep its notice unread");
+            (
+                session.to_string(),
+                message.to_string(),
+                "queued".to_owned(),
+            )
+        })
+        .collect();
+    let records = events.0.lock().unwrap();
+    let mut outcomes: Vec<_> = records
+        .iter()
+        .filter(|Fields(fields)| fields.contains_key("message_id"))
+        .map(|Fields(fields)| {
+            let field = |name: &str| fields[name].clone();
+            (field("session_id"), field("message_id"), field("reason"))
+        })
+        .collect();
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, expected, "{records:?}");
     Ok(())
 }
 

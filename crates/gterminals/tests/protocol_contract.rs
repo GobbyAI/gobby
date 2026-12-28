@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 use tokio::task::JoinHandle;
 
+#[path = "protocol_contract/clean_env.rs"]
+mod clean_env;
+
 fn golden(name: &str) -> PathBuf {
     PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -115,6 +118,7 @@ fn spawn_request() -> SpawnRequest {
         argv: vec!["/bin/sh".into()],
         cwd: "/tmp".into(),
         env: Default::default(),
+        clear_env: false,
         cols: 80,
         rows: 24,
         commit_deadline_ms: 30_000,

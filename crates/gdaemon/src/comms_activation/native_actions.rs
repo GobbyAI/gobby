@@ -9,6 +9,7 @@ use gobby_comms::adapter::AdapterError;
 use gobby_comms::inbound::OperatorQuestionFeedback;
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::SinkError;
+use gobby_comms::responder::CommunicationsResponder;
 use gobby_comms::runtime::ActiveChannels;
 use gobby_comms::store::{self, StoreError};
 use gobby_comms::telegram_actions::{
@@ -33,6 +34,7 @@ pub(super) struct NativeActions {
     view: Arc<RuntimeView>,
     telegram: Arc<TelegramComms>,
     operator: Arc<NativeOperator>,
+    responder: Option<Arc<CommunicationsResponder>>,
     mailbox: OperatorMailbox,
 }
 
@@ -43,6 +45,7 @@ impl NativeActions {
         view: Arc<RuntimeView>,
         telegram: Arc<TelegramComms>,
         operator: Arc<NativeOperator>,
+        responder: Option<Arc<CommunicationsResponder>>,
         wakes: Arc<dyn WakeDispatcher>,
     ) -> Self {
         let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), wakes));
@@ -52,6 +55,7 @@ impl NativeActions {
             view,
             telegram,
             operator,
+            responder,
             mailbox: OperatorMailbox::new(mailbox, machine_id),
         }
     }
@@ -93,6 +97,12 @@ impl NativeActions {
     }
 }
 
+/// Python's `is_terminal_session`: a CLI seat, not a comms, web-chat or system session.
+pub(super) fn is_terminal_session(source: &str, session_type: Option<&str>) -> bool {
+    session_type != Some("web_chat")
+        && !matches!(source, "comms" | "web-chat" | "web_chat" | "system")
+}
+
 /// The session `id` of this machine, with the fields the action controller reads.
 pub(super) async fn action_session(
     pool: &Pool,
@@ -103,7 +113,8 @@ pub(super) async fn action_session(
         .get()
         .await?
         .query_opt(
-            "SELECT seq_num, status, session_type FROM sessions WHERE id = $1 AND machine_id = $2",
+            "SELECT seq_num, status, session_type, source FROM sessions \
+             WHERE id = $1 AND machine_id = $2",
             &[&id, &machine_id],
         )
         .await?;
@@ -112,7 +123,7 @@ pub(super) async fn action_session(
             id,
             seq_num: row.try_get::<_, Option<i32>>("seq_num")?.map(i64::from),
             status: row.try_get("status")?,
-            terminal: row.try_get::<_, String>("session_type")? == "terminal",
+            terminal: is_terminal_session(row.try_get("source")?, row.try_get("session_type")?),
         })
     })
     .transpose()
@@ -188,7 +199,12 @@ impl ActionComms for NativeActions {
     }
 
     fn will_respond<'a>(&'a self, message: &'a CommsMessage) -> BoxFut<'a, bool> {
-        Box::pin(self.telegram.will_chat(message))
+        Box::pin(async move {
+            match &self.responder {
+                Some(responder) => responder.will_respond(message).await,
+                None => false,
+            }
+        })
     }
 
     fn operator_conversation<'a>(

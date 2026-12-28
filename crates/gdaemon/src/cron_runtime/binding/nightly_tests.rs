@@ -77,11 +77,12 @@ async fn nightly_claim_enters_the_native_producer_only_when_owned() -> Result<()
                 Ok(CronSettings {
                     scheduler: SchedulerConfig::default(),
                     running_timeout: Duration::from_secs(10),
+                    shell_pipe_drain_grace: Duration::ZERO,
                     check_interval_seconds: 1,
                     cleanup_after_days: 7,
                 })
             },
-            |_, _, _| async {
+            |_, _, _, _| async {
                 Some(RunOutcome::Action(ActionResult {
                     status: RunStatus::Completed,
                     output: Some("legacy dispatcher".into()),

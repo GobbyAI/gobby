@@ -16,6 +16,7 @@ from gobby.communications.models import ChannelConfig
 from gobby.communications.rate_limiter import RateLimitWaitExceeded
 from gobby.config.communications import CommunicationsConfig
 from gobby.sessions.processor import SessionMessageProcessor
+from gobby.sessions.transcript_index_sidecar import _sidecar_path
 from gobby.sessions.transcript_window import WindowResult
 from gobby.sessions.transcripts.base import ParsedMessage
 from gobby.storage.communications import LocalCommunicationsStore
@@ -1292,3 +1293,194 @@ async def test_mid_turn_attachment_mirrors_text_written_after_it(
     assert delivered == ["after attachment", "final reply"]
     rows = manager.store.list_messages(session_id=session_id)
     assert sorted(row.content for row in rows) == ["after attachment", "final reply"]
+
+
+HIDDEN_TEXT = "Hidden text"
+
+
+def _hidden_line(prompt_source: str | None) -> str:
+    """A record Claude hides from its transcript view.
+
+    ``promptSource`` "system" marks a prompt that starts a new turn; other hidden
+    records are common inside one.
+    """
+    line: dict[str, object] = {"type": "user", "isMeta": True, "message": {"content": HIDDEN_TEXT}}
+    if prompt_source is not None:
+        line["promptSource"] = prompt_source
+    return json.dumps(line) + "\n"
+
+
+def _second_half(after_tool: bool) -> str:
+    """With ``after_tool`` a tool call keeps the text from merging with the text before it."""
+    text = native_line("assistant", "second", "Second half")
+    if not after_tool:
+        return text
+    call = {"type": "tool_use", "id": "second-read", "name": "Read", "input": {}}
+    line = {"type": "assistant", "message": {"id": "second", "content": [call]}}
+    return json.dumps(line) + "\n" + text
+
+
+def _append(transcript: Path, lines: str) -> None:
+    with transcript.open("a") as stream:
+        stream.write(lines)
+
+
+def _mirrored(
+    manager: CommunicationsManager, session_id: str, send: AsyncMock
+) -> list[tuple[str, str]]:
+    """The delivery key and text of every sent block, in the order they were sent."""
+    keys = {
+        row.content: row.metadata_json["transcript_message_id"]
+        for row in manager.store.list_messages(session_id=session_id)
+    }
+    texts = [call.args[0].content for call in send.call_args_list]
+    return [(keys[text], text) for text in texts]
+
+
+@pytest.mark.parametrize("after_tool", [True, False])
+@pytest.mark.parametrize("told", [True, False])
+async def test_hidden_system_prompt_ends_the_mirrored_turn_for_both_readers(
+    temp_db: HubDatabase,
+    attached: tuple[CommunicationsManager, str, AsyncMock],
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    told: bool,
+    after_tool: bool,
+) -> None:
+    """A reader told of turn ends and one that only polls send the same texts and keys."""
+    manager, session_id, send = attached
+    transcript = tmp_path / "hidden.jsonl"
+    transcript.touch()
+    websocket = MagicMock()
+    websocket.broadcast = AsyncMock()
+    sessions = SessionManager(temp_db)
+    target = SessionMessageProcessor(
+        temp_db,
+        communications_manager=manager,
+        session_manager=sessions,
+        websocket_server=websocket,
+    )
+
+    with caplog.at_level("DEBUG"):
+        target.register_session(session_id, str(transcript))
+        _append(transcript, native_line("assistant", "first", "First half"))
+        assert (await target.flush_session(session_id)).flushed
+        if told:
+            assert (await target.complete_turn(session_id, "First half")).flushed
+        stats = dict(target._stats[session_id])
+        with patch.object(sessions, "touch", wraps=sessions.touch) as touch:
+            _append(transcript, _hidden_line("system"))
+            assert (await target.flush_session(session_id)).flushed
+        touch.assert_not_called()
+        assert dict(target._stats[session_id]) == stats
+        _append(transcript, _second_half(after_tool))
+        assert (await target.flush_session(session_id)).flushed
+        if told:
+            assert (await target.complete_turn(session_id, "Second half")).flushed
+        _append(transcript, native_line("user", "next", "Next"))
+        assert (await target.flush_session(session_id)).flushed
+
+    assert _mirrored(manager, session_id, send) == [
+        (f"{session_id}-assistant-first", "First half"),
+        (f"{session_id}-assistant-second", "Second half"),
+    ]
+    events = repr(websocket.broadcast.call_args_list)
+    assert "Second half" in events
+    assert HIDDEN_TEXT not in events
+    assert caplog.records
+    assert not [entry for entry in caplog.records if HIDDEN_TEXT in repr(vars(entry))]
+
+
+@pytest.mark.parametrize("prompt_source", [None, "queued"])
+async def test_other_hidden_records_stay_inside_the_mirrored_turn(
+    temp_db: HubDatabase,
+    attached: tuple[CommunicationsManager, str, AsyncMock],
+    tmp_path: Path,
+    prompt_source: str | None,
+) -> None:
+    manager, session_id, send = attached
+    transcript = tmp_path / "hidden-inside.jsonl"
+    transcript.touch()
+    target = processor(temp_db, manager)
+    target.register_session(session_id, str(transcript))
+    for lines in (
+        native_line("assistant", "first", "First half"),
+        _hidden_line(prompt_source),
+        _second_half(after_tool=True),
+        native_line("user", "next", "Next"),
+    ):
+        _append(transcript, lines)
+        assert (await target.flush_session(session_id)).flushed
+    assert _mirrored(manager, session_id, send) == [
+        (f"{session_id}-assistant-first#0", "First half"),
+        (f"{session_id}-assistant-first", "Second half"),
+    ]
+
+
+@pytest.mark.parametrize("hidden,delivery_found", [(False, True), (True, True), (True, False)])
+async def test_restart_after_a_finished_turn_mirrors_only_the_next_one(
+    temp_db: HubDatabase,
+    attached: tuple[CommunicationsManager, str, AsyncMock],
+    tmp_path: Path,
+    hidden: bool,
+    delivery_found: bool,
+) -> None:
+    """The saved index alone says that a hidden prompt closed the last turn."""
+    manager, session_id, send = attached
+    transcript = tmp_path / "hidden-restart.jsonl"
+    transcript.touch()
+    earlier = processor(temp_db, manager)
+    earlier.register_session(session_id, str(transcript))
+    _append(transcript, native_line("assistant", "first", "First half"))
+    assert (await earlier.complete_turn(session_id, "First half")).flushed
+    if hidden:
+        _append(transcript, _hidden_line("system"))
+        assert (await earlier.flush_session(session_id)).flushed
+
+    restarted = processor(temp_db, manager)
+    restarted.register_session(session_id, str(transcript))
+    assert restarted._byte_offsets[session_id] == transcript.stat().st_size
+    lookup = manager.get_transcript_delivery if delivery_found else MagicMock(return_value=None)
+    with patch.object(manager, "get_transcript_delivery", lookup):
+        for lines in (_second_half(after_tool=True), native_line("user", "next", "Next")):
+            _append(transcript, lines)
+            assert (await restarted.flush_session(session_id)).flushed
+    assert _mirrored(manager, session_id, send) == [
+        (f"{session_id}-assistant-first", "First half"),
+        (f"{session_id}-assistant-second", "Second half"),
+    ]
+
+
+async def test_an_index_of_the_older_version_is_rebuilt_without_sending_again(
+    temp_db: HubDatabase,
+    attached: tuple[CommunicationsManager, str, AsyncMock],
+    tmp_path: Path,
+) -> None:
+    """Version 6 did not record that a hidden prompt closed the last group."""
+    manager, session_id, send = attached
+    transcript = tmp_path / "older-index.jsonl"
+    transcript.touch()
+    earlier = processor(temp_db, manager)
+    earlier.register_session(session_id, str(transcript))
+    _append(transcript, native_line("assistant", "first", "First half"))
+    assert (await earlier.complete_turn(session_id, "First half")).flushed
+    _append(transcript, _hidden_line("system"))
+    assert (await earlier.flush_session(session_id)).flushed
+    sidecar = Path(_sidecar_path(str(transcript)))
+    for saved in (sidecar, Path(f"{sidecar}.checkpoint")):
+        payload = json.loads(saved.read_text())
+        payload["schema_version"] = 6
+        saved.write_text(json.dumps(payload))
+
+    restarted = processor(temp_db, manager)
+    restarted.register_session(session_id, str(transcript))
+    assert (await restarted.flush_session(session_id)).flushed
+    assert send.await_count == 1
+    assert json.loads(sidecar.read_text())["schema_version"] != 6
+
+    _append(transcript, _second_half(after_tool=True) + native_line("user", "next", "Next"))
+    assert (await restarted.flush_session(session_id)).flushed
+    assert _mirrored(manager, session_id, send) == [
+        (f"{session_id}-assistant-first", "First half"),
+        (f"{session_id}-assistant-second", "Second half"),
+    ]

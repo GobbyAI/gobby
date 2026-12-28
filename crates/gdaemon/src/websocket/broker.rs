@@ -301,6 +301,7 @@ impl Link {
     }
 }
 
+mod direct;
 mod hook_events;
 pub use hook_events::HookEventPublisher;
 
@@ -308,9 +309,24 @@ struct Entry {
     confined: bool,
     broadcast_ready: bool,
     state: SubscriptionState,
+    observation_subscriptions: SubscriptionState,
     workspace_subscriptions: Vec<WorkspaceSubscription>,
     hook_observation: Option<hook_events::HookObservationScope>,
     link: Arc<Link>,
+}
+
+impl Entry {
+    /// Whether a broadcast routed by `filter` reaches this connection.
+    fn takes(&self, filter: &Value) -> bool {
+        if self.observation_subscriptions.matches_confined(filter) {
+            return true;
+        }
+        if self.confined {
+            self.state.matches_confined(filter)
+        } else {
+            self.state.matches_broadcast(filter)
+        }
+    }
 }
 
 type Entries = HashMap<ConnectionId, Entry>;
@@ -429,6 +445,7 @@ impl BroadcastBroker {
                     confined,
                     broadcast_ready,
                     state: SubscriptionState::new(entry),
+                    observation_subscriptions: SubscriptionState::Absent,
                     workspace_subscriptions: Vec::new(),
                     hook_observation: None,
                     link: Arc::clone(&registration.link),
@@ -505,13 +522,30 @@ impl BroadcastBroker {
     /// `filter`, the original message even when the frames are fragments.
     /// Returns once each selected connection has queued it or been retired.
     pub fn publish(&self, filter: &Value, batch: &Batch) {
-        self.publish_selected(batch, |entry| {
-            if entry.confined {
-                entry.state.matches_confined(filter)
-            } else {
-                entry.state.matches_broadcast(filter)
-            }
-        });
+        self.publish_selected(batch, |entry| entry.takes(filter));
+    }
+
+    /// Closes every connection `publish` would select for `filter`, and returns how many.
+    pub(super) fn retire_matching(
+        &self,
+        filter: &Value,
+        code: CloseCode,
+        reason: &'static str,
+    ) -> usize {
+        let mut entries = self.entries();
+        let matching: Vec<ConnectionId> = entries
+            .iter()
+            .filter(|(_, entry)| entry.broadcast_ready && entry.takes(filter))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &matching {
+            let frame = CloseFrame {
+                code,
+                reason: Utf8Bytes::from_static(reason),
+            };
+            retire(&mut entries, *id, Retirement::Closed(frame));
+        }
+        matching.len()
     }
 
     /// Queues `batch` for every connection whose id `selects` keeps, whatever its
@@ -635,6 +669,42 @@ impl BroadcastBroker {
     /// connection is ignored.
     pub fn add_subscriptions(&self, id: ConnectionId, events: Vec<String>) {
         let _ = self.subscribe(id, events);
+    }
+
+    /// Capture the registration before looking up an observation target.
+    pub(crate) fn observation_registration(&self, id: ConnectionId) -> Option<Registration> {
+        self.entries().get(&id).map(|entry| Registration {
+            id,
+            link: Arc::clone(&entry.link),
+        })
+    }
+
+    /// Replaces only the named observation subscriptions of a live registration.
+    pub fn replace_server_subscriptions(
+        &self,
+        registration: &Registration,
+        previous: &[String],
+        next: Vec<String>,
+    ) -> bool {
+        let mut entries = self.entries();
+        let Some(entry) = owned(&mut entries, registration) else {
+            return false;
+        };
+        if let SubscriptionState::Initialized(events) = &mut entry.observation_subscriptions {
+            events.retain(|event| !previous.contains(event));
+        }
+        entry
+            .observation_subscriptions
+            .add_server_subscriptions(next);
+        true
+    }
+
+    pub(crate) fn clear_observation_subscriptions(&self, id: ConnectionId) {
+        if let Some(entry) = self.entries().get_mut(&id)
+            && let SubscriptionState::Initialized(events) = &mut entry.observation_subscriptions
+        {
+            events.clear();
+        }
     }
 
     pub(super) fn add_bound_subscriptions(&self, registration: &Registration, events: Vec<String>) {

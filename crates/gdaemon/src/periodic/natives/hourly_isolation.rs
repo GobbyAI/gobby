@@ -25,7 +25,9 @@ pub(super) const fn entry(step: &'static str, construct: Construct) -> NativeEnt
         construct,
     )
     .atomic_row()
-    .cut(agent_cleanup::CUT, agent_cleanup::cut_active)
+    .cut(agent_cleanup::CUT, |_, _| {
+        super::checkout_isolation_active()
+    })
 }
 
 pub(super) fn worktrees(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {

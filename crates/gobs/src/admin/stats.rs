@@ -28,7 +28,7 @@ const SESSION_STATUSES: [&str; 5] = ["active", "paused", "waiting", "idle", "awa
 
 /// `projected_task_state_sql('task')` (`src/gobby/storage/tasks/_queries.py:53`): an open
 /// or in-progress task with a merge block or an open external blocker reads as blocked.
-const TASK_STATE: &str = "CASE
+pub(crate) const TASK_STATE: &str = "CASE
     WHEN task.state_bucket IN ('open', 'in_progress')
         AND (COALESCE(task.blocked_by_merge, FALSE)
              OR EXISTS (

@@ -19,6 +19,11 @@ pub mod names {
 /// The most distinct label sets one metric name keeps before it folds into overflow.
 pub const MAX_LABEL_SETS: usize = 256;
 
+/// Cumulative finite bounds shared with the Python seconds histograms.
+pub const SECONDS_HISTOGRAM_BOUNDS: [f64; 14] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
+
 /// The registry. The process has one, from [`Telemetry::global`]; tests build their own.
 ///
 /// A series keeps the kind of its first update; a later update of another kind to the
@@ -31,11 +36,18 @@ pub struct Telemetry {
 /// One metric name's series: at most [`MAX_LABEL_SETS`] label sets, then overflow.
 #[derive(Debug, Default)]
 struct Metric {
-    series: BTreeMap<Labels, SampleValue>,
-    overflow: Option<SampleValue>,
+    series: BTreeMap<Labels, Stored>,
+    overflow: Option<Stored>,
 }
 
 type Labels = Vec<(&'static str, String)>;
+type Buckets = [u64; SECONDS_HISTOGRAM_BOUNDS.len()];
+
+#[derive(Debug)]
+struct Stored {
+    value: SampleValue,
+    buckets: Option<Box<Buckets>>,
+}
 
 /// The update one call applies to a series.
 #[derive(Clone, Copy)]
@@ -46,29 +58,50 @@ enum Update {
 }
 
 impl Update {
-    fn first(self) -> SampleValue {
-        match self {
-            Update::Add(amount) => SampleValue::Counter(amount),
-            Update::Observe(value) => SampleValue::Histogram {
-                count: 1,
-                sum: value,
-            },
-            Update::Set(value) => SampleValue::Gauge(value),
-        }
+    fn first(self) -> Stored {
+        let (value, buckets) = match self {
+            Update::Add(amount) => (SampleValue::Counter(amount), None),
+            Update::Observe(value) => {
+                let mut buckets = [0; SECONDS_HISTOGRAM_BOUNDS.len()];
+                observe_buckets(&mut buckets, value);
+                (
+                    SampleValue::Histogram {
+                        count: 1,
+                        sum: value,
+                    },
+                    Some(Box::new(buckets)),
+                )
+            }
+            Update::Set(value) => (SampleValue::Gauge(value), None),
+        };
+        Stored { value, buckets }
     }
 
-    fn apply(self, current: &mut SampleValue) {
-        match (self, current) {
+    fn apply(self, current: &mut Stored) {
+        match (self, &mut current.value) {
             (Update::Add(amount), SampleValue::Counter(total)) => {
                 *total = total.saturating_add(amount);
             }
             (Update::Observe(value), SampleValue::Histogram { count, sum }) => {
                 *count = count.saturating_add(1);
                 *sum += value;
+                if let Some(buckets) = &mut current.buckets {
+                    observe_buckets(buckets, value);
+                }
             }
             (Update::Set(value), SampleValue::Gauge(current)) => *current = value,
             _ => {}
         }
+    }
+}
+
+fn observe_buckets(buckets: &mut Buckets, value: f64) {
+    if value.is_nan() {
+        return;
+    }
+    let first = SECONDS_HISTOGRAM_BOUNDS.partition_point(|bound| *bound < value);
+    for bucket in &mut buckets[first..] {
+        *bucket = bucket.saturating_add(1);
     }
 }
 
@@ -106,9 +139,18 @@ impl Telemetry {
 
     /// Every series, sorted by name and then by labels.
     pub fn snapshot(&self) -> Vec<Sample> {
+        self.collect(|sample, _| sample)
+    }
+
+    /// The same point-in-time snapshot with cumulative finite buckets for histograms.
+    pub fn snapshot_with_buckets(&self) -> Vec<(Sample, Option<Box<Buckets>>)> {
+        self.collect(|sample, stored| (sample, stored.buckets.clone()))
+    }
+
+    fn collect<T>(&self, project: impl Fn(Sample, &Stored) -> T) -> Vec<T> {
         let metrics = self.metrics.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut samples: Vec<Sample> = Vec::new();
-        for (name, metric) in metrics.iter() {
+        let mut samples = Vec::new();
+        for (&name, metric) in metrics.iter() {
             let overflow = metric
                 .overflow
                 .iter()
@@ -117,13 +159,19 @@ impl Telemetry {
                 .series
                 .iter()
                 .map(|(labels, value)| (labels.clone(), value));
-            samples.extend(series.chain(overflow).map(|(labels, value)| Sample {
-                name,
-                labels,
-                value: value.clone(),
+            let mut ordered: Vec<_> = series.chain(overflow).collect();
+            ordered.sort_by(|left, right| left.0.cmp(&right.0));
+            samples.extend(ordered.into_iter().map(|(labels, stored)| {
+                project(
+                    Sample {
+                        name,
+                        labels,
+                        value: stored.value.clone(),
+                    },
+                    stored,
+                )
             }));
         }
-        samples.sort_by(|left, right| (left.name, &left.labels).cmp(&(right.name, &right.labels)));
         samples
     }
 

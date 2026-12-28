@@ -12,7 +12,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, TypedDict
 
-from gobby.sessions.transcripts.base import NON_MESSAGE_CONTENT_TYPES, ParsedToolEvent
+from gobby.sessions.transcripts.base import (
+    NON_MESSAGE_CONTENT_TYPES,
+    ParsedGroupEnd,
+    ParsedToolEvent,
+)
 from gobby.utils.assistant_text import assistant_text_tail
 
 TURN_BOUNDARY_CONTENT_TYPE = "turn_completed"
@@ -36,14 +40,14 @@ class MessageProtocol(Protocol):
     source: str | None
 
 
-type StatsRecord = MessageProtocol | ParsedToolEvent
+type StatsRecord = MessageProtocol | ParsedToolEvent | ParsedGroupEnd
 
 
 def latest_assistant_text(messages: Sequence[StatsRecord]) -> str | None:
     """Return the last nonblank assistant text block, with exterior whitespace removed."""
     for message in reversed(messages):
         if (
-            not isinstance(message, ParsedToolEvent)
+            not isinstance(message, ParsedToolEvent | ParsedGroupEnd)
             and _message_attr(message, "role") == "assistant"
             and _message_attr(message, "content_type") == "text"
         ):
@@ -77,6 +81,8 @@ def compute_message_stats(
     tool_call_count = 0
     agy_call_ids: set[str] = set()
     for msg in messages:
+        if isinstance(msg, ParsedGroupEnd):
+            continue
         if isinstance(msg, ParsedToolEvent):
             if (
                 source == "agy"

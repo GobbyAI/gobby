@@ -15,6 +15,7 @@ pub mod health;
 pub mod hook_execution;
 pub mod hook_runtime;
 pub mod internal_call;
+mod nodehub;
 pub(crate) mod peer_identity;
 pub mod pre_proof;
 pub mod proxy;
@@ -198,6 +199,20 @@ impl FrontDoorState {
 }
 
 impl FrontDoorState {
+    async fn report_health(
+        &self,
+        response: Response<Body>,
+        periodic: Option<&crate::periodic::owners::PeriodicHealth>,
+    ) -> Response<Body> {
+        health::with_admission_report(
+            response,
+            self.admission.as_ref(),
+            self.context.degraded(),
+            periodic,
+        )
+        .await
+    }
+
     pub(crate) fn backend_unavailable(&self) -> Response<Body> {
         health::unavailable_with_admission(
             self.target,
@@ -230,7 +245,8 @@ enum Door {
 }
 
 impl FrontDoor {
-    pub fn new(state: FrontDoorState, table: RouteTable) -> Self {
+    pub fn new(mut state: FrontDoorState, table: RouteTable) -> Self {
+        state.native_ws = state.native_ws.with_terminal(table.terminal());
         Self {
             door: Door::Backend {
                 state: Arc::new(state),
@@ -264,6 +280,7 @@ impl FrontDoor {
         peer: SocketAddr,
         https: bool,
     ) -> Response<Body> {
+        nodehub::remember_checkout_header(&mut request);
         observe_peer(request.headers_mut(), peer, https);
         // The loopback compat endpoint is reachable only from gdaemon's own client, never
         // through either door, so it answers before claims, relays or the backend see it.
@@ -279,8 +296,9 @@ impl FrontDoor {
                 let path = decoded.as_str();
                 let post = request.method() == axum::http::Method::POST;
                 let internal = crate::nodes::internal_api::is_route(path);
-                // The node-admission route is the hub's alone: a node answers it as not found.
-                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH;
+                // The node answers hub-only admission and checkout registration locally.
+                let hub_only = path == gobby_core::admission::NODE_ADMISSION_PATH
+                    || nodehub::is_checkout(request.method(), path);
                 let hook = post && path == "/api/hooks/execute";
                 let challenge = post && path == "/api/runtime/handshake/challenge";
                 if !decoded.round_trips() && (internal || hub_only || hook || challenge) {
@@ -408,13 +426,33 @@ async fn serve_backend(
     backend_state: &FrontDoorState,
     table: &RouteTable,
     peer: SocketAddr,
-    request: Request<Body>,
+    mut request: Request<Body>,
 ) -> Response<Body> {
     if let Some(response) = table.hook_shutdown_refusal(backend_state, &request) {
         return response;
     }
     let mut state = backend_state.clone();
+    let health_path = !state.ws_listener
+        && !ws::is_upgrade(request.headers())
+        && request.method() == axum::http::Method::GET
+        && request_path::of(&request) == "/api/health";
+    let periodic = health_path
+        .then(|| {
+            state
+                .context
+                .extension::<crate::periodic::owners::PeriodicHealth>()
+        })
+        .flatten();
+    let health_request = health_path && (state.admission.is_some() || periodic.is_some());
+    if health_request {
+        request
+            .headers_mut()
+            .remove(axum::http::header::ACCEPT_ENCODING);
+    }
     let mut request = match claims::run_claims(table, &mut state, peer, request).await {
+        claims::Flow::Answer(response) if health_request => {
+            return state.report_health(response, periodic.as_deref()).await;
+        }
         claims::Flow::Answer(response) => return response,
         claims::Flow::Continue(request) => request,
     };
@@ -432,16 +470,9 @@ async fn serve_backend(
         }
     } else if state.ws_listener {
         upgrade_required()
-    } else if request.method() == axum::http::Method::GET
-        && request_path::of(&request) == "/api/health"
-        && let Some(admission) = &state.admission
-    {
-        let mut request = request;
-        request
-            .headers_mut()
-            .remove(axum::http::header::ACCEPT_ENCODING);
+    } else if health_request {
         let response = table.dispatch(&state, request).await;
-        health::with_admission_report(response, admission, state.context.degraded()).await
+        state.report_health(response, periodic.as_deref()).await
     } else {
         table.dispatch(&state, request).await
     }

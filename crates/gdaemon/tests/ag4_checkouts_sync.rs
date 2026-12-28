@@ -467,6 +467,18 @@ fn moved(identity: &str, variant: &str) -> Value {
     json!({"worktree": still_worktree, "clone": still_clone})
 }
 
+/// Project live worktree rows onto the frozen Python recordings' schema.
+/// Native fixtures continue to inspect the fork and landing target fields directly.
+pub(crate) fn python_recorded_checkout_rows(mut snapshot: Value) -> Value {
+    for worktree in snapshot["worktrees"].as_array_mut().into_iter().flatten() {
+        if let Some(row) = worktree.as_object_mut() {
+            row.remove("base_commit_sha");
+            row.remove("cleanup_target_branch");
+        }
+    }
+    snapshot
+}
+
 async fn replay(shard: &str) -> Result<()> {
     let shard: Value = serde_json::from_str(shard)?;
     let identity = shard["identity"].as_str().context("checkout identity")?;
@@ -500,7 +512,7 @@ async fn replay(shard: &str) -> Result<()> {
         }
         let (rows_before, _) = fixture.rows().await?;
         assert_eq!(
-            rows_before,
+            python_recorded_checkout_rows(rows_before),
             fixture.materialize(&json!({
                 "worktrees": case["db"]["before"]["worktrees"],
                 "clones": case["db"]["before"]["clones"],
@@ -545,6 +557,7 @@ async fn replay(shard: &str) -> Result<()> {
             ));
         }
         let (rows_after, moved_after) = fixture.rows().await?;
+        let rows_after = python_recorded_checkout_rows(rows_after);
         let expected_rows = fixture.materialize(&json!({
             "worktrees": case["db"]["after"]["worktrees"],
             "clones": case["db"]["after"]["clones"],

@@ -64,7 +64,8 @@ impl BackendSupervisor {
             if let Err(error) = guard.heartbeat().await {
                 tracing::warn!(
                     target: "gobby.lifecycle",
-                    "backend lease not held at lifetime start: {error:#}"
+                    class = %crate::lease::failure_class(&error),
+                    "backend lease not held at lifetime start"
                 );
                 let standby = Ok(SupervisorExit::Standby);
                 if let Some(driver) = self.recovery_driver() {
@@ -110,7 +111,8 @@ impl BackendSupervisor {
                         if let Err(error) = guard.heartbeat().await {
                             tracing::warn!(
                                 target: "gobby.lifecycle",
-                                "backend lease lost after the startup gate: {error:#}"
+                                class = %crate::lease::failure_class(&error),
+                                "backend lease lost after the startup gate"
                             );
                             return Ok(SupervisorExit::Standby);
                         }
@@ -135,7 +137,7 @@ impl BackendSupervisor {
         if gated.is_none() {
             // Either failure is the lifetime's error and still reaches the release below.
             let admitted = match admit(self.fence.clone()).await {
-                Ok(()) => self.start_lease_work(),
+                Ok(()) => self.start_lease_work().await,
                 Err(error) => Err(error),
             };
             if let Err(error) = admitted {

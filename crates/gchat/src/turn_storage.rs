@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::hosts::state::{StorageOwner, StorageRole};
 use crate::ws_turn::{TurnCompletion, TurnHost, TurnRequest, TurnUsage};
 
+#[derive(Clone)]
 pub(crate) struct TurnStore {
     pool: Arc<Pool>,
     status_sink: StatusSink,

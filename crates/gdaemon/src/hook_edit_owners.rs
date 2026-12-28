@@ -244,8 +244,8 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 let event_time = ledger::epoch(event.timestamp);
                 for (root, files) in &paths {
                     let task = ledger::checkout_task(&variables, root, event_time);
-                    if let Some(reason) = ledger::conflicts(&variables, task, root, files) {
-                        return Ok(Some(reason));
+                    if let Some(conflict) = ledger::conflicts(&variables, task, root, files) {
+                        return Ok(Some((root, conflict)));
                     }
                 }
                 let Some(id) = id else { return Ok(None) };
@@ -263,7 +263,15 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 break refusal;
             }
         };
-        if let Some(reason) = refusal {
+        if let Some((root, conflict)) = refusal {
+            let holder = scope.session.to_string();
+            let message = self
+                .pool
+                .read_snapshot(async |tx| conflict.message_in(tx, &holder, root).await);
+            let reason = match tokio::time::timeout_at(scope.deadline.into(), message).await {
+                Ok(Ok(reason)) => reason,
+                Ok(Err(_)) | Err(_) => conflict.to_string(),
+            };
             return Err(EditReservationError::Refused(reason));
         }
         Ok(())
@@ -410,8 +418,10 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         };
                         let paths = if task.is_some() { eligible } else { paths };
                         if task.is_some()
-                            && let Some(reason) = ledger::conflicts(&variables, task, root, &paths)
+                            && let Some(conflict) = ledger::conflicts(&variables, task, root, &paths)
                         {
+                            let reason = conflict.message_in(tx, &scope.session.to_string(), root)
+                                .await.unwrap_or_else(|_| conflict.to_string());
                             bail!("{reason}");
                         }
                         edits.push((root, named, task, paths, digests));

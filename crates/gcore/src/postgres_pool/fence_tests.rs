@@ -13,15 +13,12 @@ use crate::write_fence::{StaleAuthority, WriteFence};
 #[path = "fence_tests/lost_mark.rs"]
 mod lost_mark;
 
+/// Always `Some`: a missing or refused hub panics.
 fn database_url() -> Option<String> {
-    match gobby_test_support::hub_guard::database_url_with_env(&|name| std::env::var(name).ok()) {
-        Ok(url) => Some(url),
-        Err(gobby_test_support::hub_guard::DbUrlError::Unset) => {
-            eprintln!("DATABASE_URL is unset; skipping write fence test");
-            None
-        }
-        Err(error) => panic!("{error}"),
-    }
+    Some(
+        gobby_test_support::hub_guard::database_url_for_tests()
+            .unwrap_or_else(|error| panic!("{error}")),
+    )
 }
 
 /// One scratch schema, its admin session, its pool URL, and a token (so a fence key) no other

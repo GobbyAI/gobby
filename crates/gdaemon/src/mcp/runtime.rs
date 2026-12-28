@@ -20,7 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gobby_core::admission::InternalCall;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::append_unlocked_tool;
@@ -32,11 +32,21 @@ use uuid::Uuid;
 use crate::startup::diagnostics::StartupDiagnostics;
 
 use super::cancel::Registry;
+use super::external::ExternalBackend;
 use super::guards::{Exposure, ExposureMode, HostPolicy, listener_hosts};
 use super::intercept::NativeTools;
 use super::leases::{LeaseError, LeaseStore, Leases};
 use super::session::{EffectBarrier, SessionTable};
 use super::surface::GatewayMount;
+
+/// Dispatch and registry operations share the explicitly supplied backend. The default
+/// composer leaves this extension absent until external native routing is enabled.
+pub(crate) fn attach_external(tools: NativeTools, extensions: &Extensions) -> NativeTools {
+    match extensions.get::<ExternalBackend>() {
+        Some(backend) => tools.with_external(backend),
+        None => tools,
+    }
+}
 
 /// Reads this node's Tailscale MagicDNS name, or none when it cannot be read. It blocks, so
 /// [`start`] runs it on a blocking thread.
@@ -85,6 +95,7 @@ impl LeaseStore for SharedHubLeases {
 
 /// The gateway state one listener built at start.
 pub struct NativeRuntime {
+    pub(super) status: Option<super::status::Status>,
     host_policy: Option<HostPolicy>,
     sessions: Option<Arc<SessionTable>>,
     tools: Option<Arc<NativeTools>>,
@@ -161,6 +172,7 @@ async fn start_with_epoch(
 ) -> NativeRuntime {
     if mount == GatewayMount::Proxy {
         return NativeRuntime {
+            status: None,
             host_policy: None,
             sessions: None,
             tools: None,
@@ -189,6 +201,13 @@ async fn start_with_epoch(
     let cancel = Arc::new(Registry::new());
     let sweeper = tokio::spawn(Arc::clone(&cancel).sweeper());
     NativeRuntime {
+        status: ctx
+            .extension::<super::status::StatusPorts>()
+            .zip(ctx.extension::<gobby_obs::MetricsStarted>())
+            .map(|(ports, started)| super::status::Status {
+                ports: *ports,
+                started: started.0,
+            }),
         host_policy,
         sessions,
         tools: ctx.extension::<NativeTools>(),

@@ -16,6 +16,7 @@ use serde_json::{Map, Number, Value, json};
 use tokio::time::Instant;
 
 use crate::adapter::{InboundMessage, PlatformIdentity};
+use crate::telegram_decisions::RETRY_ANSWER_ACTION;
 use crate::telegram_formatting::py_strip;
 
 const CALLBACK_PREFIX: &str = "gobby:";
@@ -276,7 +277,11 @@ impl TelegramCallbackRegistry {
         ))
     }
 
-    pub(crate) fn consume_native(&mut self, binding: &Arc<()>) -> Option<CallbackSelection> {
+    /// Selects an admitted button and uses it up, except a decision's or its Retry answer's.
+    /// Those keep their token until it expires, so a press whose check or storage failed, or
+    /// that was refused, leaves the button working. The stored state and generation are what
+    /// stop a second answer.
+    pub(crate) fn select_native(&mut self, binding: &Arc<()>) -> Option<CallbackSelection> {
         let index = self.entries.iter().position(|entry| {
             entry.expires_at > Instant::now()
                 && entry
@@ -284,6 +289,13 @@ impl TelegramCallbackRegistry {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, binding))
         })?;
+        let selection = &self.entries[index].selection;
+        if matches!(
+            selection.action.as_deref(),
+            None | Some(RETRY_ANSWER_ACTION)
+        ) {
+            return Some(selection.clone());
+        }
         self.entries.remove(index).map(|entry| entry.selection)
     }
 

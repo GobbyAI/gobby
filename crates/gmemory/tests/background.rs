@@ -124,6 +124,7 @@ async fn context(
         .with_fence(WriteFence::new("scope-repair-fixture", 1)),
     );
     let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     extensions.insert(registry);
     extensions.insert(progress);
     let snapshot = EmbeddingGenerationSnapshot::read(&pool)
@@ -205,9 +206,7 @@ struct GraphFixture {
 
 impl GraphFixture {
     fn new(db: &RunDatabase) -> Self {
-        let isolated = isolated_falkor()
-            .expect("validate isolated graph address")
-            .expect("configure isolated graph credential");
+        let isolated = isolated_falkor().expect("validate isolated graph address");
         assert_eq!(isolated.port, ISOLATED_FALKOR_PORT);
         let config = FalkorConfig {
             host: isolated.host,
@@ -966,6 +965,7 @@ fn queue_context(
     .expect("queue endpoint snapshot");
     let (_, ai_config) = watch::channel(Some(Arc::new(ai)));
     let mut extensions = Extensions::new();
+    extensions.insert(gobby_memory::graph::MaintenanceCoordination::default());
     let state = AiState::new(ai_config, Arc::new(QueueSecrets), host);
     extensions.insert_shared(Arc::new(gobby_ai::llm::TextGenerationService::new(
         Arc::clone(&state),

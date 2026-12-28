@@ -30,6 +30,9 @@ use crate::hook_session_end::{
 /// Marks a run root pruned to its exec-holding subtrees; its age starts the exec grace.
 pub const EXEC_GRACE_MARKER: &str = ".gobby-exec-grace";
 
+/// Holds the path of a run's short temporary directory, which lies outside the run root.
+pub(super) const RUN_TMP_REGISTRATION: &str = "tmp-path";
+
 /// `SandboxReapResult`: what one reap removed, skipped and retained.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SandboxReap {
@@ -437,13 +440,18 @@ fn tree_size(path: &Path) -> io::Result<u64> {
 
 /// `registered_run_tmp`: the daemon-owned short temporary directory a run root
 /// registers in its `tmp-path` file, validated without following links.
-fn registered_run_tmp(root: &Path) -> io::Result<Option<PathBuf>> {
-    let registration = root.join("tmp-path");
-    let Some(info) = lstat(&registration)? else {
-        return Ok(None);
+pub(super) fn registered_run_tmp(root: &Path) -> io::Result<Option<PathBuf>> {
+    let registration = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join(RUN_TMP_REGISTRATION))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
-    owned_regular(&info, "invalid run temp registration")?;
-    let path = PathBuf::from(fs::read_to_string(&registration)?);
+    owned_regular(&registration.metadata()?, "invalid run temp registration")?;
+    let path = PathBuf::from(io::read_to_string(registration)?);
     let parent = fs::canonicalize(std::env::temp_dir())?;
     let name = path
         .file_name()

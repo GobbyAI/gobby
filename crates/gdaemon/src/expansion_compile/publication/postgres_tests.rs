@@ -1,9 +1,11 @@
 use std::fs;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use gobby_core::host_usage::file_identity;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings, TransactionError};
 use gobby_core::schema::{SchemaRunner, schema_identity};
@@ -165,6 +167,10 @@ impl Fixture {
         self.root.path().join(PLAN_PATH)
     }
 
+    fn plan_identity(&self) -> Result<(u64, u64)> {
+        file_identity(&self.plan_path()).context("read published plan file identity")
+    }
+
     async fn registry_hash(&self) -> Result<String> {
         let row = self
             .pool
@@ -236,14 +242,14 @@ async fn competing_prepare_cannot_overwrite_a_prior_publication() -> Result<()> 
         .await?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
     let accepted_hash = fixture.registry_hash().await?;
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
 
     assert!(fixture.finish_run(competing_run).await.is_err());
     assert_eq!(
         fs::read_to_string(fixture.plan_path())?,
         fixture.prepared.candidate
     );
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     assert_eq!(fixture.registry_hash().await?, accepted_hash);
     Ok(())
 }
@@ -292,9 +298,9 @@ async fn prepared_running_run_publishes_and_replays_without_rewriting() -> Resul
         fixture.registry_hash().await?,
         decode_plan(fixture.prepared.candidate.as_bytes())?.source_hash
     );
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?, (status, spec));
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -337,12 +343,12 @@ async fn rejected_commit_recovers_published_bytes_without_renaming_again() -> Re
         fs::read_to_string(fixture.plan_path())?,
         fixture.prepared.candidate
     );
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     fixture
         .ddl("DROP TRIGGER reject_compiled ON expansion_runs")
         .await?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -378,9 +384,9 @@ async fn aborted_finalize_recovers_a_rename_without_doing_it_again() -> Result<(
         fixture.registry_hash().await?,
         fixture.prepared.original_hash
     );
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -425,9 +431,9 @@ async fn fence_lost_after_rename_leaves_recovery_to_the_successor() -> Result<()
         )
         .await?;
     fixture.pool.rebind_fence(WriteFence::new(TOKEN, 2));
-    let inode = fs::metadata(fixture.plan_path())?.ino();
+    let identity = fixture.plan_identity()?;
     assert_eq!(fixture.finish().await?.0, ExpansionStatus::Compiled);
-    assert_eq!(fs::metadata(fixture.plan_path())?.ino(), inode);
+    assert_eq!(fixture.plan_identity()?, identity);
     Ok(())
 }
 
@@ -518,7 +524,7 @@ async fn prepared_run_refuses_a_guarded_checkout_for_another_project() -> Result
 }
 
 #[tokio::test]
-async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row() -> Result<()> {
+async fn stale_cleanup_leaves_prepared_run_while_publisher_holds_the_row() -> Result<()> {
     let fixture = Fixture::new("running").await?;
     fixture.ddl(DELAY_COMPILE_UPDATE).await?;
     let mut client = fixture.pool.get().await?;
@@ -533,65 +539,53 @@ async fn stale_cleanup_rechecks_status_after_the_publisher_releases_the_run_row(
         .await?;
     let advisory_holder: i32 = lock.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
     let observer = fixture.pool.get().await?;
-    let cleanup = async {
-        fixture.wait_for_candidate().await?;
-        Ok::<_, anyhow::Error>(cleanup_stale_runs(&fixture.pool, 1, Some(TASK)).await?)
+    let read_run = async || -> Result<(String, Option<Value>)> {
+        let row = observer
+            .query_one(
+                "SELECT status, checkpoints_json -> 'compile_prepare' FROM expansion_runs WHERE id = $1",
+                &[&RUN],
+            )
+            .await?;
+        Ok((row.get(0), row.get(1)))
     };
-    let release_when_blocked = async move {
-        let blocked = tokio::time::timeout(Duration::from_secs(2), async {
+    let original = read_run().await?;
+    assert_eq!(original.0, "running");
+    assert!(original.1.is_some());
+
+    let cleanup_while_blocked = async {
+        let checked = tokio::time::timeout(Duration::from_secs(2), async {
+            fixture.wait_for_candidate().await?;
             loop {
                 let row = observer
                     .query_one(
                         "SELECT EXISTS (
-                           SELECT 1 FROM pg_locks AS cleanup
-                           JOIN pg_locks AS publisher
-                             ON publisher.pid = ANY(pg_blocking_pids(cleanup.pid))
-                           WHERE NOT cleanup.granted
-                             AND cleanup.locktype IN ('transactionid', 'tuple')
-                             AND NOT publisher.granted
+                           SELECT 1 FROM pg_locks AS publisher
+                           WHERE NOT publisher.granted
                              AND publisher.locktype = 'advisory'
                              AND $1 = ANY(pg_blocking_pids(publisher.pid)))",
                         &[&advisory_holder],
                     )
                     .await?;
                 if row.get::<_, bool>(0) {
-                    return Ok::<_, tokio_postgres::Error>(());
+                    break;
                 }
             }
+            let cleaned = cleanup_stale_runs(&fixture.pool, 1, Some(TASK)).await?;
+            anyhow::ensure!(cleaned.is_empty(), "cleanup returned the prepared run");
+            anyhow::ensure!(
+                read_run().await? == original,
+                "cleanup changed the prepared run"
+            );
+            Ok::<_, anyhow::Error>(())
         })
         .await;
-        let activity = if blocked.is_err() {
-            observer
-                .query(
-                    "SELECT concat_ws(' ', activity.pid, lock.locktype,
-                                      pg_blocking_pids(activity.pid)::text)
-                     FROM pg_stat_activity AS activity
-                     LEFT JOIN pg_locks AS lock ON lock.pid = activity.pid AND NOT lock.granted
-                     WHERE activity.datname = current_database() AND activity.pid <> pg_backend_pid()",
-                    &[],
-                )
-                .await
-                .map(|rows| {
-                    rows.into_iter()
-                        .map(|row| row.get::<_, String>(0))
-                        .collect::<Vec<_>>()
-                })
-        } else {
-            Ok(Vec::new())
-        };
         lock.rollback().await?;
-        blocked.with_context(|| format!(
-            "cleanup UPDATE did not wait on the run-row lock held by the publisher's advisory-blocked UPDATE: {activity:?}"
-        ))??;
-        Ok::<_, anyhow::Error>(())
+        checked.context("publisher lock, cleanup, or prepared run read did not finish in time")?
     };
-    let (published, cleaned, witness) =
-        tokio::join!(fixture.finish(), cleanup, release_when_blocked);
+    let (published, checked) = tokio::join!(fixture.finish(), cleanup_while_blocked);
+    checked?;
     let published = published.context("publisher failed while cleanup was running")?;
-    let cleaned = cleaned.context("stale cleanup failed while publisher was running")?;
-    witness?;
     assert_eq!(published.0, ExpansionStatus::Compiled);
-    assert!(cleaned.is_empty());
     Ok(())
 }
 
@@ -622,6 +616,7 @@ async fn pending_metadata_and_symlink_refuse_before_publication() -> Result<()> 
     let fixture = Fixture::new("running").await?;
     let journal = fixture.root.path().join(".gobby/.project-update-recovery");
     fs::create_dir(&journal)?;
+    #[cfg(unix)]
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o700))?;
     let pending = journal.join("fixture.pending");
     fs::write(&pending, b"pending")?;
@@ -639,22 +634,25 @@ async fn pending_metadata_and_symlink_refuse_before_publication() -> Result<()> 
         fixture.prepared.original_hash
     );
 
-    fs::remove_file(&pending)?;
-    let external = tempfile::tempdir()?;
-    let external_plan = external.path().join("synthetic.md");
-    fs::rename(fixture.plan_path(), &external_plan)?;
-    symlink(&external_plan, fixture.plan_path())?;
-    let error = fixture.finish().await.expect_err("a symlink must refuse");
-    assert!(matches!(
-        error.downcast_ref::<FileError>(),
-        Some(FileError::Symlink)
-    ));
-    assert!(fs::symlink_metadata(fixture.plan_path())?.is_symlink());
-    assert_eq!(fs::read_to_string(external_plan)?, ORIGINAL);
-    assert_eq!(
-        fixture.registry_hash().await?,
-        fixture.prepared.original_hash
-    );
+    #[cfg(unix)]
+    {
+        fs::remove_file(&pending)?;
+        let external = tempfile::tempdir()?;
+        let external_plan = external.path().join("synthetic.md");
+        fs::rename(fixture.plan_path(), &external_plan)?;
+        symlink(&external_plan, fixture.plan_path())?;
+        let error = fixture.finish().await.expect_err("a symlink must refuse");
+        assert!(matches!(
+            error.downcast_ref::<FileError>(),
+            Some(FileError::Symlink)
+        ));
+        assert!(fs::symlink_metadata(fixture.plan_path())?.is_symlink());
+        assert_eq!(fs::read_to_string(external_plan)?, ORIGINAL);
+        assert_eq!(
+            fixture.registry_hash().await?,
+            fixture.prepared.original_hash
+        );
+    }
     Ok(())
 }
 

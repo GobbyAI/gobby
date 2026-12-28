@@ -53,6 +53,29 @@ fn terminal_routes(state: &FrontDoorState, backend: RouteBackend) -> RouteTable 
     )
 }
 
+pub(super) fn publish_inventory_state(backend: SocketAddr, key: &str) -> FrontDoorState {
+    let terminal = row(12, GLOBAL_PROJECT, State::Live);
+    fixture_state(
+        Arc::new(InventoryEffects {
+            owner: Some(OWNER),
+            detail: terminal.clone(),
+            pages: Mutex::new(VecDeque::from([
+                InventoryPage {
+                    rows: vec![terminal.clone()],
+                    has_more: false,
+                },
+                InventoryPage {
+                    rows: vec![terminal],
+                    has_more: false,
+                },
+            ])),
+            queries: Mutex::default(),
+        }),
+        backend,
+        key,
+    )
+}
+
 async fn front_door_state() -> FrontDoorState {
     let auth = AuthState::new("fixture-bootstrap".into(), None, Default::default())
         .expect("terminal inventory fixture auth");

@@ -39,6 +39,7 @@ use super::allow_audit::{AllowAudit, AllowAuditSettings, AuditedDriver};
 use super::gateway::GatewayPolicy;
 use super::observer_host::{ComposedObserverReads, ObserverHost};
 use super::path_host::{HubPathFacts, path_host};
+use crate::hook_fact_reads::StopConfirmationModel;
 use crate::mcp::dispatch::{InstalledScope, PreDispatch};
 use crate::mcp::registry_hook::NativeToolsSlot;
 use lending::LendingDriver;
@@ -230,7 +231,7 @@ impl RulePasses {
 /// driver orders each session's passes.
 pub fn rule_pass(pool: Arc<Pool>, hub: Uuid, seams: PolicySeams) -> RulePasses {
     let audit = AllowAuditSettings::from_values(&seams.observer_host.config.borrow().active_values);
-    rule_pass_with_commands(pool, hub, seams, None, audit)
+    rule_pass_with_commands(pool, hub, seams, None, audit, None)
 }
 
 pub(super) fn rule_pass_with_commands(
@@ -239,6 +240,7 @@ pub(super) fn rule_pass_with_commands(
     seams: PolicySeams,
     commands: Option<Arc<dyn RunCommandHost>>,
     audit: AllowAuditSettings,
+    stop_confirmation: Option<Arc<StopConfirmationModel>>,
 ) -> RulePasses {
     let PolicySeams {
         hub_paths,
@@ -324,6 +326,7 @@ pub(super) fn rule_pass_with_commands(
             config,
             boot_at: OffsetDateTime::now_utc(),
             pending: Arc::clone(&pending),
+            stop_confirmation,
         },
         audit: allow_audit.clone(),
     });
