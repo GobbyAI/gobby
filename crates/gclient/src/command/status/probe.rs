@@ -13,7 +13,7 @@ use gobby_core::{
 #[cfg(unix)]
 use reqwest::StatusCode;
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -172,7 +172,7 @@ pub(super) async fn hub(context: &OperatorContext) -> Result<Value, &'static str
         HUB_OUTPUT_LIMIT,
     )
     .await
-    .ok_or("native status reader unavailable")?;
+    .map_err(|_| "native status reader unavailable")?;
     let report: Value =
         serde_json::from_slice(&bytes).map_err(|_| "native status reader returned invalid data")?;
     if !report.is_object() {
@@ -181,38 +181,154 @@ pub(super) async fn hub(context: &OperatorContext) -> Result<Value, &'static str
     Ok(report)
 }
 
+pub(super) enum CaptureFailure {
+    TimedOut,
+    Unavailable,
+}
+
 pub(super) async fn capture(
     executable: &Path,
     args: &[&str],
     context: &OperatorContext,
     deadline: Duration,
     output_limit: usize,
-) -> Option<Vec<u8>> {
-    if !executable.is_absolute() {
+) -> Result<Vec<u8>, CaptureFailure> {
+    capture_output(
+        local_command(executable, args, context)?,
+        deadline,
+        output_limit,
+        false,
+    )
+    .await
+    .map(|(stdout, _)| stdout)
+}
+
+pub(super) async fn capture_with_stderr(
+    executable: &Path,
+    args: &[&str],
+    context: &OperatorContext,
+    deadline: Duration,
+    output_limit: usize,
+) -> Result<(Vec<u8>, Vec<u8>), CaptureFailure> {
+    capture_output(
+        local_command(executable, args, context)?,
+        deadline,
+        output_limit,
+        true,
+    )
+    .await
+}
+
+pub(super) async fn succeeds(
+    executable: &Path,
+    args: &[&str],
+    context: &OperatorContext,
+    deadline: Duration,
+) -> bool {
+    match local_command(executable, args, context) {
+        Ok(command) => capture_output(command, deadline, 0, false).await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+pub(super) async fn last_source_commit(
+    git: &Path,
+    root: &Path,
+    paths: &[&str],
+    deadline: Duration,
+) -> Option<u64> {
+    if !git.is_absolute() {
         return None;
     }
-    let mut child = Command::new(executable)
+    // This read stays in the verified checkout, even inside an inherited Git hook.
+    let mut command = Command::new(git);
+    command
+        .current_dir(root)
+        .env_clear()
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "log",
+            "--no-show-signature",
+            "-1",
+            "--format=%ct",
+            "--",
+        ])
+        .args(paths);
+    let (stdout, _) = capture_output(command, deadline, 64, false).await.ok()?;
+    std::str::from_utf8(&stdout).ok()?.trim().parse().ok()
+}
+
+fn local_command(
+    executable: &Path,
+    args: &[&str],
+    context: &OperatorContext,
+) -> Result<Command, CaptureFailure> {
+    if !executable.is_absolute() {
+        return Err(CaptureFailure::Unavailable);
+    }
+    let mut command = Command::new(executable);
+    command
         .args(args)
         .current_dir(&context.cwd)
-        .env("GOBBY_HOME", &context.gobby_home)
+        .env("GOBBY_HOME", &context.gobby_home);
+    Ok(command)
+}
+
+async fn capture_output(
+    mut command: Command,
+    deadline: Duration,
+    output_limit: usize,
+    capture_stderr: bool,
+) -> Result<(Vec<u8>, Vec<u8>), CaptureFailure> {
+    let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdout(if output_limit == 0 {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stderr(if capture_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true)
         .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?.take(output_limit as u64 + 1);
+        .map_err(|_| CaptureFailure::Unavailable)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
     let result = timeout(deadline, async {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).await?;
-        if bytes.len() > output_limit || !child.wait().await?.success() {
-            return Ok(None);
-        }
-        Ok::<_, io::Error>(Some(bytes))
+        let (stdout, stderr) = tokio::try_join!(
+            read_output(stdout, output_limit),
+            read_output(stderr, output_limit)
+        )?;
+        Ok::<_, io::Error>(child.wait().await?.success().then_some((stdout, stderr)))
     })
     .await;
     if child.id().is_some() {
         let _ = child.kill().await;
     }
-    result.ok()?.ok()?
+    match result {
+        Ok(Ok(Some(output))) => Ok(output),
+        Ok(_) => Err(CaptureFailure::Unavailable),
+        Err(_) => Err(CaptureFailure::TimedOut),
+    }
+}
+
+async fn read_output(stream: Option<impl AsyncRead + Unpin>, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(stream) = stream {
+        stream
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+    }
+    if bytes.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
 }

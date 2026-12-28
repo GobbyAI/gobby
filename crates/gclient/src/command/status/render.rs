@@ -5,7 +5,10 @@ use gobby_core::dependencies::{DependencyReport, DependencyState, DependencyStat
 use serde_json::Value;
 
 use super::super::operator::escape_terminal_text;
-use super::{probe::Runtime, versions::Versions};
+use super::{
+    probe::Runtime,
+    versions::{LocalEmbeddings, OllamaStatus, Versions},
+};
 
 const RULE: &str = "======================================================================";
 const LIVE_SESSIONS: [&str; 8] = [
@@ -82,7 +85,13 @@ pub(super) fn dashboard(
     network(&mut output, runtime);
     versions_section(&mut output, versions);
     git_hooks(&mut output, &hub_data["git_hooks"]);
-    services(&mut output, &runtime.data, hub_data, deps);
+    services(
+        &mut output,
+        &runtime.data,
+        hub_data,
+        deps,
+        &versions.embeddings,
+    );
     schema(&mut output, &hub_data["schema"]);
     dependencies(&mut output, deps, hub_failure);
     if runtime.running {
@@ -225,7 +234,11 @@ fn network(output: &mut String, runtime: &Runtime) {
 
 fn versions_section(output: &mut String, versions: &Versions) {
     output.push_str("Gobby:\n");
-    row(output, "gobby:", env!("CARGO_PKG_VERSION"));
+    row(
+        output,
+        "gobby:",
+        concat!("native client ", env!("CARGO_PKG_VERSION")),
+    );
     for (name, detail) in &versions.managed {
         row(output, &format!("{name}:"), detail);
     }
@@ -254,7 +267,13 @@ fn git_hooks(output: &mut String, report: &Value) {
     output.push('\n');
 }
 
-fn services(output: &mut String, data: &Value, hub: &Value, deps: Option<&DependencyReport>) {
+fn services(
+    output: &mut String,
+    data: &Value,
+    hub: &Value,
+    deps: Option<&DependencyReport>,
+    embeddings: &LocalEmbeddings,
+) {
     let mut section = String::new();
     if let Some(deps) = deps {
         let docker = &deps.services.docker;
@@ -307,19 +326,8 @@ fn services(output: &mut String, data: &Value, hub: &Value, deps: Option<&Depend
             text(&falkor["url"]).map_or_else(|| status.into(), |url| format!("{status} ({url})"));
         row(&mut section, "FalkorDB:", &detail);
     }
-    if let Some(provider) = text(&hub["embedding_provider"]["provider"]) {
-        let provider = match provider {
-            "none" => "disabled",
-            "ollama" => "Ollama",
-            "lmstudio" => "LM Studio",
-            "openai" => "OpenAI",
-            "vllm" => "vLLM",
-            "openai-compatible" => "OpenAI-compatible endpoint",
-            other => other,
-        };
-        row(&mut section, "Embeddings:", provider);
-    } else if hub["embedding_provider"]["error"].is_object() {
-        row(&mut section, "Embeddings:", "degraded (status unavailable)");
+    if let Some(detail) = embedding_detail(&hub["embedding_provider"], embeddings) {
+        row(&mut section, "Embeddings:", &detail);
     }
     generation(&mut section, &data["generation_endpoints"]);
     let automation = &data["system_services"]["automation_loop"];
@@ -343,6 +351,46 @@ fn services(output: &mut String, data: &Value, hub: &Value, deps: Option<&Depend
     }
 }
 
+fn embedding_detail(report: &Value, local: &LocalEmbeddings) -> Option<String> {
+    let detail = match text(&report["provider"]) {
+        Some("ollama") => ollama_detail(local.ollama.as_ref()),
+        Some("lmstudio") => lmstudio_detail(local.lmstudio),
+        Some("none") => "disabled".into(),
+        Some("openai") => "OpenAI".into(),
+        Some("vllm") => "vLLM".into(),
+        Some("openai-compatible") => "OpenAI-compatible endpoint".into(),
+        Some(other) => other.into(),
+        None if report["error"].is_object() => "degraded (status unavailable)".into(),
+        None if local.ollama.as_ref().is_some_and(|status| status.running) => {
+            ollama_detail(local.ollama.as_ref())
+        }
+        None if local.lmstudio == Some(true) => lmstudio_detail(local.lmstudio),
+        None if local.ollama.is_some() => ollama_detail(local.ollama.as_ref()),
+        None if local.lmstudio.is_some() => lmstudio_detail(local.lmstudio),
+        None => return None,
+    };
+    Some(detail)
+}
+
+fn ollama_detail(status: Option<&OllamaStatus>) -> String {
+    match status {
+        Some(status) if status.running => status.version.as_ref().map_or_else(
+            || "Ollama (running)".into(),
+            |version| format!("Ollama (v{version})"),
+        ),
+        Some(_) => "Ollama (stopped)".into(),
+        None => "Ollama".into(),
+    }
+}
+
+fn lmstudio_detail(running: Option<bool>) -> String {
+    match running {
+        Some(true) => "LM Studio (running)".into(),
+        Some(false) => "LM Studio (stopped)".into(),
+        None => "LM Studio".into(),
+    }
+}
+
 fn prefer_hub<'a>(hub: &'a Value, api: &'a Value) -> &'a Value {
     if hub.is_object() && hub["error"].is_null() {
         hub
@@ -360,6 +408,9 @@ fn postgres(api: &Value, hub: &Value) -> Option<String> {
         _ => None,
     };
     if !api.is_object() {
+        if let Some(error) = hub.get("error").filter(|error| !error.is_null()) {
+            return Some(format!("unavailable ({})", failure_reason(error)));
+        }
         return address.map(|address| format!("healthy ({address})"));
     }
     if api["status"].as_str() == Some("unknown") {
@@ -367,7 +418,8 @@ fn postgres(api: &Value, hub: &Value) -> Option<String> {
     }
     let mode = text(&api["mode"]).unwrap_or("unknown");
     if api["available"].as_bool() == Some(false) {
-        return Some(format!("unavailable ({mode})"));
+        let reason = postgres_reason(api, hub);
+        return Some(format!("unavailable ({mode}; {reason})"));
     }
     let mut details = vec![mode.to_owned()];
     details.extend(address);
@@ -406,6 +458,83 @@ fn postgres(api: &Value, hub: &Value) -> Option<String> {
         "unhealthy"
     };
     Some(format!("{state} ({})", details.join("; ")))
+}
+
+fn postgres_reason(api: &Value, hub: &Value) -> &'static str {
+    failure_reason(
+        api.get("error")
+            .filter(|error| !error.is_null())
+            .unwrap_or(&hub["error"]),
+    )
+}
+
+fn failure_reason(error: &Value) -> &'static str {
+    if let Some(class) = error
+        .get("class")
+        .or_else(|| error.get("code"))
+        .and_then(Value::as_str)
+    {
+        return match class {
+            "hub_unavailable" | "connection_refused" | "not_reachable" => "not reachable",
+            "status_timed_out" | "timed_out" | "timeout" => "timed out",
+            "sign_in_refused" | "unauthorized" | "authentication_failed" => "sign-in refused",
+            "invalid_response" | "invalid_answer" => "bad answer",
+            "not_configured" | "invalid_config" | "secret_unavailable" => "not configured",
+            _ => "other failure",
+        };
+    }
+    let raw = error.as_str().unwrap_or_default().trim();
+    if raw.ends_with(" does not define database_url") {
+        return "not configured";
+    }
+    let detail: String = raw.chars().take(128).collect();
+    let detail = detail.to_ascii_lowercase();
+    let detail = detail.strip_prefix("error: ").unwrap_or(&detail);
+    let prefixes: &[(&str, &[&str])] = &[
+        (
+            "not reachable",
+            &[
+                "connection refused",
+                "connection failed",
+                "could not connect",
+                "not reachable",
+                "network is unreachable",
+                "postgresql status connection unavailable",
+            ],
+        ),
+        (
+            "timed out",
+            &["timed out", "timeout", "connection timed out"],
+        ),
+        (
+            "sign-in refused",
+            &[
+                "sign-in refused",
+                "not logged in",
+                "authentication failed",
+                "password authentication failed",
+                "unauthorized",
+            ],
+        ),
+        (
+            "bad answer",
+            &[
+                "invalid response",
+                "invalid answer",
+                "bad answer",
+                "invalid json",
+                "malformed response",
+            ],
+        ),
+        (
+            "not configured",
+            &["not configured", "no database url", "missing configuration"],
+        ),
+    ];
+    prefixes
+        .iter()
+        .find(|(_, codes)| codes.iter().any(|prefix| detail.starts_with(*prefix)))
+        .map_or("other failure", |(reason, _)| *reason)
 }
 
 fn generation(output: &mut String, endpoints: &Value) {
@@ -647,19 +776,23 @@ fn health_issues(
         }
     }
     for (name, models) in entries(&data["provider_models"]) {
+        let reason = failure_reason(&models["error"]);
         match models["source"].as_str() {
-            Some("cache") => issues.push(format!(
-                "Provider models: {name} — using cache (probe failed)"
-            )),
-            Some("failed") => issues.push(format!("Provider models: {name} — discovery failed")),
+            Some("cache") => {
+                issues.push(format!("Provider models: {name} — using cache ({reason})"))
+            }
+            Some("failed") => issues.push(format!("Provider models: {name} — {reason}")),
             _ => {}
         }
     }
     let postgres = &data["postgres"];
     if postgres["status"].as_str() == Some("unknown") {
         issues.push("PostgreSQL: status unknown (collector unavailable)".into());
-    } else if postgres["available"].as_bool() == Some(false) {
-        issues.push("PostgreSQL: status unavailable".into());
+    } else if postgres["available"].as_bool() == Some(false)
+        || (!postgres.is_object() && hub["postgres"]["error"].is_object())
+    {
+        let reason = postgres_reason(postgres, &hub["postgres"]);
+        issues.push(format!("PostgreSQL: {reason}"));
     } else if postgres["healthy"].as_bool() == Some(false) {
         issues.push("PostgreSQL: unhealthy".into());
     } else if postgres["code_index"]["healthy"].as_bool() == Some(false) {

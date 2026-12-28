@@ -11295,6 +11295,8 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### V1A
 
 <!-- gport:kept found:V1A -->
+- **Dormant status diagnostics (#27368).** The `gobby:` row identifies the native client version even when the daemon is stopped. Python displays the provider discovery and PostgreSQL error text. The native status page reports fixed reasons for failed and cached provider discovery and unavailable PostgreSQL. The reasons distinguish unreachable services, timeouts, sign-in refusals, bad answers, missing configuration and other failures (reviews `2b8faf41` and `4b17c2df`).
+
 - **Generation store format validation (#26553).** Candidate `125b99b45b` landed at `d53ca9897b1cdbe26aa400b6e8c7da47415337e2`. Python can interpret corrupt, manually edited boolean fields as integers and accept some negative sequence fields. Native requires unsigned JSON integers, ignores invalid manifest format or sequence, and refuses invalid state next_seq or hold first_seq. Python-written format-1 manifests and state remain interoperable (coordinator `d8b3c2af`).
 
 - **Dormant binary swap and settlement (#26593).** Candidate `7645ffb1215af20d13c407ecfd3c4fd021ef1fff` landed at `d779444b65935b41505fbf6f5c1e133340e47f75`. Python signs the staged copy and reuses the preflight receipt. Native checks the staging version and unsigned digest of the private copy against that receipt before promotion mutation. Generation provenance hashes the installed signed bytes separately. This prevents a changed artifact from being installed under the earlier release identity (coordinator `3fb8e3f4`).
