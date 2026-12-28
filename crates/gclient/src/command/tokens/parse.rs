@@ -56,6 +56,9 @@ pub(super) fn command(arguments: &[String]) -> Result<Command<'_>, OperatorOutpu
             }
             Ok(Command::Quota(parsed.positions))
         }
+        "audit" | "stats" => {
+            Err(TOKENS.usage_error(&format!("Command '{name}' is not available in gclient.")))
+        }
         _ => Err(TOKENS.unknown_command(name)),
     }
 }
