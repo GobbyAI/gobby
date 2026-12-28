@@ -142,12 +142,11 @@ pub(super) fn get_stale_files(
              WHERE machine_id = $1 AND project_id = $2",
             &[&machine_uuid, &project_uuid],
         )
-        .map_err(|error| {
+        .inspect_err(|error| {
             tracing::error!(
                 "failed to query indexed files for stale detection: {}",
-                gobby_core::postgres::driver_error_class(&error)
+                gobby_core::postgres::driver_error_class(error)
             );
-            error
         })?;
     for row in rows {
         let file_path = match row.try_get::<_, String>("file_path") {
@@ -234,12 +233,11 @@ pub(super) fn get_orphan_files(
              WHERE machine_id = $1 AND project_id = $2",
             &[&machine_uuid, &project_uuid],
         )
-        .map_err(|error| {
+        .inspect_err(|error| {
             tracing::error!(
                 "failed to query indexed files for orphan detection: {}",
-                gobby_core::postgres::driver_error_class(&error)
+                gobby_core::postgres::driver_error_class(error)
             );
-            error
         })?;
     for row in rows {
         let file_path = match row.try_get::<_, String>("file_path") {
