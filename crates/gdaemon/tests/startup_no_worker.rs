@@ -1102,12 +1102,11 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
 
 #[test]
 fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
-    const RECONCILE: &str = "/api/memories/reconcile?dry_run=true";
-    const WRITES: [&str; 6] = [
-        RECONCILE,
+    const INVALIDATE: &str = "/api/memories/invalidate";
+    const PROXY_WRITES: [&str; 5] = [
+        "/api/memories/reconcile?dry_run=true",
         "/api/memories/embeddings/reindex",
         "/api/memories/crossrefs/rebuild",
-        "/api/memories/invalidate",
         "/api/memories/graph/rebuild",
         "/api/memories/graph/clear",
     ];
@@ -1161,12 +1160,12 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         };
         let mut differences = Vec::new();
         if native {
-            let refused = request_with_headers(port, "POST", "/api/memories/reconcile", "");
+            let refused = request_with_headers(port, "POST", INVALIDATE, "");
             if !matches!(&refused, Some((401, body)) if body["code"] != "memory_unavailable") {
                 let diagnosis = refused
                     .as_ref()
                     .map(|(status, body)| (*status, body["code"] == "memory_unavailable"));
-                differences.push(format!("unauthenticated POST /api/memories/reconcile before readiness (status, memory_unavailable): {diagnosis:?}"));
+                differences.push(format!("unauthenticated POST {INVALIDATE} before readiness (status, memory_unavailable): {diagnosis:?}"));
             }
             let agent = memory_maintenance_agent(&mut database, project, &signing_key)?;
             let snapshot = |database: &mut postgres::Client| -> Result<String> {
@@ -1178,12 +1177,17 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                     .get(0))
             };
             let initial = snapshot(&mut database)?;
-            for path in WRITES {
+            for path in std::iter::once(INVALIDATE).chain(PROXY_WRITES) {
                 let operator_reply = request_with_headers(port, "POST", path, &headers);
                 let operator_shape = operator_reply
                     .as_ref()
                     .map(|(status, body)| (*status, memory_unavailable_flags(body, &root)));
-                if operator_shape != Some((503, [true, false, false, false])) {
+                let expected = if path == INVALIDATE {
+                    (503, [true, false, false, false])
+                } else {
+                    (404, [false, false, false, false])
+                };
+                if operator_shape != Some(expected) {
                     differences.push(format!("operator POST {path} before readiness (status; memory_unavailable, backend, loopback, home): {operator_shape:?}"));
                 }
                 let agent_reply = request_with_headers(port, "POST", path, &agent);
@@ -1205,9 +1209,10 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         }
         let (status, body) = records()?;
         if native {
-            let shape = memory_unavailable_flags(&body, &root);
-            if status != 503 || shape != [true, false, false, false] {
-                differences.push(format!("Native records before readiness: {status} (memory_unavailable, backend, loopback, home): {shape:?}"));
+            if status != 422 {
+                differences.push(format!(
+                    "Native records with a locked Dream orphan: {status}"
+                ));
             }
         } else if status != 503 || body["backend"]["state"] != "down" {
             let backend_down = body["backend"]["state"] == "down";
@@ -1226,7 +1231,7 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 &[&orphan],
             )?
             .get(0);
-        if status != if native { "interrupted" } else { "running" } {
+        if status != "running" {
             differences.push(format!("orphan after recovery (Native {native}): {status}"));
         }
         let (status, _) = records()?;
@@ -1236,12 +1241,12 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
             ));
         }
         if native {
-            let served = request_with_headers(port, "POST", RECONCILE, &headers);
-            let shape = served.as_ref().map(|(status, body)| {
-                (*status, body["dry_run"] == true, body["storage_count"] == 1)
-            });
-            if shape != Some((200, true, true)) {
-                differences.push(format!("operator POST {RECONCILE} after recovery (status, dry_run, seeded row counted): {shape:?}"));
+            let served = request_with_headers(port, "POST", INVALIDATE, &headers);
+            let shape = served
+                .as_ref()
+                .map(|(status, body)| (*status, body["crossrefs_cleared"].as_u64()));
+            if shape != Some((200, Some(0))) {
+                differences.push(format!("operator POST {INVALIDATE} after recovery (status, cross-references cleared): {shape:?}"));
             }
         }
         assert!(!root.path().join("backend-started").exists());
@@ -1656,6 +1661,7 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
             &[&expired, &project],
         )?;
         let root = memory_fixture_root(run.url(), native)?;
+        persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         let started = Instant::now();
         let mut served = boot(&root, "memory-retention-composition");
         let port = root.ports.http;

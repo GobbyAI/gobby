@@ -11662,6 +11662,8 @@ Native invalidate reports a safe `graph_error` when a configured graph credentia
 
 Python dream status returns the stored run options and exposes the saved planner profile and candidates on Rust-written runs, while Rust omits the internal `_admitted_planner` field from public dream responses.
 
+Native invalidate refuses an explicitly selected absent or deleted project with HTTP 500 and no clear. Python reports a rebuild with HTTP 200 for that selection. Omitting the project still selects a global clear.
+
 ### #27345 The native Stop asks a model to confirm found work
 
 - `crates/gdaemon/src/hook_fact_reads/stop_confirmation.rs` asks the isolated generation service of #27320, which serve lends to the hook door. It reads the `gobby-tasks.validation` section at each Stop. All candidates and the wait for a CLI slot share one budget: the configured timeout, at most 8 seconds, and never past the hook's own deadline. A reply counts only as exactly a boolean `block` and a string `reason`; any other reply moves on to the next candidate. When no candidate answers, the fast-path verdict stands, as in Python.
