@@ -43,6 +43,14 @@ pub trait ProviderHost: Send + Sync {
         false
     }
 
+    /// Check whether changing effort can replace the live provider without losing history.
+    fn check_effort_relaunch<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn sync_mode<'a>(&'a self, _target: &'a TurnIdentity, _mode: ChatMode) -> BoxFut<'a, ()> {
         Box::pin(async {})
     }
@@ -247,6 +255,7 @@ struct Starting {
 struct RelaunchSelection<'a> {
     model: Option<&'a str>,
     effort: Option<&'a str>,
+    check_live_history: bool,
 }
 
 fn launch_effort(effort: &str) -> Option<&str> {
@@ -445,6 +454,12 @@ impl ChatHosts {
                 state.reasoning_effort.clone(),
             )
         };
+        if needs_stop && selection.check_live_history {
+            session
+                .provider
+                .check_effort_relaunch(&session.target)
+                .await?;
+        }
         let mut starting = Starting {
             registry: self.registry.clone(),
             session: session.clone(),
@@ -563,6 +578,7 @@ impl ChatHosts {
                 let selection = RelaunchSelection {
                     model: if web { request.model.as_deref() } else { None },
                     effort,
+                    check_live_history: effort_changed && !needs_relaunch,
                 };
                 return self
                     .relaunch(request, row, name, live, gate, selection)

@@ -360,6 +360,18 @@ impl SessionLaunch {
     }
 }
 
+fn check_live_history(live: &RunningClient) -> Result<(), String> {
+    let launch = live.launch.as_ref().ok_or(UNAVAILABLE)?;
+    if !live.retiring
+        && !live.client.process_has_exited()
+        && launch.has_history
+        && !live.client.can_resume_or_load()
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    Ok(())
+}
+
 async fn reconnect(
     clients: &RunningClients,
     config: &AcpProviderConfig,
@@ -603,6 +615,22 @@ impl ProviderHost for ConfiguredAcpHost {
         })
     }
 
+    fn check_effort_relaunch<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            let slot = self.clients.get(target).ok_or(UNAVAILABLE)?;
+            let running = tokio::time::timeout(STOP_LIMIT, slot.lock())
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            if !self.clients.allows_turn(target, &slot) {
+                return Err(UNAVAILABLE.into());
+            }
+            check_live_history(running.as_ref().ok_or(UNAVAILABLE)?)
+        })
+    }
+
     fn switch_model<'a>(
         &'a self,
         target: &'a TurnIdentity,
@@ -623,14 +651,7 @@ impl ProviderHost for ConfiguredAcpHost {
                 .finish_session(&target.session_id, true)
                 .await?;
             let live = running.as_mut().ok_or(UNAVAILABLE)?;
-            let launch = live.launch.as_ref().ok_or(UNAVAILABLE)?;
-            if !live.retiring
-                && !live.client.process_has_exited()
-                && launch.has_history
-                && !live.client.can_resume_or_load()
-            {
-                return Err(UNAVAILABLE.into());
-            }
+            check_live_history(live)?;
             if !self.clients.allows_turn(target, &slot) {
                 return Err(UNAVAILABLE.into());
             }
