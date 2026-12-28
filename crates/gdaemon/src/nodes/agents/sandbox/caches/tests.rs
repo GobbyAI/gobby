@@ -108,6 +108,64 @@ fn recheck_accepts_real_grants_the_rendered_policy_carries() -> Result<()> {
     recheck_cache_grants(layout, &grants)
 }
 
+/// The declared write roots come from project metadata read under its guard.
+#[test]
+fn project_write_paths_refuse_unreadable_project_metadata() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for refusal in ["PendingRecovery", "LockDeadline", "Malformed", "NotObject"] {
+        let root = tempfile::tempdir()?;
+        let gobby = root.path().join(".gobby");
+        fs::create_dir(&gobby)?;
+        let project = gobby.join("project.json");
+        fs::write(&project, r#"{"sandbox":{"extra_write_paths":["build"]}}"#)?;
+        let mut held = None;
+        match refusal {
+            "PendingRecovery" => {
+                let recovery = gobby.join(".project-update-recovery");
+                fs::create_dir(&recovery)?;
+                fs::set_permissions(&recovery, fs::Permissions::from_mode(0o700))?;
+                fs::write(recovery.join("pending.json"), "{}")?;
+            }
+            "LockDeadline" => {
+                held = Some(
+                    gobby_core::project_metadata::lock(root.path(), std::time::Duration::ZERO)
+                        .map_err(|refusal| anyhow!("{refusal:?}"))?,
+                );
+            }
+            "Malformed" => fs::write(&project, "{")?,
+            _ => fs::write(&project, "[]")?,
+        }
+
+        let outcome = project_write_paths(root.path());
+        drop(held);
+
+        let error = outcome.err().context(refusal)?;
+        assert!(error.to_string().contains(refusal), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn project_write_paths_read_declared_roots_and_absent_metadata() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    assert!(project_write_paths(root.path())?.is_empty(), "no .gobby");
+    fs::create_dir(root.path().join(".gobby"))?;
+    assert!(
+        project_write_paths(root.path())?.is_empty(),
+        "no project.json"
+    );
+    fs::write(
+        root.path().join(".gobby/project.json"),
+        r#"{"sandbox":{"extra_write_paths":["build"]}}"#,
+    )?;
+    assert_eq!(
+        project_write_paths(root.path())?,
+        [granted(&root.path().join("build"))]
+    );
+    Ok(())
+}
+
 fn inputs_with_build_root(gobby_home: &Path, build_root: &Path, workspace: &Path) -> PolicyInputs {
     PolicyInputs {
         provider: "claude".into(),

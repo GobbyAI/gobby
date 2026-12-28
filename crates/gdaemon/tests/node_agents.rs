@@ -51,7 +51,7 @@ use std::{
 };
 use workspace_fixtures::{
     FIXTURE_HOME, FIXTURE_HOOKS_DIR, PROJECT_ID, clone_of, fake_uv, git, golden_path,
-    is_git_ignored, source_repo,
+    is_git_ignored, pending_recovery, source_repo,
 };
 
 #[tokio::test]
@@ -964,6 +964,76 @@ async fn workspace_repair_per_provider() -> Result<()> {
                     assert!(!workspace.join(dir).exists(), "{provider}: no {dir}");
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Repair reads the source's project metadata under its guard, before it writes anything.
+#[tokio::test]
+async fn workspace_repair_refuses_unreadable_project_metadata() -> Result<()> {
+    for refusal in ["PendingRecovery", "LockDeadline", "Malformed", "NotObject"] {
+        let root = tempfile::tempdir()?;
+        let source = source_repo(root.path())?;
+        fs::create_dir_all(source.join(".claude"))?;
+        fs::write(source.join(".claude/settings.json"), "{}\n")?;
+        let project = source.join(".gobby/project.json");
+        let mut held = None;
+        match refusal {
+            "PendingRecovery" => pending_recovery(&source)?,
+            "LockDeadline" => {
+                held = Some(
+                    gobby_core::project_metadata::lock(&source, Duration::ZERO)
+                        .expect("the test takes the free lock"),
+                );
+            }
+            "Malformed" => fs::write(&project, "{")?,
+            _ => fs::write(&project, "[]")?,
+        }
+        let home = canonical_home(root.path())?;
+        let claude_json = root.path().join("claude.json");
+        let hooks_dir = home.join("hooks");
+        let env = repair_env(&home, &hooks_dir, &claude_json);
+        let workspace = clone_of(&source, &home.join("workspace"))?;
+
+        let outcome = repair::repair(&source, &workspace, "claude", &env).await;
+        drop(held);
+
+        let error = outcome.expect_err(refusal);
+        assert!(format!("{error:#}").contains(refusal), "{error:#}");
+        for unwritten in [".gobby", ".claude", ".mcp.json"] {
+            assert!(
+                !workspace.join(unwritten).exists(),
+                "{refusal}: {unwritten} was written"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_repair_without_project_metadata_writes_no_marker() -> Result<()> {
+    for absent in [".gobby/project.json", ".gobby"] {
+        let root = tempfile::tempdir()?;
+        let source = source_repo(root.path())?;
+        fs::remove_file(source.join(".gobby/project.json"))?;
+        if absent == ".gobby" {
+            fs::remove_dir(source.join(".gobby"))?;
+        }
+        let home = canonical_home(root.path())?;
+        let claude_json = root.path().join("claude.json");
+        let hooks_dir = home.join("hooks");
+        let env = repair_env(&home, &hooks_dir, &claude_json);
+        let workspace = clone_of(&source, &home.join("workspace"))?;
+
+        repair::repair(&source, &workspace, "claude", &env).await?;
+
+        assert!(workspace.join(".mcp.json").is_file(), "{absent}");
+        for unwritten in [".gobby/project.json", ".gobby/isolation.json"] {
+            assert!(
+                !workspace.join(unwritten).exists(),
+                "{absent}: {unwritten} was written"
+            );
         }
     }
     Ok(())
