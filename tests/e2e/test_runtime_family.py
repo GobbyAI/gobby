@@ -476,7 +476,7 @@ def test_native_routes_survive_backend_kill(daemon_instance: DaemonInstance) -> 
 
 @pytest.mark.timeout(600)
 def test_route_flip_and_rollback_need_no_redeploy(daemon_instance: DaemonInstance) -> None:
-    """6.3.3: native, proxy and the cleared default differ only by a bootstrap edit and restart."""
+    """6.3.3: clearing the Proxy override restores Native on the same binary."""
     home = daemon_instance.gobby_home
     command = list(daemon_instance.command)
     outcomes: dict[str, httpx.Response] = {}
@@ -488,8 +488,7 @@ def test_route_flip_and_rollback_need_no_redeploy(daemon_instance: DaemonInstanc
             outcomes[str(backend)] = _with_backend_down(daemon_instance, handshake)
     assert outcomes["native"].status_code == 200, outcomes["native"].text
     assert _typed_backend_down(outcomes["proxy"]), outcomes["proxy"].text
-    # D37: with no entry the family runs its compiled default, Proxy, until the activation commit.
-    assert _typed_backend_down(outcomes["None"]), outcomes["None"].text
+    assert outcomes["None"].status_code == 200, outcomes["None"].text
 
 
 @pytest.mark.timeout(600)

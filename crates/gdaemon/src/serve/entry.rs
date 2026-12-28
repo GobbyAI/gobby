@@ -182,20 +182,48 @@ mod tests {
     use std::collections::BTreeMap;
 
     use gobby_core::bootstrap::RouteBackend;
+    use gobby_core::route_family::RouteFamily;
     use gobby_ingress::family::HOOKS_FAMILY;
+    use gobby_runtime::RuntimeFamily;
 
     use super::PRODUCTION_NATIVE_TOOLS;
     use crate::front_door::registry::{FAMILIES, activation_plan};
 
     #[test]
-    fn production_selects_only_the_verified_tasks_mcp_reads() {
-        let task_tools: Vec<_> = PRODUCTION_NATIVE_TOOLS
+    fn production_selects_all_reviewed_task_reads() {
+        let profile: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/contracts/fixtures/b0_read/activation.json"
+        ))
+        .expect("parse the reviewed Tasks read profile");
+        let reads = profile["mcp"].as_array().expect("MCP read profiles");
+        assert_eq!(reads.len(), 15);
+        let missing: Vec<_> = reads
             .iter()
-            .filter(|key| key.server == "gobby-tasks")
-            .map(|key| key.tool.as_str())
+            .map(|row| row.as_str().expect("MCP parity key"))
+            .filter(|row| {
+                let (server, tool) = row
+                    .strip_prefix("MCP ")
+                    .and_then(|key| key.split_once(':'))
+                    .expect("MCP parity key has a server and tool");
+                !PRODUCTION_NATIVE_TOOLS
+                    .iter()
+                    .any(|key| key.server == server && key.tool == tool)
+            })
             .collect();
-        assert_eq!(task_tools, ["get_task", "list_tasks"]);
-        assert!(FAMILIES.iter().all(|family| family.name() != "tasks"));
+        assert!(
+            missing.is_empty(),
+            "missing native Tasks reads: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_family_compiles_native_by_default() {
+        let home = tempfile::tempdir().expect("isolated runtime home");
+        let family = RuntimeFamily::without_service(home.path().to_owned());
+        assert_eq!(
+            RouteFamily::<()>::default_backend(&family),
+            RouteBackend::Native
+        );
     }
 
     /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
