@@ -353,12 +353,9 @@ fn active_call_after_loss(fx: &Fixture, loss: Loss) -> Result<PipelineExecution,
         waiter,
         ..
     } = compose(fx, Loader::new(vec![definition]), None);
-    let pending = fx.run(async {
-        let run = Arc::clone(&control);
-        let pending = tokio::spawn(async move { run.run_foreground(call("fixture-held")).await });
-        shared.hold_started.notified().await;
-        pending
-    });
+    let run = Arc::clone(&control);
+    let pending = fx.spawn(async move { run.run_foreground(call("fixture-held")).await });
+    fx.run(shared.hold_started.notified());
     let before = held_rows(fx);
     assert!(control.is_active(before.0), "{loss:?}");
     match loss {
@@ -449,15 +446,12 @@ fn one_controller_routes_start_resume_approve_and_cancel_in_both_projects() {
             panic!("project {project} must reach the approval gate, got {paused:?}");
         };
         let id = approval.execution_id;
-        let pending = fx.run(async {
-            let run = Arc::clone(&control);
-            let pending = tokio::spawn(async move {
-                run.approve(&approval.token, None, LauncherScope::unbound())
-                    .await
-            });
-            shared.hold_started.notified().await;
-            pending
+        let run = Arc::clone(&control);
+        let pending = fx.spawn(async move {
+            run.approve(&approval.token, None, LauncherScope::unbound())
+                .await
         });
+        fx.run(shared.hold_started.notified());
         assert!(control.is_active(id), "project {project}");
         let resume = fx
             .run(control.resume(ResumeRequest {
