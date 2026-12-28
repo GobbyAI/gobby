@@ -600,8 +600,7 @@ fn native_memory_backup_first_call_after_restart_honors_disabled_setting() {
 
 type BackupOutcome = (u16, Option<bool>, Option<bool>, bool, bool);
 
-const DISABLED_BACKUP_OUTCOMES: [BackupOutcome; 2] =
-    [(200, Some(true), Some(false), true, false); 2];
+const DISABLED_BACKUP_OUTCOMES: [BackupOutcome; 2] = [(200, Some(false), None, true, false); 2];
 
 fn disabled_backup_outcomes(restart: bool) -> [BackupOutcome; 2] {
     let mut daemon = memory_backup_configurable_serve();
@@ -642,7 +641,7 @@ fn disabled_backup_outcomes(restart: bool) -> [BackupOutcome; 2] {
             status,
             body["success"].as_bool(),
             body["result"]["success"].as_bool(),
-            body["result"]["error"].as_str() == Some("Memory backup manager not available"),
+            body["error"].as_str() == Some("Memory backup manager not available"),
             ran_in_python(&daemon, RECORDS, name),
         )
     });
@@ -828,7 +827,7 @@ fn native_memory_restore_refuses_foreign_owners_and_ids_atomically() {
         let ids = [valid, rejected];
         let before = memory_snapshot(&daemon, &ids);
         let (status, body) = tool(&daemon, RECORDS, "restore_memories", json!({}));
-        let reason = body["result"]["error"]
+        let reason = body["error"]
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -845,7 +844,7 @@ fn native_memory_restore_refuses_foreign_owners_and_ids_atomically() {
     for (label, status, wrapper_success, success, project_reason, unchanged) in outcomes {
         assert_eq!(
             (status, wrapper_success, success, project_reason, unchanged),
-            (200, Some(true), Some(false), true, true),
+            (200, Some(false), None, true, true),
             "{label}"
         );
     }
@@ -927,7 +926,7 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
             status,
             body["success"].as_bool(),
             body["result"]["success"].as_bool(),
-            body["result"]["error"]
+            body["error"]
                 .as_str()
                 .is_some_and(|reason| reason.to_ascii_lowercase().contains("project")),
             memory_snapshot(&daemon, &ids) == before,
@@ -955,7 +954,7 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
         let ids = [valid, rejected];
         let before = memory_snapshot(&daemon, &ids);
         let (status, body) = restore();
-        let reason = body["result"]["error"]
+        let reason = body["error"]
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -973,14 +972,14 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
     {
         assert_eq!(
             (status, wrapper_success, success, project_reason, unchanged),
-            (200, Some(true), Some(false), true, true),
+            (200, Some(false), None, true, true),
             "foreign ID with an existing row: {existing}"
         );
     }
     for (label, status, wrapper_success, success, operator_reason, unchanged) in outcomes {
         assert_eq!(
             (status, wrapper_success, success, operator_reason, unchanged),
-            (200, Some(true), Some(false), true, true),
+            (200, Some(false), None, true, true),
             "{label}"
         );
     }
