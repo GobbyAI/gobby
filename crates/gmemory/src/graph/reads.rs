@@ -487,14 +487,9 @@ pub(crate) async fn search_in(
     .await;
     match result {
         Ok(results) => json!({"success": true, "results": results}),
-        // An unreachable graph store keeps its existing empty answer.
-        Err(ReadError::Unreachable(cause)) => {
-            tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
-            json!({"success": true, "results": []})
-        }
         Err(cause) => {
             tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
-            json!({"success": false, "error": "Knowledge graph search failed"})
+            json!({"success": true, "results": []})
         }
     }
 }

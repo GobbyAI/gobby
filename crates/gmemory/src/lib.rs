@@ -461,6 +461,36 @@ impl MemoryFamily {
         self.gate.get_or_init(Arc::default)
     }
 
+    /// Serve related memories and graph search through the admitted memory family.
+    pub async fn dispatch_mem2_read(
+        &self,
+        tool: &str,
+        context: &ToolContext,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let store = self.record_store().ok_or_else(|| ToolError::Failed {
+            code: gobby_core::domain_error::DomainErrorClass::Unavailable
+                .as_str()
+                .into(),
+            message: "Memory tools are not active".into(),
+        })?;
+        // Related-memory reads with no project can span projects. Require the gateway's
+        // verified dispatch project before invoking either search.
+        if !context
+            .project_id
+            .as_deref()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        {
+            return Err(ToolError::Failed {
+                code: "PROJECT_REQUIRED".into(),
+                message: "Memory reads require a verified project".into(),
+            });
+        }
+        mcp::mem2_tools::Mem2Tools::new(store.family_context().clone())
+            .invoke(tool, context, arguments)
+            .await
+    }
+
     fn record_store(&self) -> Option<&MemoryStore> {
         let admitted = match self.records {
             Records::Dormant => false,
