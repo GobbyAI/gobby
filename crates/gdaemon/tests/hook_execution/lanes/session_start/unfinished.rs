@@ -5,10 +5,13 @@
 
 use super::admission::{Cli, start, start_hub};
 use super::*;
+use crate::hook_execution::Logs;
 
 /// The live ids of the calls after the first.
 const SECOND: &str = "33333333-4444-4555-8666-777777777702";
 const THIRD: &str = "33333333-4444-4555-8666-777777777703";
+/// The fixed reason of the one error for a start that gets no further try.
+const GIVEN_UP: &str = "session start did not finish on its repeat";
 
 /// A door over the bound pass `passes` and the hub's own receipt store.
 fn opened(door: &Door, passes: &Arc<Passes>) -> HookExecution {
@@ -68,21 +71,41 @@ fn stored_starts(hub: &Hub) -> Result<i64> {
     Ok(row.get(0))
 }
 
-/// RED: a start that runs out of time again stays owed to the hook after that.
+/// RED: a start gets one repeat. When that runs out of time too, one error names the session, and
+/// later hooks run their own pass alone.
 #[test]
-fn a_start_out_of_time_again_stays_owed() -> Result<()> {
+fn a_start_out_of_time_twice_is_given_up() -> Result<()> {
     let door = fresh_door()?;
     left_unfinished(&door, call(&door.hub, LIVE))?;
+    let session = registered(&door.hub)?;
+
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let repeat =
+        tracing::subscriber::with_default(subscriber, || expiring(&door, call(&door.hub, SECOND)))?;
     assert_eq!(
-        expiring(&door, call(&door.hub, SECOND))?,
+        repeat,
         [HookEventType::SessionStart],
-        "the second try runs the start and no tool pass"
+        "the repeat runs the start and no tool pass"
     );
+    let lines = logs.lines();
+    let given_up = lines
+        .iter()
+        .filter(|line| line.contains("ERROR") && line.contains(GIVEN_UP) && line.contains(&session))
+        .count();
+    assert_eq!(given_up, 1, "{lines:?}");
+
     assert_eq!(
         passes_of(&door, &call(&door.hub, THIRD))?,
-        [HookEventType::SessionStart, HookEventType::BeforeTool]
+        [HookEventType::BeforeTool],
+        "a start gets no third try"
     );
-    assert_eq!(stored_starts(&door.hub)?, 1);
+    assert_eq!(stored_starts(&door.hub)?, 0);
     Ok(())
 }
 
