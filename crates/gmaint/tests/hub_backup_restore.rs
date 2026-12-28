@@ -189,7 +189,7 @@ mod replay {
 
     use gobby_core::child::{CancelSignal, ProviderEnvironment};
     use gobby_core::pid_file::{Role, claim_pid_file};
-    use gobby_maintenance::hub_backup::integrity::digest_reader;
+    use gobby_maintenance::hub_backup::integrity::file_digest;
     use gobby_maintenance::hub_backup::restore::{RestoreDatabase, RestoreRequest, restore};
     use gobby_maintenance::postgres_backup::{Database, Inspection, PostgresBackup};
     use uuid::Uuid;
@@ -333,9 +333,9 @@ esac
             .iter_mut()
             .find(|record| record.path == "postgres/globals.sql")
             .ok_or("fixture globals artifact is missing")?;
-        let invalid = [0xff];
-        fs::write(fixture.backup.join(&record.path), invalid)?;
-        (record.sha256, record.size_bytes) = digest_reader(invalid.as_slice())?;
+        let globals_path = fixture.backup.join(&record.path);
+        fs::write(&globals_path, [0xff])?;
+        (record.sha256, record.size_bytes) = file_digest(&globals_path)?;
         fixture.write_manifest()?;
         let written = load_manifest(&fixture.backup.join(MANIFEST_NAME))?;
         gobby_maintenance::hub_backup::integrity::verify_artifacts(
