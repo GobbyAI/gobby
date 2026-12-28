@@ -152,16 +152,18 @@ impl World {
             )
             .await?;
         let home = tempfile::tempdir()?;
+        // Stdio launch rejects symlinked ancestors, including aliases in the system temp path.
+        let home_path = home.path().canonicalize()?;
         let config = PoolConfig {
             connect_retry_delays: Vec::new(),
             watchdog_host: GDAEMON.into(),
-            server_log: home.path().join("servers.log"),
+            server_log: home_path.join("servers.log"),
             ..PoolConfig::default()
         };
         let policy = Arc::new(FixturePolicy::default());
         let backend = Arc::new(ExternalBackend::new(
             db.clone(),
-            home.path(),
+            &home_path,
             config,
             policy.clone(),
         ));
