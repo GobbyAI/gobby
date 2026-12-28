@@ -172,13 +172,20 @@ impl Fixture {
         Ok(child)
     }
 
-    async fn seed_claim_owners(&self) -> Result<()> {
+    async fn seed_machine(&self) -> Result<()> {
         self.pool.get().await?.batch_execute(
             "INSERT INTO users (id, email, name, password_hash) VALUES
                  ('d0274470-0000-4000-8000-000000000002', 'pipeline-maintenance@example.test', 'Fixture', 'fixture');
              INSERT INTO machines (id, hostname, owner_user_id) VALUES
-                 ('d0274470-0000-4000-8000-000000000003', 'pipeline-maintenance-test', 'd0274470-0000-4000-8000-000000000002');
-             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES
+                 ('d0274470-0000-4000-8000-000000000003', 'pipeline-maintenance-test', 'd0274470-0000-4000-8000-000000000002');",
+        ).await?;
+        Ok(())
+    }
+
+    async fn seed_claim_owners(&self) -> Result<()> {
+        self.seed_machine().await?;
+        self.pool.get().await?.batch_execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES
                  ('d0274470-0000-4000-8000-000000000004', 'live', 'd0274470-0000-4000-8000-000000000003', 'codex', 'd0274470-0000-4000-8000-000000000001', 'active'),
                  ('d0274470-0000-4000-8000-000000000005', 'stopped', 'd0274470-0000-4000-8000-000000000003', 'codex', 'd0274470-0000-4000-8000-000000000001', 'stopped');
              INSERT INTO tasks (id, project_id, title, seq_num, path_cache, claimed_by_session_id) VALUES
@@ -343,6 +350,7 @@ async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row()
 #[tokio::test]
 async fn restart_closes_the_child_after_a_crash_between_expiry_and_close() -> Result<()> {
     let fixture = Fixture::open().await?;
+    fixture.seed_machine().await?;
     let execution = fixture.seed_expiry("crash-before-child-close", 61).await?;
     let child = fixture.seed_pipeline_child(execution).await?;
     let client = fixture.pool.get().await?;
@@ -363,6 +371,7 @@ async fn restart_closes_the_child_after_a_crash_between_expiry_and_close() -> Re
 #[tokio::test]
 async fn restart_closes_the_child_after_lease_loss_between_expiry_and_close() -> Result<()> {
     let fixture = Fixture::open().await?;
+    fixture.seed_machine().await?;
     let execution = fixture
         .seed_expiry("lose-lease-before-child-close", 61)
         .await?;
@@ -401,6 +410,7 @@ async fn restart_closes_the_child_after_lease_loss_between_expiry_and_close() ->
 #[tokio::test]
 async fn restart_retries_closing_an_expired_child_after_a_failed_close_write() -> Result<()> {
     let fixture = Fixture::open().await?;
+    fixture.seed_machine().await?;
     let execution = fixture.seed_expiry("failed-child-close", 61).await?;
     let child = fixture.seed_pipeline_child(execution).await?;
     let client = fixture.pool.get().await?;
