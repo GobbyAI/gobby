@@ -7,7 +7,7 @@ use gobby_agents::messaging::Mailbox;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::mcp::compat_client::CompatClient;
 use gobby_daemon::pipeline_host::{PipelineRuntime, PipelineToolHost, RuntimePorts};
-use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore, PipelineExecution};
+use gobby_pipelines::executions::{ExecutionStatus, PipelineExecution};
 use gobby_pipelines::executor::{
     BoxFuture, CommandRunner, ExecError, ExecOutcome, ExecRequest, PipelineLoader,
     PipelineSessions, PromptFailure, PromptRunner, RegisterSession, SessionRecord,
