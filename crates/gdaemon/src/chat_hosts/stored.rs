@@ -232,7 +232,7 @@ impl HostPorts for StoredPorts {
                     Ok(root.map(|cwd| (stored, cleared, cwd)))
                 })
                 .await
-                .map_err(|_| UNAVAILABLE)?
+                .map_err(|_: TransactionError| UNAVAILABLE)?
                 .ok_or(UNAVAILABLE)?;
             let workspace_generation =
                 u64::try_from(stored.workspace_generation).map_err(|_| UNAVAILABLE)?;

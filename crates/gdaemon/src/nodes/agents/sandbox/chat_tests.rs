@@ -86,7 +86,7 @@ fn fixture_ai() -> Result<Arc<AiState>> {
         document,
     };
     let snapshot = AiConfigSnapshot::from_active(active, "claude-srt-fixture")
-        .context("fixture configuration")?;
+        .map_err(|error| anyhow::anyhow!("fixture configuration: {error:?}"))?;
     let (_, config) = watch::channel(Some(Arc::new(snapshot)));
     Ok(AiState::with_serve_pool(
         config,
