@@ -1708,10 +1708,18 @@ fn run_rust_daemon() -> ! {
     } else {
         GatewayMount::Proxy
     };
-    let native_tools: Vec<ToolKey> = std::env::var(NATIVE_TOOLS_VARIABLE)
-        .unwrap_or_default()
+    let selection = std::env::var(NATIVE_TOOLS_VARIABLE).unwrap_or_default();
+    if selection == NATIVE_EXTERNAL_FIXTURE {
+        assert_eq!(mount, GatewayMount::Native);
+        gobby_daemon::serve::run_form_with_native_external_mcp(StartForm::Worker, |_| {
+            FixtureProbes
+        })
+        .expect("serve the isolated Rust runner with native external MCP");
+        std::process::exit(0);
+    }
+    let native_tools: Vec<ToolKey> = selection
         .split(',')
-        .filter(|key| !key.is_empty() && *key != NATIVE_EXTERNAL_FIXTURE)
+        .filter(|key| !key.is_empty())
         .map(|key| {
             let (server, tool) = key.split_once(':').expect("a server:tool key");
             ToolKey::new(server, tool)

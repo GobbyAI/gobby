@@ -51,6 +51,7 @@ use std::{
 // The native owner can be enabled once every bundled kind, including skills, is ready.
 const NATIVE_BUNDLED_CONTENT: bool = false;
 const NATIVE_LANDED_IMPORT: bool = false;
+const NATIVE_EXTERNAL_MCP: bool = false;
 
 #[derive(Clone, Copy)]
 pub(super) struct TemplateFixture {
@@ -97,6 +98,7 @@ pub(super) fn raise_nofile_limit(
 pub(super) enum ServeFixture {
     #[cfg(unix)]
     PublishTemplates(TemplateFixture),
+    NativeExternalMcp,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -439,6 +441,18 @@ where
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
             )
             .with_queue_capacity(supervisor.queue_capacity());
+        if runner == RunnerMode::Rust
+            && mount == GatewayMount::Native
+            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp)))
+        {
+            let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
+            extensions.insert(mcp::external::ExternalBackend::new(
+                Arc::clone(&pool),
+                home,
+                crate::mcp_client::PoolConfig::default(),
+                Arc::clone(policy),
+            ));
+        }
         let table = backend_table(&registry, native_tools, policy)?;
         let tools = NativeTools::new(
             registry,

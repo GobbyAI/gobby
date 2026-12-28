@@ -141,6 +141,25 @@ where
     run_adopting(form, runner, mount, native_tools, probes, None, None)
 }
 
+/// Serve with native external MCP ownership for an isolated harness. The daemon CLI cannot select
+/// this entry point.
+#[cfg(any(unix, windows))]
+pub fn run_form_with_native_external_mcp<P, F>(form: StartForm, probes: F) -> Result<ServeExit>
+where
+    P: ReadinessProbes + Send + Sync + 'static,
+    F: FnOnce(Arc<gobby_core::postgres_pool::Pool>) -> P,
+{
+    run_adopting(
+        form,
+        RunnerMode::Rust,
+        GatewayMount::Native,
+        &[],
+        probes,
+        None,
+        Some(start::ServeFixture::NativeExternalMcp),
+    )
+}
+
 /// Publishes a decided refusal on `supervisor` before any listener serves, and hands an
 /// admitted start's families on.
 #[cfg(any(unix, windows))]
