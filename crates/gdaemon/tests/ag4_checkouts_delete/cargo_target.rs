@@ -170,7 +170,7 @@ async fn expired_worktree_cleanup_keeps_a_row_without_a_landing_branch() -> Resu
 async fn expired_worktree_cleanup_keeps_a_row_with_a_missing_landing_branch() -> Result<()> {
     assert_eq!(
         check_unavailable_landing_branch(Some("missing-landing")).await?,
-        "Landing branch unavailable"
+        "checkout_unresolved"
     );
     Ok(())
 }
