@@ -769,6 +769,7 @@ async fn cleanup_preserves_a_foreign_temporary_ref_recreated_at_the_same_oid() -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_clone_delete_cannot_change_a_checkout_owned_by_merge() -> Result<()> {
     let fixture = Arc::new(Fixture::open(Base::Unchanged).await?);
+    let _lease_owner = crate::ag4_checkouts_fence::arm(&fixture._database, &fixture.pool).await?;
     commit_file(&fixture.clone, "from-clone.txt", "local clone tip\n")?;
     let before = fixture.git_state()?;
     let rows = fixture.rows().await?;
