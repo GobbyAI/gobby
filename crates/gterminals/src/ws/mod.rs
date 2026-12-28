@@ -26,12 +26,14 @@ mod host;
 mod input;
 mod inventory;
 mod lifecycle;
+mod owner;
 mod relay;
 mod sizing;
 
 pub use attach::require_machine_owned;
 pub use host::HostAttach;
 pub use lifecycle::TerminalWs;
+pub use owner::owner_write;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -82,6 +84,12 @@ pub struct TerminalLease {
 impl TerminalLease {
     /// Build the lease on the active Tokio runtime.
     pub fn new(effects: Arc<dyn TerminalEffects>) -> Arc<Self> {
+        Self::build(effects, None)
+    }
+
+    /// A lease over the registry its write route also locks and reads.
+    pub fn over_registry(effects: Arc<dyn TerminalEffects>, _registry: Arc<Registry>) -> Arc<Self> {
+        // Not implemented yet.
         Self::build(effects, None)
     }
 

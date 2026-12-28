@@ -21,6 +21,7 @@ use gobby_terminals::frames::{
     ThemeDeclaration,
 };
 use gobby_terminals::inventory::InventoryQuery;
+use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::{self, State, Terminal};
 use gobby_terminals::turn_observer::{OperatorWriteOutcome, TerminalTurnObserver};
 use gobby_terminals::write::{BoxFuture, Kind};
@@ -1210,4 +1211,13 @@ async fn terminal_turn_observer_receives_one_write_then_ordered_relay_frames() {
             Some(TurnEvent::Frame(TERMINAL, id_uuid, frame.into()))
         );
     }
+}
+
+#[tokio::test]
+async fn a_lease_over_a_registry_shares_its_locks_and_viewers() {
+    let (effects, _) = Effects::new([], 0);
+    let (registry, _events) = Registry::new(16);
+    let registry = Arc::new(registry);
+    let lease = TerminalLease::over_registry(Arc::new(effects), Arc::clone(&registry));
+    assert!(Arc::ptr_eq(lease.registry(), &registry));
 }

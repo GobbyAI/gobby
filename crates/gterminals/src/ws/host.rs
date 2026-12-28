@@ -268,6 +268,18 @@ impl HostAttach {
             .collect()
     }
 
+    /// Resize the terminal on the host incarnation its row names.
+    #[cfg(unix)]
+    pub async fn resize(
+        &self,
+        _terminal: &Terminal,
+        _rows: u16,
+        _cols: u16,
+    ) -> Result<(), EffectUnavailable> {
+        // Not implemented yet.
+        Ok(())
+    }
+
     /// The terminal's scrollback with its escape sequences. A terminal that is already
     /// gone has none.
     #[cfg(unix)]
@@ -343,6 +355,15 @@ impl HostAttach {
         _terminal: &Terminal,
         _lines: usize,
     ) -> Result<Snapshot, EffectUnavailable> {
+        Err(EffectUnavailable)
+    }
+
+    pub async fn resize(
+        &self,
+        _terminal: &Terminal,
+        _rows: u16,
+        _cols: u16,
+    ) -> Result<(), EffectUnavailable> {
         Err(EffectUnavailable)
     }
 }

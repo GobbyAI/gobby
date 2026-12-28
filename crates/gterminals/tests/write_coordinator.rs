@@ -6,11 +6,13 @@ use chrono::{DateTime, Utc};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_terminals::leases::{self, Registry, Viewer};
 use gobby_terminals::repository::{self, Backend, Ownership, State, Terminal};
+use gobby_terminals::turn_observer::OperatorWriteOutcome;
 use gobby_terminals::write::{
     BatchOp, BatchResult, BatchRuntime, BatchTarget, BoxFuture, Coordinator, Delivery, Kind,
     LeaseClaim, Origin, Outcome, Refusal, Runtime, Runtimes, SequenceRequest, SequenceStep, Stage,
     Step, WakeRequest, WakeStep, WriteFailure, WriteRequest,
 };
+use gobby_terminals::ws::{OperatorWrite, owner_write};
 use serde_json::json;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -1282,5 +1284,58 @@ async fn a_held_write_refuses_a_guard_that_does_not_cover_its_terminal() -> anyh
         );
     }
     assert!(native.calls().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_write_reports_refused_only_when_no_byte_was_typed() -> anyhow::Result<()> {
+    let hub = Hub::new().await?;
+    let id = hub.insert(Backend::Native).await?;
+    let row = hub.get(id).await?;
+    let (leases, _events) = Registry::new(16);
+    let leases = Arc::new(leases);
+    let native = FakeRuntime::new();
+    let claim = pane_claim(&leases, id).await?;
+    let gone = LeaseClaim {
+        attachment_id: Uuid::new_v4(),
+        ..claim
+    };
+    let refused = |reason: &str| OperatorWriteOutcome::Refused {
+        reason: reason.into(),
+    };
+    let unknown = OperatorWriteOutcome::Indeterminate {
+        reason: "indeterminate_backend".into(),
+    };
+    let delivered = || Ok(Delivery::Delivered);
+    let partial = Err(failure(Stage::Partial, "gone"));
+    let busy = Err(failure(Stage::None, "busy"));
+    let cases = [
+        (true, claim, delivered(), OperatorWriteOutcome::Delivered, 1),
+        (true, claim, Ok(uncertain("late")), unknown.clone(), 1),
+        (true, claim, partial, unknown, 1),
+        (true, claim, busy, refused("backend_refused"), 1),
+        (true, gone, delivered(), refused("lease_lost"), 0),
+        (false, claim, delivered(), refused("runtime_unavailable"), 0),
+    ];
+    for (hosted, lease, answer, expected, writes) in cases {
+        native.script.lock().unwrap().clear();
+        native.script([answer]);
+        let before = native.calls().len();
+        let runtimes = match hosted {
+            true => runtimes(&native),
+            false => Runtimes { native: None },
+        };
+        let coordinator = Coordinator::new(hub.pool.clone(), Arc::clone(&leases), runtimes);
+        let write = OperatorWrite {
+            lease,
+            action_key: "ws:fixture:1".into(),
+            kind: Kind::Input,
+            payload: "typed".into(),
+        };
+        let held = leases.lock(id).await;
+        let outcome = owner_write(&coordinator, &held, &row, &write).await;
+        assert_eq!(outcome, expected);
+        assert_eq!(native.calls().len() - before, writes, "{expected:?}");
+    }
     Ok(())
 }
