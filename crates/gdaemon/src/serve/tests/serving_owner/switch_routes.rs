@@ -25,7 +25,9 @@ use gobby_core::{
     mcp::ToolRegistry,
     postgres_pool::Pool,
 };
-use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
+use gobby_runtime::{
+    active_credentials::ActiveCredentials, config::active_state, secrets::SecretStore,
+};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::{
@@ -431,6 +433,14 @@ async fn persisted_switch_value(pool: &Pool, key: &str) -> Value {
     serde_json::from_str(&value).unwrap()
 }
 
+async fn publish_fixture_revision(pool: &Pool, token: &str) -> i64 {
+    pool.get().await.unwrap().query_one(
+        "UPDATE config_active_state SET revision = (SELECT revision FROM config_state WHERE id IS TRUE)
+         WHERE deployment_token = $1 RETURNING revision",
+        &[&token],
+    ).await.expect("publish the isolated configuration revision").get(0)
+}
+
 #[test]
 fn native_switch_resumes_a_held_run_through_the_front_door() {
     with_hub(async |pool, _| {
@@ -558,12 +568,7 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             transaction.commit().await.unwrap();
         }
 
-        // Represent the normal configuration publisher catching up to the persisted journal revision.
-        pool.get().await.unwrap().execute(
-            "UPDATE config_active_state SET revision = (SELECT revision FROM config_state WHERE id IS TRUE)
-             WHERE deployment_token = $1",
-            &[&token],
-        ).await.unwrap();
+        let restart_revision = active_state(&pool, &token).await.unwrap().unwrap().revision;
         let door =
             switch_door(production_context(Arc::clone(&pool), home.path(), &switch_routes()).await);
         let (status, idle) = switch_request(&door, Method::GET, "status", None).await;
@@ -587,6 +592,9 @@ fn native_switch_resumes_a_held_run_through_the_front_door() {
             fixture.data.lock().unwrap().aliases.is_empty(),
             "held build must not flip aliases"
         );
+        // The service's in-process epoch stays at restart_revision. Journal-only
+        // publication must let the switch continue with the same store inputs.
+        assert!(publish_fixture_revision(&pool, &token).await > restart_revision);
         fixture.release_tool_upsert.notify_one();
 
         let completed = timeout(WATCHDOG, async {

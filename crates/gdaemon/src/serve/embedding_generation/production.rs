@@ -215,10 +215,16 @@ impl ServingSource for JointServingSource {
 }
 
 pub(super) fn config_values(epoch: &ConfigEpoch) -> DaemonServedConfig {
+    active_config_values(epoch.revision, &epoch.active_values)
+}
+
+pub(super) fn active_config_values(
+    revision: i64,
+    values: &serde_json::Map<String, Value>,
+) -> DaemonServedConfig {
     DaemonServedConfig::new(
-        epoch.revision,
-        epoch
-            .active_values
+        revision,
+        values
             .iter()
             .filter_map(|(key, value)| match value {
                 Value::Null => None,

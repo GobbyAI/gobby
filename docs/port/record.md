@@ -11745,4 +11745,5 @@ Native related-memory lookup requires the resolved dispatch project to match the
 ### #27523 Native embedding switch production inputs
 
 - The production switch uses the native memory and tool rebuild seams when `ai-embedding-switch` is configured as `Native`.
+- Both implementations skip graph vectors when the active FalkorDB password is empty or absent.
 - On a restart in `Building`, Rust keeps the journal's replay watermark for retained staging collections. Python takes a fresh watermark on every entry to `Building`. Keeping the older bound lets Rust replay deletions that occurred while the switch was down and remove staged points whose source rows are already gone. Pruning `embedding_projection_changes` must retain every change after the oldest open `Building` watermark.

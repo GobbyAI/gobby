@@ -7,9 +7,11 @@ use gobby_core::{
         CollectionNameResolver, CollectionRebuildSeam, EmbeddingGenerationSnapshot,
         EmbeddingGenerationState, ProjectionSourceKind, SwitchJournal, SwitchPhase,
     },
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
+    project_fence::ProjectWriteFence,
 };
 use gobby_runtime::{embedding_switch::EmbeddingSwitchJournal, secrets::SecretStore};
+use tokio::time::Instant;
 
 use super::{
     StageOutcome,
@@ -182,13 +184,39 @@ impl NativeSwitchRunner {
         phase: SwitchPhase,
         operation: impl FnOnce(&QdrantConfig) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
-        if let Some(check) = &self.store_write_check {
-            check(phase).await?;
-        }
         let config = self.qdrant.clone();
-        tokio::task::spawn_blocking(move || operation(&config))
-            .await
-            .map_err(message)?
+        let work = async move {
+            tokio::task::spawn_blocking(move || operation(&config))
+                .await
+                .map_err(message)?
+        };
+        let Some(check) = self.store_write_check.clone() else {
+            return work.await;
+        };
+        let pool = Arc::clone(&self.pool);
+        tokio::spawn(FenceCapture::carry(async move {
+            ProjectWriteFence::new(Arc::clone(&pool))
+                .writer_on_session(None, async |session| {
+                    pool.fenced_transaction_on_until(
+                        session,
+                        Instant::now() + pool.acquire_timeout(),
+                        async |_| {
+                            let result = async {
+                                check(phase).await?;
+                                work.await
+                            }
+                            .await;
+                            Ok::<_, TransactionError>(result)
+                        },
+                    )
+                    .await
+                    .map_err(message)?
+                })
+                .await
+                .map_err(message)?
+        }))
+        .await
+        .map_err(message)?
     }
 }
 

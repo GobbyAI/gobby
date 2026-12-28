@@ -7,11 +7,12 @@ use gobby_core::{
     config::{EmbeddingConfig, FalkorConfig, QdrantConfig},
     embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error, SwitchPhase},
     loopback::dial_localhost_as_loopback,
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
     project_fence::{ProjectFenceError, ProjectWriteFence},
     qdrant::{self, UpsertRequest},
 };
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -68,9 +69,9 @@ impl MemoryCollectionRebuild {
         self
     }
 
-    /// Run the switch owner's check inside the project fence before graph mutations.
+    /// Keep deployment authority through switch writes and run this phase check for graph mutations.
     #[must_use]
-    pub fn with_graph_write_check<F>(
+    pub fn with_switch_write_check<F>(
         mut self,
         check: impl Fn(SwitchPhase) -> F + Send + Sync + 'static,
     ) -> Self
@@ -262,21 +263,39 @@ impl MemoryCollectionRebuild {
         project: Option<Uuid>,
         operation: impl Future<Output = Result> + Send + 'static,
     ) -> Result {
-        let fence = ProjectWriteFence::new(Arc::clone(&self.pool));
-        // Keep the fence attached to blocking I/O even if the caller cancels its await.
-        tokio::spawn(async move {
-            match project {
-                Some(project) => match fence.writer(project, operation).await {
-                    Ok(result) => result,
-                    Err(ProjectFenceError::Busy | ProjectFenceError::MissingProject(_)) => Ok(()),
-                    Err(_) => Err(Error::Unavailable),
-                },
-                None => fence
-                    .global_writer(operation)
+        let pool = Arc::clone(&self.pool);
+        let deployment_fenced = self.graph_write_check.is_some();
+        // A cancelled caller must leave both fences attached until the bounded I/O returns.
+        tokio::spawn(FenceCapture::carry(async move {
+            let fence = ProjectWriteFence::new(Arc::clone(&pool));
+            let result = if deployment_fenced {
+                fence
+                    .writer_on_session(project, async |session| {
+                        pool.fenced_transaction_on_until(
+                            session,
+                            Instant::now() + pool.acquire_timeout(),
+                            async |_| Ok::<_, TransactionError>(operation.await),
+                        )
+                        .await
+                        .map_err(|_| Error::StaleRetarget)?
+                    })
                     .await
-                    .map_err(|_| Error::Unavailable)?,
+            } else {
+                match project {
+                    Some(project) => fence.writer(project, operation).await,
+                    None => fence.global_writer(operation).await,
+                }
+            };
+            match result {
+                Ok(result) => result,
+                Err(ProjectFenceError::Busy | ProjectFenceError::MissingProject(_))
+                    if project.is_some() =>
+                {
+                    Ok(())
+                }
+                Err(_) => Err(Error::Unavailable),
             }
-        })
+        }))
         .await
         .map_err(|_| Error::Unavailable)?
     }

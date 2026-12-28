@@ -7,13 +7,14 @@ use gobby_core::{
     config::{EmbeddingConfig, QdrantConfig},
     embedding_generation::{CollectionRebuildSeam, EmbeddingGenerationError as Error},
     loopback::dial_localhost_as_loopback,
-    postgres_pool::Pool,
+    postgres_pool::{FenceCapture, Pool, TransactionError},
     project::GLOBAL_PROJECT_ID,
     project_fence::{ProjectFenceError, ProjectWriteFence},
     qdrant::{self, DEFAULT_UPSERT_BATCH_SIZE, UpsertRequest},
     route_family::BoxFut,
 };
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
@@ -233,21 +234,36 @@ impl ToolCollectionRebuild {
         if let ToolWriteGuard::Switch(guard) = &self.guard {
             guard.require_target(collection)?;
         }
-        let fence = ProjectWriteFence::new(Arc::clone(&self.pool));
+        let pool = Arc::clone(&self.pool);
+        let deployment_fenced = matches!(&self.guard, ToolWriteGuard::Switch(_));
         let work = operation(self.guard.clone(), collection.to_owned());
-        // The dedicated project fence remains attached until blocking I/O returns, even
-        // if the serving lease is stopped. No serve-pool checkout crosses that I/O.
-        tokio::spawn(async move {
-            let result = match project {
-                Some(project) => fence.writer(project, work).await,
-                None => fence.global_writer(work).await,
+        // A cancelled caller must leave both fences attached until the bounded I/O returns.
+        tokio::spawn(FenceCapture::carry(async move {
+            let fence = ProjectWriteFence::new(Arc::clone(&pool));
+            let result = if deployment_fenced {
+                fence
+                    .writer_on_session(project, async |session| {
+                        pool.fenced_transaction_on_until(
+                            session,
+                            Instant::now() + pool.acquire_timeout(),
+                            async |_| Ok::<_, TransactionError>(work.await),
+                        )
+                        .await
+                        .map_err(|_| Error::StaleRetarget)?
+                    })
+                    .await
+            } else {
+                match project {
+                    Some(project) => fence.writer(project, work).await,
+                    None => fence.global_writer(work).await,
+                }
             };
             match result {
                 Ok(result) => result,
                 Err(ProjectFenceError::MissingProject(_)) => Ok(()),
                 Err(_) => Err(Error::Unavailable),
             }
-        })
+        }))
         .await
         .map_err(|_| Error::Unavailable)?
     }

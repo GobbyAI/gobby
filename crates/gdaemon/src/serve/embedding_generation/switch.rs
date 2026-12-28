@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gobby_ai::{
-    config::AiConfigSnapshot,
+    config::{AiConfigSnapshot, EmbeddingBinding},
     switch::{
         NativeSwitchRunner, SwitchRouteInputs,
         coordinator::{SwitchRun, SwitchRunInput, SwitchRunner},
@@ -14,16 +14,16 @@ use gobby_core::{
     embedding_generation::{
         CollectionNameResolver, ProjectionSourceKind, SwitchJournal, SwitchPhase,
     },
-    family::{ConfigEpochPublisher, Extensions, FamilyContext},
+    family::{Extensions, FamilyContext},
     grant::deployment_token,
     postgres_pool::{FenceCapture, Pool},
     qdrant,
 };
 use gobby_memory::rebuild_seam::MemoryCollectionRebuild;
-use gobby_runtime::active_credentials::ActiveCredentials;
+use gobby_runtime::{active_credentials::ActiveCredentials, config::ActiveState};
 use serde_json::Value;
 
-use super::{Error, production::config_values, tool_rebuild::ToolCollectionRebuild};
+use super::{Error, production::active_config_values, tool_rebuild::ToolCollectionRebuild};
 use crate::{
     mcp::{intercept::NativeTools, registry_hook::NativeToolsSlot},
     serve::ai::NativeSwitchHost,
@@ -59,8 +59,8 @@ pub(in crate::serve) fn install(context: &FamilyContext, extensions: &mut Extens
             host: Arc::clone(&host),
             catalog,
             stores: Arc::new(StoreSource {
-                config: context.config_publisher(),
                 credentials,
+                host: Arc::clone(&host),
                 token: token.clone(),
             }),
         }),
@@ -97,27 +97,13 @@ impl ServeSwitchRunner {
         fence
             .write_fence_for(&self.pool)
             .map_err(|_| Error::StaleRetarget)?;
-        let (stores, revision) = self.stores.capture().await?;
-        if let Some(binding) = &input.binding {
-            let snapshot = AiConfigSnapshot::capture(&self.pool, &self.stores.token)
-                .await
-                .map_err(|_| Error::Unavailable)?
-                .filter(|snapshot| snapshot.revision() == revision)
-                .ok_or(Error::StaleRetarget)?;
-            if snapshot
-                .embedding_binding(self.host.secrets.as_ref())
-                .await
-                .map_err(|_| Error::Unavailable)?
-                != *binding
-            {
-                return Err(Error::StaleRetarget);
-            }
-        }
+        let stores = self.stores.capture(input.binding.as_ref()).await?;
         let authority = Arc::new(RunAuthority {
             pool: Arc::clone(&self.pool),
             fence,
             names: CollectionNameResolver::for_run(&input.journal.run_id)?,
             initial: input.journal.clone(),
+            binding: input.binding.clone(),
             stores: stores.clone(),
             source: Arc::clone(&self.stores),
         });
@@ -142,7 +128,7 @@ impl ServeSwitchRunner {
             let writes = memory_writes.clone();
             async move { writes.check().await }
         })
-        .with_graph_write_check(move |phase| {
+        .with_switch_write_check(move |phase| {
             let authority = Arc::clone(&graph_authority);
             async move { authority.check_phase(phase).await }
         });
@@ -173,8 +159,8 @@ impl ServeSwitchRunner {
 }
 
 struct StoreSource {
-    config: Arc<ConfigEpochPublisher>,
     credentials: Arc<ActiveCredentials>,
+    host: Arc<NativeSwitchHost>,
     token: String,
 }
 
@@ -185,49 +171,64 @@ struct SwitchStores {
 }
 
 impl StoreSource {
-    async fn capture(&self) -> Result<(SwitchStores, i64), Error> {
-        let epoch = self.config.current();
-        let mut config = config_values(&epoch);
-        let mut qdrant = resolve_qdrant_config(&mut config).ok_or(Error::Unavailable)?;
-        let mut sealed = self
+    async fn capture(&self, binding: Option<&EmbeddingBinding>) -> Result<SwitchStores, Error> {
+        let (active, mut sealed) = self
             .credentials
-            .resolve(epoch.revision, &[QDRANT_KEY, FALKOR_PASSWORD])
+            .capture(&[QDRANT_KEY, FALKOR_PASSWORD])
             .await
             .map_err(|_| Error::Unavailable)?;
-        let mut key = |name: &str| {
-            let Some(value) = epoch
-                .active_values
-                .get(name)
-                .filter(|value| !value.is_null())
-            else {
-                return Ok(None);
-            };
-            let value = value.as_str().ok_or(Error::InvalidSnapshot)?;
-            if value.is_empty() {
-                return Ok(None);
+        let stores = resolve_stores(&active, &mut sealed)?;
+        if let Some(binding) = binding {
+            let snapshot = AiConfigSnapshot::from_active(active, &self.token)
+                .map_err(|_| Error::InvalidSnapshot)?;
+            if snapshot
+                .embedding_binding(self.host.secrets.as_ref())
+                .await
+                .map_err(|_| Error::Unavailable)?
+                != *binding
+            {
+                return Err(Error::StaleRetarget);
             }
-            sealed
-                .remove(name)
-                .flatten()
-                .filter(|key| !key.is_empty())
-                .map(Some)
-                .ok_or(Error::Unavailable)
-        };
-        qdrant.api_key = key(QDRANT_KEY)?;
-        let graph = key(FALKOR_PASSWORD)?
-            .map(|password| -> Result<_, Error> {
-                let mut graph = resolve_falkordb_config(&mut config).ok_or(Error::Unavailable)?;
-                graph.password = Some(password);
-                let name = epoch
-                    .active_values
-                    .get(GRAPH_NAME)
-                    .and_then(Value::as_str)
-                    .unwrap_or("gobby_kg");
-                Ok((graph, name.to_owned()))
-            })
-            .transpose()?;
-        Ok((SwitchStores { qdrant, graph }, epoch.revision))
+        }
+        Ok(stores)
     }
+}
+
+fn resolve_stores(
+    active: &ActiveState,
+    sealed: &mut std::collections::BTreeMap<String, Option<String>>,
+) -> Result<SwitchStores, Error> {
+    let values = &active.document.active_values;
+    let mut config = active_config_values(active.revision, values);
+    let mut qdrant = resolve_qdrant_config(&mut config).ok_or(Error::Unavailable)?;
+    let mut key = |name: &str| {
+        let Some(value) = values.get(name).filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let value = value.as_str().ok_or(Error::InvalidSnapshot)?;
+        if value.is_empty() {
+            return Ok(None);
+        }
+        sealed
+            .remove(name)
+            .flatten()
+            .filter(|key| !key.is_empty())
+            .map(Some)
+            .ok_or(Error::Unavailable)
+    };
+    qdrant.api_key = key(QDRANT_KEY)?;
+    let graph = key(FALKOR_PASSWORD)?
+        .map(|password| -> Result<_, Error> {
+            let mut graph = resolve_falkordb_config(&mut config).ok_or(Error::Unavailable)?;
+            graph.password = Some(password);
+            let name = values
+                .get(GRAPH_NAME)
+                .and_then(Value::as_str)
+                .unwrap_or("gobby_kg");
+            Ok((graph, name.to_owned()))
+        })
+        .transpose()?;
+    Ok(SwitchStores { qdrant, graph })
 }
 
 struct RunAuthority {
@@ -235,15 +236,13 @@ struct RunAuthority {
     fence: FenceCapture,
     names: CollectionNameResolver,
     initial: SwitchJournal,
+    binding: Option<EmbeddingBinding>,
     stores: SwitchStores,
     source: Arc<StoreSource>,
 }
 
 impl RunAuthority {
     async fn journal(&self) -> Result<SwitchJournal, Error> {
-        if self.source.capture().await?.0 != self.stores {
-            return Err(Error::StaleRetarget);
-        }
         let mut client = self.pool.get().await.map_err(|_| Error::Unavailable)?;
         let tx = client.transaction().await.map_err(|_| Error::Unavailable)?;
         let row = self
@@ -266,11 +265,20 @@ impl RunAuthority {
         let encoded: String = row.try_get(0).map_err(|_| Error::InvalidSnapshot)?;
         let journal: SwitchJournal =
             serde_json::from_str(&encoded).map_err(|_| Error::InvalidSnapshot)?;
+        drop(tx);
+        drop(client);
+        let binding = match journal.phase {
+            SwitchPhase::Staging | SwitchPhase::Building | SwitchPhase::Flipping => {
+                self.binding.as_ref()
+            }
+            SwitchPhase::Active | SwitchPhase::Gc | SwitchPhase::Aborted => None,
+        };
         if journal.run_id != self.initial.run_id
             || journal.target_dim != self.initial.target_dim
             || journal.target_model != self.initial.target_model
             || journal.target_api_base != self.initial.target_api_base
             || journal.target_query_prefix != self.initial.target_query_prefix
+            || self.source.capture(binding).await? != self.stores
             || !self.fence.is_current_for(&self.pool)
         {
             return Err(Error::StaleRetarget);
