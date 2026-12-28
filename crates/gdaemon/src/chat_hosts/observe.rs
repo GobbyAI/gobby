@@ -50,6 +50,7 @@ pub trait ObserveTerminal: Send + Sync {
     fn release<'a>(
         &'a self,
         source: &'a SessionRow,
+        fence: &'a FenceCapture,
     ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>>;
 
     fn deliver<'a>(
@@ -69,10 +70,11 @@ impl ObserveTerminal for NativeObserveTerminal {
     fn release<'a>(
         &'a self,
         source: &'a SessionRow,
+        fence: &'a FenceCapture,
     ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>> {
         Box::pin(async move {
             self.terminals
-                .release_for_chat(source.id, source.project_id)
+                .release_for_chat(source.id, source.project_id, fence)
                 .await
                 .map_err(|_| unavailable())
         })
@@ -760,7 +762,11 @@ impl ObserveHost for NativeObserve {
             if !fence.is_current_for(&self.pool) {
                 return Err(unavailable());
             }
-            let Some(terminal) = fence.clone().scope(self.terminal.release(&row)).await? else {
+            let Some(terminal) = fence
+                .clone()
+                .scope(self.terminal.release(&row, &fence))
+                .await?
+            else {
                 return Err(ObserveError {
                     code: "ERROR",
                     message: "Failed to release source session".into(),

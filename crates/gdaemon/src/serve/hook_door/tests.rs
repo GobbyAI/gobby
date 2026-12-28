@@ -1062,7 +1062,9 @@ async fn native_chat_start_publishes_one_runtime_for_websocket_and_hold_lookup()
         family: &gobby_chat::CHAT,
         backend: RouteBackend::Native,
     }];
-    let parts = crate::serve::start::install_mcp_runtime(parts, &entries).await;
+    let parts = crate::serve::start::install_mcp_runtime(parts, &entries)
+        .await
+        .map_err(|failure| anyhow::anyhow!(failure.message))?;
     let ctx = FamilyContext::new(parts);
     let served = bind(&ctx).context("native hook door must be bound first")?;
     shutdown(Some(served)).await;
@@ -1250,7 +1252,7 @@ async fn the_hook_door_shares_its_attention_store_with_the_routes() -> Result<()
     published.insert(RwLock::new(None::<Arc<Route>>));
     let ctx = FamilyContext::new(parts(published));
     let mut served = parts(Extensions::default());
-    install(&ctx, &mut served).await;
+    install(&ctx, &mut served, false).await?;
 
     let lanes = served
         .extensions

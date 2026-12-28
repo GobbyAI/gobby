@@ -535,7 +535,8 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
             },
             &activation,
         )
-        .await,
+        .await
+        .expect("memory runtime installation"),
     );
     let consumer = context.extension::<ServingConsumer>();
     let slot = context.extension::<EmbeddingServingSlot>();

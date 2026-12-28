@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gobby_chat::ws_config::PersonaDelivery;
@@ -6,11 +7,13 @@ use gobby_core::admission::Caller;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_terminals::repository::{self, Backend, RepositoryError, State, Terminal};
 use gobby_terminals::write::verified_submit::{VerifiedWrite, VerifiedWriteGuard};
 use gobby_terminals::write::{
     Delivery, Kind, Origin, Outcome, Refusal, Runtime, Stage, Step, WriteFailure, WriteRequest,
 };
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::wake_host::TerminalRoute;
@@ -21,6 +24,7 @@ struct Guard<'a> {
     project: Uuid,
     session: Uuid,
     dispatched: AtomicBool,
+    composer: Option<&'a Arc<Mutex<ComposerLedger>>>,
 }
 
 impl Guard<'_> {
@@ -34,6 +38,10 @@ impl Guard<'_> {
 }
 
 impl VerifiedWriteGuard for Guard<'_> {
+    fn composer_ledger(&self) -> Option<Arc<Mutex<ComposerLedger>>> {
+        self.composer.cloned()
+    }
+
     fn allows<'a>(&'a self, terminal: &'a Terminal, _: VerifiedWrite) -> BoxFut<'a, bool> {
         Box::pin(async move { self.same_terminal(terminal) })
     }
@@ -86,15 +94,26 @@ impl VerifiedWriteGuard for Guard<'_> {
     }
 }
 
+pub(super) struct Ports<'a> {
+    pub(super) pool: &'a Pool,
+    pub(super) machine: Uuid,
+    pub(super) route: &'a dyn TerminalRoute,
+    pub(super) composer: Option<&'a Arc<Mutex<ComposerLedger>>>,
+}
+
 pub(super) async fn dispatch(
-    pool: &Pool,
-    machine: Uuid,
-    route: &dyn TerminalRoute,
+    ports: Ports<'_>,
     caller: &Caller,
     session_id: &str,
     terminal_id: &str,
     name: &str,
 ) -> PersonaDelivery {
+    let Ports {
+        pool,
+        machine,
+        route,
+        composer,
+    } = ports;
     if name.is_empty()
         || !name
             .bytes()
@@ -151,6 +170,7 @@ pub(super) async fn dispatch(
                 project,
                 session,
                 dispatched: AtomicBool::new(false),
+                composer,
             };
             let lease = route.coordinator.lock_verified_submit(terminal_id).await;
             let result = lease

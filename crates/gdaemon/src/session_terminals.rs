@@ -387,11 +387,11 @@ impl SessionTerminals {
         &self,
         session_id: Uuid,
         project_id: Uuid,
+        fence: &FenceCapture,
     ) -> Result<Option<Terminal>, DomainError> {
         let Some(host) = &self.host else {
             return Ok(None);
         };
-        let fence = self.pool.capture_fence();
         if !fence.is_current_for(&self.pool) {
             return Ok(None);
         }
@@ -403,7 +403,7 @@ impl SessionTerminals {
                 host.as_ref(),
                 session_id,
                 terminal_id,
-                Some((&fence, project_id)),
+                Some((fence, project_id)),
             )
             .await?
         {

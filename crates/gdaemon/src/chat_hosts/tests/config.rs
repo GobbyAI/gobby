@@ -41,7 +41,14 @@ fn ports_with_composer(
     let hosts = Arc::new(ChatHosts::new(Arc::new(super::stored::unpublished(
         Arc::clone(&pool),
     ))));
-    ConfigPorts::new(pool, MACHINE, hosts, route, Arc::new(|_| {}), composer)
+    ConfigPorts::new(
+        pool,
+        MACHINE,
+        hosts,
+        Some(route),
+        Arc::new(|_| {}),
+        composer,
+    )
 }
 
 fn project_caller(project: Uuid) -> Caller {

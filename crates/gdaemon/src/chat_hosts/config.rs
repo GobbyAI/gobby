@@ -27,8 +27,9 @@ pub(super) struct ConfigPorts {
     pool: Arc<Pool>,
     machine: Uuid,
     hosts: Arc<ChatHosts>,
-    terminal: Arc<dyn TerminalRoute>,
+    terminal: Option<Arc<dyn TerminalRoute>>,
     status: StatusSink,
+    composer: Option<Arc<Mutex<ComposerLedger>>>,
 }
 
 impl ConfigPorts {
@@ -36,9 +37,9 @@ impl ConfigPorts {
         pool: Arc<Pool>,
         machine: Uuid,
         hosts: Arc<ChatHosts>,
-        terminal: Arc<dyn TerminalRoute>,
+        terminal: Option<Arc<dyn TerminalRoute>>,
         status: StatusSink,
-        _composer: Option<Arc<Mutex<ComposerLedger>>>,
+        composer: Option<Arc<Mutex<ComposerLedger>>>,
     ) -> Self {
         Self {
             pool,
@@ -46,6 +47,7 @@ impl ConfigPorts {
             hosts,
             terminal,
             status,
+            composer,
         }
     }
 
@@ -446,10 +448,16 @@ impl ConfigHost for ConfigPorts {
         terminal_id: &'a str,
         name: &'a str,
     ) -> BoxFut<'a, PersonaDelivery> {
+        let Some(route) = self.terminal.as_deref() else {
+            return Box::pin(async { PersonaDelivery::Failed });
+        };
         Box::pin(persona::dispatch(
-            &self.pool,
-            self.machine,
-            self.terminal.as_ref(),
+            persona::Ports {
+                pool: &self.pool,
+                machine: self.machine,
+                route,
+                composer: self.composer.as_ref(),
+            },
             caller,
             session_id,
             terminal_id,

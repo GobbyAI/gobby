@@ -721,6 +721,21 @@ pub async fn store_without_wake_fenced(
     stored
 }
 
+/// Queue an admitted WebSocket message for delivery on a later hook.
+pub async fn queue_web_chat_in(
+    tx: &Transaction<'_>,
+    from: Uuid,
+    to: Uuid,
+    content: &str,
+) -> Result<Uuid, TransactionError> {
+    let message = Message {
+        to_session: to,
+        ..queued_self_message(from, content, "web_chat", None)
+    };
+    insert_in(tx, &message).await?;
+    Ok(message.id)
+}
+
 /// Insert one already-resolved mailbox row in the caller's transaction.
 pub(crate) async fn insert_in(
     tx: &Transaction<'_>,

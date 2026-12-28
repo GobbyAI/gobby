@@ -112,11 +112,20 @@ struct HookDoorHandoff(Mutex<Option<ServedDoor>>);
 /// Composes the hook door into `parts`, read through `ctx`, the context built from them.
 /// Without the hub pool, a UUID machine id, the user's home, the transcript host or the native
 /// tools slot the door stays unbound. A requested processor also refuses worker startup.
-pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
-    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT).await;
+pub(super) async fn install(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    native_chat: bool,
+) -> std::io::Result<()> {
+    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT, native_chat).await
 }
 
-async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, requested: bool) {
+async fn install_with_processor(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    requested: bool,
+    native_chat: bool,
+) -> std::io::Result<()> {
     let backend = if parts
         .extensions
         .get::<gateway_slot::GatewaySlot>()
@@ -133,7 +142,12 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
                 "native processor requires complete hook door inputs",
             ));
         }
-        return;
+        if native_chat {
+            return Err(std::io::Error::other(
+                "native chat needs the hook lifecycle port",
+            ));
+        }
+        return Ok(());
     };
     let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
@@ -162,6 +176,12 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         lane_drain = drain;
     });
     served.replay = replay;
+    if let Some(door) = &served.door {
+        lifecycle_feeds(ctx, parts, door);
+    }
+    if native_chat {
+        crate::chat_hosts::runtime::publish(ctx, parts)?;
+    }
     let hold_open_interactions = interactions(ctx, parts).await;
     served.holds = parts.extensions.get::<WebChatStart>();
     if let Some(handles) = handles {
@@ -179,10 +199,8 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
             crate::codex_window_code::install::install(&mut parts.extensions);
         }
     }
-    if let Some(door) = &served.door {
-        lifecycle_feeds(ctx, parts, door);
-    }
     publish_door(served, parts, native).await;
+    Ok(())
 }
 
 async fn publish_door(mut served: ServedDoor, parts: &mut ContextParts, native: bool) {
@@ -523,6 +541,14 @@ async fn interactions_with(
     }
     let start = web_chat_start(ctx, parts);
     if let Some(start) = &start {
+        if let Some(slot) = parts
+            .extensions
+            .get::<crate::hold_open_interactions::answers::StartSlot>()
+            && slot.set(Arc::clone(start)).is_err()
+        {
+            tracing::warn!(target: TARGET, "web-chat start is already bound");
+            return None;
+        }
         parts.extensions.insert_shared(Arc::clone(start));
     }
     Some(Arc::new(StartedInteractions(start)))

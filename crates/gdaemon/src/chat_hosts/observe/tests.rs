@@ -57,6 +57,7 @@ impl ObserveTerminal for ScriptedTerminal {
     fn release<'a>(
         &'a self,
         source: &'a SessionRow,
+        _: &'a FenceCapture,
     ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>> {
         Box::pin(async move {
             self.releases.fetch_add(1, Ordering::SeqCst);
