@@ -559,6 +559,38 @@ esac
         Ok(())
     }
 
+    #[tokio::test]
+    async fn another_listener_cannot_confirm_startup() -> Result<()> {
+        let (mut fixture, listener, _hub) = cold_start_fixture().await?;
+        fs::remove_file(fixture.path("cold-start"))?;
+        fs::write(fixture.path("allow-record"), [])?;
+        fixture.context.daemon_url = None;
+        let bootstrap = gobby_core::bootstrap::private::read(&fixture.path("bootstrap.yaml"))?;
+
+        // The fixture child adopts the reservation, but only this process owns the HTTP port.
+        let actual = timeout(WAIT, async {
+            let start = launch(&fixture.context, &bootstrap, false);
+            tokio::pin!(start);
+            tokio::select! {
+                actual = &mut start => Ok::<_, anyhow::Error>(actual),
+                answered = answer(&listener, true) => {
+                    answered?;
+                    Ok(start.await)
+                }
+            }
+        })
+        .await??;
+        assert_eq!(actual.exit, 1, "{}", actual.stdout);
+        assert!(
+            actual.stderr.contains("readiness listener"),
+            "{}",
+            actual.stderr
+        );
+        assert!(fixture.path("serve-entered").is_file());
+        assert!(!fixture.path("status-read").exists());
+        Ok(())
+    }
+
     async fn answer(listener: &TcpListener, done: bool) -> Result<()> {
         let (mut stream, _) = timeout(WAIT, listener.accept()).await??;
         let mut request = Vec::new();
