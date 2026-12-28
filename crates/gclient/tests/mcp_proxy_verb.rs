@@ -8,6 +8,10 @@ use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator::{OperatorClient, OperatorOutput};
 use crate::mock_daemon::{MockDaemon, RequestRecord};
 
+#[cfg(unix)]
+#[path = "mcp_proxy_oauth_verb.rs"]
+mod oauth;
+
 const PROJECT: &str = "c5b00000-0000-4000-8000-000000000003";
 const SERVER: &str = "cli-v5b-fixture";
 const OUTSIDE: &str =
