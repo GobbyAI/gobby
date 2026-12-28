@@ -10,6 +10,7 @@
 //! machine, one remote machine, or `ALL_MACHINES`).
 
 use std::cmp::Reverse;
+use std::collections::{hash_map::Entry, HashMap};
 
 use super::{render_band, render_section_rows, SidebarHits};
 use crate::app::project_tabs::TabSet;
@@ -230,8 +231,8 @@ struct Candidate {
 }
 
 /// The rows: every admitted roster entry as a three-line definition, task
-/// and model slug. Under `grouped` a run nests under the listed session that
-/// spawned it; under `priority` the list is flat. Under the `all` scope
+/// and model slug. A run nests under the listed session that spawned it.
+/// Priority uses the highest-ranked entry in each subtree. Under the `all` scope
 /// the rows sit under a heading per project, in the projects' order,
 /// projects with nothing live omitted.
 pub fn agent_rows<W: WorkspaceView>(ws: &W, chrome: &Chrome) -> Vec<SidebarRow> {
@@ -287,15 +288,10 @@ pub fn agent_rows<W: WorkspaceView>(ws: &W, chrome: &Chrome) -> Vec<SidebarRow> 
     rows
 }
 
-/// `candidates` in list order: under `grouped`, each parent followed by the
-/// runs whose `parent_session_id` names its session, marked nested; under
-/// `priority`, as they come.
-fn arrange(candidates: Vec<Candidate>, sort: AgentSort) -> Vec<SidebarRow> {
+/// Keep the selected order among siblings, then emit each subtree together.
+fn arrange(mut candidates: Vec<Candidate>, sort: AgentSort) -> Vec<SidebarRow> {
     if sort == AgentSort::Priority {
-        return candidates
-            .into_iter()
-            .map(|candidate| candidate.row)
-            .collect();
+        rank_priority_subtrees(&mut candidates);
     }
     let sessions: Vec<String> = candidates
         .iter()
@@ -317,6 +313,47 @@ fn arrange(candidates: Vec<Candidate>, sort: AgentSort) -> Vec<SidebarRow> {
         push_children(&session, &mut children, &mut rows, &[]);
     }
     rows
+}
+
+fn rank_priority_subtrees(candidates: &mut [Candidate]) {
+    let parents: HashMap<_, _> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            Some((
+                candidate.session_id.as_deref()?,
+                candidate.parent_session_id.as_deref(),
+            ))
+        })
+        .collect();
+    let mut best_rank = HashMap::new();
+    // The first candidate to reach a session is the most urgent member of
+    // its subtree. Stop at an already ranked session, including in a cycle.
+    for (rank, candidate) in candidates.iter().enumerate() {
+        let mut session = candidate
+            .session_id
+            .as_deref()
+            .or(candidate.parent_session_id.as_deref());
+        while let Some(id) = session {
+            let Entry::Vacant(slot) = best_rank.entry(id) else {
+                break;
+            };
+            slot.insert(rank);
+            session = parents.get(id).copied().flatten();
+        }
+    }
+    let ranks: HashMap<_, _> = candidates
+        .iter()
+        .enumerate()
+        .map(|(rank, candidate)| {
+            let rank = candidate
+                .session_id
+                .as_deref()
+                .and_then(|id| best_rank.get(id).copied())
+                .unwrap_or(rank);
+            (candidate.row.id.clone(), rank)
+        })
+        .collect();
+    candidates.sort_by_key(|candidate| ranks[&candidate.row.id]);
 }
 
 /// Move the `children` whose parent is `session` into `rows`, each followed

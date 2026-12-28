@@ -1229,6 +1229,67 @@ fn agent_sort_orders_values_within_their_project_and_parent() {
 }
 
 #[test]
+fn priority_agent_sort_ranks_a_calm_parent_by_its_urgent_child() {
+    let mut board = Board::new(&[]);
+    for name in ["working", "parent", "urgent-child"] {
+        board.add_on("shared", name, "", LOCAL_MACHINE);
+    }
+    board.agent_mut("parent").session_id = Some("parent-session".into());
+    board.agent_mut("urgent-child").parent_session_id = Some("parent-session".into());
+    board.set_state("working", RowState::Working);
+    board.set_state("urgent-child", RowState::Attention);
+    let mut chrome = chrome();
+    chrome.prefs.agent_sort = AgentSort::Priority;
+
+    let rows = agent_rows(&board, &chrome);
+    let order: Vec<_> = rows
+        .iter()
+        .map(|row| (row.label.as_str(), row.state, row.nested))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("parent", RowState::Blank, false),
+            ("urgent-child", RowState::Attention, true),
+            ("working", RowState::Working, false),
+        ]
+    );
+}
+
+#[test]
+fn priority_agent_sort_keeps_each_subtree_together_in_urgency_order() {
+    let mut board = Board::new(&[]);
+    for name in ["parent", "working-child", "calm-child", "urgent-grandchild"] {
+        board.add_on("shared", name, "", LOCAL_MACHINE);
+    }
+    board.agent_mut("parent").session_id = Some("parent-session".into());
+    board.agent_mut("working-child").parent_session_id = Some("parent-session".into());
+    board.agent_mut("calm-child").parent_session_id = Some("parent-session".into());
+    board.agent_mut("calm-child").session_id = Some("child-session".into());
+    board.agent_mut("urgent-grandchild").parent_session_id = Some("child-session".into());
+    board.set_state("working-child", RowState::Working);
+    board.set_state("urgent-grandchild", RowState::Attention);
+    let mut chrome = chrome();
+    chrome.prefs.agent_sort = AgentSort::Priority;
+
+    let rows = agent_rows(&board, &chrome);
+    let order: Vec<_> = rows
+        .iter()
+        .map(|row| (row.label.as_str(), row.nested, row.last_child))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("parent", false, false),
+            ("calm-child", true, false),
+            ("urgent-grandchild", true, true),
+            ("working-child", true, true),
+        ]
+    );
+    assert_eq!(rows[2].ancestor_branches, [true]);
+}
+
+#[test]
 fn agents_sort_menu_toggles_in_place_and_remembers_the_choice() {
     let mut ws = sidebar_workspace(1);
     let home = tempfile::tempdir().unwrap();
