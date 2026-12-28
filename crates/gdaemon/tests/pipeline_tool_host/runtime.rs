@@ -24,6 +24,8 @@ use crate::pipeline_wait_host::{MACHINE, OTHER_PROJECT, USER};
 
 #[path = "runtime/operator.rs"]
 mod operator;
+#[path = "runtime/recovery.rs"]
+mod recovery;
 
 struct Command;
 
