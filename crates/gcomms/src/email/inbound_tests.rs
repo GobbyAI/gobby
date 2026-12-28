@@ -754,6 +754,69 @@ async fn mime_body_charset_and_sender() {
     }
 }
 
+async fn store_and_acknowledge_mime_mail(raw: &[u8]) -> InboundMessage {
+    let peer = Peer::start(false, &[(7, raw), (8, SECOND)]).await;
+    let email = adapter(32 * 1024);
+    connect(&email, &peer).await;
+    let fixture = Fixture::new("email", json!({}), false);
+
+    let messages = poll(&email).await;
+    assert_eq!(
+        message_ids(&messages),
+        ["recovered@example.test", "second@example.test"],
+        "both recovered and ordinary mail must reach the storage boundary"
+    );
+    assert_eq!(messages[0].platform_destination, "alice@example.test");
+    assert!(wire_stores(&peer).is_empty(), "STORE preceded storage");
+
+    let handled = fixture
+        .sink
+        .handle_inbound(CHANNEL, messages)
+        .await
+        .unwrap();
+    assert_eq!(fixture.state.lock().unwrap().rows.len(), 2);
+    assert!(peer.seen().is_empty(), "mail was marked seen before ACK");
+    email.acknowledge(&handled).await.unwrap();
+    assert_eq!(peer.seen(), [7, 8]);
+    assert!(
+        poll(&email).await.is_empty(),
+        "acknowledged mail was retried"
+    );
+    handled.into_iter().next().expect("stored MIME message")
+}
+
+#[tokio::test]
+async fn recoverable_unterminated_mime_delivers_nonempty_html() {
+    let raw = b"From: Alice <alice@example.test>\r\n\
+                Message-ID: <recovered@example.test>\r\n\
+                MIME-Version: 1.0\r\n\
+                Content-Type: multipart/alternative; boundary=fixture\r\n\r\n\
+                --fixture\r\nContent-Type: text/html\r\n\r\n\r\n\
+                --fixture\r\nContent-Type: text/html\r\n\r\n<b>Recovered fallback</b>\r\n";
+    let message = store_and_acknowledge_mime_mail(raw).await;
+    assert_eq!(message.content.trim_end(), "<b>Recovered fallback</b>");
+    assert_eq!(message.content_type, "text/html");
+}
+
+#[tokio::test]
+async fn recoverable_mime_beyond_128_parts_prefers_late_plain_text() {
+    let mut raw = String::from(
+        "From: Alice <alice@example.test>\r\n\
+         Message-ID: <recovered@example.test>\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/alternative; boundary=fixture\r\n\r\n",
+    );
+    for _ in 0..129 {
+        raw.push_str("--fixture\r\nContent-Type: text/html\r\n\r\n<b>Earlier fallback</b>\r\n");
+    }
+    raw.push_str(
+        "--fixture\r\nContent-Type: text/plain\r\n\r\nPreferred plain body\r\n--fixture--\r\n",
+    );
+    let message = store_and_acknowledge_mime_mail(raw.as_bytes()).await;
+    assert_eq!(message.content.trim_end(), "Preferred plain body");
+    assert_eq!(message.content_type, "text/plain");
+}
+
 #[tokio::test]
 async fn message_ids_and_threading() {
     let reply = b"From: alice@example.test\r\nMessage-ID: <reply@example.test>\r\nIn-Reply-To: <parent@example.test>\r\nReferences: <elsewhere@example.test>\r\n\r\nreply\r\n";
