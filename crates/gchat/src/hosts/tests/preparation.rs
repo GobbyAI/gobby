@@ -893,6 +893,27 @@ async fn websocket_clear_and_delete_re_resolve_without_reusing_queued_plan() -> 
             rig.fake.refuse_mode_persist.store(false, Ordering::SeqCst);
             rig.frames();
 
+            if !missing {
+                let pending = rig.runtime.pending_configuration(ID);
+                let restricted = WsConnection {
+                    id: rig.connection.id,
+                    caller: confined_reset_caller(PROJECT, &successor.session_id),
+                    sender: rig.connection.sender.clone(),
+                };
+                send(
+                    &rig,
+                    &restricted,
+                    kind,
+                    json!({"type": kind, "conversation_id": ID, "request_id": "restricted-teardown"}),
+                ).await?;
+                let frames = rig.frames();
+                assert_eq!(frames.len(), 1, "{frames:?}");
+                assert_eq!(frames[0]["type"], "error");
+                assert_eq!(frames[0]["request_id"], "restricted-teardown");
+                assert!(rig.fake.teardowns.lock().unwrap().is_empty());
+                assert_eq!(rig.runtime.pending_configuration(ID), pending);
+            }
+
             rig.send(kind, "re-resolved-teardown").await;
             let frames = rig.frames();
             assert_eq!(frames.len(), 1, "{kind}, missing={missing}: {frames:?}");

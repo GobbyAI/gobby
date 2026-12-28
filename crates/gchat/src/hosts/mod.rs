@@ -491,6 +491,13 @@ impl ChatHosts {
         if let Ok(started) = result
             && started.config.provider.as_deref() == Some(name)
         {
+            if let Err(error) = self
+                .activate_prepared(&session, row.ended, row.cleared_external_id.as_deref())
+                .await
+            {
+                starting.gate.take();
+                return Err(error);
+            }
             {
                 let mut state = session.state();
                 if state
@@ -500,7 +507,6 @@ impl ChatHosts {
                 {
                     state.plan.set_mode(effective_mode);
                 }
-                state.cleared_external_id = row.cleared_external_id;
                 state.reasoning_effort = effort;
                 if selection.model.is_some() {
                     state.model = row.model;
@@ -529,10 +535,7 @@ impl ChatHosts {
         if let Some(live) = &current {
             let stale = {
                 let state = live.state();
-                state.ending
-                    || state.root != row.project_root
-                    || (row.cleared_external_id.is_some()
-                        && state.cleared_external_id != row.cleared_external_id)
+                state.ending || state.root != row.project_root || row.cleared_external_id.is_some()
             };
             if stale {
                 self.registry.stop(live).await?;
@@ -569,11 +572,12 @@ impl ChatHosts {
                     .await
                     .map(|started| (started, true));
             }
+            self.activate_prepared(&live, row.ended, row.cleared_external_id.as_deref())
+                .await?;
             let mut state = live.state();
             if let Some(effort) = effort {
                 state.reasoning_effort = Some(effort.into());
             }
-            state.cleared_external_id = row.cleared_external_id;
             let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
             if let Some(config) = &request.live_config {
                 if config.mode != started.config.mode {
@@ -596,6 +600,8 @@ impl ChatHosts {
             .map_err(|_| UNAVAILABLE)?;
         let effort = effort.map(str::to_owned).or(launch.reasoning_effort);
         launch.reasoning_effort = effort.as_deref().and_then(launch_effort).map(str::to_owned);
+        let ended = row.ended;
+        let cleared_external_id = row.cleared_external_id.clone();
         let session = Arc::new(Session::new(
             provider.clone(),
             self.ports.clone(),
@@ -627,6 +633,13 @@ impl ChatHosts {
             stopped?;
             return Err(UNAVAILABLE.into());
         }
+        if let Err(error) = self
+            .activate_prepared(&session, ended, cleared_external_id.as_deref())
+            .await
+        {
+            starting.gate.take();
+            return Err(error);
+        }
         {
             let mut state = session.state();
             state.started = Some(started.clone());
@@ -637,6 +650,27 @@ impl ChatHosts {
         }
         starting.gate.take();
         Ok((started, true))
+    }
+
+    /// The registry gate is held and the provider has already started. The
+    /// caller can bind turn storage as soon as preparation returns.
+    async fn activate_prepared(
+        &self,
+        session: &Arc<Session>,
+        ended: bool,
+        cleared_external_id: Option<&str>,
+    ) -> Result<(), String> {
+        if ended || cleared_external_id.is_some() {
+            let activated = self
+                .ports
+                .activate(&session.target, cleared_external_id)
+                .await;
+            if !matches!(activated, Ok(true)) {
+                self.registry.stop(session).await?;
+                return Err(UNAVAILABLE.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -741,33 +775,13 @@ impl TurnHost for ChatHosts {
                 .read_for_target(&request.target)
                 .await
                 .map_err(|_| TurnStreamError::Internal)?;
-            let (workspace_changed, cleared_external_id) = {
-                let state = session.state();
-                (
-                    state.root != row.project_root,
-                    state.cleared_external_id.clone(),
-                )
-            };
-            if workspace_changed {
+            let workspace_changed = session.state().root != row.project_root;
+            if workspace_changed || row.ended || row.cleared_external_id.is_some() {
                 self.registry
                     .stop(&session)
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
                 return Err(TurnStreamError::Internal);
-            }
-            if row.ended || row.cleared_external_id.is_some() || cleared_external_id.is_some() {
-                let activated = self
-                    .ports
-                    .activate(&request.target, cleared_external_id.as_deref())
-                    .await;
-                if !matches!(activated, Ok(true)) {
-                    self.registry
-                        .stop(&session)
-                        .await
-                        .map_err(|_| TurnStreamError::Internal)?;
-                    return Err(TurnStreamError::Internal);
-                }
-                session.state().cleared_external_id = None;
             }
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())

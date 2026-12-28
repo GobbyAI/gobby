@@ -1059,7 +1059,7 @@ async fn activation_precedes_the_first_prompt_even_after_live_expiry() {
     assert!(
         rig.fake
             .calls()
-            .ends_with(&["activate".into(), "stream first".into()])
+            .ends_with(&["activate".into(), "read".into(), "stream first".into()])
     );
     interactions::approve_always(&rig, &callbacks)
         .await
@@ -1072,7 +1072,7 @@ async fn activation_precedes_the_first_prompt_even_after_live_expiry() {
     assert!(
         rig.fake
             .calls()
-            .ends_with(&["activate".into(), "stream again".into()])
+            .ends_with(&["activate".into(), "read".into(), "stream again".into()])
     );
 }
 
@@ -1086,7 +1086,7 @@ async fn failed_activation_never_sends_a_prompt() {
         while !rig.output.0.lock().unwrap().iter().any(|frame| {
             frame["type"] == "chat_error"
                 && frame["code"] == "INTERNAL_ERROR"
-                && frame["error"] == "An error occurred. Check daemon logs for details."
+                && frame["error"] == "Failed to start chat session. Please try again."
         }) {
             tokio::task::yield_now().await;
         }

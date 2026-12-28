@@ -876,19 +876,16 @@ async fn telegram_reset_after_an_unsaved_plan_never_runs_the_next_message_in_nor
     drained(&native).await?;
     native.rig.activation.runtime().stop().await;
     let ran = host.ran();
-    match &ran[1..] {
-        [] => assert_eq!(native.sent("answer: after reset"), 0),
-        [next] => {
-            assert!(
-                next.content == "after reset" || next.content.ends_with("\n\nafter reset"),
-                "{:?}",
-                next.content
-            );
-            assert_eq!(next.mode, "plan");
-            assert_eq!(native.sent("answer: after reset"), 1);
-        }
-        other => panic!("unexpected successor turns: {other:?}"),
-    }
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    let next = &ran[1];
+    assert_ne!(&next.session, id);
+    assert!(
+        next.content == "after reset" || next.content.ends_with("\n\nafter reset"),
+        "{:?}",
+        next.content
+    );
+    assert_eq!(next.mode, "plan");
+    assert_eq!(native.sent("after reset"), 1);
     Ok(())
 }
 
