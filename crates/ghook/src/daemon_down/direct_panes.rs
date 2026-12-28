@@ -86,10 +86,34 @@ fn one_call(input: &Value, client: &Path) -> bool {
         return false;
     }
     match verb.as_str() {
-        "capture-pane" => matches!(tail, [reference, direct]
-            if is_reference(reference) && direct == "--direct"),
-        "send-keys" => matches!(tail, [reference, text, direct]
-            if is_reference(reference) && !text.is_empty() && !text.starts_with('-') && direct == "--direct"),
+        "capture-pane" => matches!(tail, [reference, options @ ..]
+            if is_reference(reference) && capture_options(options)),
+        "send-keys" => matches!(tail, [reference, text, options @ ..]
+            if is_reference(reference) && !text.is_empty() && !text.starts_with('-')
+                && send_options(options)),
+        _ => false,
+    }
+}
+
+fn capture_options(options: &[String]) -> bool {
+    let (lines, count) = match options {
+        [direct] => return direct == "--direct",
+        [direct, lines, count] if direct == "--direct" => (lines, count),
+        [lines, count, direct] if direct == "--direct" => (lines, count),
+        _ => return false,
+    };
+    lines == "--lines"
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+        && count.parse::<u32>().is_ok_and(|number| number > 0)
+}
+
+fn send_options(options: &[String]) -> bool {
+    match options {
+        [direct] => direct == "--direct",
+        [first, second] => {
+            (first == "--direct" && second == "--enter")
+                || (first == "--enter" && second == "--direct")
+        }
         _ => false,
     }
 }

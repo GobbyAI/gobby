@@ -1,15 +1,19 @@
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs::File, io};
 
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::{control::ControlClient, direct_pane_refs::DirectPaneRefs};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
 use uuid::Uuid;
 
 const BUDGET: Duration = Duration::from_secs(2);
+const EDIT_BUDGET: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
 pub(crate) struct Publisher {
@@ -34,13 +38,19 @@ impl Publisher {
     }
 
     pub(crate) async fn begin_layout_edit(&self) -> anyhow::Result<LayoutEdit> {
-        let home = self.home.clone();
-        let lock = tokio::task::spawn_blocking(move || DirectPaneRefs::write_lock(&home)).await??;
-        let edit = LayoutEdit {
-            publisher: self.clone(),
-            _lock: lock,
-        };
-        DirectPaneRefs::invalidate(&self.home)?;
+        let publisher = self.clone();
+        let edit = timeout(
+            EDIT_BUDGET,
+            tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let edit = LayoutEdit {
+                    _lock: DirectPaneRefs::try_write_lock(&publisher.home)?,
+                    publisher,
+                };
+                DirectPaneRefs::invalidate(&edit.publisher.home)?;
+                Ok(edit)
+            }),
+        )
+        .await???;
         Ok(edit)
     }
 }
@@ -55,8 +65,18 @@ pub(crate) fn start(pool: Arc<Pool>, home: PathBuf, machine: Uuid) -> Publisher 
     };
     tokio::spawn(async move {
         loop {
-            if refresh_locked(&pool, &home, machine).await.is_err() {
-                tracing::warn!(target: "gobby.workspace", "Could not refresh the local pane map");
+            match refresh_locked(&pool, &home, machine).await {
+                Ok(false) => {
+                    if committed.has_changed().is_err() {
+                        break;
+                    }
+                    sleep(EDIT_BUDGET).await;
+                    continue;
+                }
+                Err(_) => {
+                    tracing::warn!(target: "gobby.workspace", "Could not refresh the local pane map")
+                }
+                Ok(true) => {}
             }
             if committed.changed().await.is_err() {
                 break;
@@ -66,10 +86,15 @@ pub(crate) fn start(pool: Arc<Pool>, home: PathBuf, machine: Uuid) -> Publisher 
     publisher
 }
 
-async fn refresh_locked(pool: &Pool, home: &Path, machine: Uuid) -> anyhow::Result<()> {
+async fn refresh_locked(pool: &Pool, home: &Path, machine: Uuid) -> anyhow::Result<bool> {
     let lock_home = home.to_owned();
-    let _lock =
-        tokio::task::spawn_blocking(move || DirectPaneRefs::write_lock(&lock_home)).await??;
+    let lock =
+        tokio::task::spawn_blocking(move || DirectPaneRefs::try_write_lock(&lock_home)).await?;
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
     let result = refresh(pool, home, machine).await;
     if result.is_err() {
         let map_home = home.to_owned();
@@ -79,7 +104,7 @@ async fn refresh_locked(pool: &Pool, home: &Path, machine: Uuid) -> anyhow::Resu
             tracing::warn!(target: "gobby.workspace", "Could not invalidate the local pane map");
         }
     }
-    result
+    result.map(|()| true)
 }
 
 async fn refresh(pool: &Pool, home: &Path, machine: Uuid) -> anyhow::Result<()> {

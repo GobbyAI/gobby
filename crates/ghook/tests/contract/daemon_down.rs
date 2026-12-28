@@ -303,7 +303,9 @@ fn direct_pane_commands_require_the_scoped_outage_policy() -> TestResult {
         "{} send-keys 3:11:7:1 'draft text' --direct",
         binary.display()
     );
-    for command in [&capture, &send] {
+    let capture_lines = format!("{capture} --lines 20");
+    let submit = format!("{send} --enter");
+    for command in [&capture, &send, &capture_lines, &submit] {
         let output = run("pre-tool-use", shell(command))?;
         if !output.stdout.is_empty() {
             let verdict: serde_json::Value = serde_json::from_slice(&output.stdout)?;

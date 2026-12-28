@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -31,8 +31,8 @@ impl DirectPaneRefs {
 
     /// Exclude numeric pane I/O and other writers during publication or mutation.
     /// Call this from a blocking worker.
-    pub fn write_lock(home: &Path) -> io::Result<File> {
-        lock(home, FlockOperation::LockExclusive)
+    pub fn try_write_lock(home: &Path) -> io::Result<File> {
+        lock(home, FlockOperation::NonBlockingLockExclusive)
     }
 
     pub fn new(host_epoch: String, local_node_ref: i32, panes: BTreeMap<String, Uuid>) -> Self {

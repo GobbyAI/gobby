@@ -36,18 +36,18 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
         let workspace = self.store.resolve(&selection, confined).await?;
         let sweep = selection.sweep_dead_panes && !confined;
         #[cfg(unix)]
-        let layout_edit = if let Some(publisher) = self.broker.pane_refs().filter(|_| sweep) {
-            Some(
-                publisher
-                    .begin_layout_edit()
-                    .await
-                    .map_err(|_| WorkspaceOpError {
-                        code: "terminal_failed",
-                        reason: "Could not withdraw the local pane map".into(),
-                    })?,
-            )
+        let (sweep, layout_edit) = if let Some(publisher) =
+            self.broker.pane_refs().filter(|_| sweep)
+        {
+            match publisher.begin_layout_edit().await {
+                Ok(edit) => (true, Some(edit)),
+                Err(_) => {
+                    tracing::warn!(target: "gobby.workspace", "Skipped workspace sweep because the local pane map could not be withdrawn");
+                    (false, None)
+                }
+            }
         } else {
-            None
+            (sweep, None)
         };
         if let Some(change) = self.sweeper.sweep(workspace, sweep).await? {
             self.publish_removal(&lease, workspace, &change)?;
