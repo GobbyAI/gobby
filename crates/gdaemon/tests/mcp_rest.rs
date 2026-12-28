@@ -63,7 +63,7 @@ use crate::mcp_intercept::{CALLER_PROJECT, CALLER_SESSION};
 use crate::mcp_mount::CLASS_A_USER;
 
 #[path = "mcp_rest/discovery.rs"]
-mod discovery;
+pub(crate) mod discovery;
 #[path = "mcp_rest/shutdown_refusal.rs"]
 mod shutdown_refusal;
 #[path = "mcp_rest/timing.rs"]

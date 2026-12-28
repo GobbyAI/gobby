@@ -681,6 +681,21 @@ impl Gateway {
     /// [`Gateway::new`] with each `server:tool` in `native` also compiled Native, whether or
     /// not the fixture registers it.
     async fn with_native(native: &[(&str, &str)]) -> Self {
+        Self::with_context(
+            native,
+            None,
+            ConfigEpoch::unpublished(),
+            ContextExtensions::new(),
+        )
+        .await
+    }
+
+    async fn with_context(
+        native: &[(&str, &str)],
+        pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
+        epoch: ConfigEpoch,
+        mut extensions: ContextExtensions,
+    ) -> Self {
         let delete = Arc::new(Mutex::new(200));
         let (backend, relayed) = stub_backend(Arc::clone(&delete)).await;
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
@@ -734,12 +749,13 @@ impl Gateway {
                 seen: Arc::clone(&hooked),
                 results: Arc::clone(&hook_results),
             }));
-        let mut extensions = ContextExtensions::new();
         extensions.insert(Arc::clone(&internal) as Arc<dyn InternalCall>);
         extensions.insert(Arc::clone(&gap) as Arc<dyn EffectBarrier>);
         extensions.insert(tools);
+        let mut handles = ContextHandles::new(Some(receiver), epoch);
+        handles.serve_pool = pool;
         let context = Arc::new(
-            ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
+            handles
                 .install(extensions, GatewayMount::Native, no_node_name())
                 .await,
         );
@@ -799,6 +815,16 @@ impl Gateway {
         key: &'static str,
         cookies: Option<Arc<SessionCookieVerifier>>,
     ) -> FrontDoor {
+        self.door_with_routes(mount, key, cookies, &BTreeMap::new())
+    }
+
+    fn door_with_routes(
+        &self,
+        mount: GatewayMount,
+        key: &'static str,
+        cookies: Option<Arc<SessionCookieVerifier>>,
+        routes: &BTreeMap<String, gobby_core::bootstrap::RouteBackend>,
+    ) -> FrontDoor {
         let mut state = FrontDoorState {
             context: Arc::clone(&self.context),
             ..FrontDoorState::new(
@@ -811,7 +837,7 @@ impl Gateway {
         if let Some(cookies) = cookies {
             state = state.with_session_cookies(cookies);
         }
-        let table = RouteTable::new(&mount.families(FAMILIES), &BTreeMap::new(), &state);
+        let table = RouteTable::new(&mount.families(FAMILIES), routes, &state);
         FrontDoor::new(state, table)
     }
 
@@ -2939,6 +2965,67 @@ async fn a_panicking_tool_answers_the_error_code_pythons_classifier_gives_its_me
         expected.push((message, Some(200), want, guided));
     }
     assert_eq!(observed, expected);
+}
+
+#[test]
+fn discovery_fallback_is_scoped_and_runs_only_after_a_tool_failure() -> anyhow::Result<()> {
+    use crate::common::rest_fixture::Hub;
+    use crate::mcp_rest::discovery::discovery_vectors::{
+        FOREIGN, LOCAL, POINT, Vectors, catalog, hit,
+    };
+    use gobby_core::bootstrap::RouteBackend;
+
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        let vectors = Vectors::new(vec![
+            hit(FOREIGN, FOREIGN, "private", "foreign_tool", 0.99),
+            hit(POINT, LOCAL, "shared", "inspect", 0.8),
+        ])
+        .await?;
+        let (epoch, extensions) = vectors.context_parts(&hub).await?;
+        let gateway =
+            Gateway::with_context(&[], Some(Arc::clone(&hub.pool)), epoch, extensions).await;
+        gateway.ensure_entry(api_key_owner("key-1"));
+        let dormant = gateway.door(GatewayMount::Native, "key-1");
+        let dormant_failure = Probe::call(
+            2,
+            "native_panic",
+            json!({"message": "fixture execution refused"}),
+        );
+        assert_eq!(send(&dormant, &dormant_failure).await.status, 200);
+        assert_eq!(
+            take(&gateway.hook_results)[0]["fallback_suggestions"],
+            json!([])
+        );
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 0);
+
+        let routes = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
+        let door = gateway.door_with_routes(GatewayMount::Native, "key-1", None, &routes);
+        let failure = Probe::call(
+            3,
+            "native_panic",
+            json!({"message": "fixture execution refused"}),
+        );
+
+        assert_eq!(send(&door, &failure).await.status, 200);
+        let captured = take(&gateway.hook_results);
+        assert_eq!(captured.len(), 1);
+        let result = &captured[0];
+        assert_eq!(result["error"], "fixture execution refused");
+        let alternatives = result["fallback_suggestions"]
+            .as_array()
+            .expect("fallback suggestions");
+        assert_eq!(alternatives.len(), 1);
+        assert_eq!(alternatives[0]["server_name"], "shared");
+        assert_eq!(alternatives[0]["tool_name"], "inspect");
+
+        *gateway.policy.decide.lock().expect("fixture policy") = Decide::Deny;
+        let refused = Probe::call(4, "native_panic", json!({"message": "tool should not run"}));
+        assert_eq!(send(&door, &refused).await.status, 200);
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 1);
+        Ok(())
+    })
 }
 
 // The cancel boundary on the native mount.

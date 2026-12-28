@@ -958,7 +958,14 @@ impl Fixture {
     }
 
     pub(crate) fn discovery_door(&self) -> FrontDoor {
-        let state = state_over(self.python, None, &self._home, None);
+        self.discovery_door_with_context(None)
+    }
+
+    pub(crate) fn discovery_door_with_context(
+        &self,
+        context: Option<gobby_core::family::FamilyContext>,
+    ) -> FrontDoor {
+        let state = state_over(self.python, context, &self._home, None);
         let families = GatewayMount::Native.families(FAMILIES);
         let backends = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
         let routes = RouteTable::new(&families, &backends, &state);

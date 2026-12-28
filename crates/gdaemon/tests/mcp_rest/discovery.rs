@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "discovery_vectors.rs"]
+pub(crate) mod discovery_vectors;
+
 const SEARCH: &str = "/api/mcp/tools/search";
 const RECOMMEND: &str = "/api/mcp/tools/recommend";
 const EMBED: &str = "/api/mcp/tools/embed";
