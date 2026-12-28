@@ -30,6 +30,31 @@ pub(super) const APPROVAL_EXPIRY: &str = "approval-timeout-expiry";
 pub(super) const PIPELINE_MAINTENANCE: &str = "pipeline-maintenance";
 const APPROVAL_BATCH: i64 = 100;
 const STALL_SECONDS: i64 = 120;
+const EXPIRED_CHILDREN: &str = "
+    SELECT pe.id, s.id FROM pipeline_executions pe
+    JOIN sessions s ON s.id = pe.session_id AND s.project_id = pe.project_id
+    WHERE pe.status = 'cancelled' AND pe.completed_at < $1 AND pe.updated_at < $1
+      AND s.machine_id = $2 AND s.status = ANY($3) AND s.last_activity < $1
+      AND s.source = 'pipeline' AND s.session_type = 'terminal'
+      AND s.external_id = 'pipeline-' || pe.id::text
+      AND ($4::uuid IS NULL OR pe.id = $4) AND ($5::uuid IS NULL OR s.id = $5)
+      AND EXISTS (SELECT 1 FROM step_executions step WHERE step.execution_id = pe.id
+                    AND step.status = 'failed' AND step.error = 'Approval timed out'
+                    AND step.completed_at < $1)";
+
+pub(crate) async fn recover_expired_pipeline_children(
+    pool: Arc<Pool>,
+    fence: &WriteFence,
+    cutoff: DateTime<Utc>,
+    machine: Uuid,
+    sink: &StatusSink,
+) -> Result<()> {
+    let maintenance = Maintenance::new(pool, fence).context("Pipeline recovery lost its lease")?;
+    maintenance
+        .recover_expired_children(cutoff, machine, sink)
+        .await?;
+    Ok(())
+}
 
 pub(super) fn expiry_step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let family = context
@@ -185,17 +210,47 @@ impl Maintenance {
     }
 
     /// Recover children whose approval expiry committed before daemon startup.
-    #[cfg(test)]
     pub(super) async fn recover_expired_children(
         &self,
-        _created_before: DateTime<Utc>,
-        _machine: Uuid,
-        _sink: &StatusSink,
+        cutoff: DateTime<Utc>,
+        machine: Uuid,
+        sink: &StatusSink,
     ) -> Result<u64> {
-        Ok(0)
+        self.fenced(async {
+            let statuses = TERMINAL_OWNER_STATUSES.as_slice();
+            let candidates = self.lease.pool().get().await?.query(
+                EXPIRED_CHILDREN,
+                &[&cutoff, &machine, &statuses, &None::<Uuid>, &None::<Uuid>],
+            ).await?;
+            let lock_candidate = format!("{EXPIRED_CHILDREN} FOR NO KEY UPDATE OF s FOR SHARE OF pe");
+            let mut closed = 0;
+            for row in candidates {
+                self.check_running(None)?;
+                let execution: Uuid = row.try_get(0)?;
+                let session_id: Uuid = row.try_get(1)?;
+                let result: Result<bool> = self.lease.pool().transaction(None, async |tx| {
+                    tx.acquire_lock(&SessionVariableMutation { session_id }).await?;
+                    if tx.query_opt(
+                        &lock_candidate,
+                        &[&cutoff, &machine, &statuses, &execution, &session_id],
+                    ).await?.is_none() {
+                        return Ok(false);
+                    }
+                    update_status_in(tx, session_id, "deleted", None, Arc::clone(sink)).await?;
+                    Ok(true)
+                }).await;
+                match result {
+                    Ok(true) => closed += 1,
+                    Ok(false) => (),
+                    Err(error) => tracing::warn!(target: "gobby.workflows", execution_id = %execution,
+                        error_class = error_class(&error), "could not recover expired pipeline child"),
+                }
+            }
+            Ok(closed)
+        }).await
     }
 
-    async fn close_child(
+    pub(super) async fn close_child(
         &self,
         execution: Uuid,
         at: DateTime<Utc>,

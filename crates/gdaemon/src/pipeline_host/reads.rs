@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// The error of an interrupted run, as Python's recovery sends it.
-const INTERRUPTED: &str = "Daemon restarted while execution was in progress";
+pub(super) const INTERRUPTED: &str = "Daemon restarted while execution was in progress";
 /// The error of a failed run that stored none and has no failed step.
 const FAILED: &str = "Pipeline execution failed";
 

@@ -45,6 +45,20 @@ impl ExecutionCompletions {
         error: Option<&str>,
     ) {
         let lease = self.pool.effective_capture();
+        if status == "interrupted" {
+            let result = Map::from_iter([
+                ("status".to_owned(), Value::from(status)),
+                ("pipeline_name".to_owned(), Value::from(pipeline_name)),
+                ("error".to_owned(), Value::from(super::reads::INTERRUPTED)),
+            ]);
+            let message = format!(
+                "[Completion Notification] Pipeline \"{pipeline_name}\" ({execution_id}) was interrupted.\n\
+                 Status: interrupted (daemon restarted)\nYou may retry with run_pipeline."
+            );
+            self.notify_and_deliver(&lease, execution_id, result, &message)
+                .await;
+            return;
+        }
         // Without the row the result goes out without its prompt; the row still has it.
         let prompt = match self.executions.get_execution(execution_id).await {
             Ok(run) => run.and_then(|run| run.continuation_prompt),
@@ -65,15 +79,26 @@ impl ExecutionCompletions {
             error,
             prompt.as_deref(),
         );
+        self.notify_and_deliver(&lease, execution_id, result, "")
+            .await;
+    }
+
+    async fn notify_and_deliver(
+        &self,
+        lease: &FenceCapture,
+        execution_id: Uuid,
+        result: Map<String, Value>,
+        message: &str,
+    ) {
         // Waiters first, so that no mailbox fault or lock holds them.
-        if !can_deliver(&lease) {
+        if !can_deliver(lease) {
             return;
         }
         self.waiter
             .notify(execution_id, &Value::Object(result.clone()));
         lease
             .clone()
-            .scope(self.deliver_bound(&lease, execution_id, &result, ""))
+            .scope(self.deliver_bound(lease, execution_id, &result, message))
             .await;
     }
 

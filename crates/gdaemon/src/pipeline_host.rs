@@ -16,7 +16,7 @@ pub mod exec;
 mod expansion;
 mod prompts;
 mod reads;
-mod recovery;
+pub(crate) mod recovery;
 mod runs;
 mod runtime;
 mod sessions;

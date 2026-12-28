@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::completion_wait::CompletionWaiter;
 use gobby_agents::messaging::Mailbox;
 use gobby_ai::llm::TextGenerationService;
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::recovery_step::RecoveryRegistry;
 use gobby_core::webhook_transport::Resolver;
 use gobby_pipelines::executions::{ExecutionStore, PipelineExecution};
 use gobby_pipelines::executor::{
@@ -51,6 +54,9 @@ pub struct RuntimePorts {
 
 /// Daemon services shared with the dormant pipeline runtime.
 pub struct NativeRuntimePorts {
+    /// Database clock captured before the daemon starts admitting work.
+    pub recovery_cutoff: DateTime<Utc>,
+    pub attention: Arc<AttentionStore>,
     pub system_session_id: Uuid,
     pub mailbox: Arc<Mailbox>,
     pub renderer: StepRenderer,
@@ -76,6 +82,7 @@ impl PipelineRuntime {
     pub fn native(context: &FamilyContext, ports: NativeRuntimePorts) -> Option<Self> {
         let pool = context.serve_pool()?;
         let waiter = context.extension::<CompletionWaiter>()?;
+        let registry = context.extension::<RecoveryRegistry>()?;
         let machine = ports.run_services.machine_id;
         let sessions = NativePipelineSessions::new(
             Arc::clone(&pool),
@@ -92,7 +99,7 @@ impl PipelineRuntime {
             Some(compat) => tools.with_compat(compat),
             None => tools,
         };
-        Some(Self::new(
+        let runtime = Self::new(
             Arc::clone(&pool),
             waiter,
             RuntimePorts {
@@ -108,13 +115,28 @@ impl PipelineRuntime {
                 )),
                 loader: Arc::new(PipelineStore::from_shared_pool(Arc::clone(&pool))),
                 tools: Arc::new(tools),
-                project: Some(Arc::new(PipelineProjectContext::new(pool, machine))),
+                project: Some(Arc::new(PipelineProjectContext::new(
+                    Arc::clone(&pool),
+                    machine,
+                ))),
                 prompts,
                 settings: ports.settings,
                 events: ports.events,
                 webhooks: ports.webhooks,
             },
-        ))
+        );
+        if let Err(error) = super::recovery::register(
+            &registry,
+            pool,
+            Arc::clone(&runtime.control),
+            ports.attention,
+            machine,
+            ports.recovery_cutoff,
+        ) {
+            tracing::warn!(target: "gobby.workflows", ?error, "Could not register pipeline recovery");
+            return None;
+        }
+        Some(runtime)
     }
 
     pub fn new(pool: Arc<Pool>, waiter: Arc<CompletionWaiter>, ports: RuntimePorts) -> Self {
