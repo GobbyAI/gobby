@@ -210,7 +210,10 @@ fn no_worker_operator_memory_requires_verified_write_authority() -> Result<()> {
     );
     let (agent_status, agent_reply) = fixture.call(MEMORY, "create_memory", &agent, &arguments)?;
     assert_eq!(agent_status, 200, "{agent_reply}");
-    assert_eq!(agent_reply["success"], false);
+    assert_eq!(
+        agent_reply["success"], false,
+        "temporary workerless refusal until Python-permitted agent writes have native parity"
+    );
     assert_eq!(fixture.memories()?, before);
     Ok(())
 }

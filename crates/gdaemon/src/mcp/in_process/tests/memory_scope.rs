@@ -59,6 +59,7 @@ const SHORT: Duration = Duration::from_millis(300);
 struct Scoped {
     hub: Hub,
     pool: Arc<Pool>,
+    user: Uuid,
     machine: Uuid,
     bound: Uuid,
     unbound: Uuid,
@@ -153,6 +154,7 @@ impl Scoped {
         Some(Self {
             hub,
             pool,
+            user,
             machine,
             bound,
             unbound,
@@ -385,6 +387,61 @@ async fn the_door_gateway_answers_the_installed_scope_of_a_memory_write() {
             "{case}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_operator_with_a_session_uses_its_installed_memory_write_scope() {
+    let Some(scoped) = Scoped::open().await else {
+        return;
+    };
+    let parts = super::admitted(&Caller::ApiKey {
+        user_id: scoped.user.to_string(),
+        machine_id: scoped.machine.to_string(),
+        key_id: "memory-scope-fixture".into(),
+    });
+    let authority = EffectAuthority::from_verified(&parts, &scoped.pool)
+        .await
+        .expect("the verified operator authority");
+    let session = scoped.bound.to_string();
+    let project = scoped.project();
+    let context =
+        CallContext::new(&session, Some(project.clone())).with_authority(authority.clone());
+    context
+        .authorized_scope
+        .set(AuthorizedScope::new(
+            authority,
+            Some(session),
+            Some(project.clone()),
+            Some(project),
+        ))
+        .expect("set scope once");
+    context
+        .policy_not_after
+        .set(tokio::time::Instant::now() + BUDGET)
+        .expect("set deadline once");
+    let restricted = memory_call(
+        "create_memory",
+        json!({"content": "fixture", "intent": "restrict"}),
+    );
+    let bound = bind_native_dispatch(&parts, &context, &restricted, Some(&*scoped.gateway))
+        .await
+        .expect("a verified operator gets the session's policy")
+        .expect("the tool receives its invocation receipt");
+    let tool_context = tool_context(&context, &bound);
+    assert_eq!(
+        kind(memory_write_policy(&tool_context, &restricted)),
+        "restrict"
+    );
+    let changed = memory_call("create_memory", json!({"content": "changed"}));
+    assert_eq!(
+        kind(memory_write_policy(&tool_context, &changed)),
+        "Refused"
+    );
+    drop(bound);
+    assert_eq!(
+        kind(memory_write_policy(&tool_context, &restricted)),
+        "Refused"
+    );
 }
 
 /// Row 3: a credential whose run is not the session's stored owner is refused. (Owner drift
