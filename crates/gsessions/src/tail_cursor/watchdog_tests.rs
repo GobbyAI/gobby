@@ -1,5 +1,5 @@
 use super::{ProviderErrorKind, TranscriptFolders, WatchdogSnapshot, read_watchdog};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -17,12 +17,7 @@ struct Judgment {
 }
 
 fn judgment(source: &str, relative: &str, transcript: &str) -> Judgment {
-    let home = TempDir::new().unwrap();
-    let path = home.path().join(relative);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, transcript).unwrap();
-    let folders = TranscriptFolders::new(home.path(), None);
-    let snapshot = read(&folders, source, &path).expect("local fixture");
+    let snapshot = fixture_snapshot(source, relative, transcript);
     Judgment {
         completed: snapshot.conclusive_completion(),
         terminal: snapshot.conclusive_terminal(),
@@ -42,6 +37,15 @@ fn judgment(source: &str, relative: &str, transcript: &str) -> Judgment {
             )
         }),
     }
+}
+
+fn fixture_snapshot(source: &str, relative: &str, transcript: &str) -> WatchdogSnapshot {
+    let home = TempDir::new().unwrap();
+    let path = home.path().join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, transcript).unwrap();
+    let folders = TranscriptFolders::new(home.path(), None);
+    read(&folders, source, &path).expect("local fixture")
 }
 
 fn read(folders: &TranscriptFolders, source: &str, path: &Path) -> Option<WatchdogSnapshot> {
@@ -432,5 +436,175 @@ fn watchdog_unavailable_or_foreign_provider_file_has_no_judgment() {
         fs::remove_file(&swapped).unwrap();
         std::os::unix::fs::symlink(&foreign, &swapped).unwrap();
         assert!(read(&folders, "codex", &swapped).is_none());
+    }
+}
+
+struct ActivityEvidence {
+    latest_kind: Option<&'static str>,
+    latest_timestamp: Option<DateTime<Utc>>,
+    open_tool: bool,
+    live: bool,
+}
+
+fn activity(source: &str, path: &str, records: &[Value], now: DateTime<Utc>) -> ActivityEvidence {
+    let snapshot = fixture_snapshot(source, path, &jsonl(records));
+    // The current snapshot exposes a turn timestamp, but neither a tail nor activity.
+    let latest_timestamp = snapshot
+        .latest_turn()
+        .and_then(|(_, event)| event.timestamp);
+    ActivityEvidence {
+        latest_kind: None,
+        latest_timestamp,
+        open_tool: false,
+        live: latest_timestamp.is_some_and(|stamp| now - stamp < TimeDelta::seconds(60)),
+    }
+}
+
+fn activity_time(offset: i64) -> DateTime<Utc> {
+    TIMESTAMP.parse::<DateTime<Utc>>().unwrap() + TimeDelta::seconds(offset)
+}
+
+fn grok_at(kind: &str, fields: Value, offset: i64) -> Value {
+    let mut update = grok_update(kind, fields);
+    update["timestamp"] = json!(activity_time(offset).timestamp());
+    update
+}
+
+fn grok_activity(records: &[Value], now: DateTime<Utc>) -> ActivityEvidence {
+    activity(
+        "grok",
+        ".grok/sessions/project/session/updates.jsonl",
+        records,
+        now,
+    )
+}
+
+#[test]
+fn activity_evicts_old_timestamps_and_tool_starts_from_the_eight_record_tail() {
+    let mut records = vec![
+        grok_at("tool_call", json!({"toolCallId": "old"}), 0),
+        grok_at(
+            "agent_thought_chunk",
+            json!({"content": {"text": "thinking"}}),
+            100,
+        ),
+        grok_at(
+            "agent_message_chunk",
+            json!({"content": {"text": "working"}}),
+            60,
+        ),
+    ];
+    let active = grok_activity(&records, activity_time(120));
+    assert_eq!(active.latest_timestamp, Some(activity_time(100)));
+    assert!(active.open_tool);
+    assert!(active.live);
+
+    records.extend((0..7).map(|_| {
+        grok_at(
+            "agent_message_chunk",
+            json!({"content": {"text": "working"}}),
+            60,
+        )
+    }));
+    let stale = grok_activity(&records, activity_time(120));
+    assert_eq!(stale.latest_timestamp, Some(activity_time(60)));
+    assert!(!stale.open_tool);
+    assert!(!stale.live, "activity at the idle cutoff is stale");
+}
+
+#[test]
+fn grok_any_tool_update_or_new_turn_ends_stale_open_tool_activity() {
+    let started = grok_at("tool_call", json!({"toolCallId": "first"}), 0);
+    let now = activity_time(120);
+    let open = grok_activity(std::slice::from_ref(&started), now);
+    assert!(open.open_tool);
+    assert!(open.live);
+
+    let update = grok_at("tool_call_update", json!({"toolCallId": "other"}), 1);
+    let closed = grok_activity(&[started.clone(), update], now);
+    assert!(!closed.open_tool);
+    assert!(!closed.live);
+
+    let mut next = grok_update("user_message_chunk", json!({"content": {"text": "next"}}));
+    next["timestamp"] = Value::Null;
+    let cleared = grok_activity(&[started, next], now);
+    assert_eq!(cleared.latest_timestamp, None);
+    assert!(!cleared.open_tool);
+    assert!(!cleared.live);
+}
+
+#[test]
+fn agy_tool_activity_expires_at_the_timestamp_cutoff() {
+    let records = [json!({
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "created_at": TIMESTAMP,
+        "thinking": "run the tool",
+        "tool_calls": [{"name": "list"}]
+    })];
+    let path = ".gemini/antigravity-cli/brain/session/.system_generated/logs/transcript_full.jsonl";
+    let fresh = activity("agy", path, &records, activity_time(59));
+    assert_eq!(fresh.latest_kind, Some("tool"));
+    assert!(fresh.open_tool);
+    assert!(fresh.live);
+    let stale = activity("agy", path, &records, activity_time(60));
+    assert!(!stale.live);
+}
+
+#[test]
+fn codex_activity_uses_response_items_and_resets_on_turn_start() {
+    let path = ".codex/sessions/rollout-session.jsonl";
+    let now = activity_time(120);
+    let reasoning = json!({
+        "type": "response_item",
+        "timestamp": TIMESTAMP,
+        "payload": {"type": "reasoning"}
+    });
+    let records = [
+        codex_event("task_started", json!({})),
+        reasoning,
+        codex_event("agent_message", json!({"message": "working"})),
+    ];
+    let current = activity("codex", path, &records, now);
+    assert_eq!(current.latest_kind, Some("reasoning"));
+    assert_eq!(current.latest_timestamp, Some(activity_time(0)));
+
+    let mut records = records.to_vec();
+    records.push(json!({
+        "type": "response_item",
+        "timestamp": TIMESTAMP,
+        "payload": {"type": "function_call", "name": "list"}
+    }));
+    let tool = activity("codex", path, &records, now);
+    assert_eq!(tool.latest_kind, Some("tool"));
+    assert!(!tool.open_tool);
+    assert!(!tool.live);
+
+    records.push(codex_event("task_started", json!({})));
+    let reset = activity("codex", path, &records, now);
+    assert_eq!(reset.latest_kind, None);
+    assert_eq!(reset.latest_timestamp, None);
+}
+
+#[test]
+fn claude_and_droid_thinking_report_reasoning_even_without_valid_time() {
+    let message = json!({"role": "assistant", "content": [{"type": "thinking"}]});
+    for (source, path, record) in [
+        (
+            "claude",
+            ".claude/projects/project/session.jsonl",
+            json!({"type": "assistant", "message": message}),
+        ),
+        (
+            "droid",
+            ".factory/sessions/project/session.jsonl",
+            json!({"type": "message", "message": message}),
+        ),
+    ] {
+        let result = activity(source, path, &[record], activity_time(0));
+        assert_eq!(result.latest_kind, Some("reasoning"), "{source}");
+        assert_eq!(result.latest_timestamp, None);
+        assert!(!result.open_tool);
+        assert!(!result.live);
     }
 }
