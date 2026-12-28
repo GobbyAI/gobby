@@ -307,15 +307,16 @@ impl NativeDelivery {
                 let runs = self
                     .pool
                     .read_snapshot(async |tx| -> Result<_, TransactionError> {
+                        // Runs of every machine: nodes deliver nothing themselves.
                         let rows = tx
                             .query(
                                 &format!(
                                     "SELECT DISTINCT run.id FROM agent_runs run
                                      JOIN completion_subscribers sub ON sub.completion_id = run.id
-                                     WHERE run.machine_id = $1 AND {TERMINAL_RUN}
+                                     WHERE {TERMINAL_RUN}
                                      ORDER BY run.id"
                                 ),
-                                &[&self.machine],
+                                &[],
                             )
                             .await?;
                         Ok(rows
@@ -378,11 +379,11 @@ impl NativeDelivery {
                                 &format!(
                                     "SELECT status, error FROM agent_runs run
                                      JOIN completion_subscribers sub
-                                       ON sub.completion_id = run.id AND sub.session_id = $3
-                                     WHERE run.id = $1 AND run.machine_id = $2 AND {TERMINAL_RUN}
+                                       ON sub.completion_id = run.id AND sub.session_id = $2
+                                     WHERE run.id = $1 AND {TERMINAL_RUN}
                                      FOR UPDATE OF run, sub"
                                 ),
-                                &[&run, &self.machine, &subscriber],
+                                &[&run, &subscriber],
                             )
                             .await?
                         else {
@@ -434,7 +435,7 @@ impl NativeDelivery {
                         "SELECT m.* FROM inter_session_messages m
                          JOIN sessions s ON s.id = m.to_session
                          JOIN agent_runs run ON run.id::text = m.metadata_json->>'completion_id'
-                         WHERE run.machine_id = $1 AND s.machine_id = $1 AND {TERMINAL_RUN}
+                         WHERE s.machine_id = $1 AND {TERMINAL_RUN}
                            AND ($2::uuid IS NULL OR run.id = $2)
                            AND NOT (s.id = ANY($3))
                            AND m.message_type = 'completion_notification' AND m.delivered_at IS NULL
