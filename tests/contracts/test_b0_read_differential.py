@@ -20,6 +20,7 @@ DETAIL_CASE = "tasks_http_get_uuid"
 RELAY_COUNTS = {"default": (1, 0), "proxy": (1, 0), "compare": (1, 1), "native": (0, 1)}
 OBSERVATION_TEST = "tasks_read::tasks_differential_observations"
 OBSERVATION_PREFIX = "B0-READ observations "
+OBSERVATION_TIMEOUT_SECONDS = 90
 CONFINEMENT_CASES = {
     "tasks.http-detail.foreign-object": "tasks_http_get_browser_cross_project",
     "tasks.http-comments.foreign-object": "tasks_http_comments_list_browser_cross_project",
@@ -98,6 +99,19 @@ def replay_suite() -> Path:
     return paths[0]
 
 
+@pytest.fixture
+def task_http_recorder(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = pilot_replay.group_startup
+
+    def startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+        entry = dict(original(group, family, manifest) or {})
+        # These HTTP cases never use a terminal. Keep recorder startup independent of gterm.
+        entry["config"] = {**(entry.get("config") or {}), "terminal_host.enabled": False}
+        return entry
+
+    monkeypatch.setattr(pilot_replay, "group_startup", startup)
+
+
 def _isolated_observations(
     case: Mapping[str, Any], *, scratch: Path, suite: Path
 ) -> Mapping[str, Observation]:
@@ -118,22 +132,30 @@ def _isolated_observations(
         # The Python runner renews its embedding lease in this database while alive.
         daemon.stop_daemon()
         assert not instance.is_alive(), "stop the recorder before the Rust database census"
-        run = subprocess.run(
-            [str(suite), "--ignored", "--exact", "--nocapture", OBSERVATION_TEST],
-            cwd=pilot_family.REPO_ROOT,
-            env={**os.environ, "GOBBY_HOME": str(daemon.daemon.home)},
-            input=json.dumps(
-                {
-                    "case": case["name"],
-                    "database_url": daemon.run.url,
-                    "http_case": case if case["kind"] == "http" else None,
-                    "response": baseline.response,
-                }
-            ),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            run = subprocess.run(
+                [str(suite), "--ignored", "--exact", "--nocapture", OBSERVATION_TEST],
+                cwd=pilot_family.REPO_ROOT,
+                env={**os.environ, "GOBBY_HOME": str(daemon.daemon.home)},
+                input=json.dumps(
+                    {
+                        "case": case["name"],
+                        "database_url": daemon.run.url,
+                        "http_case": case if case["kind"] == "http" else None,
+                        "response": baseline.response,
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=OBSERVATION_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"{case.get('waiver', case['name'])}: Python replay and shutdown completed; "
+                f"Rust observations exceeded {OBSERVATION_TIMEOUT_SECONDS}s",
+                pytrace=False,
+            )
         assert run.returncode == 0, f"{case['name']}\n{run.stdout}\n{run.stderr}"
         lines = [
             line.removeprefix(OBSERVATION_PREFIX)
@@ -212,6 +234,7 @@ def _confinement_case(waiver_id: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("waiver_id", tuple(CONFINEMENT_CASES))
+@pytest.mark.usefixtures("task_http_recorder")
 def test_b0_read_replays_approved_confinement_difference(
     waiver_id: str, tmp_path: Path, replay_suite: Path
 ) -> None:
