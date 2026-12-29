@@ -40,8 +40,8 @@ use self::plan::{Parked, Plan, text};
 use super::admission::{Attempt, Seat, pending_terminal};
 use super::{
     LAUNCH_PROMPT_DRAFT, LAUNCH_PROMPT_FOCUS_EXPIRED, LAUNCH_PROMPT_NOT_READY,
-    LAUNCH_PROMPT_UNCONFIRMED, LaunchPlan, SpawnError, SpawnHost, TerminalHealth,
-    launch_prompt_source,
+    LAUNCH_PROMPT_UNCONFIRMED, LaunchPlan, SpawnEndpoint, SpawnError, SpawnHost, TerminalHealth,
+    dispatch, launch_prompt_source,
 };
 
 /// Failed relaunches after which a run waits for the reaper.
@@ -195,6 +195,7 @@ impl SpawnHost {
         &self,
         parked: &Parked,
         plan: &Plan,
+        endpoint: Option<&SpawnEndpoint>,
         run: Uuid,
     ) -> Result<Result<(), String>, SpawnError> {
         let mut metadata = transitions::inherited(&parked.metadata);
@@ -205,6 +206,10 @@ impl SpawnHost {
             .unwrap_or_default();
         variables.insert("daemon_stop_resume".into(), json!(true));
         variables.insert("resumed_from_agent_run_id".into(), json!(parked.run));
+        let context = endpoint.and_then(|endpoint| endpoint.local_context.clone());
+        let (route, observation) = context.unwrap_or_default();
+        variables.insert("_local_context_route".into(), route);
+        variables.insert("_local_context_observation".into(), observation);
         metadata.insert("initial_variables".into(), json!(&variables));
         metadata.insert("provider_native_session_id".into(), json!(&plan.thread));
         metadata.insert("spawn_host_generation".into(), json!(self.generation));
@@ -223,11 +228,13 @@ impl SpawnHost {
             git_branch: text(&metadata, "branch_name"),
             workspace_path: Some(&plan.cwd),
             owns_workspace: true,
-            is_local: parked.is_local,
+            is_local: endpoint.map_or(parked.is_local, |endpoint| endpoint.launch.is_local),
             sandbox_enabled: true,
             sandbox_policy_hash: None,
             prompt: &plan.prompt,
-            model: parked.model.as_deref(),
+            model: endpoint
+                .map(|endpoint| endpoint.launch.model.as_str())
+                .or(parked.model.as_deref()),
             reasoning: SpawnVariableReasoning {
                 requested_effort: text(&metadata, "requested_reasoning_effort"),
                 effective_effort: text(&metadata, "effective_reasoning_effort"),
@@ -270,18 +277,39 @@ impl SpawnHost {
         let Some(parked) = self.parked(original).await? else {
             return Ok(refused(None, NOT_PARKED));
         };
-        let plan = match self.plan(&parked).await? {
+        let mut plan = match self.plan(&parked).await? {
             Ok(plan) => plan,
             Err(error) => return Ok(refused(None, error)),
         };
+        let endpoint = match &parked.model {
+            Some(model) => {
+                let prepared = self
+                    .io
+                    .local_endpoint(self.machine, &parked.provider, model);
+                match prepared.await {
+                    Ok(endpoint) => endpoint,
+                    Err(error) => return Ok(refused(None, error)),
+                }
+            }
+            None => None,
+        };
+        // Loading a model can take minutes.
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
+        }
+        if endpoint.is_some() {
+            // Its definition or project may have gone meanwhile.
+            plan = match self.plan(&parked).await? {
+                Ok(plan) => plan,
+                Err(error) => return Ok(refused(None, error)),
+            };
         }
         if !revoked && !self.io.compensate(original, false).await {
             return Ok(refused(None, "resume_credential_not_revoked"));
         }
         let run = Uuid::new_v4();
-        if let Err(error) = self.prepare_successor(&parked, &plan, run).await? {
+        let successor = self.prepare_successor(&parked, &plan, endpoint.as_ref(), run);
+        if let Err(error) = successor.await? {
             return Ok(refused(None, error));
         }
         let terminal = Uuid::new_v4();
@@ -299,7 +327,10 @@ impl SpawnHost {
             successor: run,
             child_session: parked.child,
         };
-        let payload = plan.payload(&parked, &identity, terminal);
+        let mut payload = plan.payload(&parked, &identity, terminal);
+        if let Some(endpoint) = &endpoint {
+            dispatch::use_endpoint(&mut payload, &endpoint.launch);
+        }
         let mut prompt = None;
         if let Some(source) = launch_prompt_source(&payload) {
             prompt = self.launch_attention.as_ref().and_then(|host| {

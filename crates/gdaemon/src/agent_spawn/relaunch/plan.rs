@@ -228,11 +228,6 @@ impl SpawnHost {
                 parked.provider
             )));
         }
-        if parked.model.as_deref().is_some_and(|model| {
-            matches!(model, "endpoint" | "local") || model.starts_with("endpoint:")
-        }) {
-            return refuse("resume_endpoint_unavailable");
-        }
         let Some(thread) = parked.thread() else {
             return refuse("provider_native_session_id_missing");
         };
