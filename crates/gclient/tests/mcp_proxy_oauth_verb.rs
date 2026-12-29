@@ -98,15 +98,17 @@ async fn auth_updates_the_project_only_after_successful_login() {
     let _claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)
         .expect("claim test daemon singleton")
         .expect("test daemon singleton is free");
+    let mut transcripts = Vec::new();
     for child_exit in [7, 0] {
         let daemon = MockDaemon::start("operator").await;
         daemon.allow_anonymous_health();
-        let context = operator(
-            cwd.path(),
-            home.path(),
-            &daemon,
-            &format!("exit {child_exit}"),
-        );
+        let script = if child_exit == 0 {
+            "printf '%s\\n' 'http://127.0.0.1:40123/' 'https://provider.invalid/authorize?state=fixture'"
+        } else {
+            "printf '%s\\n' 'http://127.0.0.1:40123/?code=fixture'; \
+             echo 'Error: OAuth authorization timed out' >&2; exit 7"
+        };
+        let context = operator(cwd.path(), home.path(), &daemon, script);
         for (method, path, status, body) in [healthy(), registered()] {
             daemon.enqueue(method, &path, status, body);
         }
@@ -138,8 +140,6 @@ async fn auth_updates_the_project_only_after_successful_login() {
         let requests = daemon.requests();
         assert_eq!(requests[0].authorization, None);
         if child_exit == 0 {
-            assert_eq!(output.stdout, format!("Authorized MCP server: {SERVER}\n"));
-            assert!(output.stderr.is_empty());
             assert_eq!(requests.len(), 4);
             assert_eq!(requests[3].method, "PUT");
             assert_eq!(requests[3].target, target);
@@ -148,10 +148,26 @@ async fn auth_updates_the_project_only_after_successful_login() {
                 Some(json!({"scope": "project", "project_id": PROJECT, "requires_oauth": true}))
             );
         } else {
-            assert!(output.stdout.is_empty());
             assert_eq!(requests.len(), 3);
         }
+        transcripts.push((output.stdout, output.stderr));
     }
+    assert_eq!(
+        transcripts,
+        [
+            (
+                String::new(),
+                "Error: OAuth authorization timed out; run auth again to retry\n".to_owned(),
+            ),
+            (
+                format!(
+                    "Authorize {SERVER} in your browser:\nhttp://127.0.0.1:40123/\n\
+                     Authorized MCP server: {SERVER}\n"
+                ),
+                String::new(),
+            ),
+        ],
+    );
 }
 
 #[tokio::test]
