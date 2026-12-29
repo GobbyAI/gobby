@@ -1,5 +1,15 @@
 pub(crate) const STREAM_UNAVAILABLE: &str = "Chat provider unavailable";
 
+/// The fixed text of the provider failure that an error frame's `code` names. It says only what
+/// kind of failure it was, so any chat may read it.
+pub fn provider_failure_text(code: &str) -> Option<&'static str> {
+    use TurnStreamError::{Auth, Connection, RateLimited, Timeout};
+    [RateLimited, Auth, Timeout, Connection]
+        .into_iter()
+        .map(TurnStreamError::client_error)
+        .find_map(|(kind, text)| (kind == code).then_some(text))
+}
+
 /// A stream failure without provider text, credentials, or request data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnStreamError {

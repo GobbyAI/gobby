@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use gobby_comms::attachments::{BindingError, Refusal};
 use gobby_comms::inbound::is_agent_control;
+use gobby_comms::inbound_access::allowed_senders;
 use gobby_comms::model::{ChannelConfig, CommsMessage};
 use gobby_comms::polling::SinkError;
 use gobby_comms::runtime::{ActiveChannel, ActiveChannels};
@@ -22,10 +23,8 @@ use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::store::{ADMITTED, ProjectSessions};
-use super::{
-    NativeOperator, Outgoing, operator_project, operator_scope, source_matches, value_uuid,
-};
+use super::store::{ADMITTED, MachineSessions};
+use super::{NativeOperator, Outgoing, source_matches, value_uuid};
 use crate::comms_activation::telegram::sender_label::{self, Seat};
 
 const AGENT_TARGET: &str = "agent_target";
@@ -42,7 +41,6 @@ pub(in crate::comms_activation) fn is_agent_menu(
     row: &CommsMessage,
 ) -> bool {
     channel.channel_type == "telegram"
-        && operator_project(channel).is_some()
         && row.content_type == "callback"
         && row.metadata_json["callback_action"] == AGENT_TARGET
 }
@@ -187,17 +185,45 @@ fn plain(name: &str) -> String {
     text
 }
 
-/// Whether `row` came from the operator `sender` in their own direct chat.
-fn in_operator_dm(row: &CommsMessage, sender: &str) -> bool {
+/// Whether `row` came from a sender the channel names, in their own private chat or one of its
+/// topics. `*` names nobody.
+fn from_named_sender(channel: &ChannelConfig, row: &CommsMessage) -> bool {
     let metadata = &row.metadata_json;
-    metadata["chat_id"].as_str() == Some(sender)
-        && metadata["external_user_id"].as_str() == Some(sender)
-        && metadata["conversation_type"] == "private"
-        && row.platform_thread_id.is_none()
+    metadata["conversation_type"] == "private"
+        && metadata["external_user_id"].as_str().is_some_and(|sender| {
+            metadata["chat_id"].as_str() == Some(sender)
+                && allowed_senders(&channel.config_json).contains(sender)
+        })
 }
 
-fn destination(chat: &str) -> Map<String, Value> {
-    Map::from_iter([("platform_destination".into(), json!(chat))])
+/// The chat, and the topic in it, that a command or press came from and is answered in.
+struct Place {
+    chat: String,
+    thread: Option<String>,
+}
+
+impl Place {
+    fn of(row: &CommsMessage) -> Option<Self> {
+        Some(Self {
+            chat: row.metadata_json["chat_id"].as_str()?.to_owned(),
+            thread: row.platform_thread_id.clone(),
+        })
+    }
+
+    fn conversation(&self) -> String {
+        match &self.thread {
+            Some(thread) => format!("topic:{}:{thread}", self.chat),
+            None => format!("dm:{}", self.chat),
+        }
+    }
+
+    fn destination(&self) -> Map<String, Value> {
+        let mut metadata = Map::from_iter([("platform_destination".into(), json!(self.chat))]);
+        if let Some(thread) = &self.thread {
+            metadata.insert("thread_id".into(), json!(thread));
+        }
+        metadata
+    }
 }
 
 /// A menu always fits one message, so an edit adds no chunk to record.
@@ -220,24 +246,21 @@ impl NativeOperator {
         let Some(selected) = selected.filter(|entry| entry.config.name == channel.name) else {
             return;
         };
-        let Some(chat) = row.metadata_json["chat_id"].as_str() else {
+        let Some(place) = Place::of(row) else {
             return;
         };
         let answer = async {
-            let scope = operator_scope(channel).filter(|(_, sender)| in_operator_dm(row, sender));
-            let Some((project, _)) = scope else {
-                let mut metadata = destination(chat);
-                if let Some(thread) = &row.platform_thread_id {
-                    metadata.insert("thread_id".into(), json!(thread));
-                }
-                return self.send(&selected, NOT_AUTHORIZED, metadata).await;
-            };
-            let menu = self.menu(channel.id, project, chat, 0).await?;
-            self.send_menu(&selected, project, chat, &menu).await
+            if !from_named_sender(channel, row) {
+                return self
+                    .send(&selected, NOT_AUTHORIZED, place.destination())
+                    .await;
+            }
+            let menu = self.menu(channel.id, &place, 0).await?;
+            self.send_menu(&selected, &place, &menu).await
         };
         let answer = async {
             if answer.await.is_err() {
-                self.undelivered(&selected, chat).await;
+                self.undelivered(&selected, &place).await;
             }
         };
         self.lease().scope(answer).await;
@@ -274,17 +297,13 @@ impl NativeOperator {
         lease: FenceCapture,
         commit: bool,
     ) -> Result<bool, SinkError> {
-        let Some((project, chat)) = operator_scope(channel) else {
-            return Ok(false);
-        };
-        let chat = chat.as_str();
         let metadata = &row.metadata_json;
-        if !in_operator_dm(row, chat)
-            || metadata["callback_status"] != "ok"
-            || value_uuid(&metadata["callback_project_id"]) != Some(project)
-        {
+        if !from_named_sender(channel, row) || metadata["callback_status"] != "ok" {
             return Ok(false);
         }
+        let Some(place) = Place::of(row) else {
+            return Ok(false);
+        };
         let Some(source) = value_uuid(&metadata["callback_source_id"]) else {
             return Ok(false);
         };
@@ -293,30 +312,27 @@ impl NativeOperator {
             let known_id = metadata["callback_source_message_id"]
                 .as_str()
                 .unwrap_or_default();
-            source_matches(source, channel.id, chat, known_id)
+            source_matches(source, channel.id, &place.chat, known_id)
                 && source.metadata_json["callback_action"] == AGENT_TARGET
                 && value_uuid(&source.metadata_json["agent_channel_id"]) == Some(channel.id)
         }) else {
             return self
-                .menu_refusal(&selected, chat, "This agent menu is invalid.")
+                .menu_refusal(&selected, &place, "This agent menu is invalid.")
                 .await;
         };
         let Some(press) = Press::parse(&row.content, channel.id) else {
             return self
-                .menu_refusal(&selected, chat, "This agent choice is invalid.")
+                .menu_refusal(&selected, &place, "This agent choice is invalid.")
                 .await;
         };
         if let Press::Choose { target, .. } = press {
-            let scope = ProjectSessions {
-                store: &self.store,
-                project,
-            };
-            let running = match scope.session(target).await? {
-                Some(session) => scope.eligible(&session, false).await?,
+            let sessions = MachineSessions(&self.store);
+            let running = match sessions.session(target).await? {
+                Some(session) => sessions.eligible(&session, false).await?,
                 None => false,
             };
             if !running {
-                return self.menu_refusal(&selected, chat, NOT_RUNNING).await;
+                return self.menu_refusal(&selected, &place, NOT_RUNNING).await;
             }
         }
         if !commit {
@@ -328,15 +344,15 @@ impl NativeOperator {
         }
         let (target, page) = match press {
             Press::Page(page) => {
-                let turned = self.refresh(&selected, &source, project, chat, page).await;
+                let turned = self.refresh(&selected, &source, &place, page).await;
                 if turned.is_err() {
-                    self.undelivered(&selected, chat).await;
+                    self.undelivered(&selected, &place).await;
                 }
                 return Ok(true);
             }
             Press::Choose { target, page } => (target, page),
         };
-        let conversation = format!("dm:{chat}");
+        let conversation = place.conversation();
         let switch =
             self.bindings
                 .switch_conversation(&channel.name, channel.id, &conversation, target);
@@ -347,10 +363,9 @@ impl NativeOperator {
                 }
                 _ => "This agent choice could not be saved.",
             };
-            return self.menu_refusal(&selected, chat, reason).await;
+            return self.menu_refusal(&selected, &place, reason).await;
         }
-        self.confirm(&selected, &source, project, target, page)
-            .await;
+        self.confirm(&selected, &source, &place, target, page).await;
         Ok(true)
     }
 
@@ -359,20 +374,17 @@ impl NativeOperator {
         &self,
         selected: &ActiveChannel,
         source: &CommsMessage,
-        project: Uuid,
+        place: &Place,
         target: Uuid,
         page: i64,
     ) {
-        let Some(chat) = source.metadata_json["platform_destination"].as_str() else {
-            return;
-        };
-        let refreshed = self.refresh(selected, source, project, chat, page).await;
+        let refreshed = self.refresh(selected, source, place, page).await;
         let note = if refreshed.is_ok() {
             ""
         } else {
             let replaced = async {
-                let menu = self.menu(selected.config.id, project, chat, page).await?;
-                self.send_menu(selected, project, chat, &menu).await
+                let menu = self.menu(selected.config.id, place, page).await?;
+                self.send_menu(selected, place, &menu).await
             };
             match replaced.await {
                 Ok(()) => ". A new menu was sent because the old one could not refresh.",
@@ -386,7 +398,7 @@ impl NativeOperator {
             .map_or_else(|| target.to_string(), |seat| plain(&seat.name));
         let answer = format!("Active agent: {name}{note}");
         if self
-            .send(selected, &answer, destination(chat))
+            .send(selected, &answer, place.destination())
             .await
             .is_err()
         {
@@ -397,27 +409,18 @@ impl NativeOperator {
         }
     }
 
-    /// The menu of the project's eligible live seats for the direct conversation of `chat`.
-    async fn menu(
-        &self,
-        channel: Uuid,
-        project: Uuid,
-        chat: &str,
-        page: i64,
-    ) -> Result<Menu, SinkError> {
-        let scope = ProjectSessions {
-            store: &self.store,
-            project,
-        };
+    /// The menu of every project's eligible live seats for the conversation at `place`.
+    async fn menu(&self, channel: Uuid, place: &Place, page: i64) -> Result<Menu, SinkError> {
+        let sessions = MachineSessions(&self.store);
         let mut eligible = Vec::new();
-        for session in scope.live_sessions(SEAT_LIMIT).await? {
-            if scope.eligible(&session, false).await? {
+        for session in sessions.live_sessions(SEAT_LIMIT).await? {
+            if sessions.eligible(&session, false).await? {
                 eligible.push(session.id);
             }
         }
         let seats = sender_label::seats(&self.store.pool, &eligible).await?;
         let current = self
-            .attached_session(channel, &format!("dm:{chat}"))
+            .attached_session(channel, &place.conversation())
             .await?;
         Ok(Menu::new(seats, current, channel, page))
     }
@@ -425,14 +428,12 @@ impl NativeOperator {
     async fn send_menu(
         &self,
         selected: &ActiveChannel,
-        project: Uuid,
-        chat: &str,
+        place: &Place,
         menu: &Menu,
     ) -> Result<(), SinkError> {
-        let mut metadata = destination(chat);
+        let mut metadata = place.destination();
         metadata.insert("callback_action".into(), json!(AGENT_TARGET));
         metadata.insert("agent_channel_id".into(), json!(selected.config.id));
-        metadata.insert("callback_project_id".into(), json!(project));
         if let Some(keyboard) = &menu.keyboard {
             metadata.insert("inline_keyboard".into(), keyboard.clone());
         }
@@ -444,15 +445,14 @@ impl NativeOperator {
         &self,
         selected: &ActiveChannel,
         source: &CommsMessage,
-        project: Uuid,
-        chat: &str,
+        place: &Place,
         page: i64,
     ) -> Result<(), SinkError> {
-        let menu = self.menu(selected.config.id, project, chat, page).await?;
+        let menu = self.menu(selected.config.id, place, page).await?;
         let edit = StoredEdit {
             source,
             content: &menu.text,
-            chat_id: chat,
+            chat_id: &place.chat,
             sender_label: None,
             inline_keyboard: menu.keyboard.as_ref(),
             callback_generation: 0,
@@ -479,10 +479,10 @@ impl NativeOperator {
     }
 
     /// The last word on an action whose answer failed; it may fail the same way.
-    async fn undelivered(&self, selected: &ActiveChannel, chat: &str) {
+    async fn undelivered(&self, selected: &ActiveChannel, place: &Place) {
         tracing::warn!(error_kind = "menu", "an agent menu action was not answered");
         let text = "The action could not be delivered.";
-        let _ = self.send(selected, text, destination(chat)).await;
+        let _ = self.send(selected, text, place.destination()).await;
     }
 
     /// Drops whatever the press `row` settled under; its inbound batch has ended.
@@ -503,11 +503,11 @@ impl NativeOperator {
     async fn menu_refusal(
         &self,
         selected: &ActiveChannel,
-        chat: &str,
+        place: &Place,
         reason: &str,
     ) -> Result<bool, SinkError> {
         if self.current(selected) {
-            let outgoing = Outgoing::text(reason, None, destination(chat), None);
+            let outgoing = Outgoing::text(reason, None, place.destination(), None);
             // A refused adapter call left a failed row and a log line, and the press stays
             // refused. A refusal that was not recorded fails the press.
             self.store
