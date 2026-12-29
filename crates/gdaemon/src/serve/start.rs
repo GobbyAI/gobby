@@ -710,6 +710,7 @@ where
         };
         let (applier, mut first_read) = match &started {
             Ok(started) => {
+                broker.configure_queue(&started.ctx.subscribe_config().borrow());
                 let routed = RoutedActivation {
                     settings: crate::logging::LogSettings::for_home(home),
                     backend_command: routed_backend_command(form, home)?,

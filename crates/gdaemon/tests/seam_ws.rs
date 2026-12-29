@@ -26,8 +26,7 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::websocket::broker::{
-    Batch, BroadcastBroker, BroadcastBrokerPublisher, ConnectionId, MAX_QUEUED_BATCHES,
-    Registration,
+    Batch, BroadcastBroker, BroadcastBrokerPublisher, ConnectionId, Registration,
 };
 use gobby_daemon::websocket::registry::ClaimMatch;
 use gobby_daemon::websocket::subscriptions::EntryMode;
@@ -472,6 +471,7 @@ async fn broadcast_burst_drains_in_order_after_socket_backpressure() {
 #[tokio::test(start_paused = true)]
 async fn targeted_close_acknowledges_retirement_write_when_queue_is_full() {
     let broker = BroadcastBroker::default();
+    broker.configure_queue(&queue_config(1));
     let mut writer = gated_writer(&broker, ConnectionId::new(32));
     let sender = broker.sender(&writer.registration);
     let mut in_flight = sender.send(WsFrame::Text("in-flight".into()));
@@ -483,14 +483,10 @@ async fn targeted_close_acknowledges_retirement_write_when_queue_is_full() {
         writer.attempts.recv().await,
         Some(Message::text("in-flight"))
     );
-    let receipts: Vec<_> = (0..MAX_QUEUED_BATCHES)
-        .map(|_| sender.send(WsFrame::Text("queued".into())))
-        .collect();
+    let queued = sender.send(WsFrame::Text("queued".into()));
     let mut close = sender.close(1001, "retirement".into());
     assert_eq!(in_flight.await, Err(WsSendRefused));
-    for receipt in receipts {
-        assert_eq!(receipt.await, Err(WsSendRefused));
-    }
+    assert_eq!(queued.await, Err(WsSendRefused));
     let Some(Message::Close(Some(frame))) = writer.attempts.recv().await else {
         panic!("expected retirement close");
     };
@@ -507,7 +503,7 @@ async fn targeted_close_acknowledges_retirement_write_when_queue_is_full() {
     );
 }
 
-use super::native_ws_transport::{Leg, Public, SeamBridge, within};
+use super::native_ws_transport::{Leg, Public, SeamBridge, queue_config, within};
 
 const BRIDGED_WELCOME: &str = r#"{"type":"welcome"}"#;
 const CONNECTED_REPLY: &str = r#"{"type":"fixture_connected"}"#;
@@ -1155,14 +1151,20 @@ async fn bridged_early_frames_relay_in_order_after_welcome() {
 }
 
 #[tokio::test]
-async fn bridged_greeting_backlog_uses_existing_queue_limit() {
+async fn bridged_greeting_backlog_uses_configured_byte_budget() {
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
     let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
+    fixture.bridge.configure_queue(&queue_config(1));
     let (mut public, mut leg) = fixture.keyed_before_welcome().await;
-    for _ in 0..=MAX_QUEUED_BATCHES {
-        public.send(Message::binary(b"fixture".as_slice())).await;
-    }
+    public.send(Message::binary(b"fixture".as_slice())).await;
+    let fence = b"first frame queued".as_slice();
+    public.send(Message::Ping(fence.into())).await;
+    assert_eq!(
+        public.next("first frame fits").await,
+        Message::Pong(fence.into())
+    );
+    public.send(Message::binary(Vec::new())).await;
     let overflow = Message::Close(Some(CloseFrame {
         code: CloseCode::Error,
         reason: "Broadcast queue overflow".into(),
