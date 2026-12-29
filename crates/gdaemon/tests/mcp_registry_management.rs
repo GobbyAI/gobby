@@ -713,7 +713,6 @@ async fn a_server_saved_earlier_with_a_reserved_name_can_be_disabled_and_removed
 #[tokio::test]
 async fn settings_stored_as_json_text_are_checked_like_the_start_reads_them() -> Result<()> {
     let world = World::open().await?;
-    let client = world.pool.get().await?;
     // In the escaped texts, only the parsed value shows the name.
     for (field, env, args) in [
         (
@@ -729,16 +728,17 @@ async fn settings_stored_as_json_text_are_checked_like_the_start_reads_them() ->
         ("args", json!(null), json!(r#"["${DATABASE_URL}"]"#)),
         ("args", json!(null), json!(r#"["${DATABASE\u005fURL}"]"#)),
     ] {
-        for (column, value) in [("env", &env), ("args", &args)] {
-            client
-                .execute(
-                    &format!(
-                        "UPDATE mcp_servers SET {column} = $1 WHERE id = $2 OR project_id = $3"
-                    ),
-                    &[value, &SEED_ID, &SOURCE],
-                )
-                .await?;
-        }
+        world
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE mcp_servers SET env = $1, args = $2 WHERE id = $3 OR project_id = $4",
+                &[&env, &args, &SEED_ID, &SOURCE],
+            )
+            .await?;
+        let seeded = world.global("mux-stdio").await?.context("seeded row")?;
+        assert_eq!((seeded.env, seeded.args), (Some(env), Some(args)));
         let (status, body) = world
             .send(&read_fixture(UPDATE)?, Caller::BreakGlass)
             .await?;
