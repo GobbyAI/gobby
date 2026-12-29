@@ -32,8 +32,12 @@ const CLAIMS: &[RouteClaim] = &[
     read_claim(checkout_queries::WORKTREES),
     read_claim(checkout_queries::WORKTREE_STATS),
     RouteClaim {
+        method: Some(Method::GET),
+        path: PathMatch::Exact(checkout_queries::OPERATOR_WORKTREES),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
         peer: PeerRule::LoopbackOnly,
-        ..read_claim(checkout_queries::OPERATOR_WORKTREES)
+        kind: Kind::Any,
     },
     read_claim(checkout_queries::CLONES),
     RouteClaim {
