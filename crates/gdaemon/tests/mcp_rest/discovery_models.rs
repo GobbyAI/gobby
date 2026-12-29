@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gobby_ai::AiState;
@@ -161,6 +162,549 @@ fn discovery_recommendation_renders_scoped_model_inputs_and_filters_model_output
             assert!(prompts.next().is_none(), "one user message per request");
         }
         assert!(fixture.log.relays().is_empty());
+        Ok(())
+    })
+}
+
+const CLASSIFIER_MODEL: &str = "classification-fixture";
+const HYBRID_PROMPT: &str = "fixture/classified-hybrid";
+
+struct Classifier {
+    generation: Model,
+    requests: Mutex<Vec<Value>>,
+    probabilities: Vec<f64>,
+    response_model: &'static str,
+    second_batch_model: Option<&'static str>,
+    reject_last_batch: bool,
+    first_batch_started: tokio::sync::Notify,
+    first_batch_cancelled: AtomicBool,
+}
+
+struct MarkCancelled<'a>(&'a AtomicBool);
+
+impl Drop for MarkCancelled<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl AiHost for Classifier {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        if !request.url.ends_with("/v1/systemone") {
+            return self.generation.send(request);
+        }
+        Box::pin(async move {
+            let body: Value = serde_json::from_slice(&request.body).expect("classifier request");
+            let answers = body["questions"]
+                .as_object()
+                .expect("classifier questions")
+                .keys()
+                .map(|key| {
+                    let index: usize = key
+                        .strip_prefix('c')
+                        .expect("positional key")
+                        .parse()
+                        .expect("position");
+                    (
+                        key.clone(),
+                        json!({"type": "noul", "noul": self.probabilities[index]}),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            let model = if answers.contains_key("c64") {
+                self.second_batch_model.unwrap_or(self.response_model)
+            } else {
+                self.response_model
+            };
+            self.requests
+                .lock()
+                .expect("classifier requests")
+                .push(body);
+            if self.reject_last_batch {
+                if answers.contains_key("c64") {
+                    self.first_batch_started.notified().await;
+                    return Ok(HostResponse {
+                        status: StatusCode::BAD_REQUEST,
+                        headers: Default::default(),
+                        body: Bytes::new(),
+                    });
+                }
+                let _cancel = MarkCancelled(&self.first_batch_cancelled);
+                self.first_batch_started.notify_one();
+                return std::future::pending().await;
+            }
+            Ok(HostResponse {
+                status: StatusCode::OK,
+                headers: Default::default(),
+                body: json!({
+                    "model": model,
+                    "answers": answers,
+                    "usage": {"input_tokens": 100},
+                })
+                .to_string()
+                .into(),
+            })
+        })
+    }
+
+    fn run(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+    ) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        self.generation.run(args, timeout)
+    }
+
+    fn which(&self, executable: &str) -> Option<PathBuf> {
+        self.generation.which(executable)
+    }
+
+    fn jitter(&self, low: f64, high: f64) -> f64 {
+        self.generation.jitter(low, high)
+    }
+}
+
+async fn seed_classifier_catalog(hub: &Hub) -> anyhow::Result<()> {
+    use gobby_daemon::mcp::registry::{ServerRow, write};
+
+    let local = CALLER_PROJECT.parse()?;
+    let other = OTHER_PROJECT.parse()?;
+    hub.pool
+        .transaction(None, async |tx| -> anyhow::Result<()> {
+            for (id, project_id, name) in [
+                (LOCAL, local, "shared"),
+                (super::discovery_vectors::FOREIGN, other, "private"),
+            ] {
+                assert!(
+                    write::create(
+                        tx,
+                        &ServerRow {
+                            id,
+                            project_id,
+                            name: name.into(),
+                            transport: "stdio".into(),
+                            url: None,
+                            command: Some("fixture-command".into()),
+                            args: None,
+                            env: None,
+                            headers: None,
+                            enabled: true,
+                            description: None,
+                            requires_oauth: false,
+                            oauth_provider: None,
+                            connect_timeout: None,
+                            template_id: None,
+                            template_values: None,
+                            runtime_hook: None,
+                        }
+                    )
+                    .await?
+                );
+            }
+            Ok(())
+        })
+        .await?;
+    // The project prompt writer is internal to the runtime family. Seed its full row
+    // and require the same public reader the recommender uses before running the case.
+    hub.pool.get().await?.execute(
+        "INSERT INTO prompts (id, name, description, content, version, variables, scope, source_path, project_id, enabled)
+         VALUES (gen_random_uuid(), $1, '', $2, '1.0', NULL, 'project', NULL, $3::text::uuid, TRUE)",
+        &[&HYBRID_PROMPT, &"Task: {{ task_description }}. Candidates: {{ candidate_list }}. Limit: {{ top_k }}", &CALLER_PROJECT],
+    ).await?;
+    gobby_templates::prompt_loader::load_prompt(&hub.pool, HYBRID_PROMPT, Some(CALLER_PROJECT))
+        .await?;
+    Ok(())
+}
+
+struct RerankCase<'a> {
+    mode: &'a str,
+    search_mode: &'a str,
+    evaluated_model: &'a str,
+    evaluated_backend: &'a str,
+    response_model: &'static str,
+    second_batch_model: Option<&'static str>,
+    reject_last_batch: bool,
+    min_probability: f64,
+    top_k: usize,
+    probabilities: Vec<f64>,
+}
+
+impl Default for RerankCase<'_> {
+    fn default() -> Self {
+        Self {
+            mode: "enforce",
+            search_mode: "hybrid",
+            evaluated_model: CLASSIFIER_MODEL,
+            evaluated_backend: "response:classification-fixture",
+            response_model: CLASSIFIER_MODEL,
+            second_batch_model: None,
+            reject_last_batch: false,
+            min_probability: 0.7,
+            top_k: 3,
+            probabilities: vec![0.7, 0.9, 0.9, 0.69],
+        }
+    }
+}
+
+async fn classify_recommendations(
+    hub: &Hub,
+    case: RerankCase<'_>,
+) -> anyhow::Result<(Value, Arc<Classifier>)> {
+    seed_classifier_catalog(hub).await?;
+    let host = Arc::new(Classifier {
+        generation: Model::default(),
+        requests: Mutex::new(Vec::new()),
+        probabilities: case.probabilities,
+        response_model: case.response_model,
+        second_batch_model: case.second_batch_model,
+        reject_last_batch: case.reject_last_batch,
+        first_batch_started: tokio::sync::Notify::new(),
+        first_batch_cancelled: AtomicBool::new(false),
+    });
+    let mut hits: Vec<_> = (0..host.probabilities.len())
+        .map(|index| {
+            let tool = if index == 0 {
+                "inspect".to_owned()
+            } else {
+                format!("inspect_{index}")
+            };
+            hit(
+                Uuid::from_u128(0x2757_3000 + index as u128),
+                LOCAL,
+                "shared",
+                &tool,
+                0.9 - index as f32 * 0.001,
+            )
+        })
+        .collect();
+    hits.push(hit(
+        POINT,
+        super::discovery_vectors::FOREIGN,
+        "private",
+        "foreign_tool",
+        0.99,
+    ));
+    let vectors = Vectors::new(hits).await?;
+    let (mut epoch, mut extensions) = vectors.context_parts(hub).await?;
+    let ai_values = json!({
+        "ai.generation.endpoints.discovery-fixture.api_base": "http://127.0.0.1:9/v1",
+        "ai.generation.endpoints.discovery-fixture.model": "fixture-model",
+        "ai.generation.endpoints.discovery-fixture.protocol": "openai-compatible",
+        "ai.decisions.api_base": "http://classification.test",
+        "ai.decisions.wire_api": "systemone",
+        "ai.decisions.model": CLASSIFIER_MODEL,
+        "ai.decisions.identity_contract": "response_version",
+        "ai.decisions.tool_rerank.mode": case.mode,
+        "ai.decisions.tool_rerank.evaluated_model": case.evaluated_model,
+        "ai.decisions.tool_rerank.evaluated_backend": case.evaluated_backend,
+        "ai.decisions.tool_rerank.min_probability": case.min_probability,
+        "recommend_tools.candidates": ["endpoint:discovery-fixture/fixture-model"],
+    });
+    let document = serde_json::from_value(json!({
+        "active_values": ai_values, "active_bindings": {}, "desired_values": {},
+        "desired_bindings": {}, "desired_overrides": {}, "pending_restart_keys": [],
+        "failed_live_keys": {},
+    }))?;
+    let config = AiConfigSnapshot::from_active(
+        ActiveState {
+            revision: epoch.revision,
+            document,
+        },
+        "classified-discovery-fixture",
+    )?;
+    let (_config_sender, receiver) = watch::channel(Some(Arc::new(config)));
+    let ai = AiState::new(receiver, Arc::new(NoSecrets), host.clone());
+    extensions.insert(TextGenerationService::new(Arc::clone(&ai)));
+    extensions.insert(ai);
+    Arc::make_mut(&mut epoch.active_values)
+        .extend(ai_values.as_object().expect("active values").clone());
+    Arc::make_mut(&mut epoch.active_values).insert(
+        "recommend_tools.hybrid_rerank_prompt_path".into(),
+        json!(HYBRID_PROMPT),
+    );
+    let mut handles = ContextHandles::new(None, epoch);
+    handles.serve_pool = Some(Arc::clone(&hub.pool));
+    let context = handles
+        .install(extensions, GatewayMount::Native, no_node_name())
+        .await;
+    let fixture = Fixture::new(hub).await;
+    let door = fixture.discovery_door_with_context(Some(context));
+    let request = Req::post(RECOMMEND, &json!({
+        "task_description": "inspect the project", "search_mode": case.search_mode, "top_k": case.top_k,
+    })).agent();
+    let response = send(&door, &request).await;
+    assert_eq!(response.status, 200);
+    assert!(fixture.log.relays().is_empty());
+    Ok((response.body, host))
+}
+
+#[test]
+fn discovery_enforces_classifier_order_floor_and_scope() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(&hub, RerankCase::default()).await?;
+        assert_eq!(reply["search_mode"], "decide", "{reply}");
+        assert_eq!(reply["semantic_candidates"], 4);
+        let rows = reply["recommendations"]
+            .as_array()
+            .expect("recommendations");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["tool"].as_str())
+                .collect::<Vec<_>>(),
+            [Some("inspect_1"), Some("inspect_2"), Some("inspect")]
+        );
+        assert_eq!(reply["recommendation"], reply["recommendations"]);
+        let requests = host.requests.lock().expect("classifier requests");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0]["state"],
+            json!({"request": "inspect the project"})
+        );
+        assert_eq!(
+            requests[0]["questions"]
+                .as_object()
+                .expect("questions")
+                .len(),
+            4
+        );
+        assert!(
+            requests[0]["questions"]["c0"]["instructions"]
+                .as_str()
+                .expect("instruction")
+                .contains("shared/inspect")
+        );
+        assert!(
+            host.generation
+                .0
+                .lock()
+                .expect("generation requests")
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_accepts_an_empty_classified_result() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                min_probability: 0.95,
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "decide", "{reply}");
+        assert_eq!(reply["recommendations"], json!([]));
+        assert_eq!(reply["semantic_candidates"], 4);
+        assert!(
+            host.generation
+                .0
+                .lock()
+                .expect("generation requests")
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_preserves_the_incumbent_on_backend_mismatch() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                response_model: "unverified-backend-version",
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "hybrid", "{reply}");
+        assert_eq!(
+            reply["recommendations"],
+            json!([
+                {"server": "shared", "tool": "inspect", "reason": "matches the task"}
+            ])
+        );
+        assert_eq!(host.requests.lock().expect("classifier requests").len(), 1);
+        assert_eq!(
+            host.generation.0.lock().expect("generation requests").len(),
+            1
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_splits_classifier_batches_and_applies_top_k_after_ranking() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                top_k: 33,
+                probabilities: vec![0.8; 65],
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "decide", "{reply}");
+        assert_eq!(reply["semantic_candidates"], 65);
+        let rows = reply["recommendations"]
+            .as_array()
+            .expect("recommendations");
+        assert_eq!(rows.len(), 33);
+        assert_eq!(rows[32]["tool"], "inspect_32");
+        let requests = host.requests.lock().expect("classifier requests");
+        let mut sizes: Vec<_> = requests
+            .iter()
+            .map(|request| request["questions"].as_object().expect("questions").len())
+            .collect();
+        sizes.sort_unstable();
+        assert_eq!(sizes, [1, 64]);
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_keeps_the_incumbent_when_classifier_batches_disagree() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                top_k: 33,
+                probabilities: vec![0.8; 65],
+                second_batch_model: Some("other-batch-version"),
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "hybrid", "{reply}");
+        assert_eq!(
+            reply["recommendations"],
+            json!([
+                {"server": "shared", "tool": "inspect", "reason": "matches the task"}
+            ])
+        );
+        assert_eq!(host.requests.lock().expect("classifier requests").len(), 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_cancels_the_other_classifier_batch_on_rejection() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                top_k: 33,
+                probabilities: vec![0.8; 65],
+                reject_last_batch: true,
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "hybrid", "{reply}");
+        assert_eq!(host.requests.lock().expect("classifier requests").len(), 2);
+        assert!(host.first_batch_cancelled.load(Ordering::SeqCst));
+        assert_eq!(
+            host.generation.0.lock().expect("generation requests").len(),
+            1
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_shadow_keeps_the_incumbent_when_classifier_matches() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                mode: "shadow",
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "hybrid", "{reply}");
+        assert_eq!(
+            reply["recommendations"],
+            json!([
+                {"server": "shared", "tool": "inspect", "reason": "matches the task"}
+            ])
+        );
+        assert_eq!(host.requests.lock().expect("classifier requests").len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_semantic_search_with_enforce_never_consults_classifier() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                search_mode: "semantic",
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "semantic", "{reply}");
+        assert_eq!(reply["total_results"], 3);
+        assert!(
+            host.requests
+                .lock()
+                .expect("classifier requests")
+                .is_empty()
+        );
+        assert!(
+            host.generation
+                .0
+                .lock()
+                .expect("generation requests")
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_off_hybrid_keeps_incumbent_without_consulting_classifier() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (reply, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                mode: "off",
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(reply["search_mode"], "hybrid", "{reply}");
+        assert_eq!(
+            reply["recommendations"],
+            json!([
+                {"server": "shared", "tool": "inspect", "reason": "matches the task"}
+            ])
+        );
+        assert!(
+            host.requests
+                .lock()
+                .expect("classifier requests")
+                .is_empty()
+        );
+        assert_eq!(
+            host.generation.0.lock().expect("generation requests").len(),
+            1
+        );
         Ok(())
     })
 }
