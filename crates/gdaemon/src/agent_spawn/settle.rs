@@ -220,7 +220,7 @@ pub(super) async fn started(
     if let Some(task) = attempt.claimed_task {
         transfer_claim(tx, attempt, task).await?;
     }
-    clear_dispatch_mutex_by_run_in(tx, run).await?;
+    // The run keeps its task lease until it ends.
     if !prompt_pending {
         report_started(tx, attempt, claim, None).await?;
     }

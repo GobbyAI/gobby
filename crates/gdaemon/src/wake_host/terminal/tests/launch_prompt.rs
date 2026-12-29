@@ -2,6 +2,8 @@ use std::io::Write;
 use std::path::Path;
 
 use gobby_agents::capture::TerminalIncarnation;
+use gobby_agents::runs::restart;
+use gobby_agents::spawn_resume_metadata::record_provider_native_session;
 use gobby_core::admission::{AgentClaims, PeerClaimant, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::hook_ledger::EpochScope;
@@ -9,6 +11,7 @@ use gobby_core::process_identity::process_birth_identity;
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{AdapterExecution, AdmittedDelivery};
 use gobby_ingress::envelope::Envelope;
+use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::write::verified_submit::{
     ComposerKey, VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard, reserve_launch_prompt_in,
 };
@@ -24,12 +27,16 @@ use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 
 use super::super::launch;
 use super::*;
-use crate::agent_spawn::{SpawnHost, SpawnIo, TerminalHealth};
+use crate::agent_spawn::{LaunchPlan, Relaunch, SpawnHost, SpawnIo, TerminalHealth};
 use crate::front_door::hook_execution::lanes::fixture_lane_handles;
 use crate::front_door::hook_execution::{HookExecution, RulePass, receipt_store};
 use crate::front_door::hook_runtime::policy::UnboundActivation;
 use crate::hook_handlers::test_support::event;
-use crate::hub_launch::composition::{AdmittedLaunch, LaunchIdentity, LaunchReceipt};
+use crate::hub_launch::HubLaunchReply;
+use crate::hub_launch::composition::{
+    AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt,
+};
+use crate::node_commands::{Sandbox, SandboxBackend, SandboxMode, SpawnPayload};
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
 const MULTILINE: &str = "first synthetic line\nsecond synthetic line";
@@ -2096,6 +2103,330 @@ async fn unconfirmed_launch_prompt_ends_the_run_with_a_prompt_neutral_reason() -
         assert!(!log.contains(marker));
     }
     assert_eq!(rig.pane.writes(), [(Kind::Paste, MULTILINE.to_owned())]);
+    Ok(())
+}
+
+/// Launches a successor that reports its resumed start, and records what ends it.
+struct RelaunchIo {
+    host: Arc<NativeAttentionHost>,
+    pane: Arc<Pane>,
+    prompt: std::path::PathBuf,
+    /// The first launch starts its process but its reply is lost, and no other is prepared.
+    lose_reply: bool,
+    launched: StdMutex<Vec<LaunchIdentity>>,
+    stopped: PromptStop,
+    revoked: StdMutex<Vec<Uuid>>,
+}
+
+impl SpawnIo for RelaunchIo {
+    fn node_connected(&self, _: Uuid) -> bool {
+        false
+    }
+
+    fn launch<'a>(
+        &'a self,
+        launch: AdmittedLaunch<'a>,
+        _: tokio::time::Instant,
+    ) -> BoxFut<'a, LaunchReceipt> {
+        Box::pin(async move {
+            let identity = launch.identity;
+            let terminal = identity.terminal_id.expect("a terminal for the successor");
+            let key = terminal.to_string();
+            let live = self
+                .pane
+                .pool
+                .transaction(None, async |tx| {
+                    let locator = format!("native:{EPOCH}:{key}");
+                    gobby_terminals::repository::promote_live_in(
+                        tx, terminal, &key, &locator, EPOCH,
+                    )
+                    .await
+                    .map_err(anyhow::Error::from)
+                })
+                .await
+                .expect("the successor's terminal goes live");
+            assert!(live);
+            self.pane.ledger.lock().await.record_spawn(&key, EPOCH);
+            self.host.observe_launch_start(
+                identity.child_session_id,
+                identity.project_id,
+                &start_event(&identity, "resume", SessionSource::Claude),
+                identity.run_id,
+            );
+            self.launched.lock().unwrap().push(identity.clone());
+            if self.lose_reply {
+                return LaunchReceipt {
+                    identity,
+                    outcome: LaunchOutcome::InDoubt,
+                };
+            }
+            let reply = HubLaunchReply {
+                success: true,
+                run_id: identity.run_id.to_string(),
+                child_session_id: Some(identity.child_session_id.to_string()),
+                status: "running".to_owned(),
+                pid: Some(4242),
+                backend: Some("native".to_owned()),
+                error: None,
+                error_detail: None,
+                message: None,
+                codex_session_id: None,
+                terminal_id: Some(key),
+                locator: None,
+                retryable_infrastructure: false,
+                prior_attempt: None,
+            };
+            LaunchReceipt {
+                identity,
+                outcome: LaunchOutcome::HubReply(Box::new(reply)),
+            }
+        })
+    }
+
+    fn health(&self, _: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
+        assert!(
+            self.lose_reply,
+            "a direct relaunch knows the terminal it launched"
+        );
+        Box::pin(async { TerminalHealth::Live })
+    }
+
+    fn prepare_hub<'a>(
+        &'a self,
+        _: &'a SpawnPayload,
+        cwd: &'a str,
+    ) -> BoxFut<'a, Option<LaunchPlan>> {
+        Box::pin(async move {
+            if self.lose_reply && !self.launched.lock().unwrap().is_empty() {
+                return None;
+            }
+            let mut plan = LaunchPlan::new(Vec::new(), Default::default(), cwd.to_owned());
+            plan.prompt_path = Some(self.prompt.clone());
+            Some(plan)
+        })
+    }
+
+    fn compensate(&self, run: Uuid, _: bool) -> BoxFut<'_, bool> {
+        self.revoked.lock().unwrap().push(run);
+        Box::pin(async { true })
+    }
+
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
+        self.stopped.stop_unsettled_launch(run, terminal)
+    }
+
+    fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>> {
+        Box::pin(async { Some(Vec::new()) })
+    }
+
+    fn sandbox_settings(&self) -> Option<Arc<serde_json::Map<String, Value>>> {
+        None
+    }
+}
+
+/// The child session, its parked run and the checkout that run needs.
+async fn parked_run(rig: &Rig) -> Result<(Uuid, Uuid, tempfile::TempDir)> {
+    let pool = &rig.pane.pool;
+    let (child, old_terminal) = rig.seat(940).await?;
+    let (parent, _) = rig.seat(1940).await?;
+    claude(rig, child).await?;
+    let original = id(943);
+    let workspace = tempfile::tempdir()?;
+    let sandbox = Sandbox {
+        enabled: true,
+        backend: SandboxBackend::Srt,
+        mode: SandboxMode::Permissive,
+        allow_network: false,
+        extra_read_paths: Vec::new(),
+        extra_write_paths: Vec::new(),
+        extra_deny_read_paths: Vec::new(),
+        extra_deny_write_paths: Vec::new(),
+        allowed_domains: Vec::new(),
+        denied_domains: Vec::new(),
+        allow_git_network: false,
+        allow_package_registries: false,
+        allow_unix_sockets: Vec::new(),
+    };
+    let metadata = json!({
+        "provider": "claude",
+        "cwd": workspace.path(),
+        "project_id": PROJECT,
+        "parent_session_id": parent,
+        "execution_mode": "one_shot",
+        "sandbox_config": sandbox,
+    });
+    rig.pane
+        .execute(
+            "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                     terminal_id, provider, prompt, status, resume_metadata_json)
+             VALUES ($1, $2, $3, $4, $5, 'claude', 'synthetic task', 'running', $6)",
+            &[&original, &LOCAL, &parent, &child, &old_terminal, &metadata],
+        )
+        .await;
+    rig.pane
+        .execute(
+            "UPDATE terminals SET agent_run_id = $2 WHERE id = $1",
+            &[&old_terminal, &original],
+        )
+        .await;
+    rig.pane
+        .execute(
+            "UPDATE sessions SET agent_run_id = $2 WHERE id = $1",
+            &[&child, &original],
+        )
+        .await;
+
+    // The product's own writes park the run.
+    record_provider_native_session(pool, original, LOCAL, child, "fixture-thread").await?;
+    let exited = pool
+        .transaction(None, async |tx| {
+            gobby_terminals::repository::exit_run_terminal_in(tx, old_terminal, &[])
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await?;
+    assert!(exited);
+    let sink: StatusSink = Arc::new(|_| {});
+    assert_eq!(
+        restart::reconcile(pool, LOCAL, &sink, Some(&[original]), &[]).await?,
+        1
+    );
+    Ok((child, original, workspace))
+}
+
+fn relaunch_io(
+    rig: &Rig,
+    prompt: &std::path::Path,
+    lose_reply: bool,
+) -> Result<(Arc<RelaunchIo>, SpawnHost)> {
+    let host = &rig.published.as_ref().context("published host")?.host;
+    let io = Arc::new(RelaunchIo {
+        host: Arc::clone(host),
+        pane: Arc::clone(&rig.pane),
+        prompt: prompt.to_owned(),
+        lose_reply,
+        launched: StdMutex::default(),
+        stopped: PromptStop::default(),
+        revoked: StdMutex::default(),
+    });
+    let spawn = SpawnHost::new(
+        Arc::clone(&rig.pane.pool),
+        LOCAL,
+        io.clone(),
+        Duration::ZERO,
+    )?
+    .with_launch_attention(Some(Arc::clone(host)));
+    Ok((io, spawn))
+}
+
+/// The daemon stops after the process started and before it recorded that.
+#[tokio::test]
+async fn a_live_relaunch_whose_prompt_was_never_sent_is_stopped_and_not_handed_over() -> Result<()>
+{
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let (child, original, _workspace) = parked_run(&rig).await?;
+    let file = private_prompt(MULTILINE)?;
+    let (io, spawn) = relaunch_io(&rig, file.path(), true)?;
+
+    let outcome = spawn.relaunch(original).await;
+
+    let launched = io.launched.lock().unwrap().clone();
+    let [successor] = launched.as_slice() else {
+        anyhow::bail!("expected one launch: {outcome:?}");
+    };
+    let run = successor.run_id;
+    let terminal = successor.terminal_id.context("successor terminal")?;
+    assert_eq!(outcome.ok(), Some(Relaunch::InDoubt { run }));
+
+    assert_eq!(spawn.settle_relaunches().await?, 1);
+
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT r.status, r.terminal_reason, t.state, t.attempt_generation,
+                    s.agent_run_id = r.id, r.resume_metadata_json ? 'native_spawn_phase',
+                    (SELECT count(*) FROM inter_session_messages
+                     WHERE from_session = $2 AND message_type = 'agent_recovery')
+             FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id
+             JOIN sessions s ON s.id = r.child_session_id WHERE r.id = $1",
+            &[&run, &child],
+        )
+        .await?;
+    assert_eq!(
+        *io.stopped.0.lock().unwrap(),
+        [(run, terminal, row.get::<_, i32>(3))]
+    );
+    assert_eq!(row.get::<_, &str>(0), "cancelled");
+    assert_eq!(row.get::<_, Option<&str>>(1), Some("daemon_stop"));
+    assert_eq!(row.get::<_, &str>(2), "exited");
+    assert_eq!(row.get::<_, Option<bool>>(4), Some(true));
+    assert!(!row.get::<_, bool>(5));
+    assert_eq!(row.get::<_, i64>(6), 0, "nothing was handed over");
+    assert_eq!(io.launched.lock().unwrap().len(), 1);
+    assert!(rig.pane.writes().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relaunch_with_an_unconfirmed_prompt_stops_its_process_and_parks_again() -> Result<()> {
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let (child, original, _workspace) = parked_run(&rig).await?;
+    let file = private_prompt(MULTILINE)?;
+    let (io, spawn) = relaunch_io(&rig, file.path(), false)?;
+    rig.pane.uncertain_paste.store(true, Ordering::SeqCst);
+
+    let outcome = spawn.relaunch(original).await;
+
+    let launched = io.launched.lock().unwrap().clone();
+    let [successor] = launched.as_slice() else {
+        anyhow::bail!("expected one launch: {outcome:?}");
+    };
+    let run = successor.run_id;
+    let terminal = successor.terminal_id.context("successor terminal")?;
+    assert_eq!(
+        outcome.ok(),
+        Some(Relaunch::Refused {
+            run: Some(run),
+            error: "launch_prompt_submission_unconfirmed".to_owned(),
+        })
+    );
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT r.status, r.terminal_reason, t.state, t.attempt_generation,
+                    s.agent_run_id = r.id, r.resume_metadata_json ? 'native_spawn_phase',
+                    (r.resume_metadata_json ->> 'daemon_stop_resume_failure_count')::int,
+                    o.resume_metadata_json ->> 'daemon_stop_resume_consumed_by_run_id',
+                    (SELECT count(*) FROM inter_session_messages
+                     WHERE from_session = $3 AND message_type = 'agent_recovery')
+             FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id
+             JOIN sessions s ON s.id = r.child_session_id JOIN agent_runs o ON o.id = $2
+             WHERE r.id = $1",
+            &[&run, &original, &child],
+        )
+        .await?;
+    assert_eq!(row.get::<_, &str>(0), "cancelled");
+    assert_eq!(row.get::<_, Option<&str>>(1), Some("daemon_stop"));
+    assert_eq!(row.get::<_, &str>(2), "exited");
+    assert_eq!(
+        *io.stopped.0.lock().unwrap(),
+        [(run, terminal, row.get::<_, i32>(3))]
+    );
+    assert_eq!(row.get::<_, Option<bool>>(4), Some(true));
+    assert!(!row.get::<_, bool>(5));
+    assert_eq!(row.get::<_, Option<i32>>(6), Some(1));
+    assert_eq!(
+        row.get::<_, Option<&str>>(7),
+        Some(run.to_string().as_str())
+    );
+    assert_eq!(row.get::<_, i64>(8), 0);
+    assert_eq!(*io.revoked.lock().unwrap(), [original, run]);
+    assert_eq!(rig.pane.writes(), [(Kind::Paste, MULTILINE.to_owned())]);
+    assert!(!file.path().try_exists()?);
     Ok(())
 }
 

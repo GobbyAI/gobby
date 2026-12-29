@@ -34,6 +34,8 @@ mod endpoints;
 mod lifecycle;
 #[path = "mcp_spawn_model_refresh.rs"]
 mod model_refresh;
+#[path = "mcp_spawn_relaunch.rs"]
+mod relaunch;
 #[path = "mcp_spawn_task_state.rs"]
 mod task_state;
 
@@ -107,6 +109,14 @@ pub(crate) struct FakeIo {
     secret_pause: Option<Arc<Pause>>,
     /// What each launch was to start, on the hub or on a node.
     payloads: Mutex<Vec<SpawnPayload>>,
+    prepare_refuses: bool,
+    prepare_pause: Option<Arc<Pause>>,
+    /// The only run whose credential can be revoked. `None` limits nothing.
+    revoke_only: Mutex<Option<Uuid>>,
+    /// Every preparation, launch, stop and completed revoke, in order.
+    effects: Mutex<Vec<(&'static str, Uuid)>>,
+    /// The provider session and prompt of the last hub preparation.
+    prepared_resume: Mutex<Option<(Option<String>, String)>>,
 }
 
 #[cfg(unix)]
@@ -155,6 +165,17 @@ impl SpawnIo for FakeIo {
                 .unwrap()
                 .push(payload.code_index_preflight.clone());
             self.payloads.lock().unwrap().push(payload.clone());
+            let run = payload.run_id.parse().expect("fixture run id");
+            self.effects.lock().unwrap().push(("prepare", run));
+            *self.prepared_resume.lock().unwrap() =
+                Some((payload.resume_session_id.clone(), payload.prompt.clone()));
+            if let Some(pause) = &self.prepare_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            if self.prepare_refuses {
+                return None;
+            }
             Some(LaunchPlan::new(
                 Vec::new(),
                 Default::default(),
@@ -243,6 +264,10 @@ impl SpawnIo for FakeIo {
         Box::pin(async move {
             let identity = launch.identity;
             *self.last_launch.lock().expect("launch log") = Some(identity.clone());
+            self.effects
+                .lock()
+                .unwrap()
+                .push(("launch", identity.run_id));
             *self.launch_budget.lock().unwrap() =
                 Some(deadline.saturating_duration_since(Instant::now()));
             if let Some(pause) = &self.launch_pause {
@@ -321,7 +346,8 @@ impl SpawnIo for FakeIo {
     fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
         Box::pin(async move {
             *self.stop_seen_at_compensation.lock().unwrap() = *self.confirmed_stop.lock().unwrap();
-            if self.revoke_unavailable {
+            let only = *self.revoke_only.lock().unwrap();
+            if self.revoke_unavailable || only.is_some_and(|only| only != run) {
                 self.revoke_needs_retry.store(true, Ordering::SeqCst);
                 self.compensation_finished.notify_one();
                 return false;
@@ -337,6 +363,7 @@ impl SpawnIo for FakeIo {
                     return false;
                 }
             }
+            self.effects.lock().unwrap().push(("revoke", run));
             *self.compensated_run.lock().unwrap() = Some((run, clean_isolation));
             if clean_isolation {
                 self.cleanup_count.fetch_add(1, Ordering::SeqCst);
@@ -346,12 +373,13 @@ impl SpawnIo for FakeIo {
         })
     }
 
-    fn stop_unsettled_launch(&self, _: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
         Box::pin(async move {
             *self.stopped_terminal.lock().unwrap() = Some(terminal.terminal_id);
             if self.stop_unconfirmed || self.refuse_next_stop.swap(false, Ordering::SeqCst) {
                 return false;
             }
+            self.effects.lock().unwrap().push(("stop", run));
             *self.confirmed_stop.lock().unwrap() = Some(terminal.terminal_id);
             true
         })

@@ -11,10 +11,13 @@ mod model;
 mod preflight;
 #[cfg(unix)]
 pub(crate) mod production;
+mod relaunch;
 pub(crate) mod request;
 mod retirement;
 mod safety;
 mod settle;
+
+pub use relaunch::Relaunch;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -120,7 +123,7 @@ pub struct LaunchPlan {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     cwd: String,
-    prompt_path: Option<PathBuf>,
+    pub(crate) prompt_path: Option<PathBuf>,
 }
 
 impl LaunchPlan {
@@ -198,6 +201,8 @@ pub struct SpawnHost {
     work: Mutex<JoinSet<()>>,
     recovery_lock: Arc<tokio::sync::Mutex<()>>,
     retirement_lock: tokio::sync::Mutex<()>,
+    /// Held for each relaunch, so settling never takes a live one for an abandoned one.
+    relaunch_lock: tokio::sync::Mutex<()>,
     completion: Option<Arc<dyn CompletionDelivery>>,
     occupancy: Option<Arc<SpawnOccupancy>>,
     launch_attention: Option<Arc<NativeAttentionHost>>,
@@ -242,6 +247,7 @@ impl SpawnHost {
             work: Mutex::new(JoinSet::new()),
             recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             retirement_lock: tokio::sync::Mutex::new(()),
+            relaunch_lock: tokio::sync::Mutex::new(()),
             completion: None,
             occupancy: None,
             launch_attention: None,

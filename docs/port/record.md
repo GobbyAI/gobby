@@ -9452,7 +9452,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Additional native spawn activation checks (#27399, #26054).** `crates/gdaemon/src/agent_spawn/isolation.rs` owns reconciling an owned directory or branch left after Git creation began and before its durable creation proof, including failure, deadline and daemon loss. `crates/gdaemon/src/agent_spawn/dispatch.rs` enforces the stricter native policy of refusing a disabled or non-SRT agent sandbox. `crates/gdaemon/src/agent_spawn/production.rs` starts the host once per lease, so an activation failure such as an exceeded SRT lock wait leaves it unavailable for that lease. The `agent_started` receipt's `claim` field records the request. The task owner and the run's `claimed_session_id` record the outcome. Activation requires a passing Linux CI build of the landed code. The local cross-check stopped at `openssl-sys` and `whisper-rs-sys`. Windows compile legs remain with release CI.
 
-- **Native spawn task actionability (#27399).** Admission and claim settlement share Python's close and escalation predicate on the locked task. An open task and a task with a needs-human, awaiting-human-review, or deferred hold can be claimed. Settlement preserves the hold and lets the database project the state. When the task closes or escalates after admission, the run can settle as running without a child claim. Settlement clears its `claimed_session_id`, removes the dispatch reservation, and logs the skipped transfer with the run and task IDs. The local MCP response arrives as `starting` before settlement. Its `claim` field and the `agent_started` receipt report the requested claim. Use the task owner and the run's `claimed_session_id` to read the outcome.
+- **Native spawn task actionability (#27399).** Admission and claim settlement share Python's close and escalation predicate on the locked task. An open task and a task with a needs-human, awaiting-human-review, or deferred hold can be claimed. Settlement preserves the hold and lets the database project the state. When the task closes or escalates after admission, the run can settle as running without a child claim. Settlement clears its `claimed_session_id` and logs the skipped transfer with the run and task IDs. The local MCP response arrives as `starting` before settlement. Its `claim` field and the `agent_started` receipt report the requested claim. Use the task owner and the run's `claimed_session_id` to read the outcome.
+
+- **Native spawn task lease (#27399, #27435).** As in Python, a run that claims a task keeps the task's dispatch lease from admission until it ends, and `spawn_lease_run_id` names the run that took it. Admission refuses a claiming spawn only while a lease is active, so a lease left behind by an ended run stops blocking when it expires after ten minutes. Before native spawn goes live, the agent monitor's `dispatch-mutex-refresh` step (#27256) must run. It renews the leases of live runs.
 
 - **Native spawn completion replay (#27399).** While `spawn_agent` stays in Proxy, Python replays the durable `completion_subscribers` ledger on startup through `CompletionSubscriberRecovery` in `crates/gdaemon/src/lifecycle/recovery.rs` and `src/gobby/runner_lifecycle_agents.py`. Before native activation, `crates/gdaemon/src/completion_delivery.rs` and `crates/gdaemon/src/agent_spawn/retirement.rs` must carry that replay into Rust and retry undelivered completions on the same lease. Keep each subscriber pending until delivery is acknowledged and retry pending rows in bounded passes. Prove that an interruption after retirement commits and before delivery wakes the subscriber once without repeating cleanup.
 
@@ -11889,6 +11891,19 @@ Native related-memory lookup uses the verified session or agent project for conf
 - The startup-progress probe uses the local bind configuration and verifies the listening PID against the adopted daemon. The probe sends no Authorization header.
 - Native start and Docker stop pass the installed managed-service assets directory under the configured Gobby home to `gdaemon`. The daemon parser test covers both client argument lists without dispatching either operation.
 
+### #27435 Relaunch transitions of parked runs (dormant)
+
+- `crates/gagents/src/runs/relaunch.rs` ports the refusal, finalization, prepared rollback and failure count of `src/gobby/storage/agent_resume.py`, the relaunch half that D78 gives to AG-WAIT. The waiter registration of that file is already native in the wait tool (`crates/gdaemon/src/agent_tools/wait/agent.rs`). `crates/gdaemon/src/agent_spawn/relaunch.rs` and `relaunch/plan.rs` port `resume_executor.py` on top of it. No production caller is bound before the cutover (D78).
+- **Failed successors, a difference from Python:** a successor that never ran, or whose process is proved dead before the hand-off, is parked. It carries the failure count and the original parked time, so the limit of three attempts and the 24-hour window hold across successors.
+- **Unconfirmed prompt:** the new process is stopped and the successor is parked. This includes a daemon stop at any point between the launch and the confirmation. Text that an operator typed in that terminal is lost.
+- **Open before a production caller:** tests for a relaunch in a native checkout and for a session start that finalizes the relaunch through ingress, the current project and definition authority of the plan after a rebind, and the operator draft above.
+- **Model endpoints:** a parked run on a model endpoint is refused with `resume_endpoint_unavailable` until the native endpoint launch is connected.
+- **Rollback and waiters, a difference from Python:** sessions waiting on the deleted successor move back to the original. Python leaves them on the deleted run, where nobody answers them.
+- **Rollback and credentials, a difference from Python:** a successor with an unrevoked credential keeps its row, and the caller revokes and retries. Python deletes the run and leaves the credential valid.
+- **Rollback and remote stops, a difference from Python:** a successor whose remote stop is still held keeps its row. Python deletes it.
+- **Unreadable metadata, a difference from Python:** resume metadata that is no JSON object is an error and stays as stored, because it may hold a remote stop. Python treats it as empty. Readable metadata is merged key by key.
+- **Activation condition:** before any production caller is bound, the rollback reads `unrevoked_run_bindings` from schema step 521 (#27386) in place of `managed_binding_states`, that step is live, and the credential issuers take the run key. Until then the rollback sees only credentials issued by the successor's own machine.
+
 ### #27396 Native plan review manifest recovery
 
 - Migration 472 requires both static seat IDs and a reviewer session for a bound review. A manual review row has no static seat IDs. Rust and Python check the binding before the review mode, so applying repairs to an unbound manual row returns retryable `binding_pending`.
@@ -12010,15 +12025,6 @@ Native related-memory lookup uses the verified session or agent project for conf
 ### #27264 Activation condition: the chat config host
 
 - Production supplies no chat config host (`ChatRuntime::with_config_host`), so a chat turn that carries a mode is refused. Native Telegram chat stays off until it does (#27506).
-
-### #27435 Relaunch transitions of parked runs (dormant)
-
-- `crates/gagents/src/runs/relaunch.rs` ports the refusal, finalization, prepared rollback and failure count of `src/gobby/storage/agent_resume.py`, the relaunch half that D78 gives to AG-WAIT. The waiter registration of that file is already native in the wait tool (`crates/gdaemon/src/agent_tools/wait/agent.rs`). Nothing launches a run and no production caller is bound.
-- **Rollback and waiters, a difference from Python:** sessions waiting on the deleted successor move back to the original. Python leaves them on the deleted run, where nobody answers them.
-- **Rollback and credentials, a difference from Python:** a successor with an unrevoked credential keeps its row, and the caller revokes and retries. Python deletes the run and leaves the credential valid.
-- **Rollback and remote stops, a difference from Python:** a successor whose remote stop is still held keeps its row. Python deletes it.
-- **Unreadable metadata, a difference from Python:** resume metadata that is no JSON object is an error and stays as stored, because it may hold a remote stop. Python treats it as empty. Readable metadata is merged key by key.
-- **Activation condition:** before any production caller is bound, the rollback reads `unrevoked_run_bindings` from schema step 521 (#27386) in place of `managed_binding_states`, that step is live, and the credential issuers take the run key. Until then the rollback sees only credentials issued by the successor's own machine.
 
 ### #27499 Native Codex thread-host pruning
 
