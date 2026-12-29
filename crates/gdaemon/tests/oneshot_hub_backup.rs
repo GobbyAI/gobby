@@ -2,14 +2,18 @@
 
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use anyhow::{Context as _, ensure};
 use assert_cmd::Command;
 use clap::Parser as _;
 use gobby_daemon::oneshot::hub_backup::{Options, run_admitted};
+use gobby_maintenance::hub_backup::rehearsal::PROFILE_ENV;
+use gobby_maintenance::postgres_backup::PostgresBackup;
 
 const MARKERS: [&str; 4] = [
     "GOBBY_AGENT_RUN_ID",
@@ -125,5 +129,96 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
         0,
         "a refused caller wrote files"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "starts and stops containers on the dedicated disposable backup stack"]
+fn captures_disposable_rehearsal() -> anyhow::Result<()> {
+    // test-quality: allow UNCONDITIONAL_SKIP -- selected explicitly for the disposable rehearsal
+    let home = admitted_rehearsal_home("files")?;
+    let output = home.join("native-backup");
+    let line = Line::try_parse_from([
+        OsStr::new("hub-backup"),
+        OsStr::new("run"),
+        OsStr::new("--output"),
+        output.as_os_str(),
+        OsStr::new("--json"),
+    ])?;
+    run_rehearsal_action(line, home.join("user"))
+}
+
+#[test]
+#[ignore = "recreates the database on the dedicated disposable backup stack"]
+fn restores_disposable_rehearsal() -> anyhow::Result<()> {
+    // test-quality: allow UNCONDITIONAL_SKIP -- selected explicitly for the disposable rehearsal
+    let home = admitted_rehearsal_home("restored-files")?;
+    let backup = home.join("native-backup");
+    ensure!(
+        backup.is_dir() && backup.canonicalize()? == backup,
+        "the native backup must be inside the rehearsal home"
+    );
+    let line = Line::try_parse_from([
+        OsStr::new("hub-backup"),
+        OsStr::new("restore"),
+        backup.as_os_str(),
+        OsStr::new("--clean"),
+    ])?;
+    run_rehearsal_action(line, home.join("user"))
+}
+
+fn admitted_rehearsal_home(files_directory: &str) -> anyhow::Result<PathBuf> {
+    for name in ["GOBBY_TEST_PROTECT", "GOBBY_TEST_ALLOW_DOCKER"] {
+        ensure!(
+            std::env::var(name).as_deref().ok() == Some("1"),
+            "{name}=1 is required"
+        );
+    }
+    let home =
+        PathBuf::from(std::env::var_os("GOBBY_HOME").context("rehearsal GOBBY_HOME is required")?);
+    let profile_path =
+        PathBuf::from(std::env::var_os(PROFILE_ENV).context("rehearsal profile is required")?);
+    ensure!(
+        home.is_absolute()
+            && home.canonicalize()? == home
+            && profile_path == home.join("rehearsal.json"),
+        "the rehearsal profile must be in the resolved disposable home"
+    );
+    let bootstrap = home.join("bootstrap.yaml");
+    let url = std::env::var("GOBBY_DATABASE_URL").context("rehearsal database URL is required")?;
+    let bootstrap_url =
+        gobby_core::bootstrap::postgres_database_url_from_bootstrap_file(&bootstrap)
+            .map_err(|_| anyhow::anyhow!("the rehearsal bootstrap URL could not be read"))?;
+    ensure!(
+        bootstrap_url.as_deref() == Some(url.as_str()),
+        "the rehearsal database URL must match the bootstrap URL"
+    );
+    let files_home = gobby_core::bootstrap::read_files_home_view_at(&bootstrap)
+        .map_err(|_| anyhow::anyhow!("the rehearsal files home could not be read"))?
+        .files_home;
+    let expected_files = home.join(files_directory);
+    ensure!(
+        files_home.as_deref() == Some(expected_files.as_path())
+            && expected_files.canonicalize()? == expected_files,
+        "the files home must be the dedicated rehearsal fixture"
+    );
+    let runner = PostgresBackup::new(home.clone(), std::env::vars_os().collect());
+    let (_, profile) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(runner.hub_backup_target(url))
+        .map_err(anyhow::Error::msg)?;
+    ensure!(
+        profile.is_some(),
+        "the product must admit the disposable profile"
+    );
+    Ok(home)
+}
+
+fn run_rehearsal_action(line: Line, account: PathBuf) -> anyhow::Result<()> {
+    let result = run_admitted(line.options, |operation| {
+        gobby_core::activation::refusal_for_test(operation, &account)
+    });
+    ensure!(result == 0, "the native rehearsal command failed");
     Ok(())
 }
