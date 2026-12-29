@@ -126,6 +126,7 @@ async fn evaluate_identity(
         ("ai.decisions.api_base".into(), json!(BASE)),
         ("ai.decisions.wire_api".into(), json!("systemone")),
         ("ai.decisions.model".into(), json!(MODEL)),
+        ("ai.decisions.max_input_tokens".into(), json!(256)),
         ("ai.decisions.backend_max_state_tokens".into(), json!(4096)),
         ("ai.decisions.identity_contract".into(), json!(contract)),
     ]);
