@@ -354,6 +354,7 @@ pub(crate) enum DecisionIdentity {
     ModelCard,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct DecisionEndpoint<'a> {
     settings: &'a Json,
     pub(crate) wire: DecisionWire,

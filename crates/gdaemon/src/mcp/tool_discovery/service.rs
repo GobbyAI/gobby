@@ -20,6 +20,7 @@ use super::Operation;
 use crate::mcp::{registry, registry_hook::NativeToolsSlot};
 
 mod models;
+mod ranking;
 
 const COLLECTION: &str = "tool_embeddings";
 const QDRANT_URL: &str = "databases.qdrant.url";
@@ -73,9 +74,6 @@ async fn read(
     body: &Value,
 ) -> Value {
     let epoch = context.config_epoch();
-    if !legacy_ranking(&epoch) {
-        return failure(operation, query, "Native tool reranking is unavailable");
-    }
     let top_k = body
         .get("top_k")
         .and_then(Value::as_u64)
@@ -118,14 +116,6 @@ async fn read(
     }
 }
 
-fn legacy_ranking(epoch: &ConfigEpoch) -> bool {
-    match epoch.active_values.get("ai.decisions.tool_rerank.mode") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(mode)) => mode == "off",
-        Some(_) => false,
-    }
-}
-
 pub(super) async fn fallback(
     context: &FamilyContext,
     project: Uuid,
@@ -134,9 +124,6 @@ pub(super) async fn fallback(
     description: Option<&str>,
 ) -> Value {
     let epoch = context.config_epoch();
-    if !legacy_ranking(&epoch) {
-        return json!([]);
-    }
     let mut query = format!("Tool similar to: {tool}");
     if let Some(description) = description.filter(|text| !text.is_empty()) {
         query.push_str("\nDescription: ");

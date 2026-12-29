@@ -14,7 +14,10 @@ use crate::config::{DecisionEndpoint, DecisionIdentity, DecisionKind, DecisionWi
 use crate::host::{HostRequest, HostTimeouts, TransportError};
 
 mod openrouter;
+mod ranking;
 mod systemone;
+
+pub use ranking::{NoulBatch, NoulBatchResult, NoulRanking};
 
 const MAX_QUESTIONS: usize = 64;
 const RETRY_DELAY_SECONDS: f64 = 0.1;
@@ -408,12 +411,7 @@ async fn request(
     caller_timeout: Option<Duration>,
 ) -> Result<Vec<(usize, Value)>, Failure> {
     let endpoint = &group.endpoint;
-    let questions: Map<String, Value> = group
-        .questions
-        .iter()
-        .map(|question| (question.name.to_owned(), question.payload.clone()))
-        .collect();
-    let mut body = json!({"model": endpoint.model, "state": state, "questions": questions});
+    let mut body = request_body(state, group);
     let images = if endpoint.wire == DecisionWire::OpenRouter {
         body["provider"] = json!({"zdr": true, "data_collection": "deny"});
         let images = openrouter::prepare_box_images(group).await?;
@@ -424,7 +422,26 @@ async fn request(
     } else {
         Vec::new()
     };
-    let estimated = estimate_tokens(&body);
+    check_token_limits(state, group, &body)?;
+    for (name, image) in images {
+        image.attach_data(&mut body["questions"][name]);
+    }
+    let body = encode_body(endpoint, &body)?;
+    dispatch(ai, group, body, caller_timeout).await
+}
+
+fn request_body(state: &Value, group: &Group<'_>) -> Value {
+    let questions: Map<String, Value> = group
+        .questions
+        .iter()
+        .map(|question| (question.name.to_owned(), question.payload.clone()))
+        .collect();
+    json!({"model": group.endpoint.model, "state": state, "questions": questions})
+}
+
+fn check_token_limits(state: &Value, group: &Group<'_>, body: &Value) -> Result<usize, Failure> {
+    let endpoint = &group.endpoint;
+    let estimated = estimate_tokens(body);
     if estimated > endpoint.max_input_tokens as usize {
         return Err(Failure::new(
             "oversize",
@@ -452,10 +469,11 @@ async fn request(
             }
         }
     }
-    for (name, image) in images {
-        image.attach_data(&mut body["questions"][name]);
-    }
-    let body = serde_json::to_vec(&body)
+    Ok(estimated)
+}
+
+fn encode_body(endpoint: &DecisionEndpoint<'_>, body: &Value) -> Result<Vec<u8>, Failure> {
+    let body = serde_json::to_vec(body)
         .map_err(|_| Failure::new("invalid_request", "cannot serialize decision input"))?;
     if let Some(limit) = endpoint
         .max_request_bytes
@@ -466,6 +484,16 @@ async fn request(
             format!("{} bytes exceeds {limit}", body.len()),
         ));
     }
+    Ok(body)
+}
+
+async fn dispatch(
+    ai: &AiState,
+    group: &Group<'_>,
+    body: Vec<u8>,
+    caller_timeout: Option<Duration>,
+) -> Result<Vec<(usize, Value)>, Failure> {
+    let endpoint = &group.endpoint;
     if ai.decision_cooldowns.active(endpoint) {
         return Err(Failure::new(
             "cooldown",
