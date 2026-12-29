@@ -108,16 +108,20 @@ pub(crate) fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(
     Ok(())
 }
 
-/// Holds `path`: walks from `/` to the root by `openat` without following a symlink, checks the
-/// writer boundary on each ancestor and on the root, and, when `capture`, opens or creates the
-/// sibling capture directory. Without `capture` nothing beside the root is opened or created.
-/// The root's parent is resolved first, so a symlinked ancestor is anchored at its target; the
-/// root itself is never followed. With `readable`, the root may carry group and other read and
-/// search bits, never their write bits.
+#[derive(Clone, Copy)]
+pub(super) enum Admission {
+    Private,
+    Readable,
+    Project,
+}
+
+/// Resolves the parent, then anchors the directory walk without following links.
+/// Private and readable holds enforce owner and mode checks. Project holds use OS permissions.
+/// Opens or creates the sibling capture directory only when requested.
 pub(super) fn hold(
     path: &Path,
     capture: bool,
-    readable: bool,
+    admission: Admission,
     hooks: &Hooks,
 ) -> Result<(Held, Vec<RelName>), FilesHomeError> {
     let absolute = if path.is_absolute() {
@@ -153,7 +157,9 @@ pub(super) fn hold(
             }
             _ => (status, euid),
         };
-        check_ancestor(&status, euid)?;
+        if !matches!(admission, Admission::Project) {
+            check_ancestor(&status, euid)?;
+        }
         ancestors.push(Anchor {
             path: sys::c_name(walked.as_os_str().as_bytes())?,
             identity: sys::identity(&status),
@@ -190,12 +196,18 @@ pub(super) fn hold(
     };
     #[cfg(not(test))]
     let owner = status.st_uid;
-    if owner != euid {
-        return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
-    }
-    let refused_bits = if readable { 0o022 } else { 0o077 };
-    if status.st_mode & refused_bits != 0 {
-        return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+    if !matches!(admission, Admission::Project) {
+        if owner != euid {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
+        }
+        let refused_bits = if matches!(admission, Admission::Readable) {
+            0o022
+        } else {
+            0o077
+        };
+        if status.st_mode & refused_bits != 0 {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+        }
     }
     walked.push(name);
     let root_anchor = Anchor {

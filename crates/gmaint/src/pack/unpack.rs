@@ -88,7 +88,7 @@ impl UnpackPlan {
             plan.files_identity = Some(files.root_identity());
         }
         if plan.has_area(Area::Project) {
-            match FilesHome::hold(&plan.project_gobby) {
+            match FilesHome::hold_archive_project(&plan.project_gobby) {
                 Ok(project) => {
                     plan.verify_destinations(
                         Area::Project,
@@ -268,6 +268,20 @@ impl UnpackPlan {
     }
 
     fn open_project(&self) -> Result<FilesHome, ArchiveError> {
+        if let Some(expected) = self.project_identity {
+            let project = match FilesHome::hold_archive_project(&self.project_gobby) {
+                Ok(project) => project,
+                Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(FilesHomeError::IdentityChanged.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if project.root_identity() != expected {
+                return Err(FilesHomeError::IdentityChanged.into());
+            }
+            return Ok(project);
+        }
+
         let parent = self
             .project_gobby
             .parent()
@@ -277,16 +291,11 @@ impl UnpackPlan {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let container = FilesHome::hold(parent)?;
+        let container = FilesHome::hold_archive_project(parent)?;
         let name = RelPath::new(name)?;
         container.ensure_dir(&name)?;
-        let project = FilesHome::hold(&self.project_gobby)?;
-        let identity = project.root_identity();
-        if container.dir_identity(&name)? != identity
-            || self
-                .project_identity
-                .is_some_and(|expected| expected != identity)
-        {
+        let project = FilesHome::hold_archive_project(&self.project_gobby)?;
+        if container.dir_identity(&name)? != project.root_identity() {
             return Err(FilesHomeError::IdentityChanged.into());
         }
         Ok(project)

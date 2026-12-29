@@ -14,10 +14,11 @@ use std::time::Duration;
 use flate2::{Compression, write::GzEncoder};
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_core::durable_file::try_exclusive_file_lock;
+use gobby_core::files_home::FilesHomeError;
 use gobby_core::pid_file::{Role, claim_pid_file};
 use gobby_maintenance::files_archive::maintenance_claim;
 use gobby_maintenance::hub_backup::integrity::file_digest;
-use gobby_maintenance::pack::{Locations, PackArchive, UnpackPlan};
+use gobby_maintenance::pack::{ArchiveError, Locations, PackArchive, UnpackPlan};
 use gobby_maintenance::postgres_backup::{
     DUMP_NAME, Database, Inspection, METADATA_NAME, PostgresBackup, RestoreOptions, SUMS_NAME,
 };
@@ -42,8 +43,12 @@ impl Installation {
         let files = root.path().join("files");
         let project = root.path().join("project");
         let project_gobby = project.join(".gobby");
-        for path in [&home, &files, &project, &project_gobby] {
+        for path in [&home, &files] {
             fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        for path in [&project, &project_gobby] {
+            fs::create_dir(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         }
         Ok(Self {
             root,
@@ -392,6 +397,51 @@ fn unpack_writes_through_held_directories() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn unpack_preserves_project_paths_and_checks_the_prepared_identity() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let locations = target.locations();
+    let claim = maintenance_claim(&target.home)?;
+    archive(
+        &output,
+        &[(
+            EntryType::Regular,
+            "project-gobby/report",
+            0o644,
+            b"project",
+        )],
+    )?;
+
+    for permissions in [0o755, 0o775] {
+        for folder in [&target.project, &target.project_gobby] {
+            fs::set_permissions(folder, Permissions::from_mode(permissions))?;
+        }
+        UnpackPlan::prepare(&locations, &output, false)?.apply(&claim)?;
+        assert_eq!(fs::read(target.project_gobby.join("report"))?, b"project");
+        fs::remove_file(target.project_gobby.join("report"))?;
+    }
+
+    let linked_folder = target.project.join("settings");
+    fs::rename(&target.project_gobby, &linked_folder)?;
+    symlink(&linked_folder, &target.project_gobby)?;
+    UnpackPlan::prepare(&locations, &output, false)?.apply(&claim)?;
+    assert_eq!(fs::read(linked_folder.join("report"))?, b"project");
+
+    let plan = UnpackPlan::prepare(&locations, &output, false)?;
+    fs::remove_file(&target.project_gobby)?;
+    fs::create_dir(&target.project_gobby)?;
+    let error = plan
+        .apply(&claim)
+        .expect_err("the prepared project changed");
+    assert!(matches!(
+        error,
+        ArchiveError::FilesHome(FilesHomeError::IdentityChanged)
+    ));
+    assert!(!target.project_gobby.join("report").exists());
+    Ok(())
+}
+
 struct DatabaseProbe<'a> {
     pid: &'a Path,
     last_file: &'a Path,
@@ -557,6 +607,7 @@ fn unpack_refuses_maintenance_control_members_during_preparation() -> TestResult
 #[test]
 fn unpack_refuses_control_members_mapped_into_the_gobby_home() -> TestResult {
     let target = Installation::new()?;
+    fs::set_permissions(target.root.path(), fs::Permissions::from_mode(0o755))?;
     let output = target.output();
     let _claim = maintenance_claim(&target.home)?;
     let pid = target.home.join("gobby.pid");

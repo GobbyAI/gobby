@@ -362,6 +362,20 @@ impl FilesHome {
         }
     }
 
+    /// Holds the resolved checkout directory for archive restoration.
+    /// Checkout access follows filesystem permissions and needs no unlink capture.
+    #[cfg(unix)]
+    pub fn hold_archive_project(path: &Path) -> Result<Self, FilesHomeError> {
+        let hooks = Hooks::default();
+        let resolved = std::fs::canonicalize(path)?;
+        let (held, parked) = unix::hold(&resolved, false, unix::Admission::Project, &hooks)?;
+        Ok(Self {
+            held,
+            parked,
+            hooks,
+        })
+    }
+
     /// `hold` that, without `capture`, neither opens nor creates the capture directory. With
     /// `readable`, group and other may read and search the root, never write it; Windows has
     /// no mode test, so there it changes nothing.
@@ -373,7 +387,16 @@ impl FilesHome {
         hooks: Hooks,
     ) -> Result<Self, FilesHomeError> {
         #[cfg(unix)]
-        let (held, parked) = unix::hold(path, capture, readable, &hooks)?;
+        let (held, parked) = unix::hold(
+            path,
+            capture,
+            if readable {
+                unix::Admission::Readable
+            } else {
+                unix::Admission::Private
+            },
+            &hooks,
+        )?;
         #[cfg(windows)]
         let (held, parked) = {
             let _ = readable;
