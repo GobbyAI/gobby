@@ -445,7 +445,7 @@ async fn mixed_formatter_calls_credit_the_combined_checkout_diff() -> anyhow::Re
         ("formatter only", "cargo fmt -p probe", false),
         (
             "explicit write",
-            "printf 'source change' > ours.rs && cargo fmt -p probe",
+            "cargo fmt -p probe && printf 'source change' > ours.rs",
             true,
         ),
         (
