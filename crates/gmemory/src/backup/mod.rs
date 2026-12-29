@@ -5,7 +5,10 @@ mod format;
 mod path;
 mod restore;
 
-use std::{future::Future, path::Path};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 use tokio_postgres::IsolationLevel;
@@ -29,6 +32,8 @@ pub(crate) enum Error {
     Encoding,
     #[error("invalid memory backup record on line {line}: {reason}")]
     Invalid { line: usize, reason: &'static str },
+    #[error("memory backup file {} holds another project's memories", .0.display())]
+    OtherProject(PathBuf),
     #[error("memory backup worker failed")]
     Worker(#[from] tokio::task::JoinError),
 }
@@ -44,7 +49,9 @@ pub(crate) async fn export(
     let records = snapshot(store, project, after_first_page).await?;
     let count = records.len();
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || file::export(&path, &records)).await??;
+    let project = project.map(str::to_owned);
+    tokio::task::spawn_blocking(move || file::export(&path, &records, project.as_deref()))
+        .await??;
     Ok(count)
 }
 

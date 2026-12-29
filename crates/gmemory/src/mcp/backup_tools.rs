@@ -171,6 +171,11 @@ impl BackupTool {
             (Self::Backup, Ok(count)) => json!({"success": true, "backed_up": count}),
             (Self::Restore, Ok(count)) => json!({"success": true, "restored": count}),
             (_, Err(backup::Error::Store(StoreError::RestoreScope(reason)))) => failure(reason),
+            (_, Err(backup::Error::OtherProject(path))) => failure(&format!(
+                "Memory backup refused: {} holds another project's memories. Unset \
+                 memory_backup.backup_path to give each project its own backup file.",
+                path.display()
+            )),
             (_, Err(_)) => failure("Memory backup operation failed"),
         }
     }
@@ -207,6 +212,6 @@ async fn configured_path(
     startup_directory.map(|root| root.join(configured))
 }
 
-fn failure(error: &'static str) -> Value {
+fn failure(error: &str) -> Value {
     json!({"success": false, "error": error})
 }
