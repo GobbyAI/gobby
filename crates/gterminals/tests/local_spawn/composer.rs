@@ -81,6 +81,20 @@ async fn an_accepted_commit_is_recorded_even_if_its_row_cannot_go_live() -> anyh
     Ok(())
 }
 
+/// The pane goes live without a record, so nothing is typed into it blindly.
+#[tokio::test]
+async fn a_busy_composer_ledger_does_not_keep_a_launch_from_going_live() -> anyhow::Result<()> {
+    let recorded = Recorded::new(Script::default(), EPOCH).await?;
+    let busy = recorded.ledger.lock().await;
+
+    let outcome = timeout(PATIENCE, recorded.case.launch()).await??;
+
+    drop(busy);
+    assert!(matches!(outcome, SpawnOutcome::Live { .. }), "{outcome:?}");
+    assert_eq!(recorded.launched_composer().await, UNTRACKED);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_launch_without_an_accepted_commit_records_nothing() -> anyhow::Result<()> {
     for (name, script) in [
