@@ -6,14 +6,13 @@ mod writes;
 use std::sync::{Arc, OnceLock};
 
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{Path, Request, State},
     http::{Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
-use gobby_core::admission::Admission;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -189,17 +188,13 @@ impl ListQuery {
     }
 }
 
-async fn list(
-    State(state): State<StoreState>,
-    Extension(caller): Extension<Admission>,
-    uri: Uri,
-) -> Reply {
+async fn list(State(state): State<StoreState>, uri: Uri) -> Reply {
     let query = ListQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     store
         .list_with_tags(
             ListFilter {
-                project_id: admission::read_project(&caller, query.project_id.as_deref()),
+                project_id: query.project_id.as_deref(),
                 memory_type: query.memory_type,
                 limit: query.limit.unwrap_or(50),
                 offset: query.offset.unwrap_or_default(),
@@ -224,16 +219,11 @@ fn parse_tags(value: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-async fn one(
-    State(state): State<StoreState>,
-    Extension(caller): Extension<Admission>,
-    Path(id): Path<String>,
-    uri: Uri,
-) -> Reply {
+async fn one(State(state): State<StoreState>, Path(id): Path<String>, uri: Uri) -> Reply {
     let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     match store
-        .get_live_reference(&id, admission::read_project(&caller, project_id.as_deref()))
+        .get_live_reference(&id, project_id.as_deref())
         .await
         .map_err(|_| internal_error())?
     {
@@ -245,15 +235,11 @@ async fn one(
     }
 }
 
-async fn stats(
-    State(state): State<StoreState>,
-    Extension(caller): Extension<Admission>,
-    uri: Uri,
-) -> Reply {
+async fn stats(State(state): State<StoreState>, uri: Uri) -> Reply {
     let project_id = project_query(&uri);
     let store = state.get().ok_or_else(unavailable)?;
     store
-        .stats(admission::read_project(&caller, project_id.as_deref()))
+        .stats(project_id.as_deref())
         .await
         .map(Json)
         .map_err(|_| internal_error())
@@ -280,11 +266,7 @@ impl SearchQuery {
     }
 }
 
-async fn search(
-    State(state): State<StoreState>,
-    Extension(caller): Extension<Admission>,
-    uri: Uri,
-) -> Reply {
+async fn search(State(state): State<StoreState>, uri: Uri) -> Reply {
     let query = SearchQuery::parse(&uri)?;
     let store = state.get().ok_or_else(unavailable)?;
     let results = crate::search::search(
@@ -292,7 +274,7 @@ async fn search(
         &Search {
             query: &query.q,
             embed_text: None,
-            project_id: admission::read_project(&caller, query.project_id.as_deref()),
+            project_id: query.project_id.as_deref(),
             include_global: true,
             memory_type: query.memory_type,
             limit: query.limit.unwrap_or(10).max(0) as usize,
