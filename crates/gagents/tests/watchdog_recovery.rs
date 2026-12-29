@@ -21,14 +21,14 @@ fn observation() -> Observation<'static> {
         transcript: "synthetic.jsonl",
         completion_line: 10,
         completed_at: now - TimeDelta::minutes(10),
-        latest_model_output_line: Some(9),
-        workflow_fingerprint: "step-a",
+        workflow_fingerprint: Some("step-a"),
         work_finished: false,
         task_or_workflow_bound: true,
         requires_gobby_mcp: false,
         gobby_startup_failed: false,
         successful_mcp_call: None,
         now,
+        awake_elapsed: Duration::from_secs(600),
         idle_timeout: Duration::from_secs(120),
         max_reprompt_attempts: 1,
     }
@@ -53,23 +53,96 @@ impl Fixture {
 
 #[tokio::test]
 async fn test_completed_turn_recovery() {
+    for (fingerprint, expected) in [
+        (Some("step-a"), Action::Fail(Failure::Exhausted)),
+        (Some("step-b"), Action::Reprompt),
+        (None, Action::Fail(Failure::Exhausted)),
+    ] {
+        let mut fixture = Fixture::default();
+        let initial = observation();
+        assert_eq!(
+            fixture.attempt(initial, Applied::Acknowledged).await,
+            Some(Action::Reprompt),
+            "eligible completed turn must write one reprompt"
+        );
+        let later_completion = Observation {
+            completion_line: 12,
+            completed_at: observation().completed_at + TimeDelta::seconds(1),
+            workflow_fingerprint: fingerprint,
+            ..observation()
+        };
+        assert_eq!(
+            fixture
+                .attempt(later_completion, Applied::Acknowledged)
+                .await,
+            Some(expected),
+            "only confirmed workflow progress resets the budget: {fingerprint:?}"
+        );
+        assert_eq!(fixture.effects, [Action::Reprompt, expected]);
+    }
+}
+
+#[tokio::test]
+async fn test_idle_reprompt_delivery_budget() {
     let mut fixture = Fixture::default();
-    assert_eq!(
-        fixture.attempt(observation(), Applied::Acknowledged).await,
-        Some(Action::Reprompt),
-        "eligible completed turn must write one reprompt"
-    );
-    let next_turn = Observation {
-        completion_line: 12,
-        latest_model_output_line: Some(11),
+    assert_eq!(fixture.attempt(observation(), Applied::Refused).await, None);
+    let elapsed = Observation {
+        awake_elapsed: Duration::from_secs(900),
+        max_reprompt_attempts: 2,
+        ..observation()
+    };
+    assert_eq!(fixture.attempt(elapsed, Applied::Undelivered).await, None);
+    let retry = Observation {
+        awake_elapsed: Duration::from_secs(1_200),
+        max_reprompt_attempts: 2,
         ..observation()
     };
     assert_eq!(
-        fixture.attempt(next_turn, Applied::Acknowledged).await,
+        fixture.attempt(retry, Applied::Acknowledged).await,
         Some(Action::Reprompt),
-        "later model output must restore the retry budget"
+        "refusal and undelivered write set neither the completed-turn budget nor its deadline"
     );
-    assert_eq!(fixture.effects, [Action::Reprompt, Action::Reprompt]);
+    let first_miss = Observation {
+        completion_line: 11,
+        awake_elapsed: Duration::from_secs(1_201),
+        max_reprompt_attempts: 2,
+        ..observation()
+    };
+    assert_eq!(
+        fixture.attempt(first_miss, Applied::Undelivered).await,
+        None
+    );
+    assert_eq!(fixture.effects, [Action::Reprompt; 4]);
+
+    let second_miss = Observation {
+        completion_line: 11,
+        awake_elapsed: Duration::from_secs(1_202),
+        max_reprompt_attempts: 2,
+        ..observation()
+    };
+    let mut final_effects = Vec::new();
+    assert_eq!(
+        fixture
+            .recovery
+            .recover(second_miss, |action| {
+                final_effects.push(action);
+                ready(if action == Action::Reprompt {
+                    Applied::Undelivered
+                } else {
+                    Applied::Acknowledged
+                })
+            })
+            .await,
+        Some(Action::Fail(Failure::UndeliverableReprompt)),
+        "only consecutive undelivered writes spend the delivery budget"
+    );
+    assert_eq!(
+        final_effects,
+        [
+            Action::Reprompt,
+            Action::Fail(Failure::UndeliverableReprompt)
+        ]
+    );
 }
 
 #[tokio::test]
@@ -101,6 +174,21 @@ async fn test_completed_turn_mcp_gate() {
             .await,
         Some(Action::Reprompt)
     );
+    let mut fixture = Fixture::default();
+    let unavailable_lookup = Observation {
+        workflow_fingerprint: None,
+        requires_gobby_mcp: true,
+        gobby_startup_failed: true,
+        successful_mcp_call: Some(false),
+        ..observation()
+    };
+    assert_eq!(
+        fixture
+            .attempt(unavailable_lookup, Applied::Acknowledged)
+            .await,
+        Some(Action::Reprompt)
+    );
+    assert_eq!(fixture.effects, [Action::Reprompt]);
 }
 
 #[tokio::test]
@@ -108,8 +196,18 @@ async fn test_completed_turn_unresponsive() {
     let mut fixture = Fixture::default();
     fixture.attempt(observation(), Applied::Acknowledged).await;
     let initial = observation();
+    let after_sleep = Observation {
+        now: initial.now + TimeDelta::hours(2),
+        awake_elapsed: initial.awake_elapsed,
+        ..observation()
+    };
+    assert_eq!(
+        fixture.attempt(after_sleep, Applied::Acknowledged).await,
+        None
+    );
     let within_deadline = Observation {
-        now: initial.now + TimeDelta::seconds(119),
+        now: initial.now + TimeDelta::hours(2) + TimeDelta::seconds(119),
+        awake_elapsed: initial.awake_elapsed + Duration::from_secs(119),
         ..observation()
     };
     assert_eq!(
@@ -119,7 +217,8 @@ async fn test_completed_turn_unresponsive() {
         None
     );
     let past_deadline = Observation {
-        now: initial.now + TimeDelta::seconds(121),
+        now: initial.now + TimeDelta::hours(2) + TimeDelta::seconds(121),
+        awake_elapsed: initial.awake_elapsed + Duration::from_secs(121),
         ..observation()
     };
     assert_eq!(
@@ -206,6 +305,31 @@ async fn test_idle_unbound_completion() {
         "unbound healthy work must complete on budget exhaustion"
     );
     assert_eq!(fixture.effects, [Action::Reprompt, Action::Complete]);
+}
+
+#[tokio::test]
+async fn test_idle_unbound_lookup_failure_preserves_budget_without_completing() {
+    let mut fixture = Fixture::default();
+    let unbound = Observation {
+        task_or_workflow_bound: false,
+        ..observation()
+    };
+    fixture.attempt(unbound, Applied::Acknowledged).await;
+    let exhausted = Observation {
+        task_or_workflow_bound: false,
+        workflow_fingerprint: None,
+        completion_line: 11,
+        ..observation()
+    };
+    assert_eq!(
+        fixture.attempt(exhausted, Applied::Acknowledged).await,
+        Some(Action::Fail(Failure::Exhausted)),
+        "lookup failure cannot establish that an exhausted run is unbound"
+    );
+    assert_eq!(
+        fixture.effects,
+        [Action::Reprompt, Action::Fail(Failure::Exhausted)]
+    );
 }
 
 #[tokio::test]

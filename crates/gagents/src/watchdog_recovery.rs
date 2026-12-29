@@ -41,14 +41,15 @@ pub struct Observation<'a> {
     pub transcript: &'a str,
     pub completion_line: usize,
     pub completed_at: DateTime<Utc>,
-    pub latest_model_output_line: Option<usize>,
-    pub workflow_fingerprint: &'a str,
+    pub workflow_fingerprint: Option<&'a str>,
     pub work_finished: bool,
     pub task_or_workflow_bound: bool,
     pub requires_gobby_mcp: bool,
     pub gobby_startup_failed: bool,
     pub successful_mcp_call: Option<bool>,
     pub now: DateTime<Utc>,
+    /// Monotonic time spent awake since the host clock's origin.
+    pub awake_elapsed: Duration,
     pub idle_timeout: Duration,
     pub max_reprompt_attempts: usize,
 }
