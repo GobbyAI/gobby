@@ -171,7 +171,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 let before = before
                     .as_ref()
                     .expect("the register decision requires digests");
-                let formatter = if formatter {
+                let formatter = if formatter_only(event) {
                     let Some((_, key, Some(task))) = bound else {
                         return Ok(());
                     };
@@ -630,7 +630,7 @@ impl CheckoutInput {
             Some(value) => cwd.map(|base| base.join(value)),
             None => cwd,
         };
-        let formatter = event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true));
+        let formatter = formatter_only(event);
         let literal = tool
             .and_then(|tool| tool.get("command").or_else(|| tool.get("cmd")))
             .and_then(Value::as_str)
@@ -685,6 +685,13 @@ impl CheckoutInput {
         }
         root.into_os_string().into_string().ok()
     }
+}
+
+/// Mixed calls use the ordinary checkout diff, including earlier edits in a changed file
+/// that no live peer holds. A formatter-only call must prove its owned preimages.
+fn formatter_only(event: &HookEvent) -> bool {
+    event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true))
+        && event.data.get("canonical_mixed_formatter_mutation") != Some(&Value::Bool(true))
 }
 
 fn checkout_root(path: &Path) -> Option<PathBuf> {

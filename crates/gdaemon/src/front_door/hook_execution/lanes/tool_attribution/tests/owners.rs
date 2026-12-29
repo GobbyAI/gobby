@@ -440,6 +440,94 @@ async fn a_settled_shell_call_attributes_its_edits_to_the_bound_task() -> anyhow
 }
 
 #[tokio::test]
+async fn mixed_formatter_calls_credit_the_combined_checkout_diff() -> anyhow::Result<()> {
+    for (label, command, mixed) in [
+        ("formatter only", "cargo fmt -p probe", false),
+        (
+            "explicit write",
+            "cargo fmt -p probe && printf 'source change' > ours.rs",
+            true,
+        ),
+        (
+            "script and formatter",
+            "uv run --no-sync python fixture.py && cargo fmt -p probe",
+            true,
+        ),
+    ] {
+        let fixture = Fixture::new().await?;
+        register(&fixture, MACHINE).await?;
+        let root = fixture.root()?;
+        let task = TASK.to_string();
+        fixture.write("owned.rs", "owned preimage")?;
+        fixture.write("unowned.rs", "already dirty")?;
+        let mut owner = bound_call(root);
+        owner["task_edited_checkout_hashes"] =
+            json!({(&task): {(root): {"owned.rs": blob("owned preimage")}}});
+        owner["task_edited_checkout_times"] = json!({(&task): {(root): {"owned.rs": 100.0}}});
+        fixture.seed(OWNER, &owner).await?;
+        fixture
+            .seed(
+                PEER,
+                &json!({
+                    "session_dirty_files": ["held.rs"],
+                    "session_dirty_file_checkouts": {(root): ["held.rs"]},
+                }),
+            )
+            .await?;
+        let lanes = lanes(&fixture, None);
+        let receipts = receipts(&lanes, LOCAL);
+        let mut shell = event(&fixture, SessionSource::Claude, bash(command))?;
+        // Provider metadata cannot override the classification of the input.
+        shell
+            .data
+            .insert("canonical_mixed_formatter_mutation".into(), json!(!mixed));
+        shell.event_type = HookEventType::BeforeTool;
+        lanes
+            .tool_attribution(LOCAL)
+            .services
+            .normalize(EpochScope::Local, &mut shell)
+            .await
+            .map_err(|_| anyhow::anyhow!("{label}: shell command did not normalize"))?;
+        assert_eq!(shell.data["canonical_formatter_mutation"], true, "{label}");
+        receipts.begin(&shell, &OWNER).await?;
+        let begun = fixture.variables(OWNER).await?;
+        let call = &begun["worktree_shell_calls"][CALL];
+        assert_eq!(call["root"], root, "{label}: registered checkout");
+        assert_eq!(call["attributable"], true, "{label}: selected claim");
+        assert_eq!(
+            begun["task_edited_checkout_hashes"][&task][root]["owned.rs"],
+            blob("owned preimage"),
+            "{label}: starting ownership"
+        );
+
+        // Supply file effects without invoking a formatter or script.
+        fixture.write("owned.rs", "formatted owned bytes")?;
+        fixture.write("unowned.rs", "formatted dirty bytes")?;
+        fixture.write("held.rs", "peer output")?;
+        if mixed {
+            fixture.write("ours.rs", "source change")?;
+        }
+        shell.event_type = HookEventType::AfterTool;
+        receipts
+            .record_worktree_shell_writes(&shell, &OWNER, None)
+            .await?;
+
+        let stored = fixture.variables(OWNER).await?;
+        assert!(stored["worktree_shell_calls"][CALL].is_null(), "{label}");
+        let mut expected = json!({"owned.rs": blob("formatted owned bytes")});
+        if mixed {
+            expected["ours.rs"] = json!(blob("source change"));
+            expected["unowned.rs"] = json!(blob("formatted dirty bytes"));
+        }
+        assert_eq!(
+            stored["task_edited_checkout_hashes"][&task][root], expected,
+            "{label}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_shell_call_without_a_binding_snapshots_then_adopts_claimed_paths() -> anyhow::Result<()>
 {
     let fixture = Fixture::new().await?;
