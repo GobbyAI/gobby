@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value};
@@ -18,6 +19,7 @@ use super::operator_dispatch::OperatorContext;
 use super::CommandError;
 
 mod call;
+mod discovery;
 mod oauth;
 mod registry;
 
@@ -53,6 +55,8 @@ const OUTSIDE_PROJECT: &str =
     "not inside a registered Gobby project; pass --global for a machine-wide instance";
 /// Python cuts a tool's brief to this many characters.
 const BRIEF_CHARACTERS: usize = 60;
+// Python gives MCP operations that can connect to a server or fetch schemas 30 seconds.
+const MCP_OPERATION_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -60,6 +64,7 @@ enum Kind {
     ListTools,
     GetSchema,
     CallTool,
+    Discovery(discovery::Kind),
     Status,
     ListTemplates,
     ShowTemplate,
@@ -157,6 +162,71 @@ Options:
             },
         ],
         arguments: &["SERVER_NAME", "TOOL_NAME"],
+    },
+    Verb {
+        name: "search-tools",
+        kind: Kind::Discovery(discovery::Kind::Search),
+        synopsis: "[OPTIONS] QUERY",
+        help: "
+  Search for tools using semantic similarity.
+
+  Examples:     gobby mcp-proxy search-tools \"query a database\"     gobby mcp-
+  proxy search-tools \"search files\" --top-k 5
+
+Options:
+  -k, --top-k INTEGER         Max results to return
+  -s, --min-similarity FLOAT  Min similarity threshold
+  -S, --server TEXT           Filter by server name
+  --json                      Output as JSON
+  --help                      Show this message and exit.
+",
+        switches: &["--json"],
+        values: &[
+            discovery::TOP_K,
+            ValueOption {
+                long: "--min-similarity",
+                short: Some("-s"),
+            },
+            ValueOption {
+                long: "--server",
+                short: Some("-S"),
+            },
+        ],
+        arguments: &["QUERY"],
+    },
+    Verb {
+        name: "recommend-tools",
+        kind: Kind::Discovery(discovery::Kind::Recommend),
+        synopsis: "[OPTIONS] TASK_DESCRIPTION",
+        help: "
+  Get AI-powered tool recommendations for a task.
+
+  Examples:     gobby mcp-proxy recommend-tools \"I need to query a database\"
+  gobby mcp-proxy recommend-tools \"Search for files\" --mode semantic     gobby
+  mcp-proxy recommend-tools \"Search for documentation\" --agent my-agent
+
+Options:
+  -a, --agent TEXT                Agent ID for filtered recommendations
+  -m, --mode [llm|semantic|hybrid]
+                                  Search mode: llm (default), semantic, or
+                                  hybrid
+  -k, --top-k INTEGER             Max results (semantic/hybrid)
+  --json                          Output as JSON
+  --help                          Show this message and exit.
+",
+        switches: &["--json"],
+        values: &[
+            ValueOption {
+                long: "--agent",
+                short: Some("-a"),
+            },
+            ValueOption {
+                long: "--mode",
+                short: Some("-m"),
+            },
+            discovery::TOP_K,
+        ],
+        arguments: &["TASK_DESCRIPTION"],
     },
     Verb {
         name: "status",
@@ -424,6 +494,19 @@ async fn dispatch(
         Kind::ListTools => list_tools(cwd, client, call.value("--server"), json).await,
         Kind::GetSchema => get_schema(cwd, client, call.positions[0], call.positions[1]).await,
         Kind::CallTool => call::run(cwd, client, call).await,
+        Kind::Discovery(kind) => {
+            let request = match discovery::Request::parse(kind, call) {
+                Ok(request) => request,
+                Err(message) => {
+                    return Ok(Click {
+                        command: &format!("mcp-proxy {}", verb.name),
+                        usage: &format!("Usage: gobby mcp-proxy {} {}\n", verb.name, verb.synopsis),
+                    }
+                    .usage_error(&message));
+                }
+            };
+            request.run(cwd, client).await
+        }
         Kind::Status => status(client, json).await,
         Kind::ListTemplates => list_templates(cwd, client, global, json).await,
         Kind::ShowTemplate => show_template(cwd, client, global, call.positions[0]).await,
@@ -446,7 +529,7 @@ async fn list_servers(
         .map(|id| ("project_id", id))
         .into_iter()
         .collect();
-    let result = get(client, &["api", "mcp", "servers"], &query).await?;
+    let result = get_inventory(client, &["api", "mcp", "servers"], &query).await?;
     if json {
         return OperatorOutput::json(&result);
     }
@@ -486,7 +569,7 @@ async fn list_tools(
     if let Some(project) = project.as_deref() {
         query.push(("project_id", project));
     }
-    let result = get(client, &["api", "mcp", "tools"], &query).await?;
+    let result = get_inventory(client, &["api", "mcp", "tools"], &query).await?;
     if json {
         return OperatorOutput::json(&result);
     }
@@ -533,19 +616,20 @@ async fn get_schema(
         body.insert("project_id".to_owned(), Value::from(project));
     }
     let reply = client
-        .request(
+        .request_with_deadline(
             Method::POST,
             &["api", "mcp", "tools", "schema"],
             &[],
             None,
             Some(&Value::Object(body)),
+            MCP_OPERATION_DEADLINE,
         )
         .await?;
     OperatorOutput::json(&reply_body(reply)?)
 }
 
 async fn status(client: &OperatorClient, json: bool) -> Result<OperatorOutput, CommandError> {
-    let result = get(client, &["api", "mcp", "status"], &[]).await?;
+    let result = get_inventory(client, &["api", "mcp", "status"], &[]).await?;
     if json {
         return OperatorOutput::json(&result);
     }
@@ -693,6 +777,17 @@ async fn get(
     query: &[(&str, &str)],
 ) -> Result<Value, CommandError> {
     let reply = client.request(Method::GET, path, query, None, None).await?;
+    reply_body(reply)
+}
+
+async fn get_inventory(
+    client: &OperatorClient,
+    path: &[&str],
+    query: &[(&str, &str)],
+) -> Result<Value, CommandError> {
+    let reply = client
+        .request_with_deadline(Method::GET, path, query, None, None, MCP_OPERATION_DEADLINE)
+        .await?;
     reply_body(reply)
 }
 
