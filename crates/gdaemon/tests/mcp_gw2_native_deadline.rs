@@ -601,13 +601,7 @@ fn admitted_native_deadline_records_one_failure_without_dispatch() {
         ),
     );
     assert!(sent.elapsed() >= PREFLIGHT_TIMEOUT);
-    assert_did(
-        &harness,
-        &start,
-        &NOTHING,
-        &[],
-        "at the Native deadline",
-    );
+    assert_did(&harness, &start, &NOTHING, &[], "at the Native deadline");
     assert_eq!(session_variables(&harness, session), settled);
 
     holder.rollback().expect("release the variable row");
