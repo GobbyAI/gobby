@@ -11,6 +11,7 @@ use host_support::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -923,24 +924,31 @@ fn stopped_pane_stays_listed_until_its_leader_exits() {
                 .starts_with('T')
     });
 
-    let stopped_until = Instant::now() + Duration::from_secs(1);
-    loop {
-        send_json(&mut stream, &json!({"method": "list"}));
-        let listed = recv_json(&mut stream);
-        assert_eq!(listed["ok"], true, "{listed}");
-        assert!(
-            listed["terminals"]
-                .as_array()
-                .expect("terminal rows")
-                .iter()
-                .any(|row| row["host_terminal_id"] == pane.host_terminal_id),
-            "stopped pane disappeared from the host: {listed}"
-        );
-        if Instant::now() >= stopped_until {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    events
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("bound stopped pane observation");
+    let mut event = String::new();
+    let error = BufReader::with_capacity(1, &mut events)
+        .read_line(&mut event)
+        .expect_err("no event should arrive while the pane is stopped");
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) && event.is_empty(),
+        "unexpected stopped pane event or read error: {event:?}, {error}"
+    );
+    send_json(&mut stream, &json!({"method": "list"}));
+    let listed = recv_json(&mut stream);
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert!(
+        listed["terminals"]
+            .as_array()
+            .expect("terminal rows")
+            .iter()
+            .any(|row| row["host_terminal_id"] == pane.host_terminal_id),
+        "stopped pane disappeared from the host: {listed}"
+    );
     // SAFETY: the host's spawn reply identifies this test's stopped pane leader.
     assert_eq!(unsafe { libc::kill(pane.pgid, libc::SIGCONT) }, 0);
     let exited = recv_json(&mut events);
@@ -1203,8 +1211,21 @@ fn refusal_reply_is_read_after_the_host_closes() {
         &mut stream,
         &json!({"method": "host_shutdown", "grace_ms": 20}),
     );
-    // The host closes within microseconds of refusing; read only after that.
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until_host(dir.path(), "refusing control peer to close", || {
+        let mut socket = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `socket` describes the live stream and is writable for one pollfd.
+        let ready = unsafe { libc::poll(&mut socket, 1, 0) };
+        assert!(
+            ready >= 0,
+            "poll control peer: {}",
+            std::io::Error::last_os_error()
+        );
+        socket.revents & libc::POLLHUP != 0
+    });
     let reply = recv_json(&mut stream);
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["error"], "unauthenticated");
