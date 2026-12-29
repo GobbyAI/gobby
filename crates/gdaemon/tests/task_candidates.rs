@@ -301,7 +301,10 @@ async fn compact_candidate_times_keep_project_scope_and_earliest_event() -> Resu
     let actual = other_card["candidate_sent_at"]
         .as_str()
         .context("foreign candidate timestamp")?;
-    assert_eq!(DateTime::parse_from_rfc3339(actual)?, sent_at(foreign_event)?);
+    assert_eq!(
+        DateTime::parse_from_rfc3339(actual)?,
+        sent_at(foreign_event)?
+    );
     Ok(())
 }
 

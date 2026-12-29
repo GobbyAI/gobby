@@ -245,7 +245,10 @@ pub(super) async fn compact_rows(
             full["escalation_reason"].clone(),
             json!(blockers.get(&task_id).map_or(&[][..], Vec::as_slice)),
             discovery_payload(full)["state"].clone(),
-            candidate_times.get(&task_id).cloned().unwrap_or(Value::Null),
+            candidate_times
+                .get(&task_id)
+                .cloned()
+                .unwrap_or(Value::Null),
             receipts,
             latest.cloned().unwrap_or(Value::Null),
         ];
