@@ -1,7 +1,10 @@
 use std::path::Path;
+use std::process::Output;
 use std::time::Duration;
 
 use assert_cmd::Command;
+use chrono::{TimeDelta, Utc};
+use gobby_core::local_token::AGENT_API_TOKEN_ENV;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
@@ -9,6 +12,8 @@ use serde_json::{Value, json};
 use super::fixture_database::migrated_database;
 
 const PROJECT: &str = "c1000000-0000-4000-8000-000000000001";
+const MACHINE: &str = "c1000000-0000-4000-8000-000000000011";
+const SESSION: &str = "c1000000-0000-4000-8000-000000000021";
 
 const STATS_ROWS: &str = r"
 INSERT INTO users (id, email, name, password_hash)
@@ -80,6 +85,222 @@ fn stats_counts_retained_rows_and_distinct_sessions_by_project() -> anyhow::Resu
     }
     let after: String = client.query_one(snapshot, &[])?.get(0);
     assert_eq!(before, after, "stats must not modify retained token events");
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}
+
+const AUDIT_STATE: &str = "SELECT jsonb_build_array(
+    (SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM token_events e),
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY session_id, run_key) FROM session_reported_usage r),
+    (SELECT jsonb_agg(to_jsonb(a) ORDER BY session_id, message_key) FROM token_event_retention_totals a),
+    (SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM sessions s)
+)::text";
+
+fn audit_command(home: &Path, url: &str, arguments: &[&str]) -> anyhow::Result<Command> {
+    let mut command = Command::cargo_bin("gdaemon")?;
+    command
+        .arg("token-ledger-audit")
+        .args(arguments)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_DATABASE_URL", url)
+        .env("DATABASE_URL", url)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .timeout(Duration::from_secs(15));
+    Ok(command)
+}
+
+fn audit(home: &Path, url: &str, arguments: &[&str]) -> anyhow::Result<Output> {
+    Ok(audit_command(home, url, arguments)?.output()?)
+}
+
+fn seed_audit(client: &mut postgres::Client, home: &Path, transcript: &Path) -> anyhow::Result<()> {
+    std::fs::write(home.join("machine_id"), MACHINE)?;
+    std::fs::create_dir_all(home.join(".claude/projects/fixture"))?;
+    client.batch_execute(STATS_ROWS)?;
+    client.execute(
+        "UPDATE sessions SET source = 'claude', transcript_path = $1 WHERE id = $2::text::uuid",
+        &[
+            &transcript.to_str().expect("temporary path is UTF-8"),
+            &SESSION,
+        ],
+    )?;
+    client.batch_execute(
+        "INSERT INTO token_event_retention_totals (session_id, message_key, input_tokens) VALUES
+            ('c1000000-0000-4000-8000-000000000021', 'pruned', 13),
+            ('c1000000-0000-4000-8000-000000000021', '', 17);
+         INSERT INTO session_reported_usage
+             (session_id, run_key, source, started_at, observed_at)
+         VALUES ('c1000000-0000-4000-8000-000000000021', 'stale-run', 'claude', now(), now());",
+    )?;
+    Ok(())
+}
+
+fn audit_transcript() -> String {
+    let now = Utc::now();
+    let call = |id, timestamp, input| {
+        json!({
+            "type": "assistant",
+            "uuid": format!("line-{id}"),
+            "sessionId": "token-a",
+            "timestamp": timestamp,
+            "message": {
+                "id": id, "role": "assistant", "model": "claude-opus-4-8",
+                "content": [{"type": "text", "text": "Fixture."}],
+                "usage": {"input_tokens": input, "output_tokens": 2}
+            }
+        })
+    };
+    let pruned = call("pruned", (now - TimeDelta::days(900)).to_rfc3339(), 13);
+    let retained = call("new-call", now.to_rfc3339(), 12);
+    let run = json!({
+        "type": "cost-state",
+        "startTime": now.timestamp_millis(),
+        "totalCostUSD": 0.25,
+        "totalDuration": 1000,
+        "totalAPIDuration": 40,
+        "modelUsage": {}
+    });
+    format!("{pruned}\n{retained}\n{run}\n")
+}
+
+#[test]
+fn audit_preview_and_transactional_repair() -> anyhow::Result<()> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let path = home.join(".claude/projects/fixture/token-a.jsonl");
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    seed_audit(&mut client, &home, &path)?;
+    std::fs::write(&path, audit_transcript())?;
+
+    let before: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    let preview = audit(&home, database.url(), &["--session", SESSION])?;
+    assert!(
+        preview.status.success(),
+        "native audit preview must succeed"
+    );
+    assert!(preview.stderr.is_empty());
+    let preview = String::from_utf8(preview.stdout)?;
+    assert!(preview.contains("stale_runs=1 missing_runs=1 runs=1"));
+    assert!(preview.ends_with("audited=1 stale=1 missing=1\n"));
+    let after_preview: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_preview);
+
+    let refused = audit(
+        &home,
+        database.url(),
+        &["--all", "--project", "unknown project", "--fix"],
+    )?;
+    assert!(!refused.status.success(), "unknown scope must fail closed");
+    let after_refusal: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_refusal);
+
+    let agent = audit_command(&home, database.url(), &["--session", SESSION, "--fix"])?
+        .env(AGENT_API_TOKEN_ENV, "synthetic-agent-token")
+        .output()?;
+    assert!(
+        !agent.status.success(),
+        "agent callers cannot repair the ledger"
+    );
+    let after_agent: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_agent);
+
+    client.batch_execute(
+        "CREATE FUNCTION reject_audit_run() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN RAISE EXCEPTION 'fixture rejects audit run'; END; $$;
+         CREATE TRIGGER reject_audit_run BEFORE INSERT ON session_reported_usage
+         FOR EACH ROW EXECUTE FUNCTION reject_audit_run();",
+    )?;
+    let failed = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
+    assert!(
+        !failed.stderr.is_empty(),
+        "repair must report a rejected write"
+    );
+    let after_failed_write: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(
+        before, after_failed_write,
+        "the entire repair must roll back"
+    );
+    client.batch_execute("DROP TRIGGER reject_audit_run ON session_reported_usage")?;
+
+    let fixed = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
+    assert!(fixed.status.success(), "native audit repair must succeed");
+    assert!(fixed.stderr.is_empty());
+    assert!(String::from_utf8(fixed.stdout)?.ends_with("audited=1 stale=1 missing=1 repaired=1\n"));
+    let retained: Vec<String> = client
+        .query_one(
+            "SELECT array_agg(message_id ORDER BY message_id) FROM token_events
+             WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?
+        .get(0);
+    assert_eq!(retained, ["new-call", "old"]);
+    let archived: Vec<String> = client
+        .query_one(
+            "SELECT array_agg(message_key ORDER BY message_key) FROM token_event_retention_totals
+             WHERE session_id = $1::text::uuid",
+            &[&SESSION],
+        )?
+        .get(0);
+    assert_eq!(archived, ["", "pruned"]);
+    let row = client.query_one(
+        "SELECT s.usage_input_tokens, r.cost_amount::text FROM sessions s
+         JOIN session_reported_usage r ON s.id = r.session_id
+         WHERE s.id = $1::text::uuid",
+        &[&SESSION],
+    )?;
+    assert_eq!(row.get::<_, i32>(0), 53);
+    assert_eq!(row.get::<_, String>(1), "0.25");
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_fix_refuses_unsafe_transcripts() -> anyhow::Result<()> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let path = home.join(".claude/projects/fixture/token-a.jsonl");
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    seed_audit(&mut client, &home, &path)?;
+    let before: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    let check = |case: &str| -> anyhow::Result<()> {
+        let output = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
+        assert!(
+            !output.stderr.is_empty() && String::from_utf8(output.stdout)?.contains("repaired=0"),
+            "{case} must be reported without a repair"
+        );
+        Ok(())
+    };
+
+    check("missing transcript")?;
+    let real = path.with_file_name("other.jsonl");
+    std::fs::write(&real, audit_transcript())?;
+    std::os::unix::fs::symlink(&real, &path)?;
+    check("symlinked transcript")?;
+    std::fs::remove_file(&path)?;
+    std::fs::write(&path, format!("{}{{\"type\":", audit_transcript()))?;
+    check("partially written transcript")?;
+    std::fs::write(&path, audit_transcript())?;
+    std::fs::write(
+        home.join("machine_id"),
+        "c1000000-0000-4000-8000-000000000012",
+    )?;
+    check("transcript on a foreign machine")?;
+
+    let after: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after);
     drop(client);
     database.teardown()?;
     Ok(())

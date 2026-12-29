@@ -76,6 +76,66 @@ async fn stats_unknown_option_replays_without_requests() {
 
 #[cfg(unix)]
 #[test]
+fn audit_replays_scope_goldens_and_forwards_the_explicit_repair_flag() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let home = tempfile::tempdir().expect("temporary operator home");
+    let operator = home.path().join("gobby");
+    std::fs::copy(env!("CARGO_BIN_EXE_gclient"), &operator).expect("copy operator binary");
+    let bin = home.path().join("bin");
+    std::fs::create_dir(&bin).expect("temporary native binary directory");
+    let daemon = bin.join("gdaemon");
+    std::fs::write(
+        &daemon,
+        r#"#!/bin/sh
+case "$#:$*" in
+    '2:token-ledger-audit --all')
+        printf '%s\n' 'audited=0 stale=0 missing=0' ;;
+    '6:token-ledger-audit --session #7 --project Token Project --fix')
+        printf '%s\n' 'audited=1 stale=1 missing=0 repaired=1' ;;
+    *) exit 7 ;;
+esac
+"#,
+    )
+    .expect("write native audit fixture");
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755))
+        .expect("make native audit fixture executable");
+
+    let run = |arguments: &[&str]| {
+        Command::new(&operator)
+            .args(arguments)
+            .current_dir(home.path())
+            .env_clear()
+            .env("GOBBY_HOME", home.path())
+            .env("GOBBY_NATIVE_BIN_DIR", &bin)
+            .output()
+            .expect("run audit")
+    };
+    for name in ["audit_no_scope", "audit_all"] {
+        let golden = golden(name);
+        let args: Vec<_> = golden.invocation.argv.iter().map(String::as_str).collect();
+        assert_golden(&golden, &run(&args));
+    }
+    let fixed = run(&[
+        "tokens",
+        "audit",
+        "--session",
+        "#7",
+        "--project",
+        "Token Project",
+        "--fix",
+    ]);
+    assert!(
+        fixed.status.success(),
+        "the native child received the repair scope"
+    );
+    assert_eq!(stdout(&fixed), "audited=1 stale=1 missing=0 repaired=1\n");
+    assert!(fixed.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn stats_renders_the_native_read_and_forwards_the_project_as_one_argument() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
