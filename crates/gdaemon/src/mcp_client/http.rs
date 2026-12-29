@@ -18,19 +18,18 @@ use gobby_runtime::probe::tls::trusted;
 use http::header::{ACCEPT, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use reqwest::{Client, Response, Url, redirect};
-use rmcp::model::{ClientJsonRpcMessage, ServerJsonRpcMessage};
-use rmcp::service::RunningService;
+use rmcp::model::{ClientJsonRpcMessage, ClientRequest, RequestId, ServerJsonRpcMessage};
+use rmcp::serve_client;
 use rmcp::transport::DynamicTransportError;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
     StreamableHttpError, StreamableHttpPostResponse,
 };
-use rmcp::{RoleClient, serve_client};
 use sse_stream::{Error as SseError, Sse, SseStream};
 
 use super::sse::LegacySse;
 use super::wire::{ServerSpec, Transport};
-use super::{ConnectError, Launched};
+use super::{ConnectError, Launched, probe};
 
 /// Python's MCP client bounds: a connect, and the silence allowed on an open response.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -93,7 +92,7 @@ pub(super) fn refusal(error: &DynamicTransportError) -> Option<Option<String>> {
     }
 }
 
-/// Connects to `spec`'s HTTP or SSE endpoint and completes the MCP initialize handshake.
+/// Connects to `spec`'s HTTP or SSE endpoint and opens its MCP session.
 pub(super) async fn launch(spec: &ServerSpec) -> Result<Launched, ConnectError> {
     let http = Http::new(spec).ok_or(ConnectError::Failed)?;
     let refused = Arc::clone(&http.refused);
@@ -114,17 +113,17 @@ pub(super) async fn launch(spec: &ServerSpec) -> Result<Launched, ConnectError> 
     }
 }
 
-async fn legacy_sse(http: Http) -> Option<RunningService<RoleClient, ()>> {
+/// The legacy transport is older than the probe, so it always initializes, as in Python.
+async fn legacy_sse(http: Http) -> Option<probe::Session> {
     let transport = LegacySse::open(http).await.ok()?;
-    serve_client((), transport).await.ok()
+    serve_client(probe::client(), transport).await.ok()
 }
 
-async fn streamable(http: Http) -> Option<RunningService<RoleClient, ()>> {
+async fn streamable(http: Http) -> Option<probe::Session> {
     // No re-initialize on an expired session: it would send a written request again.
     let config =
         StreamableHttpClientTransportConfig::with_uri(WITHHELD).reinit_on_expired_session(false);
-    let transport = StreamableHttpClientTransport::with_client(http, config);
-    serve_client((), transport).await.ok()
+    probe::connect(StreamableHttpClientTransport::with_client(http, config)).await
 }
 
 /// One server's HTTP client.
@@ -225,6 +224,29 @@ impl Http {
         self.send(Method::POST, url, protocol, body.into()).await
     }
 
+    /// Posts the `server/discover` request with id `probe`. Within [`probe::LIMIT`], any response
+    /// that is no answer to it counts as a refusal, as in Python's MCP client. A 401, a redirect
+    /// that is not followed and a failed send are errors, so nothing is initialized after them.
+    async fn discover(
+        &self,
+        probe: &RequestId,
+        message: &ClientJsonRpcMessage,
+        protocol: HeaderMap,
+    ) -> Result<ServerJsonRpcMessage, HttpError> {
+        let exchange = async {
+            let response = self.post(&self.url, message, protocol).await?;
+            match response.status().is_redirection() {
+                true => Err(HttpError::Failed),
+                false => Ok(discovery(response, probe).await),
+            }
+        };
+        let answer = match tokio::time::timeout(probe::LIMIT, exchange).await {
+            Ok(answer) => answer?,
+            Err(_) => None,
+        };
+        Ok(answer.unwrap_or_else(|| probe::refused(probe.clone())))
+    }
+
     /// The protocol's headers for one streamable HTTP request.
     fn protocol(
         &self,
@@ -290,6 +312,38 @@ async fn read_body(mut response: Response) -> Result<Vec<u8>, HttpError> {
     Ok(body)
 }
 
+/// The answer to the request with id `probe` in `response`, which may be an event stream, or
+/// `None` when it holds none. An error may not name the request it answers, so it is given `probe`.
+async fn discovery(response: Response, probe: &RequestId) -> Option<ServerJsonRpcMessage> {
+    let answers = |message: ServerJsonRpcMessage| match message {
+        ServerJsonRpcMessage::Error(refusal) => Some(ServerJsonRpcMessage::error(
+            refusal.error,
+            Some(probe.clone()),
+        )),
+        ServerJsonRpcMessage::Response(answer) if answer.id == *probe => {
+            Some(ServerJsonRpcMessage::Response(answer))
+        }
+        _ => None,
+    };
+    let success = response.status().is_success();
+    if success && has_type(&response, &EVENT_STREAM) {
+        let mut events = events(response);
+        while let Some(Ok(event)) = events.next().await {
+            let message = event.data.and_then(|data| serde_json::from_str(&data).ok());
+            if let Some(answer) = message.and_then(answers) {
+                return Some(answer);
+            }
+        }
+        return None;
+    }
+    if !has_type(&response, &JSON) {
+        return None;
+    }
+    let body = read_body(response).await.ok()?;
+    let answer = answers(serde_json::from_slice(&body).ok()?)?;
+    (success || matches!(answer, ServerJsonRpcMessage::Error(_))).then_some(answer)
+}
+
 /// The response body as server-sent events. It ends with an error at an event over
 /// [`MAX_MESSAGE_BYTES`].
 pub(super) fn events(response: Response) -> BoxStream<'static, Result<Sse, SseError>> {
@@ -341,6 +395,12 @@ impl StreamableHttpClient for Http {
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<HttpError>> {
         let in_session = session_id.is_some();
         let protocol = self.protocol(JSON_OR_EVENT_STREAM, in_session, custom_headers);
+        if let ClientJsonRpcMessage::Request(request) = &message
+            && matches!(request.request, ClientRequest::DiscoverRequest(_))
+        {
+            let answer = self.discover(&request.id, &message, protocol).await?;
+            return Ok(StreamableHttpPostResponse::Json(answer, None));
+        }
         let response = self.post(&self.url, &message, protocol).await?;
         let status = response.status();
         let ClientJsonRpcMessage::Request(request) = message else {
@@ -353,7 +413,10 @@ impl StreamableHttpClient for Http {
         if status == StatusCode::ACCEPTED {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
-        if let Some(session) = response.headers().get(SESSION_ID) {
+        // Only the handshake opens a session.
+        if matches!(request.request, ClientRequest::InitializeRequest(_))
+            && let Some(session) = response.headers().get(SESSION_ID)
+        {
             let mut session = session.clone();
             session.set_sensitive(true);
             let _ = self.session.set(session);
@@ -435,7 +498,61 @@ impl StreamableHttpClient for Http {
 
 #[cfg(test)]
 mod tests {
-    use super::{EventSize, MAX_MESSAGE_BYTES};
+    use std::collections::{BTreeMap, HashMap};
+
+    use rmcp::model::{ClientJsonRpcMessage, ErrorCode, ServerJsonRpcMessage};
+    use rmcp::transport::streamable_http_client::{
+        StreamableHttpClient, StreamableHttpPostResponse,
+    };
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    use super::super::wire::{ServerSpec, Transport};
+    use super::{EventSize, Http, MAX_MESSAGE_BYTES, WITHHELD};
+
+    /// A server that takes the probe and never answers counts as one that refuses it.
+    #[tokio::test(start_paused = true)]
+    async fn silence_is_a_refusal_of_the_probe() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("a listener");
+        let address = listener.local_addr().expect("its address");
+        let http = Http::new(&ServerSpec {
+            id: "silent".to_owned(),
+            transport: Transport::Http,
+            command: None,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            runtime_hook: None,
+            runtime_launch: None,
+            url: Some(format!("http://{address}/mcp")),
+            headers: BTreeMap::new(),
+            connect_timeout_ms: 30_000,
+        })
+        .expect("a client");
+        let discover = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "server/discover",
+            "params": {},
+        });
+        let discover: ClientJsonRpcMessage =
+            serde_json::from_value(discover).expect("a discover request");
+        let ClientJsonRpcMessage::Request(request) = &discover else {
+            panic!("a request");
+        };
+        let probe = request.id.clone();
+
+        let answer = http
+            .post_message(WITHHELD.into(), discover, None, None, HashMap::new())
+            .await;
+
+        let Ok(StreamableHttpPostResponse::Json(ServerJsonRpcMessage::Error(refusal), None)) =
+            answer
+        else {
+            panic!("a refusal in no session");
+        };
+        assert_eq!(refusal.id, Some(probe));
+        assert_eq!(refusal.error.code, ErrorCode::METHOD_NOT_FOUND);
+    }
 
     #[test]
     fn only_one_event_counts_toward_the_size_limit() {

@@ -243,6 +243,10 @@ fn discovery(planned: Option<(StatusCode, &'static str, Value)>, id: &Value) -> 
             body.to_string()
         }
     };
+    let body = match kind {
+        "text/event-stream" => format!("event: message\ndata: {body}\n\n"),
+        _ => body,
+    };
     let mut reply = response(status, kind, body);
     let session = "probe-session".parse().expect("a header value");
     reply.headers_mut().insert("mcp-session-id", session);
@@ -480,6 +484,7 @@ async fn a_modern_server_is_served_without_initialize() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_that_does_not_know_discovery_is_initialized() {
     const JSON: &str = "application/json";
+    const STREAM: &str = "text/event-stream";
     let error = |code: i32, data: Value| json!({"error": {"code": code, "message": "refused", "data": data}});
     let legacy = json!({"result": {
         "resultType": "complete",
@@ -492,6 +497,12 @@ async fn a_server_that_does_not_know_discovery_is_initialized() {
     for (case, status, kind, body) in [
         ("unknown method", 200, JSON, error(-32601, Value::Null)),
         ("refused in the body", 400, JSON, error(-32600, Value::Null)),
+        (
+            "refused in a stream",
+            200,
+            STREAM,
+            error(-32600, Value::Null),
+        ),
         ("header mismatch", 400, JSON, error(-32020, Value::Null)),
         ("missing capability", 400, JSON, error(-32021, Value::Null)),
         ("older versions only", 400, JSON, error(-32022, versions)),
