@@ -110,6 +110,171 @@ async fn served_backup_and_restore_use_defaults_in_a_published_epoch() {
     );
 }
 
+const OTHER_BACKUP_PROJECT: &str = "00000000-0000-4000-8000-000000000e3e";
+const OTHER_BACKUP_MEMORY: &str = "11111111-0000-4000-8000-000000000001";
+
+/// Serve two projects with one memory each and `path` as their configured backup path.
+async fn served_family_with_shared_backup(
+    db: &RunDatabase,
+    home: &BackupFile,
+    path: &Path,
+) -> MemoryFamily {
+    execute(
+        db,
+        format!(
+            "INSERT INTO projects (id, name) VALUES ('{OTHER_BACKUP_PROJECT}', 'other backup project');
+             INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type,
+                                   created_at, updated_at)
+             VALUES ('{OTHER_BACKUP_MEMORY}', '{OTHER_BACKUP_PROJECT}', false, 'fact',
+                     'Other project', 'user', '2026-01-01', '2026-01-01')"
+        ),
+    )
+    .await;
+    let epoch = ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "memory_backup.backup_path".into(),
+            json!(path),
+        )])),
+    };
+    let context = context_at_home(pool(db.url()), epoch, Extensions::new(), home.0.clone());
+    let family = MemoryFamily::serve_records(false);
+    RouteFamily::<()>::start(&family, &context).await.unwrap();
+    for (id, project) in [
+        (MEMORY, PROJECT),
+        (OTHER_BACKUP_MEMORY, OTHER_BACKUP_PROJECT),
+    ] {
+        let (status, seeded) = get(&family, &format!("/api/memories/{id}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{seeded}");
+        assert_eq!(seeded["project_id"], project);
+    }
+    family
+}
+
+fn projectless_backup_operators() -> [ToolContext; 2] {
+    let user_id = "backup-fixture-user".to_owned();
+    [
+        ToolCaller::ApiKey {
+            user_id: user_id.clone(),
+        },
+        ToolCaller::Browser { user_id },
+    ]
+    .map(|caller| ToolContext {
+        caller: Some(caller),
+        ..ToolContext::default()
+    })
+}
+
+#[tokio::test]
+async fn projectless_operators_back_up_all_projects_to_the_configured_path() {
+    let db = database(true).await;
+    let home = BackupFile::new();
+    let path = home.0.join("all-memories.jsonl");
+    let family = served_family_with_shared_backup(&db, &home, &path).await;
+    for caller in projectless_backup_operators() {
+        let result = family
+            .write_tool_fixture("backup_memories", &caller, json!({}))
+            .await;
+        assert_eq!(result, Some(json!({"success": true, "backed_up": 2})));
+        let contents = fs::read_to_string(&path).unwrap();
+        let owners: Vec<(Value, Value)> = contents
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .map(|record| (record["id"].clone(), record["project_id"].clone()))
+            .collect();
+        assert_eq!(
+            owners,
+            [
+                (json!(OTHER_BACKUP_MEMORY), json!(OTHER_BACKUP_PROJECT)),
+                (json!(MEMORY), json!(PROJECT)),
+            ]
+        );
+        fs::remove_file(&path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn projectless_operators_restore_configured_records_without_borrowing_a_project() {
+    let db = database(true).await;
+    let home = BackupFile::new();
+    let path = fs::canonicalize(&home.0)
+        .unwrap()
+        .join("restore-memories.jsonl");
+    // The same file, named from the directory the daemon started in.
+    let started_in = std::env::current_dir().unwrap();
+    let relative = started_in
+        .ancestors()
+        .skip(1)
+        .map(|_| "..")
+        .collect::<PathBuf>()
+        .join(path.strip_prefix("/").unwrap());
+    let family = served_family_with_shared_backup(&db, &home, &relative).await;
+    for (caller, project) in projectless_backup_operators()
+        .into_iter()
+        .zip([PROJECT, OTHER_BACKUP_PROJECT])
+    {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut record = incoming(&id, "Restored without a caller project");
+        record["project_id"] = json!(project);
+        let contents = format!("{record}\n");
+        fs::write(&path, &contents).unwrap();
+        let result = family
+            .write_tool_fixture("restore_memories", &caller, json!({}))
+            .await;
+        assert_eq!(result, Some(json!({"success": true, "restored": 1})));
+        let (status, restored) = get(&family, &format!("/api/memories/{id}")).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(restored["project_id"], project);
+        assert_eq!(restored["content"], record["content"]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    }
+}
+
+/// Neither tool runs for `caller`: the configured file and the stored memories stay as they are.
+async fn assert_configured_backup_refused(caller: ToolContext) {
+    let db = database(true).await;
+    let home = BackupFile::new();
+    let path = home.0.join("operator-memories.jsonl");
+    let family = served_family_with_shared_backup(&db, &home, &path).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let contents = format!("{}\n", incoming(&id, "Must not be restored"));
+    fs::write(&path, &contents).unwrap();
+    for tool in ["backup_memories", "restore_memories"] {
+        let result = family
+            .write_tool_fixture(tool, &caller, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["success"], false, "{tool}: {result}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+    let (status, _) = get(&family, &format!("/api/memories/{id}")).await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_projectless_bound_caller_cannot_use_the_configured_backup_manager() {
+    let session = uuid::Uuid::new_v4().to_string();
+    assert_configured_backup_refused(ToolContext {
+        session_id: Some(session.clone()),
+        caller: Some(ToolCaller::Session {
+            session_id: session,
+            user_id: None,
+            project_id: PROJECT.to_owned(),
+        }),
+        ..ToolContext::default()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_operator_with_an_invalid_project_does_not_get_all_projects() {
+    assert_configured_backup_refused(ToolContext {
+        project_id: Some("not-a-project-id".to_owned()),
+        ..backup_tool_caller()
+    })
+    .await;
+}
+
 async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value; 2] {
     let db = database(false).await;
     seed_project(&db).await;
