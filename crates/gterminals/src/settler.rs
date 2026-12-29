@@ -236,25 +236,28 @@ impl<E: HostEffects> Settler<E> {
         if let HostEventKind::TerminalExited {
             terminal_id,
             host_terminal_id,
-            ..
+            exit_code,
         } = &event.kind
             && let Ok(id) = Uuid::parse_str(terminal_id)
-            && !self.effects.holds(id)
         {
-            self.settle(id, None, State::Exited, |row| {
-                let slot = row
-                    .process
-                    .as_ref()
-                    .and_then(|process| process.get("host_terminal_id"))
-                    .and_then(Value::as_str);
-                matches!(row.state, State::Pending | State::Live)
-                    && row
-                        .host_epoch
+            // Nothing else keeps a dead terminal's exit code, so the log is its record.
+            tracing::info!(target: "gobby.terminals", terminal_id = %id, ?exit_code, "Terminal exited");
+            if !self.effects.holds(id) {
+                self.settle(id, None, State::Exited, |row| {
+                    let slot = row
+                        .process
                         .as_ref()
-                        .is_none_or(|bound| *bound == event.epoch)
-                    && slot == Some(host_terminal_id)
-            })
-            .await?;
+                        .and_then(|process| process.get("host_terminal_id"))
+                        .and_then(Value::as_str);
+                    matches!(row.state, State::Pending | State::Live)
+                        && row
+                            .host_epoch
+                            .as_ref()
+                            .is_none_or(|bound| *bound == event.epoch)
+                        && slot == Some(host_terminal_id)
+                })
+                .await?;
+            }
         }
         cursor.seq = event.seq;
         Ok(())
