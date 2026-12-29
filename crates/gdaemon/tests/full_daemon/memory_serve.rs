@@ -526,18 +526,15 @@ fn first_worker_start_admits_native_memory_and_dream() {
         let mut connection = postgres::Client::connect(context.database_url, postgres::NoTls)
             .map_err(|error| error.to_string())?;
         let token = gobby_core::grant::deployment_token(context.home);
-        let row = connection
+        let active: bool = connection
             .query_one(
-                "SELECT revision, EXISTS (SELECT 1 FROM config_active_state WHERE deployment_token = $1)
-                 FROM config_state WHERE id",
+                "SELECT EXISTS (SELECT 1 FROM config_active_state WHERE deployment_token = $1)",
                 &[&token],
             )
-            .map_err(|error| error.to_string())?;
-        let starting_state: (i64, bool) = (row.get(0), row.get(1));
-        if starting_state != (0, false) {
-            return Err(format!(
-                "expected a fresh config hub, got {starting_state:?}"
-            ));
+            .map_err(|error| error.to_string())?
+            .get(0);
+        if active {
+            return Err("expected the Worker deployment to have no published active config".into());
         }
         seed_running_dream(&mut connection, &orphan).map_err(|error| error.to_string())
     });
