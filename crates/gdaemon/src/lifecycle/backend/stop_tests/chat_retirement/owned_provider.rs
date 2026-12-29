@@ -198,12 +198,15 @@ async fn serving_cutoff_blocks_chat_readmission_until_the_owned_group_is_confirm
         .context("serving shutdown waited past its deadline for a provider receipt")?;
         supervisor.finish_serving_chat().await;
         supervisor.start_serving_chat();
-        ensure!(runtime.intake_closed(), "Chat reopened without a receipt");
+        ensure!(
+            runtime.intake_is_closed(),
+            "Chat reopened without a receipt"
+        );
         tokio::time::timeout(WAIT, ready.notified()).await?;
         assert_group_gone(group, pids)?;
         release.notify_one();
         tokio::time::timeout(WAIT, async {
-            while runtime.intake_closed() {
+            while runtime.intake_is_closed() {
                 tokio::task::yield_now().await;
             }
         })

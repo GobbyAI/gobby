@@ -92,15 +92,15 @@ async fn default_provider_stop_survives_the_cutoff_and_retries_before_readmissio
     supervisor.finish_serving_chat().await;
     supervisor.start_serving_chat();
     ensure!(
-        runtime.intake_closed(),
+        runtime.intake_is_closed(),
         "Chat reopened before the first stop"
     );
     provider.try_again.notify_one();
     tokio::time::timeout(WAIT, provider.retry_started.notified()).await?;
-    ensure!(runtime.intake_closed(), "Chat reopened before the retry");
+    ensure!(runtime.intake_is_closed(), "Chat reopened before the retry");
     provider.confirm.notify_one();
     tokio::time::timeout(WAIT, async {
-        while runtime.intake_closed() {
+        while runtime.intake_is_closed() {
             tokio::task::yield_now().await;
         }
     })

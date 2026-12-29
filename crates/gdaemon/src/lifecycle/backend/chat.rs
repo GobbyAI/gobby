@@ -183,8 +183,9 @@ impl BackendSupervisor {
                 tokio::select! {
                     biased;
                     _ = closed.wait_for(|closed| *closed) => return,
-                    _ = ticks.tick() => runtime.sweep_idle(chrono::Utc::now()).await,
+                    _ = ticks.tick() => {}
                 }
+                runtime.sweep_idle(chrono::Utc::now()).await;
             }
         };
         chat.idle = Some(match &chat.pool {

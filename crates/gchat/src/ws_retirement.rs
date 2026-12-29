@@ -30,7 +30,8 @@ impl ChatRuntime {
         });
     }
 
-    pub(crate) fn intake_is_closed(&self) -> bool {
+    /// Report whether this runtime currently refuses new Chat turns.
+    pub fn intake_is_closed(&self) -> bool {
         *self.state().intake_closed.borrow()
     }
 
