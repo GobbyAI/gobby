@@ -56,6 +56,16 @@ impl ActiveCredentials {
         )
         .await
     }
+
+    /// Open declared credentials from a state already read for this deployment.
+    pub async fn resolve_captured(
+        &self,
+        active: &crate::config::ActiveState,
+        keys: &[&str],
+    ) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
+        require_declared_keys(keys)?;
+        open_captured_credentials(&self.store, &self.token, active, keys).await
+    }
 }
 
 /// Opens `keys` from the active row, only while that row is still at `captured_revision`.
@@ -70,11 +80,7 @@ pub async fn resolve_active_credentials(
     captured_revision: i64,
     keys: &[&str],
 ) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
-    if !keys.iter().all(|key| is_secret_reference_key(key)) {
-        return Err(ActiveCredentialUnavailable(
-            "a key is not a declared secret",
-        ));
-    }
+    require_declared_keys(keys)?;
     let active = active_state(pool, deployment_token)
         .await
         .map_err(|_| ActiveCredentialUnavailable("the active row cannot be read"))?
@@ -82,6 +88,24 @@ pub async fn resolve_active_credentials(
     if active.revision != captured_revision {
         return Err(ActiveCredentialUnavailable("the active revision moved"));
     }
+    open_captured_credentials(store, deployment_token, &active, keys).await
+}
+
+fn require_declared_keys(keys: &[&str]) -> Result<(), ActiveCredentialUnavailable> {
+    if !keys.iter().all(|key| is_secret_reference_key(key)) {
+        return Err(ActiveCredentialUnavailable(
+            "a key is not a declared secret",
+        ));
+    }
+    Ok(())
+}
+
+async fn open_captured_credentials(
+    store: &SecretStore,
+    deployment_token: &str,
+    active: &crate::config::ActiveState,
+    keys: &[&str],
+) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
     let mut credentials = BTreeMap::new();
     for key in keys {
         let value = match active.document.active_bindings.get(*key) {

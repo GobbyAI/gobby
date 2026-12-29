@@ -40,6 +40,8 @@ pub struct VerificationImages<'a> {
 pub struct RunRequest<'a> {
     pub output: &'a Path,
     pub files_home: &'a Path,
+    pub database_url: &'a str,
+    pub postgres_container: &'a str,
     pub gobby_version: &'a str,
     pub qdrant_url: &'a str,
     pub qdrant_api_key: Option<&'a str>,
@@ -60,7 +62,22 @@ pub async fn run(
 ) -> Result<HubBackupManifest, String> {
     let claim = claim(runner.home())?;
     let runner = &PostgresBackup::new(claim.gobby_home().to_owned(), runner.environment().clone());
-    let target = runner.target_with_claim(&claim).await?;
+    let mut target = runner.target_with_claim(&claim).await?;
+    if target.database_url != request.database_url {
+        return Err("The hub database changed after backup preflight".into());
+    }
+    if request.postgres_container.len() != 64
+        || !request
+            .postgres_container
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || !request
+            .volume_containers
+            .contains(&request.postgres_container)
+    {
+        return Err("The PostgreSQL container was not admitted for the backup".into());
+    }
+    target.container = request.postgres_container.to_owned();
     let docker = runner.docker()?;
     prove_target(runner, &HubDatabase, &docker, &target, cancel).await?;
     let mut stage_owner =

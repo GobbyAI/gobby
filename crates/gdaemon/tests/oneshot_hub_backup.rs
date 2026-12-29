@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use assert_cmd::Command;
@@ -17,6 +18,7 @@ const MARKERS: [&str; 4] = [
     "GOBBY_AGENT_API_TOKEN",
 ];
 const COPY: &str = "GOBBY_FIXTURE_HUB_BACKUP_ADMISSION";
+const ACCOUNT: &str = "GOBBY_FIXTURE_HUB_BACKUP_ACCOUNT";
 const UNPROVEN: &str = "spawned_agent_refused: no spawn marker and no readable operator \
                         credential; daemon activation follows the configured owner";
 
@@ -32,10 +34,14 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
         let arguments = match action.to_str() {
             Some("run") => vec!["hub-backup", "run"],
             Some("restore") => vec!["hub-backup", "restore", "unused"],
+            Some("missing-action") => vec!["hub-backup"],
             _ => anyhow::bail!("unexpected admission fixture"),
         };
         let line = Line::try_parse_from(arguments)?;
-        std::process::exit(run_admitted(line.options, |_| Some(UNPROVEN)));
+        let account = PathBuf::from(std::env::var_os(ACCOUNT).expect("fixture account home"));
+        std::process::exit(run_admitted(line.options, |operation| {
+            gobby_core::activation::refusal_for_test(operation, &account)
+        }));
     }
     let root = tempfile::tempdir()?;
     let home = root.path().join("home");
@@ -49,19 +55,38 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
     let actions: [&[&str]; 2] = [&["run", "--output", backup], &["restore", backup]];
 
     let (_, module) = module_path!().split_once("::").expect("a test module");
-    for action in ["run", "restore"] {
-        let result = Command::new(std::env::current_exe()?)
-            .args(["--exact", "--nocapture"])
-            .arg(format!("{module}::callers_are_admitted_first"))
-            .env(COPY, action)
-            .env("PATH", root.path())
-            .env("DOCKER_CONTACT", &contacted)
-            .env("GOBBY_HOME", &home)
-            .timeout(Duration::from_secs(10))
-            .output()?;
-        let stderr = String::from_utf8(result.stderr)?;
-        assert_eq!(result.status.code(), Some(1), "{action}: {stderr}");
-        assert!(stderr.contains(UNPROVEN), "{action}: {stderr}");
+    let owner = root.path().join("owner");
+    let owner_config = owner.join(".gobby");
+    fs::create_dir_all(&owner_config)?;
+    let credential = owner_config.join("bootstrap.yaml");
+    fs::write(&credential, "{}\n")?;
+    fs::set_permissions(&credential, fs::Permissions::from_mode(0o600))?;
+    let unproven = root.path().join("unproven");
+    fs::create_dir(&unproven)?;
+    for (action, after_admission) in [
+        ("run", "the hub backup configuration could not be read"),
+        ("restore", "GOBBY_DATABASE_URL must name the restore target"),
+        (
+            "missing-action",
+            "Choose hub-backup run or hub-backup restore",
+        ),
+    ] {
+        for (account, expected) in [(&unproven, UNPROVEN), (&owner, after_admission)] {
+            let result = Command::new(std::env::current_exe()?)
+                .args(["--exact", "--nocapture"])
+                .arg(format!("{module}::callers_are_admitted_first"))
+                .env(COPY, action)
+                .env(ACCOUNT, account)
+                .env_remove("GOBBY_DATABASE_URL")
+                .env("PATH", root.path())
+                .env("DOCKER_CONTACT", &contacted)
+                .env("GOBBY_HOME", &home)
+                .timeout(Duration::from_secs(10))
+                .output()?;
+            let stderr = String::from_utf8(result.stderr)?;
+            assert_eq!(result.status.code(), Some(1), "{action}: {stderr}");
+            assert!(stderr.contains(expected), "{action}: {stderr}");
+        }
     }
 
     for action in actions {
