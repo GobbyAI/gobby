@@ -477,6 +477,10 @@ async fn mixed_formatter_calls_credit_the_combined_checkout_diff() -> anyhow::Re
         let lanes = lanes(&fixture, None);
         let receipts = receipts(&lanes, LOCAL);
         let mut shell = event(&fixture, SessionSource::Claude, bash(command))?;
+        // Provider metadata cannot override the classification of the input.
+        shell
+            .data
+            .insert("canonical_mixed_formatter_mutation".into(), json!(!mixed));
         shell.event_type = HookEventType::BeforeTool;
         lanes
             .tool_attribution(LOCAL)
@@ -516,8 +520,7 @@ async fn mixed_formatter_calls_credit_the_combined_checkout_diff() -> anyhow::Re
             expected["unowned.rs"] = json!(blob("formatted dirty bytes"));
         }
         assert_eq!(
-            stored["task_edited_checkout_hashes"][&task][root],
-            expected,
+            stored["task_edited_checkout_hashes"][&task][root], expected,
             "{label}"
         );
     }

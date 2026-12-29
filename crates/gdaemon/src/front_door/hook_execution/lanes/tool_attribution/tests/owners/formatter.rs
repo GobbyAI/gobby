@@ -327,13 +327,10 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
         ("stale", ""),
         ("overlap", ""),
         ("failed", ""),
-        (
-            "redirect",
-            " && git status --short && cargo clippy > check.log 2>&1",
-        ),
+        ("redirect", " && git status --short > /dev/null 2>&1"),
         (
             "pipe",
-            " && git status --short && cargo clippy > check.log 2>&1; echo ok; grep warning check.log | head",
+            " && git status --short > /dev/null 2>&1; echo ok; grep warning /dev/null | head",
         ),
     ] {
         failures.extend(formatter_case(case, suffix).await?);

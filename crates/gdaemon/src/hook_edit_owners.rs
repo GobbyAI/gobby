@@ -324,11 +324,64 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         event: &HookEvent,
         is_canonical_edit: bool,
     ) -> anyhow::Result<()> {
-        if event.metadata.get("is_failure") == Some(&json!(true))
-            || event.data.get("_verification_pending") == Some(&json!(true))
+        let (completion_status, outcome) = if event.metadata.get("is_failure") == Some(&json!(true))
         {
-            return Ok(());
+            ("failed", Ok(false))
+        } else if event.data.get("_verification_pending") == Some(&json!(true)) {
+            ("pending", Ok(false))
+        } else {
+            (
+                "completed",
+                self.credit_file_mutation(scope, event, is_canonical_edit)
+                    .await,
+            )
+        };
+        if tracing::enabled!(target: "gobby", tracing::Level::DEBUG) {
+            let tool_name = event
+                .data
+                .get("_original_tool_name")
+                .and_then(Value::as_str)
+                .filter(|name| ledger::is_named_edit(name))
+                .unwrap_or_else(|| ledger::tool_name(event));
+            let tool_name = if ledger::is_named_edit(tool_name) || is_shell_tool(tool_name) {
+                tool_name
+            } else {
+                "unknown"
+            };
+            let call_id = event
+                .lifecycle
+                .request_id
+                .as_deref()
+                .filter(|id| {
+                    Uuid::parse_str(id).is_ok()
+                        || id
+                            .strip_prefix("call_")
+                            .or_else(|| id.strip_prefix("toolu_"))
+                            .is_some_and(|token| {
+                                (16..=64).contains(&token.len())
+                                    && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                            })
+                })
+                .unwrap_or("unknown");
+            tracing::debug!(
+                target: "gobby",
+                hook_type = ?event.event_type,
+                tool_name,
+                call_id,
+                completion_status,
+                credited = outcome.as_ref().is_ok_and(|credited| *credited),
+                "edit attribution"
+            );
         }
+        outcome.map(|_| ())
+    }
+
+    async fn credit_file_mutation(
+        &self,
+        scope: HookEditScope,
+        event: &HookEvent,
+        is_canonical_edit: bool,
+    ) -> anyhow::Result<bool> {
         self.pool
             .read_snapshot(async |tx| admitted_workspace(tx, scope, event, false).await)
             .await?;
@@ -340,7 +393,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             {
                 tracing::warn!(session_id = %scope.session, "successful structured mutation had no attributable paths");
             }
-            return Ok(());
+            return Ok(false);
         }
         let structured = !is_shell_tool(ledger::tool_name(event));
         let edited_at = ledger::epoch(event.timestamp);
@@ -353,7 +406,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         // `rerun` is the first attempt's reads, after its claim budget ran out: the edit is
         // then recorded unclaimed, with no task row read and the session's flag left as it is.
         let attempt = async |rerun: Option<&BTreeMap<String, Map<String, Value>>>| {
-            self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<()> {
+            self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<bool> {
                 admitted_workspace(tx, scope, event, true).await?;
                 let variables = full_layered_variables(tx, scope.session).await?;
                 let started = ledger::tool_start(&variables, event).filter(|_| rerun.is_none());
@@ -429,6 +482,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     Ok(edits)
                 }).await?;
                 let now = ledger::epoch(OffsetDateTime::now_utc());
+                let credited = edits.iter().any(|(_, _, _, paths, _)| !paths.is_empty());
                 mutate_in(tx, scope.session, EDIT_KEYS, false, |variables| {
                     let original = variables.clone();
                     for (root, named, task, paths, digests) in &edits {
@@ -445,23 +499,23 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     }
                     ((), *variables != original)
                 }).await?;
-                if rerun.is_some() {
-                    return Ok(());
+                if rerun.is_none() {
+                    mark_had_edits(tx, scope.session, scope.project).await?;
                 }
-                mark_had_edits(tx, scope.session, scope.project).await
+                Ok(credited)
             }).await
         };
-        match attempt(None).await {
+        let credited = match attempt(None).await {
             // The first attempt rolled back, so it held and wrote nothing.
             Err(error) if error.is::<ClaimSpent>() => {
                 #[cfg(test)]
                 pause::at(pause::Point::Rerun).await;
                 let first =
                     std::mem::take(&mut *first.lock().unwrap_or_else(PoisonError::into_inner));
-                attempt(Some(&first)).await?;
+                attempt(Some(&first)).await?
             }
             outcome => outcome?,
-        }
+        };
         // The paths came from this checkout epoch. Publish only after the locked
         // admission check and ledger transaction have both succeeded.
         if matches!(scope.epoch, EpochScope::Local)
@@ -476,7 +530,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 }
             }
         }
-        Ok(())
+        Ok(credited)
     }
 
     fn reads(&self, scope: HookEditScope) -> HookFactReads<B> {
