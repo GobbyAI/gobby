@@ -31,6 +31,10 @@ fn help_and_unknown_subcommand_replay_without_a_daemon() -> Result<()> {
     for name in ["cli_v1b_secrets_help", "cli_v1b_secrets_unknown_subcommand"] {
         let home = tempfile::tempdir()?;
         let golden = CliGolden::load(name)?;
+        assert!(
+            golden.invocation.cwd.is_none(),
+            "offline replay expects a fixture without a fixed working directory"
+        );
         let output = operator(home.path())?
             .args(&golden.invocation.argv)
             .output()?;

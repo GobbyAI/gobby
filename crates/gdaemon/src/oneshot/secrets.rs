@@ -210,7 +210,7 @@ fn open_pool(home: &Path) -> Result<Pool> {
         &url,
         PoolSettings {
             max_size: 2,
-            application_name: "gobby-secrets".into(),
+            application_name: "gobby-gdaemon-secrets".into(),
             acquire_timeout: Duration::from_secs(10),
         },
     )?)

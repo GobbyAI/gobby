@@ -58,8 +58,8 @@ fn assert_stored_values(home: &Path, url: &str) -> Result<()> {
     let pool = Arc::new(Pool::build(
         url,
         PoolSettings {
-            max_size: 1,
-            application_name: "gobby-oneshot-secrets-test".into(),
+            max_size: 2,
+            application_name: "gobby-gdaemon-oneshot-secrets-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?);
