@@ -70,6 +70,36 @@ pub async fn get_by_id(pool: &Pool, project: Uuid, id: Uuid) -> Result<Option<Se
         .transpose()
 }
 
+/// Read guidance only from an enabled server still visible under the same name.
+pub(super) async fn cached_input_schema(
+    pool: &Pool,
+    project: Uuid,
+    server_id: Uuid,
+    server_name: &str,
+    tool: &str,
+) -> Result<Option<Value>> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT tools.input_schema FROM tools
+             JOIN mcp_servers ON mcp_servers.id = tools.mcp_server_id
+             WHERE mcp_servers.id = $1 AND tools.name = $2
+               AND mcp_servers.project_id IN ($3, $4::text::uuid)
+               AND mcp_servers.name = $5 AND mcp_servers.enabled",
+            &[
+                &server_id,
+                &tool,
+                &project,
+                &GLOBAL_PROJECT_ID,
+                &server_name,
+            ],
+        )
+        .await
+        .context("read cached MCP tool input schema")?;
+    Ok(row.map(|tool| tool.try_get(0)).transpose()?.flatten())
+}
+
 /// Resolve a name within the trusted caller project, including disabled project rows.
 pub async fn resolve(pool: &Pool, project: Uuid, name: &str) -> Result<Option<ServerRow>> {
     let name = name.to_lowercase();

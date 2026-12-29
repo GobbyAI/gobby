@@ -149,8 +149,7 @@ pub(super) fn server_checks(
 ) -> Option<Response<Body>> {
     let checks = checks?;
     let Some(route) = &checks.route else {
-        let unknown = format!("Unknown MCP server: '{server}'");
-        return Some(ok(&json!({"success": false, "error": unknown})));
+        return Some(unknown_server(server));
     };
     if let Some(unresolved) = &checks.unresolved {
         return Some(super::request_budget::tag_reply(&shape(
@@ -160,6 +159,11 @@ pub(super) fn server_checks(
     }
     server.clone_from(route);
     None
+}
+
+pub(super) fn unknown_server(server: &str) -> Response<Body> {
+    let error = format!("Unknown MCP server: '{server}'");
+    ok(&json!({"success": false, "error": error}))
 }
 
 /// The 413 a body over the inbound bound gets.
