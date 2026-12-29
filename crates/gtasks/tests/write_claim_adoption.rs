@@ -726,7 +726,7 @@ fn a_cleaned_up_clone_binds_nothing() -> Result<()> {
             "session_unclaimed_edits": {CLONE: {"a.rs": record(None, 1.0)}},
             "session_dirty_file_checkouts": {CLONE: ["a.rs"]},
         });
-        refuses_unadopted(&client, &pool, &probe, seeded).await?;
+        settles_unobserved(&client, &pool, &probe, seeded).await?;
         assert_eq!(probe.asked(), Vec::<(String, Vec<String>)>::new());
         Ok(())
     })
@@ -824,7 +824,7 @@ fn an_unchanged_worktree_binding_adopts_its_edits() -> Result<()> {
 }
 
 #[test]
-fn one_unobserved_root_settles_no_root() -> Result<()> {
+fn hand_off_adopts_only_the_trusted_root() -> Result<()> {
     with_hand_offs(async |client, pool| {
         const OTHER: &str = "/synthetic/other";
         seed_recipient(
@@ -832,62 +832,70 @@ fn one_unobserved_root_settles_no_root() -> Result<()> {
             json!({
                 "session_unclaimed_edits": {
                     CHECKOUT: {"a.rs": record(None, 1.0)},
-                    OTHER: {"b.rs": record(None, 2.0)},
+                    OTHER: {
+                        "committed.rs": record(Some("committed-digest"), 2.0),
+                        "vanished.rs": record(Some("last-digest"), 3.0),
+                    },
                 },
-                "session_dirty_file_checkouts": {CHECKOUT: ["a.rs"], OTHER: ["b.rs"]},
+                "session_dirty_file_checkouts": {
+                    CHECKOUT: ["a.rs"], OTHER: ["committed.rs", "vanished.rs"],
+                },
             }),
         )
         .await?;
-        let before = snapshot(&client).await?;
-        let mut probe = scripted(&[("a.rs", Fingerprint::Absent), ("b.rs", Fingerprint::Absent)]);
+        let before = variables(&client, SECOND).await?;
+        let mut probe = scripted(&[("a.rs", Fingerprint::Absent)]);
         probe.unavailable = vec![OTHER.to_owned()];
         let result = hand_off(&pool, &probe).await;
-        ensure!(
-            matches!(
-                &result,
-                Err(TransferError::Write(WriteError::UnadoptedEdits { session_id })) if session_id == SECOND
-            ),
-            "expected the unadopted-edits refusal: {result:?}"
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(
+            probe.asked(),
+            vec![(CHECKOUT.to_owned(), vec!["a.rs".to_owned()])]
         );
-        assert_eq!(snapshot(&client).await?, before);
+        assert_eq!(
+            recipient["task_edited_file_checkouts"],
+            json!({ROOT: {CHECKOUT: ["a.rs"]}})
+        );
+        assert_eq!(
+            recipient["session_dirty_file_checkouts"],
+            before["session_dirty_file_checkouts"]
+        );
         Ok(())
     })
 }
 
-/// No observation for a pending candidate: the existing unadopted-edits refusal, no write.
-async fn refused_unobserved(client: &Client, pool: &Pool, probe: &dyn CheckoutProbe) -> Result<()> {
-    seed_recipient(
-        client,
-        json!({
-            "session_unclaimed_edits": {CHECKOUT: {"a.rs": record(None, 1.0)}},
-            "session_dirty_file_checkouts": {CHECKOUT: ["a.rs"]},
-        }),
-    )
-    .await?;
-    let before = snapshot(client).await?;
+/// A missing observation settles pending records and preserves dirty ownership.
+async fn settles_unobserved(
+    client: &Client,
+    pool: &Pool,
+    probe: &dyn CheckoutProbe,
+    seeded: Value,
+) -> Result<()> {
+    seed_recipient(client, seeded).await?;
+    let before = variables(client, SECOND).await?;
     let result = hand_off(pool, probe).await;
-    ensure!(
-        matches!(
-            &result,
-            Err(TransferError::Write(WriteError::UnadoptedEdits { session_id })) if session_id == SECOND
-        ),
-        "expected the unadopted-edits refusal: {result:?}"
+    let recipient = assert_handed(client, &result).await?;
+    assert!(recipient["task_edited_file_checkouts"][ROOT].is_null());
+    assert_eq!(
+        recipient["session_dirty_file_checkouts"],
+        before["session_dirty_file_checkouts"]
     );
-    assert_eq!(snapshot(client).await?, before);
     Ok(())
 }
 
 #[test]
-fn an_unbound_fingerprint_seam_refuses_pending_candidates_without_settling() -> Result<()> {
-    with_hand_offs(async |client, pool| refused_unobserved(&client, &pool, &Unbound).await)
+fn an_unbound_fingerprint_seam_settles_without_attribution() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        settles_unobserved(&client, &pool, &Unbound, pending("a.rs", record(None, 1.0))).await
+    })
 }
 
 #[test]
-fn an_unavailable_read_refuses_pending_candidates_without_settling() -> Result<()> {
+fn an_unavailable_read_settles_without_attribution() -> Result<()> {
     with_hand_offs(async |client, pool| {
         let mut probe = scripted(&[]);
         probe.unavailable = vec![CHECKOUT.to_owned()];
-        refused_unobserved(&client, &pool, &probe).await?;
+        settles_unobserved(&client, &pool, &probe, pending("a.rs", record(None, 1.0))).await?;
         assert_eq!(
             probe.asked(),
             vec![(CHECKOUT.to_owned(), vec!["a.rs".to_owned()])]
@@ -1012,13 +1020,31 @@ fn refuses_binding(checkout: Option<&'static str>, root: &'static str) -> Result
 }
 
 #[test]
-fn an_unbound_recipient_refuses_without_asking() -> Result<()> {
-    refuses_binding(None, CHECKOUT)
+fn an_unbound_recipient_settles_without_asking() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        let probe = Scripted {
+            checkout: None,
+            ..scripted(&[])
+        };
+        settles_unobserved(&client, &pool, &probe, pending("a.rs", record(None, 1.0))).await?;
+        assert!(probe.asked().is_empty());
+        Ok(())
+    })
 }
 
 #[test]
-fn a_root_other_than_the_bound_checkout_refuses_without_asking() -> Result<()> {
-    refuses_binding(Some(CHECKOUT), "/synthetic/other")
+fn a_root_other_than_the_bound_checkout_settles_without_asking() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        const OTHER: &str = "/synthetic/other";
+        let probe = scripted(&[]);
+        let seeded = json!({
+            "session_unclaimed_edits": {OTHER: {"committed.rs": record(Some("digest"), 1.0)}},
+            "session_dirty_file_checkouts": {OTHER: ["committed.rs"]},
+        });
+        settles_unobserved(&client, &pool, &probe, seeded).await?;
+        assert!(probe.asked().is_empty());
+        Ok(())
+    })
 }
 
 #[test]

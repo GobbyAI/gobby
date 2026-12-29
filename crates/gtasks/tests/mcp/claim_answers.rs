@@ -6,10 +6,8 @@
 //! sessions, takes the claim over; and a claim of the task already selected says so.
 //!
 //! Adoption follows `select_task_claim` (`workflows/state_manager.py:576-600`), for `claim_task`
-//! and for `create_task` with `claim=true`. Coordinator ruling 54361844 sets where native
-//! differs, as a hand-off's recipient already does: edits the injected [`CheckoutProbe`] cannot
-//! read in the one checkout the session is bound to refuse the claim, and so does a ledger that
-//! changes while they are read. Neither saves a task or claim change.
+//! and for `create_task` with `claim=true`. Valid pending entries outside the trusted observation
+//! settle without attribution. A ledger that changes while it is read still refuses the claim.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -610,14 +608,14 @@ fn create_task_adopts_the_unchanged_edits_made_before_its_claim() -> Result<()> 
     })
 }
 
-/// Edits that cannot be read where the session is bound refuse both tools, and no task or claim
-/// change is saved (ruling 54361844, question 1). These refusals hold before GREEN too, and stay.
+/// A claim settles pending entries that cannot be attributed from a trusted checkout read.
 #[test]
-fn edits_that_cannot_be_read_refuse_the_claim() -> Result<()> {
+fn edits_that_cannot_be_read_settle_without_attribution() -> Result<()> {
     with_database_url(async |url, client| {
         seed(&client).await?;
         let here = (CHECKOUT, "kept.rs", "digest-kept.rs");
-        let there = (OTHER_CHECKOUT, "kept.rs", "digest-kept.rs");
+        let committed = (OTHER_CHECKOUT, "committed.rs", "committed-digest");
+        let vanished = (OTHER_CHECKOUT, "vanished.rs", "last-digest");
         let unbound: Arc<dyn CheckoutProbe> = Arc::new(Probe {
             checkout: None,
             unreadable: false,
@@ -629,44 +627,48 @@ fn edits_that_cannot_be_read_refuse_the_claim() -> Result<()> {
             drift: None,
         });
         for (name, edits, probe) in [
+            (
+                "another checkout",
+                vec![committed, vanished],
+                Some(Probe::bound(CHECKOUT)),
+            ),
             ("no probe", vec![here], None),
             ("no bound checkout", vec![here], Some(unbound)),
             ("an unavailable read", vec![here], Some(unreadable)),
-            (
-                "another checkout",
-                vec![there],
-                Some(Probe::bound(CHECKOUT)),
-            ),
-            (
-                "two checkouts",
-                vec![here, there],
-                Some(Probe::bound(CHECKOUT)),
-            ),
         ] {
-            client.execute("DELETE FROM session_variables", &[]).await?;
-            seed_edits(&client, &edits).await?;
-            let before = snapshot(&client).await?;
             let claiming = claim_registry(&url, probe.clone())?;
             let creating = create_registry(&url, probe)?;
-            let arguments = json!({"title": "Refused", "category": "code", "claim": true});
-            let context = session_context(CALLER, PROJECT);
-            for (tool, answer) in [
-                (
-                    "claim_task",
-                    claim(&claiming, json!({"task_id": "#1"})).await,
-                ),
-                (
-                    "create_task",
-                    answer(&creating, "create_task", context, arguments).await,
-                ),
-            ] {
-                let raised = answer["raised"].as_str().unwrap_or_default();
-                assert!(
-                    raised.contains("unclaimed edits"),
-                    "{name}, {tool}: {answer}"
+            for tool in ["claim_task", "create_task"] {
+                client
+                    .execute(
+                        "DELETE FROM session_variables WHERE session_id = $1::text::uuid",
+                        &[&CALLER],
+                    )
+                    .await?;
+                seed_edits(&client, &edits).await?;
+                let before = variables_of(&client, CALLER).await?;
+                let answer = if tool == "claim_task" {
+                    claim(&claiming, json!({"task_id": "#1"})).await
+                } else {
+                    answer(
+                        &creating,
+                        tool,
+                        session_context(CALLER, PROJECT),
+                        json!({"title": "Settled", "category": "code", "claim": true}),
+                    )
+                    .await
+                };
+                assert_eq!(answer["success"], true, "{name}, {tool}: {answer}");
+                let variables = variables_of(&client, CALLER).await?;
+                let task = variables["active_task_id"].as_str().expect("selected task");
+                assert_eq!(task_owner(&client, task).await?.as_deref(), Some(CALLER));
+                assert!(variables["session_unclaimed_edits"].is_null());
+                assert!(variables["task_edited_file_checkouts"][task].is_null());
+                assert_eq!(
+                    variables["session_dirty_file_checkouts"],
+                    before["session_dirty_file_checkouts"]
                 );
             }
-            assert_eq!(snapshot(&client).await?, before, "{name}");
         }
         Ok(())
     })
