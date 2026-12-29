@@ -298,12 +298,15 @@ impl NativeOperator {
         commit: bool,
     ) -> Result<bool, SinkError> {
         let metadata = &row.metadata_json;
-        if !from_named_sender(channel, row) || metadata["callback_status"] != "ok" {
+        if metadata["callback_status"] != "ok" {
             return Ok(false);
         }
         let Some(place) = Place::of(row) else {
             return Ok(false);
         };
+        if !from_named_sender(channel, row) {
+            return self.menu_refusal(&selected, &place, NOT_AUTHORIZED).await;
+        }
         let Some(source) = value_uuid(&metadata["callback_source_id"]) else {
             return Ok(false);
         };
