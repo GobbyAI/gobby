@@ -4,8 +4,11 @@
 //! presser. A sender the channel admits may answer a decision only when:
 //!
 //! - the channel's `allow_from` names them, matched by the sender id Telegram delivers and never
-//!   by a name; `*` names nobody. They may also answer a decision whose asking session is gone; or
+//!   by a name; `*` names nobody; or
 //! - the decision was asked by their own comms session, in their private chat.
+//!
+//! A decision whose asking session is gone is answered by nobody: the answer would be stored
+//! under that session, which the database refuses, in Python too.
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use serde_json::{Map, json};
@@ -64,12 +67,12 @@ impl Press {
                 &[&self.decision_id, &self.channel_id],
             )
             .await?;
-        if allowed_senders(&channel.config_json).contains(&self.sender_id) {
-            return Ok(true);
-        }
         let Some(asker) = asker else {
             return Ok(false);
         };
+        if allowed_senders(&channel.config_json).contains(&self.sender_id) {
+            return Ok(true);
+        }
         if !is_private(&self.sender_id, &self.chat_id, self.in_topic)
             || asker.try_get::<_, Option<&str>>("source")? != Some("comms")
         {
