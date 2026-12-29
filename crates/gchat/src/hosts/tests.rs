@@ -99,6 +99,7 @@ struct Fake {
     calls: Mutex<Vec<String>>,
     rules: Mutex<Option<Value>>,
     row: Mutex<Option<TurnIdentity>>,
+    teardowns: Mutex<Vec<(TurnEnd, TurnIdentity)>>,
     extra_row: Mutex<Option<TurnIdentity>>,
     root: Mutex<Option<PathBuf>>,
     launch_resume_id: Mutex<Option<String>>,
@@ -275,8 +276,24 @@ impl HostPorts for Fake {
         })
     }
 
-    fn clear<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
-        Box::pin(async { Ok(true) })
+    fn clear<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .push((TurnEnd::Clear, target.clone()));
+            Ok(true)
+        })
+    }
+
+    fn expire<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<bool, String>> {
+        Box::pin(async move {
+            self.teardowns
+                .lock()
+                .unwrap()
+                .push((TurnEnd::Delete, target.clone()));
+            Ok(true)
+        })
     }
 
     fn persist_approval<'a>(
@@ -315,8 +332,15 @@ impl HostPorts for Fake {
         self.rules.lock().unwrap().clone()
     }
 
-    fn set_context_route(&self, _: &TurnIdentity, model: &str) {
-        self.record(&format!("route {model}"));
+    fn set_context_route<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.record(&format!("route {model}"));
+            Ok(())
+        })
     }
 
     fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
@@ -1035,7 +1059,7 @@ async fn activation_precedes_the_first_prompt_even_after_live_expiry() {
     assert!(
         rig.fake
             .calls()
-            .ends_with(&["activate".into(), "stream first".into()])
+            .ends_with(&["activate".into(), "read".into(), "stream first".into()])
     );
     interactions::approve_always(&rig, &callbacks)
         .await
@@ -1048,7 +1072,7 @@ async fn activation_precedes_the_first_prompt_even_after_live_expiry() {
     assert!(
         rig.fake
             .calls()
-            .ends_with(&["activate".into(), "stream again".into()])
+            .ends_with(&["activate".into(), "read".into(), "stream again".into()])
     );
 }
 
@@ -1062,7 +1086,7 @@ async fn failed_activation_never_sends_a_prompt() {
         while !rig.output.0.lock().unwrap().iter().any(|frame| {
             frame["type"] == "chat_error"
                 && frame["code"] == "INTERNAL_ERROR"
-                && frame["error"] == "An error occurred. Check daemon logs for details."
+                && frame["error"] == "Failed to start chat session. Please try again."
         }) {
             tokio::task::yield_now().await;
         }

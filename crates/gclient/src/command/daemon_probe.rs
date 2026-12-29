@@ -15,6 +15,31 @@ const STARTUP_PATH: &[&str] = &["api", "admin", "startup-progress"];
 const READINESS_INTERVAL: Duration = Duration::from_millis(500);
 const STOP_INTERVAL: Duration = Duration::from_millis(250);
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListenerOwner {
+    Daemon,
+    Unobserved,
+    Foreign,
+}
+
+/// Check whether the given PID is the only observed listener on the local port.
+#[cfg(unix)]
+pub(super) async fn listener_owner(
+    pid: u32,
+    port: u16,
+) -> Result<ListenerOwner, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let owners = gobby_core::process_identity::table::listening_on(port);
+        match owners.as_slice() {
+            [owner] if *owner == pid => ListenerOwner::Daemon,
+            [] => ListenerOwner::Unobserved,
+            _ => ListenerOwner::Foreign,
+        }
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupLine {
     Heading,

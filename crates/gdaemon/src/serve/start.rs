@@ -951,7 +951,7 @@ struct McpBindHost(String, GatewayMount);
 pub(crate) async fn install_mcp_runtime(
     mut parts: gobby_core::family::ContextParts,
     activation: &[ActivationEntry<FrontDoorState>],
-) -> gobby_core::family::ContextParts {
+) -> Result<gobby_core::family::ContextParts, gobby_core::family::lifecycle::StartFailure> {
     // Start with the prepared handles. The final context also owns the runtime itself.
     let ctx = FamilyContext::new(gobby_core::family::ContextParts {
         publisher: Arc::clone(&parts.publisher),
@@ -979,7 +979,17 @@ pub(crate) async fn install_mcp_runtime(
     {
         super::embedding_generation::production::install(&ctx, &mut parts.extensions);
     }
-    hook_door::install(&ctx, &mut parts).await;
+    let native_chat = activation
+        .iter()
+        .any(|entry| entry.family.name() == "chat" && entry.backend == RouteBackend::Native);
+    hook_door::install(&ctx, &mut parts, native_chat)
+        .await
+        .map_err(|error| gobby_core::family::lifecycle::StartFailure {
+            family: "chat",
+            message: error.to_string(),
+            relaunch_could_clear: false,
+            public_reason: None,
+        })?;
     if let Some(host) = ctx.extension::<McpBindHost>()
         && host.1 == GatewayMount::Native
     {
@@ -987,5 +997,5 @@ pub(crate) async fn install_mcp_runtime(
             mcp::runtime::start(&ctx, &host.0, host.1, mcp::runtime::tailscale_node_name()).await;
         parts.extensions.insert(runtime);
     }
-    parts
+    Ok(parts)
 }

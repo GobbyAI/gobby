@@ -4712,6 +4712,8 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:CHAT-2 -->
+- Continuing a spawned agent session as chat requires the operator to stop the agent first. Native Observe refuses a terminal row with an `agent_run_id`, while Python stops the agent run before continuing.
+- Native `clear_chat` also clears stored conversations without a live provider. History removal, attachment binding, and the session marker and status commit together. A database failure returns an error and preserves the chat, where Python warns and acknowledges. After commit, the existing attachment cleanup removes files inside the files home. Repeating clear retries retained attachment rows. Remote files run in Node mode without a native serve pool, and the front door forwards WebSockets to the hub (`gcore/src/bootstrap/run_mode.rs`, `gdaemon/src/serve/start.rs`).
 <!-- gport:end debt:CHAT-2 -->
 
 ### VOICE: Voice
@@ -9956,6 +9958,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   - Open: the native transport still refuses http model servers on the local network, which work in Python. #27480 settles this, and it must work before go-live (#27227, criterion 21). The preparation asks `AiHost::allows_generation` and has no address check of its own.
   - Limit: the CLI resolves the server's name and follows redirects by itself, so no check of the transport covers its requests.
   - Conditions before any endpoint chat is enabled, with or without a key. First, a run of the real CLI against a local fake server passes (#27227, criterion 20), with a synthetic home and sign-in, never the user's own. It shows on every request, also after a 401 and after a resume, that only the endpoint's key or the fixed text is sent, and that a key helper or base URL in the user settings does not change that. It records all headers of every request, so that a second credential in another header would be seen. Second, for openai-compatible endpoints the shared grant function of #27480 checks the address before the CLI process starts, with a row that a refused address starts no process. Third, a row on the Claude host proves that a web turn is saved through `storage_owner`. The web rows of pair 3 do not cover it, because their recorder leaves that method on its default.
+  - **Slice C launch limits (#27227).** Enabled Claude chats require managed SRT. The provider-native backend, `web_chat_sandbox.allow_network=true`, and a `*` entry in `web_chat_sandbox.allowed_domains` each block launch. A stored sandbox policy hash that differs from the published policy also blocks launch when the chat is empty. Python can update an empty chat to the current policy.
+  - **Sandboxed endpoint credentials (#27227).** Configured HTTP endpoints use a checked numeric address in the CLI. HTTPS retains the configured TLS name. SRT injects a real endpoint key only for that endpoint host over TLS. Plain HTTP receives the masked placeholder, as in Python. A sandboxed HTTP server can accept the turn if it does not check that key. An HTTP endpoint that requires the real key needs `web_chat_sandbox` disabled. The CLI owns redirect behavior.
 - **Documented differences** (#27479, lead ruling 2594cd8e): Stop and mode changes while a native chat provider is being prepared (`crates/gchat/src/ws_turn/preparation.rs`).
   - Selected mode. For the first message of a web or caller chat and for its retry, the mode selected before the start is stored before the provider starts. If it cannot be stored, no provider starts, the turn ends with one error and the selection is kept for the next message. Python logs the failed write and starts the chat (`src/gobby/servers/websocket/chat/_session.py:563-595`). Pinned by `mode_selected_before_the_first_message_is_persisted_before_launch`, `refused_first_mode_persistence_blocks_launch_and_retries` and `caller_mode_is_persisted_for_the_authorized_session_before_launch`.
   - Codex reconnect. A message sent after a Stop during a reconnect can wait up to 60 seconds for each request to the Codex process (`CodexClock::Response`). It can itself be stopped.
@@ -11796,6 +11800,12 @@ Native related-memory lookup requires the resolved dispatch project to match the
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27367 Native start readiness
+
+- A readiness timeout after the daemon adopts its singleton returns exit 1 and leaves the daemon running. The diagnostic prints its PID and directs the operator to `gobby status`.
+- The startup-progress probe uses the local bind configuration and verifies the listening PID against the adopted daemon. The probe sends no Authorization header.
+- Native start and Docker stop pass the installed managed-service assets directory under the configured Gobby home to `gdaemon`. The daemon parser test covers both client argument lists without dispatching either operation.
 
 ### #27396 Native plan review manifest recovery
 

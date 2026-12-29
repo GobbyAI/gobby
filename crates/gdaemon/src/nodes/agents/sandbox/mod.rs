@@ -6,6 +6,8 @@
 mod caches;
 #[cfg(unix)]
 mod cargo;
+#[cfg(unix)]
+pub mod chat;
 pub mod external_roots;
 #[cfg(unix)]
 mod grant_glob;

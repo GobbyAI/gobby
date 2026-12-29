@@ -6,8 +6,8 @@ use gobby_core::acp::AcpClient;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::configured::SessionLaunch;
-use crate::hosts::StopOutcome;
 use crate::hosts::state::{INTERRUPT_LIMIT, STOP_LIMIT};
+use crate::hosts::{StopOutcome, UNAVAILABLE};
 use crate::ws_turn::TurnIdentity;
 
 pub(super) type ClientSlot = Arc<AsyncMutex<Option<RunningClient>>>;
@@ -49,6 +49,17 @@ impl RunningClients {
 
     pub(super) fn get(&self, target: &TurnIdentity) -> Option<ClientSlot> {
         self.registry().slots.get(target).cloned()
+    }
+
+    pub(super) fn get_for_turn(
+        &self,
+        target: &TurnIdentity,
+    ) -> Result<Option<ClientSlot>, &'static str> {
+        let registry = self.registry();
+        if registry.lifecycle.contains(&target.session_id) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(registry.slots.get(target).cloned())
     }
 
     pub(super) fn allows_turn(&self, target: &TurnIdentity, slot: &ClientSlot) -> bool {

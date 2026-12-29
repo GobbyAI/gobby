@@ -86,6 +86,19 @@ pub async fn bind_session(
 ) -> Result<BindOutcome, RepositoryError> {
     let terminal = terminal_id.to_string();
     let session = session_id.to_string();
+    // In-place web-chat continuation locks this row first. Take the session
+    // lock before the terminal lock and re-evaluate the type after a wait.
+    if tx
+        .query_opt(
+            "SELECT id FROM sessions WHERE id = $1::text::uuid
+               AND session_type = 'terminal' FOR KEY SHARE",
+            &[&session],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(BindOutcome::Refused);
+    }
     let bound = tx
         .query_opt(
             "WITH prior AS (

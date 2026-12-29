@@ -32,6 +32,13 @@ pub enum CallerTurnEnd {
     Interrupted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerReset {
+    NoLiveChat,
+    Reset,
+    ResetWithUnsavedPlan,
+}
+
 impl ChatRuntime {
     /// Runs one turn and waits for it; the sink receives the web chat frames.
     /// The turn is stopped and superseded like a web turn. Dropping the
@@ -119,18 +126,34 @@ impl ChatRuntime {
         caller: &Caller,
         conversation_id: &str,
     ) -> Result<bool, String> {
+        self.reset_caller_conversation_with_outcome(caller, conversation_id)
+            .await
+            .map(|outcome| outcome != CallerReset::NoLiveChat)
+    }
+
+    /// Returns whether reset left an unsaved Plan restriction for the caller's successor.
+    pub async fn reset_caller_conversation_with_outcome(
+        &self,
+        caller: &Caller,
+        conversation_id: &str,
+    ) -> Result<CallerReset, String> {
         let host = self.turn_host.clone().ok_or(UNAVAILABLE)?;
         let lock = self.configuration_lock(&ConfigTarget::Conversation(conversation_id.into()));
         let _guard = lock.lock().await;
         let Some(target) = self.live_target(conversation_id) else {
-            return Ok(false);
+            return Ok(CallerReset::NoLiveChat);
         };
         if !caller_permits(caller, Some(&target.project_id), Some(&target.session_id)) {
             return Err(UNAVAILABLE.into());
         }
-        self.end_live_session(host.as_ref(), conversation_id, &target)
+        let unsaved_plan = self
+            .end_live_session(host.as_ref(), conversation_id, &target)
             .await?;
-        Ok(true)
+        Ok(if unsaved_plan {
+            CallerReset::ResetWithUnsavedPlan
+        } else {
+            CallerReset::Reset
+        })
     }
 
     /// Applies mode, agent and project before the conversation's next turn. A
@@ -250,7 +273,7 @@ impl ChatRuntime {
         host: &dyn TurnHost,
         conversation_id: &str,
         target: &TurnIdentity,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         // A caller reset stops the runtime without SessionEnd, as Python's
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
@@ -258,7 +281,8 @@ impl ChatRuntime {
         host.end(target, TurnEnd::Reset).await?;
         let mut state = self.state();
         state.conversations.remove(conversation_id);
-        if state.unsettled_modes.remove(conversation_id) {
+        let unsaved_plan = state.unsettled_modes.remove(conversation_id);
+        if unsaved_plan {
             let pending = state
                 .pending_configuration
                 .entry(conversation_id.to_owned())
@@ -269,7 +293,7 @@ impl ChatRuntime {
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
         state.revoke_turn_delivery(conversation_id);
-        Ok(())
+        Ok(unsaved_plan)
     }
 }
 
