@@ -5,7 +5,7 @@ mod generation;
 mod snapshot;
 
 pub use generation::{GenerationBudgets, GenerationCandidate, GenerationEndpoint};
-pub(crate) use snapshot::{DecisionEndpoint, DecisionWire};
+pub(crate) use snapshot::{DecisionEndpoint, DecisionIdentity, DecisionWire};
 
 use std::collections::BTreeMap;
 use std::fmt;

@@ -348,9 +348,16 @@ pub(crate) enum DecisionWire {
     Workers,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecisionIdentity {
+    ResponseVersion,
+    ModelCard,
+}
+
 pub(crate) struct DecisionEndpoint<'a> {
     settings: &'a Json,
     pub(crate) wire: DecisionWire,
+    pub(crate) identity: Option<DecisionIdentity>,
     pub(crate) long_context: bool,
     pub(crate) base: &'a str,
     pub(crate) model: &'a str,
@@ -385,7 +392,6 @@ impl AiConfigSnapshot {
         let long_context = field(settings, "long_context") == &Json::Bool(true);
         if !decision_wires(kind).contains(&wire_api)
             || *field(settings, "api_key") != Json::Null
-            || *field(settings, "identity_contract") != Json::Null
             || (long_context && !matches!(wire_api, "systemone" | "openrouter-decisions"))
         {
             return None;
@@ -399,10 +405,21 @@ impl AiConfigSnapshot {
             ("workers-ai", _) if matches!(model, "clef" | "clef-flash") => DecisionWire::Workers,
             _ => return None,
         };
+        let identity = match field(settings, "identity_contract") {
+            Json::Null => None,
+            Json::Str(contract) if contract == "response_version" => {
+                Some(DecisionIdentity::ResponseVersion)
+            }
+            Json::Str(contract) if contract == "model_card" && wire == DecisionWire::SystemOne => {
+                Some(DecisionIdentity::ModelCard)
+            }
+            _ => return None,
+        };
         let long_context_tokens = long_context.then_some(262_144);
         Some(DecisionEndpoint {
             settings,
             wire,
+            identity,
             long_context,
             base: text(field(settings, "api_base"))?,
             model,

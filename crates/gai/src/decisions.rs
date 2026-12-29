@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio::time::Instant;
 
 use crate::AiState;
-use crate::config::{DecisionEndpoint, DecisionKind, DecisionWire};
+use crate::config::{DecisionEndpoint, DecisionIdentity, DecisionKind, DecisionWire};
 use crate::host::{HostRequest, HostTimeouts, TransportError};
 
 mod openrouter;
@@ -528,30 +528,56 @@ async fn dial(
         )
     };
     let host = ai.host();
-    let response = tokio::time::timeout(budget, async {
-        for backoff in [RETRY_DELAY_SECONDS, 2.0 * RETRY_DELAY_SECONDS] {
-            let response = host.send(request()).await?;
-            if response.status != StatusCode::TOO_MANY_REQUESTS && response.status.as_u16() < 500 {
-                return Ok(response);
+    let deadline = tokio::time::sleep(budget).deadline();
+    let decide = async {
+        let response = tokio::time::timeout_at(deadline, async {
+            for backoff in [RETRY_DELAY_SECONDS, 2.0 * RETRY_DELAY_SECONDS] {
+                let response = host.send(request()).await?;
+                if response.status != StatusCode::TOO_MANY_REQUESTS
+                    && response.status.as_u16() < 500
+                {
+                    return Ok(response);
+                }
+                let jitter = host.jitter(0.0, RETRY_DELAY_SECONDS * 0.5);
+                tokio::time::sleep(Duration::from_secs_f64(backoff + jitter)).await;
             }
-            let jitter = host.jitter(0.0, RETRY_DELAY_SECONDS * 0.5);
-            tokio::time::sleep(Duration::from_secs_f64(backoff + jitter)).await;
+            host.send(request()).await
+        })
+        .await
+        .map_err(|_| timeout())?
+        .map_err(|error| match error {
+            TransportError::Timeout => timeout(),
+            _ => Failure::new("transport", "decision endpoint request failed"),
+        })?;
+        if !response.status.is_success() {
+            return Err(Failure::new(
+                "http_status",
+                format!("HTTP {}", response.status.as_u16()),
+            ));
         }
-        host.send(request()).await
-    })
-    .await
-    .map_err(|_| timeout())?
-    .map_err(|error| match error {
-        TransportError::Timeout => timeout(),
-        _ => Failure::new("transport", "decision endpoint request failed"),
-    })?;
-    if !response.status.is_success() {
-        return Err(Failure::new(
-            "http_status",
-            format!("HTTP {}", response.status.as_u16()),
-        ));
+        systemone::decode(group, &response.body)
+    };
+    let card = async {
+        if endpoint.identity != Some(DecisionIdentity::ModelCard) {
+            return Ok(None);
+        }
+        // Card errors and timeouts leave the decision valid without a verified identity.
+        Ok(tokio::time::timeout_at(
+            deadline,
+            systemone::fetch_card(host, endpoint, headers.clone(), budget),
+        )
+        .await
+        .ok()
+        .flatten()
+        .filter(|_| Instant::now() < deadline))
+    };
+    let (mut outcomes, identity) = tokio::try_join!(decide, card)?;
+    if let Some(identity) = identity {
+        for (_, outcome) in &mut outcomes {
+            outcome["backend_identity"] = json!(identity);
+        }
     }
-    systemone::decode(group, &response.body)
+    Ok(outcomes)
 }
 
 fn estimate_tokens(body: &Value) -> usize {

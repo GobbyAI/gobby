@@ -1,9 +1,78 @@
-use serde_json::{Map, Value, json};
+use std::time::Duration;
 
-use super::{DecisionWire, Failure, Group};
+use axum::http::{HeaderMap, Method, StatusCode};
+use bytes::Bytes;
+use gobby_core::json::{CANONICAL, Json, dumps};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::config::{DecisionEndpoint, DecisionIdentity, DecisionWire};
+use crate::host::{AiHost, HostRequest, HostTimeouts};
+
+use super::{Failure, Group};
 
 const SUM_TOLERANCE: f64 = 1e-3;
 const TIE_TOLERANCE: f64 = 1e-6;
+const CARD_FIELDS: [&str; 5] = [
+    "run_path",
+    "base_model",
+    "lora_config",
+    "dtype",
+    "temperature",
+];
+
+pub(super) async fn fetch_card(
+    host: &dyn AiHost,
+    endpoint: &DecisionEndpoint<'_>,
+    headers: HeaderMap,
+    budget: Duration,
+) -> Option<String> {
+    let response = host
+        .send(HostRequest {
+            method: Method::GET,
+            url: format!("{}/v1/models", endpoint.base.trim_end_matches('/')),
+            headers,
+            body: Bytes::new(),
+            timeouts: HostTimeouts {
+                connect: budget,
+                read: budget,
+            },
+        })
+        .await
+        .ok()?;
+    if response.status != StatusCode::OK {
+        return None;
+    }
+    card_identity(&response.body, endpoint.model, endpoint.max_state_tokens)
+}
+
+fn card_identity(body: &[u8], model: &str, max_state_tokens: u32) -> Option<String> {
+    let Json::Object(payload) = Json::parse(std::str::from_utf8(body).ok()?).ok()? else {
+        return None;
+    };
+    let Json::Array(entries) = payload.into_iter().find(|(key, _)| key == "data")?.1 else {
+        return None;
+    };
+    let mut fields = entries.into_iter().find_map(|entry| {
+        let Json::Object(fields) = entry else {
+            return None;
+        };
+        fields
+            .iter()
+            .any(|(key, value)| key == "id" && matches!(value, Json::Str(id) if id == model))
+            .then_some(fields)
+    })?;
+    fields.retain(|(key, _)| CARD_FIELDS.contains(&key.as_str()));
+    if fields.len() != CARD_FIELDS.len() {
+        return None;
+    }
+    fields.push((
+        "backend_max_state_tokens".to_owned(),
+        Json::Int(max_state_tokens.to_string()),
+    ));
+    let encoded = dumps(&Json::Object(fields), CANONICAL).ok()?;
+    Some(format!("sha256:{:x}", Sha256::digest(encoded.as_bytes())))
+}
 
 pub(super) fn decode(group: &Group<'_>, body: &[u8]) -> Result<Vec<(usize, Value)>, Failure> {
     let reply: Value = serde_json::from_slice(body)
@@ -27,6 +96,8 @@ pub(super) fn decode(group: &Group<'_>, body: &[u8]) -> Result<Vec<(usize, Value
         .as_object()
         .filter(|answers| answers.len() == group.questions.len())
         .ok_or_else(|| Failure::new("parse_error", "answers do not match the questions"))?;
+    let identity = (group.endpoint.identity == Some(DecisionIdentity::ResponseVersion))
+        .then(|| format!("response:{model}"));
     let outcomes = group
         .questions
         .iter()
@@ -42,7 +113,7 @@ pub(super) fn decode(group: &Group<'_>, body: &[u8]) -> Result<Vec<(usize, Value
                     "success": true,
                     "answer": answer,
                     "response_model": model,
-                    "backend_identity": null,
+                    "backend_identity": identity,
                 }),
             ))
         })
