@@ -213,6 +213,34 @@ async fn a_lookup_without_a_usable_model_records_and_starts_nothing() -> Result<
     Ok(())
 }
 
+/// The endpoint's key does not leave the node for a launch that it refuses anyway.
+#[tokio::test]
+async fn a_launch_with_a_refused_variable_asks_no_model_server() -> Result<()> {
+    let server = ModelServer::ollama(&["found"]).await?;
+    for (mut launch, name, value) in [
+        (claude_launch().await?, "FIXTURE_VARIABLE", "fixture"),
+        (codex_launch().await?, "FIXTURE_VARIABLE", "fixture"),
+        (
+            codex_launch().await?,
+            "GOBBY_CODEX_ENDPOINT_API_KEY",
+            "a\0b",
+        ),
+    ] {
+        let base = format!("http://127.0.0.1:{}", server.port);
+        look_up(&mut launch, "ollama", base, Some(KEY));
+        launch.payload.extra_env = [(name.to_owned(), value.to_owned())].into();
+        let reply = spawn(&launch).await?;
+        error(&reply, "invalid_payload");
+        assert_eq!(
+            reply["error"]["message"],
+            format!("Node launch disallows extra_env key \"{name}\"")
+        );
+        unlaunched(&launch).await;
+    }
+    assert!(server.requests().is_empty(), "the server is asked");
+    Ok(())
+}
+
 /// A node looks only at its own machine, whatever the hub sends.
 #[tokio::test]
 async fn a_lookup_at_another_address_is_refused_unasked() -> Result<()> {
