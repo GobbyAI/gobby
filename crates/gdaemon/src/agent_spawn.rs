@@ -29,7 +29,7 @@ use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_agents::spawn_prepare::SpawnPrepareError;
-use gobby_ai::llm::endpoint_prepare::LaunchEndpoint;
+use gobby_ai::llm::endpoint_prepare::{LaunchEndpoint, named};
 use gobby_core::checkout_admission::{self, Error as CheckoutError, Kind as CheckoutKind};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -647,11 +647,10 @@ impl SpawnHost {
                         "terminal_id": terminal,
                     }));
                 }
-                Ok(RemoteAnswer::Refused) => {
-                    return Ok(routed_refusal(
-                        "spawn_not_dispatched",
-                        "Launch node did not admit the attempt",
-                    ));
+                Ok(RemoteAnswer::Refused(reason)) => {
+                    let reason =
+                        reason.unwrap_or_else(|| "Launch node did not admit the attempt".into());
+                    return Ok(routed_refusal("spawn_not_dispatched", reason));
                 }
                 Ok(RemoteAnswer::InDoubt) | Err(_) => {
                     return Ok(json!({
@@ -836,23 +835,36 @@ impl SpawnHost {
                     }
                 }
             }
-            LaunchOutcome::NodeAccepted(_) => {
+            LaunchOutcome::NodeAccepted(found) => {
+                if let Some(Ok(model)) = found.map(named) {
+                    let stored = self.pool.transaction(None, async |tx| {
+                        settle::found_model(tx, &attempt, &model).await
+                    });
+                    if !matches!(stored.await, Ok(1)) {
+                        tracing::warn!(
+                            run_id = %attempt.identity.run_id,
+                            "The model that the agent's machine found is not stored"
+                        );
+                    }
+                }
                 let _ = response.send(RemoteAnswer::Accepted);
             }
             LaunchOutcome::InDoubt => {
                 self.record_uncertain(&attempt).await;
                 let _ = response.send(RemoteAnswer::InDoubt);
             }
-            LaunchOutcome::HubReply(_)
-            | LaunchOutcome::NodeRefused(_)
-            | LaunchOutcome::NotDispatched => {
+            LaunchOutcome::NodeRefused(reason) => {
+                self.fail(&attempt, &reason, clean_isolation).await;
+                let _ = response.send(RemoteAnswer::Refused(Some(reason)));
+            }
+            LaunchOutcome::HubReply(_) | LaunchOutcome::NotDispatched => {
                 self.fail(
                     &attempt,
                     "Agent launch failed before startup",
                     clean_isolation,
                 )
                 .await;
-                let _ = response.send(RemoteAnswer::Refused);
+                let _ = response.send(RemoteAnswer::Refused(None));
             }
         }
     }
@@ -950,7 +962,8 @@ impl SpawnHost {
 
 enum RemoteAnswer {
     Accepted,
-    Refused,
+    /// With the reason that the node gave, if it gave one.
+    Refused(Option<String>),
     InDoubt,
     PromptFailed(&'static str),
 }

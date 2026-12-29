@@ -12,6 +12,9 @@ use crate::node_commands::{
 };
 use crate::nodes::registry::Registry;
 
+const NO_LOOKUP: &str = "The agent's machine cannot look up its loaded model yet; update Gobby \
+                         there or name the model";
+
 /// Durable identity supplied by the owner before either transport can be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchIdentity {
@@ -127,6 +130,7 @@ async fn launch_on_node(
         return LaunchOutcome::NotDispatched;
     };
     let request_id = identity.attempt_id.to_string();
+    let looked_up = payload.model_lookup.is_some();
     let command = CommandFrame::Spawn(Box::new(SpawnCommand {
         frame_type: CommandTag,
         v: CONTRACT_VERSION,
@@ -139,24 +143,36 @@ async fn launch_on_node(
     }
     match timeout_at(deadline, sender.request(identity.attempt_id, command)).await {
         Ok(Some(ReplyFrame::Ok(reply)))
-            if reply.v == CONTRACT_VERSION
-                && reply.request_id == request_id
-                && matches!(reply.result, ReplyResult::Accepted(_)) =>
+            if reply.v == CONTRACT_VERSION && reply.request_id == request_id =>
         {
-            LaunchOutcome::NodeAccepted(None)
+            match reply.result {
+                ReplyResult::Accepted(accepted) => {
+                    LaunchOutcome::NodeAccepted(accepted.model.filter(|_| looked_up))
+                }
+                _ => LaunchOutcome::InDoubt,
+            }
         }
         // A generic command failure can follow a failed sync of the renamed
         // acceptance snapshot, leaving the durable state uncertain.
         Ok(Some(ReplyFrame::Err(reply)))
             if reply.v == CONTRACT_VERSION
                 && reply.request_id == request_id
-                && reply.error.stage == Some(Stage::None)
-                && matches!(
-                    reply.error.code.as_str(),
-                    "invalid_payload" | "invalid_write_grant" | "cancelled"
-                ) =>
+                && reply.error.stage == Some(Stage::None) =>
         {
-            LaunchOutcome::NotDispatched
+            let message = &reply.error.message;
+            match reply.error.code.as_str() {
+                "model_unavailable" if looked_up => {
+                    LaunchOutcome::NodeRefused(format!("The agent's machine: {message}"))
+                }
+                // An older node names the field that it does not know.
+                "invalid_payload" if looked_up && message.contains("model_lookup") => {
+                    LaunchOutcome::NodeRefused(NO_LOOKUP.to_owned())
+                }
+                "invalid_payload" | "invalid_write_grant" | "cancelled" => {
+                    LaunchOutcome::NotDispatched
+                }
+                _ => LaunchOutcome::InDoubt,
+            }
         }
         _ => LaunchOutcome::InDoubt,
     }

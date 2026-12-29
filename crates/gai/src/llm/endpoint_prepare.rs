@@ -41,8 +41,6 @@ pub const SELECTOR: &str = "The generation endpoint selector is not valid";
 pub const UNKNOWN: &str = "The generation endpoint is not configured";
 pub const RESPONSES: &str = "Responses generation endpoints require provider='codex'";
 pub const GENERIC_AUTO: &str = "model: auto requires an endpoint that lists its loaded models";
-pub const AUTO_ELSEWHERE: &str =
-    "model: auto cannot be used for a model server on the agent's own machine; name the model";
 pub const ADDRESS: &str = "The generation endpoint's address is refused";
 pub const MODEL_NAME: &str = "The model's name is refused";
 pub const CREDENTIAL: &str = "The generation endpoint's credential is unavailable";
@@ -176,7 +174,7 @@ impl fmt::Debug for PreparedEndpoint {
 /// (mcp_proxy/tools/spawn_agent/_generation_endpoint.py).
 #[derive(Clone, Default)]
 pub struct LaunchEndpoint {
-    /// The model the server knows, never a selector and never `auto`.
+    /// The model the server knows, never a selector. It is `auto` only with a `lookup`.
     pub model: String,
     /// The address the provider's own variable gets. Codex gets none; it reads its overrides.
     pub api_base: Option<String>,
@@ -215,8 +213,20 @@ impl fmt::Debug for ModelLookup {
 
 /// The model that the server of `lookup` has loaded. This loads and unloads nothing. An error is
 /// a fixed text that names no address, key or server answer.
-pub async fn loaded_model(_: &dyn AiHost, _: &ModelLookup) -> Result<String, &'static str> {
-    Err(AUTO_ELSEWHERE)
+pub async fn loaded_model(host: &dyn AiHost, lookup: &ModelLookup) -> Result<String, &'static str> {
+    let server = Server {
+        host,
+        grant: None,
+        base: vllm_origin(&lookup.api_base),
+        auth: lookup.api_key.as_deref().map(bearer).transpose()?,
+    };
+    let wanted = AUTO.to_owned();
+    named(match lookup.protocol.as_str() {
+        "vllm" => server.vllm(wanted).await?,
+        "lmstudio" => server.lm_studio(wanted, None).await?,
+        "ollama" => server.ollama(wanted, None).await?,
+        _ => return Err(GENERIC_AUTO),
+    })
 }
 
 impl LaunchEndpoint {
@@ -260,6 +270,7 @@ pub async fn prepare_launch(
     let mut launch = LaunchEndpoint {
         is_local: ready.is_local,
         route: ready.route,
+        lookup: ready.lookup,
         ..LaunchEndpoint::default()
     };
     if !codex {
@@ -281,7 +292,9 @@ pub async fn prepare_launch(
                 tool_chat: endpoint.tool_chat,
             })
         } else {
-            server_overrides(&name, &endpoint, &model, key.is_some())
+            // The machine that looks the model up adds its name.
+            let found = launch.lookup.is_none().then_some(model.as_str());
+            server_overrides(&name, &endpoint, found, key.is_some())
         };
         launch
             .child_env
@@ -296,7 +309,7 @@ pub async fn prepare_launch(
 fn server_overrides(
     name: &str,
     endpoint: &GenerationEndpoint,
-    model: &str,
+    model: Option<&str>,
     keyed: bool,
 ) -> Vec<String> {
     let quoted = |text: &str| json!(text).to_string();
@@ -311,15 +324,15 @@ fn server_overrides(
         let value = quoted(value);
         format!("model_providers.{provider}.{name}={value}")
     };
-    let mut overrides = vec![
-        format!("model_provider={}", quoted(&provider)),
-        format!("model={}", quoted(model)),
+    let mut overrides = vec![format!("model_provider={}", quoted(&provider))];
+    overrides.extend(model.map(|model| format!("model={}", quoted(model))));
+    overrides.extend([
         setting("name", &format!("{title} ({name})")),
         setting(
             "base_url",
             &format!("{}/v1", vllm_origin(&endpoint.api_base)),
         ),
-    ];
+    ]);
     if keyed {
         overrides.push(setting("env_key", KEY_VARIABLE));
     }
@@ -359,6 +372,7 @@ struct Ready {
     key: Option<String>,
     route: Option<LocalContextRoute>,
     is_local: bool,
+    lookup: Option<ModelLookup>,
     identity: EndpointIdentity,
 }
 
@@ -417,13 +431,12 @@ async fn ready(
     let is_local = address.host_str().is_some_and(is_loopback_host);
     let mut server = Server {
         host: state.host(),
-        config: &config,
-        name: &name,
+        grant: Some((&config, &name)),
         base: vllm_origin(&endpoint.api_base),
         auth,
     };
     // There the address is another server than the one this machine reaches.
-    let unseen = elsewhere && is_local && requested != AUTO;
+    let unseen = elsewhere && is_local;
     let model = match endpoint.protocol.as_str() {
         // Python asks a Responses endpoint nothing beforehand.
         _ if responses || unseen => requested,
@@ -438,6 +451,11 @@ async fn ready(
     };
     // With `auto` the server chose it.
     let model = named(model)?;
+    let lookup = (unseen && !responses && model == AUTO).then(|| ModelLookup {
+        protocol: endpoint.protocol.clone(),
+        api_base: endpoint.api_base.clone(),
+        api_key: key.clone().filter(|_| endpoint.protocol != "ollama"),
+    });
     let credential = key.as_deref().and_then(LocalContextCredential::from_key);
     let route = state.local_store().and_then(|store| {
         let machine = &store.machine_id;
@@ -457,6 +475,7 @@ async fn ready(
         key,
         route: route.filter(|route| route.is_local && !responses && !unseen),
         is_local,
+        lookup,
         identity,
     }))
 }
@@ -488,7 +507,7 @@ fn identity(
 }
 
 /// The model's name, if a CLI cannot take it for an option.
-fn named(model: String) -> Result<String, &'static str> {
+pub fn named(model: String) -> Result<String, &'static str> {
     if model.starts_with('-') || model.contains(char::is_control) {
         return Err(MODEL_NAME);
     }
@@ -545,8 +564,8 @@ fn keep(model: &str, seconds: i32) -> Value {
 /// The model server behind one endpoint. A configuration change ends its next request.
 struct Server<'a> {
     host: &'a dyn AiHost,
-    config: &'a AiConfigSnapshot,
-    name: &'a str,
+    /// The configured endpoint. A lookup on the agent's machine has none.
+    grant: Option<(&'a AiConfigSnapshot, &'a str)>,
     base: String,
     auth: Option<HeaderValue>,
 }
@@ -580,11 +599,17 @@ impl Server<'_> {
             },
         };
         let has_key = self.auth.is_some();
-        let sent = self
-            .host
-            .send_generation(self.config, self.name, has_key, request);
+        let sent = async {
+            match self.grant {
+                Some((config, name)) => {
+                    let sent = self.host.send_generation(config, name, has_key, request);
+                    sent.await.ok()
+                }
+                None => self.host.send(request).await.ok(),
+            }
+        };
         match timeout(limit, sent).await {
-            Ok(Ok(response)) => Ok(response.status.is_success().then_some(response.body)),
+            Ok(Some(response)) => Ok(response.status.is_success().then_some(response.body)),
             _ => Err(UNREACHABLE),
         }
     }

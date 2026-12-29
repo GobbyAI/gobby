@@ -261,6 +261,7 @@ pub(super) fn use_own_endpoint(payload: &mut SpawnPayload, body: &Value, key: Op
 /// other key reaches its server.
 pub(super) fn use_endpoint(payload: &mut SpawnPayload, endpoint: &LaunchEndpoint) {
     payload.model = Some(endpoint.model.clone());
+    payload.model_lookup = endpoint.lookup.clone();
     if endpoint.api_base.is_some() {
         payload.api_base = endpoint.api_base.clone();
         payload.api_token = endpoint.api_token.clone();
