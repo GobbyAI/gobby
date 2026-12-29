@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::lifecycle::LifecycleEvent;
@@ -155,6 +155,19 @@ pub trait TurnHost: Send + Sync {
         target: &'a TurnIdentity,
         reason: TurnEnd,
     ) -> BoxFut<'a, Result<(), String>>;
+
+    /// End a serving session, allowing owned providers to use the remaining budget.
+    fn end_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            timeout_at(deadline, self.end(target, TurnEnd::Reset))
+                .await
+                .map_err(|_| "Chat shutdown reached its deadline".to_owned())?
+        })
+    }
 
     /// The model the live session runs, when the host knows it.
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {

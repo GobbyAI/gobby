@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use super::content::normalize_prompt_blocks;
 use super::diagnostics::{credential_values, redacted_repr};
 use super::filesystem::{Root, admit_root};
-#[cfg(any(unix, windows))]
 use super::launch::PROVIDER_GRACE;
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
@@ -23,7 +22,6 @@ use super::{
     AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
     PromptInput, SessionId,
 };
-#[cfg(any(unix, windows))]
 use crate::child::StopLadder;
 
 const PROMPT_TIMEOUT_ENV_GROK: &str = "GOBBY_GROK_ACP_PROMPT_TIMEOUT_SECONDS";
@@ -547,6 +545,48 @@ impl AcpClient {
         self.stop_inner(true).await
     }
 
+    /// Settle the owned watchdog's process group before serving releases its fence.
+    pub async fn stop_serving(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ClientError> {
+        if let Some(cancel) = &self.scoped_cancel {
+            cancel.send_replace(true);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let grace = (remaining / 3).min(PROVIDER_GRACE);
+        let ladder = if grace < Duration::from_millis(250) {
+            StopLadder::immediate_force(remaining.min(PROVIDER_GRACE))
+        } else {
+            StopLadder::graceful(grace, grace)
+        };
+        if !matches!(
+            tokio::time::timeout_at(deadline, self.stop_process_checked(ladder)).await,
+            Ok(Ok(()))
+        ) {
+            self.finish_serving_stop(ladder).await?;
+        }
+        let _ = tokio::time::timeout_at(deadline, self.conn.terminals.release_all()).await;
+        self.sandbox_cleanup.run();
+        self.finish_stop();
+        Ok(())
+    }
+
+    async fn finish_serving_stop(&mut self, ladder: StopLadder) -> Result<(), ClientError> {
+        #[cfg(any(unix, windows))]
+        {
+            self.process
+                .finish_watched_stop(ladder)
+                .await
+                .map_err(|error| std::io::Error::other(error).into())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = ladder;
+            Err(ClientError::Unsupported("provider shutdown".to_owned()))
+        }
+    }
+
     async fn stop_inner(&mut self, checked: bool) -> Result<(), ClientError> {
         if self.stopped {
             return if checked {
@@ -560,9 +600,9 @@ impl AcpClient {
         }
         self.sandbox_cleanup.run();
         self.conn.terminals.release_all().await;
-        let conn = self.conn.clone();
         #[cfg(any(unix, windows))]
         {
+            let conn = self.conn.clone();
             let process = &mut self.process;
             if matches!(process.try_wait(), Ok(None)) {
                 // Each stop step settles the whole tree before the next wait observes the
@@ -612,23 +652,35 @@ impl AcpClient {
         if checked {
             self.confirm_shutdown().await?;
         }
-        conn.stderr.stop();
-        conn.state().reset();
-        *conn.active_prompt() = None;
-        self.session_id = None;
-        self.stopped = true;
+        self.finish_stop();
         Ok(())
     }
 
+    fn finish_stop(&mut self) {
+        self.conn.stderr.stop();
+        self.conn.state().reset();
+        *self.conn.active_prompt() = None;
+        self.session_id = None;
+        self.stopped = true;
+    }
+
     async fn confirm_shutdown(&mut self) -> Result<(), ClientError> {
+        self.stop_process_checked(StopLadder::immediate_force(PROVIDER_GRACE))
+            .await
+    }
+
+    async fn stop_process_checked(&mut self, ladder: StopLadder) -> Result<(), ClientError> {
         #[cfg(any(unix, windows))]
         {
             self.process
-                .stop_checked(StopLadder::immediate_force(PROVIDER_GRACE))
+                .stop_checked(ladder)
                 .await
                 .map_err(|error| std::io::Error::other(error).into())
         }
         #[cfg(not(any(unix, windows)))]
-        Err(ClientError::Unsupported("provider shutdown".to_owned()))
+        {
+            let _ = ladder;
+            Err(ClientError::Unsupported("provider shutdown".to_owned()))
+        }
     }
 }

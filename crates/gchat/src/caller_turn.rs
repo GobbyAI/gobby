@@ -284,7 +284,7 @@ impl ChatRuntime {
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
         self.interrupt(target).await?;
-        self.finish_live_session(host, conversation_id, target)
+        self.finish_live_session(host, conversation_id, target, None)
             .await
     }
 
@@ -293,8 +293,13 @@ impl ChatRuntime {
         host: &dyn TurnHost,
         conversation_id: &str,
         target: &TurnIdentity,
+        serving_deadline: Option<tokio::time::Instant>,
     ) -> Result<bool, String> {
-        host.end(target, TurnEnd::Reset).await?;
+        if let Some(deadline) = serving_deadline {
+            host.end_serving(target, deadline).await?;
+        } else {
+            host.end(target, TurnEnd::Reset).await?;
+        }
         let mut state = self.state();
         state.conversations.remove(conversation_id);
         state.retirement_events.remove(conversation_id);

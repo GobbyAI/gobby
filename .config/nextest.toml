@@ -26,6 +26,10 @@ setup = 'gcore-child-fixtures'
 filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::))'
 setup = 'gcore-child-fixtures'
 
+[[profile.default.scripts]]
+filter = 'package(gobby-daemon) & test(stop_tests::chat_retirement::owned_provider::)'
+setup = 'gcore-child-fixtures'
+
 [scripts.setup.gai-fake-child]
 command = ["uv", "run", "--no-sync", "python", "scripts/nextest_test_binaries.py", "--package", "gobby-core", "--features", "fake-child", "GOBBY_TEST_FAKE_CHILD=fake_child_driver"]
 

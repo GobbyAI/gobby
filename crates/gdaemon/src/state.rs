@@ -314,6 +314,12 @@ impl RuntimeState {
         }
         // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
         let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
+        if let Some(runtime) = families
+            .ctx
+            .extension::<gobby_chat::ws_heartbeat::ChatRuntime>()
+        {
+            supervisor.bind_chat(runtime, serve_pool.clone());
+        }
         #[cfg(unix)]
         let spawn_binding = families
             .ctx
