@@ -5996,6 +5996,7 @@ Differences from Python's `embed_all_tools`:
 - kind: `verbs`
 - depends on: `MCP-FLIP`, `REC-CLI`, `COMMS-2`, `PROJ-2`, `MUX-2`
 - python edits: None.
+- MCP registry CLI activation requires a real GitHub import, a real query import, and proof that registry requests are served without the Python worker.
 
 #### Owned rows
 

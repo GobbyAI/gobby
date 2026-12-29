@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::click::{Arguments, Click, ValueOption};
+use super::comms::Console;
 use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
@@ -18,6 +19,7 @@ use super::CommandError;
 
 mod call;
 mod oauth;
+mod registry;
 
 #[cfg(test)]
 #[path = "../../tests/mcp_proxy_verb.rs"]
@@ -63,6 +65,8 @@ enum Kind {
     ShowTemplate,
     Auth,
     OAuthShape,
+    ImportServer,
+    RemoveServer,
 }
 
 /// One subcommand's Click contract.
@@ -234,9 +238,78 @@ Options:
         values: &[],
         arguments: &["NAME"],
     },
+    Verb {
+        name: "import-server",
+        kind: Kind::ImportServer,
+        synopsis: "[OPTIONS]",
+        help: "
+  Import MCP server(s) from various sources.
+
+  Examples:     gobby mcp-proxy import-server --from-project my-other-project
+  gobby mcp-proxy import-server --from-project prod -s context7 -s exa
+  gobby mcp-proxy import-server --github https://github.com/user/mcp-server
+  gobby mcp-proxy import-server --query \"supabase mcp server\"
+
+Options:
+  -p, --from-project TEXT  Import from another Gobby project
+  -g, --github TEXT        Import from GitHub repository URL
+  -q, --query TEXT         Search for MCP server by name/description
+  -s, --server TEXT        Specific servers to import
+  --json                   Output as JSON
+  --global                 Import as machine-wide (global) server instances
+  --help                   Show this message and exit.
+",
+        switches: &["--json", "--global"],
+        values: &[
+            ValueOption {
+                long: "--from-project",
+                short: Some("-p"),
+            },
+            ValueOption {
+                long: "--github",
+                short: Some("-g"),
+            },
+            ValueOption {
+                long: "--query",
+                short: Some("-q"),
+            },
+            ValueOption {
+                long: "--server",
+                short: Some("-s"),
+            },
+        ],
+        arguments: &[],
+    },
+    Verb {
+        name: "remove-server",
+        kind: Kind::RemoveServer,
+        synopsis: "[OPTIONS] NAME",
+        help: "
+  Remove an MCP server configuration.
+
+Options:
+  --global  Remove a machine-wide (global) server instance
+  --yes     Confirm the action without prompting.
+  --help    Show this message and exit.
+",
+        switches: &["--global", "--yes"],
+        values: &[],
+        arguments: &["NAME"],
+    },
 ];
 
 impl Verb {
+    fn confirm(
+        &self,
+        call: &Arguments<'_>,
+        open_console: impl FnOnce() -> std::io::Result<Console>,
+    ) -> Result<(), OperatorOutput> {
+        if matches!(self.kind, Kind::RemoveServer) && !call.has("--yes") {
+            registry::confirm_removal(open_console)?;
+        }
+        Ok(())
+    }
+
     fn parse<'a>(&self, arguments: &'a [String]) -> Result<Arguments<'a>, OperatorOutput> {
         let click = Click {
             command: &format!("mcp-proxy {}", self.name),
@@ -270,6 +343,9 @@ async fn run_with_relay(
         Ok(command) => command,
         Err(output) => return output,
     };
+    if let Err(output) = verb.confirm(&call, Console::stdin) {
+        return output;
+    }
     let global = call.has("--global");
     let result = match verb.kind {
         Kind::Auth => {
@@ -300,12 +376,26 @@ pub(super) async fn run(
     cwd: &Path,
     client: &OperatorClient,
 ) -> OperatorOutput {
-    match parse(arguments) {
-        Ok((verb, call)) => dispatch(verb, &call, cwd, client)
-            .await
-            .unwrap_or_else(failure),
-        Err(output) => output,
+    run_with_input(arguments, cwd, client, "").await
+}
+
+#[cfg(test)]
+async fn run_with_input(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+    input: &str,
+) -> OperatorOutput {
+    let (verb, call) = match parse(arguments) {
+        Ok(command) => command,
+        Err(output) => return output,
+    };
+    if let Err(output) = verb.confirm(&call, || Ok(Console::scripted(input))) {
+        return output;
     }
+    dispatch(verb, &call, cwd, client)
+        .await
+        .unwrap_or_else(failure)
 }
 
 fn parse(arguments: &[String]) -> Result<(&'static Verb, Arguments<'_>), OperatorOutput> {
@@ -337,6 +427,8 @@ async fn dispatch(
         Kind::Status => status(client, json).await,
         Kind::ListTemplates => list_templates(cwd, client, global, json).await,
         Kind::ShowTemplate => show_template(cwd, client, global, call.positions[0]).await,
+        Kind::ImportServer => registry::import(cwd, client, call).await,
+        Kind::RemoveServer => registry::remove(cwd, client, global, call.positions[0]).await,
         Kind::Auth | Kind::OAuthShape => {
             Err(CommandError::usage("OAuth requires an operator context"))
         }
