@@ -197,7 +197,9 @@ ps)
     exit 0
     ;;
 stop)
-    [ "$#" = 4 ] && [ "$2" = -t ] && [ "$3" = 12 ] && [ "$4" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
+    grace=12
+    if [ -f "$FIXTURE_ROOT/stop-grace" ]; then read -r grace < "$FIXTURE_ROOT/stop-grace"; fi
+    [ "$#" = 4 ] && [ "$2" = -t ] && [ "$3" = "$grace" ] && [ "$4" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
     : > "$FIXTURE_ROOT/services-stopped"
     exit 0
     ;;
@@ -225,7 +227,9 @@ inspect)
             if [ -f "$FIXTURE_ROOT/unclean-stop" ]; then code=137; fi
             printf '{"Running":false,"ExitCode":%s,"Health":{"Status":"unhealthy"}}\n' "$code"
         else
-            printf '{"Running":true,"ExitCode":0,"Health":{"Status":"healthy"}}\n'
+            health=healthy
+            if [ -f "$FIXTURE_ROOT/unhealthy" ]; then health=unhealthy; fi
+            printf '{"Running":true,"ExitCode":0,"Health":{"Status":"%s"}}\n' "$health"
         fi
         exit 0
     fi
@@ -1101,6 +1105,50 @@ async fn cold_volume_capture_restarts_services_even_on_failure()
             fault == "restart-fails"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_capture_uses_the_requested_stop_grace_and_health_deadline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let fake = volume_fixture(b"before");
+    let service = "a".repeat(64);
+    fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+    fs::write(fake.root.path().join("require-cold"), [])?;
+    fs::write(fake.root.path().join("stop-grace"), b"27\n")?;
+    fs::write(fake.root.path().join("unhealthy"), [])?;
+    let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+    let error = tokio::time::timeout(
+        WAIT,
+        volumes::capture_cold(
+            &docker,
+            &fake.environment,
+            root.path(),
+            &["fixture_data"],
+            IMAGE,
+            volumes::VolumeServices {
+                home: fake.root.path(),
+                containers: &[service.as_str()],
+                limits: volumes::ColdServiceLimits {
+                    stop_grace_seconds: 27,
+                    restart_health_seconds: 1,
+                },
+            },
+            &CancelSignal::new(),
+        ),
+    )
+    .await?
+    .expect_err("an unhealthy service must exhaust the requested health deadline");
+    assert!(
+        error
+            .to_string()
+            .contains("managed containers did not become healthy"),
+        "{error}"
+    );
+    let calls = fake.calls("docker-argv");
+    assert!(calls.contains("<stop>\n<-t>\n<27>\n"), "{calls}");
+    assert!(!fake.root.path().join("services-stopped").exists());
     Ok(())
 }
 
