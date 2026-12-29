@@ -180,8 +180,6 @@ pub struct LaunchEndpoint {
     /// The address the provider's own variable gets. Codex gets none; it reads its overrides.
     pub api_base: Option<String>,
     pub api_token: Option<String>,
-    /// The local server Codex knows by name.
-    pub codex_oss_provider: Option<String>,
     /// They name the key's variable and never hold the key.
     pub codex_config_overrides: Vec<String>,
     /// The server's host, when the overrides alone name its address.
@@ -239,9 +237,11 @@ pub async fn prepare_launch(
     if !codex {
         launch.api_base = Some(endpoint.api_base);
         launch.api_token = key;
-    } else if endpoint.wire_api != "responses" && endpoint.protocol != "vllm" {
-        launch.codex_oss_provider = Some(endpoint.protocol);
     } else {
+        let address = Url::parse(&endpoint.api_base).map_err(|_| ADDRESS)?;
+        launch.sandbox_host = address
+            .host_str()
+            .map(|host| host.trim_matches(['[', ']']).to_owned());
         launch.codex_config_overrides = if endpoint.wire_api == "responses" {
             config_overrides(&ProbeEndpoint {
                 name,
@@ -253,7 +253,7 @@ pub async fn prepare_launch(
                 tool_chat: endpoint.tool_chat,
             })
         } else {
-            vllm_overrides(&name, &endpoint.api_base, &model, key.is_some())
+            server_overrides(&name, &endpoint, &model, key.is_some())
         };
         launch
             .child_env
@@ -263,10 +263,22 @@ pub async fn prepare_launch(
     Ok(Some(launch))
 }
 
-/// `codex_endpoint_config_overrides` (ai/codex_endpoint.py) for a vLLM server.
-fn vllm_overrides(name: &str, api_base: &str, model: &str, keyed: bool) -> Vec<String> {
+/// `codex_endpoint_config_overrides` (ai/codex_endpoint.py) for a vLLM, LM Studio or Ollama server.
+/// Codex's own entries for the last two know only the address on its own machine.
+fn server_overrides(
+    name: &str,
+    endpoint: &GenerationEndpoint,
+    model: &str,
+    keyed: bool,
+) -> Vec<String> {
     let quoted = |text: &str| json!(text).to_string();
-    let provider = format!("gobby-vllm-{name}");
+    let protocol = endpoint.protocol.as_str();
+    let title = match protocol {
+        "lmstudio" => "LM Studio",
+        "ollama" => "Ollama",
+        _ => "vLLM",
+    };
+    let provider = format!("gobby-{protocol}-{name}");
     let setting = |name: &str, value: &str| {
         let value = quoted(value);
         format!("model_providers.{provider}.{name}={value}")
@@ -274,8 +286,11 @@ fn vllm_overrides(name: &str, api_base: &str, model: &str, keyed: bool) -> Vec<S
     let mut overrides = vec![
         format!("model_provider={}", quoted(&provider)),
         format!("model={}", quoted(model)),
-        setting("name", &format!("vLLM ({name})")),
-        setting("base_url", &format!("{}/v1", vllm_origin(api_base))),
+        setting("name", &format!("{title} ({name})")),
+        setting(
+            "base_url",
+            &format!("{}/v1", vllm_origin(&endpoint.api_base)),
+        ),
     ];
     if keyed {
         overrides.push(setting("env_key", KEY_VARIABLE));

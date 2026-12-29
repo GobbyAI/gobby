@@ -264,8 +264,9 @@ pub(super) fn use_endpoint(payload: &mut SpawnPayload, endpoint: &LaunchEndpoint
         payload.api_base = endpoint.api_base.clone();
         payload.api_token = endpoint.api_token.clone();
     }
-    payload.codex_oss_provider = endpoint.codex_oss_provider.clone();
     payload.codex_config_overrides = endpoint.codex_config_overrides.clone();
+    let host = endpoint.sandbox_host.clone();
+    payload.sandbox.allowed_domains.extend(host);
     payload.extra_env.extend(endpoint.child_env.clone());
 }
 
