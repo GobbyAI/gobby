@@ -1,7 +1,7 @@
 //! Own the active config publication only inside the workerless writer lease.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gobby_ai::config::AiConfigSnapshot;
@@ -21,7 +21,11 @@ const CHANNEL: &str = "gobby_config_changed";
 const POLL: Duration = Duration::from_secs(30);
 const CONSUMER_WAIT: Duration = Duration::from_secs(5);
 
-pub(crate) struct Workerless(pub(crate) Arc<dyn ConfigEpochSource>);
+pub(crate) struct Workerless {
+    source: Arc<dyn ConfigEpochSource>,
+    // The activation baseline belongs to the daemon process, across lease lifetimes.
+    last_projected: Mutex<Option<Arc<ActiveState>>>,
+}
 
 pub(crate) struct PublishingTask(JoinHandle<()>);
 
@@ -43,8 +47,24 @@ impl Drop for PublishingTask {
 }
 
 impl Workerless {
+    pub(crate) fn new(source: Arc<dyn ConfigEpochSource>) -> Self {
+        Self {
+            source,
+            last_projected: Mutex::new(None),
+        }
+    }
+
+    fn remember(&self, state: ActiveState) -> Arc<ActiveState> {
+        let state = Arc::new(state);
+        *self
+            .last_projected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&state));
+        state
+    }
+
     pub(crate) async fn start(
-        &self,
+        self: &Arc<Self>,
         pool: Arc<Pool>,
         home: &Path,
         context: &FamilyContext,
@@ -56,15 +76,25 @@ impl Workerless {
             .map_err(PublicationError::from)?;
         let token = deployment_token(home);
         let listener = subscribe(&pool).await;
-        let mut initial = config_publication::prepare(&pool, &secrets, &token, None)
-            .await?
-            .ok_or(PublicationError::InvalidConfiguration)?;
-        validate_subscribers(&mut initial, None, &token);
+        let previous = self
+            .last_projected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let prepared =
+            config_publication::prepare(&pool, &secrets, &token, previous.as_deref()).await?;
+        let initial = match prepared {
+            Some(mut next) => {
+                validate_subscribers(&mut next, previous.as_deref(), &token);
+                self.remember(next)
+            }
+            None => previous.ok_or(PublicationError::InvalidConfiguration)?,
+        };
         let mut publisher = Publisher {
             pool,
             token,
             secrets,
-            source: Arc::clone(&self.0),
+            workerless: Arc::clone(self),
             context: context.clone(),
             state: initial,
             published: false,
@@ -78,9 +108,9 @@ struct Publisher {
     pool: Arc<Pool>,
     token: String,
     secrets: SecretStore,
-    source: Arc<dyn ConfigEpochSource>,
+    workerless: Arc<Workerless>,
     context: FamilyContext,
-    state: ActiveState,
+    state: Arc<ActiveState>,
     published: bool,
 }
 
@@ -117,7 +147,7 @@ impl Publisher {
         {
             Ok(Some(mut next)) => {
                 validate_subscribers(&mut next, Some(&self.state), &self.token);
-                self.state = next;
+                self.state = self.workerless.remember(next);
                 self.published = false;
             }
             Ok(None) => {}
@@ -148,7 +178,11 @@ impl Publisher {
             return;
         }
         let publisher = self.context.config_publisher();
-        let refreshed = timeout(CONSUMER_WAIT, publisher.reload(|| self.source.read())).await;
+        let refreshed = timeout(
+            CONSUMER_WAIT,
+            publisher.reload(|| self.workerless.source.read()),
+        )
+        .await;
         if !matches!(refreshed, Ok(Ok(_))) {
             tracing::warn!("could not refresh consumers of the published configuration");
         }
