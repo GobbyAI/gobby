@@ -85,11 +85,23 @@ pub fn read_flat(
     session_id: &str,
     limit: usize,
 ) -> io::Result<Vec<Value>> {
+    read_flat_file(path.into(), format, session_id, limit, 0, None)
+}
+
+pub(crate) fn read_flat_file(
+    file: TranscriptFile<'_>,
+    format: CliFormat,
+    session_id: &str,
+    limit: usize,
+    mut offset: usize,
+    role: Option<&str>,
+) -> io::Result<Vec<Value>> {
     let mut rows = Vec::new();
     if limit == 0 {
         return Ok(rows);
     }
-    let file = open_regular_io(path)?;
+    let path = file.path;
+    let file = file.open()?;
     let archived = is_archive(path);
     let mut input: Box<dyn BufRead> = if archived {
         Box::new(BufReader::new(GzipReader::new(BufReader::new(file))))
@@ -114,7 +126,12 @@ pub fn read_flat(
             for record in normalize_transcript_records(format, event.records) {
                 if let TranscriptRecord::Message(message) = record
                     && !skip_render(&message.content_type)
+                    && role.is_none_or(|role| message.role == role)
                 {
+                    if offset > 0 {
+                        offset -= 1;
+                        continue;
+                    }
                     rows.push(flat_row(session_id, message));
                     if rows.len() == limit {
                         return Ok(rows);
