@@ -244,6 +244,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `communications.chat_stop_timeout_seconds` | `integer` | `30` | ≥ `1` | live | public | Seconds a native chat command waits for a stopped turn to end |
 | `communications.enabled` | `boolean` | `false` | — | live | public | — |
 | `communications.operator_alert_channel` | `string` | `""` | — | live | public | — |
+| `communications.retention_batch_limit` | `integer` | `500` | ≥ `1`, ≤ `500` | live | public | Maximum messages and maximum orphan attachments removed per native retention pass |
+| `communications.retention_days` | `integer` | `30` | ≥ `1`, ≤ `3650` | live | public | Days the native retention pass keeps communications messages and attachments |
 | `communications.webhook_base_url` | `string` | `""` | — | live | public | — |
 | `communications.webhook_max_body_bytes` | `integer` | `1048576` | ≥ `1` | live | public | Largest webhook body, in bytes, that the native webhook route reads |
 | `communications.webhook_max_verifications` | `integer` | `16` | ≥ `1` | live | public | Webhook signature checks the native webhook route runs at once |

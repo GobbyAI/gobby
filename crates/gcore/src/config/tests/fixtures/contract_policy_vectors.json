@@ -1588,6 +1588,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.retention_batch_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.retention_days",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.webhook_base_url",
       "public": "plain",
       "removed": false

@@ -2398,6 +2398,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 500,
+      "description": "Maximum messages and maximum orphan attachments removed per native retention pass",
+      "key": "communications.retention_batch_limit",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30,
+      "description": "Days the native retention pass keeps communications messages and attachments",
+      "key": "communications.retention_days",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": "",
       "key": "communications.webhook_base_url",
       "machineExport": false,
