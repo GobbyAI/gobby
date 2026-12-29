@@ -1,16 +1,16 @@
 //! Chat follows serving admission, independently of the worker generation.
 
 use std::{
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
-use anyhow::{Context, Result};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use tokio::{
+    sync::watch,
     task::JoinHandle,
-    time::{Instant, MissedTickBehavior, interval_at},
+    time::{Instant, MissedTickBehavior, interval_at, timeout_at},
 };
 
 use super::BackendSupervisor;
@@ -18,18 +18,49 @@ use crate::lease::{LeaseLoss, LeaseState};
 use crate::lifecycle::stop::budget::{StopBudget, TEARDOWN};
 
 const IDLE_SWEEP: Duration = Duration::from_secs(300);
-const UNCOMMITTED_CHAT_END: Duration = Duration::from_secs(5);
+const UNCOMMITTED_CHAT_END: Duration = Duration::from_secs(15);
 
 pub(super) struct ServingChat {
     runtime: Arc<ChatRuntime>,
     pool: Option<Arc<Pool>>,
     idle: Option<JoinHandle<()>>,
-    retirement_deadline: OnceLock<Instant>,
+    admission: Arc<Mutex<Admission>>,
+}
+
+#[derive(Default)]
+struct Admission {
+    serving: bool,
+    retired: Option<Retirement>,
+}
+
+/// Kept across serving lifetimes when the provider has not confirmed its stop by the deadline.
+struct Retirement {
+    deadline: Instant,
+    done: watch::Receiver<bool>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn admission_lock(admission: &Mutex<Admission>) -> MutexGuard<'_, Admission> {
+    admission.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn admit_chat(admission: &mut Admission, runtime: &ChatRuntime) -> Option<watch::Receiver<bool>> {
+    let intake = runtime.admit_serving()?;
+    admission.retired = None;
+    Some(intake)
 }
 
 impl Drop for ServingChat {
     fn drop(&mut self) {
         if let Some(idle) = &self.idle {
+            let mut admission = admission_lock(&self.admission);
+            admission.serving = false;
             self.runtime.close_intake();
             idle.abort();
         }
@@ -42,21 +73,52 @@ impl BackendSupervisor {
             runtime,
             pool,
             idle: None,
-            retirement_deadline: OnceLock::new(),
+            admission: Arc::default(),
         });
     }
 
-    pub(super) fn start_serving_chat(&mut self) -> Result<()> {
+    pub(super) fn start_serving_chat(&mut self) {
         let Some(chat) = &mut self.chat else {
-            return Ok(());
+            return;
         };
-        let mut closed = chat
-            .runtime
-            .admit_serving()
-            .context("prior serving Chat did not retire")?;
-        chat.retirement_deadline = OnceLock::new();
+        let (intake, retired) = {
+            let mut admission = admission_lock(&chat.admission);
+            admission.serving = true;
+            let retired = admission
+                .retired
+                .as_ref()
+                .map(|retirement| retirement.done.clone());
+            if retired.as_ref().is_some_and(|done| !*done.borrow()) {
+                (None, retired)
+            } else {
+                (admit_chat(&mut admission, &chat.runtime), None)
+            }
+        };
         let runtime = chat.runtime.clone();
+        let admission = chat.admission.clone();
+        let lease = self.loss.as_ref().map(LeaseLoss::watch);
         let sweep = async move {
+            let mut closed = match (intake, retired) {
+                (Some(closed), _) => closed,
+                (_, Some(mut retired)) => {
+                    if retired.wait_for(|done| *done).await.is_err() {
+                        return;
+                    }
+                    let mut admission = admission_lock(&admission);
+                    if !admission.serving
+                        || lease
+                            .as_ref()
+                            .is_some_and(|state| *state.borrow() != LeaseState::Active)
+                    {
+                        return;
+                    }
+                    let Some(closed) = admit_chat(&mut admission, &runtime) else {
+                        return;
+                    };
+                    closed
+                }
+                _ => return,
+            };
             let mut ticks = interval_at(Instant::now() + IDLE_SWEEP, IDLE_SWEEP);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
@@ -71,7 +133,6 @@ impl BackendSupervisor {
             Some(pool) => tokio::spawn(pool.capture_fence().scope(sweep)),
             None => tokio::spawn(sweep),
         });
-        Ok(())
     }
 
     // At observed lease loss, refuse new turns and old writes even while the worker drains.
@@ -79,6 +140,7 @@ impl BackendSupervisor {
         if let Some(chat) = &self.chat
             && chat.idle.is_some()
         {
+            admission_lock(&chat.admission).serving = false;
             if let Some(pool) = &chat.pool {
                 pool.revoke_fence();
             }
@@ -93,7 +155,6 @@ impl BackendSupervisor {
         if chat.idle.is_none() {
             return;
         }
-        chat.runtime.close_intake();
         let lease = self.loss.as_ref().map(LeaseLoss::watch);
         let notify = !lease_lost
             && lease
@@ -102,30 +163,52 @@ impl BackendSupervisor {
         if !notify {
             self.fence_lost_chat();
         }
-        let deadline = *chat.retirement_deadline.get_or_init(|| {
-            budget.map_or_else(
-                || Instant::now() + UNCOMMITTED_CHAT_END,
-                |budget| budget.teardown - TEARDOWN,
-            )
-        });
-        let retire = chat
-            .runtime
-            .shutdown_serving(deadline, notify, lease.clone());
-        let mut shutdown = std::pin::pin!(async {
-            if let Some(pool) = &chat.pool {
-                pool.capture_fence().scope(retire).await;
-            } else {
-                FenceCapture::carry(retire).await;
-            }
-        });
+        let (mut done, deadline) = {
+            let mut admission = admission_lock(&chat.admission);
+            admission.serving = false;
+            chat.runtime.close_intake();
+            let retirement = admission.retired.get_or_insert_with(|| {
+                let deadline = budget.map_or_else(
+                    || Instant::now() + UNCOMMITTED_CHAT_END,
+                    |budget| budget.teardown - TEARDOWN,
+                );
+                let runtime = chat.runtime.clone();
+                let fence = chat.pool.as_ref().map(|pool| pool.capture_fence());
+                let lease = lease.clone();
+                let (finished, done) = watch::channel(false);
+                let task = tokio::spawn(FenceCapture::carry(async move {
+                    let retire = runtime.shutdown_serving(deadline, notify, lease);
+                    if let Some(fence) = fence {
+                        fence.scope(retire).await;
+                    } else {
+                        retire.await;
+                    }
+                    finished.send_replace(true);
+                }));
+                Retirement {
+                    deadline,
+                    done,
+                    task,
+                }
+            });
+            (retirement.done.clone(), retirement.deadline)
+        };
+        let mut shutdown = std::pin::pin!(timeout_at(deadline, done.wait_for(|done| *done)));
         if notify && let Some(mut lease) = lease {
             tokio::select! {
                 biased;
                 _ = lease.wait_for(|state| *state != LeaseState::Active) => self.fence_lost_chat(),
-                () = &mut shutdown => return,
+                result = &mut shutdown => {
+                    if result.is_err() {
+                        tracing::warn!("Chat shutdown reached its serving deadline");
+                    }
+                    return;
+                }
             }
         }
-        shutdown.await;
+        if shutdown.await.is_err() {
+            tracing::warn!("Chat shutdown reached its serving deadline");
+        }
     }
 
     pub(super) async fn finish_serving_chat(&mut self) {

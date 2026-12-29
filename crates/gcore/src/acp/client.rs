@@ -553,18 +553,38 @@ impl AcpClient {
         if let Some(cancel) = &self.scoped_cancel {
             cancel.send_replace(true);
         }
-        let grace = (deadline.saturating_duration_since(tokio::time::Instant::now()) / 3)
-            .min(PROVIDER_GRACE);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let grace = (remaining / 3).min(PROVIDER_GRACE);
         let ladder = if grace < Duration::from_millis(250) {
-            StopLadder::immediate_force(PROVIDER_GRACE)
+            StopLadder::immediate_force(remaining.min(PROVIDER_GRACE))
         } else {
             StopLadder::graceful(grace, grace)
         };
-        self.stop_process_checked(ladder).await?;
+        if !matches!(
+            tokio::time::timeout_at(deadline, self.stop_process_checked(ladder)).await,
+            Ok(Ok(()))
+        ) {
+            self.finish_serving_stop(ladder).await?;
+        }
         let _ = tokio::time::timeout_at(deadline, self.conn.terminals.release_all()).await;
         self.sandbox_cleanup.run();
         self.finish_stop();
         Ok(())
+    }
+
+    async fn finish_serving_stop(&mut self, ladder: StopLadder) -> Result<(), ClientError> {
+        #[cfg(any(unix, windows))]
+        {
+            self.process
+                .finish_watched_stop(ladder)
+                .await
+                .map_err(|error| std::io::Error::other(error).into())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = ladder;
+            Err(ClientError::Unsupported("provider shutdown".to_owned()))
+        }
     }
 
     async fn stop_inner(&mut self, checked: bool) -> Result<(), ClientError> {

@@ -114,6 +114,26 @@ async fn checked_stop_reads_confirmation_after_an_unconfirmed_reply() {
     );
 }
 
+#[tokio::test]
+async fn owner_loss_keeps_the_read_side_open_until_the_watchdog_confirms() {
+    let (mut watched, mut peer) = fixture();
+    let send_receipt = async {
+        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+        peer.write_all(&reply(false)).await.unwrap();
+        peer.write_all(&reply(true)).await.unwrap();
+    };
+    let (result, ()) = timeout(LIMIT, async {
+        tokio::join!(
+            watched.finish_stop(StopLadder::immediate_force(Duration::ZERO)),
+            send_receipt,
+        )
+    })
+    .await
+    .expect("owner loss and the final confirmation are observed");
+    assert!(result.is_ok());
+    assert!(matches!(watched.stop, StopState::Confirmed));
+}
+
 fn fixture_path() -> PathBuf {
     PathBuf::from(std::env::var_os("GOBBY_TEST_CHILD_FIXTURE").expect("nextest child fixture"))
 }

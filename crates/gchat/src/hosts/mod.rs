@@ -179,6 +179,12 @@ impl Registry {
     }
 
     async fn end_serving(&self, target: &TurnIdentity, deadline: Instant) -> Result<(), String> {
+        let live = self.sessions().get(target).cloned();
+        if let Some(live) = live {
+            live.revoke(true, None);
+            live.state().must_stop = true;
+        }
+        // A retained serving retirement stays queued behind any in-flight target operation.
         let _gate = self.lock(target).await;
         self.storage_generations().remove(target);
         let session = self.sessions().get(target).cloned();

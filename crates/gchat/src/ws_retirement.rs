@@ -174,7 +174,11 @@ impl ChatRuntime {
                 let Some(target) = runtime.live_target(&id) else {
                     return;
                 };
-                if guard.is_some() && notify_session_end && runtime.conversation(&id).is_some() {
+                if guard.is_some()
+                    && notify_session_end
+                    && Instant::now() < hook_deadline
+                    && runtime.conversation(&id).is_some()
+                {
                     let hook =
                         timeout_at(hook_deadline, runtime.notify_retirement(&target, json!({})));
                     if let Some(mut lease) = lease {

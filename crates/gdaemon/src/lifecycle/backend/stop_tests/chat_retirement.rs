@@ -59,6 +59,7 @@ struct ChatProbe {
     provider_ended: Notify,
     fenced: Option<Arc<lease_loss::FencedChat>>,
     acp: Option<Arc<ConfiguredAcpHost>>,
+    acp_receipt_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl ChatProbe {
@@ -73,6 +74,7 @@ impl ChatProbe {
             provider_ended: Notify::new(),
             fenced: None,
             acp: None,
+            acp_receipt_gate: None,
         }
     }
 
@@ -190,6 +192,28 @@ impl TurnHost for ChatProbe {
             self.steps.lock().unwrap().push(ChatStep::ProviderEnded {
                 session: target.session_id.clone(),
                 reason,
+            });
+            self.provider_ended.notify_one();
+            Ok(())
+        })
+    }
+
+    fn end_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: tokio::time::Instant,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            if let Some(acp) = &self.acp {
+                acp.stop_serving(target, deadline).await?;
+            }
+            if let Some((ready, release)) = &self.acp_receipt_gate {
+                ready.notify_one();
+                release.notified().await;
+            }
+            self.steps.lock().unwrap().push(ChatStep::ProviderEnded {
+                session: target.session_id.clone(),
+                reason: TurnEnd::Reset,
             });
             self.provider_ended.notify_one();
             Ok(())

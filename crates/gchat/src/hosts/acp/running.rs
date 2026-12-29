@@ -210,13 +210,13 @@ impl RunningClients {
         {
             return Ok(StopOutcome::AlreadyGone);
         }
-        if let Some(running) = running.as_mut() {
-            running.retiring = true;
-            running
-                .client
-                .stop_serving(deadline)
-                .await
-                .map_err(|_| "ACP shutdown confirmation unavailable".to_owned())?;
+        if let Some(mut client) = running.take() {
+            client.retiring = true;
+            // If the final owner is dropped, the in-flight stop owns the client and its pipe.
+            if client.client.stop_serving(deadline).await.is_err() {
+                *running = Some(client);
+                return Err("ACP shutdown confirmation unavailable".to_owned());
+            }
         }
         Ok(self.retire(target, &slot))
     }

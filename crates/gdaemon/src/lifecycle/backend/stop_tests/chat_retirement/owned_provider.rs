@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use tokio::time::Instant;
 
 use gobby_chat::hosts::AcpProviderConfig;
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
@@ -100,7 +101,7 @@ async fn committed_stop_reaps_the_unresponsive_provider_group() -> Result<()> {
     result
 }
 
-async fn run_stop(home: &Path, host: Arc<ConfiguredAcpHost>) -> Result<()> {
+fn peer_group(home: &Path) -> Result<(libc::pid_t, [libc::pid_t; 2])> {
     let pids = std::fs::read_to_string(home.join("peer-pids"))?
         .split_whitespace()
         .map(str::parse::<libc::pid_t>)
@@ -115,6 +116,23 @@ async fn run_stop(home: &Path, host: Arc<ConfiguredAcpHost>) -> Result<()> {
         group > 1 && group == descendant_group,
         "expected one owned group"
     );
+    Ok((group, [leader, descendant]))
+}
+
+fn assert_group_gone(group: libc::pid_t, pids: [libc::pid_t; 2]) -> Result<()> {
+    for pid in pids {
+        // SAFETY: getpgid only checks the recorded fixture PID and never signals it.
+        let current_group = unsafe { libc::getpgid(pid) };
+        ensure!(
+            current_group != group || !is_alive(u32::try_from(pid)?),
+            "provider group member {pid} survived serving retirement"
+        );
+    }
+    Ok(())
+}
+
+async fn run_stop(home: &Path, host: Arc<ConfiguredAcpHost>) -> Result<()> {
+    let (group, pids) = peer_group(home)?;
 
     let supervisor = BackendSupervisor::with_runner(
         None,
@@ -139,14 +157,62 @@ async fn run_stop(home: &Path, host: Arc<ConfiguredAcpHost>) -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     tokio::time::timeout(WAIT, async { tokio::try_join!(serving, operator) }).await??;
-    for pid in [leader, descendant] {
-        // SAFETY: getpgid only checks the recorded fixture PID and never signals it.
-        let current_group = unsafe { libc::getpgid(pid) };
-        ensure!(
-            current_group != group || !is_alive(u32::try_from(pid)?),
-            "provider group member {pid} survived committed Stop"
-        );
-    }
+    assert_group_gone(group, pids)?;
     probe.assert_committed_end();
     Ok(())
+}
+
+#[tokio::test]
+async fn serving_cutoff_blocks_chat_readmission_until_the_owned_group_is_confirmed() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (host, target) = launch(home.path()).await?;
+    let (group, pids) = peer_group(home.path())?;
+    let mut supervisor = BackendSupervisor::with_runner(
+        None,
+        claim(home.path()),
+        BackendConfig::from_command_json(home.path(), None)?,
+        RunnerMode::Rust,
+    )
+    .without_child();
+    let ready = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let probe = Arc::new(ChatProbe {
+        acp: Some(host.clone()),
+        acp_receipt_gate: Some((ready.clone(), release.clone())),
+        ..ChatProbe::probe(supervisor.stop_control())
+    });
+    let runtime = probe.runtime();
+    supervisor.bind_chat(runtime.clone(), None);
+    supervisor.start_serving_chat();
+    let now = Instant::now();
+    let budget = StopBudget {
+        teardown: now + crate::lifecycle::stop::budget::TEARDOWN + Duration::from_millis(150),
+        ..StopBudget::starting(now)
+    };
+    let outcome = async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            supervisor.retire_serving_chat(Some(budget), false),
+        )
+        .await
+        .context("serving shutdown waited past its deadline for a provider receipt")?;
+        supervisor.finish_serving_chat().await;
+        supervisor.start_serving_chat();
+        ensure!(runtime.intake_closed(), "Chat reopened without a receipt");
+        tokio::time::timeout(WAIT, ready.notified()).await?;
+        assert_group_gone(group, pids)?;
+        release.notify_one();
+        tokio::time::timeout(WAIT, async {
+            while runtime.intake_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("Chat stayed closed after the owned group was confirmed")?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    drop(supervisor);
+    host.stop(&target).await.map_err(anyhow::Error::msg)?;
+    outcome
 }
