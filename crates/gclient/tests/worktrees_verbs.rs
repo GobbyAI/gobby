@@ -154,6 +154,39 @@ async fn exact_show_preserves_foreign_machine_diagnostic() {
 }
 
 #[tokio::test]
+async fn list_and_prefix_use_the_first_fifty_but_exact_show_reaches_older_rows() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let context = context(home.path(), &daemon);
+    let older = row(home.path());
+    let mut rows: Vec<_> = (1..=50)
+        .map(|index| {
+            let mut row = older.clone();
+            row["id"] = json!(format!("ba110000-0000-4000-8000-{index:012}"));
+            row
+        })
+        .collect();
+    rows.push(older.clone());
+    daemon.enqueue("GET", LIST, 200, json!({"worktrees": rows}));
+    daemon.enqueue("GET", LIST, 200, json!({"worktrees": rows}));
+    daemon.enqueue("GET", LIST, 200, json!({"worktree": older}));
+
+    let list = run(&context, &["worktrees", "list", "--json"]).await;
+    assert_eq!(list.exit, 0);
+    let rows: Vec<Value> = serde_json::from_str(&list.stdout).expect("list rows");
+    assert_eq!(rows.len(), 50);
+    assert_eq!(rows[0]["id"], "ba110000-0000-4000-8000-000000000001");
+    assert_eq!(rows[49]["id"], "ba110000-0000-4000-8000-000000000050");
+    let prefix = run(&context, &["worktrees", "show", "a3110000"]).await;
+    assert_eq!(prefix.exit, 1);
+    assert_eq!(prefix.stderr, "Error: Worktree not found: a3110000\n");
+    let exact = run(&context, &["worktrees", "show", WORKTREE, "--json"]).await;
+    assert_eq!(exact.exit, 0);
+    let shown: Value = serde_json::from_str(&exact.stdout).expect("exact worktree row");
+    assert_eq!(shown["id"], WORKTREE);
+}
+
+#[tokio::test]
 async fn list_resolves_project_and_sends_status_filter() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;

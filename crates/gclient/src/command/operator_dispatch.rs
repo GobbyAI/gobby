@@ -20,7 +20,7 @@ use super::rollback::python_repr;
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
-    service, sessions, skills, start, status, stop, CommandError,
+    service, sessions, skills, start, status, stop, worktrees, CommandError,
 };
 
 /// The program name that reads operator verbs.
@@ -167,7 +167,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "stop" => stop::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "projects" | "rules" | "sessions"
-        | "skills" | "tasks" => match context.client() {
+        | "skills" | "tasks" | "worktrees" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -198,6 +198,7 @@ async fn run_with_client(
         "rules" => rules::run(arguments, cwd, client).await,
         "sessions" => sessions::run(arguments, cwd, client).await,
         "skills" => skills::run(arguments, client).await,
+        "worktrees" => worktrees::run(arguments, cwd, client).await,
         _ => tasks::run(arguments, cwd, client).await,
     }
 }

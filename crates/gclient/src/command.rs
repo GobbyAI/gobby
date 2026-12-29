@@ -37,6 +37,7 @@ pub mod start;
 pub mod status;
 pub mod stop;
 mod verbs;
+mod worktrees;
 
 use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};
 use std::collections::{BTreeMap, BTreeSet};
