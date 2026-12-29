@@ -1483,6 +1483,9 @@ async fn a_launch_opens_and_masks_the_endpoint_it_runs_on() -> Result<()> {
 #[tokio::test]
 async fn a_launch_without_an_endpoint_masks_its_keys_for_the_provider() -> Result<()> {
     let mut fixture = LaunchFixture::new().await?;
+    // The fixture's payload names an endpoint.
+    fixture.payload.api_base = None;
+    fixture.payload.api_token = None;
     fixture.context.ambient.remove("ANTHROPIC_API_KEY");
     fixture.context.ambient.insert(
         "ANTHROPIC_AUTH_TOKEN".into(),
