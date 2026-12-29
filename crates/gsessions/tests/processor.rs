@@ -1069,8 +1069,8 @@ async fn unfinished_chunk_holds_its_interrupt_until_caught_up() {
 
 #[tokio::test]
 async fn interrupt_and_turn_settlement_match_python() {
-    replay_processor(PROCESSOR, "processor_interrupt_reduction").await;
-    replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await;
+    assert!(replay_processor(PROCESSOR, "processor_interrupt_reduction").await > 0);
+    assert!(replay_processor(PROCESSOR, "processor_complete_turn_outcomes").await > 0);
 }
 
 fn fixture_case(document: &str, id: &str) -> Value {
@@ -1286,7 +1286,7 @@ fn check_lifecycle_events(host: &FakeHost, expected: &Value, label: &str) {
     assert_eq!(observed, expected, "{label}: lifecycle event trace");
 }
 
-async fn replay_processor(document: &str, id: &str) {
+async fn replay_processor(document: &str, id: &str) -> usize {
     let case = fixture_case(document, id);
     let dir = TempDir::new().unwrap();
     let root = dir.path();
@@ -1381,13 +1381,14 @@ async fn replay_processor(document: &str, id: &str) {
         }
         check_lifecycle_events(&host, &expected["calls"], &label);
     }
+    steps.len()
 }
 
 macro_rules! processor_cases {
     ($($case:ident),+ $(,)?) => {$(
         #[tokio::test]
         async fn $case() {
-            replay_processor(PROCESSOR, stringify!($case)).await;
+            assert!(replay_processor(PROCESSOR, stringify!($case)).await > 0);
         }
     )+};
 }
@@ -1404,7 +1405,7 @@ processor_cases!(
 
 #[tokio::test]
 async fn compact_boundary_reconcile() {
-    replay_processor(COMPACT, "compact_boundary_reconcile").await;
+    assert!(replay_processor(COMPACT, "compact_boundary_reconcile").await > 0);
 }
 
 enum CursorSubject {
@@ -2895,6 +2896,79 @@ fn subagent_usage_waits_for_a_pass_that_can_store_it() -> anyhow::Result<()> {
     assert_eq!(stored(6), ["msg-1", "sub-1", "sub-2"]);
     assert_eq!(ours, python);
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_subagent_usage_resumes_from_the_previous_cursor() -> anyhow::Result<()> {
+    const TARGET: &str = "prior/subagents/agent-origin.jsonl";
+    let line = |id: &str| format!("{}\n", call(id, 100, 0));
+    let mut live = Live::claude(
+        &[call("parent", 10, 5)],
+        vec![
+            json!(["register"]),
+            json!(["pass"]),
+            json!([
+                "sql",
+                refuse("INSERT ON token_events", "NEW.message_id = 'child-first'")
+            ]),
+            json!(["append", TARGET, line("child-next")]),
+            json!(["pass"]),
+            json!(["pass"]),
+        ],
+    );
+    live.files.push((TARGET, line("child-first")));
+    support::with_fixture("active", async |pool, url| {
+        let pool = Arc::new(pool);
+        let folder = TempDir::new()?;
+        let root = folder.path().canonicalize()?;
+        let path = live.write(&root)?;
+        let alias = root.join("live/subagents/agent-linked.jsonl");
+        fs::create_dir_all(alias.parent().unwrap())?;
+        std::os::unix::fs::symlink(root.join(TARGET), alias)?;
+        live.store(&pool).await?;
+
+        let trace = live.run(&pool, url, &path, &live.steps).await?;
+        let ids = |step: usize| {
+            let mut ids = event_ids(&trace[step]["stored"]);
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(ids(1), ["child-first", "parent"]);
+        // The insert guard makes a replay from byte zero fail the new event's batch.
+        assert_eq!(ids(4), ["child-first", "child-next", "parent"]);
+        assert_eq!(ids(5), ["child-first", "child-next", "parent"]);
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_subagent_usage_refuses_an_outside_root_target() -> anyhow::Result<()> {
+    let line = |id: &str| format!("{}\n", call(id, 100, 0));
+    let mut live = Live::claude(
+        &[call("parent", 10, 5)],
+        vec![json!(["register"]), json!(["pass"])],
+    );
+    live.files
+        .push(("live/subagents/agent-control.jsonl", line("child-control")));
+    support::with_fixture("active", async |pool, url| {
+        let pool = Arc::new(pool);
+        let (folder, outside) = (TempDir::new()?, TempDir::new()?);
+        let root = folder.path().canonicalize()?;
+        let path = live.write(&root)?;
+        let target = outside.path().join("agent-other.jsonl");
+        fs::write(&target, line("child-outside"))?;
+        let alias = root.join("live/subagents/agent-outside.jsonl");
+        std::os::unix::fs::symlink(target, alias)?;
+        live.store(&pool).await?;
+
+        let trace = live.run(&pool, url, &path, &live.steps).await?;
+        let mut ids = event_ids(&trace[1]["stored"]);
+        ids.sort_unstable();
+        assert_eq!(ids, ["child-control", "parent"]);
+        Ok(())
+    })
 }
 
 /// Runs one pass that fails and one that succeeds over the same lines. The first leaves no
