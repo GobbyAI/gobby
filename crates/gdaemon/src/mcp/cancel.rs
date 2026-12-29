@@ -507,11 +507,17 @@ impl CallEntry {
         let Some(policy) = policy else {
             return Some(self.upstream.send(call.inbound, &context, &canonical).await);
         };
-        let Ok(bound) =
-            in_process::bind_native_dispatch(call.inbound, &context, &canonical, Some(&*policy))
-                .await
-        else {
-            return Some(super::call_tool::failure("policy evaluation unavailable"));
+        let bound = match in_process::bind_native_dispatch(
+            call.inbound,
+            &context,
+            &canonical,
+            Some(&*policy),
+            self.metrics_pool.as_deref(),
+        )
+        .await
+        {
+            Ok(bound) => bound,
+            Err(error) => return Some(super::call_tool::failure(error.text())),
         };
         // A decision made under a generation since replaced authorizes no effect.
         if !intercept::admits_effect(&*policy, &context) {
@@ -709,19 +715,20 @@ impl CallEntry {
             (canonical, Target::Proxy)
         };
         let bound = if matches!(&target, Target::Native) {
-            let Ok(bound) = in_process::bind_native_dispatch(
+            match in_process::bind_native_dispatch(
                 inbound,
                 &context,
                 &canonical,
                 pass_runs.then_some(&*policy),
+                self.metrics_pool.as_deref(),
             )
             .await
-            else {
-                return RestAnswer::plain(super::call_tool::failure(
-                    "policy evaluation unavailable",
-                ));
-            };
-            bound
+            {
+                Ok(bound) => bound,
+                Err(error) => {
+                    return RestAnswer::plain(super::call_tool::failure(error.text()));
+                }
+            }
         } else {
             None
         };
@@ -887,7 +894,7 @@ impl CallEntry {
                     .as_ref()
                     .and_then(EffectAuthority::verified_machine),
                 principal: intercept::handler_principal(&context),
-                caller: intercept::handler_caller(&context),
+                caller: intercept::handler_caller(&context, leg.bound.as_ref()),
                 machine_id: tools.machine().map(str::to_owned),
                 intent: leg.intent.clone(),
                 dispatch_authority: leg.bound.as_ref().map(|bound| bound.authority().clone()),

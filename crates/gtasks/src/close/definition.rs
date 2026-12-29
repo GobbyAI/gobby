@@ -3,6 +3,7 @@
 //! for no session and the operator's own terminal the `default` selector (`resolve_agent`,
 //! `agent_resolver.py:127-177`, used by `closure_snapshot.py:187-209`).
 
+use gobby_core::capabilities::holds_capability;
 use gobby_core::json::{CANONICAL, Json, Style, dumps};
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
@@ -160,11 +161,20 @@ pub(crate) async fn task_scope_refusal(
         })
 }
 
-/// Whether a normalized definition body declares `capability` (`AgentDefinitionBody.holds`).
+/// Whether a normalized definition body passes a restriction check for `capability`; the
+/// wildcard passes every one (`AgentDefinitionBody.holds`).
 pub(super) fn holds(agent: &Value, capability: &str) -> bool {
+    holds_capability(&capabilities(agent), capability)
+}
+
+fn capabilities(agent: &Value) -> Vec<String> {
     agent["capabilities"]
         .as_array()
-        .is_some_and(|held| held.iter().any(|entry| entry == capability))
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether `agent` holds `land_tasks` and its landing scope takes in the task.
@@ -411,17 +421,10 @@ fn builtin_default() -> Value {
 }
 
 fn resolved(name: String, digest: String, agent: Value, respects_protections: bool) -> Resolved {
-    let capabilities = agent["capabilities"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
     Resolved {
         name,
         digest,
-        capabilities,
+        capabilities: capabilities(&agent),
         agent,
         respects_protections,
     }
