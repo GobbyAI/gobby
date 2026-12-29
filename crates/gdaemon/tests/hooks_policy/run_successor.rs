@@ -11,7 +11,7 @@ use crate::hook_execution::{HUB, Hub, NODE, PROJECT, SESSION};
 /// The run's first session, which the cleared pane's token still names.
 const PREDECESSOR: &str = "27171000-0000-4000-8000-000000000001";
 /// Another live run in the project, whose child is [`FOREIGN_CHILD`].
-const FOREIGN_RUN: &str = "27171000-0000-4000-8000-000000000002";
+pub(super) const FOREIGN_RUN: &str = "27171000-0000-4000-8000-000000000002";
 const FOREIGN_CHILD: &str = "27171000-0000-4000-8000-000000000003";
 /// A run id no row carries.
 const UNKNOWN_RUN: &str = "27171000-0000-4000-8000-000000000004";
