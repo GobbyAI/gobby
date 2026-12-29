@@ -268,7 +268,7 @@ async fn set_named(
     let name = normalize_secret_name(&request.name);
     match request.project_id {
         Some(project_id) => set_in_project(tx, store, &name, request, project_id).await?,
-        None => set_with_config(tx, store, &name, request).await?,
+        None => set_global(tx, store, &name, request).await?,
     }
     let row = stored_row(tx, &name, request.project_id)
         .await?
@@ -319,17 +319,14 @@ async fn lock_secret_project(
     Ok(())
 }
 
-/// Saves a named secret through the config keys that reference it, or into its selected scope.
-async fn set_with_config(
+/// Saves a global secret, through the config keys that reference it if any do.
+async fn set_global(
     tx: &Transaction<'_>,
     store: &SecretStore,
     name: &str,
     request: &SaveRequest,
 ) -> Result<(), ConfigWriteError> {
     config_write::admit_secret(tx, name).await?;
-    if let Some(project_id) = request.project_id {
-        lock_secret_project(tx, project_id).await?;
-    }
     let snapshot = config_write::locked_snapshot(tx, store).await?;
     let secrets: Vec<(String, SecretUpdate)> = snapshot
         .stored
@@ -359,14 +356,13 @@ async fn set_with_config(
             let patch = secrets_patch(vec![(key.to_string(), update)]);
             validate_candidate(&patch, &snapshot.stored, BTreeMap::new(), true)?;
         }
-        secret_write::set_scoped(
+        secret_write::set(
             tx,
             store,
             name,
             &request.value,
             &request.category,
             request.description.as_deref(),
-            request.project_id,
         )
         .await?;
     } else {
@@ -382,7 +378,7 @@ async fn set_with_config(
     Ok(())
 }
 
-/// Save an offline CLI secret under the same configuration lock and validation as a named save.
+/// Save an offline CLI secret with the named save rules for its scope.
 pub async fn save_offline_secret(
     pool: &Pool,
     store: &SecretStore,
@@ -400,8 +396,9 @@ pub async fn save_offline_secret(
         project_id,
     };
     let _ = store.preload().await;
-    pool.transaction(None, async |tx| {
-        set_with_config(tx, store, &request.name, &request).await
+    pool.transaction(None, async |tx| match request.project_id {
+        Some(project_id) => set_in_project(tx, store, &request.name, &request, project_id).await,
+        None => set_global(tx, store, &request.name, &request).await,
     })
     .await
 }

@@ -251,6 +251,9 @@ async fn resolve_scope(pool: &Pool, options: &ScopeOptions) -> Result<Option<Sco
         .await?;
     if let Some(row) = row {
         let project_id: Uuid = row.try_get(0)?;
+        if project_id.to_string() == GLOBAL_PROJECT_ID {
+            return Ok(Some(Scope::global()));
+        }
         let name: String = row.try_get(1)?;
         return Ok(Some(Scope {
             project_id: Some(project_id),
