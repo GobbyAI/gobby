@@ -134,13 +134,18 @@ fn publishing_accepts_a_group_writable_parent() -> std::io::Result<()> {
     let parent = root.join("parent");
     fs::create_dir(&parent)?;
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o770))?;
-    let output = parent.join("backup");
-    let staging = create_staging_directory(&output)?;
-    open_exclusive_binary(&staging.join("probe"))?.write_all(b"probe")?;
-    publish_staged_backup(&staging, &output).map_err(std::io::Error::other)?;
-    assert!(!staging.exists());
-    assert_eq!(fs::read(output.join("probe"))?, b"probe");
-    assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o777, 0o700);
+    let private = parent.join("private");
+    fs::create_dir(&private)?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+    for directory in [&parent, &private] {
+        let output = directory.join("backup");
+        let staging = create_staging_directory(&output)?;
+        open_exclusive_binary(&staging.join("probe"))?.write_all(b"probe")?;
+        publish_staged_backup(&staging, &output).map_err(std::io::Error::other)?;
+        assert!(!staging.exists());
+        assert_eq!(fs::read(output.join("probe"))?, b"probe");
+        assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o777, 0o700);
+    }
     assert_eq!(fs::metadata(&parent)?.permissions().mode() & 0o777, 0o770);
     Ok(())
 }

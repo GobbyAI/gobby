@@ -90,7 +90,7 @@ pub(super) fn create_artifact(root: &Path, path: &str) -> io::Result<File> {
         let stage = fs::openat(parent, stage_name, DIR_FLAGS, Mode::empty())?;
         private_staging(&stage)?;
         let (directories, name) = parent_and_name(Path::new(path))?;
-        let directory = walk_directories(stage, directories, true)?;
+        let directory = walk_directories(stage, directories, true, true)?;
         trusted_directory(&directory, true)?;
         create_private_file(&directory, name)
     }
@@ -187,13 +187,25 @@ fn safe_artifact_path(path: &Path) -> bool {
 fn open_backup_parent(path: &Path, create: bool) -> io::Result<OwnedFd> {
     let path = std::path::absolute(path)?;
     let relative = path.strip_prefix("/").map_err(io::Error::other)?;
-    walk_directories(fs::open("/", DIR_FLAGS, Mode::empty())?, relative, create)
+    walk_directories(
+        fs::open("/", DIR_FLAGS, Mode::empty())?,
+        relative,
+        create,
+        false,
+    )
 }
 
 #[cfg(unix)]
-fn walk_directories(mut current: OwnedFd, relative: &Path, create: bool) -> io::Result<OwnedFd> {
+fn walk_directories(
+    mut current: OwnedFd,
+    relative: &Path,
+    create: bool,
+    check_permissions: bool,
+) -> io::Result<OwnedFd> {
     for component in relative.components() {
-        trusted_directory(&current, false)?;
+        if check_permissions {
+            trusted_directory(&current, false)?;
+        }
         let Component::Normal(name) = component else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
