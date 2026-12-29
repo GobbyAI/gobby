@@ -12,10 +12,11 @@ use serde_json::Value;
 
 use super::authority::task_commit::{
     AuthorizedTaskCommit, CommitAction, TaskCommitRequest, UNLINK_SESSION, admit_link_commit,
-    admit_unlink_commit, authorize_task_commit,
+    admit_unlink_commit, authorize_task_commit, authorize_task_commit_as,
 };
 use super::authority::{
-    AuthorizedAutoLink, SESSION_REQUIRED, auto_link_commit_available, require_claim_authority,
+    AuthorizedAutoLink, ClaimManager, SESSION_REQUIRED, auto_link_commit_available,
+    require_claim_authority,
 };
 use super::history::{link_by_history, same_commit, task_refs};
 use super::{AutoLinkResult, CommitError, LinkCommitRequest, UnlinkCommitRequest};
@@ -150,6 +151,7 @@ async fn persist_link(
     history: &[String],
 ) -> Result<bool, CommitError> {
     pool.transaction(None, async |tx| {
+        admitted.claim_actor.lock_transition(tx).await?;
         let row = tx.query_opt(
             "SELECT COALESCE(commits, '[]'::jsonb) FROM tasks WHERE id::text = $1 AND project_id::text = $2 FOR UPDATE",
             &[&task, &admitted.project_id],
@@ -478,8 +480,17 @@ async fn authorize(
     ctx: &ToolContext,
     request: &TaskCommitRequest<'_>,
 ) -> Result<AuthorizedTaskCommit, CommitError> {
+    let refusal = {
+        let client = pool.get().await.map_err(TransactionError::from)?;
+        match authorize_task_commit(&client, ctx, request).await {
+            Ok(task) => return Ok(task),
+            Err(refusal) => refusal,
+        }
+    };
+    let (tool, machine) = (request.action.name(), request.current_machine);
+    let manager = ClaimManager::admit(pool, ctx, tool, machine, refusal).await?;
     let client = pool.get().await.map_err(TransactionError::from)?;
-    authorize_task_commit(&client, ctx, request).await
+    authorize_task_commit_as(&client, ctx, request, Some(manager)).await
 }
 
 /// Lock the task row, then recheck the caller's claim under that lock.
@@ -488,6 +499,7 @@ async fn recheck_under_lock(
     task: &AuthorizedTaskCommit,
     action: CommitAction,
 ) -> Result<(), CommitError> {
+    task.claim_actor.lock_transition(tx).await?;
     tx.query_opt(
         "SELECT 1 FROM tasks WHERE id::text = $1 FOR UPDATE",
         &[&task.task_id],
