@@ -542,6 +542,8 @@ fn plans_registry_archives_missing_original_and_removes_coverage() -> Result<()>
             arguments.clone(),
         ))
     };
+    let updated = call("update_plan_hash")?;
+    assert_eq!(updated["ok"], true, "{updated}");
     let regenerated = call("regenerate_coverage_manifest")?;
     let manifest = PathBuf::from(
         regenerated["manifest_path"]
