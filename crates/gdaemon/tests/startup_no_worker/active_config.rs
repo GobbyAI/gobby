@@ -188,9 +188,12 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
 
     let mut first = boot(&fixture.root, "active-config-first");
     fixture.ready(&mut first)?;
-    let (revision, state) = fixture
-        .published(&mut db)?
-        .context("workerless boot publishes its configuration")?;
+    let (revision, state) = fixture.published(&mut db)?.with_context(|| {
+        format!(
+            "workerless boot publishes its configuration\n{}",
+            first.stderr()
+        )
+    })?;
     assert_eq!(revision, initial);
     assert!(
         db.query_opt("SELECT key FROM config_store WHERE key = $1", &[&REMOVED])?
@@ -302,6 +305,7 @@ fn active_config_failed_first_write_keeps_daemon_ready_and_retries() -> Result<(
     );
 
     let mut first = boot(&fixture.root, "active-config-retry");
+    // Ready settles the first publication attempt. Keep the write fault in place until then.
     fixture.ready(&mut first)?;
     assert!(fixture.published(&mut db)?.is_none());
     let port = fixture.root.ports.http;
