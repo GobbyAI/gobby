@@ -221,6 +221,16 @@ fn memory_serve_seeded(
                 if native {
                     select_native_fixture_route(context, "memory")?;
                 }
+                // At revision 0 the worker answers 503 until the daemon's next configuration
+                // poll. An applied setting that no row reads starts it at revision 1.
+                let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+                read_tools::write_config(
+                    context,
+                    &json!({"ui.knowledge_graph_limit": 499}),
+                    Vec::new(),
+                    &runtime,
+                )
+                .map_err(|error| format!("{error:#}"))?;
                 seed(context)
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
