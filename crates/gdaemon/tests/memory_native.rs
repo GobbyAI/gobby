@@ -44,6 +44,9 @@ use crate::common::gw2_harness::{
 };
 use crate::fixture_database::ready_database;
 
+#[path = "memory_native/managed_browser.rs"]
+mod managed_browser;
+
 const MEMORY_LEDGER: &str =
     include_str!("../../../docs/contracts/parity-ledger-status.d/memory-skills.json");
 const REMAINDER_LEDGER: &str =
