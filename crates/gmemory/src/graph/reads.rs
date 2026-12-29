@@ -524,9 +524,9 @@ pub(crate) async fn search_in(
     json!({"success": true, "results": rows})
 }
 
-/// Keeps the entities PostgreSQL lets the caller see. The caller's own entity goes only when it
-/// has memories and all of them belong elsewhere; without one it stays, as in Python. Any other
-/// entity needs a current memory that is global.
+/// Keeps the entities PostgreSQL lets the caller see. An entity with memory links needs a
+/// current memory the caller may see, a global entity one that is global. The caller's own
+/// entity without a link stays, as in Python.
 async fn keep_visible(
     store: &MemoryStore,
     project_id: Option<&str>,
@@ -535,35 +535,29 @@ async fn keep_visible(
 ) -> StoreResult<()> {
     let links = memory_links(links);
     let ids: Vec<Uuid> = links.values().flatten().copied().collect();
-    let mut scopes: HashMap<Uuid, (bool, bool)> = HashMap::new();
+    // The current memories the caller may see, and whether each is global.
+    let mut visible: HashMap<Uuid, bool> = HashMap::new();
     if !ids.is_empty() {
         let connection = store.pool().get().await?;
         for row in connection
             .query(
-                "SELECT id, is_global AND deleted_at IS NULL AS shared,
-                        is_global OR COALESCE(project_id = $2::text::uuid, false) AS visible
-                 FROM memories WHERE id = ANY($1)",
+                "SELECT id, is_global FROM memories
+                 WHERE id = ANY($1) AND deleted_at IS NULL
+                   AND (is_global OR project_id = $2::text::uuid)",
                 &[&ids, &project_id],
             )
             .await?
         {
-            scopes.insert(
-                row.try_get("id")?,
-                (row.try_get("shared")?, row.try_get("visible")?),
-            );
+            visible.insert(row.try_get("id")?, row.try_get("is_global")?);
         }
     }
     rows.retain(|row| {
-        let known: Vec<_> = nonempty(row, "entity_key")
-            .and_then(|key| links.get(key))
-            .into_iter()
-            .flatten()
-            .filter_map(|id| scopes.get(id))
-            .collect();
-        if project_id.is_some() && row["project_id"].as_str() == project_id {
-            known.is_empty() || known.iter().any(|(_, visible)| *visible)
-        } else {
-            known.iter().any(|(shared, _)| *shared)
+        let own = project_id.is_some() && row["project_id"].as_str() == project_id;
+        match nonempty(row, "entity_key").and_then(|key| links.get(key)) {
+            Some(ids) => ids
+                .iter()
+                .any(|id| visible.get(id).is_some_and(|global| own || *global)),
+            None => own,
         }
     });
     Ok(())
