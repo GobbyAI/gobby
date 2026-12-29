@@ -10,7 +10,7 @@
 mod executor_support;
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::{fs, iter};
@@ -25,6 +25,7 @@ use gobby_pipelines::render::Context;
 use gobby_templates::decode_definition_yaml;
 use gobby_templates::sync::pipelines::is_bundled_pipeline_path;
 use serde_json::{Map, Value, json};
+use tempfile::TempDir;
 use uuid::Uuid;
 
 use executor_support::{Fixture, Gate, PROJECT, Project, Runner, TODAY, object, pipeline};
@@ -444,19 +445,32 @@ impl WaitHost for Fake {
     }
 }
 
-/// A scratch folder that is removed at the end, also of a failed test.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let folder = format!("bundled-family-{}", std::process::id());
-        Self(Path::new(env!("CARGO_TARGET_TMPDIR")).join(folder))
-    }
+/// Write `file` inside `project`; a path that could leave it fails the test first.
+fn write_project_file(project: &Path, file: &str) {
+    let file = Path::new(file);
+    let inside = file
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    assert!(
+        inside && file.file_name().is_some(),
+        "{} is not a plain relative path",
+        file.display()
+    );
+    let file = project.join(file);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, "synthetic\n").unwrap();
 }
 
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+/// Fail unless a fake answers every step on both engines.
+fn assert_only_fakes(path: &str, definition: &Value) {
+    for step in definition["steps"].as_array().expect("a list of steps") {
+        let has = |kind: &str| !step[kind].is_null();
+        assert!(
+            (has("mcp") || has("wait"))
+                && !["exec", "prompt", "invoke_pipeline"].into_iter().any(has),
+            "{path}: step {} needs a fake on both engines",
+            step["id"]
+        );
     }
 }
 
@@ -539,21 +553,24 @@ fn native(fx: &Fixture, case: &Value) -> Value {
 }
 
 /// The Python executor's run of each case, in the same database.
-fn python(fx: &Fixture, cases: &[Value]) -> Vec<Value> {
+fn python(fx: &Fixture, home: &Path, cases: &[Value]) -> Vec<Value> {
     let work = json!({
         "cases": cases, "today": TODAY, "project": PROJECT, "completion": COMPLETION,
     });
-    let mut child = Command::new("uv")
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut child = Command::new(root.join(".venv/bin/python"))
+        .current_dir(&root)
+        .env_clear()
         .env("DATABASE_URL", fx.url())
         .env("GOBBY_TEST_PROTECT", "1")
-        .env_remove("GOBBY_SCHEMA_TEST_DATABASE_URL")
-        .args(["run", "--no-sync", "python", "-c", PYTHON])
+        .env("GOBBY_HOME", home)
+        .env("HOME", home)
+        .args(["-c", PYTHON])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("start the Python executor");
+        .expect("start the checkout's Python");
     let mut stdin = child.stdin.take().expect("a piped stdin");
     stdin
         .write_all(work.to_string().as_bytes())
@@ -575,18 +592,15 @@ fn python(fx: &Fixture, cases: &[Value]) -> Vec<Value> {
 #[test]
 fn every_bundled_pipeline_runs_the_same_on_both_engines() {
     let Some(fx) = Fixture::new() else { return };
-    let scratch = Scratch::new();
+    // Private to this user and removed at the end, also of a failed test.
+    let scratch = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let home = scratch.path().join("home");
+    fs::create_dir(&home).unwrap();
     let (mut shown, mut cases) = (Vec::new(), Vec::new());
     for (index, (path, definition)) in bundled().into_iter().enumerate() {
-        for step in definition["steps"].as_array().expect("a list of steps") {
-            assert!(
-                step.get("mcp").is_some() || step.get("wait").is_some(),
-                "{path}: step {} needs a fake on both engines",
-                step["id"]
-            );
-        }
+        assert_only_fakes(&path, &definition);
         for pass in [Pass::Truthy, Pass::Falsy] {
-            let project = scratch.0.join(format!("{index}-{pass:?}"));
+            let project = scratch.path().join(format!("{index}-{pass:?}"));
             fs::create_dir_all(&project).unwrap();
             let files = if pass == Pass::Truthy {
                 project_files(&definition)
@@ -594,9 +608,7 @@ fn every_bundled_pipeline_runs_the_same_on_both_engines() {
                 Vec::new()
             };
             for file in files {
-                let file = project.join(file);
-                fs::create_dir_all(file.parent().unwrap()).unwrap();
-                fs::write(file, "synthetic\n").unwrap();
+                write_project_file(&project, &file);
             }
             shown.push(format!("{path}, {pass:?} replies"));
             cases.push(json!({
@@ -609,13 +621,17 @@ fn every_bundled_pipeline_runs_the_same_on_both_engines() {
     }
 
     let native: Vec<Value> = cases.iter().map(|case| native(&fx, case)).collect();
-    let python = python(&fx, &cases);
+    let python = python(&fx, &home, &cases);
 
     let different: Vec<String> = iter::zip(&shown, iter::zip(&native, &python))
         .filter(|(_, (native, python))| native != python)
         .map(|(case, (native, python))| format!("{case}\n native {native}\n python {python}"))
         .collect();
     assert!(different.is_empty(), "{}", different.join("\n"));
+    println!(
+        "{} runs of bundled pipelines on each engine, two per pipeline",
+        cases.len()
+    );
     for (case, run) in iter::zip(&shown, &native).step_by(2) {
         let status = ExecutionStatus::Completed.as_str();
         assert_eq!(run["status"], status, "{case}: {run}");
