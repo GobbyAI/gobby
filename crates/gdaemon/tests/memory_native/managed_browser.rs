@@ -14,14 +14,13 @@ fn managed_browser_memory_reads_use_the_requested_project_scope() -> Result<()> 
     let foreign = Uuid::new_v4().to_string();
     let own_record = Uuid::new_v4().to_string();
     let foreign_record = Uuid::new_v4().to_string();
-    seed_browser_and_memories(url, &caller, &foreign, &own_record, &foreign_record)?;
-
     let dependencies = MemoryDependencies::start()?;
     let serve = NoWorker::start(url, true, |root| {
         write_capability_signing_key(root.path(), &SIGNING_KEY)?;
         dependencies.configure(url, root.path())?;
         publish_memory_config(url, root.path(), &root.files_home())?;
-        dependencies.verify_active_config(url, root.path())
+        dependencies.verify_active_config(url, root.path())?;
+        select_native_observability(root)
     })?;
     serve.assert_backend_off();
     let client = agent();
@@ -39,8 +38,33 @@ fn managed_browser_memory_reads_use_the_requested_project_scope() -> Result<()> 
         send_case(&client, &origin, &case, &Credentials::default())
     };
     let bearer = json!({"Authorization": format!("Bearer {key}")});
+    let stats = "/api/memories/stats";
+    let first = exchange("GET", stats, &bearer, Value::Null)?;
+    if first["response"]["status"] == 503 {
+        let config = exchange("GET", "/api/admin/config", &bearer, Value::Null)?;
+        let progress = exchange("GET", "/api/admin/startup-progress", &bearer, Value::Null)?;
+        eprintln!(
+            "GET {stats} returned 503: code={}, applied_test_mode={}, recovery_pending={}",
+            first["response"]["body"]["code"],
+            config["response"]["body"]["server"]["test_mode"],
+            progress["response"]["body"]["restart_recovery_pending"],
+        );
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut response = first;
+        while response["response"]["status"] == 503 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+            response = exchange("GET", stats, &bearer, Value::Null)?;
+        }
+        read_json(stats, response);
+    } else {
+        read_json(stats, first);
+    }
+    seed_browser_and_memories(url, &caller, &foreign, &own_record, &foreign_record)?;
     let operator = |path: &str| -> Result<Value> {
-        Ok(read_json(exchange("GET", path, &bearer, Value::Null)?))
+        Ok(read_json(
+            path,
+            exchange("GET", path, &bearer, Value::Null)?,
+        ))
     };
     for (id, project) in [
         (&own_record, SEED_PROJECT_ID),
@@ -57,12 +81,10 @@ fn managed_browser_memory_reads_use_the_requested_project_scope() -> Result<()> 
     let cookie = managed_cookie(&serve, &caller)?;
     let browser_headers = json!({"Cookie": cookie, "Origin": origin});
     let browser = |path: &str| -> Result<Value> {
-        Ok(read_json(exchange(
-            "GET",
+        Ok(read_json(
             path,
-            &browser_headers,
-            Value::Null,
-        )?))
+            exchange("GET", path, &browser_headers, Value::Null)?,
+        ))
     };
     let scoped = browser(&format!("{RECORDS}?project_id={SEED_PROJECT_ID}"))?;
     assert!(contains(&scoped, "memories", &own_record));
@@ -101,6 +123,14 @@ fn managed_browser_memory_reads_use_the_requested_project_scope() -> Result<()> 
     }
     serve.assert_backend_off();
     serve.stop()
+}
+
+fn select_native_observability(root: &FixtureRoot) -> Result<()> {
+    let path = root.bootstrap_path();
+    let mut bootstrap: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    bootstrap["front_door"]["routes"]["obs"] = json!("native");
+    fs::write(path, serde_json::to_vec(&bootstrap)?)?;
+    Ok(())
 }
 
 fn seed_browser_and_memories(
@@ -180,8 +210,12 @@ fn managed_cookie(serve: &NoWorker, caller: &str) -> Result<String> {
     Ok(cookie.to_owned())
 }
 
-fn read_json(mut exchange: Value) -> Value {
-    assert_eq!(exchange["response"]["status"], 200);
+fn read_json(path: &str, mut exchange: Value) -> Value {
+    assert_eq!(
+        exchange["response"]["status"], 200,
+        "GET {path}, response code {}",
+        exchange["response"]["body"]["code"]
+    );
     exchange["response"]["body"].take()
 }
 

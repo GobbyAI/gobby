@@ -702,24 +702,18 @@ mod managed_browser_reads_as_python {
         );
     }
 
-    /// The browser scope distinguishes selector-based reads from the stored rebuild job.
+    /// Graph reads and rebuild status use front-door project selector checks.
     #[test]
     fn browser_scope_serves_the_graph_reads() {
         let family: &dyn RouteFamily<()> = &gobby_memory::MEMORY;
         let scope = family.browser_scope().expect("the memory browser scope");
-        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS] {
+        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS, REBUILD_STATUS] {
             assert_eq!(
                 scope.object_scope(&Method::GET, path),
                 Some(ObjectScope::ProjectSelector),
                 "GET {path}"
             );
         }
-        assert_eq!(
-            scope.object_scope(&Method::GET, REBUILD_STATUS),
-            Some(ObjectScope::Object {
-                kind: "memory_graph_rebuild"
-            }),
-        );
         for path in [REBUILD, "/api/memories/graph/clear"] {
             assert_eq!(scope.object_scope(&Method::POST, path), None, "POST {path}");
         }
@@ -1461,18 +1455,21 @@ mod internal_errors_are_safe_and_waived {
         check_public_error(case_name, &case, status.as_u16(), &body)
     }
 
-    async fn project_read_error(case_name: &str, path: &str) -> Result<(), String> {
+    async fn project_read_error(
+        db: &RunDatabase,
+        context: &FamilyContext,
+        case_name: &str,
+        path: &str,
+    ) -> Result<(), String> {
         let case = waiver(case_name);
-        let db = database().await;
-        let context = context(&db, json!({}));
         fail_select(
-            &db,
-            &context,
+            db,
+            context,
             ReadSource::Projects,
             case["sentinel"].as_str().expect("injected error text"),
         )
         .await;
-        let router = maintenance_fixture(&context);
+        let router = maintenance_fixture(context);
         let (status, body) = request(
             &router,
             Method::POST,
@@ -1539,16 +1536,27 @@ mod internal_errors_are_safe_and_waived {
 
     #[tokio::test]
     async fn s4_http_reindex() {
+        let db = database().await;
+        let vectors = VectorFixture::start(VectorOperation::None, "").await;
+        let context = vectors.context(&db, json!({})).await;
         assert_eq!(
-            project_read_error("http_reindex", "/api/memories/embeddings/reindex").await,
+            project_read_error(
+                &db,
+                &context,
+                "http_reindex",
+                "/api/memories/embeddings/reindex"
+            )
+            .await,
             Ok(())
         );
     }
 
     #[tokio::test]
     async fn s4_http_invalidate() {
+        let db = database().await;
+        let context = context(&db, json!({}));
         assert_eq!(
-            project_read_error("http_invalidate", "/api/memories/invalidate").await,
+            project_read_error(&db, &context, "http_invalidate", "/api/memories/invalidate").await,
             Ok(())
         );
     }
