@@ -67,7 +67,7 @@ async fn a_reply_publishes_one_event_with_its_stored_outcome() -> Result<()> {
         let session_id = session.to_string();
         let order = block_order(0);
         let mirrored = mirror
-            .mirror_session_message(&session_id, "turn-a", "synthetic reply", Some(&order))
+            .mirror_session_message(&session_id, "turn-b", "synthetic reply", Some(&order))
             .await;
         assert_eq!(mirrored.is_err(), refused, "{status}");
 
@@ -76,7 +76,7 @@ async fn a_reply_publishes_one_event_with_its_stored_outcome() -> Result<()> {
         let rows = store::list_messages(&rig.pool, &MessageQuery::default()).await?;
         let stored = rows
             .iter()
-            .find(|row| row.metadata_json["transcript_message_id"] == "turn-a")
+            .find(|row| row.metadata_json["transcript_message_id"] == "turn-b")
             .context("the stored reply")?;
         assert_eq!(stored.status, status);
         let message = &frame["message"];
@@ -86,7 +86,7 @@ async fn a_reply_publishes_one_event_with_its_stored_outcome() -> Result<()> {
 
         if !refused {
             let replayed = mirror
-                .mirror_session_message(&session_id, "turn-a", "synthetic reply", Some(&order))
+                .mirror_session_message(&session_id, "turn-b", "synthetic reply", Some(&order))
                 .await;
             assert_eq!(replayed, Ok(()));
             assert_eq!(browser.take(), vec![], "a replay sends nothing");

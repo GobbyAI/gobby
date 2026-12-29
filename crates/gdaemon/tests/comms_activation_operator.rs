@@ -1953,8 +1953,10 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
     Ok(())
 }
 
+/// The wildcard capability passes restriction checks, but Python attaches a seat by itself only
+/// when its definition names the switch.
 #[tokio::test]
-async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Result<()> {
+async fn fallback_skips_ineligible_definitions_and_preserves_store_failure() -> Result<()> {
     let rig = Rig::new(memory_adapters::<1>(), None, Map::new()).await?;
     let operator = rig
         .activation
@@ -1963,17 +1965,20 @@ async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Resu
     let project = rig.project().await?;
     let holder = rig.session(project, "active", "codex", None).await?;
     let invalid = rig.session(project, "active", "codex", None).await?;
+    let wildcard = rig.session(project, "active", "codex", None).await?;
     let successor = rig.session(project, "active", "codex", None).await?;
     let channel = operator_channel("a3-fallback-invalid-definition", project);
     rig.seed_channel(&channel).await?;
     let client = rig.pool.get().await?;
-    for (session, name, description) in [
-        (invalid, "invalid-definition-fixture", json!({})),
-        (successor, "eligible-definition-fixture", Value::Null),
+    let named = "auto_attach_operator_conversations";
+    for (session, name, description, capability) in [
+        (invalid, "invalid-definition-fixture", json!({}), named),
+        (wildcard, "wildcard-definition-fixture", Value::Null, "*"),
+        (successor, "eligible-definition-fixture", Value::Null, named),
     ] {
         let body = json!({
             "description": description,
-            "capabilities": ["auto_attach_operator_conversations"],
+            "capabilities": [capability],
             "surfaces": [],
             "workflows": {"rule_selectors": {}}
         });
@@ -1992,8 +1997,8 @@ async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Resu
     client
         .execute(
             "UPDATE sessions SET updated_at = CASE WHEN id = $1 THEN CURRENT_TIMESTAMP
-         ELSE CURRENT_TIMESTAMP - INTERVAL '1 hour' END WHERE id IN ($1, $2)",
-            &[&invalid, &successor],
+         - INTERVAL '1 hour' ELSE CURRENT_TIMESTAMP END WHERE id IN ($1, $2, $3)",
+            &[&successor, &invalid, &wildcard],
         )
         .await?;
     drop(client);
