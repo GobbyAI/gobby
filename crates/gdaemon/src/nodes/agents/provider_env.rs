@@ -198,7 +198,7 @@ fn apply_extra_env(
 }
 
 /// The variables a provider reads its server's address and key from.
-fn endpoint_variables(provider: &str) -> Option<(&'static str, &'static str)> {
+pub(super) fn endpoint_variables(provider: &str) -> Option<(&'static str, &'static str)> {
     Some(match provider {
         "claude" => ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"),
         "codex" => ("OPENAI_BASE_URL", "OPENAI_API_KEY"),

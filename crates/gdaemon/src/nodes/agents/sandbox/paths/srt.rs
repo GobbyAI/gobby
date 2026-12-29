@@ -6,6 +6,7 @@ use super::{
     expand_user, non_empty, private_srt_socket_roots, resolve_nonstrict, sensitive_roots, text,
 };
 use crate::node_commands::Sandbox;
+use crate::nodes::agents::provider_env::endpoint_variables;
 use anyhow::{Context, Result, bail};
 use gobby_core::git_child::{GitExit, run_git};
 use std::{
@@ -387,24 +388,26 @@ fn allowed_domains(config: &Sandbox, provider: &str, endpoint: Option<&str>) -> 
     )
 }
 
-/// `credential_env_vars` filtered to the names the run environment actually carries.
+/// `credential_env_vars` filtered to the names the run environment actually carries. The key of
+/// the run's endpoint goes only to that host, and every other key only to the provider's hosts.
 fn credential_env_vars(
     provider: &str,
     env: &BTreeMap<String, String>,
     endpoint: Option<&str>,
 ) -> Vec<CredentialEnv> {
-    let inject_hosts = dedupe(
-        tables::provider_domains(provider)
-            .iter()
-            .map(|host| host.to_string())
-            .chain(endpoint.map(str::to_lowercase)),
-    );
+    let endpoint_key = endpoint_variables(provider).map(|(_, key)| key);
     tables::credential_env(provider)
         .iter()
         .filter(|name| env.contains_key(**name))
         .map(|name| CredentialEnv {
             name: name.to_string(),
-            inject_hosts: inject_hosts.clone(),
+            inject_hosts: match endpoint {
+                Some(host) if endpoint_key == Some(*name) => vec![host.to_lowercase()],
+                _ => tables::provider_domains(provider)
+                    .iter()
+                    .map(|host| host.to_string())
+                    .collect(),
+            },
         })
         .collect()
 }
