@@ -682,4 +682,12 @@ impl ProviderHost for ConfiguredAcpHost {
     fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(self.clients.stop(target))
     }
+
+    fn stop_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: tokio::time::Instant,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(self.clients.stop_serving(target, deadline))
+    }
 }

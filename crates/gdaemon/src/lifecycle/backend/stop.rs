@@ -160,6 +160,36 @@ impl BackendSupervisor {
         pulse: &mut Pulse<'_>,
         in_flight: Option<InFlight<'_>>,
     ) -> Result<StopEnd> {
+        if stop.request.intent != StopIntent::Stop {
+            return self
+                .stop_worker_and_exchange(stop, requests, backend, markers, pulse, in_flight)
+                .await;
+        }
+        let mut chat = std::pin::pin!(self.retire_serving_chat(Some(stop.budget), false));
+        let result = {
+            let mut worker = std::pin::pin!(
+                self.stop_worker_and_exchange(stop, requests, backend, markers, pulse, in_flight)
+            );
+            tokio::select! {
+                biased;
+                () = &mut chat => return worker.await,
+                result = &mut worker => result,
+            }
+        };
+        pulse.through(None, chat).await;
+        result
+    }
+
+    #[cfg(unix)]
+    async fn stop_worker_and_exchange(
+        &self,
+        stop: CommittedStop,
+        requests: &mut StopRequests,
+        backend: &mut BackendChild,
+        markers: &mut IntentMarker,
+        pulse: &mut Pulse<'_>,
+        in_flight: Option<InFlight<'_>>,
+    ) -> Result<StopEnd> {
         if let Some(driver) = self.recovery_driver() {
             driver.commit_stop();
         }
@@ -294,6 +324,27 @@ impl BackendSupervisor {
         stop: CommittedStop,
         pulse: &mut Pulse<'_>,
     ) -> Option<SupervisorExit> {
+        if stop.request.intent != StopIntent::Stop {
+            return self.stop_without_worker_inner(stop, pulse).await;
+        }
+        let mut chat = std::pin::pin!(self.retire_serving_chat(Some(stop.budget), false));
+        let result = {
+            let mut worker = std::pin::pin!(self.stop_without_worker_inner(stop, pulse));
+            tokio::select! {
+                biased;
+                () = &mut chat => return worker.await,
+                result = &mut worker => result,
+            }
+        };
+        pulse.through(result, chat).await;
+        result
+    }
+
+    async fn stop_without_worker_inner(
+        &self,
+        stop: CommittedStop,
+        pulse: &mut Pulse<'_>,
+    ) -> Option<SupervisorExit> {
         if let Some(driver) = self.recovery_driver() {
             driver.commit_stop();
         }
@@ -407,6 +458,21 @@ impl BackendSupervisor {
 
     #[cfg(unix)]
     pub(super) async fn drain_after_lease_loss(
+        &self,
+        backend: &mut BackendChild,
+        in_flight: Option<InFlight<'_>>,
+        pulse: &mut Pulse<'_>,
+    ) -> Result<SupervisorExit> {
+        self.fence_lost_chat();
+        let ((), result) = tokio::join!(
+            self.retire_serving_chat(None, true),
+            self.drain_worker_after_lease_loss(backend, in_flight, pulse),
+        );
+        result
+    }
+
+    #[cfg(unix)]
+    async fn drain_worker_after_lease_loss(
         &self,
         backend: &mut BackendChild,
         in_flight: Option<InFlight<'_>>,

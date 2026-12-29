@@ -3,7 +3,10 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::family::LeaseState;
+use gobby_core::postgres_pool::FenceCapture;
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
@@ -29,6 +32,22 @@ impl ChatRuntime {
 
     pub(crate) fn intake_is_closed(&self) -> bool {
         *self.state().intake_closed.borrow()
+    }
+
+    /// Admit a new serving lifetime only after the previous one has drained.
+    /// Receivers held by the old lifetime keep observing its closed intake.
+    pub fn admit_serving(&self) -> Option<watch::Receiver<bool>> {
+        let mut state = self.state();
+        if *state.intake_closed.borrow() {
+            if !state.conversations.is_empty()
+                || !state.pending_turns.is_empty()
+                || !state.active_turns.is_empty()
+            {
+                return None;
+            }
+            state.intake_closed = watch::channel(false).0;
+        }
+        Some(state.intake_closed.subscribe())
     }
 
     /// Expire settings and retire idle providers, preserving the stored conversation.
@@ -87,7 +106,7 @@ impl ChatRuntime {
             let runtime = self.teardown_handle();
             // Own the gate through teardown even if the sweep's caller is cancelled.
             // Shutdown can cut an in-flight idle hook short before it takes the gate.
-            retirements.push(tokio::spawn(async move {
+            retirements.push(tokio::spawn(FenceCapture::carry(async move {
                 let _guard = guard;
                 tokio::select! {
                     biased;
@@ -101,7 +120,7 @@ impl ChatRuntime {
                 {
                     tracing::warn!("Idle chat teardown failed");
                 }
-            }));
+            })));
         }
         for retirement in retirements {
             if let Err(error) = retirement.await {
@@ -113,6 +132,18 @@ impl ChatRuntime {
     /// Bound shutdown by the serving generation's existing stop deadline. A writer
     /// can attempt SessionEnd, while lease loss permits only local cleanup.
     pub async fn shutdown_chats(&self, deadline: Instant, notify_session_end: bool) {
+        self.shutdown_serving(deadline, notify_session_end, None)
+            .await;
+    }
+
+    /// Retire a serving generation. Losing the lease cuts off lifecycle hooks,
+    /// while the local provider shutdown continues under the same deadline.
+    pub async fn shutdown_serving(
+        &self,
+        deadline: Instant,
+        notify_session_end: bool,
+        lease: Option<watch::Receiver<LeaseState>>,
+    ) {
         self.close_intake();
         let ids: HashSet<_> = {
             let state = self.state();
@@ -131,7 +162,8 @@ impl ChatRuntime {
         for id in ids {
             let runtime = self.teardown_handle();
             let host = host.clone();
-            retirements.spawn(async move {
+            let lease = lease.clone();
+            retirements.spawn(FenceCapture::carry(async move {
                 let now = Instant::now();
                 let phase = deadline.saturating_duration_since(now) / 3;
                 let hook_deadline = now + phase;
@@ -143,22 +175,27 @@ impl ChatRuntime {
                     return;
                 };
                 if guard.is_some() && notify_session_end && runtime.conversation(&id).is_some() {
-                    let _ =
-                        timeout_at(hook_deadline, runtime.notify_retirement(&target, json!({})))
-                            .await;
+                    let hook =
+                        timeout_at(hook_deadline, runtime.notify_retirement(&target, json!({})));
+                    if let Some(mut lease) = lease {
+                        tokio::select! {
+                            biased;
+                            _ = lease.wait_for(|state| *state != LeaseState::Active) => {}
+                            _ = hook => {}
+                        }
+                    } else {
+                        let _ = hook.await;
+                    }
                 }
                 let _ = timeout_at(deadline - phase, runtime.shutdown_turn(&target)).await;
-                match timeout_at(
-                    deadline,
-                    runtime.finish_live_session(host.as_ref(), &id, &target),
-                )
-                .await
+                if runtime
+                    .finish_live_session(host.as_ref(), &id, &target, Some(deadline))
+                    .await
+                    .is_err()
                 {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(_)) => tracing::warn!("Chat shutdown teardown failed"),
-                    Err(_) => tracing::warn!("Chat shutdown teardown reached its deadline"),
+                    tracing::warn!("Chat shutdown teardown failed");
                 }
-            });
+            }));
         }
         while let Some(result) = retirements.join_next().await {
             if let Err(error) = result {

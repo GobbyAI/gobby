@@ -195,6 +195,32 @@ impl RunningClients {
         self.stop_existing(target, slot).await
     }
 
+    pub(super) async fn stop_serving(
+        &self,
+        target: &TurnIdentity,
+        deadline: tokio::time::Instant,
+    ) -> Result<StopOutcome, String> {
+        let Some(slot) = self.get(target) else {
+            return Ok(StopOutcome::AlreadyGone);
+        };
+        let mut running = slot.lock().await;
+        if !self
+            .get(target)
+            .is_some_and(|current| Arc::ptr_eq(&current, &slot))
+        {
+            return Ok(StopOutcome::AlreadyGone);
+        }
+        if let Some(running) = running.as_mut() {
+            running.retiring = true;
+            running
+                .client
+                .stop_serving(deadline)
+                .await
+                .map_err(|_| "ACP shutdown confirmation unavailable".to_owned())?;
+        }
+        Ok(self.retire(target, &slot))
+    }
+
     pub(super) async fn stop_existing(
         &self,
         target: &TurnIdentity,
