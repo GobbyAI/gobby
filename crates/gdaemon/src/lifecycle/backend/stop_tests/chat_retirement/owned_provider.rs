@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use tokio::time::Instant;
 
-use gobby_chat::hosts::AcpProviderConfig;
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
+use gobby_chat::hosts::{AcpProviderConfig, ConfiguredAcpHost};
 use gobby_chat::ws_config::ChatMode;
 use gobby_core::acp::SupervisorCommand;
 use gobby_core::process_identity::table::is_alive;
@@ -144,7 +144,7 @@ async fn run_stop(home: &Path, host: Arc<ConfiguredAcpHost>) -> Result<()> {
     let mut status = supervisor.subscribe();
     let control = supervisor.stop_control();
     let probe = Arc::new(ChatProbe {
-        acp: Some(host),
+        provider: Some(host),
         ..ChatProbe::probe(control.clone())
     });
     let (_shutdown, stopped) = watch::channel(false);
@@ -177,7 +177,7 @@ async fn serving_cutoff_blocks_chat_readmission_until_the_owned_group_is_confirm
     let ready = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let probe = Arc::new(ChatProbe {
-        acp: Some(host.clone()),
+        provider: Some(host.clone()),
         acp_receipt_gate: Some((ready.clone(), release.clone())),
         ..ChatProbe::probe(supervisor.stop_control())
     });

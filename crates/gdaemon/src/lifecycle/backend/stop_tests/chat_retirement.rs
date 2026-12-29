@@ -1,8 +1,10 @@
 //! The serving owner must retire its published Chat runtime before giving up the lease.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use anyhow::{Context, Result, ensure};
 use gobby_chat::caller_turn::CallerTurn;
-use gobby_chat::hosts::{ConfiguredAcpHost, ProviderHost};
+use gobby_chat::hosts::{ProviderHost, StopOutcome};
 use gobby_chat::lifecycle::{
     LifecycleDecision, LifecycleError, LifecycleEvent, LifecycleFuture, LifecyclePass,
     LifecyclePort, LifecycleSession, PromptDelivery,
@@ -33,6 +35,80 @@ use crate::state::RuntimeState;
 mod lease_loss;
 mod owned_provider;
 
+#[derive(Default)]
+struct RetriedProviderStop {
+    calls: AtomicUsize,
+    started: Notify,
+    try_again: Notify,
+    retry_started: Notify,
+    confirm: Notify,
+}
+
+impl ProviderHost for RetriedProviderStop {
+    fn stop<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.started.notify_one();
+                self.try_again.notified().await;
+                return Err("fixture stop requires a retry".into());
+            }
+            self.retry_started.notify_one();
+            self.confirm.notified().await;
+            Ok(StopOutcome::Stopped)
+        })
+    }
+}
+
+#[tokio::test]
+async fn default_provider_stop_survives_the_cutoff_and_retries_before_readmission() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut supervisor = BackendSupervisor::with_runner(
+        None,
+        claim(home.path()),
+        BackendConfig::from_command_json(home.path(), None)?,
+        RunnerMode::Rust,
+    )
+    .without_child();
+    let provider = Arc::new(RetriedProviderStop::default());
+    let probe = Arc::new(ChatProbe {
+        provider: Some(provider.clone()),
+        ..ChatProbe::probe(supervisor.stop_control())
+    });
+    let runtime = probe.runtime();
+    supervisor.bind_chat(runtime.clone(), None);
+    supervisor.start_serving_chat();
+    let now = tokio::time::Instant::now();
+    let budget = StopBudget {
+        teardown: now + crate::lifecycle::stop::budget::TEARDOWN + Duration::from_millis(150),
+        ..StopBudget::starting(now)
+    };
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        supervisor.retire_serving_chat(Some(budget), false),
+    )
+    .await
+    .context("serving waited past the cutoff for the default provider stop")?;
+    tokio::time::timeout(WAIT, provider.started.notified()).await?;
+    supervisor.finish_serving_chat().await;
+    supervisor.start_serving_chat();
+    ensure!(
+        runtime.intake_closed(),
+        "Chat reopened before the first stop"
+    );
+    provider.try_again.notify_one();
+    tokio::time::timeout(WAIT, provider.retry_started.notified()).await?;
+    ensure!(runtime.intake_closed(), "Chat reopened before the retry");
+    provider.confirm.notify_one();
+    tokio::time::timeout(WAIT, async {
+        while runtime.intake_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("Chat stayed closed after the default provider confirmed")?;
+    Ok(())
+}
+
 const SESSION: &str = "82596b93-1331-4761-aae4-0ada25ab8b24";
 const PROJECT: &str = "c7b4b961-f4be-4f73-9894-83db7f9a1684";
 const CONVERSATION: &str = "retirement-fixture";
@@ -58,7 +134,7 @@ struct ChatProbe {
     control: StopControl,
     provider_ended: Notify,
     fenced: Option<Arc<lease_loss::FencedChat>>,
-    acp: Option<Arc<ConfiguredAcpHost>>,
+    provider: Option<Arc<dyn ProviderHost>>,
     acp_receipt_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
@@ -73,7 +149,7 @@ impl ChatProbe {
             control,
             provider_ended: Notify::new(),
             fenced: None,
-            acp: None,
+            provider: None,
             acp_receipt_gate: None,
         }
     }
@@ -186,8 +262,8 @@ impl TurnHost for ChatProbe {
         reason: TurnEnd,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            if let Some(acp) = &self.acp {
-                acp.stop(target).await?;
+            if let Some(provider) = &self.provider {
+                provider.stop(target).await?;
             }
             self.steps.lock().unwrap().push(ChatStep::ProviderEnded {
                 session: target.session_id.clone(),
@@ -204,8 +280,8 @@ impl TurnHost for ChatProbe {
         deadline: tokio::time::Instant,
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
-            if let Some(acp) = &self.acp {
-                acp.stop_serving(target, deadline).await?;
+            if let Some(provider) = &self.provider {
+                provider.stop_serving(target, deadline).await?;
             }
             if let Some((ready, release)) = &self.acp_receipt_gate {
                 ready.notify_one();

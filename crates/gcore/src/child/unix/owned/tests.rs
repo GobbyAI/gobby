@@ -134,6 +134,21 @@ async fn owner_loss_keeps_the_read_side_open_until_the_watchdog_confirms() {
     assert!(matches!(watched.stop, StopState::Confirmed));
 }
 
+#[tokio::test]
+async fn owner_loss_reads_confirmation_buffered_before_the_peer_exits() {
+    let (mut watched, mut peer) = fixture();
+    peer.write_all(&reply(true)).await.unwrap();
+    drop(peer);
+    timeout(
+        LIMIT,
+        watched.finish_stop(StopLadder::immediate_force(Duration::ZERO)),
+    )
+    .await
+    .expect("the buffered receipt is readable")
+    .expect("the buffered receipt confirms shutdown");
+    assert!(matches!(watched.stop, StopState::Confirmed));
+}
+
 fn fixture_path() -> PathBuf {
     PathBuf::from(std::env::var_os("GOBBY_TEST_CHILD_FIXTURE").expect("nextest child fixture"))
 }

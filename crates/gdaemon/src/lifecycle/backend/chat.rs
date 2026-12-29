@@ -18,7 +18,6 @@ use crate::lease::{LeaseLoss, LeaseState};
 use crate::lifecycle::stop::budget::{StopBudget, TEARDOWN};
 
 const IDLE_SWEEP: Duration = Duration::from_secs(300);
-const UNCOMMITTED_CHAT_END: Duration = Duration::from_secs(15);
 
 pub(super) struct ServingChat {
     runtime: Arc<ChatRuntime>,
@@ -38,6 +37,39 @@ struct Retirement {
     deadline: Instant,
     done: watch::Receiver<bool>,
     task: JoinHandle<()>,
+    fence: Option<FenceCapture>,
+}
+
+impl Retirement {
+    fn start(
+        runtime: Arc<ChatRuntime>,
+        budget: Option<StopBudget>,
+        notify: bool,
+        lease: Option<watch::Receiver<LeaseState>>,
+        fence: Option<FenceCapture>,
+    ) -> Self {
+        // Unexpected exits have no committed stop time. Reserve the normal teardown window
+        // after starting the same budget at retirement, including the provider's full ladder.
+        let budget = budget.unwrap_or_else(|| StopBudget::starting(Instant::now()));
+        let deadline = budget.teardown - TEARDOWN;
+        let captured = fence.clone();
+        let (finished, done) = watch::channel(false);
+        let task = tokio::spawn(FenceCapture::carry(async move {
+            let retire = runtime.shutdown_serving(deadline, notify, lease);
+            if let Some(captured) = captured {
+                captured.scope(retire).await;
+            } else {
+                retire.await;
+            }
+            finished.send_replace(true);
+        }));
+        Self {
+            deadline,
+            done,
+            task,
+            fence,
+        }
+    }
 }
 
 impl Drop for Retirement {
@@ -54,6 +86,39 @@ fn admit_chat(admission: &mut Admission, runtime: &ChatRuntime) -> Option<watch:
     let intake = runtime.admit_serving()?;
     admission.retired = None;
     Some(intake)
+}
+
+async fn readmit_chat(
+    admission: &Mutex<Admission>,
+    runtime: &Arc<ChatRuntime>,
+    lease: Option<watch::Receiver<LeaseState>>,
+    mut done: watch::Receiver<bool>,
+) -> Option<watch::Receiver<bool>> {
+    let mut retried = false;
+    loop {
+        let _ = done.wait_for(|done| *done).await;
+        let mut admission = admission_lock(admission);
+        if !admission.serving
+            || lease
+                .as_ref()
+                .is_some_and(|state| *state.borrow() != LeaseState::Active)
+        {
+            return None;
+        }
+        if let Some(intake) = admit_chat(&mut admission, runtime) {
+            return Some(intake);
+        }
+        if retried {
+            tracing::warn!("Chat stays closed after provider retirement retry");
+            return None;
+        }
+        let fence = admission.retired.as_ref()?.fence.clone();
+        tracing::warn!("Chat remains closed while provider retirement retries");
+        let retry = Retirement::start(runtime.clone(), None, false, None, fence);
+        done = retry.done.clone();
+        admission.retired = Some(retry);
+        retried = true;
+    }
 }
 
 impl Drop for ServingChat {
@@ -91,7 +156,7 @@ impl BackendSupervisor {
             if retired.as_ref().is_some_and(|done| !*done.borrow()) {
                 (None, retired)
             } else {
-                (admit_chat(&mut admission, &chat.runtime), None)
+                (admit_chat(&mut admission, &chat.runtime), retired)
             }
         };
         let runtime = chat.runtime.clone();
@@ -100,24 +165,17 @@ impl BackendSupervisor {
         let sweep = async move {
             let mut closed = match (intake, retired) {
                 (Some(closed), _) => closed,
-                (_, Some(mut retired)) => {
-                    if retired.wait_for(|done| *done).await.is_err() {
-                        return;
-                    }
-                    let mut admission = admission_lock(&admission);
-                    if !admission.serving
-                        || lease
-                            .as_ref()
-                            .is_some_and(|state| *state.borrow() != LeaseState::Active)
-                    {
-                        return;
-                    }
-                    let Some(closed) = admit_chat(&mut admission, &runtime) else {
+                (_, Some(retired)) => {
+                    let Some(closed) = readmit_chat(&admission, &runtime, lease, retired).await
+                    else {
                         return;
                     };
                     closed
                 }
-                _ => return,
+                _ => {
+                    tracing::warn!("Chat intake remains closed without a retirement receipt");
+                    return;
+                }
             };
             let mut ticks = interval_at(Instant::now() + IDLE_SWEEP, IDLE_SWEEP);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -168,30 +226,13 @@ impl BackendSupervisor {
             admission.serving = false;
             chat.runtime.close_intake();
             let retirement = admission.retired.get_or_insert_with(|| {
-                let deadline = budget.map_or_else(
-                    || Instant::now() + UNCOMMITTED_CHAT_END,
-                    |budget| budget.teardown - TEARDOWN,
-                );
-                let runtime = chat.runtime.clone();
                 let fence = chat.pool.as_ref().map(|pool| pool.capture_fence());
-                let lease = lease.clone();
-                let (finished, done) = watch::channel(false);
-                let task = tokio::spawn(FenceCapture::carry(async move {
-                    let retire = runtime.shutdown_serving(deadline, notify, lease);
-                    if let Some(fence) = fence {
-                        fence.scope(retire).await;
-                    } else {
-                        retire.await;
-                    }
-                    finished.send_replace(true);
-                }));
-                Retirement {
-                    deadline,
-                    done,
-                    task,
-                }
+                Retirement::start(chat.runtime.clone(), budget, notify, lease.clone(), fence)
             });
-            (retirement.done.clone(), retirement.deadline)
+            let deadline = budget
+                .map_or(retirement.deadline, |budget| budget.teardown - TEARDOWN)
+                .min(retirement.deadline);
+            (retirement.done.clone(), deadline)
         };
         let mut shutdown = std::pin::pin!(timeout_at(deadline, done.wait_for(|done| *done)));
         if notify && let Some(mut lease) = lease {

@@ -105,13 +105,9 @@ pub trait ProviderHost: Send + Sync {
     fn stop_serving<'a>(
         &'a self,
         target: &'a TurnIdentity,
-        deadline: Instant,
+        _deadline: Instant,
     ) -> BoxFut<'a, Result<StopOutcome, String>> {
-        Box::pin(async move {
-            timeout_at(deadline, self.stop(target))
-                .await
-                .map_err(|_| UNAVAILABLE.to_owned())?
-        })
+        self.stop(target)
     }
 }
 

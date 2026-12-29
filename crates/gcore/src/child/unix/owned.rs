@@ -153,7 +153,8 @@ impl Watched {
         }
         let channel = self.channel.as_mut().ok_or(ChildError::CleanupFailed)?;
         // Signal owner loss without giving up the read end that proves the group is gone.
-        channel.shutdown().await.map_err(|_| ChildError::IoFailed)?;
+        // On macOS an exited peer can make shutdown fail even with a buffered receipt.
+        let _ = channel.shutdown().await;
         if !matches!(self.stop, StopState::Reading(_) | StopState::Unconfirmed(_)) {
             self.stop = StopState::Reading(Vec::new());
         }
