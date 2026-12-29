@@ -559,6 +559,119 @@ fn comms_keeps_its_files_when_the_commit_fails() -> Result<()> {
     })
 }
 
+#[cfg(unix)]
+fn age_attachment(path: &std::path::Path) -> Result<()> {
+    let old = SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 60 * 60);
+    std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(old))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_comms_retention(fixture: &mut Fixture<'_>) -> Result<()> {
+    let messages = fixture.run(COMMS)?;
+    assert!(messages.ok, "{messages:?}");
+    let files = fixture.runtime.block_on(fixture.begin(COMMS_FILES)?);
+    assert!(files.ok, "{:?}", files.error);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Result<()> {
+    with_bound_steps(|fixture| {
+        let storage = &fixture.storage;
+        let legacy_orphan = storage.join("legacy-orphan.txt");
+        let publication_dir = storage.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&publication_dir)?;
+        let staged_orphan = publication_dir.join(uuid::Uuid::new_v4().to_string());
+        let young = storage.join("young.txt");
+        let retained = storage.join("retained.txt");
+        let outside = tempfile::NamedTempFile::new()?;
+        let link = storage.join("outside-link");
+        std::os::unix::fs::symlink(outside.path(), &link)?;
+        for path in [&legacy_orphan, &staged_orphan, &retained, &young] {
+            std::fs::write(path, b"attachment fixture")?;
+        }
+        for path in [&legacy_orphan, &staged_orphan, &retained, &publication_dir] {
+            age_attachment(path)?;
+        }
+        age_attachment(outside.path())?;
+
+        let message_id = uuid::Uuid::new_v4();
+        let retained_path = retained.to_str().context("a UTF-8 attachment path")?;
+        fixture.admin.execute(
+            "INSERT INTO comms_messages (id, channel_id, direction, content)
+             SELECT $1, channel_id, direction, content FROM comms_messages",
+            &[&message_id],
+        )?;
+        fixture.admin.execute(
+            "INSERT INTO comms_attachments
+               (id, machine_id, message_id, filename, content_type, local_path, size_bytes)
+             VALUES (gen_random_uuid(), '27285000-0000-4000-8000-000000000002',
+                     $1, 'retained.txt', 'text/plain', $2, $3)",
+            &[
+                &message_id,
+                &retained_path,
+                &i32::try_from(std::fs::metadata(&retained)?.len())?,
+            ],
+        )?;
+        let attachments = fixture
+            .runtime
+            .block_on(gobby_comms::store::message_attachments(
+                &fixture.pool,
+                uuid::Uuid::parse_str(MACHINE)?,
+                message_id,
+            ))?;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].filename, "retained.txt");
+        assert_eq!(attachments[0].content_type, "text/plain");
+        assert_eq!(attachments[0].local_path.as_deref(), Some(retained_path));
+
+        for _ in 0..2 {
+            run_comms_retention(fixture)?;
+            assert!(!fixture.storage.join("old.txt").exists());
+            assert!(young.is_file());
+            assert!(retained.is_file());
+            assert!(outside.path().is_file());
+            assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+            assert!(
+                !legacy_orphan.exists(),
+                "aged flat orphan survives retention"
+            );
+            assert!(
+                !staged_orphan.exists(),
+                "aged staged orphan survives retention"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn comms_defers_sweeping_an_aged_file_while_its_publication_is_held() -> Result<()> {
+    use rustix::fs::{FlockOperation, flock};
+
+    with_bound_steps(|fixture| {
+        let directory = fixture.storage.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&directory)?;
+        let publication = std::fs::File::open(&directory)?;
+        flock(&publication, FlockOperation::LockExclusiveNonblock)?;
+        let snapshot = directory.join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&snapshot, b"publishing")?;
+        age_attachment(&snapshot)?;
+        age_attachment(&directory)?;
+
+        run_comms_retention(fixture)?;
+        assert!(snapshot.is_file(), "a held publication must survive");
+
+        drop(publication);
+        run_comms_retention(fixture)?;
+        assert!(!snapshot.exists(), "released orphan survives retention");
+        Ok(())
+    })
+}
+
 /// The runtime's one blocking thread is held, so the step waits between its commit and its
 /// unlink while the pool is revoked.
 #[test]
