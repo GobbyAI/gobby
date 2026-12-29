@@ -36,12 +36,19 @@ pub fn stats(options: StatsOptions) -> i32 {
         }
         Some(None) => {
             if let Some(project) = options.project {
-                eprintln!("Project not found: {}", sanitize_record_text(&project));
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Project not found: {}",
+                    sanitize_record_text(&project)
+                );
             }
             1
         }
         None => {
-            eprintln!("Error: Could not read token event ledger statistics.");
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Error: Could not read token event ledger statistics."
+            );
             1
         }
     }
