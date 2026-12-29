@@ -845,11 +845,10 @@ where
                     .ok()
                     .and_then(|id| uuid::Uuid::parse_str(id).ok());
                 if let Some(daemon_id) = daemon_id {
-                    supervisor = supervisor.with_embedding_serving(ServingRegistration::new(
-                        Arc::clone(&pool),
-                        consumer,
-                        daemon_id,
-                    ));
+                    supervisor = supervisor.with_embedding_serving(
+                        ServingRegistration::new(Arc::clone(&pool), consumer, daemon_id)
+                            .with_memory_refill(started.ctx.clone()),
+                    );
                 } else {
                     tracing::warn!(target: TARGET, "embedding serving requires a UUID machine ID");
                 }

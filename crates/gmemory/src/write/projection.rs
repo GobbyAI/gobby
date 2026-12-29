@@ -134,7 +134,15 @@ pub(crate) enum VectorRepairError {
 
 /// Repair a live vector using the same admitted writes and snapshot checks as mutations.
 pub(crate) async fn reconcile_vector(store: &MemoryStore, record: &Value) -> Result<bool> {
-    match repair_vector(store, record).await {
+    reconcile_vector_for(store, record, None).await
+}
+
+pub(crate) async fn reconcile_vector_for(
+    store: &MemoryStore,
+    record: &Value,
+    generation: Option<&ServingGeneration>,
+) -> Result<bool> {
+    match repair_vector_for(store, record, generation).await {
         Ok(converged) => Ok(converged),
         Err(VectorRepairError::Load(error) | VectorRepairError::Store(error)) => Err(error),
         Err(VectorRepairError::Upsert | VectorRepairError::Backfill) => Ok(false),
@@ -146,10 +154,24 @@ pub(crate) async fn repair_vector(
     store: &MemoryStore,
     record: &Value,
 ) -> std::result::Result<bool, VectorRepairError> {
+    repair_vector_for(store, record, None).await
+}
+
+async fn repair_vector_for(
+    store: &MemoryStore,
+    record: &Value,
+    expected: Option<&ServingGeneration>,
+) -> std::result::Result<bool, VectorRepairError> {
     let Some(snapshot) = Snapshot::of(record) else {
         return Ok(false);
     };
     let projector = Projector::new(store);
+    if let Some(expected) = expected
+        && !matches!(&projector.serving, Serving::Current(current)
+            if std::ptr::eq(current.as_ref(), expected))
+    {
+        return Err(VectorRepairError::Backfill);
+    }
     let load = async {
         let mut session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
         let current = projector

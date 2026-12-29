@@ -2,12 +2,16 @@ use super::*;
 use futures_util::FutureExt;
 use std::{panic::AssertUnwindSafe, sync::atomic::AtomicBool, time::Duration};
 
+use crate::serve::embedding_generation::tool_fill::{SearchState, ToolEmbeddingFill};
+
 const VECTOR_URL: &str = "http://127.0.0.1:26333";
 const REFUSED_MEMORY: &str = "managed refill interrupted record";
 const WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct Embedder {
+    block_first: AtomicBool,
+    release: Notify,
     refuse: AtomicBool,
     refused: Notify,
     calls: AtomicUsize,
@@ -15,6 +19,9 @@ struct Embedder {
 
 async fn embed(State(embedder): State<Arc<Embedder>>, Json(body): Json<Value>) -> Response {
     embedder.calls.fetch_add(1, Ordering::Relaxed);
+    if embedder.block_first.swap(false, Ordering::Relaxed) {
+        embedder.release.notified().await;
+    }
     if embedder.refuse.load(Ordering::Relaxed) && body["input"].to_string().contains(REFUSED_MEMORY)
     {
         embedder.refused.notify_one();
@@ -139,6 +146,7 @@ async fn start(
     let fence = arm_fence(pool, lease).await;
     let registry = Arc::new(Registry::new(vec![ServingRegistration::group()]));
     ServingRegistration::new(Arc::clone(pool), Arc::clone(&consumer), daemon)
+        .with_memory_refill(context.clone())
         .bind(&registry, &fence)
         .unwrap();
     (consumer, registry, context)
@@ -185,7 +193,10 @@ enum Case {
 async fn exercise(pool: Arc<Pool>, daemon: Uuid, case: Case) {
     let run = format!("3-{}", Uuid::new_v4().simple());
     let collections = Collections::new(&run);
-    let embedder = Arc::new(Embedder::default());
+    let embedder = Arc::new(Embedder {
+        block_first: AtomicBool::new(matches!(case, Case::Missing)),
+        ..Default::default()
+    });
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let values = json!({
         "ai.embeddings.api_base": format!("http://{}/v1", listener.local_addr().unwrap()),
@@ -282,9 +293,25 @@ async fn exercise(pool: Arc<Pool>, daemon: Uuid, case: Case) {
         let binding = serving.unwrap();
         assert_eq!(acknowledgements(&pool, daemon).await,
             [(binding.binding.generation.clone(), REVISION, true)]);
+        embedder.release.notify_one();
         let first = wait_until_indexed(&pool, &collections, rows.memory).await;
         assert_eq!(first["payload"]["project_id"], json!(rows.project));
         assert_eq!(flag(&pool, rows.memory).await, before);
+        if matches!(case, Case::Missing) {
+            let tools = context.extension::<ToolEmbeddingFill>().unwrap();
+            assert_eq!(tools.for_search(rows.project).await, SearchState::Generating);
+            tokio::time::timeout(WAIT, async {
+                while tools.for_search(rows.project).await != SearchState::Present {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the recreated tool collection should refill lazily");
+            let point: Value = collections.http
+                .get(format!("{}/points/{}", collections.url(&collections.tools), point_id(&rows.server.to_string(), EXTERNAL_TOOL)))
+                .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(point["result"]["payload"]["source_id"], json!(rows.tool));
+        }
         if matches!(case, Case::Interrupted) {
             tokio::time::timeout(WAIT, embedder.refused.notified()).await.unwrap();
             assert!(owner.current().is_some(), "a failed embed must leave serving available");
