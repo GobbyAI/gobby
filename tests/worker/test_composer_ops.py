@@ -212,7 +212,9 @@ async def test_landed_index_yields_worker_to_handoff_close_wait(
     assert landing.error is None and landing.result == {"queued": True}, landing
     assert close.error is None and close.result is True, close
     assert ledger.calls == [("close_wait", (TERMINAL, "resumed"), {})]
-    trigger.notify_file_changed.assert_called_once_with(str(tmp_path / "a.py"), PROJECT, str(tmp_path))
+    trigger.notify_file_changed.assert_called_once_with(
+        str(tmp_path / "a.py"), PROJECT, str(tmp_path)
+    )
 
 
 async def test_close_wait_with_no_open_wait_skips_the_terminal_and_returns_false(
