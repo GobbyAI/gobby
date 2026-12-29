@@ -189,7 +189,12 @@ async fn a_lookup_without_a_usable_model_records_and_starts_nothing() -> Result<
     let closed = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();
+    // A valid list of more than 8 MiB.
+    let mut list = running(&["found"]);
+    list["filler"] = json!("x".repeat(9 * 1024 * 1024));
+    let huge = ModelServer::start(StatusCode::OK, None, list, None).await?;
     for (port, text) in [
+        (huge.port, UNREACHABLE),
         (empty.port, NOTHING_LOADED),
         (option.port, MODEL_NAME),
         (redirect.port, REJECTED),

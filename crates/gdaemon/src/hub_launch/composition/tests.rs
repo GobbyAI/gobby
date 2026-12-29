@@ -243,6 +243,12 @@ async fn a_node_that_names_no_model_refuses_with_a_reason() {
             "model: auto requires a loaded model",
             "The agent's machine: model: auto requires a loaded model",
         ),
+        // Only known reasons are passed on.
+        (
+            "model_unavailable",
+            "a text of the node's own",
+            "The agent's machine: model: auto was not answered",
+        ),
         // An older node does not know the field.
         (
             "invalid_payload",
