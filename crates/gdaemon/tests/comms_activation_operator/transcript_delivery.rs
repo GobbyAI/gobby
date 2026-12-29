@@ -163,6 +163,70 @@ async fn later_block_waits_after_a_refused_send() -> Result<()> {
     Ok(())
 }
 
+/// A session that moved to another project keeps only the private chat it was stored for: its
+/// link to a group ends, and nothing it queued goes there.
+#[tokio::test]
+async fn a_moved_session_reaches_its_stored_chat_and_no_group() -> Result<()> {
+    for (conversation, delivered) in [
+        ("group:-1004200".to_owned(), false),
+        (format!("dm:{CHAT}"), true),
+    ] {
+        let (rig, telegram, session) = rig_with_channel(false).await?;
+        let channel = store::channel_by_name(&rig.pool, "native-transcript")
+            .await?
+            .context("stored transcript channel")?;
+        let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+        let operator = rig.activation.operator_io().context("native operator")?;
+        let attached = binding_registry(operator)?
+            .call(
+                "gobby-communications",
+                "attach_conversation",
+                binding_context(&rig, project, session),
+                json!({"channel": channel.name, "conversation_id": conversation}),
+            )
+            .await?;
+        assert_eq!(attached["session_id"], json!(session), "{attached}");
+        let elsewhere = rig.project().await?;
+        let moved = rig
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE sessions SET project_id = $1 WHERE id = $2",
+                &[&elsewhere, &session],
+            )
+            .await?;
+        assert_eq!(moved, 1, "{conversation}");
+        let queued = seed_transcript_queue(&rig, channel.id, session).await?;
+
+        let mirrored = rig
+            .activation
+            .new_transcript_mirror()
+            .mirror_session_message(
+                &session.to_string(),
+                "turn-b",
+                "after the move",
+                Some(&block_order(0)),
+            )
+            .await;
+        assert_eq!(mirrored, Ok(()), "{conversation}");
+        let calls = telegram.calls("sendMessage");
+        assert_eq!(calls.len(), usize::from(delivered), "{conversation}");
+        if delivered {
+            assert_eq!(calls[0]["chat_id"], CHAT);
+        }
+        // The queued rows name no route, so neither conversation may send them.
+        for (id, _) in queued {
+            let row = store::get_message(&rig.pool, id)
+                .await?
+                .context("queued transcript row")?;
+            assert_eq!(row.status, "cancelled", "{conversation}");
+        }
+        rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_rejected_managed_detach_preserves_the_target_and_transcript_queue() -> Result<()> {
     let (rig, telegram, session) = rig_with_channel(true).await?;

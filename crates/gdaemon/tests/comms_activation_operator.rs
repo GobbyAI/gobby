@@ -983,10 +983,9 @@ async fn drain_uses_channel_start_and_session_transition() -> Result<()> {
         *rig.actions.feedback.lock().unwrap(),
         [OperatorQuestionFeedback::AlreadyResolved]
     );
-    assert_eq!(
-        *rig.actions.forwards.lock().unwrap(),
-        [(selected.id, startup)]
-    );
+    // One session's change drains every channel, other projects' included.
+    let drained = [(selected.id, startup), (other.id, unrelated)];
+    assert_eq!(*rig.actions.forwards.lock().unwrap(), drained);
     let forwarded: i64 = rig
         .pool
         .get()
@@ -998,7 +997,7 @@ async fn drain_uses_channel_start_and_session_transition() -> Result<()> {
         .await?
         .get(0);
     assert_eq!(forwarded, 0);
-    assert_eq!(rig.pending(&other).await?, [unrelated]);
+    assert!(rig.pending(&other).await?.is_empty());
 
     operator
         .session_status_changed(session)
@@ -1012,12 +1011,9 @@ async fn drain_uses_channel_start_and_session_transition() -> Result<()> {
         *rig.actions.feedback.lock().unwrap(),
         [OperatorQuestionFeedback::AlreadyResolved]
     );
-    assert_eq!(
-        *rig.actions.forwards.lock().unwrap(),
-        [(selected.id, startup)]
-    );
+    assert_eq!(*rig.actions.forwards.lock().unwrap(), drained);
     assert!(rig.pending(&selected).await?.is_empty());
-    assert_eq!(rig.pending(&other).await?, [unrelated]);
+    assert!(rig.pending(&other).await?.is_empty());
     rig.activation.runtime().stop().await;
     Ok(())
 }

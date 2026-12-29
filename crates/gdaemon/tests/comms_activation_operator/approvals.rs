@@ -245,7 +245,7 @@ async fn a_topic_member_approves_nothing_and_the_operator_does() -> Result<()> {
     Ok(())
 }
 
-/// The channel names two senders, so it has no operator; each still answers its own session.
+/// The channel admits everyone and names no sender; a sender still answers their own session.
 #[tokio::test]
 async fn a_comms_sessions_decision_is_answered_by_its_own_sender() -> Result<()> {
     let native = chatting().await?;
@@ -268,7 +268,7 @@ async fn a_comms_sessions_decision_is_answered_by_its_own_sender() -> Result<()>
     Ok(())
 }
 
-/// Deleting the asker unlinks its decision, which then has nobody to answer.
+/// Deleting the asker unlinks its decision; a named sender's answer is stored and told to nobody.
 #[tokio::test]
 async fn a_decision_whose_asker_is_gone_is_answered_without_a_delivery() -> Result<()> {
     let native = chatting().await?;
@@ -348,7 +348,7 @@ async fn a_named_sender_answers_without_an_operator_project() -> Result<()> {
     Ok(())
 }
 
-/// Only a channel that names exactly one sender has an operator, matched by Telegram's ID.
+/// A sender is named by Telegram's ID alone; `*`, a username and a display name name nobody.
 #[tokio::test]
 async fn a_channel_that_names_no_sender_id_has_nobody_to_approve() -> Result<()> {
     for (case, senders, presser) in [
