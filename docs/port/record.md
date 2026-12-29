@@ -11952,7 +11952,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #27565 A rule's own tool call while the gateway decides a call
 
 - When an API key or a full browser user calls a tool for a session, the before-tool rules' own calls run under that user's verified authority for the decided session and project, as in Python. The session's identity is not used, and no result is cached, shared with the session or marked as shown to it.
-- **Temporary difference from Python:** on the gateway pass, a rule's own call to any tool Python still serves is refused, for operators and agents alike. The refusal ends for each tool when that tool is native, and none may remain when Python goes. The Memory cut (#26026) must end it for the memory tools.
+- **Temporary difference from Python:** on the gateway pass, a rule's own call to any tool Python still serves is refused, for operators and agents alike. The refusal ends for each tool when that tool is native, and none may remain when Python goes. The Memory cut (#26026) must end it for the memory tools, including a rule's memory writes on an operator's call: they are refused as unclassified even once Memory is native, until the cut classifies them as the hook path does or allows them another way.
 
 ### #27523 Native embedding switch production inputs
 
