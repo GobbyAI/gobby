@@ -1,4 +1,4 @@
-//! The dormant native MCP discovery reads.
+//! The dormant native MCP discovery reads and the embed route that fills their vectors.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -28,6 +28,7 @@ const FAMILY: &str = "mcp_discovery";
 const FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SEARCH: &str = "/api/mcp/tools/search";
 const RECOMMEND: &str = "/api/mcp/tools/recommend";
+const EMBED: &str = "/api/mcp/tools/embed";
 
 #[derive(Clone)]
 struct DiscoverySelected(Arc<FamilyContext>);
@@ -54,7 +55,7 @@ pub(super) fn selected(parts: &axum::http::request::Parts) -> Option<Arc<FamilyC
         .map(|marker| Arc::clone(&marker.0))
 }
 
-static CLAIMS: &[RouteClaim] = &[post(SEARCH), post(RECOMMEND)];
+static CLAIMS: &[RouteClaim] = &[post(SEARCH), post(RECOMMEND), post(EMBED)];
 
 const fn post(path: &'static str) -> RouteClaim {
     RouteClaim {
@@ -250,10 +251,10 @@ async fn bounded_fallback(
 }
 
 async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {
-    let operation = if request_path::of(&request) == SEARCH {
-        Operation::Search
-    } else {
-        Operation::Recommend
+    let operation = match request_path::of(&request).as_ref() {
+        SEARCH => Some(Operation::Search),
+        RECOMMEND => Some(Operation::Recommend),
+        _ => None,
     };
     let (head, body) = request.into_parts();
     let bytes = match read_capped_to(body, REQUEST_MAX_BYTES).await {
@@ -274,6 +275,9 @@ async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body>
             }))
             .into_response();
         }
+    };
+    let Some(operation) = operation else {
+        return Json(service::embed_for_caller(&state.context, &head, &body).await).into_response();
     };
     let Some(query) = input(operation, &body) else {
         return (
