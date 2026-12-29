@@ -160,6 +160,10 @@ impl HomeClaim {
         &self.gobby_home
     }
 
+    pub(crate) fn directory(&self) -> &OwnedFd {
+        &self.directory
+    }
+
     pub(crate) fn holds_home(&self, home: &Path) -> bool {
         let Ok(home) = home.canonicalize() else {
             return false;

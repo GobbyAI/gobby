@@ -26,6 +26,7 @@ const POLL: Duration = Duration::from_millis(20);
 const MAX_OUTPUT: usize = 64 * 1024;
 
 /// The docker executable of one environment.
+#[derive(Clone)]
 pub struct Docker {
     program: OsString,
 }
