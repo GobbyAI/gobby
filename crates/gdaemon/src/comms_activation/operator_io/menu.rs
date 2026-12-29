@@ -266,7 +266,8 @@ impl NativeOperator {
         self.lease().scope(answer).await;
     }
 
-    /// Settles a press on a menu, or with `commit` carries out the press its settle admitted.
+    /// Settles a press on a menu, or with `commit` answers the stored press: carries it out or
+    /// refuses it.
     pub(in crate::comms_activation) async fn agent_menu(
         &self,
         channel: &ChannelConfig,
@@ -285,7 +286,21 @@ impl NativeOperator {
         }) else {
             return Ok(false);
         };
-        let press = self.press(channel, row, selected, lease.clone(), commit);
+        let kept = lease.clone();
+        let press = async {
+            let answered = self.press(channel, row, selected.clone(), kept, commit);
+            match answered.await {
+                // A stored press is consumed even when its answer failed (`_consume_safely`).
+                Err(_) if commit => {
+                    tracing::warn!(message_id = %row.id, "communications inbound action failed");
+                    if let Some(place) = Place::of(row) {
+                        self.undelivered(&selected, &place).await;
+                    }
+                    Ok(true)
+                }
+                answered => answered,
+            }
+        };
         lease.scope(press).await
     }
 
@@ -298,12 +313,18 @@ impl NativeOperator {
         commit: bool,
     ) -> Result<bool, SinkError> {
         let metadata = &row.metadata_json;
-        if metadata["callback_status"] != "ok" {
+        // Only a press that was accepted, in a private chat, is kept at all.
+        if metadata["callback_status"] != "ok" || metadata["conversation_type"] != "private" {
             return Ok(false);
         }
         let Some(place) = Place::of(row) else {
             return Ok(false);
         };
+        if !commit {
+            // The press is stored first, and answered or refused after that.
+            self.settled.keep(row.id, selected, lease);
+            return Ok(true);
+        }
         if !from_named_sender(channel, row) {
             return self.menu_refusal(&selected, &place, NOT_AUTHORIZED).await;
         }
@@ -337,10 +358,6 @@ impl NativeOperator {
             if !running {
                 return self.menu_refusal(&selected, &place, NOT_RUNNING).await;
             }
-        }
-        if !commit {
-            self.settled.keep(row.id, selected, lease);
-            return Ok(true);
         }
         if !self.current(&selected) {
             return Ok(false);
@@ -512,7 +529,7 @@ impl NativeOperator {
         if self.current(selected) {
             let outgoing = Outgoing::text(reason, None, place.destination(), None);
             // A refused adapter call left a failed row and a log line, and the press stays
-            // refused. A refusal that was not recorded fails the press.
+            // refused. A refusal that was not recorded is an error, which `agent_menu` answers.
             self.store
                 .sender
                 .deliver(selected.clone(), outgoing)
