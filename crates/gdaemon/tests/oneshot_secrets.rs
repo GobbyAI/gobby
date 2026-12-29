@@ -139,6 +139,16 @@ fn offline_secrets_preserve_scope_and_guard_deletion() -> Result<()> {
         ),
         "",
     )?;
+    db.batch_execute(
+        r#"INSERT INTO config_store (key, value, source, revision)
+            VALUES ('databases.qdrant.api_key', '"$secret:cli_v1b_seeded"', 'seed', 0);"#,
+    )?;
+    let config_revision = |db: &mut postgres::Client| -> Result<i64> {
+        Ok(db
+            .query_one("SELECT revision FROM config_state", &[])?
+            .get(0))
+    };
+    let revision_before_project_set = config_revision(&mut db)?;
     assert_output(
         &secrets(
             &[
@@ -160,6 +170,12 @@ fn offline_secrets_preserve_scope_and_guard_deletion() -> Result<()> {
         "",
     )?;
     assert_stored_values(home.path(), database.url())?;
+    assert_eq!(
+        config_revision(&mut db)?,
+        revision_before_project_set,
+        "a project write must leave the global config revision intact"
+    );
+    db.batch_execute("DELETE FROM config_store WHERE key = 'databases.qdrant.api_key';")?;
 
     let ciphertext = "SELECT encrypted_value FROM secrets
         WHERE name = 'cli_v1b_seeded' ORDER BY project_id";
