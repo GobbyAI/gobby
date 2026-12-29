@@ -1,7 +1,8 @@
 //! Who may press the button of an agent's decision. Python checks the chat but never the presser.
 //!
-//! A comms session's decision is answered by that session's own sender in a private chat. Every
-//! other decision, and every decision in a group or topic, is answered by the operator alone.
+//! Every sender whose id the channel's `allow_from` names answers any decision, also one whose asker
+//! is gone. `*` and a group's own list name nobody. Any other admitted sender answers only the
+//! decision of their own comms session, in their private chat.
 
 use std::sync::{Arc, Mutex};
 
@@ -248,8 +249,10 @@ async fn a_topic_member_approves_nothing_and_the_operator_does() -> Result<()> {
 #[tokio::test]
 async fn a_comms_sessions_decision_is_answered_by_its_own_sender() -> Result<()> {
     let native = chatting().await?;
-    let channel = shared_channel(&native, "press-own").await?;
+    let mut channel = shared_channel(&native, "press-own").await?;
     let session = stored_session(&native, &channel, 901).await?;
+    // `*` admits both senders and names neither.
+    configure(&native, &mut channel, json!({"allow_from": ["*"]})).await?;
 
     // The same session's decision, shown in the other sender's chat.
     let (_, elsewhere) = approval(&native, &channel, session, OPERATOR, None).await?;
@@ -267,30 +270,88 @@ async fn a_comms_sessions_decision_is_answered_by_its_own_sender() -> Result<()>
 
 /// Deleting the asker unlinks its decision, which then has nobody to answer.
 #[tokio::test]
-async fn nobody_answers_a_decision_whose_asker_is_gone() -> Result<()> {
+async fn a_decision_whose_asker_is_gone_is_answered_without_a_delivery() -> Result<()> {
     let native = chatting().await?;
     let channel = group_channel(&native, "press-gone").await?;
     let holder = native.seat("active").await?;
-    let (_, approve) = approval(&native, &channel, holder, GROUP, TOPIC).await?;
+    let (source, approve) = approval(&native, &channel, holder, GROUP, TOPIC).await?;
     let client = native.rig.pool.get().await?;
     client
         .execute("DELETE FROM sessions WHERE id = $1", &[&holder])
         .await?;
     drop(client);
     let member = approve.pressed(&native, MEMBER, GROUP, TOPIC)?;
-    let first = refused(&native, &channel, &member).await?;
-    let operator = approve.pressed(&native, OPERATOR, GROUP, TOPIC)?;
-    let second = refused(&native, &channel, &operator).await?;
-    logged_once(&[(&member, first), (&operator, second)]);
+    let log = refused(&native, &channel, &member).await?;
+    logged_once(&[(&member, log)]);
+
+    for press in ["first press", "second press"] {
+        let update = approve.pressed(&native, OPERATOR, GROUP, TOPIC)?;
+        deliver_telegram_update(&native.rig, &channel, &update).await?;
+        let client = native.rig.pool.get().await?;
+        let answers = client
+            .query(
+                "SELECT content, metadata_json FROM comms_messages \
+                 WHERE channel_id = $1 AND content_type = 'callback'",
+                &[&channel.id],
+            )
+            .await?;
+        drop(client);
+        assert_eq!(answers.len(), 1, "{press}: one stored answer");
+        assert_eq!(answers[0].get::<_, String>(0), "approve", "{press}");
+        let metadata: Value = answers[0].get(1);
+        assert_eq!(metadata["external_user_id"], json!(OPERATOR.to_string()));
+        assert_eq!(metadata["callback_decision_id"], json!(source));
+        assert_eq!(metadata.get("answer_delivery"), None, "{press}");
+        let decision = metadata_of(&native, source).await?;
+        assert_eq!(decision["callback_state"], json!("answered"), "{press}");
+        assert_eq!(decision.get("callback_answer_id"), None, "{press}");
+        assert_eq!(native.mailbox().await?.len(), 0, "{press}: nobody to tell");
+    }
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Every sender the channel names may answer, each in a chat that admits them.
+#[tokio::test]
+async fn each_named_sender_answers_a_terminals_decision() -> Result<()> {
+    for presser in [OPERATOR, MEMBER] {
+        let native = chatting().await?;
+        let mut channel = group_channel(&native, "press-named").await?;
+        let named = json!({"allow_from": ["4200", "4999"]});
+        configure(&native, &mut channel, named).await?;
+        let holder = native.seat("active").await?;
+        let (source, approve) = approval(&native, &channel, holder, GROUP, TOPIC).await?;
+        let press = approve.pressed(&native, presser, GROUP, TOPIC)?;
+        deliver_telegram_update(&native.rig, &channel, &press).await?;
+        answered_once(&native, &channel, (source, holder), presser, "mailbox")
+            .await
+            .with_context(|| presser.to_string())?;
+        native.rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
+/// The right to answer comes from the sender list alone.
+#[tokio::test]
+async fn a_named_sender_answers_without_an_operator_project() -> Result<()> {
+    let native = chatting().await?;
+    let mut channel = telegram_channel("press-no-project", native.project);
+    channel.config_json.remove("operator_project_id");
+    native.rig.seed_channel(&channel).await?;
+    native.start(&channel).await?;
+    let holder = native.seat("active").await?;
+    let (source, approve) = approval(&native, &channel, holder, OPERATOR, None).await?;
+    let press = approve.pressed(&native, OPERATOR, OPERATOR, None)?;
+    deliver_telegram_update(&native.rig, &channel, &press).await?;
+    answered_once(&native, &channel, (source, holder), OPERATOR, "mailbox").await?;
     native.rig.activation.runtime().stop().await;
     Ok(())
 }
 
 /// Only a channel that names exactly one sender has an operator, matched by Telegram's ID.
 #[tokio::test]
-async fn a_channel_without_one_sender_id_has_nobody_to_approve() -> Result<()> {
+async fn a_channel_that_names_no_sender_id_has_nobody_to_approve() -> Result<()> {
     for (case, senders, presser) in [
-        ("two senders", json!(["4200", "4999"]), OPERATOR),
         ("anyone", json!(["*"]), OPERATOR),
         ("a username", json!(["marguerite_v"]), MEMBER),
         ("a handle", json!(["@marguerite_v"]), MEMBER),
@@ -598,6 +659,8 @@ async fn a_sender_does_not_answer_their_own_session_in_a_group() -> Result<()> {
     let groups = json!({"groups": {GROUP.to_string(): group}});
     configure(&native, &mut channel, groups).await?;
     let session = stored_session(&native, &channel, 901).await?;
+    // Only the group's own list still admits the sender, and that list names nobody.
+    configure(&native, &mut channel, json!({"allow_from": ["4200"]})).await?;
     let (_, approve) = approval(&native, &channel, session, GROUP, TOPIC).await?;
     let press = approve.pressed(&native, MEMBER, GROUP, TOPIC)?;
     let log = refused(&native, &channel, &press).await?;
@@ -722,8 +785,9 @@ async fn a_sender_no_longer_allowed_answers_not_even_their_own_session() -> Resu
 #[tokio::test]
 async fn a_sender_linked_to_a_terminal_session_does_not_approve_for_it() -> Result<()> {
     let native = chatting().await?;
-    let channel = shared_channel(&native, "press-linked").await?;
+    let mut channel = shared_channel(&native, "press-linked").await?;
     stored_session(&native, &channel, 901).await?;
+    configure(&native, &mut channel, json!({"allow_from": ["*"]})).await?;
     let holder = native.seat("active").await?;
     let client = native.rig.pool.get().await?;
     let linked = client
