@@ -14,6 +14,7 @@ use super::fixture_database::migrated_database;
 const PROJECT: &str = "c1000000-0000-4000-8000-000000000001";
 const MACHINE: &str = "c1000000-0000-4000-8000-000000000011";
 const SESSION: &str = "c1000000-0000-4000-8000-000000000021";
+const REMOTE_SESSION: &str = "c1000000-0000-4000-8000-000000000022";
 
 const STATS_ROWS: &str = r"
 INSERT INTO users (id, email, name, password_hash)
@@ -85,6 +86,91 @@ fn stats_counts_retained_rows_and_distinct_sessions_by_project() -> anyhow::Resu
     }
     let after: String = client.query_one(snapshot, &[])?.get(0);
     assert_eq!(before, after, "stats must not modify retained token events");
+    drop(client);
+    database.teardown()?;
+    Ok(())
+}
+
+#[test]
+fn audit_repair_stays_on_the_recorded_machine() -> anyhow::Result<()> {
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().canonicalize()?;
+    let local_path = home.join(".claude/projects/fixture/token-a.jsonl");
+    let remote_path = local_path.with_file_name("token-b.jsonl");
+    let mut client = connect_readwrite_without_grant(database.url())?;
+    seed_audit(&mut client, &home, &local_path)?;
+    client.batch_execute(
+        "INSERT INTO machines (id, hostname, owner_user_id) VALUES
+          ('c1000000-0000-4000-8000-000000000012', 'token-ledger-remote',
+           'c1000000-0000-4000-8000-000000000010')",
+    )?;
+    client.execute(
+        "UPDATE sessions SET source = 'claude', transcript_path = $1,
+           machine_id = 'c1000000-0000-4000-8000-000000000012' WHERE id = $2::text::uuid",
+        &[
+            &remote_path.to_str().expect("temporary path is UTF-8"),
+            &REMOTE_SESSION,
+        ],
+    )?;
+    let transcript = audit_transcript();
+    std::fs::write(&local_path, &transcript)?;
+    std::fs::write(&remote_path, &transcript)?;
+
+    let before: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    let preview = audit(&home, database.url(), &["--session", REMOTE_SESSION])?;
+    assert!(preview.status.success());
+    assert!(preview.stderr.is_empty());
+    assert!(String::from_utf8(preview.stdout)?.contains("audited=1"));
+    let after_preview: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_preview);
+
+    let refused = audit(
+        &home,
+        database.url(),
+        &["--session", REMOTE_SESSION, "--fix"],
+    )?;
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "explicit foreign repair must refuse"
+    );
+    let refusal = String::from_utf8(refused.stderr)?;
+    assert!(refusal.contains("token-ledger-remote"));
+    assert!(!refusal.contains(remote_path.to_str().expect("temporary path is UTF-8")));
+    let after_refusal: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_refusal);
+
+    std::fs::remove_file(home.join("machine_id"))?;
+    let no_machine = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
+    assert_eq!(no_machine.status.code(), Some(1));
+    assert!(String::from_utf8(no_machine.stderr)?.contains("local machine ID"));
+    let after_no_machine: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_no_machine);
+    std::fs::write(home.join("machine_id"), MACHINE)?;
+
+    let remote_state = "SELECT jsonb_build_array(
+         to_jsonb(s),
+         (SELECT jsonb_agg(to_jsonb(e) ORDER BY id) FROM token_events e WHERE e.session_id = s.id),
+         (SELECT jsonb_agg(to_jsonb(r) ORDER BY run_key) FROM session_reported_usage r WHERE r.session_id = s.id),
+         (SELECT jsonb_agg(to_jsonb(a) ORDER BY message_key) FROM token_event_retention_totals a WHERE a.session_id = s.id)
+         )::text FROM sessions s WHERE s.id = $1::text::uuid";
+    let remote_before: String = client.query_one(remote_state, &[&REMOTE_SESSION])?.get(0);
+    let batch = audit(&home, database.url(), &["--all", "--fix"])?;
+    assert!(batch.status.success());
+    assert!(String::from_utf8(batch.stderr)?.contains("token-ledger-remote"));
+    assert!(String::from_utf8(batch.stdout)?.ends_with("audited=1 stale=1 missing=1 repaired=1\n"));
+    let remote_after: String = client.query_one(remote_state, &[&REMOTE_SESSION])?.get(0);
+    assert_eq!(remote_before, remote_after);
+    let local_usage: i64 = client
+        .query_one(
+            "SELECT usage_input_tokens FROM sessions WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?
+        .get(0);
+    assert_eq!(local_usage, 53);
     drop(client);
     database.teardown()?;
     Ok(())
