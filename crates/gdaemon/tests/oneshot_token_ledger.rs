@@ -329,13 +329,17 @@ fn audit_follows_recorded_path_and_skips_malformed_lines() -> anyhow::Result<()>
     };
     let preview = audit(&home, database.url(), &["--session", SESSION])?;
     assert_truncated_diagnostic(&preview);
-    assert!(String::from_utf8(preview.stdout)?.ends_with("audited=1 stale=1 missing=2\n"));
+    let preview_stdout = String::from_utf8(preview.stdout)?;
+    assert!(preview_stdout.contains(&format!("{SESSION}: stale=2 missing=2 ")));
+    assert!(preview_stdout.ends_with("audited=1 stale=1 missing=1\n"));
     let after_preview: String = client.query_one(AUDIT_STATE, &[])?.get(0);
     assert_eq!(before, after_preview);
 
     let fixed = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
     assert_truncated_diagnostic(&fixed);
-    assert!(String::from_utf8(fixed.stdout)?.ends_with("audited=1 stale=1 missing=2 repaired=1\n"));
+    let fixed_stdout = String::from_utf8(fixed.stdout)?;
+    assert!(fixed_stdout.contains(&format!("{SESSION}: stale=2 missing=2 ")));
+    assert!(fixed_stdout.ends_with("audited=1 stale=1 missing=1 repaired=1\n"));
     let repaired = client.query_one(
         "SELECT input_tokens FROM token_events
          WHERE session_id = $1::text::uuid AND message_id = 'new-call'",
