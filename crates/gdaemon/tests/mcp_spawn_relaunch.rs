@@ -670,10 +670,12 @@ async fn relaunch_behind(
             let task = spawn_relaunch(host, original);
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
+                    // pg_stat_activity would stay as first read in this transaction, without a
+                    // connection the relaunch opens later.
                     let blocked: bool = tx
                         .query_one(
-                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                             WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                             &[],
                         )
                         .await?
@@ -1407,6 +1409,53 @@ fn authority_that_ends_before_the_successor_is_refused() -> Result<()> {
                 Vec::<Uuid>::new(),
                 "{change}"
             );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A definition change that is not committed yet cannot land between the relaunch's check and
+/// its successor: nothing is written, and the committed change then refuses the run.
+#[test]
+fn a_definition_change_in_progress_holds_back_the_successor() -> Result<()> {
+    for change in [
+        "DELETE FROM agent_definitions WHERE name = 'synthetic-open-recipient'".to_owned(),
+        "UPDATE agent_definitions SET enabled = false WHERE name = 'synthetic-open-recipient'"
+            .to_owned(),
+        // A disabled row of the project goes ahead of the enabled global one.
+        format!(
+            "INSERT INTO agent_definitions
+             SELECT (jsonb_populate_record(d, jsonb_build_object(
+                 'id', gen_random_uuid(), 'project_id', '{PROJECT}', 'enabled', false))).*
+             FROM agent_definitions d WHERE d.name = 'synthetic-open-recipient'"
+        ),
+    ] {
+        relaunch_fixture(async |pool, registry, _| {
+            let original = park(pool, registry, spawn_arguments()).await?;
+            let (host, io) = next_host(pool, FakeIo::default())?;
+            let outcome = pool
+                .transaction(None, async |tx| {
+                    let changed = tx.execute(&change, &[]).await?;
+                    anyhow::ensure!(changed == 1, "{change} changed {changed} rows");
+                    Ok(spawn_relaunch(&host, original.run).await?)
+                })
+                .await?;
+            assert!(
+                matches!(outcome, Err(gobby_daemon::agent_spawn::SpawnError::Failed)),
+                "{change}: {outcome:?}"
+            );
+            assert_eq!(launches(&io), 0, "{change}");
+            assert_restored(pool, &original).await?;
+
+            match spawn_relaunch(&host, original.run).await? {
+                Ok(Relaunch::Refused { error, .. }) => assert_eq!(
+                    error, "resume_agent_definition_unavailable:synthetic-open-recipient",
+                    "{change}"
+                ),
+                other => panic!("{change}: not refused: {other:?}"),
+            }
+            assert_eq!(launches(&io), 0, "{change}");
             Ok(())
         })?;
     }
