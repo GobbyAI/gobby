@@ -2,6 +2,7 @@
 //! (`src/gobby/cli/mcp_proxy.py` and `src/gobby/cli/mcp_proxy_templates.py`).
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 
 use reqwest::{Method, StatusCode};
@@ -252,6 +253,19 @@ impl Verb {
 
 /// Run the words after `mcp-proxy`. Local shape inspection needs no HTTP client.
 pub async fn run_operator(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    run_with_relay(arguments, context, &mut |message| {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(message.as_bytes());
+        let _ = stdout.flush();
+    })
+    .await
+}
+
+async fn run_with_relay(
+    arguments: &[String],
+    context: &OperatorContext,
+    emit_relay: &mut (dyn FnMut(&str) + Send),
+) -> OperatorOutput {
     let (verb, call) = match parse(arguments) {
         Ok(command) => command,
         Err(output) => return output,
@@ -269,7 +283,7 @@ pub async fn run_operator(arguments: &[String], context: &OperatorContext) -> Op
                     .usage_error(&message);
                 }
             };
-            oauth::auth(context, call.positions[0], global, timeout).await
+            oauth::auth(context, call.positions[0], global, timeout, emit_relay).await
         }
         Kind::OAuthShape => oauth::shape(context, call.positions[0], global).await,
         _ => match context.client() {
@@ -278,15 +292,6 @@ pub async fn run_operator(arguments: &[String], context: &OperatorContext) -> Op
         },
     };
     result.unwrap_or_else(failure)
-}
-
-#[cfg(test)]
-async fn run_with_relay(
-    arguments: &[String],
-    context: &OperatorContext,
-    _relay: &mut dyn FnMut(&str),
-) -> OperatorOutput {
-    run_operator(arguments, context).await
 }
 
 #[cfg(test)]

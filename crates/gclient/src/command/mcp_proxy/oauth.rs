@@ -6,7 +6,7 @@ use std::time::Duration;
 use gobby_core::json::{dumps, Json, PYTHON};
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{json, Value};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
 use super::{cwd_project, get, items, marker_id, printed, reply_body, OUTSIDE_PROJECT};
@@ -19,7 +19,10 @@ use crate::command::CommandError;
 const SERVERS: &[&str] = &["api", "mcp", "servers"];
 const SHAPE_LIMIT: u64 = 4096;
 const SHAPE_DEADLINE: Duration = Duration::from_secs(15);
+const RELAY_LINE_LIMIT: u64 = 64;
+const LOGIN_ERROR_LIMIT: u64 = 4096;
 const LOGIN_FAILED: &str = "OAuth authorization failed";
+const LOGIN_TIMED_OUT: &str = "OAuth authorization timed out; run auth again to retry";
 const UPDATE_FAILED: &str = "Credentials saved, but updating the daemon connection failed";
 const SHAPE_FAILED: &str = "Could not read the stored OAuth shape";
 const LISTENER_UNVERIFIED: &str = "Cannot verify the local Gobby daemon listener";
@@ -46,6 +49,7 @@ pub(super) async fn auth(
     name: &str,
     global: bool,
     timeout: f64,
+    emit_relay: &mut (dyn FnMut(&str) + Send),
 ) -> Result<OperatorOutput, CommandError> {
     let url = local_url(context)?;
     let listener = listener::prove(&context.gobby_home, &url).await?;
@@ -84,16 +88,8 @@ pub(super) async fn auth(
     }
 
     let timeout = timeout.to_string();
-    let mut child = command(context, name, project.as_deref(), &["--timeout", &timeout])?;
-    let status = child
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map_err(|_| refusal(LOGIN_FAILED))?;
-    if !status.success() {
-        return Err(refusal(LOGIN_FAILED));
-    }
+    let child = command(context, name, project.as_deref(), &["--timeout", &timeout])?;
+    login(child, name, emit_relay).await?;
 
     // The browser flow may have outlasted the daemon that admitted this request.
     listener
@@ -123,6 +119,74 @@ pub(super) async fn auth(
         "Authorized MCP server: {}\n",
         escape_terminal_text(name)
     )))
+}
+
+async fn login(
+    mut command: Command,
+    name: &str,
+    emit_relay: &mut (dyn FnMut(&str) + Send),
+) -> Result<(), CommandError> {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| refusal(LOGIN_FAILED))?;
+    let stdout = child.stdout.take().ok_or_else(|| refusal(LOGIN_FAILED))?;
+    let stderr = child.stderr.take().ok_or_else(|| refusal(LOGIN_FAILED))?;
+    let (status, (), stderr) = tokio::try_join!(
+        child.wait(),
+        forward_relay(stdout, name, emit_relay),
+        read_login_error(stderr)
+    )
+    .map_err(|_| refusal(LOGIN_FAILED))?;
+    if status.success() {
+        return Ok(());
+    }
+    if stderr.trim_ascii() == b"Error: OAuth authorization timed out" {
+        return Err(refusal(LOGIN_TIMED_OUT));
+    }
+    Err(refusal(LOGIN_FAILED))
+}
+
+async fn forward_relay(
+    stdout: impl AsyncRead + Unpin,
+    name: &str,
+    emit: &mut (dyn FnMut(&str) + Send),
+) -> std::io::Result<()> {
+    // The relay is the first line. Drain the rest, including the child's success line.
+    let mut stdout = BufReader::new(stdout);
+    let mut line = Vec::new();
+    (&mut stdout)
+        .take(RELAY_LINE_LIMIT)
+        .read_until(b'\n', &mut line)
+        .await?;
+    if let Some(address) = relay_address(&line) {
+        emit(&format!(
+            "Authorize {} in your browser:\n{address}\n",
+            escape_terminal_text(name)
+        ));
+    }
+    tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
+    Ok(())
+}
+
+fn relay_address(line: &[u8]) -> Option<&str> {
+    let address = std::str::from_utf8(line.strip_suffix(b"\n")?).ok()?;
+    let text = address
+        .strip_prefix("http://127.0.0.1:")?
+        .strip_suffix('/')?;
+    let port = text.parse::<u16>().ok()?;
+    (port != 0 && port.to_string() == text).then_some(address)
+}
+
+async fn read_login_error(mut stderr: impl AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    (&mut stderr)
+        .take(LOGIN_ERROR_LIMIT)
+        .read_to_end(&mut bytes)
+        .await?;
+    tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await?;
+    Ok(bytes)
 }
 
 pub(super) async fn shape(
