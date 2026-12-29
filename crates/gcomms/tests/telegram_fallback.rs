@@ -96,6 +96,7 @@ enum Call {
         channel_id: Uuid,
         conversation_id: String,
         session_id: Option<Uuid>,
+        retire_sessions: Vec<Uuid>,
     },
     Cancel(Uuid),
     Send {
@@ -248,12 +249,14 @@ impl BindingComms for Fake {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
+        retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let call = Call::SetTarget {
                 channel_id,
                 conversation_id: conversation_id.to_owned(),
                 session_id,
+                retire_sessions: retire_sessions.to_vec(),
             };
             self.record(call, Fail::TargetWrites)?;
             let mut world = lock(&self.world);
@@ -636,11 +639,11 @@ async fn operator_reconcile_clears_stale_holder_and_attaches_first_eligible_cand
         Live(SECOND_CANDIDATE)
     );
     assert_eq!(h.holder(DM), Some(SECOND_CANDIDATE));
-    assert!(h.called(&Call::Cancel(ENDED)));
     assert!(h.called(&Call::SetTarget {
         channel_id: CHANNEL_ID,
         conversation_id: DM.into(),
-        session_id: None
+        session_id: None,
+        retire_sessions: vec![ENDED],
     }));
     assert_eq!(h.targets()[DM], json!(SECOND_CANDIDATE));
 }
@@ -675,7 +678,12 @@ async fn operator_reconcile_distinguishes_no_conversation_no_candidate_and_store
         Nobody
     );
     assert_eq!(h.holder(DM), None);
-    assert!(h.called(&Call::Cancel(ENDED)));
+    assert!(h.called(&Call::SetTarget {
+        channel_id: CHANNEL_ID,
+        conversation_id: DM.into(),
+        session_id: None,
+        retire_sessions: vec![ENDED],
+    }));
 }
 
 #[tokio::test]
@@ -1587,6 +1595,7 @@ async fn failed_replacement_commit_keeps_previous_holder() {
         channel_id: CHANNEL_ID,
         conversation_id: DM.to_owned(),
         session_id: Some(CANDIDATE),
+        retire_sessions: vec![CANDIDATE, ENDED],
     }));
     assert_eq!(harness.holder(DM), Some(ENDED));
     assert_eq!(harness.targets(), json!({DM: ENDED.to_string()}));
@@ -1622,6 +1631,7 @@ async fn store_error_on_a_replacement_abandons_the_conversation() {
             channel_id: CHANNEL_ID,
             conversation_id: DM.to_owned(),
             session_id: Some(CANDIDATE),
+            retire_sessions: vec![CANDIDATE, ENDED],
         }]
     );
     assert_eq!(harness.holder(DM), Some(ENDED));

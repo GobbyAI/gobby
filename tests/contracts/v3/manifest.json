@@ -5261,6 +5261,10 @@
       "parity": "native",
       "origin": "python"
     },
+    "mcp-operations": {
+      "parity": "native",
+      "origin": "python"
+    },
     "mcp-registry": {
       "parity": "native",
       "origin": "python"

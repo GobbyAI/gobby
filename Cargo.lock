@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.178"
+version = "0.1.179"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.155"
+version = "1.9.156"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3262,6 +3262,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "toml",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",
@@ -3308,6 +3309,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-service",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
 ]
@@ -3400,6 +3402,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-tungstenite 0.29.0",
  "toml",
+ "tracing",
  "unicode_names2",
  "ureq",
  "urlencoding",
@@ -3438,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.207"
+version = "0.4.208"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3447,6 +3450,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "chrono-tz",
  "clap",
  "deadpool-postgres",
  "dirs",
@@ -3488,6 +3492,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "log",
  "md-5",
  "mime_guess",
  "nix 0.29.0",
@@ -3524,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.118"
+version = "0.9.119"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3597,7 +3602,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "anyhow",
  "clap",
@@ -3639,6 +3644,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower",
+ "tracing",
  "unicode-normalization",
  "uuid",
 ]
@@ -3749,7 +3755,6 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "hyper-util",
- "log",
  "md-5",
  "percent-encoding",
  "rustix",
@@ -3758,6 +3763,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
  "yaml_serde",
 ]
@@ -3947,7 +3953,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -8077,6 +8083,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

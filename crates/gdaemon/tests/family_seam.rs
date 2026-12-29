@@ -697,11 +697,13 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ]
@@ -764,8 +766,8 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
-/// Pin preflight ownership at the registered route prefixes and the dormant Tasks
-/// candidate. Update this inventory when a family changes `preflight_owned`.
+/// Pin preflight ownership at the registered route prefixes and the complete Tasks
+/// family. Update this inventory when a family changes `preflight_owned`.
 #[test]
 fn route_table_preflight_inventory_matches_owned_paths() {
     let methods: Vec<Method> = [
@@ -798,6 +800,10 @@ fn route_table_preflight_inventory_matches_owned_paths() {
             ("rules", "GET".to_owned(), "/api/variables"),
             ("skills", "GET".to_owned(), "/api/skills"),
             ("skills", "POST".to_owned(), "/api/skills"),
+            ("tasks", "GET".to_owned(), "/api/tasks"),
+            ("tasks", "HEAD".to_owned(), "/api/tasks"),
+            ("tasks", "OPTIONS".to_owned(), "/api/tasks"),
+            ("tasks", "POST".to_owned(), "/api/tasks"),
         ]
     );
 
@@ -847,6 +853,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "sessions",
             "skills",
             "source_control",
+            "tasks",
             "ui",
             // #26014 Voice plan, HTTP admission / machine class (line 151):
             // confined browsers can read the global status.
@@ -888,12 +895,14 @@ fn families_list_holds_no_surface() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "ui",
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
         ]
     );
@@ -1407,11 +1416,13 @@ fn activation_plan_excludes_surfaces() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ],
@@ -1471,11 +1482,13 @@ async fn composition_preserves_startup() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "voice",
             "webhooks",
             "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ],
@@ -1523,11 +1536,13 @@ async fn composition_preserves_startup() {
                 "skills",
                 "source_control",
                 "startup_progress",
+                "tasks",
                 "templates",
                 "terminal_ws",
                 "voice",
                 "webhooks",
                 "mcp-bridge",
+                "mcp-operations",
                 "mcp-registry",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.

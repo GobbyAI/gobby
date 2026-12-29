@@ -5,7 +5,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 import psycopg
 import pytest
@@ -174,14 +173,14 @@ def test_renewal_is_gated_by_live_owner(
 
 @pytest.mark.parametrize("owner_state", ["live", "expired_session", "ended_run"])
 def test_live_owner_can_refresh_an_expired_postgres_binding(
-    authorization_fixture: AuthorizationFixture,
+    renewal_authorization_fixture: AuthorizationFixture,
     tmp_path: Path,
     owner_state: str,
 ) -> None:
     """Postgres expiry must not turn an authenticated live seat into an ended owner."""
-    fixture = authorization_fixture
+    fixture = renewal_authorization_fixture
     manager = _manager(fixture, tmp_path)
-    execution = uuid4()
+    execution = fixture.agent_run_id
     try:
         initial = manager.issue(
             managed_execution_id=execution,
@@ -237,12 +236,12 @@ def test_live_owner_can_refresh_an_expired_postgres_binding(
 
 
 def test_refresh_recovers_after_predecessor_drain_clears(
-    authorization_fixture: AuthorizationFixture,
+    renewal_authorization_fixture: AuthorizationFixture,
     tmp_path: Path,
 ) -> None:
-    fixture = authorization_fixture
+    fixture = renewal_authorization_fixture
     manager = _manager(fixture, tmp_path)
-    execution = uuid4()
+    execution = fixture.agent_run_id
     expiry = datetime.now(UTC) + timedelta(minutes=59)
     try:
         initial = manager.issue(
@@ -278,15 +277,15 @@ def test_refresh_recovers_after_predecessor_drain_clears(
 
 @pytest.mark.parametrize("binding_count", [0, 2])
 def test_invalid_binding_count_refuses_without_retry_storm(
-    authorization_fixture: AuthorizationFixture,
+    renewal_authorization_fixture: AuthorizationFixture,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     binding_count: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    fixture = authorization_fixture
+    fixture = renewal_authorization_fixture
     manager = _manager(fixture, tmp_path)
-    execution = uuid4()
+    execution = fixture.agent_run_id
     try:
         initial = manager.issue(
             managed_execution_id=execution,

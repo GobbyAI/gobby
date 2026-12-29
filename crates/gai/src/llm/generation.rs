@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gobby_runtime::pystr::{format_g, repr};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
@@ -276,15 +276,34 @@ impl TextGenerationService {
         &self,
         request: TextGenerationRequest,
     ) -> Result<TextGenerationResult, GenerationError> {
-        self.generate_with(&request, GenerationFormat::Text, None, None, Ok)
+        self.generate_with(request, GenerationFormat::Text, None, None, None, Ok)
             .await
             .map_err(|failure| failure.error)
     }
 
+    /// Generate through a top-level feature's profile and candidates in the same active snapshot.
+    pub async fn generate_feature_result(
+        &self,
+        feature: &str,
+        request: TextGenerationRequest,
+    ) -> Result<TextGenerationResult, GenerationError> {
+        self.generate_with(
+            request,
+            GenerationFormat::Text,
+            Some(feature),
+            None,
+            None,
+            Ok,
+        )
+        .await
+        .map_err(|failure| failure.error)
+    }
+
     async fn generate_with<T>(
         &self,
-        request: &TextGenerationRequest,
+        mut request: TextGenerationRequest,
         format: GenerationFormat,
+        feature: Option<&str>,
         deadlines: Option<GenerationDeadlines>,
         cancelled: Option<watch::Receiver<bool>>,
         finish: impl Fn(TextGenerationResult) -> Result<T, GenerationFailure>,
@@ -303,9 +322,24 @@ impl TextGenerationService {
             })
             .into());
         };
+        if let Some(feature) = feature {
+            let (profile, candidates) = config.generation_feature(feature).ok_or_else(|| {
+                GenerationError::Rejected(format!("No generation configuration for {feature}"))
+            })?;
+            request.profile = Some(profile.to_owned());
+            request.candidates = candidates
+                .into_iter()
+                .map(|candidate| {
+                    json!({
+                        "candidate": candidate.candidate,
+                        "reasoning_effort": candidate.reasoning_effort,
+                    })
+                })
+                .collect();
+        }
         let (cancel, signal) = watch::channel(false);
         let input = GenerationInput {
-            request,
+            request: &request,
             format,
             deadlines,
         };
@@ -404,8 +438,9 @@ impl TextGenerationService {
         check: impl Fn(&Map<String, Value>) -> Result<(), String>,
     ) -> Result<Map<String, Value>, GenerationError> {
         self.generate_with(
-            &request,
+            request,
             GenerationFormat::Json,
+            None,
             deadlines,
             cancelled,
             |result| {
@@ -436,9 +471,14 @@ impl TextGenerationService {
         request: TextGenerationRequest,
     ) -> Result<JsonGenerationOutcome, GenerationError> {
         match self
-            .generate_with(&request, GenerationFormat::Json, None, None, |result| {
-                parse_json_outcome(&result.text)
-            })
+            .generate_with(
+                request,
+                GenerationFormat::Json,
+                None,
+                None,
+                None,
+                |result| parse_json_outcome(&result.text),
+            )
             .await
         {
             Ok(outcome) => Ok(outcome),

@@ -81,6 +81,7 @@ async def test_native_start_binds_through_publisher_and_serves_no_listener(
 ) -> None:
     serve = AsyncMock()
     monkeypatch.setattr("gobby.servers.websocket.server.serve", serve)
+    monkeypatch.setattr(server, "lease_registry", None)
 
     await server.start()
 
@@ -90,17 +91,25 @@ async def test_native_start_binds_through_publisher_and_serves_no_listener(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("python_owns_leases", [False, True])
 async def test_native_start_raises_on_bind_failure(
     server: WebSocketServer,
     publisher: MagicMock,
     shutdown_lifecycle_publication: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    python_owns_leases: bool,
 ) -> None:
+    if not python_owns_leases:
+        monkeypatch.setattr(server, "lease_registry", None)
     publisher.bind.side_effect = RuntimeError("bind refused")
 
     with pytest.raises(RuntimeError, match="bind refused"):
         await server.start()
 
-    shutdown_lifecycle_publication.assert_awaited_once()
+    if python_owns_leases:
+        shutdown_lifecycle_publication.assert_awaited_once()
+    else:
+        shutdown_lifecycle_publication.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -112,6 +121,7 @@ async def test_native_stop_stops_the_publisher(
     cleanup_voice = AsyncMock()
     monkeypatch.setattr(server, "_cleanup_terminals", cleanup_terminals)
     monkeypatch.setattr(server, "cleanup_voice", cleanup_voice)
+    monkeypatch.setattr(server, "lease_registry", None)
     publisher.stop.side_effect = lambda: order.append("publisher")
     await server.start()
 
@@ -123,3 +133,34 @@ async def test_native_stop_stops_the_publisher(
     cleanup_voice.assert_awaited_once()
     publisher.stop.assert_awaited_once()
     assert server._server is None
+
+
+@pytest.mark.asyncio
+async def test_proxy_start_and_stop_manage_python_lease_publication(
+    server: WebSocketServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gobby.terminals.leases import LifecyclePublicationError, TerminalLeaseRegistry
+
+    registry = TerminalLeaseRegistry()
+    await registry.shutdown_lifecycle_publication()
+    server.lease_registry = registry
+    monkeypatch.setattr(server, "cleanup_voice", AsyncMock())
+    server.native_publisher = None
+    published: list[dict[str, object]] = []
+
+    async def publish(event: dict[str, object]) -> None:
+        published.append(event)
+
+    await server.start()
+    try:
+        assert server._server is not None and server._server.sockets
+        event = await registry.publish_lifecycle({"name": "proxy-listening"}, publish)
+        assert published == [event]
+        assert event["name"] == "proxy-listening"
+    finally:
+        await server.stop()
+
+    assert server._server is None
+    with pytest.raises(LifecyclePublicationError):
+        await registry.publish_lifecycle({"name": "proxy-stopped"}, publish)

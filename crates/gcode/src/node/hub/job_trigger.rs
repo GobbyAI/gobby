@@ -176,10 +176,8 @@ fn drain_queue(ctx: &Context) -> anyhow::Result<()> {
                     Ok(filter) => whole_tree.push((entry, filter, full)),
                     // Never run without its filter: that would index what nobody queued.
                     Err(_) => {
-                        log::warn!(
-                            "Code index edit batch at {}: dropped a queued run whose path is \
-                             outside the root",
-                            log_root(root)
+                        tracing::warn!(
+                            "Code index edit batch: dropped a queued run whose path is outside the root"
                         );
                         ctx.admit_index_effect()?;
                         index_pending::settle(&entry)?;
@@ -245,17 +243,11 @@ fn run(
             .iter()
             .any(|part| matches!(part, IndexDegradation::ProjectionCleanupFailed { .. }))
     {
-        log::warn!("{}", cleanup_warning(&ctx.project_root));
+        tracing::warn!(
+            "Code index edit batch: graph cleanup failed; deleted files stay in the graph"
+        );
     }
     Ok(())
-}
-
-/// Fixed text: the store's own error could quote its address or credentials.
-fn cleanup_warning(root: &Path) -> String {
-    format!(
-        "Code index edit batch at {}: graph cleanup failed; deleted files stay in the graph",
-        log_root(root)
-    )
 }
 
 /// The first line of `text`, cut to what a warning may quote. Redact `text` first: half a

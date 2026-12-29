@@ -4,6 +4,7 @@
 //! - `launches` gains a line at every start;
 //! - `fail_launches`, when present, holds N: a start whose launch count is at most N exits 1
 //!   before serving, so a connect fails;
+//! - `tools.json`, when present, is the array `tools/list` answers instead of the list below;
 //! - `calls` gains the tool name on every `tools/call`, at receipt;
 //! - `cancelled` gains a line when a `sleep` call receives `notifications/cancelled`;
 //! - `pids` gains the server's pid and its grandchild's when `spawn_grandchild` runs.
@@ -278,6 +279,15 @@ impl ServerHandler for Fixture {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let replaced = self
+            .dir
+            .as_deref()
+            .and_then(|dir| fs::read_to_string(dir.join("tools.json")).ok());
+        if let Some(text) = replaced {
+            return serde_json::from_str::<Value>(&text)
+                .and_then(|tools| serde_json::from_value(json!({ "tools": tools })))
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None));
+        }
         let tools = json!({
             "tools": [
                 tool("echo", "Answers its `text` argument."),

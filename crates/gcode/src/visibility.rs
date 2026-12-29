@@ -80,8 +80,8 @@ pub(super) fn local_machine_uuid() -> anyhow::Result<Uuid> {
 pub(crate) fn local_machine_uuid_or_invisible() -> Option<Uuid> {
     match local_machine_uuid() {
         Ok(machine_id) => Some(machine_id),
-        Err(error) => {
-            log::warn!("local machine identity is unavailable; results are invisible: {error:#}");
+        Err(_) => {
+            tracing::warn!("local machine identity is unavailable; results are invisible");
             None
         }
     }

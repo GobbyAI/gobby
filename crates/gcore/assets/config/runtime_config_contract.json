@@ -5612,6 +5612,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 30,
+      "description": "Seconds between native terminal session liveness checks",
+      "key": "session_lifecycle.liveness_poll_interval_seconds",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 24,
       "description": "Hours after which inactive sessions are marked expired",
       "key": "session_lifecycle.stale_session_timeout_hours",

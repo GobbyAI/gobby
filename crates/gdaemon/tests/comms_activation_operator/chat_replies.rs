@@ -294,6 +294,91 @@ async fn a_reply_goes_out_once_at_the_done_frame() {
     }
 }
 
+const NATIVE_REPLY_CHANNELS: [&str; 5] = ["slack", "discord", "teams", "email", "sms"];
+
+#[tokio::test]
+async fn native_channel_turns_deliver_one_reply_or_a_safe_partial_failure() {
+    let interrupt = json!({"type": "chat_stream", "done": true, "interrupted": true});
+    let approval = json!({"type": "tool_status", "status": "pending_approval"});
+    let cases = [
+        (vec![chunk("Finished."), done()], Some("Finished."), false),
+        (
+            vec![chunk("Partial."), error(), done()],
+            Some("Partial."),
+            true,
+        ),
+        (vec![error(), done()], None, true),
+        (
+            vec![chunk("Partial."), interrupt.clone(), error()],
+            None,
+            false,
+        ),
+        (vec![approval, interrupt, error()], None, false),
+    ];
+
+    for kind in NATIVE_REPLY_CHANNELS {
+        for (frames, text, failed) in &cases {
+            let comms = Arc::new(Comms::default());
+            let mut context = context(Place::Private, "hi");
+            context.channel.channel_type = kind.into();
+            let transport = ChatReplyTransport::new(comms.clone(), context);
+            for frame in frames {
+                assert_eq!(
+                    transport.send(WsFrame::Text(frame.to_string())).await,
+                    Ok(())
+                );
+            }
+
+            let sent = comms.sent();
+            if text.is_none() && !*failed {
+                assert!(sent.is_empty(), "{kind} interrupted reply: {sent:?}");
+                continue;
+            }
+            assert_eq!(sent.len(), 1, "{kind}: {frames:?}");
+            assert_eq!(
+                sent[0]["metadata"]["platform_destination"], PRIVATE,
+                "{kind}"
+            );
+            let actual = sent[0]["content"].as_str().unwrap();
+            if *failed {
+                assert!(actual.contains(GROUP_ERROR), "{kind}: {actual}");
+                assert!(!actual.contains(RAW_ERROR), "{kind}: {actual}");
+                if let Some(partial) = text {
+                    assert_eq!(actual.matches(*partial).count(), 1, "{kind}: {actual}");
+                }
+            } else {
+                assert_eq!(Some(actual), *text, "{kind}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn email_reply_threads_the_first_message_and_keeps_existing_threads() {
+    let root = "root@example.test";
+    for (message_id, incoming_thread) in [
+        (root, None),
+        ("later@example.test", Some("<root@example.test>")),
+    ] {
+        let comms = Arc::new(Comms::default());
+        let mut context = context(Place::Private, "hi");
+        context.channel.channel_type = "email".into();
+        context.conversation_id = "sender@example.test".into();
+        context.message.platform_message_id = Some(message_id.into());
+        context.message.platform_thread_id = incoming_thread.map(str::to_owned);
+        let transport = ChatReplyTransport::new(comms.clone(), context);
+        for frame in [chunk("Reply."), done()] {
+            assert_eq!(
+                transport.send(WsFrame::Text(frame.to_string())).await,
+                Ok(())
+            );
+        }
+        let sent = comms.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["metadata"]["thread_id"], "<root@example.test>");
+    }
+}
+
 #[tokio::test]
 async fn text_before_a_tool_call_is_not_part_of_the_reply() {
     let comms = Arc::new(Comms::default());

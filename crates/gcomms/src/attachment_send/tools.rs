@@ -17,17 +17,21 @@
 //! `send_operator_attachment` passes the operator gate ([`super::operator`]), then sends as
 //! `send_attachment` does with `metadata = {"platform_destination": <chat id>, "thread_id":
 //! null}` and no explicit session. The gate's refusals carry no `error_type`; the inner send's
-//! answers pass through unchanged. A daemon-run caller is refused before any lookup.
+//! answers pass through unchanged. Daemon-run operator delivery uses the report owner.
 
 use std::sync::Arc;
 
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::operator::{DAEMON_RUN_REFUSED, OperatorDirectory, operator_destination};
+use super::operator::{
+    DAEMON_RUN_REFUSED, OperatorDirectory, operator_destination,
+    require_daemon_non_operator_channel,
+};
 use super::paths::path_text;
 use super::roots::{AttachmentScope, admit_attachment_path, open_admitted};
 use super::{
@@ -68,14 +72,23 @@ struct SendAttachmentArgs {
 /// `send_operator_attachment`'s parameters, as Python's signature declares them: no session,
 /// no metadata and no destination.
 #[derive(Deserialize, JsonSchema)]
-struct SendOperatorAttachmentArgs {
-    channel: String,
-    file_path: String,
+pub struct SendOperatorAttachmentArgs {
+    pub channel: String,
+    pub file_path: String,
     #[serde(default)]
     #[schemars(default)]
-    caption: String,
-    filename: Option<String>,
-    content_type: Option<String>,
+    pub caption: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+}
+
+/// The daemon's report owner captures and acknowledges operator reports around the native send.
+pub trait OperatorReportDelivery: Send + Sync {
+    fn deliver<'a>(
+        &'a self,
+        context: &'a ToolContext,
+        args: SendOperatorAttachmentArgs,
+    ) -> BoxFut<'a, Value>;
 }
 
 /// What both tools share.
@@ -89,6 +102,7 @@ struct Shared {
 /// The two attachment tools over one send seam and one operator directory.
 pub struct SendAttachmentTools {
     shared: Arc<Shared>,
+    reports: Option<Arc<dyn OperatorReportDelivery>>,
 }
 
 impl SendAttachmentTools {
@@ -107,7 +121,14 @@ impl SendAttachmentTools {
                 directory,
                 machine_id,
             }),
+            reports: None,
         }
+    }
+
+    /// Bind the daemon's report owner when composing the native communications tools.
+    pub fn with_reports(mut self, reports: Arc<dyn OperatorReportDelivery>) -> Self {
+        self.reports = Some(reports);
+        self
     }
 }
 
@@ -123,13 +144,17 @@ impl ToolFamily for SendAttachmentTools {
             },
         );
         let operator_shared = Arc::clone(&self.shared);
+        let report_delivery = self.reports.clone();
         let operator = ToolDefinition::new(
             SEND_OPERATOR_ATTACHMENT_TOOL,
             SEND_OPERATOR_ATTACHMENT_DESCRIPTION,
             move |context: ToolContext, args: SendOperatorAttachmentArgs| {
                 let shared = Arc::clone(&operator_shared);
+                let reports = report_delivery.clone();
                 async move {
-                    Ok::<Value, ToolError>(send_operator_attachment(&shared, &context, args).await)
+                    Ok::<Value, ToolError>(
+                        send_operator_attachment(&shared, reports.as_deref(), &context, args).await,
+                    )
                 }
             },
         );
@@ -152,6 +177,18 @@ async fn send_attachment(
         content_type,
         metadata,
     } = args;
+    let daemon = matches!(context.caller, Some(ToolCaller::DaemonOwned { .. }));
+    if daemon
+        && let Err(refusal) = require_daemon_non_operator_channel(
+            &shared.pool,
+            shared.directory.as_ref(),
+            context,
+            &channel,
+        )
+        .await
+    {
+        return failure(refusal);
+    }
     let scope = AttachmentScope {
         machine_id: &shared.machine_id,
         project_id: context.project_id.as_deref(),
@@ -198,15 +235,33 @@ async fn send_attachment(
         session_id,
         metadata,
     };
+    if daemon
+        && let Err(refusal) = require_daemon_non_operator_channel(
+            &shared.pool,
+            shared.directory.as_ref(),
+            context,
+            &request.channel_name,
+        )
+        .await
+    {
+        return failure(refusal);
+    }
     send_answer(shared.send.send_attachment(&request).await)
 }
 
 /// Python's `send_operator_attachment`.
 async fn send_operator_attachment(
     shared: &Shared,
+    reports: Option<&dyn OperatorReportDelivery>,
     context: &ToolContext,
     args: SendOperatorAttachmentArgs,
 ) -> Value {
+    if matches!(context.caller, Some(ToolCaller::DaemonOwned { .. })) {
+        return match reports {
+            Some(reports) => reports.deliver(context, args).await,
+            None => failure(DAEMON_RUN_REFUSED),
+        };
+    }
     let SendOperatorAttachmentArgs {
         channel,
         file_path,
@@ -214,9 +269,6 @@ async fn send_operator_attachment(
         filename,
         content_type,
     } = args;
-    if matches!(context.caller, Some(ToolCaller::DaemonOwned { .. })) {
-        return failure(DAEMON_RUN_REFUSED);
-    }
     let caller = context.session_id.as_deref();
     let chat_id = match operator_destination(shared.directory.as_ref(), caller, &channel).await {
         Ok(chat_id) => chat_id,

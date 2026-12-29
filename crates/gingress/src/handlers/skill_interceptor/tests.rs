@@ -391,7 +391,7 @@ async fn handler_faults_propagate_and_use_only_admitted_coordinates() {
         call("gobby", "help", Some(CATALOG), Some(&source))
             .await
             .unwrap_err(),
-        SkillInterceptionError::Handler(handler_fault())
+        SkillInterceptionError::Unreadable(handler_fault())
     );
     assert_eq!(
         *source.reads.lock().unwrap(),

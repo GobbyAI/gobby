@@ -546,7 +546,7 @@ async fn missing_door_inputs_refuse_native_worker_startup() -> Result<()> {
                 startup: None,
                 extensions: parts.extensions.clone(),
             });
-            install_with_processor(&ctx, parts, requested).await;
+            install_with_processor(&ctx, parts, requested, false).await;
             let ctx = FamilyContext::new(fixture.parts);
             assert!(bind(&ctx).is_none());
             assert!(!fixture.processor.is_running());

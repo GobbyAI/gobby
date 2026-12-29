@@ -18,10 +18,13 @@ pub mod prompt;
 
 pub use catalog::load_catalog;
 
-/// The hook either falls back on source unavailability or propagates a handler fault.
+/// The hook falls back when no source or catalog is configured, and propagates a handler fault.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SkillInterceptionError {
     Unavailable,
+    /// The installed skills or the session's exclusions could not be read, so nothing says
+    /// whether the call may run.
+    Unreadable(HandlerError),
     Handler(HandlerError),
 }
 
@@ -29,7 +32,7 @@ impl fmt::Display for SkillInterceptionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => formatter.write_str("Skill resolution unavailable"),
-            Self::Handler(error) => error.fmt(formatter),
+            Self::Unreadable(error) | Self::Handler(error) => error.fmt(formatter),
         }
     }
 }
@@ -38,7 +41,7 @@ impl std::error::Error for SkillInterceptionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unavailable => None,
-            Self::Handler(error) => Some(error),
+            Self::Unreadable(error) | Self::Handler(error) => Some(error),
         }
     }
 }
@@ -306,7 +309,7 @@ async fn help_menu(
         let exclusions: HashSet<_> = source
             .exclusions(session, project)
             .await
-            .map_err(SkillInterceptionError::Handler)?
+            .map_err(SkillInterceptionError::Unreadable)?
             .into_iter()
             .collect();
         installed.retain(|skill| !exclusions.contains(&skill.name));
@@ -455,6 +458,11 @@ fn router_fault(error: SkillInterceptionError) -> SkillInterceptionError {
     match error {
         SkillInterceptionError::Unavailable => {
             handler_fault("Could not read installed skill menu metadata")
+        }
+        SkillInterceptionError::Unreadable(_) => {
+            SkillInterceptionError::Unreadable(HandlerError::Handler {
+                message: "Could not read installed skill menu metadata".into(),
+            })
         }
         other => other,
     }

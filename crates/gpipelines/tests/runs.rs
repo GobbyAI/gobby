@@ -4,6 +4,9 @@
 
 mod executor_support;
 
+#[path = "runs/recovery.rs"]
+mod recovery;
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::pin;
@@ -33,8 +36,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use executor_support::{
-    CALLER, Delivery, Fixture, Gate, LIVE_CHILD, Loader, Log, MACHINE, ORIGIN, PROJECT, Runner,
-    Sessions, exit, object, pipeline,
+    CALLER, Delivery, Fixture, LIVE_CHILD, Loader, Log, MACHINE, ORIGIN, PROJECT, Runner, Sessions,
+    USER, exit, object, pipeline,
 };
 
 const NAME: &str = "synthetic-alpha";
@@ -188,18 +191,38 @@ fn rig_with(
     tools: Arc<Tools>,
     host: Host,
 ) -> Rig {
+    rig_with_events(fx, definitions, runner, tools, host, None)
+}
+
+fn rig_with_events(
+    fx: &Fixture,
+    definitions: &[Value],
+    runner: Arc<Runner>,
+    tools: Arc<Tools>,
+    host: Host,
+    events: Option<Arc<executor_support::Events>>,
+) -> Rig {
     let loader = Loader::with(definitions);
-    let sessions = Sessions::with_live_child();
+    let sessions = Arc::new(Sessions {
+        found: Some(LIVE_CHILD),
+        active: Some(LIVE_CHILD),
+        ..Sessions::default()
+    });
     let log = Arc::new(Log::default());
     let delivery = Arc::new(Delivery { log: log.clone() });
     let host = Arc::new(host);
     let executor = fx
-        .executor(runner, Gate::open())
+        .executor(runner, Arc::new(fx.manager()))
         .with_loader(loader.clone())
         .with_sessions(sessions.clone())
         .with_delivery(delivery.clone())
         .with_tool_host(tools);
+    let executor = match events {
+        Some(events) => executor.with_events(events),
+        None => executor,
+    };
     let ports = RunPorts {
+        machine_id: MACHINE,
         executor,
         loader,
         sessions: sessions.clone(),
@@ -386,7 +409,12 @@ fn a_failed_run_resumes_from_its_failed_step_whatever_its_tags() {
 
         let runner = Runner::new();
         let second = rig(&fx, definition, runner.clone(), Arc::default());
-        let reply = fx.run(second.control.resume(resume(id))).expect("resume");
+        let reply = fx
+            .run(second.control.resume(ResumeRequest {
+                session_id: Some(ORIGIN),
+                ..resume(id)
+            }))
+            .expect("resume");
         assert_eq!(
             reply,
             json!({
@@ -401,6 +429,15 @@ fn a_failed_run_resumes_from_its_failed_step_whatever_its_tags() {
         );
         assert_eq!(finish(&fx, &second, id), ExecutionStatus::Completed);
         assert_eq!(runner.commands(), vec!["tool retry", "tool after"]);
+        let registered = second.sessions.registered();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].external_id, format!("pipeline-{id}"));
+        assert_eq!(registered[0].parent_session_id, CALLER);
+        let execution = fx
+            .run(fx.store().get_execution(id))
+            .expect("read resumed run")
+            .expect("resumed run");
+        assert_eq!(execution.session_id, Some(LIVE_CHILD.id));
         assert_eq!(subscribers(&fx, id), vec![CALLER, ORIGIN]);
     }
 }
@@ -483,11 +520,20 @@ fn failed_at(fx: &Fixture, definition: &Value, step: &str, status: StepStatus) -
         }))
         .expect("seed");
     fx.seed_step(row.id, step, status, Some("{}"), None);
+    seed_launch_scope(fx, row.id);
     fx.sql(&format!(
         "UPDATE pipeline_executions SET status = 'failed' WHERE id = '{}'",
         row.id
     ));
     row.id
+}
+
+fn seed_launch_scope(fx: &Fixture, id: Uuid) {
+    fx.sql(&format!(
+        "UPDATE pipeline_executions SET launch_scope = jsonb_build_object(\
+         'project_id', '{PROJECT}'::uuid, 'machine_id', '{MACHINE}'::uuid, \
+         'session_id', NULL, 'kind', 'no_request') WHERE id = '{id}'"
+    ));
 }
 
 /// Another project's failed run reads as missing, before anything is claimed.
@@ -546,7 +592,7 @@ fn every_tool_call_carries_the_launcher_nested_runs_included() {
     );
     let child = steps("synthetic-child", json!([tool_step("inner", "plain")]));
     let rig = rig_with(&fx, &[parent, child], Runner::new(), tools.clone(), local());
-    let launcher = LauncherScope::bound(Some("synthetic-user".to_owned()));
+    let launcher = LauncherScope::bound(Some(USER.to_string()));
     let mut request = launch();
     request.launcher = launcher.clone();
     let id = id_of(&fx.run(rig.control.run(request)).expect("run"));
@@ -587,7 +633,7 @@ fn foreground_http(fx: &Fixture) -> (Rig, Uuid, Arc<AtomicUsize>, JoinHandle<Sta
     let request = Request::post("/api/pipelines/run")
         .header("content-type", "application/json")
         .extension(Admission::Admitted(Caller::Browser {
-            user_id: "operator".into(),
+            user_id: USER.to_string(),
         }))
         .body(Body::from(
             json!({"name": NAME, "project_id": PROJECT}).to_string(),
@@ -908,6 +954,7 @@ fn a_cancel_stops_a_run_that_an_approval_continued() {
     step["approval"] = json!({"required": true});
     let definition = steps(NAME, json!([step]));
     let id = fx.seed_run(PROJECT, NAME, Some(&definition), &json!({}));
+    seed_launch_scope(&fx, id);
     fx.wait_at(id, "hold", "synthetic-token");
     let rig = rig(&fx, definition, Runner::new(), tools.clone());
     let control = rig.control.clone();
@@ -1230,23 +1277,34 @@ fn a_run_from_an_earlier_lease_stops_at_its_next_write() {
     }
 }
 
-/// An approved run goes on under its approver, as Python's does.
+/// Approval continues under the scope that launched the run.
 #[test]
-fn an_approved_run_carries_the_approvers_scope() {
+fn an_approved_run_keeps_the_original_scope() {
     let Some(fx) = Fixture::new() else { return };
     let mut step = tool_step("gated", "plain");
     step["approval"] = json!({"required": true});
     let definition = steps(NAME, json!([step]));
-    let id = fx.seed_run(PROJECT, NAME, Some(&definition), &json!({}));
-    fx.wait_at(id, "gated", "synthetic-token");
     let tools = Arc::new(Tools::default());
-    let executor = fx
-        .executor(Runner::new(), Gate::open())
-        .with_tool_host(tools.clone());
-    let approver = LauncherScope::bound(Some("synthetic-approver".to_owned()));
-    fx.run(executor.approve("synthetic-token", None, approver.clone()))
-        .expect("approve");
-    assert_eq!(*tools.launchers.lock().unwrap(), vec![(id, approver)]);
+    let rig = rig(&fx, definition, Runner::new(), tools.clone());
+    let original = LauncherScope::bound(Some(USER.to_string()));
+    let paused = fx
+        .run(rig.control.run_foreground(RunRequest {
+            launcher: original.clone(),
+            ..launch()
+        }))
+        .expect("launch");
+    let Err(gobby_pipelines::executor::ExecError::ApprovalRequired(approval)) = paused else {
+        panic!("expected approval, got {paused:?}");
+    };
+    fx.run(
+        rig.control
+            .approve(&approval.token, None, LauncherScope::unbound()),
+    )
+    .expect("approve");
+    assert_eq!(
+        *tools.launchers.lock().unwrap(),
+        vec![(approval.execution_id, original)]
+    );
 }
 
 #[test]

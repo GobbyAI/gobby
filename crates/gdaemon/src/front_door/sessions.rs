@@ -300,8 +300,14 @@ pub fn hub_tools(pool: &Arc<Pool>) -> HubSessions {
 }
 
 /// Checkout reads over the serve pool.
-struct PoolCheckoutRead {
+pub(crate) struct PoolCheckoutRead {
     pool: Arc<Pool>,
+}
+
+impl PoolCheckoutRead {
+    pub(crate) fn new(pool: Arc<Pool>) -> Self {
+        Self { pool }
+    }
 }
 
 impl CheckoutRead for PoolCheckoutRead {

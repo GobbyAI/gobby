@@ -1328,7 +1328,13 @@ mod worker_creation {
         state.admission = Some(admission);
         let mut extensions = gobby_core::family::Extensions::new();
         extensions.insert(gobby_ingress::Door::default());
-        let (config_publisher, config) = config_channel(ConfigEpoch {
+        // The hold's write ends after two seconds. The decision before it is no subject of these
+        // tests, so the door gives it the default time.
+        let door_config = config_channel(ConfigEpoch {
+            revision: 1,
+            active_values: Arc::default(),
+        });
+        let hold_config = config_channel(ConfigEpoch {
             revision: 1,
             active_values: Arc::new(serde_json::Map::from_iter([(
                 "hooks.adapter_timeout".to_owned(),
@@ -1339,7 +1345,7 @@ mod worker_creation {
         let mut lanes = fixture_lane_handles(Arc::clone(&pool), publisher.clone());
         lanes.hub = Uuid::parse_str(MACHINE)?;
         lanes.home = home.to_owned();
-        lanes.config = config.clone();
+        lanes.config = hold_config.1.clone();
         lanes.hold_open_interactions = Some(interactions);
         extensions.insert(RulePass {
             driver: Arc::new(Allow),
@@ -1347,27 +1353,27 @@ mod worker_creation {
             activation: Arc::new(UnboundActivation),
         });
         extensions.insert(lanes);
-        let build_context = |extensions| {
+        let build_context = |(config_publisher, config), extensions| {
             FamilyContext::new(ContextParts {
                 publisher: publisher.clone(),
                 backend: None,
                 lease: None,
                 budget: None,
                 serve_pool: Some(Arc::clone(&pool)),
-                config: config.clone(),
+                config,
                 home: home.to_owned(),
                 degraded: DegradedServices::default(),
-                config_publisher: config_publisher.clone(),
+                config_publisher,
                 startup: None,
                 extensions,
             })
         };
-        let execution = HookExecution::new(build_context(extensions.clone()));
+        let execution = HookExecution::new(build_context(hold_config, extensions.clone()));
         extensions.insert(AdapterExecutionPort(Arc::new(HeldAdapter {
             execution,
             barrier: hold,
         })));
-        state.context = Arc::new(build_context(extensions));
+        state.context = Arc::new(build_context(door_config, extensions));
         let routes = BTreeMap::from([("hooks".to_owned(), RouteBackend::Native)]);
         let table = RouteTable::new(&selectable(None, home), &routes, &state);
         Ok(FrontDoor::new(state, table))
@@ -1402,12 +1408,14 @@ mod worker_creation {
                 })
                 .to_string(),
             ))?;
+        let sent = tokio::time::Instant::now();
         let response = door.handle(request, "127.0.0.1:4100".parse()?, false).await;
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
         assert!(
             status.is_success(),
-            "hook response {status}: {}",
+            "hook response {status} after {:?}: {}",
+            sent.elapsed(),
             String::from_utf8_lossy(&bytes)
         );
         Ok(serde_json::from_slice(&bytes)?)

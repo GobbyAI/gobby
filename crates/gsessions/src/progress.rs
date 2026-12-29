@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
-use gobby_core::domain_error::DomainError;
-use gobby_core::postgres_pool::{Pool, TransactionError};
+use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use serde::Deserialize;
 use serde::de::value::{Error as DecodeError, StrDeserializer};
 use serde_json::{Value, json};
@@ -139,7 +139,10 @@ impl ProgressEvent {
 ///
 /// The check and the insert are one transaction under the session's streak lock, which serializes
 /// the daemon's writers of that session and of no other; a second concurrent writer on the hub
-/// would void the once-only guarantee. A failed or cancelled write leaves the streak alone.
+/// would void the once-only guarantee. A failed or cancelled write leaves the streak alone. A
+/// limit in force ([`Pool::limited_turn`]) covers the wait for the streak lock and the
+/// transaction together. A row that PostgreSQL refuses for good is
+/// [`DomainErrorClass::Validation`].
 pub async fn record_event(
     pool: &Pool,
     session_id: Uuid,
@@ -147,7 +150,14 @@ pub async fn record_event(
     mut event: ProgressEvent,
 ) -> Result<ProgressEvent, DomainError> {
     let streak_use = StreakUse::of(session_id);
-    let mut waits = streak_use.streak.lock().await;
+    let turn = pool.limited_turn().map_err(DomainError::internal)?;
+    let limit = turn.deadline();
+    let mut waits = match limit {
+        Some(limit) => tokio::time::timeout_at(limit, streak_use.streak.lock())
+            .await
+            .map_err(DomainError::internal)?,
+        None => streak_use.streak.lock().await,
+    };
     let call_id = call_id.filter(|id| !id.is_empty());
     if let Some(id) = call_id {
         event.details["call_id"] = json!(id);
@@ -166,44 +176,46 @@ pub async fn record_event(
     // The stored details carry the id JSON-encoded; LIKE only prefilters, the parse decides.
     let pattern = call_id.map(|id| format!("%{}%", like_escape(&json!(id).to_string())));
 
-    let (row, inserted) = pool
-        .transaction(None, async |txn| {
-            if let (Some(id), Some(pattern)) = (call_id, &pattern) {
-                // PostgreSQL text cannot carry NUL. Such stored IDs use the
-                // exceptional bucket and still get the exact JSON comparison.
-                let text_id = (!id.contains('\0')).then_some(id);
-                let candidates = txn
-                    .query(
-                        FIND_CALL,
-                        &[&session_id, &event.kind.as_str(), pattern, &text_id],
-                    )
-                    .await?;
-                if let Some(row) = candidates
-                    .into_iter()
-                    .find(|row| stored_call_id(row).as_deref() == Some(id))
-                {
-                    return Ok((row, false));
-                }
-            }
-            let row = txn
-                .query_one(
-                    "INSERT INTO loop_progress
-                     (session_id, progress_type, tool_name, details, recorded_at, is_high_value)
-                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING recorded_at",
-                    &[
-                        &session_id,
-                        &event.kind.as_str(),
-                        &event.tool_name,
-                        &details,
-                        &event.recorded_at,
-                        &event.kind.is_high_value(),
-                    ],
+    let write = async |txn: &Transaction<'_>| {
+        if let (Some(id), Some(pattern)) = (call_id, &pattern) {
+            // PostgreSQL text cannot carry NUL. Such stored IDs use the
+            // exceptional bucket and still get the exact JSON comparison.
+            let text_id = (!id.contains('\0')).then_some(id);
+            let candidates = txn
+                .query(
+                    FIND_CALL,
+                    &[&session_id, &event.kind.as_str(), pattern, &text_id],
                 )
                 .await?;
-            Ok::<_, TransactionError>((row, true))
-        })
-        .await
-        .map_err(DomainError::internal)?;
+            if let Some(row) = candidates
+                .into_iter()
+                .find(|row| stored_call_id(row).as_deref() == Some(id))
+            {
+                return Ok((row, false));
+            }
+        }
+        let row = txn
+            .query_one(
+                "INSERT INTO loop_progress
+                 (session_id, progress_type, tool_name, details, recorded_at, is_high_value)
+                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING recorded_at",
+                &[
+                    &session_id,
+                    &event.kind.as_str(),
+                    &event.tool_name,
+                    &details,
+                    &event.recorded_at,
+                    &event.kind.is_high_value(),
+                ],
+            )
+            .await?;
+        Ok::<_, TransactionError>((row, true))
+    };
+    let (row, inserted) = match limit {
+        Some(limit) => turn.scope(pool.transaction_until(limit, None, write)).await,
+        None => pool.transaction(None, write).await,
+    }
+    .map_err(unrecorded)?;
     event.recorded_at = row.try_get("recorded_at").map_err(DomainError::internal)?;
     if !inserted {
         return Ok(event);
@@ -216,6 +228,18 @@ pub async fn record_event(
         Some(_) => {}
     }
     Ok(event)
+}
+
+/// PostgreSQL's data (22) and integrity (23) errors refuse the row itself, for example because its
+/// session is gone, so the same write can never be stored: [`DomainErrorClass::Validation`].
+fn unrecorded(error: TransactionError) -> DomainError {
+    let refused = matches!(&error, TransactionError::Server(error)
+        if error.code().is_some_and(|code| matches!(code.code().get(..2), Some("22" | "23"))));
+    if refused {
+        DomainError::new(DomainErrorClass::Validation, "the progress row was refused")
+    } else {
+        DomainError::internal(error)
+    }
 }
 
 /// Escape `\`, `%` and `_` for a LIKE pattern with `ESCAPE '\'`.

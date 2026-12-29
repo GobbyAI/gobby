@@ -496,9 +496,9 @@ impl<F: FnOnce(&Path, bool) -> io::Result<()>> Drop for FinishAfterSwap<'_, F> {
         // The requested renames completed. Refresh the runtime stamp even when a
         // member callback unwinds, before the promotion record releases the lock.
         if let Some(action) = self.action.take()
-            && let Err(error) = action(self.bin_dir, false)
+            && action(self.bin_dir, false).is_err()
         {
-            log::warn!("could not finish workspace stamps during unwind: {error}");
+            tracing::warn!("could not finish workspace stamps during unwind");
         }
     }
 }
@@ -538,7 +538,7 @@ fn replace_binary(
     let installed = fs::hard_link(staged, &link).and_then(|()| {
         rename(&link, &bin_dir.join(&name)).inspect_err(|_| {
             if let Err(error) = fs::remove_file(&link) {
-                log::warn!("could not remove install link {}: {error}", link.display());
+                tracing::warn!(error_kind = ?error.kind(), "could not remove install link");
             }
         })
     });
@@ -637,10 +637,8 @@ impl Drop for PromotionProgress<'_> {
     fn drop(&mut self) {
         // A settlement callback can unwind after an irreversible rename.
         // On normal return the report has already taken the recorded members.
-        if !self.promoted.is_empty()
-            && let Err(error) = self.record()
-        {
-            log::warn!("could not record binary promotion during unwind: {error}");
+        if !self.promoted.is_empty() && self.record().is_err() {
+            tracing::warn!("could not record binary promotion during unwind");
         }
     }
 }

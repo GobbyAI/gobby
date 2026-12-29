@@ -65,7 +65,7 @@ impl NativeRecoveryStep for RestartStep {
                 return Ok(StepOutput::Done);
             };
             if self.slot == RecoverySlot::AgentRunReconciliation {
-                let excluded = ids(&outcome.queued_run_ids);
+                let excluded = barrier_ids(&outcome.queued_run_ids)?;
                 self.host
                     .reconcile_restart_runs(None, &excluded)
                     .await
@@ -73,7 +73,7 @@ impl NativeRecoveryStep for RestartStep {
                         message: "Native agent run restart reconciliation failed".to_owned(),
                     })?;
             } else if outcome.session_recovery_safe {
-                let excluded = ids(&outcome.excluded_session_ids);
+                let excluded = barrier_ids(&outcome.excluded_session_ids)?;
                 self.host
                     .sweep_restart_sessions(input.restart_horizon_ms, &excluded)
                     .await
@@ -86,8 +86,15 @@ impl NativeRecoveryStep for RestartStep {
     }
 }
 
-fn ids(values: &[String]) -> Vec<Uuid> {
-    values.iter().filter_map(|id| id.parse().ok()).collect()
+/// Every ID protects a row from reconciliation, so one unreadable ID refuses the whole list.
+pub(crate) fn barrier_ids(values: &[String]) -> Result<Vec<Uuid>, HookError> {
+    values
+        .iter()
+        .map(|id| Uuid::parse_str(id))
+        .collect::<Result<_, _>>()
+        .map_err(|_| HookError::Ordinary {
+            message: "The hook barrier returned an unreadable ID".to_owned(),
+        })
 }
 
 impl NativeAttentionHost {

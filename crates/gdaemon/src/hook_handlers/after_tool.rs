@@ -26,13 +26,14 @@ pub trait AfterToolPorts: Sync {
         session_id: &str,
     ) -> impl Future<Output = Result<(), HandlerError>> + Send;
 
-    /// `_record_autonomous_tool_progress` (`_tool.py:475`); Python's helper logs its failures.
+    /// `_record_autonomous_tool_progress` (`_tool.py:475`). Python's helper logs its failures; here
+    /// one fails the hook after its later steps, so that a replay records the completion.
     fn record_tool_progress(
         &self,
         event: &HookEvent,
         session_id: &str,
         tool_name: &str,
-    ) -> impl Future<Output = ()> + Send;
+    ) -> impl Future<Output = Result<(), HandlerError>> + Send;
 
     /// `schedule_terminal_handoff_delivery`.
     fn schedule_handoff_delivery(
@@ -191,7 +192,7 @@ async fn settle(
             ports.track_tool_outcome(event, session_id).await,
         );
     }
-    ports
+    let recorded = ports
         .record_tool_progress(event, session_id, tool_name)
         .await;
     logged(
@@ -312,7 +313,7 @@ async fn settle(
         }
     }
     ports.complete_task_bindings(event, session_id).await?;
-    outcome.and(released)
+    outcome.and(released).and(recorded)
 }
 
 /// `tool_execution_id` (`events.py:193`): the wrapped verification id, else the request id.

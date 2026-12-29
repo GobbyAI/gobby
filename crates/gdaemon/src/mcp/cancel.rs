@@ -43,7 +43,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, MissedTickBehavior};
 
-use super::authority::{AuthorizedScope, DaemonOwnedAuthority, DispatchedPair, EffectAuthority};
+use super::authority::{AuthorizedScope, DispatchedPair, EffectAuthority};
 use super::compat_client::CompatError;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall};
@@ -54,6 +54,10 @@ use super::preflight::Served;
 use super::proxy_backend::{self, ProxyCall, RestAnswer, Surface};
 use super::resolve::routed;
 use super::routing::{Backend, BackendTable, Dispatch};
+
+mod calls;
+
+pub use calls::{EntryCall, InProcessCall, RestEntryCall};
 
 /// The request header naming a call's client-chosen id.
 pub const CALL_ID_HEADER: &str = "x-gobby-call-id";
@@ -387,22 +391,6 @@ pub trait Upstream: Send + Sync {
     ) -> BoxFut<'a, Value>;
 }
 
-/// One call presented to a [`CallEntry`].
-pub struct EntryCall<'a> {
-    /// The inbound request the call arrived on.
-    pub inbound: &'a Parts,
-    /// The caller's cancel namespace.
-    pub scope: Option<&'a Scope>,
-    /// The call's client-chosen id.
-    pub call_id: Option<&'a str>,
-    /// The caller session the call names.
-    pub session_ref: &'a str,
-    /// The project the call names.
-    pub project: Option<&'a str>,
-    /// The call.
-    pub call: CanonicalCall,
-}
-
 /// The call entry every backend is reached through.
 pub struct CallEntry {
     tools: Arc<NativeTools>,
@@ -425,6 +413,11 @@ impl CallEntry {
             upstream,
             metrics_pool: None,
         }
+    }
+
+    /// The tools this entry dispatches to.
+    pub(super) fn tools(&self) -> &NativeTools {
+        &self.tools
     }
 
     /// This call entry with each Native dispatch's metrics recorded in `pool`.
@@ -467,6 +460,7 @@ impl CallEntry {
                         cli_internal: false,
                         intent: None,
                         timeout: None,
+                        discovery: super::tool_discovery::selected(call.inbound),
                     },
                 )
                 .await
@@ -538,8 +532,16 @@ impl CallEntry {
             cli_internal: false,
             intent: None,
             bound,
+            discovery: None,
         };
         Some(self.native(context, leg, running).await)
+    }
+
+    pub(crate) fn pipeline_tool_route(&self, server: &str, tool: &str) -> (String, bool) {
+        let table = self.tools.table();
+        let server = routed(table, server, tool);
+        let native = matches!(table.resolved_dispatch(&server, tool), Dispatch::Native(_));
+        (server, native)
     }
 
     /// The result of `call`, made in process by daemon-owned execution.
@@ -600,6 +602,7 @@ impl CallEntry {
             cli_internal: false,
             intent: None,
             bound,
+            discovery: None,
         };
         self.native(context, leg, running).await
     }
@@ -648,6 +651,7 @@ impl CallEntry {
                         cli_internal,
                         intent: intent.map(str::to_owned),
                         timeout,
+                        discovery: super::tool_discovery::selected(inbound),
                     },
                 )
                 .await;
@@ -821,6 +825,7 @@ impl CallEntry {
                     cli_internal,
                     intent: intent.map(str::to_owned),
                     bound,
+                    discovery: super::tool_discovery::selected(inbound),
                 };
                 RestAnswer::plain(self.native(context, leg, running).await)
             }
@@ -908,8 +913,15 @@ impl CallEntry {
                 false,
             )
             .await;
-            let result = match invoked {
-                Invoked::Dispatched(result) => {
+            let result = match invoked.shown_on(leg.served, &leg.call) {
+                Invoked::Dispatched(mut result) | Invoked::Panicked(mut result) => {
+                    super::tool_discovery::enrich_failure(
+                        leg.discovery.as_deref(),
+                        tools.registry(),
+                        &finish,
+                        &mut result,
+                    )
+                    .await;
                     completion::finish_native(hook, finish, result, armed).await
                 }
                 Invoked::Refused(refusal) => refusal,
@@ -930,48 +942,6 @@ impl CallEntry {
     }
 }
 
-/// One call daemon-owned execution makes in process.
-pub struct InProcessCall<'a> {
-    /// The daemon-owned authority the call runs under.
-    pub authority: DaemonOwnedAuthority,
-    /// The step's session.
-    pub session_id: Option<&'a str>,
-    /// The step's project.
-    pub project_id: Option<&'a str>,
-    /// The call.
-    pub call: CanonicalCall,
-}
-
-/// One call a REST route presents to a [`CallEntry`].
-pub struct RestEntryCall<'a> {
-    /// The inbound request the call arrived on.
-    pub inbound: &'a Parts,
-    /// The caller's cancel namespace.
-    pub scope: Option<&'a Scope>,
-    /// The call's client-chosen id.
-    pub call_id: Option<&'a str>,
-    /// The call's context: its authority, and the scope when no pass runs on a Native call.
-    pub context: CallContext,
-    /// The route the call arrived on.
-    pub served: Served,
-    /// Whether the policy pass runs.
-    pub pass_runs: bool,
-    /// Whether a large result is offloaded.
-    pub offload: bool,
-    /// Whether the call is a CLI's internal call.
-    pub cli_internal: bool,
-    /// The intent the call names.
-    pub intent: Option<&'a str>,
-    /// The tool timeout a Proxy call is sent with, in seconds.
-    pub timeout: Option<f64>,
-    /// The route's request body.
-    pub body: &'a Value,
-    /// The call, under the server its route resolved.
-    pub call: CanonicalCall,
-    /// The server name the caller gave, which completion sees.
-    pub caller_server: String,
-}
-
 /// How a call entry dispatches one Native call.
 struct NativeLeg {
     served: Served,
@@ -983,6 +953,7 @@ struct NativeLeg {
     intent: Option<String>,
     /// The call's dispatch receipt, held until the handler's task completes.
     bound: Option<BoundDispatch>,
+    discovery: Option<Arc<gobby_core::family::FamilyContext>>,
 }
 
 #[cfg(test)]

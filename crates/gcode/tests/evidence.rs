@@ -385,16 +385,21 @@ fn database_contract() -> anyhow::Result<()> {
     let mut index = Command::new(env!("CARGO_BIN_EXE_gcode"));
     index
         .current_dir(&project)
-        .args(["--quiet", "--project"])
+        .arg("--project")
         .arg(&project)
-        .args(["index", "--full"]);
+        .args(["index", "--full"])
+        .env("RUST_LOG", "warn")
+        .env(
+            "GOBBY_INDEXING_RESPECT_GITIGNORE",
+            "invalid-log-fixture-boolean",
+        );
     attach_managed_grant(&mut index, &home, PROJECT_ID, &connections)?;
     let indexed = index.output()?;
-    assert!(
-        indexed.status.success(),
-        "index fixture: {}",
-        String::from_utf8_lossy(&indexed.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&indexed.stderr);
+    assert!(indexed.status.success(), "index fixture: {stderr}");
+    assert!(stderr.lines().any(|line| line
+        == r#"WARN: invalid boolean for config key "indexing.respect_gitignore"; using default true"#));
+    assert!(!stderr.contains("invalid-log-fixture-boolean"));
 
     let facts_before = fact_count(&mut conn)?;
     let indexed_hash_before = indexed_hash(&mut conn)?;

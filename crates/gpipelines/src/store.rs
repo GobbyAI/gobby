@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use crate::executor::{BoxFuture, PipelineLoader};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefinitionSource {
     Installed,
@@ -136,6 +138,30 @@ pub struct ListDefinitions<'a> {
 
 pub struct PipelineStore {
     pool: Arc<Pool>,
+}
+
+impl PipelineLoader for PipelineStore {
+    fn load_pipeline<'a>(
+        &'a self,
+        name: &'a str,
+        project: Uuid,
+    ) -> BoxFuture<'a, Result<Option<Value>, String>> {
+        Box::pin(async move {
+            let Some(row) = self
+                .get_by_name(name, Some(project), false)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            let mut definition = row.definition_json;
+            let object = definition
+                .as_object_mut()
+                .ok_or_else(|| "Stored pipeline definition is not an object".to_owned())?;
+            object.insert("enabled".to_owned(), Value::Bool(row.enabled));
+            Ok(Some(definition))
+        })
+    }
 }
 
 impl PipelineStore {

@@ -159,6 +159,14 @@ impl TeamsAdapter {
         let connection = self.connection()?;
         let segment = conversation_segment(&message.platform_destination)?;
         let root = connection.route(&message.platform_destination)?;
+        if let Some(origin) = message.metadata.get(TEAMS_REPLY_SERVICE_URL) {
+            let origin = origin.as_str().ok_or_else(|| {
+                AdapterError::Config("Teams reply has no originating route".into())
+            })?;
+            if service_root(origin)? != root {
+                return Err(AdapterError::Config("Teams reply route changed".into()));
+            }
+        }
         let activity = outgoing_activity(message)?;
         let local_root = self
             .loopback
@@ -319,6 +327,9 @@ fn valid_bearer(token: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
 }
+
+/// Internal outbound metadata binding a chat reply to its verified inbound route.
+pub const TEAMS_REPLY_SERVICE_URL: &str = "teams_reply_service_url";
 
 fn service_root(raw: &str) -> Result<Url, AdapterError> {
     let refuse = || AdapterError::Config("invalid Teams service URL".into());

@@ -44,6 +44,12 @@ use oauth::{EndpointPolicy, OAuth, resolve_secret};
 const SMTP_TIMEOUT: Duration = Duration::from_secs(15);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// A first reply uses the incoming RFC Message-ID as its thread.
+pub fn first_reply_thread(message_id: &str) -> Option<String> {
+    let id = inbound::valid_id(message_id)?;
+    (!id.starts_with("imap:")).then(|| format!("<{id}>"))
+}
+
 /// Email over SMTP and IMAP. Each operation establishes an authenticated session.
 pub struct EmailAdapter {
     config: watch::Receiver<ConfigEpoch>,

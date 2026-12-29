@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use gobby_core::family::websocket::{WsConnectionId, WsSender};
 use serde_json::{Map, Value};
+use tokio::sync::OwnedMutexGuard;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -25,12 +26,14 @@ mod host;
 mod input;
 mod inventory;
 mod lifecycle;
+mod owner;
 mod relay;
 mod sizing;
 
 pub use attach::require_machine_owned;
 pub use host::HostAttach;
 pub use lifecycle::TerminalWs;
+pub use owner::owner_write;
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -74,14 +77,20 @@ pub struct TerminalLease {
     effects: Arc<dyn TerminalEffects>,
     wire: Mutex<lifecycle::Stamp>,
     connections: Mutex<HashMap<WsConnectionId, lifecycle::Connection>>,
-    lifecycle: JoinHandle<()>,
+    lifecycle: Option<JoinHandle<()>>,
     turn_observer: Option<(Arc<dyn TerminalTurnObserver>, JoinHandle<()>)>,
 }
 
 impl TerminalLease {
     /// Build the lease on the active Tokio runtime.
     pub fn new(effects: Arc<dyn TerminalEffects>) -> Arc<Self> {
-        Self::build(effects, None)
+        Self::build(effects, Self::own_registry(), None)
+    }
+
+    /// A lease over the registry its write route also locks and reads. That route drains
+    /// the events of the registry.
+    pub fn over_registry(effects: Arc<dyn TerminalEffects>, registry: Arc<Registry>) -> Arc<Self> {
+        Self::build(effects, (registry, None), None)
     }
 
     /// Own the optional observer and its consumer for this terminal lease.
@@ -90,20 +99,25 @@ impl TerminalLease {
         observer: Arc<dyn TerminalTurnObserver>,
         consumer: JoinHandle<()>,
     ) -> Arc<Self> {
-        Self::build(effects, Some((observer, consumer)))
+        Self::build(effects, Self::own_registry(), Some((observer, consumer)))
+    }
+
+    /// The handlers publish the wire events themselves. The registry faults when its own
+    /// events have no receiver, so drain them.
+    fn own_registry() -> (Arc<Registry>, Option<JoinHandle<()>>) {
+        let (registry, mut events) = Registry::new(LIFECYCLE_CAPACITY);
+        let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+        (Arc::new(registry), Some(drain))
     }
 
     fn build(
         effects: Arc<dyn TerminalEffects>,
+        (registry, lifecycle): (Arc<Registry>, Option<JoinHandle<()>>),
         turn_observer: Option<(Arc<dyn TerminalTurnObserver>, JoinHandle<()>)>,
     ) -> Arc<Self> {
-        let (registry, mut events) = Registry::new(LIFECYCLE_CAPACITY);
-        // The handlers publish the wire events themselves. The registry faults when
-        // its own events have no receiver, so drain them.
-        let lifecycle = tokio::spawn(async move { while events.recv().await.is_some() {} });
         Arc::new(Self {
             wire: Mutex::new(lifecycle::Stamp::new(registry.epoch())),
-            registry: Arc::new(registry),
+            registry,
             effects,
             connections: Mutex::default(),
             lifecycle,
@@ -135,7 +149,9 @@ impl TerminalLease {
 impl Drop for TerminalLease {
     fn drop(&mut self) {
         self.stop_turn_observer();
-        self.lifecycle.abort();
+        if let Some(drain) = &self.lifecycle {
+            drain.abort();
+        }
     }
 }
 
@@ -210,6 +226,7 @@ pub trait TerminalEffects: Send + Sync + 'static {
     /// Dispatch an admitted operator write through the configured host owner.
     fn operator_write<'a>(
         &'a self,
+        _held: &'a OwnedMutexGuard<()>,
         _terminal: &'a Terminal,
         _request: &'a OperatorWrite,
     ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {

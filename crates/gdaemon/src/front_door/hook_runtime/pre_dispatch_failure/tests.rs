@@ -193,7 +193,7 @@ async fn settle(receipt: oneshot::Receiver<()>) -> Result<()> {
 }
 
 async fn lock_session_variables(
-    client: &mut deadpool_postgres::Client,
+    client: &mut deadpool_postgres::ClientWrapper,
 ) -> Result<deadpool_postgres::Transaction<'_>> {
     let holder = client.transaction().await?;
     holder

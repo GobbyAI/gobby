@@ -1,7 +1,7 @@
+use std::cell::RefCell;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::sync::{Mutex, Once};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use gobby_core::acp::claude::{ClaudeCallbacks, ClaudeClient, ClaudeLaunchOptions};
@@ -49,7 +49,11 @@ print(json.dumps({"type": "control_response", "response": {
 sys.stdin.read()
 "#;
 
-struct VersionWarnings(Mutex<Vec<String>>);
+struct VersionWarnings;
+
+thread_local! {
+    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
 
 impl log::Log for VersionWarnings {
     fn enabled(&self, record: &log::Metadata<'_>) -> bool {
@@ -60,7 +64,7 @@ impl log::Log for VersionWarnings {
         if self.enabled(record.metadata()) {
             let message = record.args().to_string();
             if message.contains("Minimum required version is") {
-                self.0.lock().unwrap().push(message);
+                WARNINGS.with_borrow_mut(|warnings| warnings.push(message));
             }
         }
     }
@@ -68,12 +72,11 @@ impl log::Log for VersionWarnings {
     fn flush(&self) {}
 }
 
-static WARNINGS: VersionWarnings = VersionWarnings(Mutex::new(Vec::new()));
 static INSTALL_LOGGER: Once = Once::new();
 
 fn probe_fixture(response: &str) -> (Fixture, ClaudeLaunchOptions) {
     INSTALL_LOGGER.call_once(|| {
-        log::set_logger(&WARNINGS).expect("install fixture version-warning logger");
+        log::set_logger(&VersionWarnings).expect("install fixture version-warning logger");
         log::set_max_level(log::LevelFilter::Warn);
     });
     let fixture = Fixture::new("claude_initialize_prompt");
@@ -94,16 +97,8 @@ fn probe_fixture(response: &str) -> (Fixture, ClaudeLaunchOptions) {
     (fixture, options)
 }
 
-fn warning_for(cli_path: &Path) -> Vec<String> {
-    let cli_path = cli_path.to_string_lossy();
-    WARNINGS
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|message| message.contains(cli_path.as_ref()))
-        .cloned()
-        .collect()
+fn take_warnings() -> Vec<String> {
+    WARNINGS.with_borrow_mut(std::mem::take)
 }
 
 async fn complete_session(options: ClaudeLaunchOptions) {
@@ -117,22 +112,16 @@ async fn complete_session(options: ClaudeLaunchOptions) {
 async fn claude_version_probe_warns_only_below_sdk_minimum() {
     for (version, expected_warning) in [("1.9.9", true), ("2.0.0", false), ("2.10.0", false)] {
         let (fixture, options) = probe_fixture(&format!("{version} (Claude Code)"));
-        let cli_path = options.cli_path.clone().unwrap();
         complete_session(options).await;
         assert_eq!(
             fs::read_to_string(fixture.root.join("launch-order")).unwrap(),
             "probe\nsession\n",
             "{version}"
         );
-        let warnings = warning_for(&cli_path);
+        let warnings = take_warnings();
         if expected_warning {
-            assert_eq!(
-                warnings,
-                [format!(
-                    "Claude Code version {version} at {} is unsupported in the Agent SDK. Minimum required version is 2.0.0. Some features may not work correctly.",
-                    cli_path.display()
-                )]
-            );
+            assert_eq!(warnings.len(), 1, "{version}: {warnings:?}");
+            assert!(warnings[0].contains("Minimum required version is 2.0.0"));
         } else {
             assert!(warnings.is_empty(), "{version}: {warnings:?}");
         }
@@ -143,32 +132,29 @@ async fn claude_version_probe_warns_only_below_sdk_minimum() {
 async fn claude_version_probe_ignores_missing_output_and_failure() {
     for response in ["missing", "fail"] {
         let (fixture, options) = probe_fixture(response);
-        let cli_path = options.cli_path.clone().unwrap();
         complete_session(options).await;
         assert_eq!(
             fs::read_to_string(fixture.root.join("launch-order")).unwrap(),
             "probe\nsession\n",
             "{response}"
         );
-        assert!(warning_for(&cli_path).is_empty(), "{response}");
+        assert!(take_warnings().is_empty(), "{response}");
     }
 }
 
 #[tokio::test]
-async fn claude_version_warning_masks_admitted_values_in_version_and_path() {
+async fn claude_version_warning_omits_provider_output_and_path() {
     let version = "1.9.8";
     let path_segment = "version-probe-claude";
-    let (fixture, mut options) = probe_fixture(version);
+    let (_fixture, mut options) = probe_fixture(version);
     options.env_overrides.extend([
         ("SYNTHETIC_VERSION_TOKEN".into(), version.into()),
         ("SYNTHETIC_PATH_SECRET".into(), path_segment.into()),
     ]);
     complete_session(options).await;
 
-    let warnings = warning_for(&fixture.root);
+    let warnings = take_warnings();
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].contains("version [REDACTED] at "));
-    assert!(warnings[0].contains("[REDACTED] is unsupported"));
     assert!(!warnings[0].contains(version));
     assert!(!warnings[0].contains(path_segment));
 }
@@ -182,7 +168,6 @@ async fn claude_version_probe_can_be_skipped_from_launch_environment() {
         (Some("1"), Some(""), "session\n"),
     ] {
         let (fixture, mut options) = probe_fixture("2.0.0");
-        let cli_path = options.cli_path.clone().unwrap();
         if let Some(value) = parent {
             options
                 .parent_env
@@ -199,7 +184,7 @@ async fn claude_version_probe_can_be_skipped_from_launch_environment() {
             order,
             "skip setting in parent {parent:?}, child override {child_override:?}"
         );
-        assert!(warning_for(&cli_path).is_empty());
+        assert!(take_warnings().is_empty());
     }
 }
 

@@ -5,7 +5,10 @@ mod store;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use gobby_agents::{completion_wait::CompletionWaiter, messaging::Mailbox};
+use gobby_agents::completion_wait::CompletionWaiter;
+use gobby_agents::messaging::{Mailbox, WakeDispatcher};
+use gobby_ai::llm::TextGenerationService;
+use gobby_core::family::{Extensions, FamilyContext};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::project_metadata::MetadataRefusal;
 use gobby_plans::expansion_runs::{self, ExpansionRun, ExpansionStatus};
@@ -62,6 +65,36 @@ impl From<TransactionError> for ExpansionRuntimeError {
             _ => Self::Unavailable,
         }
     }
+}
+
+/// Offers the daemon's expansion runtime over the shared completion waiter. Without one of
+/// its parts nothing is offered.
+pub(crate) fn install(
+    ctx: &FamilyContext,
+    extensions: &mut Extensions,
+    pool: Arc<Pool>,
+    machine: Uuid,
+) {
+    let missing = |part: &'static str| {
+        tracing::warn!(target: "gobby.expansion", part, "The expansion runtime is not offered");
+    };
+    let Some(waiter) = extensions.get::<CompletionWaiter>() else {
+        return missing("completion waiter");
+    };
+    let Some(generation) = extensions.get::<TextGenerationService>() else {
+        return missing("text generation");
+    };
+    let Some(wakes) = extensions.get::<Arc<dyn WakeDispatcher>>() else {
+        return missing("wake dispatcher");
+    };
+    let mailbox = Arc::new(Mailbox::new(Arc::clone(&pool), Arc::clone(wakes.as_ref())));
+    let compiler = ExpansionCompiler::new(
+        Arc::clone(&pool),
+        generation,
+        ctx.config_publisher(),
+        machine,
+    );
+    extensions.insert(ExpansionRuntime::new(pool, compiler, waiter, mailbox));
 }
 
 /// Daemon-owned expansion execution and its completion delivery.

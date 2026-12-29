@@ -2,6 +2,9 @@
 //! run through the chat runtime. Python: `ChatSessionCommsBackend` in
 //! `src/gobby/communications/chat_backend.py`.
 
+#[path = "chat_turn/native_channels.rs"]
+mod native_channels;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
