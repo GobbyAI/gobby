@@ -685,6 +685,93 @@ async fn graph_outage_keeps_memory_serving_until_a_later_repair() {
     );
 }
 
+#[tokio::test]
+async fn reconcile_repairs_graph_scope_after_unpublished_start() {
+    let db = database().await;
+    seed_authoritative_scopes(&db).await;
+    let mut graph = GraphFixture::new(&db);
+    graph.query(
+        "CREATE (:Memory {memory_id: '00000000-0000-4000-8000-000000000003',
+            project_id: '00000000-0000-4000-8000-0000000000a1', is_global: true, marker: 'keep'})",
+    );
+    let stale = graph.memory_scopes();
+    let vectors = VectorFixture::start().await;
+    let progress = RecoveryProgress::new();
+    let registry = RecoveryRegistry::default();
+    let (_lease, lease_state) = watch::channel(LeaseState::Active);
+    let context = context(
+        &db,
+        registry.clone(),
+        progress.clone(),
+        lease_state,
+        &graph,
+        &vectors,
+    )
+    .await;
+    let mut values = (*context.config_epoch().active_values).clone();
+    values.retain(|key, _| key.starts_with("databases.falkordb."));
+    publish(&context, ConfigEpoch::unpublished()).await;
+
+    let fixture = MemoryFamily::record_fixture();
+    let family: &dyn RouteFamily<()> = &fixture;
+    progress.begin_attempt(1);
+    family.start(&context).await.expect("start isolated family");
+    progress.succeed(1, RecoverySlot::CoreServices);
+    let registrations = registry.freeze();
+    let repair = registrations
+        .iter()
+        .find(|registration| registration.slot == SLOT)
+        .expect("memory registers its isolated repair step");
+    let input = StepInput {
+        spawn: SpawnKind::FirstStart,
+        restart_horizon_ms: 0,
+        drain: None,
+        outcome: None,
+        barrier: None,
+        barrier_complete: None,
+    };
+    assert_eq!(
+        repair
+            .step
+            .run(&context, input)
+            .await
+            .expect("start repair"),
+        StepOutput::Done,
+    );
+    progress.succeed(1, SLOT);
+    assert_eq!(
+        graph.memory_scopes(),
+        stale,
+        "unpublished graph is untouched"
+    );
+
+    publish(
+        &context,
+        ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(values),
+        },
+    )
+    .await;
+    let delay = timeout(BUDGET, run_reconcile_fixture(&context, None))
+        .await
+        .expect("reconcile completes");
+    assert!(
+        delay.is_some(),
+        "the same recovery attempt admits reconcile"
+    );
+    assert_eq!(
+        graph.memory_scopes(),
+        vec![json!([
+            "00000000-0000-4000-8000-000000000003",
+            "00000000-0000-4000-8000-0000000000b1",
+            false,
+            "keep"
+        ])],
+        "reconcile repairs the scope skipped during startup",
+    );
+}
+
 async fn reconcile_fixture_ddl(db: &RunDatabase, sql: &'static str) {
     let url = db.url().to_owned();
     tokio::task::spawn_blocking(move || {
