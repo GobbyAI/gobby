@@ -584,12 +584,21 @@ fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Resu
         let publication_dir = storage.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir(&publication_dir)?;
         let staged_orphan = publication_dir.join(uuid::Uuid::new_v4().to_string());
+        let young_publication_dir = storage.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&young_publication_dir)?;
+        let young_publication = young_publication_dir.join(uuid::Uuid::new_v4().to_string());
         let young = storage.join("young.txt");
         let retained = storage.join("retained.txt");
         let outside = tempfile::NamedTempFile::new()?;
         let link = storage.join("outside-link");
         std::os::unix::fs::symlink(outside.path(), &link)?;
-        for path in [&legacy_orphan, &staged_orphan, &retained, &young] {
+        for path in [
+            &legacy_orphan,
+            &staged_orphan,
+            &retained,
+            &young,
+            &young_publication,
+        ] {
             std::fs::write(path, b"attachment fixture")?;
         }
         for path in [&legacy_orphan, &staged_orphan, &retained, &publication_dir] {
@@ -631,6 +640,7 @@ fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Resu
             run_comms_retention(fixture)?;
             assert!(!fixture.storage.join("old.txt").exists());
             assert!(young.is_file());
+            assert!(young_publication.is_file());
             assert!(retained.is_file());
             assert!(outside.path().is_file());
             assert!(std::fs::symlink_metadata(&link)?.is_symlink());
@@ -643,31 +653,6 @@ fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Resu
                 "aged staged orphan survives retention"
             );
         }
-        Ok(())
-    })
-}
-
-#[cfg(unix)]
-#[test]
-fn comms_defers_sweeping_an_aged_file_while_its_publication_is_held() -> Result<()> {
-    use rustix::fs::{FlockOperation, flock};
-
-    with_bound_steps(|fixture| {
-        let directory = fixture.storage.join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir(&directory)?;
-        let publication = std::fs::File::open(&directory)?;
-        flock(&publication, FlockOperation::LockExclusiveNonblock)?;
-        let snapshot = directory.join(uuid::Uuid::new_v4().to_string());
-        std::fs::write(&snapshot, b"publishing")?;
-        age_attachment(&snapshot)?;
-        age_attachment(&directory)?;
-
-        run_comms_retention(fixture)?;
-        assert!(snapshot.is_file(), "a held publication must survive");
-
-        drop(publication);
-        run_comms_retention(fixture)?;
-        assert!(!snapshot.exists(), "released orphan survives retention");
         Ok(())
     })
 }
