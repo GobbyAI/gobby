@@ -272,7 +272,17 @@ impl RunningClients {
         let Some(slot) = self.get(target) else {
             return Ok(StopOutcome::AlreadyGone);
         };
-        slot.serving_stop.send_replace(Some(deadline));
+        let requested = Instant::now();
+        if deadline <= requested {
+            return Err("ACP shutdown timed out".to_owned());
+        }
+        slot.serving_stop.send_if_modified(|current| {
+            if current.is_some_and(|active| requested < active && active <= deadline) {
+                return false;
+            }
+            *current = Some(deadline);
+            true
+        });
         let mut running = timeout_at(deadline, slot.lock())
             .await
             .map_err(|_| "ACP shutdown timed out".to_owned())?;
@@ -315,7 +325,9 @@ impl RunningClients {
         retire: bool,
         connection: Option<&Arc<()>>,
     ) -> Result<StopOutcome, String> {
-        tokio::time::timeout(STOP_LIMIT, async {
+        let requested = Instant::now();
+        let cutoff = requested + STOP_LIMIT;
+        timeout_at(cutoff, async {
             let mut running = slot.lock().await;
             if !self
                 .get(target)
@@ -335,6 +347,11 @@ impl RunningClients {
                 if let Err(error) = self.pause(&slot, running).await {
                     let Some(deadline) = slot.stop_deadline() else {
                         return Err(error);
+                    };
+                    let deadline = if deadline <= requested {
+                        cutoff
+                    } else {
+                        deadline.min(cutoff)
                     };
                     Self::confirm_serving_stop(running, deadline).await?;
                 }
