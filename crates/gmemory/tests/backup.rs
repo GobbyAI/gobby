@@ -824,6 +824,41 @@ with export_file_lock(Path(sys.argv[1])):
     assert_eq!(row["id"], MEMORY);
 }
 
+#[tokio::test]
+async fn a_configured_absolute_backup_path_cannot_replace_another_projects_export() {
+    let db = database(true).await;
+    let home = BackupFile::new();
+    let path = home.0.join("shared-memories.jsonl");
+    let family = served_family_with_shared_backup(&db, &home, &path).await;
+    let caller = backup_tool_caller();
+    // An empty file and the project's own export stay writable.
+    fs::write(&path, "").unwrap();
+    for _ in 0..2 {
+        let exported = family
+            .write_tool_fixture("backup_memories", &caller, json!({}))
+            .await;
+        assert_eq!(exported, Some(json!({"success": true, "backed_up": 1})));
+    }
+    let preserved = fs::read_to_string(&path).unwrap();
+    let record: Value = serde_json::from_str(&preserved).unwrap();
+    assert_eq!(record["project_id"], PROJECT);
+
+    let other = ToolContext {
+        project_id: Some(OTHER_BACKUP_PROJECT.to_owned()),
+        ..caller
+    };
+    let refused = family
+        .write_tool_fixture("backup_memories", &other, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(refused["success"], false, "{refused}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), preserved);
+    // The refusal names the file and the setting that gives each project its own.
+    let error = refused["error"].as_str().unwrap();
+    assert!(error.contains(path.to_str().unwrap()), "{error}");
+    assert!(error.contains("memory_backup.backup_path"), "{error}");
+}
+
 fn incoming(id: &str, content: &str) -> Value {
     json!({
         "id": id, "project_id": PROJECT, "is_global": false, "type": "fact",
