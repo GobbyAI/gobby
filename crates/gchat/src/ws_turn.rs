@@ -303,7 +303,8 @@ impl ChatRuntime {
         let sender = connection.sender.as_ref();
         let request_id = field(frame, "request_id").unwrap_or_default();
         if self.intake_is_closed() {
-            return error(sender, request_id, INTAKE_CLOSED).await;
+            return closed_web_turn_error(sender, request_id, field(frame, "conversation_id"))
+                .await;
         }
         let provider = field(frame, "provider");
         if provider.is_none() && frame.get("provider").is_some_and(|value| !value.is_null()) {
@@ -915,11 +916,45 @@ fn context_queue(state: &mut ChatState, target: &TurnIdentity) -> ContextQueue {
 }
 
 fn chat_error_frame(request: &TurnRequest, message_id: &str, code: &str, message: &str) -> Value {
+    chat_error_fields(
+        &request.request_id,
+        Some(&request.target.conversation_id),
+        message_id,
+        code,
+        message,
+    )
+}
+
+fn chat_error_fields(
+    request_id: &str,
+    conversation_id: Option<&str>,
+    message_id: &str,
+    code: &str,
+    message: &str,
+) -> Value {
     json!({
-        "type": "chat_error", "request_id": request.request_id,
-        "conversation_id": request.target.conversation_id, "message_id": message_id,
+        "type": "chat_error", "request_id": request_id,
+        "conversation_id": conversation_id, "message_id": message_id,
         "error": message, "code": code,
     })
+}
+
+async fn closed_web_turn_error(
+    sender: &dyn WsSender,
+    request_id: &str,
+    conversation_id: Option<&str>,
+) -> Result<(), WsHandlerError> {
+    send(
+        sender,
+        chat_error_fields(
+            request_id,
+            conversation_id,
+            &Uuid::new_v4().to_string(),
+            "CHAT_SHUTTING_DOWN",
+            INTAKE_CLOSED,
+        ),
+    )
+    .await
 }
 
 pub(crate) async fn error(

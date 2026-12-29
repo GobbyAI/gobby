@@ -102,12 +102,20 @@ impl ChatRuntime {
         let owner = delivery.owner();
         let (mut ended, receiver) = oneshot::channel();
         let target = &request.target;
-        let superseded = if self.intake_is_closed() {
-            Err(INTAKE_CLOSED.into())
-        } else {
-            self.supersede_running(host.as_ref(), target, owner).await
+        let refuse_closed = async || {
+            let sender = delivery.sender.as_ref();
+            if owner == TurnOwner::Caller {
+                error(sender, &request.request_id, INTAKE_CLOSED).await
+            } else {
+                closed_web_turn_error(sender, &request.request_id, Some(&target.conversation_id))
+                    .await
+            }
         };
-        if let Err(message) = superseded {
+        if self.intake_is_closed() {
+            let _ = ended.send(refuse_closed().await);
+            return receiver;
+        }
+        if let Err(message) = self.supersede_running(host.as_ref(), target, owner).await {
             let result =
                 preparation_error(delivery.sender.as_ref(), &request, owner, &message).await;
             let _ = ended.send(result);
@@ -141,9 +149,7 @@ impl ChatRuntime {
             }
         };
         let Some(mut intake) = intake else {
-            let result =
-                preparation_error(delivery.sender.as_ref(), &request, owner, INTAKE_CLOSED).await;
-            let _ = ended.send(result);
+            let _ = ended.send(refuse_closed().await);
             return receiver;
         };
         tokio::spawn(async move {

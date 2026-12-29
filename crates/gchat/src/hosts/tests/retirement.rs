@@ -220,11 +220,11 @@ async fn shutdown_refuses_both_intakes_and_ends_an_admitted_chat_once() {
     .await
     .unwrap()
     .unwrap();
-    assert!(
-        rig.frames()
-            .iter()
-            .any(|frame| { frame["type"] == "chat_error" && frame["request_id"] == "late-caller" })
-    );
+    assert!(rig.frames().iter().any(|frame| {
+        frame["type"] == "error"
+            && frame["request_id"] == "late-caller"
+            && frame["message"] == crate::ws_retirement::INTAKE_CLOSED
+    }));
 
     rig.runtime
         .shutdown_chats(Instant::now() + WAIT, true)
