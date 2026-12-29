@@ -192,7 +192,7 @@ pub struct LaunchEndpoint {
 impl LaunchEndpoint {
     /// The route as Python stores it in a session variable, without the key.
     pub fn stored_route(&self) -> Option<Value> {
-        self.route.as_ref().map(stored)
+        self.route.as_ref().map(stored_route)
     }
 }
 
