@@ -1,4 +1,4 @@
-//! The fields Python's MCP models write for a tool result when the server left them out.
+//! The fields Python's MCP models write for a result when the server left them out.
 
 use serde_json::{Map, Value};
 
@@ -35,6 +35,21 @@ pub(super) fn fill(result: &mut Value) {
             }
             _ => {}
         }
+    }
+}
+
+/// The same for a resource read. Servers with the old handshake send no caching fields.
+pub(super) fn fill_resource(result: &mut Value) {
+    let Some(fields) = result.as_object_mut() else {
+        return;
+    };
+    nulls(fields, &["_meta"]);
+    fields.entry("ttlMs").or_insert(0.into());
+    fields.entry("cacheScope").or_insert("private".into());
+    fields.entry("resultType").or_insert("complete".into());
+    let contents = fields.get_mut("contents").and_then(Value::as_array_mut);
+    for content in contents.into_iter().flatten() {
+        model(Some(content), &["_meta", "mimeType"]);
     }
 }
 
@@ -97,6 +112,42 @@ mod tests {
             empty,
             json!({"_meta": null, "structuredContent": null, "isError": false,
                    "resultType": "complete", "content": []})
+        );
+    }
+
+    #[test]
+    fn unset_resource_fields_get_pythons_defaults_and_set_fields_stay() {
+        let mut result = json!({
+            "_meta": {"m": null},
+            "ttlMs": 5,
+            "cacheScope": "public",
+            "resultType": "fixture",
+            "contents": [
+                {"uri": "fixture://a", "blob": "AA==", "mimeType": "x/y", "_meta": {"k": 1}},
+                {"uri": "fixture://b", "text": "b"},
+            ],
+        });
+        fill_resource(&mut result);
+        assert_eq!(
+            result,
+            json!({
+                "_meta": {"m": null},
+                "ttlMs": 5,
+                "cacheScope": "public",
+                "resultType": "fixture",
+                "contents": [
+                    {"uri": "fixture://a", "blob": "AA==", "mimeType": "x/y", "_meta": {"k": 1}},
+                    {"uri": "fixture://b", "text": "b", "mimeType": null, "_meta": null},
+                ],
+            })
+        );
+
+        let mut empty = json!({"contents": []});
+        fill_resource(&mut empty);
+        assert_eq!(
+            empty,
+            json!({"_meta": null, "ttlMs": 0, "cacheScope": "private",
+                   "resultType": "complete", "contents": []})
         );
     }
 }

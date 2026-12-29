@@ -331,6 +331,7 @@ impl ExternalBackend {
             .await
             .map_err(|_| TIMEOUT)??;
         redact(&mut result, &resolved.redactions);
+        result_defaults::fill_resource(&mut result);
         Ok(result)
     }
 
