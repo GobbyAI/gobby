@@ -938,6 +938,9 @@ fn stopped_pane_stays_listed_until_its_leader_exits() {
         ) && event.is_empty(),
         "unexpected stopped pane event or read error: {event:?}, {error}"
     );
+    events
+        .set_read_timeout(None)
+        .expect("clear observation timeout");
     send_json(&mut stream, &json!({"method": "list"}));
     let listed = recv_json(&mut stream);
     assert_eq!(listed["ok"], true, "{listed}");
