@@ -305,7 +305,7 @@ impl Lifetime {
                 .write(WriteRequest {
                     terminal_id,
                     action_key: format!("restart:{}", Uuid::new_v4()),
-                    origin: Origin::Operator,
+                    origin: Origin::Daemon,
                     step: Step {
                         kind,
                         payload: payload.to_owned(),
