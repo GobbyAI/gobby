@@ -290,7 +290,11 @@ async fn run_with_relay(
 }
 
 #[cfg(test)]
-async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
+pub(super) async fn run(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+) -> OperatorOutput {
     match parse(arguments) {
         Ok((verb, call)) => dispatch(verb, &call, cwd, client)
             .await
