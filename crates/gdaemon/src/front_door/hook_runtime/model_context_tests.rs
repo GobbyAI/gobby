@@ -128,7 +128,7 @@ fn hook_binding() -> SessionBinding {
 fn recorded_passes(
     project: Uuid,
     extra: Value,
-    verified_session: Option<Uuid>,
+    verified: Option<(Uuid, Option<Uuid>)>,
 ) -> Result<Option<[Pass; 2]>> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
@@ -246,7 +246,7 @@ fn recorded_passes(
         .map_err(|error| anyhow!("native hook delivery failed: {error:?}"))?;
 
     let mut caller = CallContext::new(session.to_string(), Some(project.to_string()));
-    if let Some(verified_session) = verified_session {
+    if let Some((verified_session, claimed_run)) = verified {
         let mut parts = Request::new(()).into_parts().0;
         parts
             .extensions
@@ -255,7 +255,7 @@ fn recorded_passes(
                 session_id: verified_session.to_string(),
                 project_id: PROJECT.to_string(),
                 machine_id: hub.to_string(),
-                agent_run_id: None,
+                agent_run_id: claimed_run.map(|run| run.to_string()),
                 managed_execution_id: None,
                 iat: 0,
                 exp: 0,
@@ -317,7 +317,7 @@ fn hook_pass_carries_the_verified_session_binding() -> Result<()> {
 
 #[test]
 fn gateway_pass_carries_the_callers_session_binding() -> Result<()> {
-    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), Some(SESSION))? else {
+    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), Some((SESSION, None)))? else {
         return Ok(());
     };
     assert_eq!(gateway.binding, Some(hook_binding()));
@@ -335,7 +335,20 @@ fn gateway_pass_does_not_match_an_unverified_caller() -> Result<()> {
 
 #[test]
 fn gateway_pass_does_not_match_another_verified_session() -> Result<()> {
-    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), Some(OTHER_SESSION))? else {
+    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), Some((OTHER_SESSION, None)))?
+    else {
+        return Ok(());
+    };
+    assert_eq!(gateway.binding, Some(row_binding()));
+    Ok(())
+}
+
+/// The stored row names no run, so a caller that claims one is not its agent, as at the
+/// hook door.
+#[test]
+fn gateway_pass_does_not_match_a_run_the_row_does_not_name() -> Result<()> {
+    let claimed = Some((SESSION, Some(Uuid::from_u128(7107))));
+    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), claimed)? else {
         return Ok(());
     };
     assert_eq!(gateway.binding, Some(row_binding()));
