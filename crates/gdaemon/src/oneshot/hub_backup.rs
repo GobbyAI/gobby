@@ -1,6 +1,6 @@
 //! `gdaemon hub-backup`: backs up every hub datastore, or restores one backup.
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -140,15 +140,16 @@ async fn run_backup(
         bootstrap::postgres_database_url_from_bootstrap_file(&postgres.home.join("bootstrap.yaml"))
             .map_err(|_| UNREADABLE)?
             .ok_or(UNREADABLE)?;
-    let pool = std::sync::Arc::new(crate::native_pools::build_serve(&url).map_err(|_| UNREADABLE)?);
-    let token = deployment_token(&postgres.home);
-    let files_home = files_home(&postgres.home)?;
     let output = output.unwrap_or_else(|| {
         postgres
             .home
             .join("backups/hub")
             .join(chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string())
     });
+    require_backup_space(&output)?;
+    let pool = std::sync::Arc::new(crate::native_pools::build_serve(&url).map_err(|_| UNREADABLE)?);
+    let token = deployment_token(&postgres.home);
+    let files_home = files_home(&postgres.home)?;
     let manifest = capture_with_config(
         gobby_runtime::config::active_state(&pool, &token),
         async |limits, active| {
@@ -160,12 +161,82 @@ async fn run_backup(
         },
     )
     .await?;
+    Ok(backup_report(&manifest, &output, json))
+}
+
+#[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
+fn backup_report(manifest: &HubBackupManifest, output: &Path, json: bool) -> String {
+    use gobby_core::json::{Json, indent::dumps2};
+    use gobby_maintenance::hub_backup::manifest::MANIFEST_NAME;
+
+    let manifest_path = output.join(MANIFEST_NAME);
+    let artifacts = manifest.artifacts.len();
     if json {
-        serde_json::to_string(&manifest)
-            .map_err(|_| "the hub backup report could not be encoded".into())
-    } else {
-        Ok(format!("Hub backup verified: {}", output.display()))
+        let stores = manifest.stores.iter().map(|(key, store)| {
+            (
+                key.clone(),
+                Json::Object(vec![
+                    (
+                        "archive_verified".into(),
+                        Json::Bool(store.archive_verified.verified),
+                    ),
+                    (
+                        "restore_verified".into(),
+                        Json::Bool(store.restore_verified.verified),
+                    ),
+                ]),
+            )
+        });
+        return dumps2(&Json::Object(vec![
+            ("artifacts".into(), Json::Int(artifacts.to_string())),
+            (
+                "backup_root".into(),
+                Json::Str(output.display().to_string()),
+            ),
+            ("created_at".into(), Json::Str(manifest.created_at.clone())),
+            (
+                "manifest".into(),
+                Json::Str(manifest_path.display().to_string()),
+            ),
+            ("stores".into(), Json::Object(stores.collect())),
+        ]));
     }
+
+    let mut report = format!(
+        "Hub backup complete: {}\nManifest:  {}\nArtifacts: {artifacts}",
+        output.display(),
+        manifest_path.display()
+    );
+    for (key, store) in &manifest.stores {
+        let archive = store.archive_verified.method.as_deref().unwrap_or("None");
+        let restore = store.restore_verified.method.as_deref().unwrap_or("None");
+        report.push_str(&format!("\n  {key}: archive={archive} restore={restore}"));
+    }
+    report
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn require_backup_space(output: &Path) -> Result<(), String> {
+    const MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+    const UNREADABLE: &str = "the backup output's available space could not be measured";
+    let output = std::path::absolute(output).map_err(|_| UNREADABLE)?;
+    for ancestor in output.ancestors() {
+        match rustix::fs::statvfs(ancestor) {
+            Ok(stats) => {
+                let available = stats.f_bavail.saturating_mul(stats.f_frsize);
+                return if available >= MIN_FREE_BYTES {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "Insufficient free space for the hub backup: {available} bytes available, {MIN_FREE_BYTES} required"
+                    ))
+                };
+            }
+            Err(rustix::io::Errno::NOENT) => (),
+            Err(_) => return Err(UNREADABLE.into()),
+        }
+    }
+    Err(UNREADABLE.into())
 }
 
 #[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
@@ -207,6 +278,45 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn backup_report_has_the_python_json_fields() -> anyhow::Result<()> {
+        let manifest = serde_json::from_value(json!({
+            "manifest_format": "gobby-hub-backup-manifest",
+            "manifest_version": 3,
+            "created_at": "2026-12-29T00:00:00Z",
+            "gobby_version": "0.9.0",
+            "source_identity": {
+                "pg_system_identifier": "123",
+                "database_name": "fixture",
+                "database_oid": 42,
+            },
+            "backup_starting_head": 0,
+            "row_count_probes": {},
+            "artifacts": [{"name": "dump", "path": "dump", "sha256": "fixture", "size_bytes": 3}],
+            "stores": {
+                "postgres": {
+                    "archive_verified": {"verified": true, "method": "archive", "timestamp": null},
+                    "restore_verified": {"verified": false, "method": null, "timestamp": null},
+                    "details": {},
+                },
+            },
+        }))?;
+        let output = Path::new("fixture/cold");
+        let actual: serde_json::Value =
+            serde_json::from_str(&backup_report(&manifest, output, true))?;
+        assert_eq!(
+            actual,
+            json!({
+                "artifacts": 1,
+                "backup_root": "fixture/cold",
+                "created_at": "2026-12-29T00:00:00Z",
+                "manifest": output.join("manifest.json").display().to_string(),
+                "stores": {"postgres": {"archive_verified": true, "restore_verified": false}},
+            })
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn one_published_config_supplies_both_capture_timings() -> anyhow::Result<()> {

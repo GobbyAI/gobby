@@ -52,6 +52,20 @@ struct Container {
     ports: BTreeMap<String, Option<Vec<PortBinding>>>,
 }
 
+impl Container {
+    fn matches_managed(&self, name: &str, expected_id: Option<&str>, volume: &str) -> bool {
+        self.running
+            && self.name.strip_prefix('/') == Some(name)
+            && full_id(&self.id)
+            && expected_id.is_none_or(|id| id == self.id.as_str())
+            && image_id(&self.image)
+            && self
+                .mounts
+                .iter()
+                .any(|mount| mount.kind == "volume" && mount.name.as_deref() == Some(volume))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Mount {
@@ -131,15 +145,7 @@ impl Sources {
             .await?;
             let container: Container = serde_json::from_slice(&entry)
                 .map_err(|_| "a managed hub container could not be inspected")?;
-            if !container.running
-                || container.name.strip_prefix('/') != Some(name)
-                || !full_id(&container.id)
-                || expected_id.is_some_and(|id| id != container.id.as_str())
-                || !image_id(&container.image)
-                || !container.mounts.iter().any(|mount| {
-                    mount.kind == "volume" && mount.name.as_deref() == Some(volume.as_str())
-                })
-            {
+            if !container.matches_managed(name, expected_id, volume) {
                 return Err("an inspected container does not match the managed hub".into());
             }
             inspected.push(container);
@@ -305,4 +311,79 @@ async fn docker_read<const N: usize>(
         return Err(REFUSAL.into());
     }
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_source_admission() {
+        let id = "a".repeat(64);
+        let other_id = "b".repeat(64);
+        let fixture = || Container {
+            id: id.clone(),
+            name: "/managed-qdrant".into(),
+            image: format!("sha256:{id}"),
+            running: true,
+            mounts: vec![Mount {
+                name: Some("managed_data".into()),
+                kind: "volume".into(),
+            }],
+            ports: BTreeMap::from([(
+                "6333/tcp".into(),
+                Some(vec![PortBinding {
+                    port: "7123".into(),
+                    host: "127.0.0.1".into(),
+                }]),
+            )]),
+        };
+        for (case, container, name, expected_id, accepted) in [
+            ("managed", fixture(), "managed-qdrant", &id, true),
+            ("wrong name", fixture(), "other-qdrant", &id, false),
+            ("wrong ID", fixture(), "managed-qdrant", &other_id, false),
+            (
+                "stopped",
+                Container {
+                    running: false,
+                    ..fixture()
+                },
+                "managed-qdrant",
+                &id,
+                false,
+            ),
+            (
+                "missing volume",
+                Container {
+                    mounts: Vec::new(),
+                    ..fixture()
+                },
+                "managed-qdrant",
+                &id,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                container.matches_managed(name, Some(expected_id), "managed_data"),
+                accepted,
+                "{case}"
+            );
+        }
+        let container = fixture();
+        for (configured, expected) in [
+            (
+                Some("http://127.0.0.1:7123/"),
+                Some("http://127.0.0.1:7123/"),
+            ),
+            (Some("http://127.0.0.1:7124/"), None),
+            (Some("http://192.0.2.7:7123/"), None),
+            (None, Some("http://127.0.0.1:7123")),
+        ] {
+            assert_eq!(
+                local_qdrant(&container, configured).ok().as_deref(),
+                expected,
+                "{configured:?}"
+            );
+        }
+    }
 }
