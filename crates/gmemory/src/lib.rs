@@ -627,18 +627,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
 impl BrowserScope for MemoryFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        if graph::status_claims(method, path) {
-            return Some(ObjectScope::Object {
-                kind: "memory_graph_rebuild",
-            });
+        if graph::status_claims(method, path) || dream_http::status_request(method, path) {
+            return Some(ObjectScope::ProjectSelector);
         }
-        if dream_http::status_request(method, path) {
-            return Some(ObjectScope::Object {
-                kind: "memory_dream_run",
-            });
-        }
-        // Record and graph selectors are screened by the door. Object status routes check
-        // the stored project in the handler.
         let record_read = !matches!(
             http::record_row(method, path),
             None | Some(http::Row::Write)

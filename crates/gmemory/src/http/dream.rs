@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodFilter, on, post},
 };
-use gobby_core::admission::{self, Admission, Caller};
+use gobby_core::admission::{Admission, Caller};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -151,40 +151,19 @@ async fn trigger(
     (status, Json(trigger_payload(result)))
 }
 
-async fn status(
-    State(state): State<DreamBinding>,
-    Path(raw_id): Path<String>,
-    request: Request,
-) -> Response {
+async fn status(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -> Response {
     let (service, id) = match bound_run(&state, &raw_id) {
         Ok(bound) => bound,
         Err(reply) => return reply.into_response(),
     };
-    let (parts, _) = request.into_parts();
-    let confined = matches!(
-        admission::of(&parts),
-        Admission::Admitted(Caller::BrowserConfined(_))
-    );
-    let found = admission::scoped_get(&parts, || async {
-        let Some(run) = service.status(id).await? else {
-            return Ok(None);
-        };
-        let project = run.project_id.map(|id| id.to_string());
-        if confined && (project.is_none() || run.options["aggregate"] == true) {
-            return Ok(None);
-        }
-        Ok::<_, crate::dream::DreamStoreError>(Some((run, project)))
-    })
-    .await;
-    match found {
-        Ok(run) => (StatusCode::OK, Json(status_payload(run.into_inner()))).into_response(),
-        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => missing_run(id).into_response(),
-        Err(refusal) if refusal.status == StatusCode::INTERNAL_SERVER_ERROR => detail(
+    match service.status(id).await {
+        Ok(Some(run)) => (StatusCode::OK, Json(status_payload(run))).into_response(),
+        Ok(None) => missing_run(id).into_response(),
+        Err(_) => detail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not read memory dream run",
         )
         .into_response(),
-        Err(refusal) => refusal.into_response(),
     }
 }
 

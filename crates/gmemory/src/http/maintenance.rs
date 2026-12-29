@@ -1,4 +1,4 @@
-use std::{convert::Infallible, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
@@ -8,14 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use gobby_core::admission::{self as caller_admission, Admission, Caller};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{
-    InvalidateError, Maintenance, MaintenanceBinding, absent_project, graph_jobs,
-    jobs::idle_snapshot,
-};
+use super::{InvalidateError, Maintenance, MaintenanceBinding, absent_project, graph_jobs};
 use crate::{
     graph::prompts::PromptError,
     http::{ReadyState, admission, admit_ready, not_ready},
@@ -197,24 +193,8 @@ async fn invalidate(
 async fn status(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<StatusQuery>,
-    request: Request,
 ) -> Response {
-    let (parts, _) = request.into_parts();
-    let confined = matches!(
-        caller_admission::of(&parts),
-        Admission::Admitted(Caller::BrowserConfined(_))
-    );
-    let found = caller_admission::scoped_get(&parts, || async {
-        let snapshot = service.jobs.snapshot();
-        let project = snapshot["project_id"].as_str().map(str::to_owned);
-        Ok::<_, Infallible>((!confined || project.is_some()).then_some((snapshot, project)))
-    })
-    .await;
-    let snapshot = match found {
-        Ok(snapshot) => snapshot.into_inner(),
-        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => idle_snapshot(),
-        Err(refusal) => return refusal.into_response(),
-    };
+    let snapshot = service.jobs.snapshot();
     if let Some(id) = query.job_id.filter(|id| !id.is_empty())
         && snapshot["job_id"].as_str() != Some(&id)
     {
