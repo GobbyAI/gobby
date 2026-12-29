@@ -18,8 +18,9 @@ use gobby_core::postgres_pool::Transaction;
 use tokio_postgres::Client;
 
 use super::{
-    COMMIT_PATHS, ClaimActor, GIT_TIMEOUT, REPO_PATH, SESSION_REQUIRED, Verified, caller_claim,
-    claim_holder, held_paths_available, named_task, refused, session_provenance, verified,
+    COMMIT_PATHS, ClaimActor, ClaimManager, GIT_TIMEOUT, REPO_PATH, SESSION_REQUIRED, Verified,
+    caller_claim, claim_holder, held_paths_available, named_task, refused, session_provenance,
+    verified,
 };
 use crate::commits::CommitError;
 use crate::diff::net_patch::collect_commit_paths;
@@ -75,6 +76,16 @@ pub(crate) async fn authorize_task_commit(
     ctx: &ToolContext,
     request: &TaskCommitRequest<'_>,
 ) -> Result<AuthorizedTaskCommit, CommitError> {
+    authorize_task_commit_as(client, ctx, request, None).await
+}
+
+/// [`authorize_task_commit`], with the grant that admits the caller over another session's claim.
+pub(crate) async fn authorize_task_commit_as(
+    client: &Client,
+    ctx: &ToolContext,
+    request: &TaskCommitRequest<'_>,
+    manager: Option<ClaimManager>,
+) -> Result<AuthorizedTaskCommit, CommitError> {
     let tool = request.action.name();
     let current = request.current_machine;
     let project_path = match request.project_path {
@@ -110,7 +121,7 @@ pub(crate) async fn authorize_task_commit(
     if request.action == CommitAction::Unlink && session.is_none() {
         return Err(refused(SESSION_REQUIRED, UNLINK_SESSION));
     }
-    let claim_actor = caller_claim(client, &task, session, tool).await?;
+    let claim_actor = caller_claim(client, &task, session, manager, tool).await?;
     Ok(AuthorizedTaskCommit {
         task_id: task.id,
         display_ref: task.display_ref,
