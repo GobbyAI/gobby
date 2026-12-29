@@ -69,7 +69,7 @@ pub fn restore_files_home(
         return Err(FilesHomeError::IdentityChanged.into());
     }
     for member in &members {
-        refuse_link(&files, member)?;
+        refuse_link(&files, &member.rel, member.is_dir)?;
     }
     let cancel = Cancel::new();
     let mut placed = Placed::default();
@@ -82,11 +82,7 @@ pub fn restore_files_home(
             placed.directory(&files, &RelPath::new(parent)?)?;
         }
         // The names differ, so an entry of this restore at this path is an alias.
-        if let Ok(existing) = files.open_read(&member.rel)
-            && placed.0.contains_key(&existing.identity())
-        {
-            return Err(FilesArchiveError::Duplicate);
-        }
+        placed.check_file(&files, &member.rel)?;
         archive.seek(SeekFrom::Start(member.position))?;
         let source = Checked {
             source: Exact::new(&mut archive, member.size),
@@ -104,22 +100,24 @@ pub fn restore_files_home(
                 }
                 error => error.into(),
             })?;
-        placed
-            .0
-            .insert(published.identity, member.rel.as_str().to_owned());
+        placed.file(&member.rel, published.identity);
     }
     Ok(())
 }
 
 /// What this restore put in place, and the name it used.
 #[derive(Default)]
-struct Placed(HashMap<Identity, String>);
+pub(crate) struct Placed(HashMap<Identity, String>);
 
 impl Placed {
     /// Creates or finds the directory `rel` and every directory above it, from the top down. No
     /// other name may already have reached one of them, so an alias stops before anything is
     /// created below it.
-    fn directory(&mut self, files: &FilesHome, rel: &RelPath) -> Result<(), FilesArchiveError> {
+    pub(crate) fn directory(
+        &mut self,
+        files: &FilesHome,
+        rel: &RelPath,
+    ) -> Result<(), FilesArchiveError> {
         let path = rel.as_str();
         let ends = path.match_indices('/').map(|(end, _)| end);
         for end in ends.chain([path.len()]) {
@@ -132,6 +130,23 @@ impl Placed {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn check_file(
+        &self,
+        files: &FilesHome,
+        relative: &RelPath,
+    ) -> Result<(), FilesArchiveError> {
+        if let Ok(existing) = files.open_read(relative)
+            && self.0.contains_key(&existing.identity())
+        {
+            return Err(FilesArchiveError::Duplicate);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn file(&mut self, relative: &RelPath, identity: Identity) {
+        self.0.insert(identity, relative.as_str().to_owned());
     }
 }
 
@@ -172,11 +187,15 @@ impl<R: Read> Read for Hashing<R> {
 
 /// Refuses a link or another kind of entry that already is where `member` goes. The write would
 /// replace a link at the member's own path, so only this check can refuse it.
-fn refuse_link(files: &FilesHome, member: &Member) -> Result<(), FilesArchiveError> {
-    let found = if member.is_dir {
-        files.dir_identity(&member.rel).map(drop)
+pub(crate) fn refuse_link(
+    files: &FilesHome,
+    relative: &RelPath,
+    directory: bool,
+) -> Result<(), FilesArchiveError> {
+    let found = if directory {
+        files.dir_identity(relative).map(drop)
     } else {
-        files.open_read(&member.rel).map(drop)
+        files.open_read(relative).map(drop)
     };
     match found {
         // A second link to a plain file keeps its bytes: the write replaces only this name.
@@ -267,7 +286,7 @@ fn checked_members(
 }
 
 /// Whether PAX records describe a sparse file, whose stored bytes are not its contents.
-fn is_sparse(entry: &mut tar::Entry<'_, impl Read>) -> Result<bool, FilesArchiveError> {
+pub(crate) fn is_sparse(entry: &mut tar::Entry<'_, impl Read>) -> Result<bool, FilesArchiveError> {
     for extension in entry.pax_extensions()?.into_iter().flatten() {
         if extension?.key_bytes().starts_with(b"GNU.sparse") {
             return Ok(true);

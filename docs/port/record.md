@@ -11962,3 +11962,10 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### Native operator Memory MCP writes (#27541 slice 1)
 
 - The API-key write path is dormant. Before the web client loses its Python route, native Memory writes must serve ordinary logged-in browsers. Before removing the Python MCP path, native Memory writes must serve every agent call Python permits under the applicable policy, and native `surface_memories` must serve every caller class Python serves.
+
+### Portable archive library (#27377, operator lifecycle 6.8)
+
+- Native pack refuses source symlinks and identifies the path. Python can write a symlink entry that its unpack command refuses. Native pack writes both names of a hard-linked pair as regular file data.
+- Unpack validates one private decoded copy before writing. Its PostgreSQL payload comes from that copy, and the operator's maintenance claim covers the database restore and the final file write.
+- Activation requires fd-relative custody for the Gobby home and bootstrap, including locked atomic bootstrap publication, and uses the resolved claimed home as the Docker invocation's working directory. The archive library is dormant.
+- Before activation, unpack must refuse normalized maintenance control paths and roots that alias those paths. Until their restore paths exist, the caller must report that bootstrap and Docker volume members were skipped or refuse the request.
