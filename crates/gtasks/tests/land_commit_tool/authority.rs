@@ -12,7 +12,9 @@ const LANDER_ROLE: &str = "fixture-lander";
 fn a_definition_grants_landing_within_its_task_scope() -> Result<()> {
     with_world(async |world| {
         let land = ["land_tasks"];
-        let cases: [(&[&str], Value, &str, bool); 8] = [
+        // The wildcard holds every permission; the task scope and the machine still refuse.
+        let any = ["*"];
+        let cases: [(&[&str], Value, &str, bool); 12] = [
             (&[], json!({}), LANDER, false),
             (&["direct_integration_commit"], json!({}), LANDER, false),
             (&land, json!({"categories": ["docs"]}), LANDER, false),
@@ -21,6 +23,10 @@ fn a_definition_grants_landing_within_its_task_scope() -> Result<()> {
             (&land, json!({"own_claim_only": true}), LANDER, true),
             (&land, json!({"task_types": ["task"]}), OTHER, true),
             (&land, json!({}), OTHER, true),
+            (&any, json!({"categories": ["docs"]}), LANDER, false),
+            (&any, json!({"own_claim_only": true}), OTHER, false),
+            (&any, json!({}), AWAY, false),
+            (&any, json!({}), LANDER, true),
         ];
         for (lane, (capabilities, scope, caller, allowed)) in cases.into_iter().enumerate() {
             let tip = world.tip()?;
@@ -120,7 +126,7 @@ fn a_project_without_a_local_checkout_is_refused() -> Result<()> {
 fn the_path_grant_covers_every_candidate_path() -> Result<()> {
     with_world(async |world| {
         world.judge(Judge::PathGrant);
-        let cases: [(&[&str], &[&str], bool); 7] = [
+        let cases: [(&[&str], &[&str], bool); 10] = [
             (&DIRECT, &["**"], true),
             (&DIRECT, &["src/**", "docs/*.md"], true),
             (&DIRECT, &["src/**"], false),
@@ -128,6 +134,10 @@ fn the_path_grant_covers_every_candidate_path() -> Result<()> {
             (&DIRECT, &["src/*", "docs/*"], false),
             (&DIRECT, &[], false),
             (&["land_tasks"], &["**"], false),
+            // The wildcard holds the capability; the paths still have to be granted.
+            (&["land_tasks", "*"], &["src/**"], false),
+            (&["land_tasks", "*"], &["**"], true),
+            (&["*"], &["**"], true),
         ];
         for (lane, (capabilities, paths, allowed)) in cases.into_iter().enumerate() {
             let tip = world.tip()?;
