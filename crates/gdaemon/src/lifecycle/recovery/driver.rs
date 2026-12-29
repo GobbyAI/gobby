@@ -63,9 +63,14 @@ impl NoWorkerRecoveryOutcome {
         &self.failed
     }
 
-    /// A native hook barrier slot ran and failed. This is an intermediate round.
+    /// A retryable native recovery slot failed. This is an intermediate round.
     pub fn retryable(&self) -> bool {
         self.retryable
+    }
+
+    /// Only optional Dream reconciliation remains in this admitted generation.
+    pub(crate) fn retrying_dream_only(&self) -> bool {
+        self.retryable && self.failed == [RecoverySlot::MemoryDreamReconcile]
     }
 }
 
@@ -101,6 +106,8 @@ pub struct RecoveryDriver {
     current_horizon: AtomicI64,
     /// A released lifetime ends the initial start horizon, even before the first spawn.
     lifetime_released: AtomicBool,
+    /// Required recovery is ready in the current workerless lease lifetime.
+    native_recovery_ready: AtomicBool,
     /// The runs a slot's step held instead of settling, by slot, with the spawn that held them.
     held: Mutex<(u64, BTreeMap<RecoverySlot, Vec<String>>)>,
     pub(crate) monitor_readiness: crate::periodic::readiness::MonitorReadiness,
@@ -195,6 +202,7 @@ impl RecoveryDriver {
             completed_entries: Mutex::new(HashSet::new()),
             current_horizon: AtomicI64::new(start_horizon_ms),
             lifetime_released: AtomicBool::new(false),
+            native_recovery_ready: AtomicBool::new(false),
             held: Mutex::new((0, BTreeMap::new())),
             monitor_readiness: Default::default(),
         }
@@ -421,6 +429,7 @@ impl RecoveryDriver {
     /// on every exit. A standby or a lost lease also forgets the once-per-process successes
     /// and the recovery completion, so the next spawn drains from its own phase end.
     pub fn after_lifetime(&self, exit: &anyhow::Result<SupervisorExit>, row: &dyn RecoveryRow) {
+        self.native_recovery_ready.store(false, Ordering::SeqCst);
         row.pending();
         if matches!(
             exit,
@@ -440,6 +449,7 @@ impl RecoveryDriver {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.lifetime_released.store(true, Ordering::SeqCst);
+        self.native_recovery_ready.store(false, Ordering::SeqCst);
     }
 
     pub(crate) fn install_epoch_retirement(

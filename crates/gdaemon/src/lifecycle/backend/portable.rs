@@ -123,8 +123,9 @@ impl BackendSupervisor {
                 }
         };
         let mut retries = 0u32;
+        let mut retry_generation = None;
         while current() {
-            let generation = self.generations.next_generation();
+            let generation = retry_generation.unwrap_or_else(|| self.generations.next_generation());
             let Some(outcome) = driver
                 .run_native_round(&**shared(), generation, epoch, current)
                 .await?
@@ -137,9 +138,15 @@ impl BackendSupervisor {
             if !outcome.retryable() {
                 return Ok(Some(outcome));
             }
+            if outcome.retrying_dream_only() {
+                if retry_generation.is_none() {
+                    self.attach_no_worker_outcome(&outcome);
+                }
+                retry_generation = Some(outcome.generation());
+            }
             let delay = crash_delay(retries);
             retries = retries.saturating_add(1);
-            tracing::warn!(target: "gobby.lifecycle", ?outcome, ?delay, "retrying native hook recovery");
+            tracing::warn!(target: "gobby.lifecycle", ?outcome, ?delay, "retrying native recovery");
             tokio::select! { biased;
                 _ = leave_active(lease.clone()) => return Ok(None),
                 _ = tokio::time::sleep(delay) => {}

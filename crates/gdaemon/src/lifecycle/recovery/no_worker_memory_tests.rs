@@ -229,6 +229,7 @@ async fn dream_reconcile_retries_after_config_is_published_on_the_same_lease() {
         "the supervisor must schedule another round"
     );
 
+    process.context.degraded().mark("memory");
     publish_dream_config(&process, usable).await;
     let retry = memory_retry_round(&process, 2).await;
 
@@ -238,6 +239,8 @@ async fn dream_reconcile_retries_after_config_is_published_on_the_same_lease() {
     assert!(retry.failed().is_empty());
     assert!(!retry.retryable());
     assert!(!recovery_pending(&process.row));
+    assert!(process.context.degraded().contains("memory"));
+    process.context.degraded().clear("memory");
     assert!(!process.context.degraded().contains("memory"));
     assert!(process.claims_dreams());
     assert_eq!(process.status(ORPHAN).await, "interrupted");
