@@ -9,6 +9,7 @@ use gobby_agents::runs::relaunch as transitions;
 use gobby_agents::spawn_eligibility::MAX_AGENT_DEPTH;
 use gobby_agents::spawn_write_grants::revalidate_write_grant;
 use gobby_core::postgres_pool::Transaction;
+use gobby_templates::{FencedReadError, read_enabled_agent_definition_fenced};
 use gobby_terminals::workspace_placement::PlacementTarget;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -120,8 +121,16 @@ impl Parked {
         )
     }
 
-    /// The authority a successor needs, read in the transaction that writes it.
+    /// The authority a successor needs, read in the transaction that writes it. No definition
+    /// can change between this check and that commit.
     pub(super) async fn recheck(&self, tx: &Transaction<'_>, project: Uuid) -> Result<(), String> {
+        if let Some(agent) = self.agent.as_deref() {
+            // Read for its locks. `defined` answers behind them, as it did for the plan.
+            match read_enabled_agent_definition_fenced(tx, agent, Some(project)).await {
+                Ok(_) | Err(FencedReadError::Invalid) => {}
+                Err(error) => return Err(format!("resume_preflight_failed:{error}")),
+            }
+        }
         match self.defined(tx, project).await {
             Ok(true) => self.check_grant().await,
             Ok(false) => Err(self.undefined()),
