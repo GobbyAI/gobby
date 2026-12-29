@@ -12,9 +12,15 @@ pub(super) struct FencedChat {
     pub(super) preparing: Notify,
     pub(super) allow_prepare: Notify,
     attempted_streams: Mutex<Vec<String>>,
+    write_failure: Mutex<Option<String>>,
 }
 
 impl FencedChat {
+    pub(super) fn record_write_failure(&self, error: anyhow::Error) -> TurnStreamError {
+        *self.write_failure.lock().unwrap() = Some(format!("{error:?}"));
+        TurnStreamError::Internal
+    }
+
     pub(super) async fn save_answer(&self, request: &TurnRequest) -> Result<()> {
         self.attempted_streams
             .lock()
@@ -76,7 +82,8 @@ async fn lease_loss_retires_old_chat_before_a_fresh_fence_admits_turns() -> Resu
         hub.admin
             .client
             .batch_execute(&format!(
-                "CREATE TABLE {schema}.retirement_answers (\
+                "GRANT SELECT ON {schema}.deployment_runtime TO gobby_daemon_runtime; \
+                 CREATE TABLE {schema}.retirement_answers (\
                  position bigint GENERATED ALWAYS AS IDENTITY, session_id text NOT NULL, \
                  request_id text PRIMARY KEY); \
                  GRANT SELECT, INSERT ON {schema}.retirement_answers TO gobby_daemon_runtime; \
@@ -103,6 +110,7 @@ async fn lease_loss_retires_old_chat_before_a_fresh_fence_admits_turns() -> Resu
             preparing: Notify::new(),
             allow_prepare: Notify::new(),
             attempted_streams: Mutex::new(Vec::new()),
+            write_failure: Mutex::new(None),
         });
         let probe = Arc::new(ChatProbe {
             fenced: Some(fenced.clone()),
@@ -121,7 +129,11 @@ async fn lease_loss_retires_old_chat_before_a_fresh_fence_admits_turns() -> Resu
             status
                 .wait_for(|status| matches!(status, BackendStatus::Stopped))
                 .await?;
-            assert_answer(&send(&runtime, "before-loss").await?, "before-loss");
+            assert_answer(
+                &send(&runtime, "before-loss").await?,
+                "before-loss",
+                &fenced,
+            );
             let baseline = vec![(SESSION.into(), "before-loss".into())];
             assert_eq!(answers(hub).await?, baseline);
 
@@ -213,7 +225,7 @@ async fn lease_loss_retires_old_chat_before_a_fresh_fence_admits_turns() -> Resu
                     .and_then(|config| config.mode),
                 plan
             );
-            assert_answer(&send(&runtime, "after-loss").await?, "after-loss");
+            assert_answer(&send(&runtime, "after-loss").await?, "after-loss", &fenced);
             assert_eq!(
                 answers(hub).await?,
                 [
@@ -234,11 +246,12 @@ async fn lease_loss_retires_old_chat_before_a_fresh_fence_admits_turns() -> Resu
     .await
 }
 
-fn assert_answer(frames: &[Value], request: &str) {
+fn assert_answer(frames: &[Value], request: &str, fenced: &FencedChat) {
     assert!(
         frames.iter().any(|frame| {
             frame["type"] == "chat_stream" && frame["content"] == format!("answer: {request}")
         }),
-        "expected streamed answer for {request}: {frames:?}"
+        "expected streamed answer for {request}: {frames:?}, fixture write error: {:?}",
+        fenced.write_failure.lock().unwrap().as_deref(),
     );
 }

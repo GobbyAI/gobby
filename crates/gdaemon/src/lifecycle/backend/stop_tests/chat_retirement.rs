@@ -159,7 +159,7 @@ impl TurnHost for ChatProbe {
                 fenced
                     .save_answer(request)
                     .await
-                    .map_err(|_| TurnStreamError::Internal)?;
+                    .map_err(|error| fenced.record_write_failure(error))?;
             }
             output
                 .chunk(TurnChunk {
