@@ -257,7 +257,8 @@ impl Harness {
         );
         let native = NativeTools::new(registry, table, sessions.clone())
             .with_post_dispatch(completion as Arc<dyn PostDispatch>);
-        let entry = CallEntry::new(Arc::new(native), Arc::new(Registry::new()), self.upstream());
+        let entry = CallEntry::new(Arc::new(native), Arc::new(Registry::new()), self.upstream())
+            .with_metrics_pool(Arc::clone(&self.hub.pool));
         let arguments = Map::from_iter([("label".into(), json!(label))]);
         let result = runtime
             .block_on(entry.call(EntryCall {

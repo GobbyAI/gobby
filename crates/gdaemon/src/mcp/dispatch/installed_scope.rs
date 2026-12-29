@@ -702,7 +702,7 @@ async fn bind_fixture_effect(
         .policy_not_after
         .set(tokio::time::Instant::now() + policy.deadline())
         .expect("the fixture sets the admission deadline once");
-    Ok(bind_native_dispatch(&parts, &context, call, Some(policy)).await)
+    Ok(bind_native_dispatch(&parts, &context, call, Some(policy), Some(pool)).await)
 }
 
 #[cfg(test)]

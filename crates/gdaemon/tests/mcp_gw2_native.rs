@@ -37,6 +37,8 @@ const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
+#[path = "mcp_gw2_native_successor.rs"]
+mod native_successor;
 #[path = "mcp_gw2_native_task_reads.rs"]
 mod native_task_reads;
 
