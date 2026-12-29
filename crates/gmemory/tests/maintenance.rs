@@ -826,12 +826,13 @@ async fn reconcile_and_reindex_match_python() {
     let db = Arc::new(database().await);
     let (unconfigured, _) = fixture(&db, None).await;
     let mut differences = Vec::new();
-    for case in [RECONCILE_DRY, RECONCILE_INVALID, REINDEX_ABSENT] {
+    for case in [RECONCILE_DRY, RECONCILE_INVALID] {
         compare(&unconfigured, case, &[], &mut differences).await;
     }
     let empty_vectors = Vectors::start(Arc::clone(&db), &[]).await;
     let (configured, context) = fixture(&db, Some(&empty_vectors)).await;
     compare(&configured, REINDEX, &[], &mut differences).await;
+    compare(&configured, REINDEX_ABSENT, &[], &mut differences).await;
     compare_mcp(&context, MCP_REINDEX, &[], &mut differences).await;
     assert!(
         differences.is_empty(),
