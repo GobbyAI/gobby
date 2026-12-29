@@ -16,7 +16,7 @@ use gobby_core::mcp::LauncherScope;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_pipelines::executions::{ExecutionStore, pipeline_execution_definition_json};
-use gobby_pipelines::executor::{ToolCall, ToolCallFailure, ToolHost, ToolReply};
+use gobby_pipelines::executor::{MemoryStepAudit, ToolCall, ToolCallFailure, ToolHost, ToolReply};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -189,16 +189,19 @@ impl PipelineToolHost {
         }
         let reply = self
             .entry
-            .call_in_process(InProcessCall {
-                authority,
-                session_id: session.as_deref(),
-                project_id: Some(&project),
-                call: CanonicalCall {
-                    server,
-                    tool: call.tool,
-                    arguments,
+            .call_in_process_with_memory_audit(
+                InProcessCall {
+                    authority,
+                    session_id: session.as_deref(),
+                    project_id: Some(&project),
+                    call: CanonicalCall {
+                        server,
+                        tool: call.tool,
+                        arguments,
+                    },
                 },
-            })
+                native.then(|| MemoryStepAudit::new(Arc::clone(&self.pool), row)),
+            )
             .await;
         Ok(ToolReply::Value(reply))
     }

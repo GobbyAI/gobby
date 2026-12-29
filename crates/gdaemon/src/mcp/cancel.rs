@@ -552,6 +552,14 @@ impl CallEntry {
     /// Only a Native tool is served in process. A memory write alone is bound under the
     /// step's scope, evaluated by the entry's policy by the policy pass's own deadline.
     pub async fn call_in_process(&self, call: InProcessCall<'_>) -> Value {
+        self.call_in_process_with_memory_audit(call, None).await
+    }
+
+    pub(crate) async fn call_in_process_with_memory_audit(
+        &self,
+        call: InProcessCall<'_>,
+        audit: Option<gobby_pipelines::executor::MemoryStepAudit>,
+    ) -> Value {
         let mut canonical = call.call;
         let caller = canonical.clone();
         canonical.server = routed(self.tools.table(), &canonical.server, &canonical.tool);
@@ -583,7 +591,14 @@ impl CallEntry {
                 .policy_not_after
                 .get_or_init(|| context.policy_deadline(policy.deadline()));
             match in_process::bind_daemon_owned_step(&context, &canonical, &*policy).await {
-                Ok(bound) => Some(bound),
+                Ok(bound) => {
+                    if let Some(audit) = audit
+                        && in_process::memory::attach_step_audit(&bound, audit).is_err()
+                    {
+                        return super::call_tool::failure("Memory write audit unavailable");
+                    }
+                    Some(bound)
+                }
                 Err(_) => return super::call_tool::failure("policy evaluation unavailable"),
             }
         } else {
