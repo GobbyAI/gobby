@@ -539,6 +539,56 @@ async fn agy_default_registry_refuses_even_when_a_fake_is_first_on_path() -> Res
 }
 
 #[tokio::test]
+async fn serving_stop_keeps_agy_retryable_if_watchdog_proof_misses_the_cutoff() -> Result<()> {
+    use crate::hosts::tests::watchdog_fixture::{HeldWatchdog, WATCHDOG_LIMIT, process_exists};
+    let mut fixture = Fixture::new("")?;
+    let host = Arc::get_mut(&mut fixture.host).expect("fixture owns AGY host");
+    let config = Arc::get_mut(&mut host.config).context("fixture owns AGY launch config")?;
+    let watchdog = HeldWatchdog::new(&config.watchdog_executable)?;
+    config.watchdog_executable = watchdog.executable();
+    let request = request();
+    let mut launch = fixture.launch();
+    launch.agy_hook_proof = Some(fixture.proof(&request.target)?);
+    let pid = tokio::select! {
+        pid = watchdog.entered() => pid?,
+        _ = fixture.host.start(&request, launch) => {
+            anyhow::bail!("AGY startup finished before the watchdog acknowledgement")
+        }
+    };
+    assert!(process_exists(pid), "fixture has an unconfirmed AGY child");
+    let cutoff = tokio::time::Instant::now() + Duration::from_millis(500);
+    let stopped = tokio::time::timeout_at(
+        cutoff + Duration::from_secs(1),
+        fixture.host.stop_serving(&request.target, cutoff),
+    )
+    .await;
+    let child_pending = process_exists(pid);
+
+    watchdog.release()?;
+    let retry_deadline = tokio::time::Instant::now() + WATCHDOG_LIMIT;
+    let retried = tokio::time::timeout_at(
+        retry_deadline,
+        fixture.host.stop_serving(&request.target, retry_deadline),
+    )
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    assert!(matches!(retried, crate::hosts::StopOutcome::Stopped));
+    assert!(
+        !process_exists(pid),
+        "fixture retry reaps the original child"
+    );
+
+    assert!(
+        stopped
+            .expect("serving stop returns when the AGY proof cutoff expires")
+            .is_err(),
+        "serving stop must refuse a missing AGY watchdog proof"
+    );
+    assert!(child_pending, "fixture withheld the watchdog proof");
+    Ok(())
+}
+
+#[tokio::test]
 async fn agy_failed_stop_keeps_the_same_child_for_retry() -> Result<()> {
     let fixture = Fixture::new("launch *\nsleep 60000\nexit 0\n")?;
     let request = request();

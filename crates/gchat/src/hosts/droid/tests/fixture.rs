@@ -378,6 +378,54 @@ fn target() -> TurnIdentity {
     }
 }
 
+#[tokio::test]
+async fn serving_stop_reaps_droid_during_a_blocked_prompt_write() {
+    use gobby_core::process_identity::table::is_alive;
+    use tokio::time::{Instant, timeout, timeout_at};
+
+    let script = format!(
+        "{}reply-json-rpc {}\nhang\n",
+        super::START,
+        super::initialized()
+    );
+    let fixture = Fixture::new(&script, ChatMode::Bypass);
+    fixture.prepare("ready").await.expect("initialize Droid");
+    let pid = fixture.child_id().await;
+    assert!(is_alive(pid), "fixture owns a live Droid child");
+
+    let prompt = "x".repeat(256 * 1024);
+    let mut turn = std::pin::pin!(fixture.turn("blocked-write", &prompt));
+    let blocked = async {
+        while timeout(Duration::from_millis(50), fixture.owns_child())
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut turn => panic!("Droid prompt completed while the fixture cannot read"),
+        result = timeout(Duration::from_secs(12), blocked) => {
+            result.expect("fixture holds the connection across the blocked write");
+        }
+    }
+
+    let target = target();
+    let cutoff = Instant::now() + Duration::from_secs(1);
+    let (turn, (stopped, child_gone)) = tokio::join!(timeout(WAIT, turn), async {
+        let stopped = timeout_at(cutoff, fixture.provider.stop_serving(&target, cutoff)).await;
+        (stopped, !is_alive(pid))
+    });
+    turn.expect("fixture turn settles after its write stops");
+    fixture.stop().await;
+    assert!(!is_alive(pid), "fixture cleanup reaps the child");
+
+    stopped
+        .expect("serving stop finishes before the Droid cutoff")
+        .expect("serving stop confirms Droid exit");
+    assert!(child_gone, "Droid child survived serving stop");
+}
+
 struct Ports {
     cwd: PathBuf,
     mode: ChatMode,

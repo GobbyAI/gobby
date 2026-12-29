@@ -1423,6 +1423,29 @@ async fn a_stop_after_a_dropped_start_returns_when_its_process_is_gone() {
     assert!(rig.host.chat(&target()).is_none());
 }
 
+#[tokio::test]
+async fn serving_stop_reaps_claude_while_initialization_is_hung() {
+    let rig = cut_start().await;
+    assert!(first_runs(&rig), "fixture owns a live Claude child");
+    let target = target();
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stopped = tokio::time::timeout_at(cutoff, rig.host.stop_serving(&target, cutoff)).await;
+    let child_gone = !first_runs(&rig);
+
+    rig.touch("go");
+    tokio::time::timeout(Duration::from_secs(12), rig.host.stop(&target))
+        .await
+        .expect("released fixture cleanup returns")
+        .expect("released fixture cleanup confirms exit");
+    assert!(!first_runs(&rig), "fixture cleanup reaps the child");
+
+    stopped
+        .expect("serving stop finishes before the Claude cutoff")
+        .expect("serving stop confirms Claude exit");
+    assert!(child_gone, "Claude child survived serving stop");
+    assert!(rig.host.chat(&target).is_none());
+}
+
 // History
 
 #[tokio::test]

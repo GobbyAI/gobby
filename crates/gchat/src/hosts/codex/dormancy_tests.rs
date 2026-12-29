@@ -7,6 +7,10 @@ use crate::turn_output::TurnStreamError;
 use crate::ws_turn::{TurnRequest, TurnSession};
 
 const MARKER_PATH: &str = "GOBBY_CODEX_TEST_DORMANCY_MARKER";
+const STUBBORN: &str = r#"trap '' TERM
+printf '%s\n' "$$" > "$root/stubborn-pid"
+event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'
+while :; do sleep 0.02; done"#;
 
 #[tokio::test]
 async fn default_registry_and_nonabsolute_executable_refuse_without_launching_codex() {
@@ -124,11 +128,7 @@ async fn failed_stop_keeps_the_same_connection_available_for_retry() {
 
 #[tokio::test]
 async fn cancelled_stop_keeps_the_original_process_until_retry_reaps_it() {
-    let stubborn = r#"trap '' TERM
-printf '%s\n' "$$" > "$root/stubborn-pid"
-event 'turn/completed' '{"threadId":"thread-a","turn":{"id":"turn-a","status":"completed"}}'
-while :; do sleep 0.02; done"#;
-    let fixture = Fixture::new(stubborn, None);
+    let fixture = Fixture::new(STUBBORN, None);
     finished(fixture.turn()).await;
     let target = target();
     let session = fixture.provider.session(&target).unwrap();
@@ -161,6 +161,36 @@ while :; do sleep 0.02; done"#;
         fixture.provider.stop(&target).await,
         Ok(StopOutcome::AlreadyGone)
     ));
+}
+
+#[tokio::test]
+async fn serving_stop_reaps_codex_before_its_graceful_stop_deadline() {
+    let fixture = Fixture::new(STUBBORN, None);
+    finished(fixture.turn()).await;
+    let target = target();
+    let pid: u32 = fs::read_to_string(fixture.root.join("stubborn-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = || gobby_core::process_identity::table::is_alive(pid);
+    assert!(alive(), "fixture owns a live Codex child");
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stopped =
+        tokio::time::timeout_at(cutoff, fixture.provider.stop_serving(&target, cutoff)).await;
+    let child_gone = !alive();
+
+    tokio::time::timeout(LIMIT, fixture.provider.stop(&target))
+        .await
+        .expect("fixture cleanup returns")
+        .expect("fixture cleanup confirms exit");
+    assert!(!alive(), "fixture cleanup reaps the child");
+
+    stopped
+        .expect("serving stop finishes before the Codex cutoff")
+        .expect("serving stop confirms Codex exit");
+    assert!(child_gone, "Codex child survived serving stop");
+    assert_eq!(process_markers(&fixture.wire()), ["start"]);
 }
 
 #[tokio::test]
