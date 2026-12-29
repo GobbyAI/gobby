@@ -116,9 +116,33 @@ impl ConfigFixture {
         revision: i64,
         timeout: Duration,
     ) -> Result<Value> {
+        self.wait_for_publication(db, revision, None, timeout)
+    }
+
+    fn wait_for_publication(
+        &self,
+        db: &mut postgres::Client,
+        revision: i64,
+        after_epoch: Option<i64>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let deadline = Instant::now() + timeout;
         loop {
-            let row = self.published(db)?;
+            let row = match after_epoch {
+                Some(epoch) => db
+                    .query_opt(
+                        "SELECT config.revision, config.state::text FROM config_active_state AS config
+                         JOIN deployment_runtime AS runtime USING (deployment_token)
+                         WHERE deployment_token = $1 AND runtime.fencing_epoch > $2
+                           AND config.published_at >= runtime.epoch_updated_at",
+                        &[&self.token, &epoch],
+                    )?
+                    .map(|row| -> Result<_> {
+                        Ok((row.try_get(0)?, serde_json::from_str(row.try_get(1)?)?))
+                    })
+                    .transpose()?,
+                None => self.published(db)?,
+            };
             if let Some((seen, state)) = row.as_ref()
                 && *seen == revision
             {
@@ -126,7 +150,7 @@ impl ConfigFixture {
             }
             anyhow::ensure!(
                 Instant::now() < deadline,
-                "active configuration did not publish revision {revision}; last revision: {:?}",
+                "active configuration did not publish revision {revision}, after epoch {after_epoch:?}; last revision: {:?}",
                 row.as_ref().map(|(seen, _)| seen)
             );
             std::thread::sleep(Duration::from_millis(100));
@@ -272,6 +296,64 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
     );
     assert_eq!(state["active_values"][RESTART], 3);
     assert_eq!(state["pending_restart_keys"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn active_config_readmission_keeps_restart_values_pending() -> Result<()> {
+    let run = ready_database().context("active configuration test requires the isolated hub")?;
+    let fixture = ConfigFixture::new(&run)?;
+    let mut db = client(run.url())?;
+    let initial = fixture.write(
+        0,
+        &[("test_mode", "true"), (LIVE, "false"), (RESTART, "2")],
+        Vec::new(),
+    )?;
+    let mut daemon = boot(&fixture.root, "active-config-readmission");
+    fixture.ready(&mut daemon)?;
+    let epoch: i64 = db
+        .query_one(
+            "SELECT fencing_epoch FROM deployment_runtime WHERE deployment_token = $1",
+            &[&fixture.token],
+        )?
+        .get(0);
+
+    let changed = fixture.write(initial, &[(LIVE, "true"), (RESTART, "3")], Vec::new())?;
+    let state = fixture.wait_for_revision(&mut db, changed, Duration::from_secs(10))?;
+    assert_eq!(state["active_values"][LIVE], true);
+    assert_eq!(state["active_values"][RESTART], 2);
+    let ended: bool = db
+        .query_one(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND application_name LIKE 'gobby-lease-v1:%'",
+            &[],
+        )?
+        .get(0);
+    assert!(
+        ended,
+        "the isolated daemon's lease connection must be ended"
+    );
+
+    // The old publication remains readable until the same child admits services again.
+    let state = fixture
+        .wait_for_publication(&mut db, changed, Some(epoch), Duration::from_secs(60))
+        .with_context(|| {
+            format!(
+                "daemon did not republish under a new lease: {}",
+                daemon.stderr()
+            )
+        })?;
+    assert!(
+        daemon.exited().is_none(),
+        "the original child is still running"
+    );
+    assert_eq!(state["active_values"][LIVE], true);
+    assert_eq!(state["desired_values"][RESTART], 3);
+    assert_eq!(
+        state["active_values"][RESTART], 2,
+        "re-admission in the same process preserves the restart-only value"
+    );
+    assert_eq!(state["pending_restart_keys"], json!([RESTART]));
     Ok(())
 }
 
