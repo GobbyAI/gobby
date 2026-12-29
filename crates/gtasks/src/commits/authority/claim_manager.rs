@@ -33,13 +33,13 @@ impl ClaimManager {
         current_machine: &str,
         refusal: CommitError,
     ) -> Result<Self, CommitError> {
-        let conflict =
-            matches!(&refusal, CommitError::Refused { code, .. } if *code == TASK_CLAIM_CONFLICT);
+        if !matches!(&refusal, CommitError::Refused { code, .. } if *code == TASK_CLAIM_CONFLICT) {
+            return Err(refusal);
+        }
         let Verified::Session { session, project } = verified(ctx, tool)? else {
             return Err(refusal);
         };
-        let (true, Ok(project), Ok(session), Ok(machine)) = (
-            conflict,
+        let (Ok(project), Ok(session), Ok(machine)) = (
             Uuid::parse_str(project),
             Uuid::parse_str(session),
             Uuid::parse_str(current_machine),
