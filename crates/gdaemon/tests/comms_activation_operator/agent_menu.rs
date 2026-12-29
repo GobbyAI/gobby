@@ -136,6 +136,18 @@ impl Native {
         agent_menu_press(&self.rig, issuer, &self.loopback, action, payload).await
     }
 
+    async fn stored_inbound(&self, channel: &ChannelConfig) -> Result<i64> {
+        let client = self.rig.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT count(*) FROM comms_messages \
+                 WHERE channel_id = $1 AND direction = 'inbound'",
+                &[&channel.id],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     /// The platform ids of the stored menus, oldest first.
     async fn menu_ids(&self, channel: &ChannelConfig) -> Result<Vec<String>> {
         let client = self.rig.pool.get().await?;
@@ -705,6 +717,53 @@ async fn markup_in_a_name_is_shown_as_it_is() -> Result<()> {
     let answer = sent.last().context("an answer")?;
     let text = "Active agent: [Z](Https://E.Test) `C` \\";
     assert!(says(answer, text), "{answer}");
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// A press by a sender that only `*` admits is stored and refused in words. A press by a sender
+/// that a named list leaves out, such as one removed from it, is dropped, as in Python's
+/// `admit_inbound_message`.
+#[tokio::test]
+async fn a_refused_press_is_answered_only_when_the_channel_admits_its_sender() -> Result<()> {
+    let native = Native::new().await?;
+    let seat = native.named_seat("alpha-seat").await?;
+    for (case, listed, expected) in [("wildcard", "*", 1), ("unlisted", "4999", 0)] {
+        let mut channel = telegram_channel(&format!("menu-refused-{case}"), native.project);
+        channel
+            .config_json
+            .insert("allow_from".into(), json!([listed]));
+        native.rig.seed_channel(&channel).await?;
+        native.start(&channel).await?;
+        let target = native.target(&channel).await?;
+        for (press, payload) in [
+            (
+                "page",
+                json!({"op": "page", "channel_id": channel.id, "page": 0}),
+            ),
+            (
+                "choice",
+                json!({"op": "set", "channel_id": channel.id, "session_id": seat, "page": 0}),
+            ),
+        ] {
+            let action = Some("agent_target");
+            let update =
+                agent_menu_press(&native.rig, &channel, &native.loopback, action, payload).await?;
+            let sent_before = native.sends().len();
+            let stored_before = native.stored_inbound(&channel).await?;
+            deliver_telegram_update(&native.rig, &channel, &update).await?;
+            let answers = native.sends().split_off(sent_before);
+            assert_eq!(answers.len(), expected, "{case} {press}: {answers:?}");
+            for answer in &answers {
+                assert_eq!(answer["text"], NOT_AUTHORIZED, "{case} {press}");
+                assert!(keyboard(answer).is_empty(), "{case} {press}: {answer}");
+            }
+            let stored = native.stored_inbound(&channel).await? - stored_before;
+            assert_eq!(stored, i64::try_from(expected)?, "{case} {press}: rows");
+            assert!(native.edits().is_empty(), "{case} {press}");
+            assert_eq!(native.target(&channel).await?, target, "{case} {press}");
+        }
+    }
     native.rig.activation.runtime().stop().await;
     Ok(())
 }
