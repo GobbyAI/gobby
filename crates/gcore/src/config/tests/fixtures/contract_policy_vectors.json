@@ -3588,6 +3588,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "session_lifecycle.liveness_poll_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "session_lifecycle.stale_session_timeout_hours",
       "public": "plain",
       "removed": false

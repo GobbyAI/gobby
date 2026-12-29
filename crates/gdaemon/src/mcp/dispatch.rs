@@ -239,6 +239,16 @@ pub enum PolicyError {
     Refused,
 }
 
+impl PolicyError {
+    /// The error text of a call this ended before its dispatch.
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            Self::Unavailable => "policy evaluation unavailable",
+            Self::Refused => "policy evaluation refused",
+        }
+    }
+}
+
 /// The outcome of evaluating scope for a verified canonical call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolScopeEvaluation {

@@ -340,8 +340,8 @@
     "note": "Python handler `src/gobby/mcp_proxy/tools/hub.py:291` (`create_hub_registry::list_cross_project_sessions`); blocked on #21562 Sessions and transcripts to port cross-project session queries. #21570 MCP front door flip must re-front this registry onto Rust."
   },
   "MCP gobby-hub:list_cross_project_tasks": {
-    "status": "proxied",
-    "note": "Python handler `src/gobby/mcp_proxy/tools/hub.py:206` (`create_hub_registry::list_cross_project_tasks`); blocked on #21560 Tasks to port cross-project task queries. #21570 MCP front door flip must re-front this registry onto Rust."
+    "status": "delegated",
+    "note": "Native via `crates/gtasks/src/mcp/ops.rs` in the ordinary serve registry. `tests/contracts/v3/tasks_mcp_list_cross_project_tasks_ok.json` supplies the recorded answer."
   },
   "HTTP GET /api/admin/cron/active-run-count": {
     "status": "dropped by decision #25943",

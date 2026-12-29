@@ -300,12 +300,12 @@
     "note": "Python `src/gobby/servers/routes/api_keys.py::create_api_keys_router.<locals>.revoke_key (line 179)`; blocked on native Rust handler for `HTTP DELETE /api/auth/keys/{key_id}`. Owner: #21568 Remaining route families. #21555 API keys/node registration and #23271 key issuance delivered the Stage 1 key boundary; CRUD still executes in Python."
   },
   "HTTP DELETE /api/config/prompts/{path:path}": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_prompts.py::register_prompt_routes.<locals>.delete_prompt_override (line 187)`; blocked on Rust config/runtime family handler for `HTTP DELETE /api/config/prompts/{path:path}` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP DELETE /api/config/secrets/{name}": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_secrets.py::register_secret_routes.<locals>.delete_secret (line 144)`; blocked on Rust config/runtime family handler for `HTTP DELETE /api/config/secrets/{name}` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP DELETE /api/mcp/servers/{name}": {
     "status": "proxied",
@@ -356,40 +356,40 @@
     "note": "Python `src/gobby/servers/routes/auth.py::create_auth_router.<locals>.auth_status (line 190)`; blocked on native Rust handler for `HTTP GET /api/auth/status`. Owner: #21568 Remaining route families."
   },
   "HTTP GET /api/config/effective": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_effective.py::register_effective_routes.<locals>.get_effective_config (line 82)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/effective` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP GET /api/config/prompts": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_prompts.py::register_prompt_routes.<locals>.list_prompts (line 34)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/prompts` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP GET /api/config/prompts/{path:path}": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_prompts.py::register_prompt_routes.<locals>.get_prompt_detail (line 98)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/prompts/{path:path}` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP GET /api/config/schema": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_values.py::register_value_routes.<locals>.get_config_schema (line 20)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/schema` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP GET /api/config/secrets": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_secrets.py::register_secret_routes.<locals>.list_secrets (line 108)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/secrets` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP GET /api/config/template": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_templates.py::register_template_routes.<locals>.get_config_template (line 20)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/template` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP GET /api/config/tool-approvals/global": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_tool_approvals.py::register_tool_approval_routes.<locals>.get_global_tool_approval_rules (line 27)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/tool-approvals/global` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.tool-approvals.read-failure`."
   },
   "HTTP GET /api/config/ui-settings": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_ui_settings.py::register_ui_setting_routes.<locals>.get_ui_settings (line 37)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/ui-settings` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.ui-settings.read-failure`."
   },
   "HTTP GET /api/config/values": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_values.py::register_value_routes.<locals>.get_config_values (line 24)`; blocked on Rust config/runtime family handler for `HTTP GET /api/config/values` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.values.read-failure`."
   },
   "HTTP GET /api/health": {
     "status": "proxied",
@@ -432,12 +432,12 @@
     "note": "Python `src/gobby/servers/routes/providers.py::create_providers_router.<locals>.get_provider_usage (line 404)`; blocked on native Rust handler for `HTTP GET /api/providers/{provider}/usage`. Owner: #21568 Remaining route families."
   },
   "HTTP GET /api/runtime/config": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/runtime_config.py::create_runtime_config_router.<locals>.get_runtime_config (line 22)`; blocked on Rust config/runtime family handler for `HTTP GET /api/runtime/config` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP PATCH /api/config/values": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_values.py::register_value_routes.<locals>.patch_config_values (line 32)`; blocked on Rust config/runtime family handler for `HTTP PATCH /api/config/values` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.patch.body-parse-422`, `a1-config.patch.validation-detail`, `a1-config.patch.body-limit-413`, `a1-config.patch.timezone-names`, `a1-config.per-key.field-limits`."
   },
   "HTTP PATCH /api/mcp/servers/{name}": {
     "status": "proxied",
@@ -488,20 +488,20 @@
     "note": "Python `src/gobby/servers/routes/auth.py::create_auth_router.<locals>.logout (line 178)`; blocked on native Rust handler for `HTTP POST /api/auth/logout`. Owner: #21568 Remaining route families."
   },
   "HTTP POST /api/config/export": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_import_export.py::register_import_export_routes.<locals>.export_config (line 23)`; blocked on Rust config/runtime family handler for `HTTP POST /api/config/export` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.export.body-limit-413`."
   },
   "HTTP POST /api/config/import": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_import_export.py::register_import_export_routes.<locals>.import_config (line 34)`; blocked on Rust config/runtime family handler for `HTTP POST /api/config/import` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.import.body-parse-422`, `a1-config.import.validation-detail`, `a1-config.import.strict-candidate`, `a1-config.import.yaml-error-text`, `a1-config.import.yaml-limits`, `a1-config.import.yaml-large-numbers`, `a1-config.import.body-limit-413`, `a1-config.import.timezone-names`."
   },
   "HTTP POST /api/config/secrets": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_secrets.py::register_secret_routes.<locals>.save_secret (line 124)`; blocked on Rust config/runtime family handler for `HTTP POST /api/config/secrets` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP POST /api/config/validation-detection/preview": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_validation_detection.py::register_validation_detection_routes.<locals>.preview_validation_detection (line 34)`; blocked on Rust config/runtime family handler for `HTTP POST /api/config/validation-detection/preview` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP POST /api/internal/mcp-compat/tools/call": {
     "status": "delegated",
@@ -564,8 +564,8 @@
     "note": "Python `src/gobby/servers/routes/mcp/endpoints/execution.py::mcp_proxy (line 766)`; blocked on Rust MCP transport/discovery/execution handler for `HTTP POST /api/mcp/{server_name}/tools/{tool_name}`. Owner: #21570 MCP front door flip; prerequisite: #21566 External-MCP transport multiplexer."
   },
   "HTTP POST /api/runtime/handshake": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/runtime_handshake.py::create_runtime_handshake_router.<locals>.handshake (line 147)`; blocked on Rust config/runtime family handler for `HTTP POST /api/runtime/handshake` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP POST /api/runtime/handshake/challenge": {
     "status": "proxied",
@@ -576,16 +576,16 @@
     "note": "Python `src/gobby/servers/routes/signed_request.py:40` (`create_signed_request_router.<locals>.issue_nonce`); blocked on Rust config/runtime family handler for `HTTP POST /api/runtime/signed-request/nonce` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
   },
   "HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_generation_endpoints.py::register_generation_endpoint_routes.<locals>.activate_generation_endpoint (line 43)`; blocked on Rust config/runtime family handler for `HTTP PUT /api/config/generation-endpoints/{endpoint_name}/activate` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP PUT /api/config/prompts/{path:path}": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_prompts.py::register_prompt_routes.<locals>.save_prompt_override (line 138)`; blocked on Rust config/runtime family handler for `HTTP PUT /api/config/prompts/{path:path}` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`."
   },
   "HTTP PUT /api/config/template": {
-    "status": "proxied",
-    "note": "Python `src/gobby/servers/routes/configuration_templates.py::register_template_routes.<locals>.save_config_template (line 31)`; blocked on Rust config/runtime family handler for `HTTP PUT /api/config/template` and its delegate flip. Owner: #21559 Config, runtime handshake, and grant issuing."
+    "status": "delegated",
+    "note": "Native for the caller classes in `crates/gruntime/src/lib.rs::NATIVE_ROUTES`. D84 fixture entries in `tests/contracts/a1_config_parity_waivers.json`: `a1-config.template-put.body-parse-422`, `a1-config.template-put.validation-detail`, `a1-config.template-put.strict-candidate`, `a1-config.template-put.yaml-error-text`, `a1-config.template-put.yaml-limits`, `a1-config.template-put.yaml-large-numbers`, `a1-config.template-put.body-limit-413`, `a1-config.template-put.timezone-names`."
   },
   "HTTP PUT /api/mcp/servers/{name}": {
     "status": "proxied",

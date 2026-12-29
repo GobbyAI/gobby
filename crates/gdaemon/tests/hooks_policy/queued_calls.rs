@@ -576,15 +576,22 @@ fn an_inline_required_call_that_uses_up_the_hook_blocks_too() -> Result<()> {
     Ok(())
 }
 
+/// A tool decision that starts inside the reserve has no time for its reads, so the door refuses
+/// the tool before any call.
 #[test]
-fn a_required_call_inside_the_reserve_blocks_without_starting() -> Result<()> {
+fn a_required_call_inside_the_reserve_is_refused_without_starting() -> Result<()> {
     let hub = claude_hub()?;
     queue(&hub, "before_tool", json!([required(QUEUED)]))?;
     let door = Door::reserving(&hub, 25.0)?;
 
-    let answer = door.deliver_in_time(&before_tool(&hub).deadline(within(20)))?;
+    let refused = door
+        .answer(&before_tool(&hub).deadline(within(20)))?
+        .map(|answer| answer.text);
 
-    assert_failed(&answer, QUEUED);
+    assert!(
+        matches!(refused, Err(AdapterExecutionError::Unavailable { .. })),
+        "{refused:?}"
+    );
     assert_eq!(door.ran()?, Vec::<&str>::new());
     Ok(())
 }

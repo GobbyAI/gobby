@@ -86,8 +86,8 @@ async fn the_terminal_lease_is_bound_at_start_and_settled_at_stop() -> Result<()
     for (route, backend, bound) in [
         (RouteBackend::Proxy, RouteBackend::Native, true),
         (RouteBackend::Proxy, RouteBackend::Proxy, false),
-        // Python no longer owns the host, so the write route owns its registry.
-        (RouteBackend::Native, RouteBackend::Native, false),
+        // The owner of the host always serves its viewers, because Python cannot reach it.
+        (RouteBackend::Native, RouteBackend::Native, true),
     ] {
         let families = terminal_process(backend)?;
         let handle = families

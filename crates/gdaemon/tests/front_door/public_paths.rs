@@ -278,7 +278,7 @@ async fn off_the_public_paths_an_unparsed_bearer_goes_to_python_and_a_schemeless
     let door = proxied_public_door(backend, resolver.clone());
     let (prefixes, paths) = python_public_lists();
     let mut off_public = vec![
-        "/api/tasks".to_owned(),
+        "/api/non-public-probe".to_owned(),
         "/api/comms".to_owned(),
         "/mcp".to_owned(),
     ];

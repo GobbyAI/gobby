@@ -771,6 +771,35 @@ impl AgentAuthority for EveryAgentLive {
 // ---------------------------------------------------------------------------------------
 // The run database.
 
+/// Seed live terminal sessions matching the fixture session bearer claims.
+pub(crate) async fn seed_agent_sessions(pool: &Pool, sessions: &[&str]) -> anyhow::Result<()> {
+    let client = pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO users (id, email, name, password_hash)
+             VALUES ($1::text::uuid, 'native-agent@example.test', 'Fixture', 'fixture')",
+            &[&CLASS_A_USER],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO machines (id, owner_user_id) VALUES ($1::text::uuid, $2::text::uuid)",
+            &[&AGENT_MACHINE, &CLASS_A_USER],
+        )
+        .await?;
+    for session in sessions {
+        client
+            .execute(
+                "INSERT INTO sessions (id, machine_id, external_id, source, project_id, status, session_type)
+                 VALUES ($1::text::uuid, $2::text::uuid, $1, 'codex', $3::text::uuid,
+                         'active', 'terminal')",
+                &[session, &AGENT_MACHINE, &CALLER_PROJECT],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 pub(crate) struct Hub {
     pub(crate) pool: Arc<Pool>,
     pub(crate) runtime: tokio::runtime::Runtime,

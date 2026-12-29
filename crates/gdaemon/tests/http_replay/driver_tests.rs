@@ -716,7 +716,9 @@ fn large_body_case(platform: bool) -> Case {
         .iter()
         .filter_map(|key| Some(((*key).to_owned(), value.get(*key)?.clone())))
         .collect();
-    let case = parse_case(&Value::Object(ordered)).expect("the large-body case loads");
+    let mut case = parse_case(&Value::Object(ordered)).expect("the large-body case loads");
+    // The proxy override names the registered family, not the recording group.
+    case.family = "tasks".to_owned();
     assert_eq!(
         case.platform_http, platform,
         "the loader did not keep the form"

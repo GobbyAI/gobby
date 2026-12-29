@@ -1191,6 +1191,15 @@ fn every_native_family_has_corpus_cases() {
         }
     }
 
+    // The schema-v2 Tasks case replays the recorded proxy response. Native Tasks parity
+    // uses the schema-v3 tasks_http corpus (see tasks_read.rs and tasks_read_activation.rs).
+    if case_families.contains("tasks_http") {
+        families.insert(
+            "tasks".to_owned(),
+            json!({"parity": "native", "origin": "python"}),
+        );
+    }
+
     let violations = parity_violations(&families, &case_families, FAMILIES);
 
     assert!(violations.is_empty(), "parity violations: {violations:#?}");

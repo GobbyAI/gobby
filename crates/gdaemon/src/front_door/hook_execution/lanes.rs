@@ -524,53 +524,51 @@ pub struct Lanes {
     pub(super) launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
 }
 
+struct OwnedComposer {
+    turns: Arc<dyn TurnComposer>,
+    handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
+}
+
 impl Lanes {
     pub(super) fn build_owned_composer(
         handles: LaneHandles,
         ledger: Option<Arc<crate::wake_host::NativeComposerLedger>>,
         handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
     ) -> Self {
-        struct OwnedComposer {
-            turns: Arc<dyn TurnComposer>,
-            handoff: Arc<dyn WorkerHandoff>,
-        }
-
-        impl LaneOverrides for OwnedComposer {
-            fn turns(&self) -> Option<Arc<dyn TurnComposer>> {
-                Some(Arc::clone(&self.turns))
-            }
-
-            fn worker_handoff(&self) -> Option<Arc<dyn WorkerHandoff>> {
-                Some(Arc::clone(&self.handoff))
-            }
-        }
-
-        let composer = turns::native_composer(&handles, ledger);
-        let mut lanes = Self::build(
-            handles,
-            Some(Arc::new(OwnedComposer {
-                turns: composer,
-                handoff: Arc::new(worker_handoff::NativeLane(handoff.clone())),
-            })),
-        );
-        lanes.native_handoff = handoff;
-        lanes
+        let turns = turns::native_composer(&handles, ledger);
+        Self::assemble(handles, None, Some(OwnedComposer { turns, handoff }))
     }
 
     /// Asks every lane for its part; an override replaces that lane's part.
     pub fn build(handles: LaneHandles, overrides: Option<Arc<dyn LaneOverrides>>) -> Self {
-        let swap = overrides.as_deref();
+        Self::assemble(handles, overrides.as_deref(), None)
+    }
+
+    fn assemble(
+        handles: LaneHandles,
+        swap: Option<&dyn LaneOverrides>,
+        owned_composer: Option<OwnedComposer>,
+    ) -> Self {
         tool::bind(&handles);
         let start = session_start::bind(&handles);
         let worktree = worktree::bind(&handles);
-        // Attribution schedules its handoffs through this lane's worker handoff.
-        let worker_handoff = swap
-            .and_then(LaneOverrides::worker_handoff)
-            .unwrap_or_else(|| worker_handoff::worker_handoff(&handles));
-        // The stop runtime shares these three parts.
-        let turns = swap
-            .and_then(LaneOverrides::turns)
-            .unwrap_or_else(|| turns::composer(&handles));
+        // Attribution, stop, and compaction share the selected lane owners.
+        let (turns, worker_handoff, native_handoff) = match owned_composer {
+            Some(OwnedComposer { turns, handoff }) => {
+                let worker: Arc<dyn WorkerHandoff> =
+                    Arc::new(worker_handoff::NativeLane(handoff.clone()));
+                (turns, worker, handoff)
+            }
+            None => {
+                let worker_handoff = swap
+                    .and_then(LaneOverrides::worker_handoff)
+                    .unwrap_or_else(|| worker_handoff::worker_handoff(&handles));
+                let turns = swap
+                    .and_then(LaneOverrides::turns)
+                    .unwrap_or_else(|| turns::composer(&handles));
+                (turns, worker_handoff, None)
+            }
+        };
         let processor = swap
             .and_then(LaneOverrides::processor)
             .or_else(|| session_end::processor(&handles));
@@ -636,7 +634,7 @@ impl Lanes {
             ),
             turns,
             worker_handoff,
-            native_handoff: None,
+            native_handoff,
             worktree,
             start,
             launch_attention: None,
@@ -787,8 +785,7 @@ impl Lanes {
     }
 }
 
-/// The automatic terminal repair a Codex terminal hook runs: the terminal domain's native seat
-/// repair, or the one a test seam put in its place.
+/// Automatic native seat repair for eligible terminal hooks, with an override for tests.
 enum TerminalRepair {
     Native(NativeSeatRepair),
     Override(Arc<dyn AutomaticTerminalRepair>),

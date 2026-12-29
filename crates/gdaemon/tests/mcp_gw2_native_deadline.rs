@@ -345,7 +345,7 @@ fn ordinary_native_failure_records_the_error_before_returning_its_original_answe
     assert_did(
         &harness,
         &start,
-        &Counts::blocked(true).with_policy_passes(0),
+        &NOTHING,
         &[],
         "an ordinary failed Native evaluation",
     );
@@ -431,7 +431,7 @@ fn versioned_ordinary_failure_keeps_its_reply_when_the_writer_is_stalled_at_cuto
     assert_did(
         &harness,
         &start,
-        &Counts::blocked(true).with_policy_passes(0),
+        &NOTHING,
         &[],
         "the cutoff returns the ordinary failure",
     );
@@ -540,7 +540,7 @@ fn fifth_and_sixth_native_failure_each_record_once_after_four_parked_writers() {
     assert_did(
         &harness,
         &start,
-        &crate::mcp_gw2_agent::SIX_CALLER_CONTEXTS,
+        &crate::mcp_gw2_agent::NOTHING,
         &[],
         "the burst has no Native dispatch",
     );
@@ -601,14 +601,7 @@ fn admitted_native_deadline_records_one_failure_without_dispatch() {
         ),
     );
     assert!(sent.elapsed() >= PREFLIGHT_TIMEOUT);
-    let context_only = Counts::blocked(true).with_policy_passes(0);
-    assert_did(
-        &harness,
-        &start,
-        &context_only,
-        &[],
-        "at the Native deadline",
-    );
+    assert_did(&harness, &start, &NOTHING, &[], "at the Native deadline");
     assert_eq!(session_variables(&harness, session), settled);
 
     holder.rollback().expect("release the variable row");
@@ -628,7 +621,7 @@ fn admitted_native_deadline_records_one_failure_without_dispatch() {
     assert_did(
         &harness,
         &start,
-        &context_only,
+        &NOTHING,
         &[],
         "after recording the failure",
     );
@@ -694,7 +687,7 @@ fn missing_failure_record_keeps_a_synthetic_block_eligible() {
     assert_did(
         &harness,
         &start,
-        &Counts::blocked(true).with_policy_passes(0),
+        &NOTHING,
         &[],
         "the missing record does not lift the block",
     );

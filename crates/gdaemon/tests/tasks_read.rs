@@ -95,9 +95,9 @@ const TASKS_PREFIX: &str = "/api/tasks";
 /// The MCP servers whose read tools the Tasks family contributes to the production registry.
 const TASK_SERVERS: [&str; 3] = ["gobby-tasks", "gobby-tasks-ops", "gobby-hub"];
 
-/// The route families this suite mounts: the compiled `FAMILIES` plus the Tasks family. The
-/// activation commit registers the Tasks family in `FAMILIES` and drops this list; until then a
-/// production door has no Tasks family, so its `/api/tasks` requests stay with Python.
+/// The route families this suite mounts: the compiled `FAMILIES` plus the complete Tasks family.
+/// `FAMILIES` holds the production Tasks family, which leaves close to Python. The complete one
+/// comes last, so it answers for `/api/tasks`, and it stays on Proxy unless a test selects it.
 fn task_families() -> Vec<&'static dyn RouteFamily<FrontDoorState>> {
     let mut families = FAMILIES.to_vec();
     families.push(&gobby_tasks::family::TASKS);
@@ -3030,45 +3030,46 @@ fn tasks_mcp_admitted_callers_and_session_suggestions() {
     run.teardown().expect("drop the run database");
 }
 
-/// Regression invariant: with no `tasks` route, and with `tasks` explicitly Proxy, a task read
-/// reaches Python and runs no native read; every compiled family under the Tasks prefix defaults
-/// to Proxy, and the production registry compiles every tool of the task servers to Proxy.
+/// Regression invariant: with `tasks` explicitly Proxy, a task read reaches Python and runs no
+/// native read; the one compiled family under the Tasks prefix defaults to Native, and the
+/// production registry compiles every tool of the task servers to Proxy.
 #[test]
-fn tasks_default_routing_stays_proxy() {
+fn tasks_default_to_native_and_an_explicit_proxy_route_relays() {
     let run = seeded(&["tasks_http_get_uuid"]);
     runtime().block_on(async {
         let harness = Harness::new(&run).await;
         let exchange = Exchange::recorded("tasks_http_get_uuid");
         harness.python.answer_exchange(&exchange);
         let operator = harness.operator();
-        for tasks in [None, Some(RouteBackend::Proxy)] {
-            let door = harness.door(tasks, GatewayMount::Proxy).await;
-            proxy_leg(&harness, &door, &exchange, &operator).await;
-            assert_eq!(
-                door.native_reads(),
-                0,
-                "{tasks:?}: a proxied task read runs no native read"
-            );
-            assert!(
-                door.records().is_empty(),
-                "{tasks:?}: a proxied task read writes no compare record"
-            );
-        }
+        let door = harness
+            .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+            .await;
+        proxy_leg(&harness, &door, &exchange, &operator).await;
+        assert_eq!(
+            door.native_reads(),
+            0,
+            "a proxied task read runs no native read"
+        );
+        assert!(
+            door.records().is_empty(),
+            "a proxied task read writes no compare record"
+        );
 
-        for family in task_families() {
-            if family
-                .prefixes()
-                .iter()
-                .any(|prefix| prefix.starts_with(TASKS_PREFIX))
-            {
-                assert_eq!(
-                    family.default_backend(),
-                    RouteBackend::Proxy,
-                    "the {} family under {TASKS_PREFIX} defaults to Proxy",
-                    family.name()
-                );
-            }
-        }
+        let defaults: Vec<(&str, RouteBackend)> = FAMILIES
+            .iter()
+            .filter(|family| {
+                family
+                    .prefixes()
+                    .iter()
+                    .any(|prefix| prefix.starts_with(TASKS_PREFIX))
+            })
+            .map(|family| (family.name(), family.default_backend()))
+            .collect();
+        assert_eq!(
+            defaults,
+            [(TASKS, RouteBackend::Native)],
+            "the compiled families under {TASKS_PREFIX} and their defaults"
+        );
 
         let door = harness.door(None, GatewayMount::Proxy).await;
         let mut services = ContextExtensions::new();

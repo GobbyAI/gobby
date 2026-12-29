@@ -51,10 +51,14 @@ const SKIPPED_PATHS: [&str; 3] = [
 ];
 
 /// Functions the scan reports and does not refuse, each with the reason why it only reads.
-const ALLOWED: [(&str, &str); 4] = [
+const ALLOWED: [(&str, &str); 5] = [
     (
         "gdaemon/src/agent_spawn.rs::holds_lease",
         "read only: checks whether the captured deployment lease still holds",
+    ),
+    (
+        "gdaemon/src/serve/embedding_generation/switch.rs::journal",
+        "read only: one SELECT after the captured authority is checked",
     ),
     (
         "gmemory/src/dream/related.rs::keyword",

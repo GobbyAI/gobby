@@ -677,6 +677,55 @@ fn a_compact_start_deletes_its_empty_ghost() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_held_claude_start_preserves_the_saved_pane_link() -> Result<()> {
+    for holder in [Some(CANONICAL), None] {
+        let hub = start_hub()?;
+        let cli = Cli::own()?;
+        cli.stores(&hub, "claude", CANONICAL, EXTERNAL, "expired")?;
+        hub.variables(CANONICAL, &json!({"handoff_source": "compact"}))?;
+        transcribed(&hub)?;
+
+        let mut context = cli.context();
+        context["gobby_terminal_id"] = json!(SIBLING);
+        context["gobby_pane_ref"] = json!("original-pane");
+        let mut client = connect_readwrite_without_grant(hub.database.url())?;
+        client.execute(
+            "UPDATE sessions SET terminal_context = $1 WHERE id = $2::text::uuid",
+            &[&context, &CANONICAL],
+        )?;
+        // The live pane has no shell process to prove. A context-only link is still a wake target.
+        client.execute(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                                    project_id, session_id, locator, locator_key, host_epoch)
+             VALUES ($1::text::uuid, 'native', 'gobby', 'live', 'fixture-pane', $2::text::uuid,
+                     $3::text::uuid, $4::text::uuid, '{\"host_terminal_id\":\"fixture-pane\"}',
+                     'fixture-pane', 'fixture-epoch')",
+            &[&SIBLING, &HUB, &PROJECT, &holder],
+        )?;
+        drop(client);
+
+        let compacted = compact(&hub, cli, json!({"terminal_context": context.clone()}))?;
+        assert_compact_activated(&hub, &compacted)?;
+        let after = session(&hub, CANONICAL)?;
+        assert_eq!(after["status"], "active");
+        let pane = row(&hub, "terminals", "id", SIBLING)?.context("the original pane exists")?;
+        assert_eq!(pane["session_id"], json!(holder));
+        for key in [
+            "gobby_terminal_id",
+            "gobby_pane_ref",
+            "parent_pid",
+            "parent_create_time",
+        ] {
+            assert_eq!(
+                after["terminal_context"][key], context[key],
+                "{key}, holder {holder:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// R5 (S5, security C2): the ghost delete stays inside the admitted machine and project. Empty
 /// ghost-shaped rows of the same CLI on another machine, or in another project, survive the
 /// compact start. Python's scan is keyed by machine alone (session_activity.py:91-209); the

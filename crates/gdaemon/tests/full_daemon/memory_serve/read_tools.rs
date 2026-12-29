@@ -392,7 +392,7 @@ fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Resu
             .then(|| ReadGraph::seed(project, Uuid::new_v4()))
             .transpose()?;
         let closed_port = ephemeral_port()?;
-        let daemon = memory_serve_seeded(true, &NATIVE_KEYS, {
+        let mut daemon = memory_serve_seeded(true, &NATIVE_KEYS, {
             let settings = graph
                 .as_ref()
                 .map(|graph| (graph.config.clone(), graph.name.clone()));
@@ -409,6 +409,9 @@ fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Resu
                 .map_err(|error| error.to_string())
             }
         });
+        // On a fresh hub the first scope repair runs before the daemon has a configuration, so
+        // it skips the graph. After a restart the repair reads the stored setting.
+        daemon.restart();
         let owner = daemon.agent_session(SEED_PROJECT_ID);
         let reply = native_read(
             &daemon,

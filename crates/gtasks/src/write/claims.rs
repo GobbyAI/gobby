@@ -760,7 +760,7 @@ impl LockTarget for ClaimedTransition {
 /// Whether the caller is a local root session whose installed definition grants
 /// `manage_task_claims`. The definition is read fenced, so a revocation in flight answers Busy
 /// and the grant stays held until the caller's transaction commits. Every failure denies.
-async fn holds_claim_grant(
+pub(crate) async fn holds_claim_grant(
     tx: &Transaction<'_>,
     project_id: Uuid,
     caller: Uuid,
