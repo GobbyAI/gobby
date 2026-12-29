@@ -1,8 +1,10 @@
+use gobby_core::admission::Caller;
 use gobby_core::process_identity::table::{is_alive, terminal_facts};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::recovery::wait_for_record_within;
 use super::*;
+use crate::caller_turn::CallerTurn;
 use crate::hosts::StopOutcome;
 use crate::ws_turn::TurnHost;
 
@@ -141,6 +143,34 @@ struct StartupStop {
     started: bool,
 }
 
+struct StartupGroup {
+    pgid: u32,
+    members: [u32; 2],
+}
+
+impl StartupGroup {
+    fn observe(root: &Path) -> Self {
+        let members: Vec<u32> = fs::read_to_string(root.join("startup-group"))
+            .expect("read fixture process group")
+            .split_whitespace()
+            .map(|pid| pid.parse().expect("fixture member PID"))
+            .collect();
+        let [peer, child] = members.try_into().expect("fixture peer and descendant");
+        let pgid = terminal_facts(peer).expect("live fixture peer").pgid;
+        assert_eq!(terminal_facts(child).expect("live descendant").pgid, pgid);
+        Self {
+            pgid,
+            members: [peer, child],
+        }
+    }
+
+    fn exited(&self) -> bool {
+        self.members.iter().all(|&pid| {
+            !is_alive(pid) || terminal_facts(pid).is_some_and(|facts| facts.pgid != self.pgid)
+        })
+    }
+}
+
 async fn stop_initializing_peer(release_during_stop: bool) -> StartupStop {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
@@ -150,16 +180,7 @@ async fn stop_initializing_peer(release_during_stop: bool) -> StartupStop {
     let preparing =
         tokio::spawn(async move { hosts.prepare(&super::super::super::request("grok")).await });
     wait_for_record_within(&root.join("initializing"), Duration::from_secs(12)).await;
-    let pids: Vec<u32> = fs::read_to_string(root.join("startup-group"))
-        .unwrap()
-        .split_whitespace()
-        .map(|pid| pid.parse().unwrap())
-        .collect();
-    let &[peer, child] = pids.as_slice() else {
-        panic!("expected the fixture peer and its descendant");
-    };
-    let group = terminal_facts(peer).expect("live fixture peer").pgid;
-    assert_eq!(terminal_facts(child).expect("live descendant").pgid, group);
+    let group = StartupGroup::observe(root);
 
     let identity = target();
     let cutoff = Instant::now() + Duration::from_secs(2);
@@ -175,9 +196,7 @@ async fn stop_initializing_peer(release_during_stop: bool) -> StartupStop {
     } else {
         timeout_at(cutoff, &mut stopping).await
     };
-    let group_gone = pids
-        .iter()
-        .all(|&pid| !is_alive(pid) || terminal_facts(pid).is_some_and(|facts| facts.pgid != group));
+    let group_gone = group.exited();
 
     // Release the scripted startup and let the original owner reap even on RED.
     drop(stopping);
@@ -253,5 +272,76 @@ async fn serving_stop_refuses_the_next_acp_turn() {
             .lines()
             .count(),
         1
+    );
+}
+
+async fn shutdown_initializing_peer(drop_caller: bool) -> bool {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    let identity = target();
+    fs::write(root.join("hold-initialize"), "").unwrap();
+    fs::write(root.join("record-start-group"), "").unwrap();
+    let initializing = root.join("initializing");
+    if drop_caller {
+        let mut caller = Box::pin(rig.runtime.run_caller_turn(
+            &Caller::BreakGlass,
+            CallerTurn {
+                conversation_id: ID.into(),
+                request_id: TURN.into(),
+                content: "start ACP".into(),
+                provider: Some("grok".into()),
+                ..CallerTurn::default()
+            },
+            rig.output.clone(),
+        ));
+        tokio::select! {
+            _ = &mut caller => panic!("caller finished before ACP initialized"),
+            _ = wait_for_record_within(&initializing, Duration::from_secs(12)) => {}
+        }
+        drop(caller);
+        // Starting::drop marks the session while handing its target gate to cleanup.
+        timeout(Duration::from_secs(2), async {
+            while !rig.hosts.session(&identity).unwrap().state().must_stop {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped caller handed startup to cleanup");
+    } else {
+        send_turn(&rig, TURN).await;
+        wait_for_record_within(&initializing, Duration::from_secs(12)).await;
+    }
+    let group = StartupGroup::observe(root);
+
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let stopped = timeout_at(cutoff, rig.runtime.shutdown_chats(cutoff, false)).await;
+    let group_gone = group.exited();
+
+    fs::write(root.join("release-initialize"), "").unwrap();
+    timeout(Duration::from_secs(12), host.stop(&identity))
+        .await
+        .expect("runtime fixture cleanup settles")
+        .expect("runtime fixture cleanup confirms exit");
+    assert!(
+        group.exited(),
+        "runtime fixture cleanup left a group member"
+    );
+    stopped.expect("runtime shutdown finishes before the cutoff");
+    group_gone
+}
+
+#[tokio::test]
+async fn runtime_shutdown_reaps_acp_while_a_web_turn_is_starting() {
+    assert!(
+        shutdown_initializing_peer(false).await,
+        "starting provider group survived runtime shutdown"
+    );
+}
+
+#[tokio::test]
+async fn runtime_shutdown_reaps_acp_after_a_starting_caller_drops() {
+    assert!(
+        shutdown_initializing_peer(true).await,
+        "starting provider group survived runtime shutdown after caller drop"
     );
 }
