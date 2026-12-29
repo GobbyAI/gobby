@@ -14,6 +14,8 @@ use crate::runs::{AgentRunRow, RunStatus};
 use crate::session_port::{AgentRunLookup, recover_agent_run};
 use crate::termination_execution::{Execution, finish_idle_run};
 
+pub mod provider;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Reprompt,
