@@ -882,16 +882,22 @@ fn an_after_rules_inline_call_runs_as_the_verified_caller() -> Result<()> {
         Some(&json!(true))
     );
 
-    // The handler of this call takes the run off the session its caller was admitted for.
-    let gateway = Arc::clone(&harness.gateway);
-    let unbind = "UPDATE sessions SET agent_run_id = NULL WHERE id = $1::text::uuid";
-    let moved = harness.call_as(&bearer(SESSION), "after", false, gateway, Some(unbind))?;
-    assert_eq!(moved.invocations, 1);
-    let seen = callers()?;
-    assert_eq!(
-        seen.len(),
-        1,
-        "a session whose run changed makes no inline call: {seen:?}"
-    );
+    // The handler moves the admitted session to another live run (`FOREIGN_RUN`), then to none.
+    run_successor::seed(&harness.hub)?;
+    for update in [
+        "UPDATE sessions SET agent_run_id = '27171000-0000-4000-8000-000000000002'
+         WHERE id = $1::text::uuid",
+        "UPDATE sessions SET agent_run_id = NULL WHERE id = $1::text::uuid",
+    ] {
+        let gateway = Arc::clone(&harness.gateway);
+        let moved = harness.call_as(&bearer(SESSION), "after", false, gateway, Some(update))?;
+        assert_eq!(moved.invocations, 1);
+        let seen = callers()?;
+        assert_eq!(
+            seen.len(),
+            1,
+            "a session whose run changed makes no inline call: {seen:?}"
+        );
+    }
     Ok(())
 }
