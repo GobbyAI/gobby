@@ -384,7 +384,7 @@ fn assert_graph_keys(reply: &(u16, Value), expected: &[&str]) -> Result<()> {
 }
 
 #[test]
-fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Result<()> {
+fn native_graph_search_answers_empty_without_a_reachable_graph() -> Result<()> {
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     for configured in [false, true] {
         let project = Uuid::parse_str(SEED_PROJECT_ID)?;
@@ -419,14 +419,9 @@ fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Resu
             GRAPH,
             json!({"query": "Archive"}),
         );
-        if configured {
-            // A configured but unreachable graph keeps startup recovery pending.
-            assert_eq!(reply.0, 200, "{reply:?}");
-            assert_eq!(reply.1["success"], false, "{reply:?}");
-            assert_eq!(reply.1["error_code"], "unavailable", "{reply:?}");
-        } else {
-            assert_graph_keys(&reply, &[])?;
-        }
+        // Python logs an unreachable graph and answers with an empty list.
+        assert_graph_keys(&reply, &[])
+            .with_context(|| format!("unreachable graph configured: {configured}"))?;
         daemon.teardown();
     }
     Ok(())

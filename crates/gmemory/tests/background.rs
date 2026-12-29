@@ -583,7 +583,7 @@ async fn publish(context: &FamilyContext, epoch: ConfigEpoch) {
 }
 
 #[tokio::test]
-async fn graph_outage_holds_admission_until_the_same_spawn_repairs() {
+async fn graph_outage_keeps_memory_serving_until_a_later_repair() {
     let db = database().await;
     seed_authoritative_scopes(&db).await;
     let mut graph = GraphFixture::new(&db);
@@ -646,14 +646,18 @@ async fn graph_outage_holds_admission_until_the_same_spawn_repairs() {
         },
     )
     .await;
-    assert!(
-        repair.step.run(&context, input).await.is_err(),
-        "a configured graph outage fails the repair"
+    assert_eq!(
+        repair
+            .step
+            .run(&context, input)
+            .await
+            .expect("a graph outage does not fail the repair"),
+        StepOutput::Done
     );
-    progress.fail(1, SLOT);
+    progress.succeed(1, SLOT);
     assert!(
-        !family.claims(&request),
-        "a graph outage keeps admission closed"
+        family.claims(&request),
+        "memory serves while the graph is unreachable"
     );
     assert_eq!(
         graph.memory_scopes(),
@@ -667,13 +671,8 @@ async fn graph_outage_holds_admission_until_the_same_spawn_repairs() {
             .step
             .run(&context, input)
             .await
-            .expect("the same spawn repairs once the graph returns"),
+            .expect("a later run repairs once the graph returns"),
         StepOutput::Done
-    );
-    progress.succeed(1, SLOT);
-    assert!(
-        family.claims(&request),
-        "the same spawn serves after its repair succeeds"
     );
     assert_eq!(
         json!(graph.memory_scopes()),
