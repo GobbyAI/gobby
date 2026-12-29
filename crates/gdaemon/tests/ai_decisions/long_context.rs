@@ -119,7 +119,7 @@ async fn evaluate_decision(
 }
 
 async fn evaluate_identity(
-    contract: &str,
+    contract: Option<&str>,
     model_card: Option<Value>,
 ) -> (Value, Vec<(Method, String)>) {
     let settings = Map::from_iter([
@@ -159,9 +159,18 @@ async fn evaluate_identity(
 }
 
 #[tokio::test]
+async fn systemone_noul_without_an_identity_contract_still_decides() {
+    let (answer, exchanges) = evaluate_identity(None, None).await;
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["answer"]["probability"], 0.75);
+    assert_eq!(answer["backend_identity"], Value::Null);
+    assert_eq!(exchanges, [(Method::POST, format!("{BASE}/v1/systemone"))]);
+}
+
+#[tokio::test]
 async fn systemone_noul_response_version_uses_the_returned_model() {
-    let (answer, exchanges) = evaluate_identity("response_version", None).await;
-    assert_eq!(answer["success"], true);
+    let (answer, exchanges) = evaluate_identity(Some("response_version"), None).await;
+    assert_eq!(answer["success"], true, "{answer}");
     assert_eq!(answer["response_model"], "fixture-response-v2");
     assert_eq!(exchanges.len(), 1);
     assert_eq!(exchanges[0].0, Method::POST);
@@ -175,8 +184,8 @@ async fn systemone_noul_model_card_uses_the_configured_models_complete_card() {
         {"id": MODEL, "run_path": "fixture/run", "base_model": "fixture-base",
          "lora_config": null, "dtype": "float16", "temperature": 0.5}
     ]});
-    let (answer, exchanges) = evaluate_identity("model_card", Some(card)).await;
-    assert_eq!(answer["success"], true);
+    let (answer, exchanges) = evaluate_identity(Some("model_card"), Some(card)).await;
+    assert_eq!(answer["success"], true, "{answer}");
     assert_eq!(exchanges.len(), 2);
     assert!(exchanges.contains(&(Method::GET, format!("{BASE}/v1/models"))));
     assert_eq!(
@@ -188,8 +197,8 @@ async fn systemone_noul_model_card_uses_the_configured_models_complete_card() {
 #[tokio::test]
 async fn systemone_noul_incomplete_model_card_cannot_supply_identity() {
     let card = json!({"data": [{"id": MODEL, "run_path": "fixture/run"}]});
-    let (answer, exchanges) = evaluate_identity("model_card", Some(card)).await;
-    assert_eq!(answer["success"], true);
+    let (answer, exchanges) = evaluate_identity(Some("model_card"), Some(card)).await;
+    assert_eq!(answer["success"], true, "{answer}");
     assert_eq!(answer["backend_identity"], Value::Null);
     assert_eq!(exchanges.len(), 2);
     assert!(exchanges.contains(&(Method::GET, format!("{BASE}/v1/models"))));
