@@ -11359,6 +11359,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 
 <!-- gport:kept found:V1B -->
 - S11-SINGLETON producer contract: the daemon sidecar record becomes visible before `gobby.pid`. The producer detaches only after the sidecar records the designated child at generation + 1 and `gobby.pid` contains that child's PID. If the child exits after detach, the start has failed. The direct producer stays dormant until V1B; Windows keeps the service reservation route pending S18.
+- **Native token audit (#26045).** The native one-shot reports a truncated transcript line on stderr with its position and size. Python writes that diagnostic to its parser log. A repair rolls back and reports the skipped session when it moves projects or its session row is busy.
 <!-- gport:end found:V1B -->
 
 ### V2

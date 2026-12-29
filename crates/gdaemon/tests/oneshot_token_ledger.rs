@@ -310,16 +310,31 @@ fn audit_follows_recorded_path_and_skips_malformed_lines() -> anyhow::Result<()>
     let mut child_transcript = b"{\xff}\n".to_vec();
     child_transcript.extend_from_slice(format!("{child_usage}\n").as_bytes());
     std::fs::write(children.join("agent-fixture.jsonl"), child_transcript)?;
+    let assert_truncated_diagnostic = |output: &Output| {
+        let diagnostic = String::from_utf8_lossy(&output.stderr)
+            .replace(home.to_str().expect("temporary path is UTF-8"), "[home]")
+            .replace(database.url(), "[database]");
+        assert!(
+            output.status.success()
+                && diagnostic.lines().count() == 1
+                && diagnostic.trim_end().ends_with(&format!(
+                    " session:{SESSION} — Malformed line (truncated): \
+                     Expecting value: line 1 column 9 (char 8) (8 bytes)"
+                ))
+                && !diagnostic.contains("[database]")
+                && !diagnostic.contains("[home]"),
+            "expected a successful audit with one truncation diagnostic ({}): {diagnostic}",
+            output.status
+        );
+    };
     let preview = audit(&home, database.url(), &["--session", SESSION])?;
-    assert!(preview.status.success());
-    assert!(preview.stderr.is_empty());
+    assert_truncated_diagnostic(&preview);
     assert!(String::from_utf8(preview.stdout)?.ends_with("audited=1 stale=1 missing=2\n"));
     let after_preview: String = client.query_one(AUDIT_STATE, &[])?.get(0);
     assert_eq!(before, after_preview);
 
     let fixed = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
-    assert!(fixed.status.success());
-    assert!(fixed.stderr.is_empty());
+    assert_truncated_diagnostic(&fixed);
     assert!(String::from_utf8(fixed.stdout)?.ends_with("audited=1 stale=1 missing=2 repaired=1\n"));
     let repaired = client.query_one(
         "SELECT input_tokens FROM token_events
