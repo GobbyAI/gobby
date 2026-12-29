@@ -131,6 +131,14 @@ fn memory_maintenance_missing_project_matches_python() {
         "differing routes: {differences:?}\n{}",
         observations.join("\n"),
     );
+    // No vector store address is configured. Python's store object refuses and reports it;
+    // native has no store and names none. With a store, gobby-memory's
+    // `absent_project_clears_nothing_and_a_deleted_one_is_refused` compares Python's recording.
+    let vectors = |body: &Value| ["vectors_cleared", "vectors_error"].map(|k| body.get(k).cloned());
+    let [cleared, error] = vectors(&worker[2].1);
+    assert_eq!(cleared, Some(json!(false)));
+    assert!(error.is_some_and(|error| error.is_string()));
+    assert_eq!(vectors(&native[2].1), [None, None]);
 }
 
 #[test]
@@ -183,9 +191,7 @@ fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Valu
         }),
         "/api/memories/invalidate" => json!({
             "crossrefs_cleared": body["crossrefs_cleared"].as_u64(),
-            "vectors_cleared": body["vectors_cleared"].as_bool(),
             "rebuild_started": body["rebuild_status"] == "started",
-            "has_vector_error": !body["vectors_error"].is_null(),
         }),
         _ => unreachable!("unexpected missing-project fixture route"),
     }
