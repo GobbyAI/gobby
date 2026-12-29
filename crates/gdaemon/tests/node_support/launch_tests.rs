@@ -1420,15 +1420,18 @@ async fn launch_spawns_and_commits() -> Result<()> {
     Ok(())
 }
 
-/// Python's `allowed_domains` and `credential_env_vars` (agents/sandbox_policy.py): the run may
-/// reach its endpoint, and its key stays masked from the agent everywhere else.
+/// The run may reach its endpoint. The sandbox sends the endpoint's key only there and the
+/// daemon's own key only to the provider. Python sends each key to both.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_launch_opens_and_masks_the_endpoint_it_runs_on() -> Result<()> {
     const HOST: &str = "models.example.test";
     let mut fixture = LaunchFixture::new().await?;
     for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
-        fixture.context.ambient.remove(key);
+        fixture
+            .context
+            .ambient
+            .insert(key.into(), "synthetic-provider-key".into());
     }
     let base = format!("https://{}:8443/v1", HOST.to_uppercase());
     let key = "synthetic-endpoint-key";
@@ -1459,10 +1462,41 @@ async fn a_launch_opens_and_masks_the_endpoint_it_runs_on() -> Result<()> {
     assert!(domains.contains(&json!(HOST)), "the endpoint is blocked");
     assert_eq!(
         settings["credentials"]["envVars"],
+        json!([
+            {
+                "name": "ANTHROPIC_API_KEY",
+                "mode": "mask",
+                "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
+            },
+            {
+                "name": "ANTHROPIC_AUTH_TOKEN",
+                "mode": "mask",
+                "injectHosts": [HOST],
+            },
+        ])
+    );
+    assert!(spawn["env"].get("ANTHROPIC_API_KEY").is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_without_an_endpoint_masks_its_keys_for_the_provider() -> Result<()> {
+    let mut fixture = LaunchFixture::new().await?;
+    fixture.context.ambient.remove("ANTHROPIC_API_KEY");
+    fixture.context.ambient.insert(
+        "ANTHROPIC_AUTH_TOKEN".into(),
+        "synthetic-provider-key".into(),
+    );
+    fixture.launch().await?;
+    let settings = fixture.tree.path("run_root").join("assets/settings.json");
+    let settings: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    assert_eq!(
+        settings["credentials"]["envVars"],
         json!([{
             "name": "ANTHROPIC_AUTH_TOKEN",
             "mode": "mask",
-            "injectHosts": ["api.anthropic.com", "*.anthropic.com", HOST],
+            "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
         }])
     );
     Ok(())
