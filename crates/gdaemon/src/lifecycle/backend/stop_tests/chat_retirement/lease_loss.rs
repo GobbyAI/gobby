@@ -85,7 +85,7 @@ async fn lease_loss_retires_old_chat_before_a_fresh_fence_admits_turns() -> Resu
             .await?;
         let home = hub.home.path();
         let lease = Arc::new(NamedLock::new(hub.lease()?));
-        let pool = hub.pool("gdaemon-chat-retirement")?;
+        let pool = hub.pool("gobby-gdaemon-chat-retirement")?;
         pool.revoke_fence();
         let gate = Arc::new(SecondAdmission::default());
         let supervisor = BackendSupervisor::with_runner(
