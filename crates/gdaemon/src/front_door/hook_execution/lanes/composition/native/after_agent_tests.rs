@@ -194,6 +194,7 @@ impl Fixture {
             None
         };
         let door = DoorHandlers {
+            live_event: &Value::Null,
             delivery: &AdmittedHookDelivery::in_process(),
             completion: None,
             skipped_begin: &OnceLock::new(),

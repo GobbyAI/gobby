@@ -18,6 +18,7 @@ use gobby_ingress::pipeline::compaction::HookRoute;
 use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_ingress::sessions::cli_claim::{StartupPin, same_process};
+use gobby_ingress::sessions::seat_search::Seat;
 use gobby_projects::user_document::read_user_profile;
 use gobby_sessions::hook_rows::{
     HookMutationScope, HookRegistration, HookRows, RegistrationParent,
@@ -35,7 +36,7 @@ use super::super::super::{LaunchSubmission, answer::bound_session, binding_reads
 use super::super::session_start::{ClearRollout, StartDelivery};
 use super::super::tool_attribution::ToolDelivery;
 use super::super::{Lanes, effects};
-use super::chain::{PinnedProject, UnboundHandlers};
+use super::chain::{LIVE_EVENT, PinnedProject, UnboundHandlers};
 use super::refusal::refusal;
 use crate::codex_thread_seat::ThreadSeat;
 use crate::hook_agent_prompts::HubAgentPrompts;
@@ -191,6 +192,7 @@ fn agent_depth(data: &Map<String, Value>) -> i32 {
 /// One delivery's handlers.
 pub(super) struct DoorHandlers<'a> {
     pub delivery: &'a AdmittedHookDelivery,
+    pub live_event: &'a Value,
     pub skipped_begin: &'a OnceLock<()>,
     pub launch_submission: &'a OnceLock<LaunchSubmission>,
     pub lanes: &'a Lanes,
@@ -375,8 +377,18 @@ impl DoorHandlers<'_> {
         let rollout = transcript_path.as_deref().map(PathBuf::from);
         let cwd = event.cwd.as_deref().map(PathBuf::from);
 
+        let event_stamp = event.metadata.get(LIVE_EVENT);
+        let held = event_stamp != Some(self.live_event);
+        let held_seat = event_stamp.filter(|_| held).and_then(|stamp| {
+            let seat = stamp.get("compact_seat")?;
+            Some(Seat {
+                pid: u32::try_from(seat.get("pid")?.as_u64()?).ok()?,
+                create_time: seat.get("birth")?.as_f64()?,
+            })
+        });
         let caller = self.delivery.caller();
-        let _start_materialization = if let Some(host) = &lanes.launch_attention
+        let _start_materialization = if !held
+            && let Some(host) = &lanes.launch_attention
             && let Some(bound) = self.bound
             && let Some((run, peer)) = self.managed_launch_peer(bound, event)
             && let Some(guard) = host
@@ -396,7 +408,7 @@ impl DoorHandlers<'_> {
         } else {
             None
         };
-        let local_caller = match (self.local, caller.peer.as_ref()) {
+        let local_caller = match (self.local && !held, caller.peer.as_ref()) {
             (true, Some(peer)) => Some(LocalStartCaller {
                 peer,
                 claim: caller.claim,
@@ -425,6 +437,7 @@ impl DoorHandlers<'_> {
                 raised_at: crate::hook_handlers::event_time(event),
                 owner_context: &owner_context,
                 caller: local_caller,
+                held_seat,
                 clear,
                 scan: &caller.scan,
             })
@@ -464,7 +477,7 @@ impl DoorHandlers<'_> {
         let start = NativeSessionStart {
             admission: &admission,
             rows: &rows,
-            terminal: parts.terminal(),
+            terminal: (!held).then_some(parts.terminal()),
             response: &response,
             verified_resume: parts.verified_resume(),
         };
@@ -493,7 +506,8 @@ impl DoorHandlers<'_> {
             .handle_with_binding(event, inputs, self.delivery.mutation_scope)
             .await?;
         // Start materialization can record the verified peer on a previously unpinned row.
-        if self.local
+        if !held
+            && self.local
             && caller.peer.is_some()
             && !self.delivery.is_detached_replay()
             && let Some(host) = &lanes.launch_attention

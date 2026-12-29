@@ -78,6 +78,8 @@ pub struct StartDelivery<'a> {
     pub owner_context: &'a Map<String, Value>,
     /// The proven local CLI; without one the start owns no terminal.
     pub caller: Option<LocalStartCaller<'a>>,
+    /// The original verified seat of a held compact start, for matching only.
+    pub held_seat: Option<gobby_ingress::sessions::seat_search::Seat>,
     /// The hook's paths, for a Codex `/clear` alone; without them no predecessor is proved.
     pub clear: Option<ClearRollout<'a>>,
     /// The process capture the claim may already have decided on.
@@ -145,6 +147,9 @@ impl StartLane {
         Box::pin(async move {
             let mut authority =
                 NativeStartAuthority::project(self.hub, input.project, input.owner_context);
+            if let Some(seat) = input.held_seat {
+                authority = authority.with_held_seat(seat)?;
+            }
             let folders = self.folders();
             let marks = HookStartupRegistration::new(&self.pool, input.rows);
             if let Some(caller) = input.caller {

@@ -125,7 +125,7 @@ struct NativeStartLifecycle<'a> {
     scope: &'a LifecycleScope,
     predecessor: Option<StartRow>,
     input: NativeStartInputs<'a>,
-    terminal: &'a dyn StartTerminalEffects,
+    terminal: Option<&'a dyn StartTerminalEffects>,
     binding: Option<(Uuid, HookMutationScope)>,
 }
 
@@ -153,7 +153,7 @@ pub async fn materialize_native_session_start(
     input: NativeStartInputs<'_>,
     terminal: &dyn StartTerminalEffects,
 ) -> Result<MaterializedStart, HandlerError> {
-    materialize_with_binding(event, scope, admission, rows, input, terminal, None).await
+    materialize_with_binding(event, scope, admission, rows, input, Some(terminal), None).await
 }
 
 pub(crate) async fn materialize_with_binding(
@@ -162,7 +162,7 @@ pub(crate) async fn materialize_with_binding(
     admission: StartDisposition,
     rows: &NativeStartRows<'_>,
     mut input: NativeStartInputs<'_>,
-    terminal: &dyn StartTerminalEffects,
+    terminal: Option<&dyn StartTerminalEffects>,
     binding: Option<(Uuid, HookMutationScope)>,
 ) -> Result<MaterializedStart, HandlerError> {
     if !rows.rows.is_local_session_start(scope.machine) {
@@ -254,7 +254,13 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
         row: &'a LifecycleRow,
         retry: bool,
     ) -> BoxFut<'a, Result<TerminalBinding, HandlerError>> {
-        Box::pin(async move { bind_terminal(self.terminal, event, row, retry).await })
+        Box::pin(async move {
+            match self.terminal {
+                Some(terminal) => bind_terminal(terminal, event, row, retry).await,
+                // A held start has no refused bind to clean up and no terminal to settle.
+                None => Ok(TerminalBinding::Settled),
+            }
+        })
     }
 
     fn expire_terminal<'a>(
@@ -263,7 +269,10 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
         row: &'a LifecycleRow,
         initial: TerminalBinding,
     ) -> BoxFut<'a, Result<(), HandlerError>> {
-        expire_terminal(self.terminal, event, row, initial)
+        match self.terminal {
+            Some(terminal) => expire_terminal(terminal, event, row, initial),
+            None => Box::pin(async { Ok(()) }),
+        }
     }
 
     fn effect<'a>(
@@ -294,7 +303,11 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                 BindWorkspace => {
                     return bind_workspace(self.rows.pool, self.input.workspace, row).await;
                 }
-                RecordClearSubmit => return self.terminal.record_clear_submit(row).await,
+                RecordClearSubmit => {
+                    if let Some(terminal) = self.terminal {
+                        return terminal.record_clear_submit(row).await;
+                    }
+                }
                 RegisterTranscript => {
                     let Some(path) = row.transcript_path.as_deref() else {
                         return Ok(());

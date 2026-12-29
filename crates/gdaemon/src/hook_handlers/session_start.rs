@@ -22,7 +22,7 @@ pub mod terminal_owner;
 pub struct NativeSessionStart<'a> {
     pub admission: &'a NativeStartAdmission<'a>,
     pub rows: &'a NativeStartRows<'a>,
-    pub terminal: &'a dyn StartTerminalEffects,
+    pub terminal: Option<&'a dyn StartTerminalEffects>,
     pub response: &'a NativeSessionStartResponse<'a>,
     pub verified_resume: Option<&'a VerifiedSession>,
 }

@@ -32,6 +32,25 @@ pub enum DispatchError {
     },
 }
 
+impl DispatchError {
+    fn warn_held_replay(&self, event_type: &str, session: Option<&str>, external_id: &str) {
+        let session = session
+            .and_then(|id| id.parse::<uuid::Uuid>().ok())
+            .or_else(|| external_id.parse().ok());
+        let error_class = match self {
+            Self::SeamUnavailable => "seam_unavailable",
+            Self::CallerScopeRefused => "caller_scope_refused",
+            Self::Handler(_) => "handler",
+            Self::Rule(_) => "rule",
+            Self::ProjectUnavailable { .. } => "project_unavailable",
+            Self::NodeCheckoutUnavailable { .. } => "node_checkout_unavailable",
+            Self::ManagedRunRetryable { .. } => "managed_run_retryable",
+            Self::DaemonNotReady { .. } => "daemon_not_ready",
+        };
+        tracing::warn!(event_type, session_id = ?session, error_class, "held hook replay failed");
+    }
+}
+
 impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
