@@ -26,6 +26,12 @@ CONFINEMENT_CASES = {
     "tasks.http-dependencies.foreign-root": "tasks_http_dependencies_foreign_browser_root",
     "tasks.http-dependencies.foreign-branch": "tasks_http_dependencies_foreign_browser_branch",
 }
+# The shared SQL seeds and request headers carry UUIDs derived from these case names.
+CONFINEMENT_SEED_NAMES = {
+    "tasks_http_comments_list_browser_cross_project": "tasks_http_get_browser_cross_project",
+    "tasks_http_dependencies_foreign_browser_root": "tasks_http_get_browser_cross_project",
+    "tasks_http_dependencies_foreign_browser_branch": "tasks_http_dependencies_list_browser",
+}
 
 
 @dataclass(frozen=True)
@@ -196,12 +202,20 @@ def test_b0_read_replay_preserves_database_and_proxy_authority(
         assert observed.compare_matched == (mode == "compare"), label
 
 
+def _confinement_case(waiver_id: str) -> dict[str, Any]:
+    name = CONFINEMENT_CASES[waiver_id]
+    path = pilot_family.V3_DIR / f"{name}.json"
+    case = cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
+    assert case["name"] == name
+    case["name"] = CONFINEMENT_SEED_NAMES.get(name, name)
+    return case
+
+
 @pytest.mark.parametrize("waiver_id", tuple(CONFINEMENT_CASES))
 def test_b0_read_replays_approved_confinement_difference(
     waiver_id: str, tmp_path: Path, replay_suite: Path
 ) -> None:
-    path = pilot_family.V3_DIR / f"{CONFINEMENT_CASES[waiver_id]}.json"
-    case = cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
+    case = _confinement_case(waiver_id)
     assert case["waiver"] == waiver_id
     request = case["request"]
     waivers = load_waivers(FIXTURES / "parity-waivers.json", surfaces=_owned_keys())
