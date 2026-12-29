@@ -352,14 +352,18 @@ async fn selectors_follow_python_dispatch_projects() {
 }
 
 /// The scope an entity carries in the graph can be stale. PostgreSQL decides whether an entity
-/// with memories is visible. The caller's own entity without a memory stays, as Python returns
-/// it. A global entity needs a memory that PostgreSQL confirms as global.
+/// with memories is visible, and deleted memories back nothing. The caller's own entity without a
+/// memory stays, as Python returns it. A global entity needs a memory that PostgreSQL confirms as
+/// global.
 #[tokio::test]
 async fn graph_search_lets_postgres_decide_the_scope() {
     const OWN: &str = "ab300000-0000-4000-8000-00000000020a";
     const MOVED: &str = "ab300000-0000-4000-8000-00000000020b";
     const GLOBAL: &str = "ab300000-0000-4000-8000-00000000020c";
     const WITHDRAWN: &str = "ab300000-0000-4000-8000-00000000020d";
+    const DELETED: &str = "ab300000-0000-4000-8000-00000000020e";
+    /// A memory whose row is gone.
+    const MISSING: &str = "ab300000-0000-4000-8000-00000000020f";
     let mut graph = graph_fixture().await;
     let pool = graph.context.serve_pool().expect("fixture pool");
     let connection = pool.get().await.expect("fixture database connection");
@@ -368,6 +372,7 @@ async fn graph_search_lets_postgres_decide_the_scope() {
         (MOVED, EXPLICIT, false),
         (GLOBAL, EXPLICIT, true),
         (WITHDRAWN, EXPLICIT, false),
+        (DELETED, DISPATCH, false),
     ] {
         connection
             .execute(
@@ -378,12 +383,23 @@ async fn graph_search_lets_postgres_decide_the_scope() {
             .await
             .expect("seed scoped memory");
     }
+    let hidden = connection
+        .execute(
+            "UPDATE memories SET last_dreamed_at = now(), deleted_at = now(),
+                 dream_action = 'delete' WHERE id = $1::text::uuid",
+            &[&DELETED],
+        )
+        .await
+        .expect("soft-delete a memory");
+    assert_eq!(hidden, 1);
     // Seeded as the graph writers store them: a global entity carries the fixed global project,
     // a memory node its own project. The claims of the two stale entities and of their memory
     // nodes contradict the memory's row.
     for (key, global, memory) in [
         ("own", false, Some(OWN)),
         ("stale-own", false, Some(MOVED)),
+        ("deleted-own", false, Some(DELETED)),
+        ("missing-own", false, Some(MISSING)),
         ("shared", true, Some(GLOBAL)),
         ("stale-shared", true, Some(WITHDRAWN)),
         ("code-only", false, None),
