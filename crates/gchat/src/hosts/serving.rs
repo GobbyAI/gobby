@@ -1,11 +1,14 @@
 //! Serving retirement reaches the provider even while preparation owns the target gate.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use tokio::time::{Instant, timeout_at};
 
-use super::{Registry, Session, StopOutcome, TurnIdentity, UNAVAILABLE};
+use super::{Registry, Session, TurnIdentity, UNAVAILABLE};
+
+const STOP_PROBE_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(super) struct ServingStops(Mutex<HashSet<TurnIdentity>>);
@@ -55,24 +58,22 @@ impl Registry {
         }
 
         let now = Instant::now();
-        let gate_deadline = now + deadline.saturating_duration_since(now) / 3;
+        let mut probe_at = now + deadline.saturating_duration_since(now) / 3;
         let mut gate = std::pin::pin!(self.lock(target));
-        let mut confirmed = None;
-        let _gate = match timeout_at(gate_deadline, &mut gate).await {
-            Ok(guard) => guard,
-            Err(_) => {
-                // Keep our place on the gate while cutting the startup or write that owns it.
-                let live = self.sessions().get(target).cloned();
-                if let Some(live) = live {
-                    revoke(&live);
-                    if matches!(stop_provider(&live, deadline).await?, StopOutcome::Stopped) {
-                        confirmed = Some(live);
-                    }
-                }
-                timeout_at(deadline, &mut gate)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
+        let _gate = loop {
+            if let Ok(guard) = timeout_at(probe_at, &mut gate).await {
+                break guard;
             }
+            if Instant::now() >= deadline {
+                return Err(UNAVAILABLE.into());
+            }
+            // Keep our place on the gate. Preparation may reserve a slot after this probe.
+            let live = self.sessions().get(target).cloned();
+            if let Some(live) = live {
+                revoke(&live);
+                let _ = stop_provider(&live, deadline).await;
+            }
+            probe_at = (Instant::now() + STOP_PROBE_INTERVAL).min(deadline);
         };
 
         self.storage_generations().remove(target);
@@ -86,23 +87,20 @@ impl Registry {
                 session.wait_for_writes().await;
             })
             .await;
-            if confirmed
-                .as_ref()
-                .is_none_or(|early| !Arc::ptr_eq(early, &session))
-            {
-                stop_provider(&session, deadline).await?;
-            }
+            // Only a stop under the gate can confirm that no replacement slot remains.
+            stop_provider(&session, deadline).await?;
             self.sessions().remove(target);
         }
         Ok(())
     }
 }
 
-async fn stop_provider(session: &Session, deadline: Instant) -> Result<StopOutcome, String> {
+async fn stop_provider(session: &Session, deadline: Instant) -> Result<(), String> {
     timeout_at(
         deadline,
         session.provider.stop_serving(&session.target, deadline),
     )
     .await
-    .map_err(|_| UNAVAILABLE)?
+    .map_err(|_| UNAVAILABLE)??;
+    Ok(())
 }
