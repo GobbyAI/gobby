@@ -354,6 +354,7 @@ async fn a_secret_may_not_bring_in_the_daemons_variables() -> Result<()> {
         ("first", "${DATABASE"),
         ("second", "_URL}"),
         ("swallows", "${GOBBY_X:-"),
+        ("recased", "${database_url:-"),
         ("harmless", "${HOME}"),
     ] {
         set_secret(&secrets, name, value, Some(PROJECT)).await?;
@@ -365,6 +366,8 @@ async fn a_secret_may_not_bring_in_the_daemons_variables() -> Result<()> {
         "$secret:first$secret:second",
         // One reference before and after, but to another variable.
         "$secret:swallows ${DATABASE_URL}",
+        // The same name in another case is another variable to the host.
+        "$secret:recased ${DATABASE_URL}",
     ] {
         stdio.args = None;
         stdio.env = Some(json!({"MINE": text}));
