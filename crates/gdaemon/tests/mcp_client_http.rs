@@ -230,7 +230,7 @@ async fn handle(State(upstream): State<Arc<Upstream>>, request: Request) -> Resp
 }
 
 /// Answers `server/discover`, giving a JSON-RPC body the request's id. The answer names a session,
-/// which only an `initialize` answer may open.
+/// which only an `initialize` answer may open. A redirect leads to another origin.
 fn discovery(planned: Option<(StatusCode, &'static str, Value)>, id: &Value) -> Response {
     let Some((status, kind, mut body)) = planned else {
         return empty(StatusCode::BAD_REQUEST);
@@ -250,6 +250,10 @@ fn discovery(planned: Option<(StatusCode, &'static str, Value)>, id: &Value) -> 
     let mut reply = response(status, kind, body);
     let session = "probe-session".parse().expect("a header value");
     reply.headers_mut().insert("mcp-session-id", session);
+    if status.is_redirection() {
+        let elsewhere = "http://127.0.0.1:9/mcp".parse().expect("a header value");
+        reply.headers_mut().insert(header::LOCATION, elsewhere);
+    }
     reply
 }
 
@@ -511,6 +515,7 @@ async fn a_server_that_does_not_know_discovery_is_initialized() {
         ("unreadable result", 200, JSON, json!({"result": {}})),
         ("no JSON", 200, JSON, json!("nothing here")),
         ("a page", 200, "text/html", json!("<p>hello</p>")),
+        ("redirected elsewhere", 307, "text/plain", json!("")),
         ("not found", 404, "text/html", json!("<p>missing</p>")),
         ("forbidden", 403, "text/plain", json!("")),
         ("server error", 500, "text/plain", json!("")),

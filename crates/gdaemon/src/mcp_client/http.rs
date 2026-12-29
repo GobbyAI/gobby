@@ -225,9 +225,9 @@ impl Http {
     }
 
     /// Posts the `server/discover` request with id `probe`. Within [`probe::LIMIT`], any response
-    /// that is no answer to it counts as a refusal, as in Python's MCP client. A 401, a redirect
-    /// that is not followed, a failed send and a JSON body that breaks off are errors, so nothing
-    /// is initialized after them.
+    /// that is no answer to it counts as a refusal, as in Python's MCP client, a redirect that is
+    /// not followed included. A 401, a failed send and a JSON body that breaks off are errors, so
+    /// nothing is initialized after them.
     async fn discover(
         &self,
         probe: &RequestId,
@@ -237,7 +237,7 @@ impl Http {
         let exchange = async {
             let response = self.post(&self.url, message, protocol).await?;
             match response.status().is_redirection() {
-                true => Err(HttpError::Failed),
+                true => Ok(None),
                 false => discovery(response, probe).await,
             }
         };
