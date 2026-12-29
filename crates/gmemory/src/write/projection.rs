@@ -648,7 +648,12 @@ impl Projector {
     async fn remove(&self, id: Uuid, scope: Scope, deadline: Instant) {
         if let Some(qdrant) = self.qdrant.clone() {
             match self.targets().await {
-                Ok(targets) => {
+                Ok(mut targets) => {
+                    // A legacy collection may still have a point from before the switch.
+                    // Deleting from a missing collection is already a successful no-op.
+                    if !targets.iter().any(|target| target == PRIMARY_COLLECTION) {
+                        targets.push(PRIMARY_COLLECTION.to_owned());
+                    }
                     let ids = [id.to_string()];
                     self.write_each(None, targets, deadline, move |collection| {
                         qdrant::delete_points(&qdrant, collection, &ids)
@@ -685,18 +690,15 @@ impl Projector {
 
     /// Every collection that holds or is being built to hold this projection.
     async fn targets(&self) -> Result<Vec<String>> {
-        let mut targets = EmbeddingGenerationState::new(Arc::clone(&self.pool))
-            .projection_targets(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)
-            .await?;
-        if let Serving::Current(serving) = &self.serving {
-            let served = serving
+        let primary = match &self.serving {
+            Serving::Current(serving) => serving
                 .binding
-                .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?;
-            if !targets.iter().any(|target| target == served) {
-                targets.push(served.to_owned());
-            }
-        }
-        Ok(targets)
+                .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?,
+            Serving::Absent | Serving::Lost => PRIMARY_COLLECTION,
+        };
+        Ok(EmbeddingGenerationState::new(Arc::clone(&self.pool))
+            .projection_targets(ProjectionSourceKind::Memory, primary)
+            .await?)
     }
 
     /// Run `write` on each collection, checking the lease and the deadline before each one.

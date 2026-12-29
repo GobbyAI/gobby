@@ -80,6 +80,10 @@ mod serving_owner {
     }
 
     pub(super) fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
+        with_hub_pool_size(2, test);
+    }
+
+    fn with_hub_pool_size(max_size: usize, test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
         let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
@@ -99,7 +103,7 @@ mod serving_owner {
             Pool::build(
                 run.url(),
                 PoolSettings {
-                    max_size: 2,
+                    max_size,
                     application_name: "gobby-gdaemon-test-embedding-serving-owner".into(),
                     acquire_timeout: FAMILY_STOP_BUDGET,
                 },
