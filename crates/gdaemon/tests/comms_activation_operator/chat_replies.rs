@@ -674,7 +674,15 @@ async fn the_passive_context_is_limited() -> Result<()> {
         limit: 50,
         offset: 0,
     };
-    assert_eq!(queries, [scan]);
+    // Which sessions wrote here, among the channel's newest 20 sent messages.
+    let writers = MessageQuery {
+        channel_id: Some(telegram().id),
+        session_id: None,
+        direction: Some(Direction::Outbound),
+        limit: 20,
+        offset: 0,
+    };
+    assert_eq!(queries, [scan, writers]);
 
     // Characters are counted, not bytes: the first line is cut at 8,000.
     let (got, _) = content(vec![passive(&"é".repeat(9_000)), passive("older")]).await?;

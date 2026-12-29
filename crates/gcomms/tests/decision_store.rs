@@ -704,7 +704,7 @@ async fn accept_stamps_a_comms_asker_for_the_responder() -> Result<()> {
 
 /// The asker is deleted after the press was checked and before its answer is stored.
 #[tokio::test]
-async fn a_press_on_a_deleted_askers_decision_stores_the_answer_alone() -> Result<()> {
+async fn a_press_on_a_deleted_askers_decision_stores_nothing() -> Result<()> {
     let Some(hub) = Hub::open().await? else {
         return Ok(());
     };
@@ -746,22 +746,9 @@ async fn a_press_on_a_deleted_askers_decision_stores_the_answer_alone() -> Resul
         .client
         .execute("DELETE FROM sessions WHERE id = $1", &[&OTHER_ASKER])
         .await?;
-    let before = hub.counts().await?;
-    let click = callback(ANSWER, DECISION, "cb-2");
-    let answer = accept(DECISION, ANSWER, "cb-2").await?;
-    let answer = answer.context("the answer")?;
-    assert_eq!(
-        answer.metadata_json, click.metadata_json,
-        "no delivery stamp"
-    );
-    let decision = hub.metadata(DECISION).await?;
-    assert_eq!(decision["callback_state"], json!("answered"));
-    assert!(decision.get("callback_answer_id").is_none());
-    assert_eq!(
-        hub.counts().await?,
-        (before.0 + 1, before.1),
-        "the callback alone, no mailbox row"
-    );
+    let before = (hub.stored(DECISION).await?, hub.counts().await?);
+    assert_eq!(accept(DECISION, ANSWER, "cb-2").await?, None);
+    assert_eq!((hub.stored(DECISION).await?, hub.counts().await?), before);
     Ok(())
 }
 

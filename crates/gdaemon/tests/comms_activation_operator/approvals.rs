@@ -1,7 +1,7 @@
 //! Who may press the button of an agent's decision. Python checks the chat but never the presser.
 //!
-//! Every sender whose id the channel's `allow_from` names answers any decision, also one whose asker
-//! is gone. `*` and a group's own list name nobody. Any other admitted sender answers only the
+//! Every sender whose id the channel's `allow_from` names answers any decision whose asker still
+//! exists. `*` and a group's own list name nobody. Any other admitted sender answers only the
 //! decision of their own comms session, in their private chat.
 
 use std::sync::{Arc, Mutex};
@@ -268,45 +268,23 @@ async fn a_comms_sessions_decision_is_answered_by_its_own_sender() -> Result<()>
     Ok(())
 }
 
-/// Deleting the asker unlinks its decision; a named sender's answer is stored and told to nobody.
+/// Deleting the asker unlinks its decision, which then has nobody to answer.
 #[tokio::test]
-async fn a_decision_whose_asker_is_gone_is_answered_without_a_delivery() -> Result<()> {
+async fn nobody_answers_a_decision_whose_asker_is_gone() -> Result<()> {
     let native = chatting().await?;
     let channel = group_channel(&native, "press-gone").await?;
     let holder = native.seat("active").await?;
-    let (source, approve) = approval(&native, &channel, holder, GROUP, TOPIC).await?;
+    let (_, approve) = approval(&native, &channel, holder, GROUP, TOPIC).await?;
     let client = native.rig.pool.get().await?;
     client
         .execute("DELETE FROM sessions WHERE id = $1", &[&holder])
         .await?;
     drop(client);
     let member = approve.pressed(&native, MEMBER, GROUP, TOPIC)?;
-    let log = refused(&native, &channel, &member).await?;
-    logged_once(&[(&member, log)]);
-
-    for press in ["first press", "second press"] {
-        let update = approve.pressed(&native, OPERATOR, GROUP, TOPIC)?;
-        deliver_telegram_update(&native.rig, &channel, &update).await?;
-        let client = native.rig.pool.get().await?;
-        let answers = client
-            .query(
-                "SELECT content, metadata_json FROM comms_messages \
-                 WHERE channel_id = $1 AND content_type = 'callback'",
-                &[&channel.id],
-            )
-            .await?;
-        drop(client);
-        assert_eq!(answers.len(), 1, "{press}: one stored answer");
-        assert_eq!(answers[0].get::<_, String>(0), "approve", "{press}");
-        let metadata: Value = answers[0].get(1);
-        assert_eq!(metadata["external_user_id"], json!(OPERATOR.to_string()));
-        assert_eq!(metadata["callback_decision_id"], json!(source));
-        assert_eq!(metadata.get("answer_delivery"), None, "{press}");
-        let decision = metadata_of(&native, source).await?;
-        assert_eq!(decision["callback_state"], json!("answered"), "{press}");
-        assert_eq!(decision.get("callback_answer_id"), None, "{press}");
-        assert_eq!(native.mailbox().await?.len(), 0, "{press}: nobody to tell");
-    }
+    let first = refused(&native, &channel, &member).await?;
+    let operator = approve.pressed(&native, OPERATOR, GROUP, TOPIC)?;
+    let second = refused(&native, &channel, &operator).await?;
+    logged_once(&[(&member, first), (&operator, second)]);
     native.rig.activation.runtime().stop().await;
     Ok(())
 }

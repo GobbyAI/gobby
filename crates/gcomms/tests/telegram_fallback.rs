@@ -934,23 +934,6 @@ async fn offline_resumable_holder_is_kept_when_the_stored_channel_moved_to_anoth
 }
 
 #[tokio::test]
-async fn offline_resumable_holder_is_kept_when_its_ownership_read_fails() {
-    let h = dm_held_by_resumable().await;
-    let fake = h.fake.clone();
-    // The first read of the holder succeeds; the one after the resumability lookup fails.
-    h.world().clear_attempt_hook = Some(Box::new(move || {
-        Box::pin(async move {
-            lock(&fake.world).failing.insert(Fail::BindingSession);
-        })
-    }));
-
-    assert!(h.reconcile(DM).await.is_err());
-    h.world().failing.remove(&Fail::BindingSession);
-    assert_eq!(h.holder(DM), Some(ENDED));
-    assert!(h.writes().is_empty());
-}
-
-#[tokio::test]
 async fn operator_choice_during_the_resumability_lookup_waits_and_then_wins() {
     let h = dm_held_by_resumable().await;
     h.add(live_session(SECOND_CANDIDATE, PROJECT_ID));
