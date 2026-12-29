@@ -8,7 +8,7 @@ use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_sessions::hook_rows::HookRows;
 
-use super::inline_mcp::VERIFIED_INLINE_AGENT;
+use super::inline_mcp::{INLINE_CALLER, InlineCaller};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
@@ -85,6 +85,15 @@ impl Lanes {
     }
 }
 
+/// Whether the run a verified caller claims, if any, is the one its stored session names. The hook
+/// door and the gateway both decide a pass's `agent_matches` with it.
+pub(in crate::front_door) fn claimed_run_matches(
+    claimed: Option<&str>,
+    stored: Option<Uuid>,
+) -> bool {
+    claimed.is_none_or(|run| stored.is_some() && Uuid::parse_str(run).ok() == stored)
+}
+
 impl DoorRuleDriver<'_> {
     /// `none` when the delivery vouches for no row: it is replayed, or it names an agent run that
     /// nobody verified.
@@ -109,12 +118,12 @@ impl DoorRuleDriver<'_> {
         {
             return false;
         }
-        let Some(run) = agent.agent_run_id.as_deref() else {
+        let claimed = agent.agent_run_id.as_deref();
+        if claimed.is_none() {
             return true;
-        };
+        }
         let row = self.rows.get(bound.session_id).await.ok().flatten();
-        row.and_then(|row| row.agent_run_id)
-            .is_some_and(|id| names(run, id))
+        claimed_run_matches(claimed, row.and_then(|row| row.agent_run_id))
     }
 
     /// The webhook port the same delivery dispatches through.
@@ -184,9 +193,9 @@ impl RuleDriver for DoorRuleDriver<'_> {
                     None => None,
                 };
                 let caller = session_binding.clone();
-                let evaluated = VERIFIED_INLINE_AGENT
+                let evaluated = INLINE_CALLER
                     .scope(
-                        self.agent.cloned(),
+                        InlineCaller::Hook(self.agent.cloned()),
                         self.inner.evaluate_within(
                             DriverInput {
                                 event: &mut *event,
@@ -224,7 +233,14 @@ impl RuleDriver for DoorRuleDriver<'_> {
                     deadline,
                 };
                 let evaluated = match evaluated {
-                    Ok(outcome) => queue.run(event, outcome).await,
+                    Ok(outcome) => {
+                        INLINE_CALLER
+                            .scope(
+                                InlineCaller::of_queue(self.agent),
+                                queue.run(event, outcome),
+                            )
+                            .await
+                    }
                     Err(error) => Err(error),
                 };
                 match evaluated {
