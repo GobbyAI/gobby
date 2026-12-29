@@ -11815,3 +11815,8 @@ Native related-memory lookup requires the resolved dispatch project to match the
 ### #27571 Commit links under a claim manager's grant
 
 - **Accepted cost (coordinator ruling `acd2bf75`):** when a root session's `manage_task_claims` grant lets `link_commit`, `unlink_commit` or `auto_link_commits` change a task another session claims, the write holds the claim-transition lock across its Git reads, so other claim changes wait for them. The first Git call that reaches its 30-second limit ends the transaction. Every other caller takes no such lock.
+
+### Claude terminal binding recovery (#27570)
+
+- The Rust hook door runs native terminal repair on verified local Claude prompts when the session has no pending or live terminal binding on this machine. It uses the existing process and pane proofs to restore the binding shared by wake delivery and handoff target lookup.
+- A held Claude compact start carries its original verified caller for compact identity matching. Replay rechecks that process and preserves the saved pane link and durable holder while processing the canonical compact start and its receipt.
