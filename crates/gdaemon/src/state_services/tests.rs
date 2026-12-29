@@ -1,4 +1,6 @@
 mod exit_budget;
+#[cfg(unix)]
+mod restart;
 
 use super::*;
 use gobby_core::bootstrap::RouteBackend;
