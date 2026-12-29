@@ -41,7 +41,8 @@ impl BackendSupervisor {
         }
         #[cfg(unix)]
         {
-            self.supervise_worker(shutdown, pulse).await
+            // Keep the worker's combined run and drain state out of the serving lifetime's stack.
+            Box::pin(self.supervise_worker(shutdown, pulse)).await
         }
         #[cfg(windows)]
         {
