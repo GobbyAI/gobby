@@ -11967,6 +11967,14 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
 - **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on. Both are built; they still have to land.
 
+### #26001 Names that start with `GOBBY_` belong to Gobby
+
+- **Difference from Python, names:** Rust refuses to save a secret or an MCP server's environment key whose name starts with `GOBBY_`, without regard to case (Josh, 2026-12-28 3:08 PM Central, through gobby#23332). The check on agent definitions above ignores case too.
+- **Difference from Python, placeholders:** Rust refuses to save an MCP server whose arguments or environment values use `${DATABASE_URL}` or `${GOBBY_...}`, also with a default (Josh, 2026-12-28 4:21 PM Central, through gobby#23332). Every other placeholder keeps working. The checks cover direct saves, templates, the template refresh and the import from another project.
+- **Difference from Python, secret values:** a stdio server does not start when filling in its secrets adds one of these placeholders. The error names the setting, never the value.
+- Existing entries keep running and can be switched on and off or removed. Saving one again is refused, and the error names the key. An import from another project lists the server under `failed` with its fixed text, without the key.
+- Session variables are outside the rule: they live in the database and never reach a process environment.
+
 ### CIX-2 hourly prune (#27219)
 
 - R4 owns a separate hourly prune group on the hub or standalone daemon. The first tick waits one hour. The group binds behind `CP-WAVE3-CUT` with both code-index and Cron Native, an admitted native Cron lease, and the matching serve-pool fence. Both routes default to Proxy.

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::project::GLOBAL_PROJECT_ID;
+use gobby_runtime::reserved_names::secrets_add_credentials;
 use gobby_runtime::secret_write;
 use gobby_runtime::secrets::SecretStore;
 use regex::{Captures, Regex};
@@ -52,6 +53,8 @@ pub enum SpecError {
         server: String,
         missing: Vec<String>,
     },
+    /// A secret would bring in a placeholder that the start fills with a daemon credential.
+    ReservedSecretValue { server: String, setting: String },
     /// The secret store or the template could not be read. Carries no underlying error, so no
     /// stored text or connection detail can reach a caller through it.
     Storage { server: String, what: &'static str },
@@ -66,6 +69,7 @@ impl SpecError {
             Self::AuthorizationRequired { .. } => "authorization_required",
             Self::InvalidConfig { .. } => "invalid_config",
             Self::NeedsConfiguration { .. } => "needs_configuration",
+            Self::ReservedSecretValue { .. } => "reserved_secret_value",
             Self::Storage { .. } => "storage_unavailable",
         }
     }
@@ -89,6 +93,11 @@ impl fmt::Display for SpecError {
                 formatter,
                 "Server '{server}' needs configuration: missing secret(s) {}",
                 missing.join(", ")
+            ),
+            Self::ReservedSecretValue { server, setting } => write!(
+                formatter,
+                "Server '{server}' setting {setting}: a secret may not use DATABASE_URL or a \
+                 variable that starts with GOBBY_"
             ),
             Self::Storage { server, what } => write!(
                 formatter,
@@ -267,6 +276,17 @@ where
             .replace_all(text, |capture: &Captures<'_>| values[&capture[1]].clone())
             .into_owned()
     };
+    // Only a stdio start expands `${NAME}`. A placeholder the row itself holds keeps working.
+    let checked = |setting: String, text: &String| {
+        let resolved = resolve(text);
+        if transport == Transport::Stdio && secrets_add_credentials(text, &resolved) {
+            return Err(SpecError::ReservedSecretValue {
+                server: server(),
+                setting,
+            });
+        }
+        Ok(resolved)
+    };
 
     let runtime_launch = match row.template_id {
         None => None,
@@ -278,11 +298,14 @@ where
         id: row.id.to_string(),
         transport,
         command: row.command.clone().filter(|command| !command.is_empty()),
-        args: args.iter().map(&resolve).collect(),
+        args: args
+            .iter()
+            .map(|text| checked("args".to_owned(), text))
+            .collect::<Result<_, _>>()?,
         env: env
             .iter()
-            .map(|(key, value)| (key.clone(), resolve(value)))
-            .collect(),
+            .map(|(key, value)| Ok((key.clone(), checked(format!("env \"{key}\""), value)?)))
+            .collect::<Result<_, SpecError>>()?,
         runtime_hook: row.runtime_hook.clone(),
         runtime_launch,
         url: row.url.clone().filter(|url| !url.is_empty()),

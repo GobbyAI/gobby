@@ -5,11 +5,28 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, anyhow, bail};
 use gobby_core::embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind};
 use gobby_core::postgres_pool::Transaction;
+use gobby_runtime::reserved_names::mcp_refusal;
 use gobby_runtime::validation::validate_endpoint_url;
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::ServerRow;
+
+/// Why Gobby refuses to save this row's names and placeholders.
+pub(super) fn reserved_refusal(server: &ServerRow) -> Option<String> {
+    // A stored list may also be one JSON text, which the start parses.
+    let args = match &server.args {
+        Some(Value::Array(args)) => args.as_slice(),
+        args => args.as_slice(),
+    };
+    let env = server.env.as_ref().and_then(Value::as_object);
+    mcp_refusal(
+        args.iter().filter_map(Value::as_str),
+        env.into_iter()
+            .flatten()
+            .map(|(key, value)| (key.as_str(), value.as_str().unwrap_or_default())),
+    )
+}
 
 pub struct CachedTool {
     pub name: String,

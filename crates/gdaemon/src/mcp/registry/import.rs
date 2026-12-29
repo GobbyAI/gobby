@@ -94,6 +94,10 @@ pub async fn import_from_project(
             ));
             continue;
         }
+        if let Some(refusal) = write::reserved_refusal(&server) {
+            report.failed.push((server.name, refusal));
+            continue;
+        }
         server.id = Uuid::new_v4();
         server.project_id = destination;
         server.template_id = None;

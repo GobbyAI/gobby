@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use gobby_agents::spawn_eligibility::MAX_AGENT_DEPTH;
 use gobby_ai::llm::endpoint_prepare::LaunchEndpoint;
+use gobby_runtime::reserved_names::is_daemon_credential;
 use gobby_runtime::secret_write::normalize_secret_name;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
@@ -217,13 +218,12 @@ pub(super) fn names_daemon_credentials(body: &Value) -> bool {
         .iter()
         .flat_map(|text| text.split("${").skip(1))
         .filter_map(|reference| reference.split('}').next())
-        .any(|name| name == "DATABASE_URL" || name.starts_with("GOBBY_"));
-    // The secret store ignores the case of a name.
+        .any(is_daemon_credential);
     let secret = fields
         .iter()
         .flat_map(|text| text.split(SECRET_REFERENCE).skip(1))
         .map(normalize_secret_name)
-        .any(|name| name == "database_url" || name.starts_with("gobby_"));
+        .any(|name| is_daemon_credential(&name));
     variable || secret
 }
 
