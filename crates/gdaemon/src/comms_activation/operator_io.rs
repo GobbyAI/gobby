@@ -503,9 +503,8 @@ impl OwnerAdmission {
         let (sender, chat) = (&candidate.sender_id, &candidate.chat_id);
         let in_topic = candidate.topic_id.is_some();
         if candidate.action.as_deref() == Some("agent_target") {
-            // `*` names nobody: its press is let in only to be refused in words by the menu.
-            let allowed = allowed_senders(&row.config_json);
-            return Ok(chat == sender && (allowed.contains(sender) || allowed.contains("*")));
+            // The menu itself refuses `*` and groups in words, and serves a private chat's topics.
+            return Ok(sender_admitted(&row, sender, chat, false));
         }
         // A button of a stored message still follows its durable source.
         let source = gobby_comms::store::get_message(&self.store.pool, source_id).await?;

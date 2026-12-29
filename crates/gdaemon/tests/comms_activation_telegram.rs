@@ -480,11 +480,11 @@ async fn telegram_ingress_and_keyboard_reject_untrusted_inputs() -> Result<()> {
             );
         }
     }
-    // The daemon answers the agent menu itself, and never in a group.
+    // The daemon answers the agent menu itself, and refuses it in a group.
     for (action, settled) in [("ask_user_question", 1), ("agent_target", 0)] {
         let before = fixture.settlements();
         let token = fixture.keyboard(None, action, 100).await?;
-        let state = group_state(&fixture).await?;
+        let ((source, rows), config, written) = group_state(&fixture).await?;
         let malformed = fixture
             .press(
                 Webhook,
@@ -505,8 +505,8 @@ async fn telegram_ingress_and_keyboard_reject_untrusted_inputs() -> Result<()> {
         if action == "agent_target" {
             assert_eq!(
                 group_state(&fixture).await?,
-                state,
-                "a group press opens no menu and changes no target"
+                ((source, rows + 2), config, written + 1),
+                "a group press is stored and refused once, and changes no target"
             );
         }
     }

@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use super::native_actions::Native;
 use super::{
-    WAIT, agent_menu_press, backend_pid, deliver_telegram_update, telegram_channel,
-    wait_until_blocks,
+    WAIT, agent_menu_press, agent_menu_press_in, backend_pid, deliver_telegram_update,
+    telegram_channel, wait_until_blocks,
 };
 
 const NOT_AUTHORIZED: &str = "Agent controls require an authorized private chat.";
@@ -762,6 +762,53 @@ async fn a_refused_press_is_answered_only_when_the_channel_admits_its_sender() -
             assert_eq!(stored, i64::try_from(expected)?, "{case} {press}: rows");
             assert!(native.edits().is_empty(), "{case} {press}");
             assert_eq!(native.target(&channel).await?, target, "{case} {press}");
+        }
+    }
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// In a group even a sender the channel names is refused in words. One the group leaves out gets
+/// no answer.
+#[tokio::test]
+async fn a_group_press_is_refused_and_changes_no_target() -> Result<()> {
+    let native = Native::new().await?;
+    let seat = native.named_seat("alpha-seat").await?;
+    let group = json!({"id": -1_004_200, "type": "supergroup"});
+    for (case, listed, expected) in [("admitted", "4200", 1), ("left-out", "4999", 0)] {
+        let mut channel = telegram_channel(&format!("menu-group-{case}"), native.project);
+        channel.config_json.extend([
+            ("allow_from".into(), json!(["4200"])),
+            (
+                "groups".into(),
+                json!({"-1004200": {"allow_from": [listed]}}),
+            ),
+        ]);
+        native.rig.seed_channel(&channel).await?;
+        native.start(&channel).await?;
+        let config = native.rig.config(&channel).await?;
+        for payload in [
+            json!({"op": "page", "channel_id": channel.id, "page": 0}),
+            json!({"op": "set", "channel_id": channel.id, "session_id": seat, "page": 0}),
+        ] {
+            let (rig, loopback) = (&native.rig, &native.loopback);
+            let action = Some("agent_target");
+            let update =
+                agent_menu_press_in(rig, &channel, loopback, &group, action, payload).await?;
+            let sent_before = native.sends().len();
+            let stored_before = native.stored_inbound(&channel).await?;
+            deliver_telegram_update(rig, &channel, &update).await?;
+            let answers = native.sends().split_off(sent_before);
+            assert_eq!(answers.len(), expected, "{case}: {answers:?}");
+            for answer in &answers {
+                assert_eq!(answer["text"], NOT_AUTHORIZED, "{case}");
+                assert_eq!(answer["chat_id"], "-1004200", "{case}: {answer}");
+                assert!(keyboard(answer).is_empty(), "{case}: {answer}");
+            }
+            let stored = native.stored_inbound(&channel).await? - stored_before;
+            assert_eq!(stored, i64::try_from(expected)?, "{case}: rows");
+            assert!(native.edits().is_empty(), "{case}");
+            assert_eq!(native.rig.config(&channel).await?, config, "{case}");
         }
     }
     native.rig.activation.runtime().stop().await;

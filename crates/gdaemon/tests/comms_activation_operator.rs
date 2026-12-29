@@ -1401,6 +1401,19 @@ async fn agent_menu_press(
     source_action: Option<&str>,
     payload: Value,
 ) -> Result<Value> {
+    let chat = json!({"id": 4200, "type": "private"});
+    agent_menu_press_in(rig, channel, loopback, &chat, source_action, payload).await
+}
+
+async fn agent_menu_press_in(
+    rig: &Rig,
+    channel: &ChannelConfig,
+    loopback: &TelegramLoopback,
+    chat: &Value,
+    source_action: Option<&str>,
+    payload: Value,
+) -> Result<Value> {
+    let destination = chat["id"].to_string();
     let active = rig
         .activation
         .runtime()
@@ -1408,6 +1421,7 @@ async fn agent_menu_press(
         .context("active Telegram")?;
     let source = Uuid::new_v4();
     let mut message = outbound("Fixture agent menu");
+    message.platform_destination.clone_from(&destination);
     message.id = Some(source.to_string());
     message.metadata = Map::from_iter([
         ("callback_action".into(), json!("agent_target")),
@@ -1428,8 +1442,8 @@ async fn agent_menu_press(
         .context("menu delivered")?;
     if let Some(action) = source_action {
         let metadata = json!({
-            "platform_destination": CHAT,
-            "chat_id": CHAT,
+            "platform_destination": destination,
+            "chat_id": destination,
             "callback_action": action,
             "agent_channel_id": channel.id,
         });
@@ -1455,7 +1469,7 @@ async fn agent_menu_press(
         "callback_query": {
             "id": format!("agent-menu-{menu_id}"),
             "from": {"id": 4200},
-            "message": {"message_id": menu_id, "chat": {"id": 4200, "type": "private"}},
+            "message": {"message_id": menu_id, "chat": chat},
             "data": token,
         },
     }))

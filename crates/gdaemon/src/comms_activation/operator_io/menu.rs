@@ -313,8 +313,8 @@ impl NativeOperator {
         commit: bool,
     ) -> Result<bool, SinkError> {
         let metadata = &row.metadata_json;
-        // Only a press that was accepted, in a private chat, is kept at all.
-        if metadata["callback_status"] != "ok" || metadata["conversation_type"] != "private" {
+        // Only a press that was accepted is kept at all.
+        if metadata["callback_status"] != "ok" {
             return Ok(false);
         }
         let Some(place) = Place::of(row) else {
