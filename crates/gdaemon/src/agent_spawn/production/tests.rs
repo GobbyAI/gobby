@@ -167,6 +167,17 @@ fn attaching_spawn_agent_does_not_install_a_workspace_occupancy_owner() {
 }
 
 #[test]
+fn attaching_spawn_agent_does_not_select_native_launches() {
+    let mut extensions = Extensions::new();
+    Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
+    assert!(
+        extensions
+            .get::<crate::hub_launch::native::NativeLaunches>()
+            .is_none()
+    );
+}
+
+#[test]
 fn attaching_spawn_agent_preserves_the_existing_workspace_occupancy_owner() {
     let mut extensions = Extensions::new();
     extensions.insert(SpawnOccupancy::default());
