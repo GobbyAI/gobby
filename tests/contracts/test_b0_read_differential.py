@@ -14,6 +14,7 @@ import pytest
 
 from scripts.parity_waivers import cite_waiver, load_waivers
 from tests.contracts import pilot_family, pilot_replay
+from tests.fixtures.build_timeout import outside_test_timeout
 
 FIXTURES = Path(__file__).with_name("fixtures") / "b0_read"
 DETAIL_CASE = "tasks_http_get_uuid"
@@ -21,6 +22,7 @@ RELAY_COUNTS = {"default": (1, 0), "proxy": (1, 0), "compare": (1, 1), "native":
 OBSERVATION_TEST = "tasks_read::tasks_differential_observations"
 OBSERVATION_PREFIX = "B0-READ observations "
 OBSERVATION_TIMEOUT_SECONDS = 90
+SUITE_BUILD_TIMEOUT_SECONDS = 1800
 CONFINEMENT_CASES = {
     "tasks.http-detail.foreign-object": "tasks_http_get_browser_cross_project",
     "tasks.http-comments.foreign-object": "tasks_http_comments_list_browser_cross_project",
@@ -70,26 +72,35 @@ def _case(name: str) -> dict[str, Any]:
 @pytest.fixture(scope="session")
 def replay_suite() -> Path:
     """Build the owning integration suite once, then invoke its adapter on each seed."""
-    listed = subprocess.run(
-        [
-            "cargo",
-            "nextest",
-            "list",
-            "--locked",
-            "-p",
-            "gobby-daemon",
-            "--test",
-            "suite",
-            "--list-type",
-            "binaries-only",
-            "--message-format",
-            "json",
-        ],
-        cwd=pilot_family.REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    with outside_test_timeout():
+        try:
+            listed = subprocess.run(
+                [
+                    "cargo",
+                    "nextest",
+                    "list",
+                    "--locked",
+                    "-p",
+                    "gobby-daemon",
+                    "--test",
+                    "suite",
+                    "--list-type",
+                    "binaries-only",
+                    "--message-format",
+                    "json",
+                ],
+                cwd=pilot_family.REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=SUITE_BUILD_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"Preparing the Rust replay suite exceeded {SUITE_BUILD_TIMEOUT_SECONDS}s "
+                "before any confinement case ran",
+                pytrace=False,
+            )
     assert listed.returncode == 0, listed.stderr
     binaries = json.loads(listed.stdout)["rust-binaries"]
     paths = [
