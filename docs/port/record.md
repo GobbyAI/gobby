@@ -11997,3 +11997,9 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - The Rust hook door runs native terminal repair on verified local Claude prompts when the session has no pending or live terminal binding on this machine. It uses the existing process and pane proofs to restore the binding shared by wake delivery and handoff target lookup.
 - A held Claude compact start carries its original verified caller for compact identity matching. Replay rechecks that process and preserves the saved pane link and durable holder while processing the canonical compact start and its receipt.
+
+### #27576 Native Memory and its graph
+
+- Memory keeps serving while the graph or its credential is unavailable, as in Python. A PostgreSQL, write-fence or lease failure still keeps admission closed. The repair that a graph outage skipped is started by the retry in the reconcile job (gobby#23479's part of #27576), so this change does not go live without that retry.
+- Difference from Python: graph search checks every entity against PostgreSQL. It drops an entity of the caller's project whose memories all belong elsewhere; an entity without a memory stays.
+- Difference from Python: graph search returns a global entity once PostgreSQL confirms a current global memory for it. Python asks the graph for global entities and then loses them, because its filter expects a null project.

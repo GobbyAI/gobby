@@ -43,7 +43,8 @@ pub(crate) const SLOT: RecoverySlot = RecoverySlot::MemoryProjectionRepair;
 /// The graph repair reads authoritative rows in pages of this size.
 const PAGE: i64 = 500;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const GRAPH_ERROR: StoreError = StoreError::Projection("Memory graph scope repair failed");
+const GRAPH_FAILED: &str = "Memory graph scope repair failed";
+const GRAPH_ERROR: StoreError = StoreError::Projection(GRAPH_FAILED);
 
 const REPAIR_MEMORIES: &str = "UNWIND $memories AS memory
     WITH memory[0] AS memory_id, memory[1] AS project_id, memory[2] AS is_global
@@ -177,7 +178,8 @@ impl NativeRecoveryStep for Repair {
     }
 }
 
-/// One retry-safe pass. Fails when PostgreSQL, the configured graph or the lease is unavailable.
+/// One retry-safe pass. Fails when PostgreSQL or the lease is unavailable. An unavailable graph
+/// is logged and left for a later pass.
 async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
     let mut vectors_repaired = 0;
     let mut failures = 0;
@@ -198,13 +200,13 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
     let graph = match store.settings().graph_store() {
         Some(graph) => match graph.resolve(ctx).await {
             Ok(graph) => repair_graph(store, ctx, graph).await,
-            Err(error) => Err(error),
+            // Without its credential the graph is unavailable.
+            Err(_) => Err(GRAPH_ERROR),
         },
         None => Ok((0, 0)),
     };
     let (memories, entities) = *graph.as_ref().unwrap_or(&(0, 0));
     if let Err(error) = &graph {
-        // Python logs the graph failure and reports it; here it also keeps admission closed.
         tracing::warn!(
             error_class = class(error),
             "Memory graph scope repair failed"
@@ -216,7 +218,12 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         "Memory projection scope repair: {vectors_repaired} vectors repaired, {pending} pending, \
          {memories} graph memories and {entities} graph entities repaired, {failures} failures"
     );
-    graph?;
+    match graph {
+        // Memory serves without its graph, as in Python.
+        Ok(_) | Err(StoreError::Projection(GRAPH_FAILED)) => {}
+        // PostgreSQL, the write fence or the lease failed.
+        Err(error) => return Err(error),
+    }
     // A takeover during the last graph operation must keep admission closed.
     check_authority(store.pool(), ctx).await
 }
