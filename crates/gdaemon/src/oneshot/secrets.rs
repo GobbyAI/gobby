@@ -13,7 +13,6 @@ use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::{OfflineSecretDeletion, delete_offline_secret, save_offline_secret};
 use uuid::Uuid;
 
-use super::Caller;
 use crate::logging::raw_stderr;
 
 #[derive(Args, Debug)]
@@ -95,10 +94,7 @@ impl Scope {
     }
 }
 
-pub fn run(options: Options, caller: Caller) -> i32 {
-    if caller.agent_token_present() {
-        return refuse("Error: Offline secret commands require a local operator.");
-    }
+pub fn run(options: Options) -> i32 {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
