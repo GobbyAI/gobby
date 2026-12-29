@@ -2,12 +2,14 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gobby_comms::store::{self, MessageQuery};
+use gobby_core::family::FramePublisher;
 use serde_json::{Map, json};
 use uuid::Uuid;
 
 #[path = "transcript_delivery/sender.rs"]
 mod sender;
 
+use super::browser_events::{Browser, only_frame};
 use super::{
     Adapters, BuilderAdmission, CHAT, CommsActions, CommsActivation, ConfigEpoch,
     NativeCommsInputs, OperatorIoInputs, Rig, SecretStore, TelegramAdapter, TelegramLoopback,
@@ -50,6 +52,47 @@ async fn attached_reply_is_reserved_sent_and_replayed_once() -> Result<()> {
     assert_eq!(stored[0].metadata_json["transcript_message_id"], "turn-a");
     assert!(stored[0].metadata_json.get("callback_action").is_none());
     rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Python's `_deliver_message` reports each attempt's stored outcome, sent or failed.
+#[tokio::test]
+async fn a_reply_publishes_one_event_with_its_stored_outcome() -> Result<()> {
+    for (refused, status) in [(false, "sent"), (true, "failed")] {
+        let browser = Browser::new(false);
+        let (rig, telegram, session) = rig_with_publisher(true, Some(browser.clone())).await?;
+        let requests = &telegram.requests;
+        requests.lock().expect("loopback requests").refuse_sends = refused;
+        let mirror = rig.activation.new_transcript_mirror();
+        let session_id = session.to_string();
+        let order = block_order(0);
+        let mirrored = mirror
+            .mirror_session_message(&session_id, "turn-a", "synthetic reply", Some(&order))
+            .await;
+        assert_eq!(mirrored.is_err(), refused, "{status}");
+
+        let frame = only_frame(&browser.take(), status);
+        assert_eq!(frame["event"], "comms.message_sent", "{status}");
+        let rows = store::list_messages(&rig.pool, &MessageQuery::default()).await?;
+        let stored = rows
+            .iter()
+            .find(|row| row.metadata_json["transcript_message_id"] == "turn-a")
+            .context("the stored reply")?;
+        assert_eq!(stored.status, status);
+        let message = &frame["message"];
+        assert_eq!(message["id"], json!(stored.id), "{status}");
+        assert_eq!(message["status"], status);
+        assert_eq!(message["content"], json!(stored.content), "{status}");
+
+        if !refused {
+            let replayed = mirror
+                .mirror_session_message(&session_id, "turn-a", "synthetic reply", Some(&order))
+                .await;
+            assert_eq!(replayed, Ok(()));
+            assert_eq!(browser.take(), vec![], "a replay sends nothing");
+        }
+        rig.activation.runtime().stop().await;
+    }
     Ok(())
 }
 
@@ -486,6 +529,13 @@ fn block_order(index: u32) -> Map<String, serde_json::Value> {
 }
 
 async fn rig_with_channel(attach: bool) -> Result<(Rig, TelegramLoopback, Uuid)> {
+    rig_with_publisher(attach, None).await
+}
+
+async fn rig_with_publisher(
+    attach: bool,
+    publisher: Option<Arc<dyn FramePublisher>>,
+) -> Result<(Rig, TelegramLoopback, Uuid)> {
     let telegram = TelegramLoopback::new().await?;
     let root = telegram.root.clone();
     let rig = Rig::with_operator_inputs(
@@ -494,7 +544,7 @@ async fn rig_with_channel(attach: bool) -> Result<(Rig, TelegramLoopback, Uuid)>
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
-            publisher: None,
+            publisher,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)

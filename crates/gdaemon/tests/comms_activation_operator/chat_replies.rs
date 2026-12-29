@@ -545,6 +545,36 @@ async fn an_error_is_told_once_and_its_text_only_in_private() {
     }
 }
 
+/// The kinds of provider failure by code, with Python's texts (`_classify_chat_error`).
+pub(super) const PROVIDER_FAILURES: [(&str, &str); 4] = [
+    (
+        "RATE_LIMITED",
+        "Rate limited by Claude API. Please wait and try again.",
+    ),
+    ("AUTH_ERROR", "Authentication error with Claude API."),
+    ("TIMEOUT", "Request timed out. Please try again."),
+    (
+        "CONNECTION_ERROR",
+        "Connection to Claude API failed. Please try again.",
+    ),
+];
+
+/// A group is told the kind by its code and never sees the message beside it.
+#[tokio::test]
+async fn a_provider_failure_is_named_by_its_kind_in_every_chat() {
+    for (code, text) in PROVIDER_FAILURES {
+        for place in [Place::Private, Place::Group, Place::Topic] {
+            let private = place == Place::Private;
+            let message = if private { text } else { RAW_ERROR };
+            let failure = json!({"type": "error", "code": code, "message": message});
+            let comms = Arc::new(Comms::default());
+            let frames = [chunk("Hal"), failure, done()];
+            assert_eq!(turn(&comms, place, &frames).await, Ok(()));
+            assert_eq!(comms.sent(), [reply(place, text, SESSION)], "{place:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_error_after_the_end_of_a_turn_is_not_told() {
     let interrupted = json!({"type": "chat_stream", "done": true, "interrupted": true});
@@ -664,9 +694,9 @@ async fn the_passive_context_is_limited() -> Result<()> {
     Ok(())
 }
 
-/// The ids can reach the reply, so a group or topic never gets them.
+/// Before what was written in a group since the last wake, as in Python.
 #[tokio::test]
-async fn sessions_that_wrote_here_are_named_only_in_private() -> Result<()> {
+async fn sessions_that_wrote_here_are_named_in_every_chat() -> Result<()> {
     let (first, second, away) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     for place in [Place::Private, Place::Group, Place::Topic] {
         let context = context(place, "hi");
@@ -681,15 +711,17 @@ async fn sessions_that_wrote_here_are_named_only_in_private() -> Result<()> {
             sent_by(away, "777"),
             by_channel,
             sent_by(first, place.chat()),
+            row(place, "The deploy finished.", Some("alice")),
         ]);
-        let expected = if place == Place::Private {
-            format!(
-                "Recent outbound messages in this conversation were sent from these sessions \
-                 (comms_messages.session_id): {first}, {second}\n\nhi"
-            )
-        } else {
+        let message = if place == Place::Private {
             "hi".to_owned()
+        } else {
+            with_passive("- alice: The deploy finished.", "hi")
         };
+        let expected = format!(
+            "Recent outbound messages in this conversation were sent from these sessions \
+             (comms_messages.session_id): {first}, {second}\n\n{message}"
+        );
         assert_eq!(turn_content(&comms, &context).await?, expected, "{place:?}");
     }
     Ok(())

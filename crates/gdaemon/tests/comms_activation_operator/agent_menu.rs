@@ -54,7 +54,11 @@ pub(super) fn typed_update(chat: &Value, id: i64, text: &str) -> Value {
 impl Native {
     /// A live top-level seat that runs the definition `name`.
     async fn named_seat(&self, name: &str) -> Result<Uuid> {
-        let seat = self.seat("active").await?;
+        self.named_seat_in(self.project, name).await
+    }
+
+    async fn named_seat_in(&self, project: Uuid, name: &str) -> Result<Uuid> {
+        let seat = self.rig.session(project, "active", "codex", None).await?;
         self.rig
             .pool
             .get()
@@ -164,6 +168,7 @@ impl Native {
     }
 }
 
+/// The seats of every project, as in Python.
 #[tokio::test]
 async fn a_typed_agent_command_lists_the_live_seats_and_marks_the_current_one() -> Result<()> {
     let native = Native::new().await?;
@@ -171,8 +176,8 @@ async fn a_typed_agent_command_lists_the_live_seats_and_marks_the_current_one() 
     let current = native.named_seat("alpha-seat").await?;
     let ended = native.named_seat("ended-seat").await?;
     native.rig.set_status(ended, "ended").await?;
-    let foreign = native.rig.project().await?;
-    native.rig.session(foreign, "active", "grok", None).await?;
+    let elsewhere = native.rig.project().await?;
+    let foreign = native.named_seat_in(elsewhere, "zulu-seat").await?;
     let responder = native.rig.session(native.project, "active", "comms", None);
     responder.await?;
     let channel = native.saved_channel("menu-typed", current).await?;
@@ -187,7 +192,10 @@ async fn a_typed_agent_command_lists_the_live_seats_and_marks_the_current_one() 
             says(menu, "Active agent: Alpha Seat\nChoose an agent:"),
             "{menu}"
         );
-        assert_eq!(texts(&keyboard(menu)), [["✓ Alpha Seat", "Lane Bravo"]]);
+        assert_eq!(
+            texts(&keyboard(menu)),
+            [vec!["✓ Alpha Seat", "Lane Bravo"], vec!["Zulu Seat"]]
+        );
     }
     assert_eq!(native.target(&channel).await?, json!(current));
     assert!(
@@ -196,7 +204,7 @@ async fn a_typed_agent_command_lists_the_live_seats_and_marks_the_current_one() 
     );
     assert!(native.rig.pending(&channel).await?.is_empty());
 
-    for seat in [lane, current] {
+    for seat in [lane, current, foreign] {
         native.rig.set_status(seat, "ended").await?;
     }
     native.typed(&channel, 903, "/agent").await?;
@@ -321,6 +329,85 @@ async fn a_choice_moves_the_chat_refreshes_the_menu_and_says_so() -> Result<()> 
         native.loopback.requests.lock().unwrap().refuse_edits = false;
         native.press(&channel, &refreshed, "Alpha Seat").await?;
         assert_eq!(native.target(&channel).await?, json!(current));
+        native.rig.activation.runtime().stop().await;
+    }
+    Ok(())
+}
+
+/// The operator's own choice of another project's seat holds: the chat's next message is its.
+#[tokio::test]
+async fn a_seat_of_another_project_can_be_chosen_and_keeps_the_chat() -> Result<()> {
+    let native = Native::new().await?;
+    let current = native.named_seat("alpha-seat").await?;
+    let elsewhere = native.rig.project().await?;
+    let foreign = native.named_seat_in(elsewhere, "zulu-seat").await?;
+    let channel = native.saved_channel("menu-foreign", current).await?;
+    native.start(&channel).await?;
+    let menu = native.opened(&channel).await?;
+    native.press(&channel, &menu, "Zulu Seat").await?;
+    let sent = native.sends();
+    let answer = sent.last().context("an answer")?;
+    assert!(says(answer, "Active agent: Zulu Seat"), "{answer}");
+
+    native.empty_poll(&channel).await?;
+    assert_eq!(native.target(&channel).await?, json!(foreign));
+    native.typed(&channel, 950, "for the new agent").await?;
+    let mailbox = native.mailbox().await?;
+    let received: Vec<_> = mailbox.iter().map(|row| (row.2, row.3.as_str())).collect();
+    assert_eq!(received, [(foreign, "for the new agent")]);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Being named in `allow_from` is enough, in a private chat or one of its topics.
+#[tokio::test]
+async fn a_named_sender_controls_agents_in_any_private_chat() -> Result<()> {
+    for case in [
+        "two named senders",
+        "no operator project",
+        "a private topic",
+    ] {
+        let native = Native::new().await?;
+        let lane = native.named_seat("lane-bravo").await?;
+        let mut channel = telegram_channel("menu-named", native.project);
+        match case {
+            "two named senders" => {
+                let named = json!(["4200", "4999"]);
+                channel.config_json.insert("allow_from".into(), named);
+            }
+            "no operator project" => {
+                let removed = channel.config_json.remove("operator_project_id");
+                removed.context("the fixture's operator project")?;
+            }
+            _ => {}
+        }
+        native.rig.seed_channel(&channel).await?;
+        native.start(&channel).await?;
+        let topic = case == "a private topic";
+        let in_place = |message: &mut Value| {
+            if topic {
+                message["message_thread_id"] = json!(7);
+                message["is_topic_message"] = json!(true);
+            }
+        };
+
+        let chat = json!({"id": 4200, "type": "private"});
+        let mut command = typed_update(&chat, 901, "/agent");
+        in_place(&mut command["message"]);
+        deliver_telegram_update(&native.rig, &channel, &command).await?;
+        let sent = native.sends();
+        assert_eq!(sent.len(), 1, "{case}: {sent:?}");
+        let menu = keyboard(&sent[0]);
+        assert_eq!(texts(&menu), [["Lane Bravo"]], "{case}: {}", sent[0]);
+        let thread = if topic { json!(7) } else { Value::Null };
+        assert_eq!(sent[0]["message_thread_id"], thread, "{case}");
+
+        let mut choice = native.press_update(&channel, &menu, "Lane Bravo").await?;
+        in_place(&mut choice["callback_query"]["message"]);
+        deliver_telegram_update(&native.rig, &channel, &choice).await?;
+        let place = if topic { "topic:4200:7" } else { "dm:4200" };
+        let targets = &native.rig.config(&channel).await?["telegram_agent_targets"];
+        assert_eq!(targets, &json!({place: lane}), "{case}");
         native.rig.activation.runtime().stop().await;
     }
     Ok(())
@@ -509,7 +596,7 @@ async fn a_group_gets_neither_menu_nor_labels() -> Result<()> {
     Ok(())
 }
 
-/// The sender, the project and the stored menu are checked for a page as for a choice.
+/// The sender and the stored menu are checked for a page as for a choice.
 #[tokio::test]
 async fn a_page_press_without_the_menus_authority_lists_nothing() -> Result<()> {
     let native = Native::new().await?;
@@ -522,29 +609,21 @@ async fn a_page_press_without_the_menus_authority_lists_nothing() -> Result<()> 
         .insert("allow_from".into(), json!(["*"]));
     native.rig.seed_channel(&wildcard).await?;
     native.start(&wildcard).await?;
-    let mut moved = named.clone();
-    let elsewhere = json!(native.rig.project().await?);
-    moved
-        .config_json
-        .insert("operator_project_id".into(), elsewhere);
 
-    for (case, channel, issuer, stored) in [
-        ("an unnamed sender", &wildcard, &wildcard, json!({})),
-        ("another project", &named, &moved, json!({})),
+    for (case, channel, stored) in [
+        ("an unnamed sender", &wildcard, json!({})),
         (
             "another chat",
-            &named,
             &named,
             json!({"platform_destination": "4999"}),
         ),
         (
             "another channel",
             &named,
-            &named,
             json!({"agent_channel_id": wildcard.id}),
         ),
     ] {
-        let update = native.page_press(issuer, json!(0)).await?;
+        let update = native.page_press(channel, json!(0)).await?;
         let menu = update["callback_query"]["message"]["message_id"].to_string();
         let changed = native
             .rig
