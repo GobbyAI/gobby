@@ -523,15 +523,32 @@ fn discovery_classifier_batches_share_one_deadline() -> anyhow::Result<()> {
             first.saturating_sub(*second) >= Duration::from_millis(70),
             "{wire:?}"
         );
-        let contents =
-            std::fs::read_to_string(host.home.path().join("decisions/shadow/tool_rerank.jsonl"))?;
-        let record: Value = serde_json::from_str(&contents)?;
-        assert_eq!(record["classifier"]["status"], "unavailable");
-        assert_eq!(record["classifier"]["reason"], "timeout");
+        #[cfg(unix)]
+        {
+            let contents = std::fs::read_to_string(
+                host.home.path().join("decisions/shadow/tool_rerank.jsonl"),
+            )?;
+            let record: Value = serde_json::from_str(&contents)?;
+            assert_eq!(record["classifier"]["status"], "unavailable");
+            assert_eq!(record["classifier"]["reason"], "timeout");
+        }
         Ok(())
     })
 }
 
+#[cfg(not(unix))]
+fn assert_shadow_record(host: &Classifier, _may_cancel: bool) -> anyhow::Result<()> {
+    assert!(
+        !host
+            .home
+            .path()
+            .join("decisions/shadow/tool_rerank.jsonl")
+            .try_exists()?
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn assert_shadow_record(host: &Classifier, may_cancel: bool) -> anyhow::Result<()> {
     let directory = host.home.path().join("decisions/shadow");
     let path = directory.join("tool_rerank.jsonl");
@@ -539,18 +556,15 @@ fn assert_shadow_record(host: &Classifier, may_cancel: bool) -> anyhow::Result<(
     let mut lines = contents.lines();
     let record: Value = serde_json::from_str(lines.next().expect("one shadow record"))?;
     assert_eq!(lines.next(), None);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&directory)?.permissions().mode() & 0o777,
-            0o700
-        );
-        assert_eq!(
-            std::fs::metadata(&path)?.permissions().mode() & 0o777,
-            0o600
-        );
-    }
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(&directory)?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&path)?.permissions().mode() & 0o777,
+        0o600
+    );
     assert_eq!(record["consumer"], "tool_rerank");
     assert_eq!(record["state"], json!({"request": "inspect the project"}));
     assert_eq!(
