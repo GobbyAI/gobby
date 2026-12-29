@@ -1,5 +1,5 @@
 use super::*;
-use gobby_core::capability_signing_key::{mint_session_token, write_capability_signing_key};
+use gobby_test_support::credentials::{mint_session_token, write_capability_signing_key};
 
 const RECORDS: &str = "/api/memories";
 const SEARCH: &str = "/api/memories/search?q=restore%20fixture";
@@ -28,68 +28,76 @@ fn managed_browser_memory_reads_use_the_requested_project_scope() -> Result<()> 
     let key = read_hub_database_bootstrap_file(&serve.root.bootstrap_path())?
         .and_then(|bootstrap| bootstrap.api_key)
         .context("the isolated daemon must publish its operator API key")?;
-    let operator = |path: &str| {
-        client
-            .get(&serve.url(path))
-            .set("Authorization", &format!("Bearer {key}"))
+    let origin = serve.url("");
+    let exchange = |method: &str, path: &str, headers: &Value, body: Value| {
+        let case = json!({
+            "name": "managed_browser_memory_read",
+            "request": {
+                "method": method, "path": path, "query": {}, "headers": headers, "body": body,
+            },
+        });
+        send_case(&client, &origin, &case, &Credentials::default())
+    };
+    let bearer = json!({"Authorization": format!("Bearer {key}")});
+    let operator = |path: &str| -> Result<Value> {
+        Ok(read_json(exchange("GET", path, &bearer, Value::Null)?))
     };
     for (id, project) in [
         (&own_record, SEED_PROJECT_ID),
         (&foreign_record, foreign.as_str()),
     ] {
-        let record = read_json(operator(&format!("{RECORDS}/{id}")))?;
+        let record = operator(&format!("{RECORDS}/{id}"))?;
         assert_eq!(record["id"], json!(id));
         assert_eq!(record["project_id"], project);
     }
-    let operator_hits = read_json(operator(SEARCH))?;
+    let operator_hits = operator(SEARCH)?;
     assert!(contains(&operator_hits, "results", &own_record));
     assert!(contains(&operator_hits, "results", &foreign_record));
 
-    let cookie = managed_cookie(&client, &serve, &caller)?;
-    let origin = serve.url("");
-    let browser = |path: &str| {
-        client
-            .get(&serve.url(path))
-            .set("Cookie", &cookie)
-            .set("Origin", &origin)
+    let cookie = managed_cookie(&serve, &caller)?;
+    let browser_headers = json!({"Cookie": cookie, "Origin": origin});
+    let browser = |path: &str| -> Result<Value> {
+        Ok(read_json(exchange(
+            "GET",
+            path,
+            &browser_headers,
+            Value::Null,
+        )?))
     };
-    let scoped = read_json(browser(&format!("{RECORDS}?project_id={SEED_PROJECT_ID}")))?;
+    let scoped = browser(&format!("{RECORDS}?project_id={SEED_PROJECT_ID}"))?;
     assert!(contains(&scoped, "memories", &own_record));
     assert!(!contains(&scoped, "memories", &foreign_record));
-    assert!(
-        matches!(
-            browser(&format!("{RECORDS}?project_id={foreign}")).call(),
-            Err(ureq::Error::Status(403, _))
-        ),
+    let refused_scope = exchange(
+        "GET",
+        &format!("{RECORDS}?project_id={foreign}"),
+        &browser_headers,
+        Value::Null,
+    )?;
+    assert_eq!(
+        refused_scope["response"]["status"], 403,
         "explicit foreign project must be refused"
     );
-    assert!(
-        matches!(
-            client
-                .post(&serve.url("/api/memories/reconcile"))
-                .set("Cookie", &cookie)
-                .set("Origin", &origin)
-                .set("Content-Type", "application/json")
-                .send_string("{}"),
-            Err(ureq::Error::Status(403, _))
-        ),
+    let refused_write = exchange(
+        "POST",
+        "/api/memories/reconcile",
+        &browser_headers,
+        json!({}),
+    )?;
+    assert_eq!(
+        refused_write["response"]["status"], 403,
         "managed login must remain read-only"
     );
 
-    let all = read_json(browser(RECORDS))?;
+    let all = browser(RECORDS)?;
     assert!(contains(&all, "memories", &own_record));
     assert!(contains(&all, "memories", &foreign_record));
-    let direct = read_json(browser(&format!("{RECORDS}/{foreign_record}")))?;
+    let direct = browser(&format!("{RECORDS}/{foreign_record}"))?;
     assert_eq!(direct["id"], json!(foreign_record));
-    let hits = read_json(browser(SEARCH))?;
+    let hits = browser(SEARCH)?;
     assert!(contains(&hits, "results", &own_record));
     assert!(contains(&hits, "results", &foreign_record));
     for path in ["/api/memories/stats", "/api/memories/graph/counts"] {
-        assert_eq!(
-            read_json(browser(path))?,
-            read_json(operator(path))?,
-            "{path}"
-        );
+        assert_eq!(browser(path)?, operator(path)?, "{path}");
     }
     serve.assert_backend_off();
     serve.stop()
@@ -129,7 +137,8 @@ fn seed_browser_and_memories(
     Ok(())
 }
 
-fn managed_cookie(client: &ureq::Agent, serve: &NoWorker, caller: &str) -> Result<String> {
+fn managed_cookie(serve: &NoWorker, caller: &str) -> Result<String> {
+    let client = agent();
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH)?;
     let token = mint_session_token(
         &SIGNING_KEY,
@@ -171,10 +180,9 @@ fn managed_cookie(client: &ureq::Agent, serve: &NoWorker, caller: &str) -> Resul
     Ok(cookie.to_owned())
 }
 
-fn read_json(request: ureq::Request) -> Result<Value> {
-    let response = request.call()?;
-    assert_eq!(response.status(), 200);
-    Ok(serde_json::from_reader(response.into_reader())?)
+fn read_json(mut exchange: Value) -> Value {
+    assert_eq!(exchange["response"]["status"], 200);
+    exchange["response"]["body"].take()
 }
 
 fn contains(response: &Value, key: &str, id: &str) -> bool {
