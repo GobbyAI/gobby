@@ -105,6 +105,7 @@ pub(super) use project_reads::resolve_project;
 pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
+pub(in crate::front_door) use rule_driver::claimed_run_matches;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

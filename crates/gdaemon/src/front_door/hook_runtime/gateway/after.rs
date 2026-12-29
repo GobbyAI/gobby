@@ -47,6 +47,7 @@ impl NativeAfter for GatewayPolicy {
                 project,
                 machine: row.machine_id,
                 created_at: row.created_at,
+                agent_matches: claimed_run_matches(authority.claimed_run(), row.agent_run_id),
             })
         })
     }
@@ -72,7 +73,9 @@ impl NativeAfter for GatewayPolicy {
             {
                 return Err(NativeAfterFailure::Authority);
             }
-            let evaluated = self.evaluate_after(input, &row, deadline).await;
+            let evaluated = self
+                .evaluate_after(input, &row, origin.agent_matches, deadline)
+                .await;
             if Deadline::now() >= deadline || matches!(evaluated, Err(NativeAfterFailure::Deadline))
             {
                 return Err(NativeAfterFailure::Deadline);
@@ -119,6 +122,7 @@ impl GatewayPolicy {
         &self,
         input: &CompletionInput<'_>,
         row: &SessionRow,
+        agent_matches: bool,
         deadline: Deadline,
     ) -> Result<bool, NativeAfterFailure> {
         let source = SessionSource::from_wire(&row.source).unwrap_or(SessionSource::Unknown);
@@ -161,7 +165,10 @@ impl GatewayPolicy {
                 event: &mut event,
                 supports_model_context: false,
                 session_id: Some(row.id),
-                session_binding: Some(row_binding(row)),
+                session_binding: Some(SessionBinding {
+                    agent_matches,
+                    ..row_binding(row)
+                }),
                 project: PassProject::Project(row.project_id),
                 checkout_origin: EpochScope::Local,
                 tool_classes: &self.tools.tool_classes(),

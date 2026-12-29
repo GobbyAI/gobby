@@ -41,6 +41,8 @@ pub struct AfterOrigin {
     pub(crate) project: Uuid,
     pub(crate) machine: Uuid,
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    /// Whether the verified caller is the stored session's own agent, decided with the origin.
+    pub(crate) agent_matches: bool,
 }
 
 #[derive(Debug)]
