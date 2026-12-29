@@ -46,6 +46,10 @@ pub(super) struct Overflow {
 }
 
 impl Overflow {
+    pub(super) fn new(bytes: usize, limit: usize) -> Self {
+        Self { bytes, limit }
+    }
+
     pub(super) fn log(&self) {
         tracing::warn!(
             target: "gobby.websocket",
@@ -60,7 +64,7 @@ pub(super) fn append_bytes(queued: usize, charge: usize, limit: usize) -> Result
     // One ingress-bounded item fits an empty queue. The budget bounds subsequent appends.
     let bytes = queued.saturating_add(charge);
     if queued != 0 && (bytes > limit || queued.checked_add(charge).is_none()) {
-        return Err(Overflow { bytes, limit });
+        return Err(Overflow::new(bytes, limit));
     }
     Ok(bytes)
 }
