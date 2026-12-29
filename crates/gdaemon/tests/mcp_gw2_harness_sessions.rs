@@ -219,6 +219,34 @@ fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow:
         json!({"server_name": "gobby-memory", "tool_name": "list_memories", "arguments": {}}),
     );
     let managed = harness.agent_session(SEED_PROJECT_ID);
+    // Native Memory policy reads the definition recorded by the spawn and bound to its child.
+    let definition = uuid::Uuid::new_v4().to_string();
+    let definition_name = "fixture-gateway-memory-writer";
+    let definition_json = json!({
+        "name": definition_name,
+        "prompts": {"agent": "Fixture prompt"},
+        "workflows": {"rules": [], "rule_selectors": {}, "variables": {}}
+    })
+    .to_string();
+    harness.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled, source)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::jsonb, true, 'installed')",
+        &[
+            &definition,
+            &managed.project_id,
+            &definition_name,
+            &definition_json,
+        ],
+    );
+    harness.execute(
+        "UPDATE agent_runs SET agent_name = $2 WHERE id = $1::text::uuid",
+        &[&managed.run_id, &definition_name],
+    );
+    harness.execute(
+        "INSERT INTO session_agent_definition_bindings (session_id, session_project_id, definition_id)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
+        &[&managed.session_id, &managed.project_id, &definition],
+    );
     let mut headers = managed.headers();
     headers.push(("mcp-session-id", session));
     headers.push(("mcp-protocol-version", "2025-06-18".to_owned()));
