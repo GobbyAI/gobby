@@ -38,27 +38,7 @@ fn managed_browser_memory_reads_use_the_requested_project_scope() -> Result<()> 
         send_case(&client, &origin, &case, &Credentials::default())
     };
     let bearer = json!({"Authorization": format!("Bearer {key}")});
-    let stats = "/api/memories/stats";
-    let first = exchange("GET", stats, &bearer, Value::Null)?;
-    if first["response"]["status"] == 503 {
-        let config = exchange("GET", "/api/admin/config", &bearer, Value::Null)?;
-        let progress = exchange("GET", "/api/admin/startup-progress", &bearer, Value::Null)?;
-        eprintln!(
-            "GET {stats} returned 503: code={}, applied_test_mode={}, recovery_pending={}",
-            first["response"]["body"]["code"],
-            config["response"]["body"]["server"]["test_mode"],
-            progress["response"]["body"]["restart_recovery_pending"],
-        );
-        let deadline = Instant::now() + Duration::from_secs(6);
-        let mut response = first;
-        while response["response"]["status"] == 503 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(100));
-            response = exchange("GET", stats, &bearer, Value::Null)?;
-        }
-        read_json(stats, response);
-    } else {
-        read_json(stats, first);
-    }
+    wait_for_memory_ready(|path| Ok(exchange("GET", path, &bearer, Value::Null)?))?;
     seed_browser_and_memories(url, &caller, &foreign, &own_record, &foreign_record)?;
     let operator = |path: &str| -> Result<Value> {
         Ok(read_json(
@@ -123,6 +103,28 @@ fn managed_browser_memory_reads_use_the_requested_project_scope() -> Result<()> 
     }
     serve.assert_backend_off();
     serve.stop()
+}
+
+fn wait_for_memory_ready(get: impl Fn(&str) -> Result<Value>) -> Result<()> {
+    const STATS: &str = "/api/memories/stats";
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut response = get(STATS)?;
+    if response["response"]["status"] == 503 {
+        let config = get("/api/admin/config")?;
+        let progress = get("/api/admin/startup-progress")?;
+        eprintln!(
+            "GET {STATS} returned 503: code={}, applied_test_mode={}, recovery_pending={}",
+            response["response"]["body"]["code"],
+            config["response"]["body"]["server"]["test_mode"],
+            progress["response"]["body"]["restart_recovery_pending"],
+        );
+        while response["response"]["status"] == 503 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(100));
+            response = get(STATS)?;
+        }
+    }
+    read_json(STATS, response);
+    Ok(())
 }
 
 fn select_native_observability(root: &FixtureRoot) -> Result<()> {
