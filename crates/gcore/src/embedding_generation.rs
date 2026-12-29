@@ -116,8 +116,12 @@ impl EmbeddingGenerationSnapshot {
 
     /// Capture lifecycle records, visible settings and their global revision in one SQL snapshot.
     pub async fn read(pool: &Pool) -> Result<Self, EmbeddingGenerationError> {
+        Self::read_keys(pool, managed::SNAPSHOT_KEYS).await
+    }
+
+    async fn read_keys(pool: &Pool, keys: &[&str]) -> Result<Self, EmbeddingGenerationError> {
         pool.transaction(None, async |transaction| {
-            Self::read_snapshot(transaction).await
+            Self::read_snapshot(transaction, keys).await
         })
         .await
     }
@@ -132,11 +136,12 @@ impl EmbeddingGenerationSnapshot {
                 &[],
             )
             .await?;
-        Self::read_snapshot(transaction).await
+        Self::read_snapshot(transaction, managed::SNAPSHOT_KEYS).await
     }
 
     async fn read_snapshot(
         transaction: &Transaction<'_>,
+        keys: &[&str],
     ) -> Result<Self, EmbeddingGenerationError> {
         let rows = transaction
             .query(
@@ -148,7 +153,7 @@ impl EmbeddingGenerationSnapshot {
                      LEFT JOIN config_store AS c
                          ON c.key = ANY($1::text[])
                      WHERE s.id IS TRUE",
-                &[&managed::SNAPSHOT_KEYS, &managed::LIFECYCLE_KEYS],
+                &[&keys, &managed::LIFECYCLE_KEYS],
             )
             .await?;
         let revision = rows
