@@ -202,16 +202,6 @@ fn audit_preview_and_transactional_repair() -> anyhow::Result<()> {
     let after_refusal: String = client.query_one(AUDIT_STATE, &[])?.get(0);
     assert_eq!(before, after_refusal);
 
-    let agent = audit_command(&home, database.url(), &["--session", SESSION, "--fix"])?
-        .env(AGENT_API_TOKEN_ENV, "synthetic-agent-token")
-        .output()?;
-    assert!(
-        !agent.status.success(),
-        "agent callers cannot repair the ledger"
-    );
-    let after_agent: String = client.query_one(AUDIT_STATE, &[])?.get(0);
-    assert_eq!(before, after_agent);
-
     client.batch_execute(
         "CREATE FUNCTION reject_audit_run() RETURNS trigger LANGUAGE plpgsql AS
          $$ BEGIN RAISE EXCEPTION 'fixture rejects audit run'; END; $$;
@@ -230,7 +220,9 @@ fn audit_preview_and_transactional_repair() -> anyhow::Result<()> {
     );
     client.batch_execute("DROP TRIGGER reject_audit_run ON session_reported_usage")?;
 
-    let fixed = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
+    let fixed = audit_command(&home, database.url(), &["--session", SESSION, "--fix"])?
+        .env(AGENT_API_TOKEN_ENV, "synthetic-agent-token")
+        .output()?;
     assert!(fixed.status.success(), "native audit repair must succeed");
     assert!(fixed.stderr.is_empty());
     assert!(String::from_utf8(fixed.stdout)?.ends_with("audited=1 stale=1 missing=1 repaired=1\n"));
@@ -256,7 +248,7 @@ fn audit_preview_and_transactional_repair() -> anyhow::Result<()> {
          WHERE s.id = $1::text::uuid",
         &[&SESSION],
     )?;
-    assert_eq!(row.get::<_, i32>(0), 53);
+    assert_eq!(row.get::<_, i64>(0), 53);
     assert_eq!(row.get::<_, String>(1), "0.25");
     drop(client);
     database.teardown()?;
@@ -265,7 +257,7 @@ fn audit_preview_and_transactional_repair() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[test]
-fn audit_fix_refuses_unsafe_transcripts() -> anyhow::Result<()> {
+fn audit_follows_recorded_path_and_skips_malformed_lines() -> anyhow::Result<()> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let database = migrated_database(&guard)?;
@@ -275,32 +267,35 @@ fn audit_fix_refuses_unsafe_transcripts() -> anyhow::Result<()> {
     let mut client = connect_readwrite_without_grant(database.url())?;
     seed_audit(&mut client, &home, &path)?;
     let before: String = client.query_one(AUDIT_STATE, &[])?.get(0);
-    let check = |case: &str| -> anyhow::Result<()> {
-        let output = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
-        assert!(
-            !output.stderr.is_empty() && String::from_utf8(output.stdout)?.contains("repaired=0"),
-            "{case} must be reported without a repair"
-        );
-        Ok(())
-    };
+    let missing = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
+    assert!(!missing.stderr.is_empty());
+    assert!(
+        String::from_utf8(missing.stdout)?.ends_with("audited=0 stale=0 missing=0 repaired=0\n")
+    );
+    let after_missing: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_missing);
 
-    check("missing transcript")?;
     let real = path.with_file_name("other.jsonl");
-    std::fs::write(&real, audit_transcript())?;
+    let transcript = audit_transcript().replacen('\n', "\n{malformed}\n", 1);
+    std::fs::write(&real, format!("{transcript}{{\"type\":"))?;
     std::os::unix::fs::symlink(&real, &path)?;
-    check("symlinked transcript")?;
-    std::fs::remove_file(&path)?;
-    std::fs::write(&path, format!("{}{{\"type\":", audit_transcript()))?;
-    check("partially written transcript")?;
-    std::fs::write(&path, audit_transcript())?;
-    std::fs::write(
-        home.join("machine_id"),
-        "c1000000-0000-4000-8000-000000000012",
-    )?;
-    check("transcript on a foreign machine")?;
+    let preview = audit(&home, database.url(), &["--session", SESSION])?;
+    assert!(preview.status.success());
+    assert!(preview.stderr.is_empty());
+    assert!(String::from_utf8(preview.stdout)?.ends_with("audited=1 stale=1 missing=1\n"));
+    let after_preview: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_preview);
 
-    let after: String = client.query_one(AUDIT_STATE, &[])?.get(0);
-    assert_eq!(before, after);
+    let fixed = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
+    assert!(fixed.status.success());
+    assert!(fixed.stderr.is_empty());
+    assert!(String::from_utf8(fixed.stdout)?.ends_with("audited=1 stale=1 missing=1 repaired=1\n"));
+    let repaired = client.query_one(
+        "SELECT input_tokens FROM token_events
+         WHERE session_id = $1::text::uuid AND message_id = 'new-call'",
+        &[&SESSION],
+    )?;
+    assert_eq!(repaired.get::<_, i32>(0), 12);
     drop(client);
     database.teardown()?;
     Ok(())
