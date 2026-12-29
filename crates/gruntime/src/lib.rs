@@ -28,6 +28,7 @@ mod prompt_variables;
 pub mod prompts;
 pub mod pystr;
 pub mod pyyaml;
+pub mod reserved_names;
 mod secret_routes;
 pub mod secret_write;
 pub mod secrets;

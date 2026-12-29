@@ -346,6 +346,57 @@ async fn missing_secrets_refuse_naming_each_once_without_values() -> Result<()> 
 }
 
 #[tokio::test]
+async fn a_secret_may_not_bring_in_the_daemons_variables() -> Result<()> {
+    let (_database, pool, secrets, _home) = seeded().await?;
+    for (name, value) in [
+        ("whole", "${DATABASE_URL}"),
+        ("prefixed", "x${gobby_fixture:-fixture-sensitive-value}"),
+        ("first", "${DATABASE"),
+        ("second", "_URL}"),
+        ("swallows", "${GOBBY_X:-"),
+        ("harmless", "${HOME}"),
+    ] {
+        set_secret(&secrets, name, value, Some(PROJECT)).await?;
+    }
+    let mut stdio = row("stdio");
+    for text in [
+        "$secret:whole",
+        "$secret:prefixed",
+        "$secret:first$secret:second",
+        // One reference before and after, but to another variable.
+        "$secret:swallows ${DATABASE_URL}",
+    ] {
+        stdio.args = None;
+        stdio.env = Some(json!({"MINE": text}));
+        let error = refusal(build_spec(&pool, &secrets, &stdio).await, text);
+        assert_eq!(error.code(), "reserved_secret_value");
+        assert_eq!(
+            error.to_string(),
+            "Server 'fixture-server' setting env \"MINE\": a secret may not use DATABASE_URL \
+             or a variable that starts with GOBBY_"
+        );
+        stdio.env = None;
+        stdio.args = Some(json!([text]));
+        let error = refusal(build_spec(&pool, &secrets, &stdio).await, text);
+        assert!(error.to_string().contains("setting args:"), "{error}");
+        assert!(!format!("{error:?}").contains(SECRET_VALUE));
+    }
+
+    // Served as today: other placeholders in secrets, and one an existing entry holds itself.
+    stdio.args = Some(json!(["${DATABASE_URL}$secret:harmless"]));
+    stdio.env = Some(json!({"MINE": "$secret:harmless"}));
+    let spec = build_spec(&pool, &secrets, &stdio).await?;
+    assert_eq!(spec.args, ["${DATABASE_URL}${HOME}"]);
+    assert_eq!(spec.env["MINE"], "${HOME}");
+
+    let mut http = row("http");
+    http.headers = Some(json!({"X-Fixture": "$secret:whole"}));
+    let spec = build_spec(&pool, &secrets, &http).await?;
+    assert_eq!(spec.headers["X-Fixture"], "${DATABASE_URL}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn runtime_launch_comes_from_the_rows_template() -> Result<()> {
     let (_database, pool, secrets, _home) = seeded().await?;
     let launch = json!({"config_file": {"argument": "--fixture-config", "content": {"k": "v"}}});

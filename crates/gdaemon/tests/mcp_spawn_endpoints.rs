@@ -350,6 +350,8 @@ fn a_definition_cannot_name_the_daemons_own_credentials() -> Result<()> {
         for name in [
             "${DATABASE_URL}",
             "${GOBBY_FIXTURE_CREDENTIAL}",
+            "${database_url}",
+            "${gobby_fixture_credential}",
             "$secret:database_url",
             "$secret:Gobby_Fixture_Credential",
         ] {
