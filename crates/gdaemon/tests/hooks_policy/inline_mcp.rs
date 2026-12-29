@@ -50,6 +50,8 @@ use crate::hook_execution::{
 
 #[path = "inline_mcp/held_tool.rs"]
 mod held_tool;
+#[path = "inline_mcp/operator.rs"]
+mod operator;
 
 /// Dispatched in-process.
 const NATIVE_TOOL: &str = "fixture-inline-tool";
