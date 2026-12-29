@@ -11790,7 +11790,7 @@ Workerless Dream retention also needs every step in `session-expire` bound nativ
 
 Before enabling configured native backup destinations in #26026, keep confined callers on the managed project path and require verified operator authority outside the project's checkout. An export must preserve another project's backup. Verify this with two projects and one configured absolute path.
 
-Native related-memory lookup requires the resolved dispatch project to match the verified session or agent project. An unbound lookup requires a verified operator.
+Native related-memory lookup uses the verified session or agent project for confined callers (#27546). Verified operators use the dispatch project and can look up related memories without one.
 
 ### #27345 The native Stop asks a model to confirm found work
 
