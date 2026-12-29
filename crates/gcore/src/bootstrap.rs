@@ -314,17 +314,29 @@ pub fn read_files_home_view() -> Result<FilesHomeView, FilesHomeError> {
 ///
 /// A missing file is owner-less local defaults. A present file is fail-closed.
 pub fn read_files_home_view_at(path: &Path) -> Result<FilesHomeView, FilesHomeError> {
-    if !path.exists() {
-        return Ok(FilesHomeView {
-            datastore_mode: DatastoreMode::Local,
-            files_home: None,
-            hub_daemon_url: None,
-        });
-    }
-    let contents = std::fs::read_to_string(path).map_err(|error| {
-        FilesHomeError::Invalid(format!("failed to read bootstrap.yaml: {error}"))
-    })?;
-    parse_files_home_view(&contents)
+    let error = match std::fs::read_to_string(path) {
+        Ok(contents) => return parse_files_home_view(&contents),
+        Err(error) => error,
+    };
+    let error = if error.kind() == std::io::ErrorKind::NotFound {
+        // A missing symlink target is a read failure, even when it reports NotFound.
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FilesHomeView {
+                    datastore_mode: DatastoreMode::Local,
+                    files_home: None,
+                    hub_daemon_url: None,
+                });
+            }
+            Err(error) => error,
+            Ok(_) => error,
+        }
+    } else {
+        error
+    };
+    Err(FilesHomeError::Invalid(format!(
+        "failed to read bootstrap.yaml: {error}"
+    )))
 }
 
 pub fn parse_files_home_view(contents: &str) -> Result<FilesHomeView, FilesHomeError> {
