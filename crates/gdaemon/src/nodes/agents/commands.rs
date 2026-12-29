@@ -32,8 +32,6 @@ use crate::pane_detection::{PROMPT_PANE_BYTES, PROMPT_PANE_LINES, pane_fingerpri
 #[cfg(unix)]
 use gobby_ai::llm::endpoint_prepare::ModelLookup;
 #[cfg(unix)]
-use gobby_runtime::probe::codex::KEY_VARIABLE as CODEX_ENDPOINT_API_KEY_ENV;
-#[cfg(unix)]
 use gobby_terminals::control::{
     ControlError, KillSignal, WriteKind as TerminalWriteKind, WriteRequest,
 };
@@ -402,7 +400,10 @@ async fn spawn(
     if let Err((code, message)) = spawn_check::check(agents, context, &payload) {
         return answered(reply_err(request_id, code, message, Stage::None));
     }
-    let Some(lookup) = payload.model_lookup.take() else {
+    let lookup = payload.model_lookup.take();
+    // `accept` refuses such a variable, after its answers to a cancelled or repeated run.
+    let refused = spawn_check::refused_variable(&payload).is_some();
+    let Some(lookup) = lookup.filter(|_| !refused) else {
         return Admitted::Answered(accept(agents, context, request_id, payload, None).await);
     };
     Admitted::Lookup {
@@ -447,11 +448,7 @@ async fn accept(
         return Dispatched::held(reply_ok(request_id, json!({"accepted": true})), turn);
     }
     // A refusal here proves this fresh request has no accepted run or launch effects.
-    if let Some((key, _)) = payload.extra_env.iter().find(|(key, value)| {
-        payload.provider != "codex"
-            || key.as_str() != CODEX_ENDPOINT_API_KEY_ENV
-            || value.contains('\0')
-    }) {
+    if let Some(key) = spawn_check::refused_variable(&payload) {
         drop(state);
         let name: String = key.escape_default().take(80).collect();
         let message = format!("Node launch disallows extra_env key \"{name}\"");

@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use gobby_runtime::probe::codex::KEY_VARIABLE as CODEX_ENDPOINT_API_KEY_ENV;
+
 use super::super::sandbox::{
     external_roots::validate_external_write_roots, operator_bootstrap_path,
     runtime::require_managed_srt,
@@ -10,6 +12,17 @@ use super::{LaunchContext, NodeAgents, SpawnPayload, model_lookup};
 
 /// Providers a spawn may name. Each maps to a command in `provider_command`.
 const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "droid", "agy"];
+
+/// The first `extra_env` key that this launch may not carry. Only Codex takes one, its
+/// endpoint key.
+pub(super) fn refused_variable(payload: &SpawnPayload) -> Option<&str> {
+    let refused = payload.extra_env.iter().find(|(key, value)| {
+        payload.provider != "codex"
+            || key.as_str() != CODEX_ENDPOINT_API_KEY_ENV
+            || value.contains('\0')
+    });
+    refused.map(|(key, _)| key.as_str())
+}
 
 /// An error is a code and its message. The hub settles such a run as never launched.
 pub(super) fn check(

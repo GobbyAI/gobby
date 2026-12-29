@@ -219,7 +219,8 @@ The hub sends `model_lookup` when `model` is `"auto"` and the endpoint's
 address is a loopback one, which means the node's own machine. `protocol` is
 `"vllm"`, `"lmstudio"`, or `"ollama"`. `api_base` is a string. `api_key` is a
 string or null. The node refuses an `api_base` that is not a loopback `http` or
-`https` address as `invalid_payload` and asks nothing. Otherwise it asks that
+`https` address as `invalid_payload` and asks nothing. It also asks nothing for
+a spawn whose `extra_env` it refuses. Otherwise it asks that
 server for its loaded model before it accepts the run, directly, without a
 proxy, and follows no redirect. It loads and unloads nothing. The lookup holds
 up no other command, and a cancel that arrives during it answers the spawn with
