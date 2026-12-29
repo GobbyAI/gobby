@@ -13,6 +13,9 @@ use std::{
 /// own sign-in there. It is no secret.
 pub const NO_ENDPOINT_KEY: &str = "gobby-endpoint-without-key";
 
+#[cfg(test)]
+mod tests;
+
 /// What the native host spawns with: the argv prefix that unsets denied ambient keys and
 /// the Cargo wrapper, incremental and sccache keys, and the environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +152,33 @@ pub(super) fn policy_env(
         env.entry(key.to_owned()).or_default();
     }
     Ok(env)
+}
+
+/// Python's `apply_native_env_policy` for a launch whose own variables are complete.
+pub fn native_env_policy(
+    cli: &str,
+    mut env: BTreeMap<String, String>,
+    ambient: &BTreeMap<String, String>,
+) -> ProviderEnv {
+    apply_ambient(&mut env, cli, ambient);
+    let mut denied = exec_removed_keys(cli, &env, ambient);
+    // A managed launch gets its token from its bootstrap, never from an older launch.
+    if env
+        .get("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
+        .is_some_and(|bootstrap| !bootstrap.is_empty())
+    {
+        denied.push("GOBBY_AGENT_API_TOKEN".to_string());
+    }
+    let mut argv_prefix = vec!["/usr/bin/env".to_string()];
+    for key in denied {
+        env.remove(&key);
+        argv_prefix.extend(["-u".to_string(), key]);
+    }
+    argv_prefix.push("--".to_string());
+    for key in ["VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"] {
+        env.insert(key.to_string(), String::new());
+    }
+    ProviderEnv { argv_prefix, env }
 }
 
 fn insert_identity(

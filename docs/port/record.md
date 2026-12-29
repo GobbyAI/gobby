@@ -12080,3 +12080,13 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - The Rust hook door runs native terminal repair on verified local Claude prompts when the session has no pending or live terminal binding on this machine. It uses the existing process and pane proofs to restore the binding shared by wake delivery and handoff target lookup.
 - A held Claude compact start carries its original verified caller for compact identity matching. Replay rechecks that process and preserves the saved pane link and durable holder while processing the canonical compact start and its receipt.
+
+### #27548 Native launch on this machine's terminal host
+
+- `LocalSpawner` launches the child of a pending terminal row on the owned gterm host: reserve, prepare, record the process, commit, make the row live. The commit and the live row share one hold of the deployment fence, bounded to 4 seconds, so a successor cannot start in between. The commit is sent once more only if no byte of it was sent and the host still lists the same prepared child. All of it is dormant: nothing selects `launch_natively`.
+- A launch is refused before it reaches the host while the settler is not ready or the fence is not this daemon's. A launch whose commit may have arrived stays pending and in doubt. The settler asks the host before it settles that row; time alone ends no row whose child the host still lists. A child that was not committed is ended only when terminal, spawn key and reservation match and the host still calls it prepared.
+- The launch outlives its caller. If the caller is gone before the commit, the prepared child is ended and the row exits.
+- This changes #27524: an exit event now settles the row of a launch that is still running. The host reports an exit once, so skipping it could leave a terminal live without a process.
+- The daemon restores `SpawnOccupancy` from the persisted spawn claims before it publishes readiness, once per process, and releases a claim when its row settles. The two claims of a workspace placement are released together, after the placement has settled. This happens only where `SpawnOccupancy` is installed.
+- Agent launches apply Python's native environment policy, including the removal of an inherited `GOBBY_AGENT_API_TOKEN` when the managed bootstrap is set. A child takes its spawner's colours only within the same host epoch.
+- Conditions for whoever installs `NativeRuntime`: write the composer ledger's `record_spawn` after a commit, as Python's `commit_spawn` does, and share the spawner's `Launching` with the settler. `terminal_theme` for web terminals is still open and comes with the web route.
