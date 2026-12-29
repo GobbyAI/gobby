@@ -558,7 +558,7 @@ fn unpack_refuses_maintenance_control_members_during_preparation() -> TestResult
 fn unpack_refuses_control_members_mapped_into_the_gobby_home() -> TestResult {
     let target = Installation::new()?;
     let output = target.output();
-    let claim = maintenance_claim(&target.home)?;
+    let _claim = maintenance_claim(&target.home)?;
     let pid = target.home.join("gobby.pid");
     let ordinary = target.home.join("ordinary");
     fs::write(&ordinary, b"original")?;
