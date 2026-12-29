@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::{Json, Router, routing::post};
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::hook_execution::RulePass;
 use gobby_daemon::front_door::hook_runtime::gateway_slot::GatewaySlot;
-use gobby_daemon::front_door::hook_runtime::policy::RulePasses;
+use gobby_daemon::front_door::hook_runtime::policy::{PolicySeams, RulePasses};
 use gobby_daemon::front_door::internal_call::InternalCaller;
 use gobby_daemon::front_door::{FrontDoorState, auth::AuthState, compare::CompareLog};
 use gobby_daemon::mcp::caller_sessions::HubCallerSessions;
@@ -20,6 +20,7 @@ use gobby_daemon::mcp::compat_client::{COMPAT_CALL_PATH, CompatClient};
 use gobby_daemon::mcp::dispatch::{CallContext, PolicyError, PolicyOutcome};
 use gobby_daemon::mcp::intercept::CallerSessions;
 use gobby_daemon::mcp::preflight::Served;
+use gobby_daemon::mcp::registry_hook::NativeToolsSlot;
 use gobby_daemon::mcp::serve_proxy;
 use gobby_ingress::adapter_execution::AdapterExecutionPort;
 use gobby_ingress::pending_tool_context::ContextScope;
@@ -27,7 +28,9 @@ use gobby_workflows::event::SessionSource;
 use gobby_workflows::evidence::tool_errors::extract_target_key;
 
 use super::*;
-use crate::hooks_policy::run_successor::{self, Break, run_claims};
+use crate::hook_execution::OWNER;
+use crate::hooks_policy::inline_mcp::{NATIVE_TOOL, SUCCEEDED, SeenLog, recorded_tools};
+use crate::hooks_policy::run_successor::{self, Break, FOREIGN_RUN, run_claims};
 use crate::hooks_policy::stored_step;
 
 const READY: &str = "fixture_ready";
@@ -105,6 +108,8 @@ struct Harness {
     port: AdapterExecutionPort,
     passes: RulePasses,
     gateway: Arc<GatewaySlot>,
+    /// Where a rule's own inline calls go. Empty until a row fills it.
+    inline_tools: NativeToolsSlot,
 }
 
 impl Harness {
@@ -131,7 +136,15 @@ impl Harness {
         )?;
         let frames = Arc::new(Frames::default());
         let hooks = Arc::new(Mutex::new(Vec::new()));
-        let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+        let inline_tools = NativeToolsSlot::default();
+        let passes = rule_pass(
+            Arc::clone(&hub.pool),
+            uuid(HUB)?,
+            PolicySeams {
+                inline_tools: inline_tools.clone(),
+                ..seams(&hub)
+            },
+        );
         let gateway = Arc::new(GatewaySlot::default());
         passes.bind_gateway(&gateway);
         let port = adapter_execution(context(
@@ -149,6 +162,7 @@ impl Harness {
             port,
             passes,
             gateway,
+            inline_tools,
         })
     }
 
@@ -797,6 +811,75 @@ fn a_run_successors_native_call_is_completed_directly_only_for_the_live_runs_rec
         marked,
         [Break::None],
         "only the live run's recorded successor is completed directly"
+    );
+    Ok(())
+}
+
+/// An after-tool rule's own call runs as the session the caller's verified authority speaks
+/// for. A caller that claims a run the stored session does not name makes no such call, as at
+/// the hook door.
+#[test]
+fn an_after_rules_inline_call_runs_as_the_verified_caller() -> Result<()> {
+    let harness = Harness::new()?;
+    harness.seed_step()?;
+    seed_rule(
+        &harness.hub,
+        "fixture-native-after-inline",
+        12,
+        json!({"event": "after_tool", "effects": [{
+            "type": "mcp_call",
+            "server": MCP_SERVER,
+            "tool": NATIVE_TOOL,
+            "arguments": {},
+            "inject_result": true,
+            "success_variable": SUCCEEDED,
+        }]}),
+    )?;
+    let log = SeenLog::default();
+    let tools = Arc::new(recorded_tools(&log)?);
+    harness.inline_tools.fill(&tools);
+    let callers = || -> Result<Vec<Option<ToolCaller>>> {
+        let log = log
+            .lock()
+            .map_err(|_| anyhow!("the call log is poisoned"))?;
+        Ok(log.iter().map(|call| call.context.caller.clone()).collect())
+    };
+
+    let mut foreign = run_claims(FOREIGN_RUN);
+    foreign.session_id = SESSION.to_owned();
+    let mut inbound = bearer(SESSION);
+    inbound
+        .extensions
+        .insert(Admission::Admitted(Caller::Agent(foreign)));
+    let gateway = Arc::clone(&harness.gateway);
+    let refused = harness.call_as(&inbound, "after", false, gateway, None)?;
+    assert_eq!(refused.invocations, 1, "the caller's own call still runs");
+    let seen = callers()?;
+    assert!(
+        seen.is_empty(),
+        "a foreign run makes no inline call: {seen:?}"
+    );
+    assert_eq!(session_variables(&harness.hub)?.get(SUCCEEDED), None);
+
+    harness.call(SESSION, "after", false)?;
+    let run: String = connect_readwrite_without_grant(harness.hub.database.url())?
+        .query_one(
+            "SELECT agent_run_id::text FROM sessions WHERE id = $1::text::uuid",
+            &[&SESSION],
+        )?
+        .try_get(0)?;
+    assert_eq!(
+        callers()?,
+        [Some(ToolCaller::Agent {
+            session_id: SESSION.to_owned(),
+            user_id: Some(OWNER.to_owned()),
+            project_id: PROJECT.to_owned(),
+            agent_run_id: Some(run),
+        })]
+    );
+    assert_eq!(
+        session_variables(&harness.hub)?.get(SUCCEEDED),
+        Some(&json!(true))
     );
     Ok(())
 }
