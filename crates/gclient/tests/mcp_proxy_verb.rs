@@ -8,6 +8,8 @@ use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator::{OperatorClient, OperatorOutput};
 use crate::mock_daemon::{MockDaemon, RequestRecord};
 
+#[path = "mcp_proxy_discovery_verb.rs"]
+mod discovery;
 #[cfg(unix)]
 #[path = "mcp_proxy_oauth_verb.rs"]
 mod oauth;
