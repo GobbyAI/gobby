@@ -337,7 +337,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     .await,
             )
         };
-        if tracing::enabled!(target: "gobby", tracing::Level::DEBUG) {
+        if tracing::enabled!(target: "gobby", tracing::Level::INFO) {
             let tool_name = event
                 .data
                 .get("_original_tool_name")
@@ -357,7 +357,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 .request_id
                 .as_deref()
                 .map(|id| CALL_CORRELATION.hash_one((scope.session, id)));
-            tracing::debug!(
+            tracing::info!(
                 target: "gobby",
                 hook_type = ?event.event_type,
                 tool_name,
