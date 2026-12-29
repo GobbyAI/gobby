@@ -307,6 +307,14 @@ fn active_config_failed_first_write_keeps_daemon_ready_and_retries() -> Result<(
     let mut first = boot(&fixture.root, "active-config-retry");
     // Ready settles the first publication attempt. Keep the write fault in place until then.
     fixture.ready(&mut first)?;
+    let failure =
+        "could not publish the active configuration: active configuration storage is unavailable";
+    assert!(
+        first.stderr().contains(failure)
+            || std::fs::read_to_string(fixture.root.path().join("logs/daemon.log"))
+                .is_ok_and(|log| log.contains(failure)),
+        "the first publication must fail while the fixture lock is held"
+    );
     assert!(fixture.published(&mut db)?.is_none());
     let port = fixture.root.ports.http;
     let auth = fixture.authorization()?;

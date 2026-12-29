@@ -225,12 +225,7 @@ where
     prepare.extensions.insert_shared(shared().clone());
     prepare.extensions.insert(form);
     match family_start::prepare(prepare).await {
-        Ok(families) => {
-            if form == StartForm::NoWorker {
-                progress.finish();
-            }
-            Ok(StartOutcome::Admitted(families))
-        }
+        Ok(families) => Ok(StartOutcome::Admitted(families)),
         Err(failure) => match disposition(&failure) {
             Disposition::Exit => anyhow::bail!(
                 "family {} failed to start: {}",

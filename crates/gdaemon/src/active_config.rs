@@ -136,7 +136,10 @@ impl Publisher {
         {
             Ok(written) => written,
             Err(error) => {
-                tracing::warn!("could not publish the active configuration: {error}");
+                tracing::warn!(
+                    target: "gobby.daemon",
+                    "could not publish the active configuration: {error}"
+                );
                 return;
             }
         };
