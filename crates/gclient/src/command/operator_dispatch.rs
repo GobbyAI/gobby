@@ -161,6 +161,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
             SystemTime::now(),
         ),
         "schema" => schema::run(rest, context).await,
+        "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,
         "start" => start::run(rest, context).await,
         "status" => status::run(rest, context).await,

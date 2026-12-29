@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::CommandError;
@@ -96,6 +97,31 @@ impl Gdaemon {
             exit: exit_code(output.status),
             stdout: output.stdout,
         })
+    }
+
+    /// Remove passphrase variables and optionally replace inherited stdin with a private frame.
+    pub(super) async fn run_secret(
+        &self,
+        arguments: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<i32, CommandError> {
+        let mut command = self.command(arguments, &[]);
+        command
+            .env_remove("GOBBY_SECRET_KEK_PASSPHRASE")
+            .env_remove("GOBBY_NEW_SECRET_KEK_PASSPHRASE");
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().map_err(|error| self.failed(&error))?;
+        let written = match (input, child.stdin.take()) {
+            (Some(input), Some(mut stdin)) => stdin.write_all(input).await,
+            _ => Ok(()),
+        };
+        let status = child.wait().await.map_err(|error| self.failed(&error))?;
+        if status.success() {
+            written.map_err(|error| self.failed(&error))?;
+        }
+        Ok(exit_code(status))
     }
 
     fn command<I>(&self, arguments: I, environment: &[(&str, &str)]) -> Command

@@ -30,6 +30,7 @@ pub mod restart;
 pub mod rollback;
 pub mod rules;
 pub mod schema;
+mod secrets;
 pub mod service;
 pub mod sessions;
 pub mod skills;
