@@ -162,9 +162,7 @@ pub(crate) async fn bound(tx: &Transaction<'_>, observed: &Observed) -> Result<b
 }
 
 /// Under the transfer lock: adopt the unchanged candidates and settle valid pending records.
-/// False, with nothing written, when the
-/// ledger or the observed checkout's binding has changed since [`observe`], or the binding
-/// cannot be proven; the caller refuses.
+/// Returns false before writing if the inputs drifted or the binding cannot be proven.
 pub(crate) async fn adopt(
     tx: &Transaction<'_>,
     recipient: Uuid,
@@ -282,12 +280,12 @@ fn plan(
 ) -> Option<Vec<Adoption>> {
     let mut adoptions = Vec::new();
     for (root, records) in candidates(variables, task_id)? {
-        let answers = current.get(&root);
+        let Some(answers) = current.get(&root) else {
+            continue;
+        };
         let adopted: BTreeMap<String, Map<String, Value>> = records
             .into_iter()
-            .filter(|(path, record)| {
-                unchanged(record, answers.and_then(|answers| answers.get(path)))
-            })
+            .filter(|(path, record)| unchanged(record, answers.get(path)))
             .collect();
         if adopted.is_empty() {
             continue;

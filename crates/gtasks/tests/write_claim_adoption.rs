@@ -1038,8 +1038,11 @@ fn a_root_other_than_the_bound_checkout_settles_without_asking() -> Result<()> {
         const OTHER: &str = "/synthetic/other";
         let probe = scripted(&[]);
         let seeded = json!({
-            "session_unclaimed_edits": {OTHER: {"committed.rs": record(Some("digest"), 1.0)}},
-            "session_dirty_file_checkouts": {OTHER: ["committed.rs"]},
+            "session_unclaimed_edits": {OTHER: {
+                "committed.rs": record(Some("digest"), 1.0),
+                "vanished.rs": record(None, 2.0),
+            }},
+            "session_dirty_file_checkouts": {OTHER: ["committed.rs", "vanished.rs"]},
         });
         settles_unobserved(&client, &pool, &probe, seeded).await?;
         assert!(probe.asked().is_empty());
