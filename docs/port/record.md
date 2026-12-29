@@ -3135,6 +3135,48 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
 #### Debt not to port
 
 <!-- gport:kept debt:A1-RUNTIME -->
+- #25977 reads activation ledger. A1-RUNTIME's D106 approval is attestation
+  `24033496-a577-46ef-89a2-daf858558760` on
+  `e4970b4cdfc9a96e3a3880bd50326f15102bc0b1`. The delegated rows describe
+  the reviewed candidate's compiled routes. Keep the accepted A1 config
+  answers and decisions in `tests/contracts/a1_config_parity_waivers.json`
+  and the below-surface vectors in `tests/contracts/config_known_bad.json`.
+  D84 cites the exact public cases and native answers below.
+
+| A1 decision | Public v3 evidence |
+| --- | --- |
+| `a1-config.patch.body-parse-422` | no public row |
+| `a1-config.template-put.body-parse-422` | [`catalog_tpl_http_template_put_invalid`](../../tests/contracts/v3/catalog_tpl_http_template_put_invalid.json) |
+| `a1-config.import.body-parse-422` | no public row |
+| `a1-config.patch.validation-detail` | [`a1_config_patch_invalid`](../../tests/contracts/v3/a1_config_patch_invalid.json) |
+| `a1-config.template-put.validation-detail` | [`a1_config_template_put_candidate_422`](../../tests/contracts/v3/a1_config_template_put_candidate_422.json) |
+| `a1-config.import.validation-detail` | [`a1_config_import_candidate_422`](../../tests/contracts/v3/a1_config_import_candidate_422.json) |
+| `a1-config.template-put.strict-candidate` | no public row |
+| `a1-config.import.strict-candidate` | no public row |
+| `a1-config.template-put.yaml-error-text` | no public row |
+| `a1-config.import.yaml-error-text` | no public row |
+| `a1-config.template-put.yaml-limits` | no public row |
+| `a1-config.import.yaml-limits` | no public row |
+| `a1-config.template-put.yaml-large-numbers` | no public row |
+| `a1-config.import.yaml-large-numbers` | no public row |
+| `a1-config.patch.body-limit-413` | no public row |
+| `a1-config.template-put.body-limit-413` | no public row |
+| `a1-config.import.body-limit-413` | no public row |
+| `a1-config.export.body-limit-413` | no public row |
+| `a1-config.patch.timezone-names` | no public row |
+| `a1-config.template-put.timezone-names` | no public row |
+| `a1-config.import.timezone-names` | no public row |
+| `a1-config.values.read-failure` | no public row |
+| `a1-config.ui-settings.read-failure` | no public row |
+| `a1-config.tool-approvals.read-failure` | no public row |
+| `a1-config.per-key.field-limits` | no difference in the recorded composer interval ceiling case. Both reject 30.1 with the same typed 422. No public row shows Python accepting what native refuses. |
+
+The four B0 project-confinement entries cite `test_b0_read_differential.py`
+and D106 attestation `86048dbe-4b5d-4c4f-9cc4-4299d64fa130` on `5f4d18b8ab8e3ac274c0177fdb0b6c9695afc3e9`.
+The comments and dependency cases were materialized from the existing test's
+observed Python and native answers. Direct replay of those three v3 files is due
+after the cut. The task-detail case reuses the existing browser recording.
+
 <!-- gport:end debt:A1-RUNTIME -->
 
 ### A1-CONFIG: A1-CONFIG: config model, reads and writes (#21559 P5a)
@@ -3367,6 +3409,32 @@ CP-WAVE5-CUT binds the settings from A1-CONFIG and activates the worker-independ
   revision unchanged.
 - Before serving agents without a Python worker, admit `agent-monitor` natively without a
   worker row (#27503/#27504) so the periodic sweep can renew managed logins.
+- **Cut 0206, Tasks and Runtime activation (#25977).** On December 28, 2026, the cut ran
+  from 6:20 PM to 6:51:54 PM Central and exited 0. Live source was
+  `c98e92f12b17ed0bfe57f38843e0c088087ff681`. Backup `20261229T000500Z` passed
+  its restore test. Schema stayed at 519. The installed gcode, gdaemon and ghook
+  reported the same embedded schema identity as the installation stamp.
+- **Installed binaries and SHA-256.**
+  - gcode 1.9.154 `61107e500204ecf0db890b208e54dfb63fdbc43ee9e5123c0619deca2b25cb5a`
+  - gdaemon 0.4.206 `6fe20bee6d2b92f86bcedfd4f5a1c2814e84d173cfe5d3b360d0724774d6d7fe`
+  - ghook 0.9.117 `00621fe1cda5c933aff284e91f9228db35ea9741f60a1fbb9df2f83a251240f4`
+  - gclient 0.1.177 `312c932f90dc939b077e2a08dcf19590df53a9b9e97df130a30b3f477145778c`
+  - gmcp 0.1.81 `f510ffd5789a62cff6d73428e713d76f53266780f9f31d2b22a652e33521696a`
+  - gterm 0.1.59 `53d375b04fc67a02f74d9359094d1a0ba00961655a3104f99e99f1a6fb9543dd`
+- **Startup and live traffic.** The front door returned HTTP 200. Startup recovery
+  completed, admission opened with a live worker, and health reported no degraded
+  services. MCP `get_task` succeeded through Native at 7:01:37 PM Central
+  (call `2444df65-0dad-4704-a149-d8c8a280a564`). MCP `record_attestation` succeeded
+  through Native at 7:04:01 PM Central (call `bb449331-c637-43a9-b692-f6f4f8c3749b`).
+  Both returned HTTP 200. The task read and write receipts establish routing and outcome.
+- **Proxy exceptions.** Assignment-producing HTTP `POST /api/tasks/{task_id}/claim`
+  and MCP `gobby-tasks:add_dependency` and `gobby-tasks:remove_dependency` remain Proxy.
+  These are the configured exceptions. Live route receipts for these calls were open
+  when the cut was recorded.
+- **Open live observations at record time.** A scoped Runtime read, a foreign-project
+  refusal, a native `rotate_due` completion, and one durable event joined to a real
+  task lifecycle write still needed attributable live receipts. The checkpoint task
+  holds the separate isolated evidence and tracks the native landing and close witness.
 <!-- gport:end debt:CP-TEMPLATE-CLOSE-CUT -->
 
 ### TERM-1: Terminal family: WS, inventory, viewports and operator input
@@ -8380,6 +8448,8 @@ The exception covers the deletions and the rewrites they required, with no other
 
 - **Dormant claim answers and preclaim edit adoption (#26702, landing 1063, coordinator `54361844`).** Candidate `6f951b788a` landed at `f2b7d8ffcc`. Claim answers cover closed, conflict, force, delegated, already claimed and cross-project cases. Claim and create-with-claim adopt unchanged preclaim edits only with a bound checkout probe and all dirty paths in that checkout. Otherwise native refuses with UnadoptedEdits before writing. Python can fingerprint and adopt across checkouts. The hook observer remains the sole writer of the claim's skill variables.
 
+- **Settlement of stale pending edits (#27574).** This replaces `e17e1005` for public claim, create-with-claim and hand-off. Valid unobserved records settle without attribution, and unchanged edits from the trusted checkout are credited. Malformed ledgers and drift in observed inputs or bindings still refuse.
+
 - **Dormant Git-backed claim checkout probe (#26740, landing 1136, coordinator `c2df15d6`).** GREEN `2c5dc27ff60ed4f7edf7fe347c0fcc278fba4f32` fast-forwarded at `ce1c5841285fd8aea6824874b7005f65cc0ecf10`. The probe reads Git status and confined fingerprints for the holder's stored checkout evidence outside the transaction. Release and hand-off reread holder evidence under the transfer lock with `FOR SHARE NOWAIT`. Hand-off first rechecks the recipient's edit-adoption binding. Accepted differences `ecbdae0f`: a holder checkout change between reads or lock contention (`55P03`) returns `holder_checkout_changed` without writes where Python transfers, and a clone in cleanup binds nothing. RED 3666 and supplemental RED 3666-supp preceded GREEN 3667 r3 MATCH (`0704efef`): holder evidence 10/10, MCP 137/137, transfer 13/13, adoption 58/58 and daemon probe 11/11, with strict Clippy clean. Static `c1d23d3d` and security `c29a1598` passed. The probe binds at the Tasks family checkpoint under the B0-WRITE activation checklist.
 
 - **HTTP task create and delete evidence correction (#26806, landing 1141).** Docs-only candidate `6316316491` landed at `6ef9a9c6dd`. The B0-WRITE status rows now record shipped event parity and the bound closure evaluator's ancestor walk. The correction removes the stale dependency on B0-CLOSE and changes no activation state.
@@ -11208,6 +11278,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 
 - **Native operator caller selection (#27484).** A verified class A login can select the REST caller. REST refuses an explicitly selected session that cannot be resolved with `409 SESSION_REQUIRED`, including an unmarked request that Python could treat as unbound. The key, break-glass and machine-bearer REST selector refusals still run at the front door. On `/mcp`, verified class A and API-key callers select the caller through the wrapper's `session_id`; the ambient project only scopes a local sequence reference. Caller-store failure is returned as unavailable before tool dispatch. Calls that need a policy pass and have no bound session still relay to Python for that pass. Unmarked direct REST can dispatch with no session.
 - **Native agent REST callers (#27503).** A Native REST call uses the verified Session or AgentRun bearer and checks its project, session and machine binding in the hub. A run bearer can follow its live mutual child binding after `/clear`. Caller selectors do not replace those claims. A missing or foreign binding gets the same refusal, and an unavailable store fails before dispatch. HTTP `/mcp` keeps Python's `401 route_not_permitted` for both bearer kinds. Held HTTP operator calls use their admitted owner, and in-process calls carry `DispatchAuthority`. Any future bearer admission on `/mcp` must recheck the bearer on every call to a held entry.
+  Rust returns `403 Invalid agent run identity` before policy for a successor on a different machine. Python's successor lookup checks the project and mutual run binding without checking the machine.
 
 <!-- gport:end found:MUX-1 -->
 
@@ -11981,3 +12052,12 @@ Native memory reads over REST still depend on Python for verified Session caller
 - Unpack validates one private decoded copy before writing. Its PostgreSQL payload comes from that copy, and the operator's maintenance claim covers the database restore and the final file write.
 - Activation requires fd-relative custody for the Gobby home and bootstrap, including locked atomic bootstrap publication, and uses the resolved claimed home as the Docker invocation's working directory. The archive library is dormant.
 - Before activation, unpack must refuse normalized maintenance control paths and roots that alias those paths. Until their restore paths exist, the caller must report that bootstrap and Docker volume members were skipped or refuse the request.
+
+### #27571 Commit links under a claim manager's grant
+
+- **Accepted cost (coordinator ruling `acd2bf75`):** when a root session's `manage_task_claims` grant lets `link_commit`, `unlink_commit` or `auto_link_commits` change a task another session claims, the write holds the claim-transition lock across its Git reads, so other claim changes wait for them. The first Git call that reaches its 30-second limit ends the transaction. Every other caller takes no such lock.
+
+### Claude terminal binding recovery (#27570)
+
+- The Rust hook door runs native terminal repair on verified local Claude prompts when the session has no pending or live terminal binding on this machine. It uses the existing process and pane proofs to restore the binding shared by wake delivery and handoff target lookup.
+- A held Claude compact start carries its original verified caller for compact identity matching. Replay rechecks that process and preserves the saved pane link and durable holder while processing the canonical compact start and its receipt.

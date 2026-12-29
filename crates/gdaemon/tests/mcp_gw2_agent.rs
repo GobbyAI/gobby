@@ -93,12 +93,6 @@ pub(crate) const NOTHING: Counts = Counts {
     handled: 0,
 };
 
-pub(crate) const SIX_CALLER_CONTEXTS: Counts = Counts {
-    asked: 6,
-    contexts: 6,
-    ..NOTHING
-};
-
 impl Counts {
     pub(crate) fn with_policy_passes(mut self, passes: usize) -> Self {
         self.ops = passes;

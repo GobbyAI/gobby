@@ -1,6 +1,6 @@
 [package]
 name = "gobby-terminal"
-version = "0.1.58"
+version = "0.1.60"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -19,7 +19,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-vt-engine = ["dep:png", "dep:portable-pty", "dep:regex", "dep:signal-hook"]
+vt-engine = ["dep:gobby-core", "dep:png", "dep:portable-pty", "dep:regex", "dep:signal-hook"]
 # Test-only fault seams. Without this feature `GTERM_TEST_HELPER` is inert in every build.
 test-seams = []
 
@@ -41,6 +41,7 @@ tracing = "0.1.44"
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
+gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process"], optional = true }
 interprocess = "2.4.2"
 regex = "1"
 signal-hook = { version = "0.3", optional = true }

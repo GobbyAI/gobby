@@ -11,6 +11,7 @@ use std::process::Command;
 
 use anyhow::ensure;
 use gobby_tasks::mcp::commit_link_candidate_fragments;
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde_json::json;
 
 use super::*;
@@ -402,6 +403,97 @@ fn auto_link_commits_refuses_a_foreign_claim_python_links() -> Result<()> {
         assert_eq!(links(&client, &case).await?, None);
         Ok(())
     })
+}
+
+/// `can_manage_task_claims` (`_authorization.py`): a root session whose installed definition
+/// manages claims changes the links of a task another session claims; a spawned one does not.
+#[test]
+fn a_root_claim_manager_changes_the_links_of_a_foreign_claim() -> Result<()> {
+    let cases = [
+        (
+            recorded!(
+                "tasks_mcp_link_commit_claim_authority_required",
+                "87894430-7053-5655-8cb8-81e4ede78829"
+            ),
+            "candidate",
+            None,
+            Some(json!(["427e27558468"])),
+        ),
+        (
+            recorded!(
+                "tasks_mcp_unlink_commit_claim_authority_required",
+                "e057a916-8092-5414-b12a-b9bd6ec69b9a"
+            ),
+            "candidate",
+            Some(json!(["427e27558468"])),
+            None,
+        ),
+        (
+            recorded!(
+                "tasks_mcp_auto_link_commits_without_claim_authority",
+                "1fff3b04-a183-50af-a74e-ef2310411cb8"
+            ),
+            "autolink",
+            None,
+            Some(json!(["a079413dfde2"])),
+        ),
+    ];
+    for (case, history, before, after) in cases {
+        with_database_url(async |url, client| {
+            let checkout = Checkout::build(history)?;
+            let context = seed(&client, &case, &checkout.0).await?;
+            seed_claim_manager(&client, &case).await?;
+            let registry = candidate(&url)?;
+            let invocation = parsed(case.json)["invocation"].clone();
+            let tool = invocation["tool"].as_str().expect("a tool");
+            for (depth, code, stored) in [
+                (1, json!("TASK_CLAIM_CONFLICT"), &before),
+                (0, Value::Null, &after),
+            ] {
+                client
+                    .execute(
+                        "UPDATE sessions SET agent_depth = $2 WHERE id = $1::text::uuid",
+                        &[&CALLER, &depth],
+                    )
+                    .await?;
+                let answered =
+                    answer(&registry, tool, &context, invocation["arguments"].clone()).await?;
+                assert_eq!(answered["error_code"], code, "{tool} {depth}: {answered}");
+                assert_eq!(&links(&client, &case).await?, stored, "{tool} {depth}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The caller's role on an installed definition that holds every permission.
+async fn seed_claim_manager(client: &Client, case: &Case) -> Result<()> {
+    let definition = json!({
+        "name": "claim-manager-fixture",
+        "capabilities": ["*"],
+        "prompts": {"agent": "claim manager fixture"},
+        "workflows": {"rule_selectors": {}},
+    });
+    ensure!(
+        AgentDefinitionBody::validate(definition.clone(), InputMode::IgnoreExtras).is_ok(),
+        "the seeded definition validates"
+    );
+    client
+        .execute(
+            "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+             VALUES (gen_random_uuid(), $1::text::uuid, 'claim-manager-fixture', $2, true)",
+            &[&case.project, &definition],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO session_variables (session_id, variables)
+             VALUES ($1::text::uuid, '{\"_agent_type\":\"claim-manager-fixture\"}')",
+            &[&CALLER],
+        )
+        .await?;
+    Ok(())
 }
 
 /// D10 and Q13b: a scan that names no task is the coordinator lane's. An empty reference names

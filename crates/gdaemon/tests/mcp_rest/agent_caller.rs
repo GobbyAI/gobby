@@ -6,8 +6,8 @@ use gobby_daemon::mcp::surface::McpTransport;
 use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
 
 use super::{
-    AGENT_MACHINE, AGENT_SESSION, CALLER_PROJECT, CLASS_A_USER, Ctx, Fixture, Hub, NATIVE,
-    OTHER_PROJECT, Req, SIGNING_KEY, agent_bearer, allow, json, ok,
+    AGENT_MACHINE, AGENT_SESSION, CALLER_PROJECT, Ctx, Fixture, Hub, NATIVE, OTHER_PROJECT, Req,
+    SIGNING_KEY, agent_bearer, allow, json, ok,
 };
 use crate::mcp_intercept::{Probe, send};
 
@@ -15,29 +15,7 @@ const RUN: &str = "4b000000-0000-4000-8000-000000000001";
 const CHILD: &str = "4b000000-0000-4000-8000-000000000002";
 
 pub(super) async fn seed_session(hub: &Hub) -> Result<()> {
-    let client = hub.pool.get().await?;
-    client
-        .execute(
-            "INSERT INTO users (id, email, name, password_hash)
-             VALUES ($1::text::uuid, 'native-agent@example.test', 'Fixture', 'fixture')",
-            &[&CLASS_A_USER],
-        )
-        .await?;
-    client
-        .execute(
-            "INSERT INTO machines (id, owner_user_id) VALUES ($1::text::uuid, $2::text::uuid)",
-            &[&AGENT_MACHINE, &CLASS_A_USER],
-        )
-        .await?;
-    client
-        .execute(
-            "INSERT INTO sessions (id, machine_id, external_id, source, project_id, status, session_type)
-             VALUES ($1::text::uuid, $2::text::uuid, 'rest-agent-session', 'codex', $3::text::uuid,
-                     'active', 'terminal')",
-            &[&AGENT_SESSION, &AGENT_MACHINE, &CALLER_PROJECT],
-        )
-        .await?;
-    Ok(())
+    crate::common::rest_fixture::seed_agent_sessions(&hub.pool, &[AGENT_SESSION]).await
 }
 
 pub(super) async fn bind_run(hub: &Hub, run: &str, child: &str) -> Result<()> {

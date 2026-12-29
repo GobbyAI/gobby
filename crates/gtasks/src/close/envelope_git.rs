@@ -5,7 +5,38 @@ use std::time::Duration;
 
 use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 
+use super::CloseRefusal;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Append the candidate link or move it to the tip when it descends from every other link.
+pub(super) async fn extend_linked(
+    repo: &Git<'_>,
+    linked: &mut Vec<String>,
+    full: &str,
+) -> Result<(), CloseRefusal> {
+    let same = |sha: &String| full.starts_with(sha.as_str()) || sha.starts_with(full);
+    if !linked.iter().any(same) {
+        let short = repo
+            .text(&["rev-parse", "--short", full])
+            .await
+            .ok_or(CloseRefusal::InvalidCommit)?;
+        linked.push(short);
+        return Ok(());
+    }
+    if linked.last().is_some_and(|last| !same(last)) {
+        for other in linked.iter().filter(|sha| !same(sha)) {
+            let Some(other) = repo.commit(other).await else {
+                return Ok(());
+            };
+            if !repo.ancestor(&other, full).await {
+                return Ok(());
+            }
+        }
+        linked.sort_by_key(same);
+    }
+    Ok(())
+}
 
 /// Which of `paths` Git reports changed, added, deleted or untracked under the checkout `root`,
 /// or `None` when Git cannot answer in full. A rename counts as both of its paths.

@@ -176,13 +176,24 @@ impl Scoped {
         session: Uuid,
         run: Option<Uuid>,
     ) -> (axum::http::request::Parts, CallContext) {
+        self.admitted_for(session, session, run).await
+    }
+
+    /// The verified request of `claimed`'s bearer, with run `run`, and the context of its call
+    /// admitted for `session`.
+    async fn admitted_for(
+        &self,
+        claimed: Uuid,
+        session: Uuid,
+        run: Option<Uuid>,
+    ) -> (axum::http::request::Parts, CallContext) {
         let (session, project) = (session.to_string(), self.project());
         let mut parts = axum::http::Request::new(()).into_parts().0;
         parts
             .extensions
             .insert(Admission::Admitted(Caller::Agent(AgentClaims {
                 kind: if run.is_some() { "agent" } else { "session" }.into(),
-                session_id: session.clone(),
+                session_id: claimed.to_string(),
                 project_id: project.clone(),
                 machine_id: self.machine.to_string(),
                 agent_run_id: run.map(|run| run.to_string()),
@@ -219,12 +230,25 @@ impl Scoped {
         run: Option<Uuid>,
         call: &CanonicalCall,
     ) -> (CallContext, Result<Option<BoundDispatch>, PolicyError>) {
-        let (parts, context) = self.admitted(session, run).await;
+        self.bind_for(policy, session, session, run, call).await
+    }
+
+    /// Binds the native call of `call` that `claimed`'s bearer makes for `session`.
+    async fn bind_for(
+        &self,
+        policy: &dyn PreDispatch,
+        claimed: Uuid,
+        session: Uuid,
+        run: Option<Uuid>,
+        call: &CanonicalCall,
+    ) -> (CallContext, Result<Option<BoundDispatch>, PolicyError>) {
+        let (parts, context) = self.admitted_for(claimed, session, run).await;
         context
             .policy_not_after
             .set(tokio::time::Instant::now() + BUDGET)
             .expect("set deadline once");
-        let bound = bind_native_dispatch(&parts, &context, call, Some(policy)).await;
+        let bound =
+            bind_native_dispatch(&parts, &context, call, Some(policy), Some(&self.pool)).await;
         (context, bound)
     }
 
@@ -316,10 +340,7 @@ fn tool_context(context: &CallContext, bound: &BoundDispatch) -> ToolContext {
     ToolContext {
         session_id: Some(context.session_id.clone()),
         project_id: context.project_id.clone(),
-        caller: context
-            .effect_authority
-            .as_ref()
-            .map(EffectAuthority::tool_caller),
+        caller: Some(bound.receipt.caller.clone()),
         dispatch_authority: Some(bound.authority().clone()),
         ..ToolContext::default()
     }
@@ -423,10 +444,16 @@ async fn an_operator_with_a_session_uses_its_installed_memory_write_scope() {
         "create_memory",
         json!({"content": "fixture", "intent": "restrict"}),
     );
-    let bound = bind_native_dispatch(&parts, &context, &restricted, Some(&*scoped.gateway))
-        .await
-        .expect("a verified operator gets the session's policy")
-        .expect("the tool receives its invocation receipt");
+    let bound = bind_native_dispatch(
+        &parts,
+        &context,
+        &restricted,
+        Some(&*scoped.gateway),
+        Some(&scoped.pool),
+    )
+    .await
+    .expect("a verified operator gets the session's policy")
+    .expect("the tool receives its invocation receipt");
     let tool_context = tool_context(&context, &bound);
     assert_eq!(
         kind(memory_write_policy(&tool_context, &restricted)),
@@ -458,6 +485,117 @@ async fn a_credential_for_another_owner_is_refused_its_memory_write() {
     assert!(
         matches!(bound, Err(PolicyError::Refused)),
         "a run the session does not own is refused, got {:?}",
+        bound.err()
+    );
+}
+
+/// Seeds a run of `scoped` whose child is `child`, in `status`. `linked` names the run on the
+/// child, as a rebind does.
+async fn seed_run(scoped: &Scoped, child: Uuid, status: &str, linked: bool) -> Uuid {
+    let run = Uuid::new_v4();
+    let db = &scoped.hub.client;
+    db.execute(
+        "INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id,
+                                 agent_name, provider, prompt, status, started_at)
+         VALUES ($1, $2, $3, $4, $5, 'claude', 'Fixture prompt', $6, now())",
+        &[
+            &run,
+            &scoped.machine,
+            &scoped.unbound,
+            &child,
+            &DEFINITION_NAME,
+            &status,
+        ],
+    )
+    .await
+    .expect("run row");
+    if linked {
+        db.execute(
+            "UPDATE sessions SET agent_run_id = $1, agent_depth = 1 WHERE id = $2",
+            &[&run, &child],
+        )
+        .await
+        .expect("link the run's child");
+    }
+    run
+}
+
+/// After a rebind the run's bearer still names the replaced session. Its memory write is the
+/// successor's, under the successor's installed scope.
+#[tokio::test]
+async fn a_rebound_runs_memory_write_is_its_successors() {
+    let Some(scoped) = Scoped::open().await else {
+        return;
+    };
+    let run = seed_run(&scoped, scoped.bound, "running", true).await;
+    for (arguments, expected) in [
+        (json!({"content": "fixture"}), "compiled"),
+        (
+            json!({"content": "fixture", "intent": "restrict"}),
+            "restrict",
+        ),
+    ] {
+        let call = memory_call("create_memory", arguments);
+        let (context, bound) = scoped
+            .bind_for(
+                &*scoped.gateway,
+                scoped.unbound,
+                scoped.bound,
+                Some(run),
+                &call,
+            )
+            .await;
+        let bound = match bound {
+            Ok(Some(bound)) => bound,
+            other => panic!(
+                "the successor's {expected} write binds, got {:?}",
+                other.err()
+            ),
+        };
+        assert_eq!(scoped.policy_of(&context, &bound, &call), expected);
+    }
+}
+
+/// Only the live run's own child is its successor. A write for any other session is refused.
+#[tokio::test]
+async fn a_memory_write_for_a_session_the_run_does_not_own_is_refused() {
+    for (case, status, linked, names_run) in [
+        ("an ended run", "completed", true, true),
+        ("a child that does not name the run", "running", false, true),
+        ("a session token", "running", true, false),
+    ] {
+        let Some(scoped) = Scoped::open().await else {
+            return;
+        };
+        let run = seed_run(&scoped, scoped.bound, status, linked).await;
+        assert_refused_for(&scoped, scoped.bound, names_run.then_some(run), case).await;
+    }
+    let Some(scoped) = Scoped::open().await else {
+        return;
+    };
+    let run = seed_run(&scoped, scoped.bound, "running", true).await;
+    let unrelated = Uuid::new_v4();
+    let (db, project) = (&scoped.hub.client, scoped.hub.project);
+    session_row(
+        db,
+        unrelated,
+        "memory-scope-unrelated",
+        scoped.machine,
+        project,
+    )
+    .await;
+    bind_definition(db, unrelated, project, scoped.definition).await;
+    assert_refused_for(&scoped, unrelated, Some(run), "an unrelated session").await;
+}
+
+async fn assert_refused_for(scoped: &Scoped, session: Uuid, run: Option<Uuid>, case: &str) {
+    let call = memory_call("create_memory", json!({"content": "fixture"}));
+    let (_, bound) = scoped
+        .bind_for(&*scoped.gateway, scoped.unbound, session, run, &call)
+        .await;
+    assert!(
+        matches!(bound, Err(PolicyError::Refused)),
+        "{case} is refused, got {:?}",
         bound.err()
     );
 }
@@ -563,7 +701,13 @@ async fn an_evaluation_past_the_policy_deadline_is_unavailable() {
         .expect("set deadline once");
     let bound = tokio::time::timeout(
         BUDGET,
-        bind_native_dispatch(&parts, &context, &call, Some(&*scoped.gateway)),
+        bind_native_dispatch(
+            &parts,
+            &context,
+            &call,
+            Some(&*scoped.gateway),
+            Some(&scoped.pool),
+        ),
     )
     .await
     .expect("the bind answers by its deadline");

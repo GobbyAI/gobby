@@ -44,6 +44,8 @@ pub use decisions::DecisionsFamily;
 mod hook_compat;
 pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
 pub mod memory;
+mod native_binding;
+pub(super) use native_binding::bind_native_dispatch;
 pub mod review_learning;
 
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
@@ -294,10 +296,10 @@ impl Drop for BoundDispatch {
 }
 
 impl BoundDispatch {
-    fn mint(scope: &AuthorizedScope, outbound: Outbound) -> Self {
+    fn mint(scope: &AuthorizedScope, caller: ToolCaller, outbound: Outbound) -> Self {
         let authority = scope.authority();
         let receipt = Arc::new(Receipt {
-            caller: authority.tool_caller(),
+            caller,
             principal: intercept::authority_principal(authority),
             session_id: scope.session_id().map(str::to_owned),
             project_id: scope.project_id().map(str::to_owned),
@@ -312,6 +314,11 @@ impl BoundDispatch {
     /// The carrier a nested call presents.
     pub(crate) fn authority(&self) -> &DispatchAuthority {
         &self.authority
+    }
+
+    /// The caller this invocation was bound for.
+    pub(super) fn caller(&self) -> &ToolCaller {
+        &self.receipt.caller
     }
 }
 
@@ -343,117 +350,6 @@ impl<'a> VerifiedScopeCaller<'a> {
     }
 }
 
-/// Binds the ordinary receipt and evaluates scope for this native invocation's final call.
-pub(super) async fn bind_native_dispatch(
-    inbound: &Parts,
-    context: &CallContext,
-    call: &CanonicalCall,
-    policy: Option<&dyn PreDispatch>,
-) -> Result<Option<BoundDispatch>, PolicyError> {
-    let requires_scope = requires_memory_write_scope(&call.server, &call.tool);
-    let Some((scope, mut bound)) = context.authorized_scope.get().and_then(|scope| {
-        bind_verified_dispatch(inbound, scope)
-            .ok()
-            .map(|bound| (scope, bound))
-    }) else {
-        return if requires_scope {
-            Err(PolicyError::Refused)
-        } else {
-            Ok(None)
-        };
-    };
-    if requires_scope
-        && let Admission::Admitted(Caller::ApiKey { machine_id, .. }) = admission::of(inbound)
-    {
-        if context.effect_authority.as_ref() != Some(scope.authority()) {
-            return Err(PolicyError::Refused);
-        }
-        let tool_scope = match (policy, scope.session_id(), scope.project_id()) {
-            (None, None, _) => ToolScopeEvaluation::NoMatch,
-            (Some(policy), Some(session_id), Some(project_id))
-                if scope.dispatch_project_id() == Some(project_id)
-                    && context.session_id == session_id
-                    && context.project_id.as_deref() == Some(project_id) =>
-            {
-                let caller = VerifiedScopeCaller {
-                    session_id,
-                    project_id,
-                    machine_id,
-                    run_id: None,
-                };
-                let deadline = *context.policy_not_after.get().ok_or(PolicyError::Refused)?;
-                evaluate_write_scope(policy, context, &caller, call, deadline).await?
-            }
-            _ => return Err(PolicyError::Refused),
-        };
-        if !admits(tool_scope, call) {
-            return Err(PolicyError::Refused);
-        }
-        bound.authority = DispatchAuthority::new(Lease(
-            Arc::downgrade(&bound.receipt),
-            Some((call.clone(), tool_scope)),
-        ));
-        return Ok(Some(bound));
-    }
-    if let (Some(policy), Some(deadline), Admission::Admitted(Caller::Agent(claims))) = (
-        policy,
-        context.policy_not_after.get(),
-        admission::of(inbound),
-    ) && context.effect_authority.as_ref() == Some(scope.authority())
-        && context.session_id == claims.session_id
-        && context.project_id.as_deref() == Some(claims.project_id.as_str())
-        && scope.session_id() == Some(claims.session_id.as_str())
-        && scope.project_id() == Some(claims.project_id.as_str())
-        && scope.dispatch_project_id() == Some(claims.project_id.as_str())
-    {
-        let caller = VerifiedScopeCaller {
-            session_id: &claims.session_id,
-            project_id: &claims.project_id,
-            machine_id: &claims.machine_id,
-            run_id: claims.agent_run_id.as_deref(),
-        };
-        let tool_scope = evaluate_write_scope(policy, context, &caller, call, *deadline).await?;
-        if admits(tool_scope, call) {
-            bound.authority = DispatchAuthority::new(Lease(
-                Arc::downgrade(&bound.receipt),
-                Some((call.clone(), tool_scope)),
-            ));
-            return Ok(Some(bound));
-        }
-    }
-    if requires_scope {
-        Err(PolicyError::Refused)
-    } else {
-        Ok(Some(bound))
-    }
-}
-
-async fn evaluate_write_scope(
-    policy: &dyn PreDispatch,
-    context: &CallContext,
-    caller: &VerifiedScopeCaller<'_>,
-    call: &CanonicalCall,
-    deadline: tokio::time::Instant,
-) -> Result<ToolScopeEvaluation, PolicyError> {
-    let tool_scope =
-        tokio::time::timeout_at(deadline, policy.evaluate_tool_scope(context, caller, call))
-            .await
-            .map_err(|_| PolicyError::Unavailable)??;
-    if tokio::time::Instant::now() >= deadline {
-        return Err(PolicyError::Unavailable);
-    }
-    Ok(tool_scope)
-}
-
-/// Whether the evaluation `tool_scope` of `call` admits it, and so is stamped on its lease.
-fn admits(tool_scope: ToolScopeEvaluation, call: &CanonicalCall) -> bool {
-    matches!(
-        tool_scope,
-        ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
-    ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
-        && visible_global_memory_policy(call).is_some())
-}
-
 pub(super) fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
     server == "gobby-memory" && MemoryFamily::is_write_tool(tool)
 }
@@ -462,10 +358,25 @@ pub(super) fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
 /// gateway authorized under `scope`. A confined browser caller is refused 403
 /// `browser_authority_refused` on every method, break-glass has no outbound form, and any
 /// other caller with no in-process form, or a scope of another class, mints nothing.
+/// Test-only: a request binds through `bind_native_dispatch`.
+#[cfg(test)]
 pub(crate) fn bind_verified_dispatch(
     parts: &Parts,
     scope: &AuthorizedScope,
 ) -> Result<BoundDispatch, InProcessDispatchError> {
+    let outbound = verified_outbound(parts, scope)?;
+    Ok(BoundDispatch::mint(
+        scope,
+        scope.authority().tool_caller(),
+        outbound,
+    ))
+}
+
+/// The verified credential of `parts`, when it is of the class `scope` was authorized for.
+fn verified_outbound(
+    parts: &Parts,
+    scope: &AuthorizedScope,
+) -> Result<Outbound, InProcessDispatchError> {
     let Admission::Admitted(caller) = admission::of(parts) else {
         return Err(InProcessDispatchError::Unauthorized);
     };
@@ -500,10 +411,7 @@ pub(crate) fn bind_verified_dispatch(
     if scope.authority().class() != class {
         return Err(InProcessDispatchError::Unauthorized);
     }
-    Ok(BoundDispatch::mint(
-        scope,
-        Outbound::Credential(credential.clone()),
-    ))
+    Ok(Outbound::Credential(credential.clone()))
 }
 
 /// Mints the dispatch authority of daemon-owned execution authorized under `scope`.
@@ -513,7 +421,12 @@ pub(crate) fn bind_daemon_owned(
     let Some(owned) = scope.authority().daemon_owned_authority().cloned() else {
         return Err(InProcessDispatchError::Unauthorized);
     };
-    Ok(BoundDispatch::mint(&scope, Outbound::DaemonOwned(owned)))
+    let caller = scope.authority().tool_caller();
+    Ok(BoundDispatch::mint(
+        &scope,
+        caller,
+        Outbound::DaemonOwned(owned),
+    ))
 }
 
 /// Runs one tool call that a hook's rules make, as the session the hook is bound to. Its receipt
@@ -579,7 +492,8 @@ pub(crate) async fn call_for_hook_session(
         Some(project_id.clone()),
         Some(project_id.clone()),
     );
-    let mut bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
+    let caller = scope.authority().tool_caller();
+    let mut bound = BoundDispatch::mint(&scope, caller, Outbound::NativeOnly);
     let native_write = requires_memory_write_scope(&routed, tool)
         && matches!(
             tools.table().resolved_dispatch(&routed, tool),
