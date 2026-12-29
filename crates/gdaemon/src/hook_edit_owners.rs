@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail, ensure};
@@ -348,26 +349,19 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             } else {
                 "unknown"
             };
-            let call_id = event
+            // The provider can supply the request ID. Use a daemon-local value to join
+            // multiple writer observations of the same call without emitting that text.
+            static CALL_CORRELATION: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+            let call_correlation = event
                 .lifecycle
                 .request_id
                 .as_deref()
-                .filter(|id| {
-                    Uuid::parse_str(id).is_ok()
-                        || id
-                            .strip_prefix("call_")
-                            .or_else(|| id.strip_prefix("toolu_"))
-                            .is_some_and(|token| {
-                                (16..=64).contains(&token.len())
-                                    && token.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                            })
-                })
-                .unwrap_or("unknown");
+                .map(|id| CALL_CORRELATION.hash_one((scope.session, id)));
             tracing::debug!(
                 target: "gobby",
                 hook_type = ?event.event_type,
                 tool_name,
-                call_id,
+                call_correlation = ?call_correlation,
                 completion_status,
                 credited = outcome.as_ref().is_ok_and(|credited| *credited),
                 "edit attribution"
