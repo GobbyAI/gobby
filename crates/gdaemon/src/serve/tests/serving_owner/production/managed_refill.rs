@@ -1,6 +1,6 @@
 use super::*;
 use futures_util::FutureExt;
-use std::{panic::AssertUnwindSafe, sync::atomic::AtomicBool};
+use std::{panic::AssertUnwindSafe, sync::atomic::AtomicBool, time::Duration};
 
 const VECTOR_URL: &str = "http://127.0.0.1:26333";
 const REFUSED_MEMORY: &str = "managed refill interrupted record";
