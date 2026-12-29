@@ -159,6 +159,8 @@ async fn mcp_dream_status_matches_python() {
     assert_eq!(body["success"], true);
     assert_eq!(body["run"]["id"], json!(COMPLETED));
     assert_eq!(body["run"]["status"], "completed");
+    let created_at = body["run"]["created_at"].as_str().expect("creation time");
+    assert!(created_at.ends_with("+00:00"), "{created_at}");
     assert!(body["run"].get("checkpoint").is_some());
     assert!(body["run"].get("summary").is_some());
     let missing = family
@@ -387,6 +389,19 @@ async fn dream_trigger_matches_python() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/memory_dream_dry_run_invalid.json"
+    ))
+    .expect("parse Python capture");
+    let (status, body) = request(
+        &router,
+        Method::POST,
+        ROOT,
+        recording["request"]["body"].clone(),
+    )
+    .await;
+    assert_eq!(json!(status.as_u16()), recording["response"]["status"]);
+    assert_eq!(body, recording["response"]["body"]);
 }
 
 #[tokio::test]
@@ -490,6 +505,10 @@ async fn dream_status_matches_python() {
     assert_eq!(body["run"]["project_id"], json!(PROJECT));
     assert_eq!(body["run"]["status"], "completed");
     assert_eq!(body["run"]["dry_run"], false);
+    for field in ["created_at", "updated_at"] {
+        let time = body["run"][field].as_str().expect("recorded time");
+        assert!(time.ends_with('Z'), "{field}: {time}");
+    }
     let (status, body) = request(
         &router,
         Method::GET,

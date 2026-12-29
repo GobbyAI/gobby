@@ -1,7 +1,7 @@
 pub(crate) mod admission;
 mod graph_reads;
 mod query;
-mod writes;
+pub(crate) mod writes;
 
 use std::sync::{Arc, OnceLock};
 

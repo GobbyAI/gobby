@@ -12052,6 +12052,11 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The monitor expires only the observed local session, using the named exited native terminal for turn-ended sessions or a definite ownerless foreground probe for other sessions. Both guarded writes preserve sessions with a pending or running agent run. The winning write retires hook effects, settles its bound terminal, and schedules the session summary.
 - #26029 requires exact native processor retirement at activation. Capture the registration before the expiry write and remove it after commit only if it is still current. A newer registration survives, including one whose registration is still in flight.
 
+### #27561 Native Memory HTTP answers
+
+- Documented difference: `POST /api/memories/graph/rebuild` with a project that does not exist answers 404 `Project not found` natively. Python's route (`src/gobby/servers/routes/memory.py`) does not check the project and starts a rebuild. The same request to `/graph/clear` and `/invalidate` follows Python and reports that nothing was cleared (gobby#23322 `615384a6`).
+- Documented difference: without a vector store address, `POST /api/memories/invalidate` answers `vectors_cleared: false` with `vectors_error` in Python and names neither field natively. Neither side clears anything (gobby#23322 `814652c1`).
+
 ### #27538 Native cleanup after the unhealthy-run sweep ends a run
 
 - After each pass the sweep hands every run it ended to the completion delivery, which tells the waiters and revokes the run's credentials. It then clears the run's attention entry and makes the six releases of a session end: worktrees, clone, dispatch mutex, spawn lease, step instances and sandbox. A run parked for a daemon stop, or one that its session end settled, loses only the attention entry. The sweep's step refuses to build without this cleanup. All of it is dormant with the sweep.
