@@ -1139,7 +1139,7 @@ async fn bridged_early_frames_relay_in_order_after_welcome() {
     let fence = b"early frame fence".as_slice();
     public.send(Message::Ping(fence.into())).await;
     assert_eq!(
-        public.next("pong after the early burst").await,
+        public.next_frame("pong after the early burst").await,
         Message::Pong(fence.into())
     );
     leg.send(Message::text(BRIDGED_WELCOME)).await;
@@ -1161,7 +1161,7 @@ async fn bridged_greeting_backlog_uses_configured_byte_budget() {
     let fence = b"first frame queued".as_slice();
     public.send(Message::Ping(fence.into())).await;
     assert_eq!(
-        public.next("first frame fits").await,
+        public.next_frame("first frame fits").await,
         Message::Pong(fence.into())
     );
     public.send(Message::binary(Vec::new())).await;

@@ -164,11 +164,17 @@ impl Public {
 
     pub(super) async fn next(&mut self, context: &str) -> Message {
         loop {
-            match within(context, self.ws.next()).await {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(message)) => return message,
-                other => panic!("{context}: public stream ended: {other:?}"),
+            match self.next_frame(context).await {
+                Message::Ping(_) | Message::Pong(_) => {}
+                message => return message,
             }
+        }
+    }
+
+    pub(super) async fn next_frame(&mut self, context: &str) -> Message {
+        match within(context, self.ws.next()).await {
+            Some(Ok(message)) => message,
+            other => panic!("{context}: public stream ended: {other:?}"),
         }
     }
 
