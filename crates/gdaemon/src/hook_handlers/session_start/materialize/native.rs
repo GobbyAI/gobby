@@ -304,9 +304,10 @@ impl StartLifecyclePorts for NativeStartLifecycle<'_> {
                     return bind_workspace(self.rows.pool, self.input.workspace, row).await;
                 }
                 RecordClearSubmit => {
-                    if let Some(terminal) = self.terminal {
-                        return terminal.record_clear_submit(row).await;
-                    }
+                    return match self.terminal {
+                        Some(terminal) => terminal.record_clear_submit(row).await,
+                        None => Ok(()),
+                    };
                 }
                 RegisterTranscript => {
                     let Some(path) = row.transcript_path.as_deref() else {
