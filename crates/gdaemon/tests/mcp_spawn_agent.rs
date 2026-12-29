@@ -118,6 +118,8 @@ pub(crate) struct FakeIo {
     effects: Mutex<Vec<(&'static str, Uuid)>>,
     /// The provider session and prompt of the last hub preparation.
     prepared_resume: Mutex<Option<(Option<String>, String)>>,
+    /// The next node launch's outcome, in place of a plain acceptance.
+    node_outcome: Mutex<Option<LaunchOutcome>>,
 }
 
 #[cfg(unix)]
@@ -335,7 +337,8 @@ impl SpawnIo for FakeIo {
                     if self.lose_node_reply {
                         LaunchOutcome::InDoubt
                     } else {
-                        LaunchOutcome::NodeAccepted
+                        let outcome = self.node_outcome.lock().unwrap().take();
+                        outcome.unwrap_or(LaunchOutcome::NodeAccepted(None))
                     }
                 }
             };

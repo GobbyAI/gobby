@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context as _;
-use gobby_ai::llm::endpoint_prepare::LaunchEndpoint;
+use gobby_ai::llm::endpoint_prepare::{LaunchEndpoint, ModelLookup};
 
 use super::*;
 
@@ -151,6 +151,98 @@ fn a_node_launch_keeps_a_loopback_address() -> Result<()> {
             *io.endpoint_requests.lock().unwrap(),
             [(NODE.parse()?, "droid".to_owned(), SELECTOR.to_owned())]
         );
+        Ok(())
+    })
+}
+
+fn lookup() -> ModelLookup {
+    ModelLookup {
+        protocol: "lmstudio".into(),
+        api_base: BASE.into(),
+        api_key: Some(KEY.into()),
+    }
+}
+
+/// An `auto` endpoint on the agent's own machine.
+fn unnamed() -> SpawnEndpoint {
+    let mut endpoint = served();
+    endpoint.launch.model = "auto".into();
+    endpoint.launch.lookup = Some(lookup());
+    endpoint.local_context = None;
+    endpoint
+}
+
+/// The run's model, status and error.
+async fn stored(pool: &Pool, run: Uuid) -> Result<(Option<String>, String, Option<String>)> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT model, status, error FROM agent_runs WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+}
+
+#[test]
+fn a_node_names_the_loaded_model_of_its_own_server() -> Result<()> {
+    fixture(answering(unnamed()), async |pool, registry, io| {
+        let mut args = arguments(SELECTOR);
+        args["machine"] = json!(NODE);
+        let answers = |name: &str| {
+            let outcome = LaunchOutcome::NodeAccepted(Some(name.into()));
+            *io.node_outcome.lock().unwrap() = Some(outcome);
+        };
+
+        answers("loaded/model");
+        let (answer, payload) = launched(pool, registry, io, args.clone()).await?;
+        assert_eq!(payload.model.as_deref(), Some("auto"));
+        assert_eq!(payload.model_lookup, Some(lookup()));
+        assert!(!format!("{:?}", payload.model_lookup).contains(KEY));
+        // LM Studio alone may take 15 seconds to answer.
+        let budget = io.launch_budget.lock().unwrap().context("a deadline")?;
+        assert!(budget > Duration::from_secs(60));
+        let (model, ..) = stored(pool, read_id(&answer, "run_id")).await?;
+        assert_eq!(model.as_deref(), Some("loaded/model"));
+        assert!(!answer.to_string().contains(KEY));
+
+        // A name that a CLI could take for an option is not stored.
+        answers("--config");
+        let (answer, _) = launched(pool, registry, io, args.clone()).await?;
+        let (model, ..) = stored(pool, read_id(&answer, "run_id")).await?;
+        assert_eq!(model.as_deref(), Some("auto"));
+
+        // A named model is not looked up, and no answer replaces it.
+        *io.endpoint.lock().unwrap() = Some(Ok(served()));
+        answers("loaded/model");
+        let (answer, payload) = launched(pool, registry, io, args).await?;
+        assert_eq!(payload.model_lookup, None);
+        let (model, ..) = stored(pool, read_id(&answer, "run_id")).await?;
+        assert_eq!(model.as_deref(), Some("wanted"));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_node_without_a_loaded_model_fails_the_run_with_its_reason() -> Result<()> {
+    const REASON: &str = "The agent's machine: model: auto requires a loaded model";
+    let io = FakeIo {
+        node_outcome: Mutex::new(Some(LaunchOutcome::NodeRefused(REASON.into()))),
+        ..answering(unnamed())
+    };
+    fixture(io, async |pool, registry, io| {
+        let mut args = arguments(SELECTOR);
+        args["machine"] = json!(NODE);
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "spawn_not_dispatched");
+        assert_eq!(answer["error"], REASON);
+        let run = io.last_launch().context("a launch")?.run_id;
+        let (model, status, error) = stored(pool, run).await?;
+        assert_eq!(model.as_deref(), Some("auto"));
+        assert_eq!((status.as_str(), error.as_deref()), ("error", Some(REASON)));
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
         Ok(())
     })
 }

@@ -836,14 +836,16 @@ impl SpawnHost {
                     }
                 }
             }
-            LaunchOutcome::NodeAccepted => {
+            LaunchOutcome::NodeAccepted(_) => {
                 let _ = response.send(RemoteAnswer::Accepted);
             }
             LaunchOutcome::InDoubt => {
                 self.record_uncertain(&attempt).await;
                 let _ = response.send(RemoteAnswer::InDoubt);
             }
-            LaunchOutcome::HubReply(_) | LaunchOutcome::NotDispatched => {
+            LaunchOutcome::HubReply(_)
+            | LaunchOutcome::NodeRefused(_)
+            | LaunchOutcome::NotDispatched => {
                 self.fail(
                     &attempt,
                     "Agent launch failed before startup",

@@ -48,12 +48,111 @@ async fn a_loopback_server_of_another_machine_is_not_asked() {
             let endpoint = launch_elsewhere(&named, provider).await.unwrap();
             assert_eq!(endpoint.model, "absent", "{provider} {protocol}");
             assert!(endpoint.is_local);
+            assert_eq!(endpoint.lookup, None);
         }
         assert!(named.log().is_empty(), "{protocol}");
-        let auto = rig(protocol, "auto", &[]).loaded(&["other"]);
-        let refused = launch_elsewhere(&auto, "claude").await;
-        assert_eq!(refused.err(), Some(AUTO_ELSEWHERE), "{protocol}");
-        assert!(auto.log().is_empty(), "{protocol}");
+    }
+}
+
+/// Only the agent's machine reaches that server, so it gets what it needs to ask it.
+#[tokio::test]
+async fn auto_on_another_machines_own_server_is_looked_up_there() {
+    for protocol in ["vllm", "lmstudio", "ollama"] {
+        let rig = rig(protocol, "auto", &[("api_key", KEY)]).loaded(&["other"]);
+        for provider in ["claude", "codex"] {
+            let endpoint = launch_elsewhere(&rig, provider).await.unwrap();
+            assert_eq!(endpoint.model, "auto", "{provider} {protocol}");
+            assert!(endpoint.is_local && endpoint.route.is_none());
+            let lookup = endpoint.lookup.expect("a lookup");
+            assert_eq!(lookup.protocol, protocol);
+            assert_eq!(lookup.api_base, ORIGIN);
+            // As on the hub, Ollama's own requests carry no key.
+            let key = (protocol != "ollama").then_some(KEY);
+            assert!(lookup.api_key.as_deref() == key, "another key is used");
+            assert!(!format!("{lookup:?}").contains(KEY));
+            // The machine that finds the name adds it.
+            let named = |line: &String| line.starts_with("model=");
+            assert!(!endpoint.codex_config_overrides.iter().any(named));
+        }
+        assert!(rig.log().is_empty(), "{protocol}");
+    }
+}
+
+/// The agent's machine, which holds no configuration and so no grant.
+struct Node(Arc<Fixture>);
+
+impl AiHost for Node {
+    fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
+        Box::pin(async move {
+            self.0.answer(&request).map_err(|fault| match fault {
+                Fault::Connect => TransportError::Connect(PRIVATE.into()),
+                _ => TransportError::Timeout,
+            })
+        })
+    }
+
+    fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
+        panic!("a lookup runs no command")
+    }
+
+    fn which(&self, _: &str) -> Option<PathBuf> {
+        panic!("a lookup looks up no program")
+    }
+
+    fn jitter(&self, low: f64, _: f64) -> f64 {
+        low
+    }
+}
+
+async fn look_up(rig: &Rig, protocol: &str) -> Result<String, &'static str> {
+    let lookup = ModelLookup {
+        protocol: protocol.into(),
+        api_base: ORIGIN.into(),
+        api_key: (protocol != "ollama").then(|| KEY.into()),
+    };
+    loaded_model(&Node(rig.host.clone()), &lookup).await
+}
+
+#[tokio::test]
+async fn a_lookup_names_the_loaded_model_with_one_request() {
+    for (protocol, request) in [
+        ("vllm", "GET /v1/models"),
+        ("lmstudio", "GET /api/v1/models"),
+        ("ollama", "GET /api/ps"),
+    ] {
+        let rig = rig(protocol, "auto", &[]).loaded(&["other"]);
+        rig.host.server().models = vec!["other"];
+        assert_eq!(look_up(&rig, protocol).await, Ok("other".to_owned()));
+        assert_eq!(rig.log(), [request]);
+        let bearer = (protocol != "ollama").then(|| format!("Bearer {KEY}"));
+        assert!(rig.host.server().seen[0].1 == bearer, "another key is used");
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_that_finds_no_model_says_why() {
+    for (protocol, missing) in [
+        ("vllm", NOT_ONE_SERVED),
+        ("lmstudio", NOTHING_LOADED),
+        ("ollama", NOTHING_LOADED),
+    ] {
+        // The rig serves two models and has loaded none.
+        let unloaded = rig(protocol, "auto", &[]);
+        assert_eq!(look_up(&unloaded, protocol).await, Err(missing));
+        assert_eq!(unloaded.log().len(), 1);
+        for (fault, text) in [
+            (Fault::Connect, UNREACHABLE),
+            (Fault::Timeout, UNREACHABLE),
+            (Fault::Redirect, REJECTED),
+            (Fault::Body(PRIVATE), CATALOGUE),
+        ] {
+            let failing = rig(protocol, "auto", &[]).fault("GET", fault);
+            assert_eq!(look_up(&failing, protocol).await, Err(text));
+            assert_eq!(failing.log().len(), 1);
+        }
+        let option = rig(protocol, "auto", &[]).loaded(&["--config"]);
+        option.host.server().models = vec!["--config"];
+        assert_eq!(look_up(&option, protocol).await, Err(MODEL_NAME));
     }
 }
 

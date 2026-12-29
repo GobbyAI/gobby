@@ -168,6 +168,7 @@ pub(super) fn payload(
         }),
         provider: selected.provider.clone(),
         model: selected.model.clone(),
+        model_lookup: None,
         prompt_transport: None,
         prompt,
         provider_args: Vec::new(),

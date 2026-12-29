@@ -162,6 +162,7 @@ impl Plan {
             agent_name: parked.agent.clone(),
             api_base: None,
             api_token: None,
+            model_lookup: None,
             codex_oss_provider: None,
             resume_session_id: Some(self.thread.clone()),
             execution_mode: Some(mode.to_owned()),

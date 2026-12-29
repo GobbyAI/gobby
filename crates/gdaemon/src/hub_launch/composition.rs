@@ -55,8 +55,11 @@ pub enum LaunchRoute<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum LaunchOutcome {
     HubReply(Box<HubLaunchReply>),
-    /// The node acknowledged durable admission. Process state arrives separately.
-    NodeAccepted,
+    /// The node acknowledged durable admission, with the model it looked up, if it had to. Process
+    /// state arrives separately.
+    NodeAccepted(Option<String>),
+    /// The node started nothing, for the reason in this text for the caller.
+    NodeRefused(String),
     /// The transport or destination proved this attempt could not start.
     NotDispatched,
     /// Preserve the attempt for reconciliation by its durable owner.
@@ -140,7 +143,7 @@ async fn launch_on_node(
                 && reply.request_id == request_id
                 && matches!(reply.result, ReplyResult::Accepted(_)) =>
         {
-            LaunchOutcome::NodeAccepted
+            LaunchOutcome::NodeAccepted(None)
         }
         // A generic command failure can follow a failed sync of the renamed
         // acceptance snapshot, leaving the durable state uncertain.

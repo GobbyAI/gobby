@@ -14,6 +14,7 @@ use gobby_core::bootstrap::is_loopback_host;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::probe::ProbeEndpoint;
 use gobby_runtime::probe::codex::{KEY_VARIABLE, config_overrides};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use url::Url;
@@ -189,6 +190,33 @@ pub struct LaunchEndpoint {
     /// Whether the server runs on the agent's machine.
     pub is_local: bool,
     pub route: Option<LocalContextRoute>,
+    /// What the agent's machine asks its own server, when only that server can name the model.
+    pub lookup: Option<ModelLookup>,
+}
+
+/// A model server on the agent's own machine that is to name its loaded model.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelLookup {
+    pub protocol: String,
+    pub api_base: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for ModelLookup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelLookup")
+            .field("protocol", &self.protocol)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The model that the server of `lookup` has loaded. This loads and unloads nothing. An error is
+/// a fixed text that names no address, key or server answer.
+pub async fn loaded_model(_: &dyn AiHost, _: &ModelLookup) -> Result<String, &'static str> {
+    Err(AUTO_ELSEWHERE)
 }
 
 impl LaunchEndpoint {

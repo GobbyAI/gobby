@@ -406,14 +406,16 @@ impl SpawnHost {
             .await
         {
             LaunchOutcome::HubReply(reply) if reply.success => reply.pid,
-            LaunchOutcome::HubReply(_) | LaunchOutcome::NotDispatched => {
+            LaunchOutcome::HubReply(_)
+            | LaunchOutcome::NodeRefused(_)
+            | LaunchOutcome::NotDispatched => {
                 return Ok(if self.bury(&successor).await {
                     refused(Some(run), "resume_spawn_failed")
                 } else {
                     Relaunch::InDoubt { run }
                 });
             }
-            LaunchOutcome::InDoubt | LaunchOutcome::NodeAccepted => {
+            LaunchOutcome::InDoubt | LaunchOutcome::NodeAccepted(_) => {
                 return Ok(Relaunch::InDoubt { run });
             }
         };

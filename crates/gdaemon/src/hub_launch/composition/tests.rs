@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use gobby_ai::llm::endpoint_prepare::ModelLookup;
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::local_spawn::{LocalSpawn, SpawnOutcome, ThemeSource};
 use serde_json::{Value, json};
@@ -161,7 +162,10 @@ async fn lost_worker_reply_retains_attempt_after_one_dispatch() {
 }
 
 async fn remote_outcome(reply: Option<Value>) -> LaunchOutcome {
-    let frame = spawn_frame();
+    outcome_of(spawn_frame(), reply).await
+}
+
+async fn outcome_of(frame: SpawnCommand, reply: Option<Value>) -> LaunchOutcome {
     let nodes = Registry::default();
     let mut node = connect(&nodes, NODE);
     let mut other_node = connect(&nodes, Uuid::from_u128(3));
@@ -205,8 +209,57 @@ fn accepted_reply() -> Value {
 async fn remote_attempt_returns_node_acceptance() {
     assert_eq!(
         remote_outcome(Some(accepted_reply())).await,
-        LaunchOutcome::NodeAccepted
+        LaunchOutcome::NodeAccepted(None)
     );
+}
+
+/// A launch whose node has to name the model.
+fn lookup_frame() -> SpawnCommand {
+    let mut frame = spawn_frame();
+    frame.payload.model = Some("auto".into());
+    frame.payload.model_lookup = Some(ModelLookup {
+        protocol: "ollama".into(),
+        api_base: "http://127.0.0.1:9123".into(),
+        api_key: None,
+    });
+    frame
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_answers_with_the_model_it_found() {
+    let mut reply = accepted_reply();
+    reply["result"]["model"] = json!("found");
+    assert_eq!(
+        outcome_of(lookup_frame(), Some(reply)).await,
+        LaunchOutcome::NodeAccepted(Some("found".into()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_names_no_model_refuses_with_a_reason() {
+    for (code, message, expected) in [
+        (
+            "model_unavailable",
+            "model: auto requires a loaded model",
+            "The agent's machine: model: auto requires a loaded model",
+        ),
+        // An older node does not know the field.
+        (
+            "invalid_payload",
+            "unknown field `model_lookup`",
+            "The agent's machine cannot look up its loaded model yet; update Gobby there or name \
+             the model",
+        ),
+    ] {
+        let reply = json!({
+            "type": "reply", "v": CONTRACT_VERSION, "request_id": spawn_frame().request_id,
+            "ok": false, "error": {"code": code, "message": message, "stage": "none"}
+        });
+        assert_eq!(
+            outcome_of(lookup_frame(), Some(reply)).await,
+            LaunchOutcome::NodeRefused(expected.into())
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
