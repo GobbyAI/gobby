@@ -3265,10 +3265,10 @@ after the cut. The task-detail case reuses the existing browser recording.
 - D84 and B0-READ H1 approve four confined HTTP differences. Native detail,
   comments, and dependencies return the shared 404 for a foreign task. Native
   dependencies rooted in the caller's project omit foreign branches. The
-  [isolated cases](../../tests/contracts/fixtures/b0_read/confinement.json) cite
-  the [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json).
-  The activation commit adds the live citations and entries when it flips the
-  corresponding routes.
+  [public v3 cases](../../tests/contracts/v3/) cite the
+  [shadow waiver manifest](../../tests/contracts/fixtures/b0_read/parity-waivers.json)
+  in the differential test. The
+  [live waiver manifest](../contracts/parity-waivers.json) names the four case files.
 - An attestation record answers its stored `created_at` text, where Python parses
   the body and writes UTC as `Z`. Only a hand-written body that stores `+00:00`
   differs: every writer stores `TaskAttestation.model_dump_json()`, which writes
@@ -8443,7 +8443,7 @@ The exception covers the deletions and the rewrites they required, with no other
 
 - **Dormant claim answers and preclaim edit adoption (#26702, landing 1063, coordinator `54361844`).** Candidate `6f951b788a` landed at `f2b7d8ffcc`. Claim answers cover closed, conflict, force, delegated, already claimed and cross-project cases. Claim and create-with-claim adopt unchanged preclaim edits only with a bound checkout probe and all dirty paths in that checkout. Otherwise native refuses with UnadoptedEdits before writing. Python can fingerprint and adopt across checkouts. The hook observer remains the sole writer of the claim's skill variables.
 
-- **Settlement of stale pending edits (#27574).** This replaces `e17e1005` for public claim, create-with-claim and hand-off. Valid unobserved records settle without attribution, and unchanged edits from the trusted checkout are credited. Malformed ledgers and drift in observed inputs or bindings still refuse.
+- **Settlement of stale pending edits (#27574).** This replaces `e17e1005` for public claim, create-with-claim and hand-off. Valid unobserved records settle without attribution. The claim credits unchanged dirty edits from the bound checkout, the project's primary checkout and registered worktrees or clones on the recipient's machine. Each observed registration is rechecked under the claim lock. Malformed ledgers and drift in observed inputs or bindings still refuse.
 
 - **Dormant Git-backed claim checkout probe (#26740, landing 1136, coordinator `c2df15d6`).** GREEN `2c5dc27ff60ed4f7edf7fe347c0fcc278fba4f32` fast-forwarded at `ce1c5841285fd8aea6824874b7005f65cc0ecf10`. The probe reads Git status and confined fingerprints for the holder's stored checkout evidence outside the transaction. Release and hand-off reread holder evidence under the transfer lock with `FOR SHARE NOWAIT`. Hand-off first rechecks the recipient's edit-adoption binding. Accepted differences `ecbdae0f`: a holder checkout change between reads or lock contention (`55P03`) returns `holder_checkout_changed` without writes where Python transfers, and a clone in cleanup binds nothing. RED 3666 and supplemental RED 3666-supp preceded GREEN 3667 r3 MATCH (`0704efef`): holder evidence 10/10, MCP 137/137, transfer 13/13, adoption 58/58 and daemon probe 11/11, with strict Clippy clean. Static `c1d23d3d` and security `c29a1598` passed. The probe binds at the Tasks family checkpoint under the B0-WRITE activation checklist.
 
