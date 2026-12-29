@@ -151,23 +151,14 @@ async fn trigger(
     (status, Json(trigger_payload(result)))
 }
 
-async fn status(
-    State(state): State<DreamBinding>,
-    Path(raw_id): Path<String>,
-    request: Request,
-) -> Response {
+async fn status(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -> Response {
     let (service, id) = match bound_run(&state, &raw_id) {
         Ok(bound) => bound,
         Err(reply) => return reply.into_response(),
     };
-    let confined = matches!(
-        request.extensions().get::<Admission>(),
-        Some(Admission::Admitted(Caller::BrowserConfined(_)))
-    );
     match service.status(id).await {
         Ok(Some(run)) => (StatusCode::OK, Json(status_payload(run))).into_response(),
         Ok(None) => missing_run(id).into_response(),
-        Err(_) if confined => missing_run(id).into_response(),
         Err(_) => detail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not read memory dream run",
