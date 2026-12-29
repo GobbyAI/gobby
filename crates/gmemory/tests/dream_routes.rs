@@ -764,22 +764,32 @@ async fn dream_confined_browser_can_read_status_but_cannot_trigger_or_revert() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["run"]["id"], json!(COMPLETED));
-    for id in [foreign, global, aggregate, UNKNOWN] {
-        let path = format!("{ROOT}/{id}?project_id={PROJECT}");
-        let (status, body) =
-            request_as(&router, Method::GET, &path, Value::Null, browser.clone()).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(
-            body,
-            json!({"detail": format!("Dream run not found: {id}")})
-        );
+    for id in [COMPLETED, foreign, global, aggregate] {
+        let path = format!("{ROOT}/{id}");
+        let operator = request(&router, Method::GET, &path, Value::Null).await;
+        assert_eq!(operator.0, StatusCode::OK);
+        assert_eq!(operator.1["run"]["id"], json!(id));
     }
     for id in [COMPLETED, foreign, global, aggregate] {
+        let path = format!("{ROOT}/{id}");
         let (status, body) =
-            request(&router, Method::GET, &format!("{ROOT}/{id}"), Value::Null).await;
+            request_as(&router, Method::GET, &path, Value::Null, browser.clone()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["run"]["id"], json!(id));
     }
+    let (status, body) = request_as(
+        &router,
+        Method::GET,
+        &format!("{ROOT}/{UNKNOWN}"),
+        Value::Null,
+        browser.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        json!({"detail": format!("Dream run not found: {UNKNOWN}")})
+    );
     let (status, _) = request_as(&router, Method::POST, ROOT, json!({}), browser.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = request_as(

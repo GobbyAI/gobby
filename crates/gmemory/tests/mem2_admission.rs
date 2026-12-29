@@ -493,7 +493,7 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn graph_without_selector_defaults_to_the_browser_project() {
+    async fn graph_without_selector_reads_all_projects_for_the_browser() {
         let fixture = fixture().await;
         let operator = get(
             &fixture.router,
@@ -507,15 +507,14 @@ mod managed_browser_reads_as_python {
             "the operator still reads every project: {}",
             operator.1
         );
-        let scoped = as_operator(&fixture.router, &format!("{GRAPH}?project_id={PROJECT}")).await;
         assert_eq!(
             get(&fixture.router, GRAPH, confined_browser()).await,
-            (StatusCode::OK, scoped),
+            operator,
         );
     }
 
     #[tokio::test]
-    async fn counts_without_selector_defaults_to_the_browser_project() {
+    async fn counts_without_selector_include_all_projects_for_the_browser() {
         let fixture = fixture().await;
         let (status, counts) = get(
             &fixture.router,
@@ -529,10 +528,9 @@ mod managed_browser_reads_as_python {
             counts["relationships"], 7,
             "every edge is counted: {counts}"
         );
-        let scoped = as_operator(&fixture.router, &format!("{COUNTS}?project_id={PROJECT}")).await;
         assert_eq!(
             get(&fixture.router, COUNTS, confined_browser()).await,
-            (StatusCode::OK, scoped),
+            (StatusCode::OK, counts),
         );
     }
 
@@ -751,7 +749,7 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn status_confines_jobs_to_the_browser_project() {
+    async fn status_without_project_selector_reads_all_jobs_for_the_browser() {
         assert_relayed(REBUILD_STATUS);
         let fixture = fixture().await;
         seed_rebuild_prompts(&fixture.context).await;
@@ -800,8 +798,6 @@ mod managed_browser_reads_as_python {
                 state,
                 operator,
                 browser,
-                own_project,
-                explicit,
             } = read;
             match state {
                 Some(state) => {
@@ -811,17 +807,7 @@ mod managed_browser_reads_as_python {
                 }
                 None => assert_eq!(operator.0, StatusCode::NOT_FOUND, "{label}: {}", operator.1),
             }
-            let expected = if state.is_none() || own_project {
-                operator
-            } else if explicit {
-                (
-                    StatusCode::NOT_FOUND,
-                    json!({"detail": format!("Rebuild job not found: {id}")}),
-                )
-            } else {
-                idle.clone()
-            };
-            assert_eq!(browser, expected, "confined browser: {label}");
+            assert_eq!(browser, operator, "confined browser: {label}");
         }
     }
 
@@ -833,8 +819,6 @@ mod managed_browser_reads_as_python {
         state: Option<&'static str>,
         operator: (StatusCode, Value),
         browser: (StatusCode, Value),
-        own_project: bool,
-        explicit: bool,
     }
 
     async fn status_read(
@@ -850,8 +834,6 @@ mod managed_browser_reads_as_python {
             state,
             operator: get(router, path, Admission::Admitted(Caller::BreakGlass)).await,
             browser: get(router, path, confined_browser()).await,
-            own_project: selector == Some(PROJECT),
-            explicit: path != REBUILD_STATUS,
         }
     }
 
