@@ -469,6 +469,9 @@ fn retain_declared(
 /// (tool_execution.py:556-560). The caller has already refused a remote delivery, and a verified
 /// agent that is not the row's.
 ///
+/// `expected_run` is the run, or its absence, that the caller was decided for. A native call
+/// whose stored row no longer names it is refused; `None` asks nothing.
+///
 /// A memory write the table serves Native is classified here by `installed`, as the bound
 /// session, on its final arguments and by `deadline`, and its handler gets that classification.
 /// An inline hook pass may also carry the verified owner for the authenticated compatibility leg.
@@ -478,9 +481,10 @@ pub(crate) async fn call_for_hook_session(
     session: &SessionBinding,
     (server, tool): (&str, &str),
     mut args: Map<String, Value>,
-    (installed, deadline, proxy): (
+    (installed, deadline, expected_run, proxy): (
         &InstalledScope,
         tokio::time::Instant,
+        Option<Option<Uuid>>,
         Option<HookProxyCall<'_>>,
     ),
 ) -> Result<Value, InProcessDispatchError> {
@@ -510,6 +514,14 @@ pub(crate) async fn call_for_hook_session(
     let authority = EffectAuthority::hook_session(db, session)
         .await
         .ok_or(InProcessDispatchError::SeamUnavailable)?;
+    if let Some(run) = expected_run
+        && authority.claimed_run() != run.map(|run| run.to_string()).as_deref()
+    {
+        return Err(InProcessDispatchError::Refused {
+            status: 403,
+            code: HOOK_NO_CALLER,
+        });
+    }
     let (session_id, project_id) = (
         session.session_id.to_string(),
         session.project_id.to_string(),

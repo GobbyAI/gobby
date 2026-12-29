@@ -233,7 +233,14 @@ impl RuleDriver for DoorRuleDriver<'_> {
                     deadline,
                 };
                 let evaluated = match evaluated {
-                    Ok(outcome) => queue.run(event, outcome).await,
+                    Ok(outcome) => {
+                        INLINE_CALLER
+                            .scope(
+                                InlineCaller::of_queue(self.agent),
+                                queue.run(event, outcome),
+                            )
+                            .await
+                    }
                     Err(error) => Err(error),
                 };
                 match evaluated {

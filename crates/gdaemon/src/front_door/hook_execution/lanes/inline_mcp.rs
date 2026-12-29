@@ -22,6 +22,7 @@ use gobby_workflows::engine::observers::{HubObserverReads, ObserverRead};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::shown_items::{RECORD_VARIABLES, ShownItems};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use crate::mcp::authority::{AuthorityClass, EffectAuthority};
 use crate::mcp::dispatch::InstalledScope;
@@ -59,13 +60,20 @@ pub(in crate::front_door) enum InlineCaller {
     /// The API key or browser user whose gateway call the pass decides. Its calls run under that
     /// authority for the decided session, and never as the session.
     Operator(EffectAuthority),
+    /// The session the pass is bound to, on native tools only, while its row still names exactly
+    /// this run, or none.
+    BoundRun(Option<Uuid>),
     /// The session the pass is bound to, on native tools only.
     Bound,
 }
 
 impl InlineCaller {
-    /// The caller of a gateway pass, from the authority its call was verified with.
-    pub(in crate::front_door) fn of_gateway(authority: Option<&EffectAuthority>) -> Self {
+    /// The caller of a gateway pass, from the authority its call was verified with and the `run`
+    /// of the row the pass was decided for.
+    pub(in crate::front_door) fn of_gateway(
+        authority: Option<&EffectAuthority>,
+        run: Option<Uuid>,
+    ) -> Self {
         authority
             .filter(|authority| {
                 matches!(
@@ -73,8 +81,31 @@ impl InlineCaller {
                     AuthorityClass::ApiKey | AuthorityClass::Browser
                 )
             })
-            .map_or(Self::Bound, |authority| Self::Operator(authority.clone()))
+            .map_or(Self::BoundRun(run), |authority| {
+                Self::Operator(authority.clone())
+            })
     }
+
+    /// The caller of the calls an admitted hook queues, held to the run its claims name, if any.
+    pub(in crate::front_door) fn of_queue(agent: Option<&AgentClaims>) -> Self {
+        claimed_run(agent).map_or(Self::Bound, Self::BoundRun)
+    }
+
+    /// The run the bound row must still name when a call runs. `None` asks nothing of it.
+    fn expected_run(&self) -> Option<Option<Uuid>> {
+        match self {
+            Self::Hook(agent) => claimed_run(agent.as_ref()),
+            Self::BoundRun(run) => Some(*run),
+            Self::Operator(_) | Self::Bound => None,
+        }
+    }
+}
+
+/// The run verified claims name, if they name one. The pass has already matched it to the row,
+/// so it parses.
+fn claimed_run(agent: Option<&AgentClaims>) -> Option<Option<Uuid>> {
+    let run = agent?.agent_run_id.as_deref()?;
+    Some(Uuid::parse_str(run).ok())
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +184,9 @@ impl BoundCalls {
             .unwrap_or(InlineCaller::Bound);
         let session = match &inline_caller {
             InlineCaller::Operator(_) => decided_session(delivery),
-            InlineCaller::Hook(_) | InlineCaller::Bound => caller(delivery),
+            InlineCaller::Hook(_) | InlineCaller::BoundRun(_) | InlineCaller::Bound => {
+                caller(delivery)
+            }
         };
         Self {
             pool,
@@ -205,7 +238,7 @@ impl BoundCalls {
                     timeout,
                     credential_ttl: limits.credential_ttl,
                 }),
-                InlineCaller::Bound => None,
+                InlineCaller::BoundRun(_) | InlineCaller::Bound => None,
             };
             call_for_hook_session(
                 &self.pool,
@@ -216,6 +249,7 @@ impl BoundCalls {
                 (
                     &self.scope,
                     tokio::time::Instant::now() + scope_budget(timeout),
+                    self.caller.expected_run(),
                     proxy,
                 ),
             )

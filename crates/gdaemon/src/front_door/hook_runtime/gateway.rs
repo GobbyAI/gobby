@@ -295,7 +295,10 @@ impl GatewayPolicy {
         // The scope is this pass alone: it ends with the evaluation, however that ends.
         let evaluated = INLINE_CALLER
             .scope(
-                InlineCaller::of_gateway(ctx.effect_authority.as_ref()),
+                InlineCaller::of_gateway(
+                    ctx.effect_authority.as_ref(),
+                    row.as_ref().and_then(|row| row.agent_run_id),
+                ),
                 self.driver.evaluate(DriverInput {
                     event: &mut event,
                     supports_model_context: false,
