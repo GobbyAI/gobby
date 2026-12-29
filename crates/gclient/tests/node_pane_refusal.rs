@@ -4,7 +4,6 @@ use std::process::Output;
 use tokio::process::Command;
 
 const REMOTE: &str = "datastore_mode: remote\nhub_daemon_url: https://hub.invalid\n";
-const LOCAL: &str = "datastore_mode: local\n";
 const REFUSAL: &str = "workspace and pane verbs do not run on a node yet; they would act on the hub host's panes. Gobby task #20202 (remote terminal attach) brings them to nodes.";
 
 fn client(program: &Path, home: &Path) -> Command {
@@ -64,9 +63,11 @@ async fn pane_verbs_run_on_hub_and_without_bootstrap() {
         &[(&["terminal-a"], "first")],
     );
     let (tab, _) = &seeded[0];
-    for bootstrap in [Some(LOCAL), None] {
+    for has_bootstrap in [true, false] {
         let home = tempfile::tempdir().expect("temporary home");
-        if let Some(bootstrap) = bootstrap {
+        if has_bootstrap {
+            let files_home = serde_json::to_string(home.path()).expect("encode files home");
+            let bootstrap = format!("datastore_mode: local\nfiles_home: {files_home}\n");
             std::fs::write(home.path().join("bootstrap.yaml"), bootstrap).expect("local bootstrap");
         }
         std::fs::write(home.path().join("token"), "fixture-token").expect("fake token");
