@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
@@ -9,7 +9,9 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::*;
-use crate::hub_launch::native::{NativeRuntime, Surroundings, launch_natively};
+use crate::hub_launch::native::{
+    NativeLaunches, NativeRuntime, Surroundings, launch_natively, route_launch,
+};
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
 use crate::node_commands::{CONTRACT_VERSION, CommandFrame, ReplyFrame, SpawnCommand};
 use crate::nodes::registry::CommandReceiver;
@@ -428,5 +430,134 @@ async fn a_native_launch_out_of_scope_or_time_never_starts() {
         let (outcome, launched) = native_receipt(live.clone(), machine, deadline).await;
         assert_eq!(outcome, LaunchOutcome::NotDispatched);
         assert!(launched.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_selected_native_host_launches_instead_of_the_worker() {
+    let frame = spawn_frame();
+    let worker = rig([Answer::Lost]);
+    let host = Arc::new(ScriptedHost {
+        outcome: SpawnOutcome::Refused("spawn_failed".into()),
+        launched: Mutex::default(),
+    });
+    let native = NativeLaunches::default();
+    native.bind(Some(host.clone()));
+    let hub = HUB.to_string();
+    let argv = ["/fixture/sandbox".to_owned()];
+    let env = BTreeMap::new();
+
+    let receipt = route_launch(
+        Some((
+            &native,
+            Surroundings {
+                ambient: &BTreeMap::new(),
+                theme_from: Some(spawner_pane()),
+            },
+        )),
+        Some(&worker.ops),
+        &Registry::default(),
+        HUB,
+        AdmittedLaunch {
+            identity: identity(HUB, &frame),
+            route: LaunchRoute::Hub(local_request(&frame.payload, &hub, &argv, &env)),
+        },
+        Instant::now() + WINDOW,
+    )
+    .await;
+
+    let LaunchOutcome::HubReply(reply) = receipt.outcome else {
+        panic!("expected a hub reply, got {:?}", receipt.outcome);
+    };
+    assert_eq!(reply.error.as_deref(), Some("spawn_failed"));
+    let launched = host.launched.lock().unwrap();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].theme_from, Some(spawner_pane()));
+    assert!(worker.worker.frames().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_selected_but_unbound_native_host_never_falls_back_to_the_worker() {
+    let frame = spawn_frame();
+    let worker = rig([Answer::Lost]);
+    let hub = HUB.to_string();
+    let argv = ["/fixture/sandbox".to_owned()];
+    let env = BTreeMap::new();
+
+    let receipt = route_launch(
+        Some((
+            &NativeLaunches::default(),
+            Surroundings {
+                ambient: &BTreeMap::new(),
+                theme_from: None,
+            },
+        )),
+        Some(&worker.ops),
+        &Registry::default(),
+        HUB,
+        AdmittedLaunch {
+            identity: identity(HUB, &frame),
+            route: LaunchRoute::Hub(local_request(&frame.payload, &hub, &argv, &env)),
+        },
+        Instant::now() + WINDOW,
+    )
+    .await;
+
+    assert_eq!(
+        receipt,
+        LaunchReceipt {
+            identity: identity(HUB, &frame),
+            outcome: LaunchOutcome::NotDispatched,
+        }
+    );
+    assert!(worker.worker.frames().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_selected_native_host_leaves_other_machines_to_their_node() {
+    for bound in [true, false] {
+        let frame = spawn_frame();
+        let nodes = Registry::default();
+        let mut node = connect(&nodes, NODE);
+        let worker = rig([]);
+        let host = Arc::new(ScriptedHost {
+            outcome: SpawnOutcome::Refused("spawn_failed".into()),
+            launched: Mutex::default(),
+        });
+        let native = NativeLaunches::default();
+        if bound {
+            native.bind(Some(host.clone()));
+        }
+        let ambient = BTreeMap::new();
+
+        let (receipt, command) = tokio::join!(
+            route_launch(
+                Some((
+                    &native,
+                    Surroundings {
+                        ambient: &ambient,
+                        theme_from: None,
+                    },
+                )),
+                Some(&worker.ops),
+                &nodes,
+                HUB,
+                AdmittedLaunch {
+                    identity: identity(NODE, &frame),
+                    route: LaunchRoute::Node(Box::new(frame.payload.clone())),
+                },
+                Instant::now() + WINDOW,
+            ),
+            async {
+                let command = timeout(WINDOW, node.recv()).await.ok().flatten();
+                node.resolve(serde_json::from_value::<ReplyFrame>(accepted_reply()).unwrap());
+                command
+            }
+        );
+
+        assert_eq!(command, Some(CommandFrame::Spawn(Box::new(frame.clone()))));
+        assert_eq!(receipt.outcome, LaunchOutcome::NodeAccepted);
+        assert!(host.launched.lock().unwrap().is_empty());
+        assert!(worker.worker.frames().is_empty());
     }
 }
