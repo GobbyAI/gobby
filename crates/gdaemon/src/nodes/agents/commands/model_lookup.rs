@@ -35,7 +35,7 @@ struct ThisMachine;
 
 impl AiHost for ThisMachine {
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
-        Box::pin(async move { exchange(request).await.map_err(failure) })
+        Box::pin(exchange(request))
     }
 
     fn run(&self, _: &[&str], _: Duration) -> BoxFut<'_, Result<CommandOutput, CommandError>> {
@@ -62,7 +62,7 @@ fn failure(error: reqwest::Error) -> TransportError {
     }
 }
 
-async fn exchange(request: HostRequest) -> Result<HostResponse, reqwest::Error> {
+async fn exchange(request: HostRequest) -> Result<HostResponse, TransportError> {
     // Port 0 stands for the address's own port.
     let loopback = [
         SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -74,20 +74,21 @@ async fn exchange(request: HostRequest) -> Result<HostResponse, reqwest::Error> 
         .resolve_to_addrs("localhost", &loopback)
         .connect_timeout(request.timeouts.connect)
         .read_timeout(request.timeouts.read)
-        .build()?;
+        .build()
+        .map_err(failure)?;
     let mut response = client
         .request(request.method, request.url)
         .headers(request.headers)
         .body(request.body)
         .send()
-        .await?;
+        .await
+        .map_err(failure)?;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        body.extend_from_slice(&chunk);
-        if body.len() > BODY_LIMIT {
-            // A cut body is no valid list, so it is refused as one.
-            break;
+    while let Some(chunk) = response.chunk().await.map_err(failure)? {
+        if body.len() + chunk.len() > BODY_LIMIT {
+            return Err(TransportError::Other("the answer is too long".into()));
         }
+        body.extend_from_slice(&chunk);
     }
     Ok(HostResponse {
         status: response.status(),

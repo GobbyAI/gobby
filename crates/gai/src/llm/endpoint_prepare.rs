@@ -53,6 +53,24 @@ pub const NOT_SERVED: &str = "The generation endpoint does not serve the request
 pub const BUSY: &str = "Cannot swap the local model while local agents are still active";
 pub const CODEX_PROTOCOL: &str = "Codex cannot use this generation endpoint's protocol";
 
+/// The reason of another machine's failed lookup. A text that `loaded_model` does not give is
+/// replaced.
+pub fn lookup_reason(text: &str) -> &'static str {
+    [
+        NOTHING_LOADED,
+        NOT_ONE_SERVED,
+        GENERIC_AUTO,
+        MODEL_NAME,
+        CREDENTIAL,
+        UNREACHABLE,
+        REJECTED,
+        CATALOGUE,
+    ]
+    .into_iter()
+    .find(|known| *known == text)
+    .unwrap_or("model: auto was not answered")
+}
+
 /// Tells one configuration of an endpoint from another in this process. It covers the name, the
 /// base URL, the protocols and the key's binding, and is never written anywhere.
 #[derive(Clone, PartialEq, Eq)]

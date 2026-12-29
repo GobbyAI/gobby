@@ -1,5 +1,6 @@
 //! Dormant routing for a launch attempt admitted by its durable owner.
 
+use gobby_ai::llm::endpoint_prepare::lookup_reason;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
@@ -162,7 +163,8 @@ async fn launch_on_node(
             let message = &reply.error.message;
             match reply.error.code.as_str() {
                 "model_unavailable" if looked_up => {
-                    LaunchOutcome::NodeRefused(format!("The agent's machine: {message}"))
+                    let reason = lookup_reason(message);
+                    LaunchOutcome::NodeRefused(format!("The agent's machine: {reason}"))
                 }
                 // An older node names the field that it does not know.
                 "invalid_payload" if looked_up && message.contains("model_lookup") => {
