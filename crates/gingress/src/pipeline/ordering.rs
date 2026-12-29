@@ -871,6 +871,7 @@ fn receipt_request<'a>(
             event.event_type,
             HookEventType::BeforeTool | HookEventType::PermissionRequest
         ),
+        finished_start: None,
     }
 }
 

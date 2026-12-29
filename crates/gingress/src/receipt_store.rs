@@ -12,7 +12,7 @@ use gobby_core::{
     postgres_pool::{Pool, Transaction},
     route_family::BoxFut,
 };
-use gobby_sessions::hook_rows::HookMutationScope;
+use gobby_sessions::hook_rows::{HookMutationScope, start_mark::clear_start};
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use serde_json::Value;
 use uuid::Uuid;
@@ -221,6 +221,10 @@ impl HubReceiptPreparation {
         let at = timestamp(now);
         self.pool
             .transaction(None, async |txn: &Transaction<'_>| -> anyhow::Result<_> {
+                // Its variable lock comes ahead of the session row and the receipts.
+                if let Some(until) = request.finished_start {
+                    clear_start(txn, Uuid::parse_str(session_id)?, until).await?;
+                }
                 if let Some(identity) = authority
                     && !identity.lock(txn).await?
                 {

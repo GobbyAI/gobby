@@ -346,7 +346,8 @@ impl HookExecution {
         let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let rows = HookRows::new(&pool, &sink, None, hub)
-            .with_ghost_wait(&self.context.config_epoch().active_values);
+            .with_ghost_wait(&self.context.config_epoch().active_values)
+            .starting_until((mode == SweepMode::Live && !replayed).then_some(deadline));
         let live = mode == SweepMode::Live && !replayed && scope == EpochScope::Local;
         if live {
             self.note_codex_hook(&rows, hub, &envelope).await;
@@ -761,7 +762,14 @@ impl HookExecution {
                 &staged_effects,
                 tool_decision,
                 skipped_begin,
+                rows.finished_start(),
             );
+            if request.is_none()
+                && let Some(session) = receipt_owner
+                && let Err(error) = rows.clear_finished_start(session).await
+            {
+                tracing::warn!(target: "gobby.hooks", ?error, "finished start keeps its mark");
+            }
             let port = store.as_ref().map_or(
                 &UnboundReceiptPreparation as &dyn ReceiptPreparation,
                 |store| store.0.as_ref(),
@@ -785,6 +793,7 @@ impl HookExecution {
                     false,
                 ),
             };
+            rows.settle_start();
             // The store counted the charge even when the receipt is dropped below.
             let count = receipt
                 .as_ref()

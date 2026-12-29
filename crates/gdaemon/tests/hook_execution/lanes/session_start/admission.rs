@@ -205,7 +205,7 @@ fn spawned(hub: &Hub, id: &str, provider: &str) -> Result<()> {
 }
 
 /// A `SessionStart` in `mode` from `cli`, with `extra` laid over the payload.
-fn start(hub: &Hub, cli: Cli, mode: &str, extra: Value) -> Delivery {
+pub(super) fn start(hub: &Hub, cli: Cli, mode: &str, extra: Value) -> Delivery {
     let mut input = json!({
         "session_id": EXTERNAL,
         "cwd": hub.project_dir,

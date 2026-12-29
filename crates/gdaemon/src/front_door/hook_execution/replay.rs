@@ -566,6 +566,7 @@ async fn mailbox_caller_scope_refused_keeps_the_binding_changed_answer() {
                 agy_turn_budget: None,
                 staged_effects: &effects,
                 skip_empty_receipt: false,
+                finished_start: None,
             },
             (
                 id,
