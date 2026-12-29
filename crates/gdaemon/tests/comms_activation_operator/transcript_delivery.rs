@@ -163,14 +163,12 @@ async fn later_block_waits_after_a_refused_send() -> Result<()> {
     Ok(())
 }
 
-/// A session that moved to another project keeps only the private chat it was stored for: its
-/// link to a group ends, and nothing it queued goes there.
+/// The project is checked when a session is attached. One that later moves to another project
+/// keeps its private chat and its group, as in Python.
 #[tokio::test]
-async fn a_moved_session_reaches_its_stored_chat_and_no_group() -> Result<()> {
-    for (conversation, delivered) in [
-        ("group:-1004200".to_owned(), false),
-        (format!("dm:{CHAT}"), true),
-    ] {
+async fn a_moved_session_still_reaches_its_chat_and_its_group() -> Result<()> {
+    for (kind, chat) in [("group", "-1004200"), ("dm", CHAT)] {
+        let conversation = format!("{kind}:{chat}");
         let (rig, telegram, session) = rig_with_channel(false).await?;
         let channel = store::channel_by_name(&rig.pool, "native-transcript")
             .await?
@@ -211,10 +209,8 @@ async fn a_moved_session_reaches_its_stored_chat_and_no_group() -> Result<()> {
             .await;
         assert_eq!(mirrored, Ok(()), "{conversation}");
         let calls = telegram.calls("sendMessage");
-        assert_eq!(calls.len(), usize::from(delivered), "{conversation}");
-        if delivered {
-            assert_eq!(calls[0]["chat_id"], CHAT);
-        }
+        assert_eq!(calls.len(), 1, "{conversation}");
+        assert_eq!(calls[0]["chat_id"], chat, "{conversation}");
         // The queued rows name no route, so neither conversation may send them.
         for (id, _) in queued {
             let row = store::get_message(&rig.pool, id)
