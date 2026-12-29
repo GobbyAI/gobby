@@ -21,7 +21,7 @@ struct References {
 }
 
 impl References {
-    fn collect(paths: Vec<String>) -> Self {
+    fn collect(paths: Vec<String>, storage: &Path, canonical_root: &Path) -> Self {
         let mut references = Self {
             paths: HashSet::new(),
             fallback_names: HashSet::new(),
@@ -29,6 +29,10 @@ impl References {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         for raw in paths {
             let path = Path::new(&raw);
+            // Preserve the locator that the writer recorded even if the configured path moves.
+            if let Ok(relative) = path.strip_prefix(storage) {
+                references.paths.insert(canonical_root.join(relative));
+            }
             let normalized = super::expand_user(&raw, home.as_deref())
                 .and_then(|path| std::fs::canonicalize(path).ok());
             match normalized {
@@ -54,8 +58,11 @@ impl References {
     }
 }
 
-struct Sweep {
+struct Sweep<'a> {
     references: References,
+    storage: &'a Path,
+    canonical_root: &'a Path,
+    root_stat: Stat,
     owner: u32,
     cutoff_nanos: i128,
     remaining: usize,
@@ -82,24 +89,30 @@ pub fn sweep_orphan_files(
     else {
         return Ok(0);
     };
-    let root_path = std::fs::canonicalize(storage)?;
+    let canonical_root = std::fs::canonicalize(storage)?;
+    let root_stat = fs::fstat(&root)?;
     let named_root = fs::statat(&home, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if !same_entry(&fs::fstat(&root)?, &named_root) {
+    if !same_entry(&root_stat, &named_root) || !path_names_directory(&canonical_root, &root_stat) {
         return Ok(0);
     }
     let mut sweep = Sweep {
-        references: References::collect(paths),
+        references: References::collect(paths, storage, &canonical_root),
+        storage,
+        canonical_root: &canonical_root,
+        root_stat,
         owner,
         cutoff_nanos: i128::from(cutoff.timestamp()) * NANOS_PER_SECOND
             + i128::from(cutoff.timestamp_subsec_nanos()),
         remaining: limit,
         files: 0,
     };
-    sweep.directory(&root, &root_path, true)?;
+    if sweep.root_still_named() {
+        sweep.directory(&root, &canonical_root, true)?;
+    }
     Ok(sweep.files)
 }
 
-impl Sweep {
+impl Sweep<'_> {
     fn directory(&mut self, dir: &File, path: &Path, is_root: bool) -> io::Result<()> {
         for entry in Dir::read_from(dir)? {
             if self.remaining == 0 {
@@ -118,6 +131,12 @@ impl Sweep {
             match FileType::from_raw_mode(stat.st_mode) {
                 FileType::RegularFile if self.is_old(&stat) => {
                     if !self.references.contains(&absolute)
+                        && self.root_still_named()
+                        && entry_stat(dir, name)?.is_some_and(|current| {
+                            FileType::from_raw_mode(current.st_mode) == FileType::RegularFile
+                                && same_entry(&stat, &current)
+                                && self.is_old(&current)
+                        })
                         && unlink_if_present(dir, name, AtFlags::empty())?
                     {
                         self.remaining -= 1;
@@ -150,6 +169,7 @@ impl Sweep {
             && entry_stat(parent, name)?
                 .is_some_and(|current| same_entry(&opened, &current) && self.is_old(&current))
             && !self.references.contains(path)
+            && self.root_still_named()
             && unlink_if_present(parent, name, AtFlags::REMOVEDIR)?
         {
             self.remaining -= 1;
@@ -160,6 +180,11 @@ impl Sweep {
     fn is_old(&self, stat: &Stat) -> bool {
         i128::from(stat.st_mtime) * NANOS_PER_SECOND + i128::from(stat.st_mtime_nsec)
             < self.cutoff_nanos
+    }
+
+    fn root_still_named(&self) -> bool {
+        path_names_directory(self.storage, &self.root_stat)
+            && path_names_directory(self.canonical_root, &self.root_stat)
     }
 }
 
@@ -184,6 +209,12 @@ fn entry_stat(dir: &File, name: &CStr) -> io::Result<Option<Stat>> {
 
 fn same_entry(left: &Stat, right: &Stat) -> bool {
     left.st_dev == right.st_dev && left.st_ino == right.st_ino
+}
+
+fn path_names_directory(path: &Path, root: &Stat) -> bool {
+    fs::statat(fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|named| {
+        FileType::from_raw_mode(named.st_mode) == FileType::Directory && same_entry(root, &named)
+    })
 }
 
 fn unlink_if_present(dir: &File, name: &CStr, flags: AtFlags) -> io::Result<bool> {
