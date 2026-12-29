@@ -166,8 +166,12 @@ async fn a_settled_placement_is_released_once_it_can_be_read_again() -> Result<(
             &[&ATTEMPT.pane_id],
         )
         .await?;
+    // Only the login role owns the tables of the run database.
     database
-        .batch_execute("ALTER TABLE workspaces RENAME TO unreadable_workspaces")
+        .batch_execute(
+            "RESET ROLE; ALTER TABLE workspaces RENAME TO unreadable_workspaces; \
+             SET ROLE gobby_daemon_runtime",
+        )
         .await?;
 
     drop(hold);
@@ -181,7 +185,10 @@ async fn a_settled_placement_is_released_once_it_can_be_read_again() -> Result<(
     );
 
     database
-        .batch_execute("ALTER TABLE unreadable_workspaces RENAME TO workspaces")
+        .batch_execute(
+            "RESET ROLE; ALTER TABLE unreadable_workspaces RENAME TO workspaces; \
+             SET ROLE gobby_daemon_runtime",
+        )
         .await?;
     let released = tokio::time::timeout(Duration::from_secs(15), async {
         while in_flight() != Ok(Vec::new()) {
