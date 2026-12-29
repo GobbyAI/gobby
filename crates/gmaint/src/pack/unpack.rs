@@ -3,6 +3,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{FileExt, PermissionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use flate2::read::MultiGzDecoder;
@@ -112,6 +113,16 @@ impl UnpackPlan {
             .await
             .map_err(ArchiveError::Postgres)?;
         Ok(true)
+    }
+
+    /// Publishes the archived bootstrap while the caller owns the maintenance claim.
+    pub async fn restore_bootstrap(
+        &self,
+        _claim: &HomeClaim,
+        _lock_timeout: Duration,
+        _cancel: &CancelSignal,
+    ) -> Result<bool, ArchiveError> {
+        Err(ArchiveError::FailedStage)
     }
 
     /// Applies the validated local files while the caller still owns the claim.
