@@ -3953,6 +3953,7 @@ dependencies = [
  "bincode",
  "bytes",
  "crossterm",
+ "gobby-core",
  "gobby-test-support",
  "interprocess",
  "libc",
