@@ -574,6 +574,9 @@ fn kill_in_flight_stays_listed() {
     wait_until_host(&_dir, "TERM-ignoring sleep leader", || {
         process_name(pgid).as_deref() == Some("sleep")
     });
+    send_json(&mut stream, &json!({"method": "list"}));
+    let epoch = recv_json(&mut stream)["epoch"].clone();
+    assert!(epoch.is_string());
     let grace = Duration::from_millis(600);
     send_json(
         &mut stream,
@@ -621,6 +624,32 @@ fn kill_in_flight_stays_listed() {
     );
     assert!(listings > 0, "no listing landed inside the grace window");
     assert_no_terminals(&mut stream);
+
+    let (next_terminal, next_spawn, next_slot, _) = prepare_terminal(
+        &mut stream,
+        &mut host,
+        3,
+        "kill-listed-successor",
+        &["/bin/sleep", "30"],
+        BTreeMap::new(),
+    );
+    let committed = commit_terminal(&mut stream, &next_terminal, &next_spawn, 1_000);
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_ne!(next_slot, host_terminal_id);
+
+    send_json(
+        &mut stream,
+        &json!({"method": "kill", "operation_seq": 4, "host_terminal_id": host_terminal_id}),
+    );
+    let stale = recv_json(&mut stream);
+    assert_eq!(stale["ok"], true, "{stale}");
+    assert_eq!(stale["killed"], false, "{stale}");
+    send_json(&mut stream, &json!({"method": "list"}));
+    let inventory = recv_json(&mut stream);
+    assert_eq!(inventory["epoch"], epoch);
+    let slots = inventory["terminals"].as_array().expect("terminal rows");
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0]["host_terminal_id"], next_slot);
 }
 
 #[test]

@@ -30,6 +30,7 @@ use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::{RunHost, RunHostControl, RunTerminals};
@@ -168,6 +169,8 @@ enum Kill {
     Proven,
     /// `killed: true`, the slot leaves, and the group lives on.
     AckOnly,
+    /// An accepted stop is still draining on the host.
+    KeepListed,
 }
 
 struct FakeHost {
@@ -185,7 +188,8 @@ struct FakeHost {
     /// The pid the host's supervisor proved.
     pid: Option<u32>,
     opens: AtomicUsize,
-    kills: AtomicUsize,
+    kill_requests: Mutex<Vec<Value>>,
+    kill_seen: Notify,
 }
 
 impl FakeHost {
@@ -201,7 +205,8 @@ impl FakeHost {
             group: None,
             pid: Some(HOST_PID),
             opens: AtomicUsize::new(0),
-            kills: AtomicUsize::new(0),
+            kill_requests: Mutex::new(Vec::new()),
+            kill_seen: Notify::new(),
         }
     }
 
@@ -217,7 +222,7 @@ impl FakeHost {
     }
 
     fn kills(&self) -> usize {
-        self.kills.load(Ordering::SeqCst)
+        self.kill_requests.lock().expect("kill requests").len()
     }
 
     fn snapshots_asked(&self) -> Vec<Value> {
@@ -257,13 +262,19 @@ impl FakeHost {
                     }
                 }
                 Some("kill") => {
-                    self.kills.fetch_add(1, Ordering::SeqCst);
-                    self.slots.lock().expect("slots").clear();
+                    self.kill_requests
+                        .lock()
+                        .expect("kill requests")
+                        .push(request.clone());
+                    if self.kill != Kill::KeepListed {
+                        self.slots.lock().expect("slots").clear();
+                    }
                     if self.kill == Kill::Proven
                         && let Some(group) = &self.group
                     {
                         group.alive.store(false, Ordering::SeqCst);
                     }
+                    self.kill_seen.notify_one();
                     json!({"ok": true, "killed": true})
                 }
                 other => panic!("the run host serves no {other:?}"),
@@ -339,6 +350,7 @@ struct FakeGroups {
     dies_on_term: bool,
     dies_after: Duration,
     term_at: Mutex<Option<Instant>>,
+    term_seen: Notify,
     sent: Mutex<Vec<(u32, Signal)>>,
 }
 
@@ -350,6 +362,7 @@ impl FakeGroups {
             dies_on_term: true,
             dies_after: Duration::ZERO,
             term_at: Mutex::new(None),
+            term_seen: Notify::new(),
             sent: Mutex::new(Vec::new()),
         }
     }
@@ -406,6 +419,7 @@ impl GroupSystem for FakeGroups {
                     .lock()
                     .expect("term")
                     .get_or_insert_with(Instant::now);
+                self.term_seen.notify_one();
             }
             Signal::Kill => self.alive.store(false, Ordering::SeqCst),
         }
@@ -992,6 +1006,110 @@ async fn concurrent_stops_for_one_attempt_dispatch_once() -> Result<()> {
         Ok(Held::Attempt(StopOutcome::Confirmed))
     );
     assert_eq!(groups.signals(), vec![(PGID_U32, Signal::Term)]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_stop_repeated_after_daemon_restart_stays_bound_to_its_slot() -> Result<()> {
+    let hub = hub().await?;
+    let bound = live_row(&hub.pool, fixture_process()).await?;
+    let groups = Arc::new(FakeGroups::lives_through_term(Some(TABLE_BORN)));
+    let host = Arc::new(FakeHost {
+        kill: Kill::KeepListed,
+        ..FakeHost::new()
+    });
+    let old = port(&hub.pool, &host, faked(&groups));
+    let mut first = Box::pin(old.stop(Some(&bound), DEADLINE));
+    tokio::select! {
+        outcome = &mut first => panic!("stop settled before the host drained: {outcome:?}"),
+        () = host.kill_seen.notified() => {}
+    }
+    let new = port(&hub.pool, &host, faked(&groups));
+    drop(first);
+    drop(old);
+
+    assert_eq!(
+        new.stop(Some(&bound), SHORT).await,
+        Ok(Held::Attempt(StopOutcome::Uncertain))
+    );
+    groups.alive.store(false, Ordering::SeqCst);
+    assert_eq!(
+        new.stop(Some(&bound), SHORT).await,
+        Ok(Held::Attempt(StopOutcome::Uncertain)),
+        "a dead group does not settle a still-listed slot"
+    );
+    host.slots.lock().expect("slots").clear();
+    assert_eq!(
+        new.stop(Some(&bound), DEADLINE).await,
+        Ok(Held::Attempt(StopOutcome::Confirmed))
+    );
+    {
+        let requests = host.kill_requests.lock().expect("kill requests");
+        assert_eq!(requests.len(), 3);
+        for request in requests.iter() {
+            assert_eq!(request["host_terminal_id"], SLOT);
+        }
+    }
+
+    hub.pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1
+             WHERE id = $1::text::uuid",
+            &[&TERMINAL.to_string()],
+        )
+        .await?;
+    assert_eq!(
+        incarnation(&hub.pool).await?.attempt_generation,
+        bound.attempt_generation + 1
+    );
+    let opens = host.opens();
+    assert_eq!(
+        new.stop(Some(&bound), DEADLINE).await,
+        Ok(Held::OtherAttempt)
+    );
+    assert_eq!(host.opens(), opens);
+    assert_eq!(host.kills(), 3);
+    assert!(groups.signals().is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_stop_repeated_after_daemon_restart_rechecks_the_leader() -> Result<()> {
+    let hub = hub().await?;
+    let bound = live_row(&hub.pool, fixture_process()).await?;
+    let groups = Arc::new(FakeGroups::lives_through_term(Some(TABLE_BORN)));
+    let host = Arc::new(FakeHost::silent());
+    let old = port(&hub.pool, &host, faked(&groups));
+    let mut first = Box::pin(old.stop(Some(&bound), DEADLINE));
+    tokio::select! {
+        outcome = &mut first => panic!("stop settled before the group exited: {outcome:?}"),
+        () = groups.term_seen.notified() => {}
+    }
+    let new = port(&hub.pool, &host, faked(&groups));
+    drop(first);
+    drop(old);
+
+    assert_eq!(groups.signals(), vec![(PGID_U32, Signal::Term)]);
+    assert_eq!(
+        new.stop(Some(&bound), SHORT).await,
+        Ok(Held::Attempt(StopOutcome::Uncertain))
+    );
+    assert_eq!(groups.signals(), vec![(PGID_U32, Signal::Term); 2]);
+
+    let reused_group = Arc::new(FakeGroups::alive(Some(TABLE_BORN + 10.0)));
+    let new = port(&hub.pool, &host, faked(&reused_group));
+    assert!(new.stop(Some(&bound), DEADLINE).await.is_err());
+    assert!(reused_group.signals().is_empty());
+    assert!(reused_group.is_alive());
+
+    reused_group.alive.store(false, Ordering::SeqCst);
+    assert_eq!(
+        new.stop(Some(&bound), DEADLINE).await,
+        Ok(Held::Attempt(StopOutcome::Confirmed))
+    );
+    assert!(reused_group.signals().is_empty());
     Ok(())
 }
 
