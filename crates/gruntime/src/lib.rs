@@ -10,6 +10,7 @@ pub mod classifier;
 pub mod config;
 mod config_documents;
 mod config_patch;
+pub mod config_publication;
 pub mod config_write;
 mod conninfo;
 pub mod embedding_switch;

@@ -39,6 +39,7 @@ pub(crate) struct ActiveServices {
     retention_stop: watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
     bm25_repair: Option<JoinHandle<()>>,
+    config_publication: Option<crate::active_config::PublishingTask>,
     terminals: Option<gobby_terminals::family::TerminalFamily>,
     #[cfg(unix)]
     composer: Option<composer::ComposerOwner>,
@@ -75,6 +76,7 @@ impl ActiveServices {
             retention_stop,
             retention: None,
             bm25_repair: None,
+            config_publication: None,
             terminals: None,
             #[cfg(unix)]
             composer: None,
@@ -95,11 +97,22 @@ impl ActiveServices {
                 fence.as_ref(),
                 share,
             )?;
+            let active = Arc::new(pools.active);
+            if fence.is_some()
+                && let Some(workerless) =
+                    families.ctx.extension::<crate::active_config::Workerless>()
+            {
+                services.config_publication = Some(
+                    workerless
+                        .start(Arc::clone(&active), home, &families.ctx)
+                        .await?,
+                );
+            }
             if let (Some(writes), Some(authority)) =
                 (pools.terminal_writes, pools.terminal_authority)
                 && let Some(started) = start_terminal_host(
                     terminals,
-                    &pools.active,
+                    &active,
                     home,
                     (&machine, native_routes),
                     (writes, authority),
@@ -115,11 +128,10 @@ impl ActiveServices {
                 }
             }
             if terminal_ws {
-                host = HostOptions::from_pool(&pools.active, home, machine.clone())
+                host = HostOptions::from_pool(&active, home, machine.clone())
                     .await?
                     .map(HostAttach::new);
             }
-            let active = Arc::new(pools.active);
             let machine_id = uuid::Uuid::parse_str(&machine)?;
             if terminal_ws && fence.is_some() {
                 terminal_turn_authority = Some((Arc::clone(&active), machine_id));
@@ -195,6 +207,11 @@ impl ActiveServices {
             StopMode::Stop
         };
         let family_wait = wait.capped(Instant::now() + FAMILY_STOP_BUDGET);
+        if let Some(task) = self.config_publication.take()
+            && family_wait.run(task.stop()).await.is_none()
+        {
+            left("the active configuration publisher")?;
+        }
         if let Some(mut task) = self.bm25_repair {
             task.abort();
             if family_wait.run(&mut task).await.is_none() {
@@ -609,6 +626,7 @@ pub(crate) mod tests {
             retention_stop: watch::channel(false).0,
             retention,
             bm25_repair: None,
+            config_publication: None,
             terminals,
             #[cfg(unix)]
             composer: None,
