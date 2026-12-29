@@ -350,6 +350,15 @@ impl<'a> VerifiedScopeCaller<'a> {
     }
 }
 
+/// Whether the evaluation `tool_scope` of `call` admits it, and so is stamped on its lease.
+fn admits(tool_scope: ToolScopeEvaluation, call: &CanonicalCall) -> bool {
+    matches!(
+        tool_scope,
+        ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
+    ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
+        && visible_global_memory_policy(call).is_some())
+}
+
 pub(super) fn requires_memory_write_scope(server: &str, tool: &str) -> bool {
     server == "gobby-memory" && MemoryFamily::is_write_tool(tool)
 }

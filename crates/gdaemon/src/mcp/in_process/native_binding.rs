@@ -6,12 +6,11 @@ use axum::http::request::Parts;
 use gobby_core::admission::{self, Admission, Caller, DispatchAuthority};
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
-use gobby_workflows::definitions::ToolScope;
 use uuid::Uuid;
 
 use super::{
-    BoundDispatch, Lease, VerifiedScopeCaller, requires_memory_write_scope, verified_outbound,
-    visible_global_memory_policy,
+    BoundDispatch, Lease, VerifiedScopeCaller, admits, requires_memory_write_scope,
+    verified_outbound,
 };
 use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::dispatch::{
@@ -173,13 +172,4 @@ async fn evaluate_write_scope(
         return Err(PolicyError::Unavailable);
     }
     Ok(tool_scope)
-}
-
-/// Whether the evaluation `tool_scope` of `call` admits it, and so is stamped on its lease.
-fn admits(tool_scope: ToolScopeEvaluation, call: &CanonicalCall) -> bool {
-    matches!(
-        tool_scope,
-        ToolScopeEvaluation::NoMatch | ToolScopeEvaluation::Decision(ToolScope::Restrict)
-    ) || (tool_scope == ToolScopeEvaluation::Decision(ToolScope::VisibleGlobal)
-        && visible_global_memory_policy(call).is_some())
 }
