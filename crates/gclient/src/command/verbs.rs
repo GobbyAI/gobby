@@ -179,6 +179,17 @@ fn numeric_prefix(reference: &str, count: usize) -> Option<String> {
 }
 
 impl Action {
+    pub(super) fn acts_on_panes(&self) -> bool {
+        match self {
+            Self::List { .. }
+            | Self::NewTab { .. }
+            | Self::Split { .. }
+            | Self::Op { .. }
+            | Self::Arrange { .. }
+            | Self::MovePane { .. } => true,
+        }
+    }
+
     pub(super) fn parse(mut args: Parsed, env: &CommandEnv) -> Result<Self, CommandError> {
         let verb = args.verb.clone();
         let action = match verb.as_str() {
