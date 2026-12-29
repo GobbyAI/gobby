@@ -87,13 +87,19 @@ impl Lanes {
             project_id: delivery.project,
         });
         let notify = delivery.edit_trigger.map(super::index_notifier);
+        let cutoff = if event.event_type == HookEventType::AfterTool {
+            settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
+        } else {
+            delivery.deadline
+        };
         let edits = HookEditOwner::new(
             Arc::clone(pool),
             || UnboundCheckoutBackend,
             notify
                 .as_ref()
                 .map(|callback| callback as IndexNotification<'_>),
-        );
+        )
+        .with_structured_cutoff(cutoff);
         let services = LaneToolServices {
             pool,
             execution_machine: machine,
@@ -101,11 +107,6 @@ impl Lanes {
         };
         let reads = fact_reads(pool, handles.hub, delivery);
         let git = git_host(pool, &reads, handles.hub, delivery);
-        let cutoff = if event.event_type == HookEventType::AfterTool {
-            settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
-        } else {
-            delivery.deadline
-        };
         let receipts = receipts.with_cutoff(Some(cutoff));
         let tools = NativeTools {
             pool,

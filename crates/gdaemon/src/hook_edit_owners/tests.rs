@@ -38,15 +38,6 @@ const OVERLAPS: &str = "worktree_shell_overlaps";
 /// More than the claim budget, and less than any other limit on the mutation's path.
 const PAST_THE_CLAIM_BUDGET: Duration = Duration::from_secs(1);
 
-/// Moves the runtime clock, which the transaction's deadline checks read, past the claim budget,
-/// and leaves the wall clock, which the claim loop reads, where it is. The budget then runs out
-/// inside a try, at its first check, as when a loaded host stalls a try.
-async fn spend_the_claim_budget_inside_a_try() {
-    tokio::time::pause();
-    tokio::time::advance(PAST_THE_CLAIM_BUDGET).await;
-    tokio::time::resume();
-}
-
 struct UnavailableNode;
 
 impl NodeCheckoutBackend for UnavailableNode {
@@ -766,10 +757,10 @@ async fn mutation_keeps_unbound_legacy_edits_and_skips_shell_overlap_and_landed_
     Ok(())
 }
 
-/// A claim release in flight costs the edit its task, never the edit: every named path stays
-/// recorded for the session, also the one a commit after the edit would keep from a task.
+/// A release that commits before the retry leaves unchanged paths unclaimed, including
+/// the path committed after the edit's original event time.
 #[tokio::test]
-async fn mutation_during_an_open_claim_release_keeps_every_path_unclaimed() -> Result<()> {
+async fn mutation_after_a_claim_release_during_the_wait_keeps_every_path_unclaimed() -> Result<()> {
     let fixture = Fixture::new().await?;
     let root = fixture.root();
     let task = TASK.to_string();
@@ -812,16 +803,19 @@ async fn mutation_during_an_open_claim_release_keeps_every_path_unclaimed() -> R
         .await?;
     assert_eq!(released, 1);
 
-    tokio::time::timeout(
+    let (reran, result) = tokio::time::timeout(
         Duration::from_secs(10),
-        owner.record_file_mutation(fixture.scope(), &hook, true),
+        super::pause::while_parked(
+            super::pause::Point::Rerun,
+            owner.record_file_mutation(fixture.scope(), &hook, true),
+            async { Ok(release.commit().await?) },
+        ),
     )
     .await
     .context("the mutation waited for the release")??;
-
-    // The release is still open here.
+    assert!(reran, "the release must commit between the two attempts");
+    result?;
     let stored = fixture.variables(SESSION).await?;
-    release.commit().await?;
     for ledger in [
         "task_edited_files",
         "task_edited_file_times",
@@ -935,7 +929,10 @@ async fn a_claim_locked_past_the_first_wait_keeps_the_structured_edit() -> Resul
     );
     owner.reserve_edit_path(fixture.scope(), &later).await?;
     let stored = fixture.variables(SESSION).await?;
-    assert_eq!(stored[CALLS][format!("edit:next-edit:{root}")]["root"], root);
+    assert_eq!(
+        stored[CALLS][format!("edit:next-edit:{root}")]["root"],
+        root
+    );
     Ok(())
 }
 
@@ -987,7 +984,10 @@ async fn a_persistent_claim_lock_leaves_the_structured_edit_unsettled() -> Resul
         before["task_edited_files"][&task]
     );
     let error = result.expect_err("a persistent lock must be reported to AfterTool");
-    assert!(error.is::<super::ClaimSpent>(), "unexpected error: {error:#}");
+    assert!(
+        error.is::<super::ClaimSpent>(),
+        "unexpected error: {error:#}"
+    );
 
     let later = legacy_edit(
         HookEventType::BeforeTool,
@@ -998,7 +998,10 @@ async fn a_persistent_claim_lock_leaves_the_structured_edit_unsettled() -> Resul
     owner.reserve_edit_path(fixture.scope(), &later).await?;
     let stored = fixture.variables(SESSION).await?;
     let root = fixture.root();
-    assert_eq!(stored[CALLS][format!("edit:next-edit:{root}")]["root"], root);
+    assert_eq!(
+        stored[CALLS][format!("edit:next-edit:{root}")]["root"],
+        root
+    );
     Ok(())
 }
 
@@ -1042,14 +1045,13 @@ async fn record_parked_at<E>(
     Ok((reached, recorded))
 }
 
-/// A claim budget that runs out inside a try means what one that runs out between tries means:
-/// the edit loses its task, and the mutation is still recorded.
+/// A claim budget spent inside a query also rolls back without an unclaimed edit.
 #[tokio::test]
-async fn a_claim_budget_spent_inside_a_try_keeps_the_path_unclaimed() -> Result<()> {
+async fn a_claim_budget_spent_inside_a_try_keeps_a_locked_edit_unsettled() -> Result<()> {
     let fixture = Fixture::new().await?;
-    let root = fixture.root();
     let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
     let hook = claimed_edit(&fixture).await?;
+    let before = fixture.variables(SESSION).await?;
     let mut client = fixture.pool.get().await?;
     let release = client
         .build_transaction()
@@ -1064,25 +1066,28 @@ async fn a_claim_budget_spent_inside_a_try_keeps_the_path_unclaimed() -> Result<
         .await?;
     assert_eq!(released, 1);
 
-    spend_the_claim_budget_inside_a_try().await;
-    let recorded = tokio::time::timeout(
-        Duration::from_secs(10),
+    let (parked, recorded) = record_parked_at(
+        Phase::Prepare,
         owner.record_file_mutation(fixture.scope(), &hook, true),
     )
-    .await
-    .context("the mutation waited")?;
+    .await?;
 
     // The release is still open here.
     let stored = fixture.variables(SESSION).await?;
     release.commit().await?;
-    recorded.context("the mutation failed when its claim budget ran out inside a try")?;
-    assert_path_unclaimed(&stored, root);
+    assert!(parked, "the claim scope never parsed a claim query");
+    let error = recorded.expect_err("the task row stayed locked through both attempts");
+    assert!(
+        error.is::<super::ClaimSpent>(),
+        "unexpected error: {error:#}"
+    );
+    assert_eq!(stored, before);
     Ok(())
 }
 
 /// The claim budget runs out while the first query's read of the timeouts in force is answered.
 #[tokio::test]
-async fn a_claim_budget_spent_during_the_timeout_read_keeps_the_path_unclaimed() -> Result<()> {
+async fn a_claim_budget_spent_during_the_timeout_read_retries_the_claim() -> Result<()> {
     let fixture = Fixture::new().await?;
     let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
     let hook = claimed_edit(&fixture).await?;
@@ -1095,13 +1100,18 @@ async fn a_claim_budget_spent_during_the_timeout_read_keeps_the_path_unclaimed()
 
     assert!(parked, "the claim scope never read the timeouts in force");
     recorded.context("the mutation failed when its claim budget ran out after the read")?;
-    assert_path_unclaimed(&fixture.variables(SESSION).await?, fixture.root());
+    let stored = fixture.variables(SESSION).await?;
+    assert!(stored["session_unclaimed_edits"].is_null());
+    assert_eq!(
+        stored["task_edited_files"][TASK.to_string()],
+        json!(["ours.rs"])
+    );
     Ok(())
 }
 
 /// The claim budget runs out while a claim query's bounds and parse are answered.
 #[tokio::test]
-async fn a_claim_budget_spent_during_the_parse_keeps_the_path_unclaimed() -> Result<()> {
+async fn a_claim_budget_spent_during_the_parse_retries_the_claim() -> Result<()> {
     let fixture = Fixture::new().await?;
     let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
     let hook = claimed_edit(&fixture).await?;
@@ -1114,7 +1124,12 @@ async fn a_claim_budget_spent_during_the_parse_keeps_the_path_unclaimed() -> Res
 
     assert!(parked, "the claim scope never parsed a claim query");
     recorded.context("the mutation failed when its claim budget ran out after the parse")?;
-    assert_path_unclaimed(&fixture.variables(SESSION).await?, fixture.root());
+    let stored = fixture.variables(SESSION).await?;
+    assert!(stored["session_unclaimed_edits"].is_null());
+    assert_eq!(
+        stored["task_edited_files"][TASK.to_string()],
+        json!(["ours.rs"])
+    );
     Ok(())
 }
 
@@ -1173,19 +1188,25 @@ async fn a_locked_task_table_fails_the_mutation_on_its_hook_deadline() -> Result
     Ok(())
 }
 
-/// Records `hook` with its claim budget spent inside a try, and runs `change` between the
-/// rolled-back first attempt and the unclaimed rerun. Answers the mutation's result.
+/// Holds the task lock until the first attempt rolls back and runs `change` before the retry.
 async fn record_changed_before_the_rerun(
     fixture: &Fixture,
     hook: &HookEvent,
     change: impl Future<Output = Result<()>>,
 ) -> Result<Result<()>> {
     let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
-    spend_the_claim_budget_inside_a_try().await;
+    let mut holder = fixture.pool.get().await?;
+    let locked = holder.build_transaction().start().await?;
+    locked
+        .query_one("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", &[&TASK])
+        .await?;
     let record = owner.record_file_mutation(fixture.scope(), hook, true);
     let (parked, recorded) = tokio::time::timeout(
         Duration::from_secs(10),
-        super::pause::while_parked(super::pause::Point::Rerun, record, change),
+        super::pause::while_parked(super::pause::Point::Rerun, record, async {
+            locked.commit().await?;
+            change.await
+        }),
     )
     .await
     .context("the mutation waited")??;
@@ -1223,6 +1244,35 @@ async fn a_rerun_for_a_session_that_changed_records_nothing() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_claim_transferred_before_the_retry_is_never_credited() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = claimed_edit(&fixture).await?;
+    let task = TASK.to_string();
+    record_changed_before_the_rerun(&fixture, &hook, async {
+        let changed = fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $2 WHERE id = $1",
+                &[&TASK, &SIBLING],
+            )
+            .await?;
+        assert_eq!(changed, 1);
+        let current = fixture
+            .pool
+            .read_snapshot(async |tx| super::claim_is_current(tx, SIBLING, PROJECT, &task).await)
+            .await?;
+        assert!(current, "the sibling now owns the claim");
+        Ok(())
+    })
+    .await??;
+    assert_path_unclaimed(&fixture.variables(SESSION).await?, fixture.root());
+    assert!(fixture.variables(SIBLING).await?["task_edited_files"].is_null());
+    Ok(())
+}
+
 /// The rerun records only content the first attempt read, so a path written since then gets
 /// nothing and keeps the overlap marked with that write; an unchanged path of the same edit is
 /// recorded, and its overlap cleared.
@@ -1256,20 +1306,16 @@ async fn a_rerun_records_no_path_written_after_the_first_attempt() -> Result<()>
 
     recorded.context("the rerun failed")?;
     let stored = fixture.variables(SESSION).await?;
-    assert_eq!(
-        stored["session_unclaimed_edits"][root],
-        json!({"kept.rs": {"digest": gobby_sessions::git_blob_sha1(b"kept"), "edited_at": 120.0}}),
-        "the changed path was recorded, or the unchanged one was not"
-    );
+    assert!(stored["session_unclaimed_edits"].is_null());
     assert_eq!(
         stored[OVERLAPS][root],
         json!(["ours.rs"]),
         "the rerun cleared an overlap newer than its edit, or kept one it recorded"
     );
-    assert!(
-        stored["task_edited_files"].is_null(),
-        "{}",
-        stored["task_edited_files"]
+    assert_eq!(
+        stored["task_edited_files"][TASK.to_string()],
+        json!(["kept.rs"]),
+        "the changed path was recorded, or the unchanged one was not"
     );
     Ok(())
 }
@@ -1329,7 +1375,7 @@ async fn a_spent_claim_budget_answers_unclaimed_without_a_query() -> Result<()> 
             .pool
             .transaction(None, async |tx| {
                 tx.bounded_scope(until.into(), async |claims| {
-                    super::hold_claim(claims, SESSION, PROJECT, &task, until, true).await
+                    super::hold_claim(claims, SESSION, PROJECT, &task, until, true, false).await
                 })
                 .await
             })
