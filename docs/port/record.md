@@ -11917,3 +11917,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The `terminal_ws` family reserves the existing `session_liveness_monitor` lifespan entry. The native monitor waits for startup and recovery readiness and stops with the admitted daemon lease. Python owns the entry until the terminal-host cut in #26036. The native poll interval is `session_lifecycle.liveness_poll_interval_seconds`, default 30 seconds.
 - The monitor expires only the observed local session, using the named exited native terminal for turn-ended sessions or a definite ownerless foreground probe for other sessions. Both guarded writes preserve sessions with a pending or running agent run. The winning write retires hook effects, settles its bound terminal, and schedules the session summary.
 - #26029 requires exact native processor retirement at activation. Capture the registration before the expiry write and remove it after commit only if it is still current. A newer registration survives, including one whose registration is still in flight.
+
+### #27558 Native Plans archive replies
+
+- The native archived-plan reply can add `retained_source_links` to Python’s reply shape on retry. The field lists matching checkout-relative hard links as candidates. The retry leaves those links in place.
