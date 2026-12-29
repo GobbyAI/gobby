@@ -135,7 +135,13 @@ async fn configured_stop_leaves_eof_responsive_peer_unsignalled() {
     assert!(!root.join("terminated").exists());
 }
 
-async fn stop_initializing_peer(release_during_stop: bool) {
+struct StartupStop {
+    group_gone: bool,
+    cleanup: StopOutcome,
+    started: bool,
+}
+
+async fn stop_initializing_peer(release_during_stop: bool) -> StartupStop {
     let (workspace, rig, host, _) = fixture(false);
     let root = &workspace.0;
     fs::write(root.join("hold-initialize"), "").unwrap();
@@ -188,21 +194,26 @@ async fn stop_initializing_peer(release_during_stop: bool) {
     stopped
         .expect("serving stop finishes before the cutoff")
         .expect("serving stop confirms process-group exit");
-    assert!(group_gone, "provider group survived serving stop");
-    assert!(matches!(cleanup, StopOutcome::AlreadyGone));
-    if !release_during_stop {
-        assert!(started.is_err(), "interrupted startup published a provider");
+    StartupStop {
+        group_gone,
+        cleanup,
+        started: started.is_ok(),
     }
 }
 
 #[tokio::test]
 async fn serving_stop_confirms_group_exit_while_acp_initialization_is_hung() {
-    stop_initializing_peer(false).await;
+    let result = stop_initializing_peer(false).await;
+    assert!(result.group_gone, "provider group survived serving stop");
+    assert!(matches!(result.cleanup, StopOutcome::AlreadyGone));
+    assert!(!result.started, "interrupted startup published a provider");
 }
 
 #[tokio::test]
 async fn serving_stop_leaves_no_acp_peer_when_initialization_is_released() {
-    stop_initializing_peer(true).await;
+    let result = stop_initializing_peer(true).await;
+    assert!(result.group_gone, "provider group survived serving stop");
+    assert!(matches!(result.cleanup, StopOutcome::AlreadyGone));
 }
 
 #[tokio::test]
