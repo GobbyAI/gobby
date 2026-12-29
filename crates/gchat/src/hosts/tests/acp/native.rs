@@ -45,6 +45,10 @@ while IFS= read -r frame; do
     case "$frame" in
         *'"method":"initialize"'*)
             if [ -f hold-initialize ]; then
+                if [ -f record-start-group ]; then
+                    sleep 12 </dev/null >/dev/null 2>&1 &
+                    printf '%s %s\n' "$$" "$!" > startup-group
+                fi
                 printf '%s\n' "$$" > initializing
                 wait_for_marker release-initialize
             fi

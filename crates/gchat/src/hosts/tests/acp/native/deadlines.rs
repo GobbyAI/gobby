@@ -1,4 +1,5 @@
-use tokio::time::timeout;
+use gobby_core::process_identity::table::{is_alive, terminal_facts};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::recovery::wait_for_record_within;
 use super::*;
@@ -132,4 +133,114 @@ async fn configured_stop_leaves_eof_responsive_peer_unsignalled() {
     let exits = fs::read_to_string(root.join("exits")).unwrap();
     assert_eq!(exits, closed);
     assert!(!root.join("terminated").exists());
+}
+
+async fn stop_initializing_peer(release_during_stop: bool) {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("hold-initialize"), "").unwrap();
+    fs::write(root.join("record-start-group"), "").unwrap();
+    let hosts = rig.hosts.clone();
+    let preparing =
+        tokio::spawn(async move { hosts.prepare(&super::super::super::request("grok")).await });
+    wait_for_record_within(&root.join("initializing"), Duration::from_secs(12)).await;
+    let pids: Vec<u32> = fs::read_to_string(root.join("startup-group"))
+        .unwrap()
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
+    let &[peer, child] = pids.as_slice() else {
+        panic!("expected the fixture peer and its descendant");
+    };
+    let group = terminal_facts(peer).expect("live fixture peer").pgid;
+    assert_eq!(terminal_facts(child).expect("live descendant").pgid, group);
+
+    let identity = target();
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let mut stopping = host.stop_serving(&identity, cutoff);
+    let stopped = if release_during_stop {
+        match timeout(Duration::from_millis(100), &mut stopping).await {
+            Ok(outcome) => Ok(outcome),
+            Err(_) => {
+                fs::write(root.join("release-initialize"), "").unwrap();
+                timeout_at(cutoff, &mut stopping).await
+            }
+        }
+    } else {
+        timeout_at(cutoff, &mut stopping).await
+    };
+    let group_gone = pids
+        .iter()
+        .all(|&pid| !is_alive(pid) || terminal_facts(pid).is_some_and(|facts| facts.pgid != group));
+
+    // Release the scripted startup and let the original owner reap even on RED.
+    drop(stopping);
+    fs::write(root.join("release-initialize"), "").unwrap();
+    let started = timeout(Duration::from_secs(6), preparing)
+        .await
+        .expect("fixture startup settles after release")
+        .expect("join fixture startup");
+    let cleanup = timeout(Duration::from_secs(12), host.stop(&identity))
+        .await
+        .expect("fixture cleanup settles")
+        .expect("fixture cleanup confirms exit");
+
+    stopped
+        .expect("serving stop finishes before the cutoff")
+        .expect("serving stop confirms process-group exit");
+    assert!(group_gone, "provider group survived serving stop");
+    assert!(matches!(cleanup, StopOutcome::AlreadyGone));
+    if !release_during_stop {
+        assert!(started.is_err(), "interrupted startup published a provider");
+    }
+}
+
+#[tokio::test]
+async fn serving_stop_confirms_group_exit_while_acp_initialization_is_hung() {
+    stop_initializing_peer(false).await;
+}
+
+#[tokio::test]
+async fn serving_stop_leaves_no_acp_peer_when_initialization_is_released() {
+    stop_initializing_peer(true).await;
+}
+
+#[tokio::test]
+async fn serving_stop_refuses_the_next_acp_turn() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    fs::write(root.join("send-content"), "").unwrap();
+    fs::write(root.join("send-result"), "").unwrap();
+    send_turn(&rig, TURN).await;
+    let mut frames = Vec::new();
+    rig.receive_frames(&mut frames, |frame| {
+        frame["request_id"] == TURN && frame["done"] == true
+    })
+    .await
+    .expect("the original ACP turn finishes");
+
+    let cutoff = Instant::now() + Duration::from_secs(4);
+    let stopped = timeout_at(cutoff, rig.runtime.shutdown_chats(cutoff, false)).await;
+    send_turn(&rig, "after-serving-stop").await;
+    let received = rig
+        .receive_frames(&mut frames, |frame| {
+            frame["request_id"] == "after-serving-stop" && frame["type"] == "chat_error"
+        })
+        .await;
+    host.stop(&target()).await.expect("clean up fixture peer");
+
+    stopped.expect("serving shutdown finishes before the cutoff");
+    received.expect("the late turn receives a refusal");
+    assert!(frames.iter().any(|frame| {
+        frame["request_id"] == "after-serving-stop"
+            && frame["code"] == "CHAT_SHUTTING_DOWN"
+            && frame["error"] == crate::ws_retirement::INTAKE_CLOSED
+    }));
+    assert_eq!(
+        fs::read_to_string(root.join("launches"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
