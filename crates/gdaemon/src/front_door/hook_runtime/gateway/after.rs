@@ -47,6 +47,8 @@ impl NativeAfter for GatewayPolicy {
                 project,
                 machine: row.machine_id,
                 created_at: row.created_at,
+                agent_run_id: row.agent_run_id,
+                agent_matches: claimed_run_matches(authority.claimed_run(), row.agent_run_id),
             })
         })
     }
@@ -72,7 +74,11 @@ impl NativeAfter for GatewayPolicy {
             {
                 return Err(NativeAfterFailure::Authority);
             }
-            let evaluated = self.evaluate_after(input, &row, deadline).await;
+            // The handler can outlast the run its caller was admitted for.
+            let agent_matches = origin.agent_matches && row.agent_run_id == origin.agent_run_id;
+            let evaluated = self
+                .evaluate_after(input, &row, agent_matches, deadline)
+                .await;
             if Deadline::now() >= deadline || matches!(evaluated, Err(NativeAfterFailure::Deadline))
             {
                 return Err(NativeAfterFailure::Deadline);
@@ -119,6 +125,7 @@ impl GatewayPolicy {
         &self,
         input: &CompletionInput<'_>,
         row: &SessionRow,
+        agent_matches: bool,
         deadline: Deadline,
     ) -> Result<bool, NativeAfterFailure> {
         let source = SessionSource::from_wire(&row.source).unwrap_or(SessionSource::Unknown);
@@ -155,22 +162,27 @@ impl GatewayPolicy {
         );
         let mut tasks =
             HookRuleTaskQueries::new(&self.pool, ProjectScope::Confined(row.project_id));
-        let outcome = self
-            .driver
-            .evaluate(DriverInput {
-                event: &mut event,
-                supports_model_context: false,
-                session_id: Some(row.id),
-                session_binding: Some(row_binding(row)),
-                project: PassProject::Project(row.project_id),
-                checkout_origin: EpochScope::Local,
-                tool_classes: &self.tools.tool_classes(),
-                deadline: deadline.into_std(),
-                admission: &mut NoAdmission,
-                ownership: None,
-                session_queries: Some(&mut helpers),
-                task_queries: Some(&mut tasks),
-            })
+        let outcome = INLINE_CALLER
+            .scope(
+                InlineCaller::BoundRun(row.agent_run_id),
+                self.driver.evaluate(DriverInput {
+                    event: &mut event,
+                    supports_model_context: false,
+                    session_id: Some(row.id),
+                    session_binding: Some(SessionBinding {
+                        agent_matches,
+                        ..row_binding(row)
+                    }),
+                    project: PassProject::Project(row.project_id),
+                    checkout_origin: EpochScope::Local,
+                    tool_classes: &self.tools.tool_classes(),
+                    deadline: deadline.into_std(),
+                    admission: &mut NoAdmission,
+                    ownership: None,
+                    session_queries: Some(&mut helpers),
+                    task_queries: Some(&mut tasks),
+                }),
+            )
             .await
             .map_err(|error| match error {
                 DriverError::DeadlineExceeded => NativeAfterFailure::Deadline,

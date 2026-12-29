@@ -238,6 +238,8 @@ async fn native_after_deadline_or_error_keeps_the_result_without_a_worker_or_mar
                 project: scope.project,
                 machine: scope.machine,
                 created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+                agent_run_id: None,
+                agent_matches: false,
             },
         );
         assert_eq!(

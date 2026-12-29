@@ -96,7 +96,7 @@ mod worktree;
 pub use composition::DeliveryOwners;
 pub(super) use composition::DoorPass;
 pub use inline_mcp::BoundCallError;
-pub(in crate::front_door) use inline_mcp::InlineMcpPort;
+pub(in crate::front_door) use inline_mcp::{INLINE_CALLER, InlineCaller, InlineMcpPort};
 pub(super) use observation::HubSessionRefs;
 pub use observation::{DoorLifecycle, ObservationLane};
 #[cfg(test)]
@@ -105,6 +105,7 @@ pub(super) use project_reads::resolve_project;
 pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
+pub(in crate::front_door) use rule_driver::claimed_run_matches;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

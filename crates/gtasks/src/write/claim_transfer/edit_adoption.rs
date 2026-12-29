@@ -2,13 +2,13 @@
 //! src/gobby/workflows/task_claim_state.py:824-870 at fa7fa2a83f): a hand-off's recipient, or
 //! the session that `claim_task` or `create_task` claims for. Below, the recipient is any of them.
 //!
-//! [`observe`] reads and validates the recipient's candidate inputs before any lock. It asks the
-//! probe only about the checkout the recipient's stored rows select ([`CheckoutBinding`]) and
-//! trusted code confirms ([`CheckoutProbe::recipient_checkout`]). [`adopt`] rechecks the inputs
-//! and any observed binding under the transfer lock. Drift refuses the claim. Unchanged edits
-//! from the trusted read are attributed to the task (`attribute_paths_to_task`, :720-800),
-//! and valid pending records settle even when no fingerprint is available. Malformed inputs or
-//! an adopted `edited_at` that cannot be converted or persisted preserve the ledger and refuse.
+//! [`observe`] validates the candidate inputs and confirms the recipient's bound checkout
+//! ([`CheckoutBinding`], [`CheckoutProbe::recipient_checkout`]) before any lock. Then it probes
+//! confined paths in that checkout, the primary checkout or a registered worktree or clone of
+//! the same project on the same machine. [`adopt`] rechecks the inputs and observed bindings
+//! under the transfer lock. Drift refuses the claim. A trusted read credits unchanged edits
+//! (`attribute_paths_to_task`, :720-800). Valid records settle even when no fingerprint is
+//! available. Malformed inputs or an invalid adopted `edited_at` preserve the ledger and refuse.
 //!
 //! Fingerprints are snapshots: the recheck catches ledger and binding drift, not a later change
 //! on disk, which Python's adoption cannot see either. Roots and paths are compared as the ledger
@@ -76,7 +76,7 @@ pub(crate) struct Observed {
     inputs: Map<String, Value>,
     /// Observed fingerprints for valid inputs; `None` when candidate validation fails.
     current: Option<BTreeMap<String, BTreeMap<String, Fingerprint>>>,
-    /// The binding that chose the checkout the probe read; `None` when it read nothing.
+    /// The recipient binding and sibling registrations used by the probe, if any.
     binding: Option<CheckoutBinding>,
 }
 
@@ -84,7 +84,7 @@ pub(crate) struct Observed {
 /// attribution, in ledger order.
 type Candidates = Vec<(String, Vec<(String, Map<String, Value>)>)>;
 
-/// Read the recipient's candidate inputs and fingerprint confined paths in the bound checkout.
+/// Read the recipient's candidate inputs and fingerprint confined paths in trusted checkouts.
 pub(crate) async fn observe(
     pool: &Pool,
     recipient: Option<Uuid>,
@@ -115,32 +115,43 @@ pub(crate) async fn observe(
     let mut current = BTreeMap::new();
     if !chosen.is_empty()
         && let Some(probe) = probe
-        && let Some(binding) = CheckoutBinding::read(pool, recipient).await?
-        && let Some((root, records)) = chosen.into_iter().find(|(root, _)| root == binding.path())
-        && let Some(answers) = fingerprints(probe, &recipient.to_string(), &root, records).await
+        && let Some(mut binding) = CheckoutBinding::read(pool, recipient).await?
+        && probe
+            .recipient_checkout(&recipient.to_string())
+            .await
+            .as_deref()
+            == Some(binding.path())
     {
-        current.insert(root, answers);
-        observed.binding = Some(binding);
+        let sibling_paths: Vec<String> = chosen
+            .iter()
+            .map(|(root, _)| root)
+            .filter(|root| {
+                root.as_str() != binding.path() && root.as_str() != binding.primary_path()
+            })
+            .cloned()
+            .collect();
+        let mut siblings = binding.registered_siblings(pool, &sibling_paths).await?;
+        let mut probed = false;
+        for (root, records) in chosen {
+            let sibling = siblings.remove(&root);
+            if root != binding.path() && root != binding.primary_path() && sibling.is_none() {
+                continue;
+            }
+            let paths = records.into_iter().map(|(path, _)| path).collect();
+            probed = true;
+            if let Some(sibling) = sibling {
+                binding.probed_sibling(sibling);
+            }
+            if let FingerprintRead::Observed(answers) =
+                probe.recipient_fingerprints(&root, &paths).await
+            {
+                current.insert(root, answers);
+            }
+        }
+        observed.binding = probed.then_some(binding);
     }
     observed.current = Some(current);
     Ok(observed)
-}
-
-/// Fingerprint confined paths after the probe independently confirms the stored checkout.
-async fn fingerprints(
-    probe: &dyn CheckoutProbe,
-    recipient: &str,
-    root: &str,
-    records: Vec<(String, Map<String, Value>)>,
-) -> Option<BTreeMap<String, Fingerprint>> {
-    if probe.recipient_checkout(recipient).await?.as_str() != root {
-        return None;
-    }
-    let paths: BTreeSet<String> = records.into_iter().map(|(path, _)| path).collect();
-    match probe.recipient_fingerprints(root, &paths).await {
-        FingerprintRead::Observed(answers) => Some(answers),
-        FingerprintRead::Unavailable => None,
-    }
 }
 
 /// A repo-relative path that names something inside its checkout: no NUL, and no empty, `.`
@@ -153,7 +164,7 @@ fn confined(path: &str) -> bool {
 }
 
 /// Under the transfer lock, writing nothing: whether the rows binding the recipient to the
-/// checkout the probe read still say what [`observe`] read. True when the probe read none.
+/// probed checkouts still say what [`observe`] read. True when none were probed.
 pub(crate) async fn bound(tx: &Transaction<'_>, observed: &Observed) -> Result<bool, WriteError> {
     match &observed.binding {
         Some(binding) => binding.holds(tx).await,

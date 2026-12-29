@@ -397,8 +397,8 @@ async fn demote(
     Ok(json!({"success":true,"memory":record}))
 }
 
-/// Port of `move_memory` (memory.py:283-298). A confined caller keeps its rows in its own
-/// project (operator ruling A); a row it does not own stays concealed, whatever the target.
+/// Port of `move_memory` (memory.py:283-298). A row the caller's project does not own stays
+/// concealed, whatever the target.
 async fn move_project(
     store: &MemoryStore,
     scope: &ToolScope,
@@ -406,18 +406,7 @@ async fn move_project(
     before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Reply {
     let request: MoveRequest = parse(arguments).map_err(Failure::Message)?;
-    let id = resolve_id(store, scope, &request.memory_id, None).await?;
-    if !scope.may_target(&request.new_project_id) {
-        return Err(if store.is_owned_by(id, Some(scope.project())).await? {
-            Failure::Message(format!(
-                "Memory {} cannot be moved outside its project",
-                request.memory_id
-            ))
-        } else {
-            not_found(&request.memory_id)
-        });
-    }
-    name_write(before_write, Some(id)).await?;
+    let id = resolve_id(store, scope, &request.memory_id, before_write).await?;
     let change = Change::Move(request.new_project_id);
     let record = apply(store, owned(scope), &request.memory_id, id, &change).await?;
     Ok(json!({"success":true,"memory":record}))

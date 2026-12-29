@@ -23,16 +23,13 @@ use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
 use gobby_memory::{MemoryFamily, MemoryWritePolicy};
 use gobby_workflows::definitions::ToolScope;
-use gobby_workflows::engine::driver::SessionBinding;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority, EffectAuthority};
+use super::authority::{AuthorityClass, AuthorizedScope, DaemonOwnedAuthority};
 use super::call_tool;
 use super::compat_client::{CallReq, CompatClient, CompatError};
-use super::dispatch::{
-    CallContext, CanonicalCall, InstalledScope, PolicyError, PreDispatch, ToolScopeEvaluation,
-};
+use super::dispatch::{CallContext, CanonicalCall, PolicyError, PreDispatch, ToolScopeEvaluation};
 use super::intercept::{self, Invoked, NativeTools};
 use super::preflight::PREFLIGHT_TIMEOUT;
 use super::registry_hook::NativeToolsSlot;
@@ -44,8 +41,12 @@ mod decisions;
 pub use decisions::DecisionsFamily;
 mod hook_compat;
 pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
+mod hook_session;
+pub(crate) use hook_session::call_for_hook_session;
 pub mod memory;
 pub use memory::dispatch_memory_write;
+mod operator_call;
+pub(crate) use operator_call::call_for_operator;
 pub mod review_learning;
 
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
@@ -505,142 +506,19 @@ pub(crate) fn bind_daemon_owned(
     ))
 }
 
-/// Runs one tool call that a hook's rules make, as the session the hook is bound to. Its receipt
-/// is minted from the stored row and ends with the call, dropped or finished; a row that gives no
-/// caller makes no call. Arguments the tool does not declare are stripped
-/// (tool_execution.py:556-560). The caller has already refused a remote delivery, and a verified
-/// agent that is not the row's.
-///
-/// A memory write the table serves Native is classified here by `installed`, as the bound
-/// session, on its final arguments and by `deadline`, and its handler gets that classification.
-/// An inline hook pass may also carry the verified owner for the authenticated compatibility leg.
-pub(crate) async fn call_for_hook_session(
-    db: &Pool,
-    slot: &NativeToolsSlot,
-    session: &SessionBinding,
-    (server, tool): (&str, &str),
-    mut args: Map<String, Value>,
-    (installed, deadline, proxy): (
-        &InstalledScope,
-        tokio::time::Instant,
-        Option<HookProxyCall<'_>>,
-    ),
-) -> Result<Value, InProcessDispatchError> {
-    let tools = slot.get().ok_or(InProcessDispatchError::SeamUnavailable)?;
-    let routed = super::resolve::routed(tools.table(), server, tool);
-    let registered = tools.registry().tool(&routed, tool);
-    if let Some(registered) = registered {
+/// Drops the arguments a registered tool does not declare (tool_execution.py:556-560).
+fn retain_declared(
+    tools: &NativeTools,
+    (routed, tool): (&str, &str),
+    args: &mut Map<String, Value>,
+) {
+    if let Some(registered) = tools.registry().tool(routed, tool) {
         let declared = registered
             .input_schema()
             .get("properties")
             .and_then(Value::as_object);
         args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
     }
-    if let Some(proxy) = proxy
-        && matches!(
-            tools.table().resolved_dispatch(&routed, tool),
-            Dispatch::Proxy
-        )
-    {
-        let backend = tools
-            .proxy()
-            .ok_or(InProcessDispatchError::SeamUnavailable)?;
-        // Without a schema, pass only what the rule wrote. Ambient fields could be invalid
-        // for a tool registered solely by the worker.
-        if registered.is_none()
-            && let Some(rule_arguments) = proxy.rule_arguments
-        {
-            args = rule_arguments.clone();
-        }
-        return hook_compat::call(backend.client(), db, session, (&routed, tool), args, proxy)
-            .await;
-    }
-    let authority = EffectAuthority::hook_session(db, session)
-        .await
-        .ok_or(InProcessDispatchError::SeamUnavailable)?;
-    let (session_id, project_id) = (
-        session.session_id.to_string(),
-        session.project_id.to_string(),
-    );
-    let scope = AuthorizedScope::new(
-        authority,
-        Some(session_id.clone()),
-        Some(project_id.clone()),
-        Some(project_id.clone()),
-    );
-    let caller = scope.authority().tool_caller();
-    let mut bound = BoundDispatch::mint(&scope, caller, Outbound::NativeOnly);
-    let native_write = requires_memory_write_scope(&routed, tool)
-        && matches!(
-            tools.table().resolved_dispatch(&routed, tool),
-            Dispatch::Native(_)
-        );
-    if !native_write {
-        return dispatch(
-            Some(tools),
-            Some(db),
-            (server, tool),
-            args,
-            bound.authority(),
-        )
-        .await;
-    }
-    // The handler's own inject is then a no-op, so the classified call is the call it runs.
-    if let Some(registered) = registered {
-        super::argument_check::inject(
-            &mut args,
-            registered.input_schema(),
-            Some(&session_id),
-            Some(&project_id),
-        );
-    }
-    let call = CanonicalCall {
-        server: routed.clone(),
-        tool: tool.to_owned(),
-        arguments: args.clone(),
-    };
-    let run = match scope.authority().tool_caller() {
-        ToolCaller::Agent { agent_run_id, .. } => agent_run_id,
-        ToolCaller::Session { .. }
-        | ToolCaller::ApiKey { .. }
-        | ToolCaller::Browser { .. }
-        | ToolCaller::DaemonOwned { .. } => None,
-    };
-    let machine = session.machine_id.to_string();
-    let caller = VerifiedScopeCaller {
-        session_id: &session_id,
-        project_id: &project_id,
-        machine_id: &machine,
-        run_id: run.as_deref(),
-    };
-    let tool_scope =
-        match tokio::time::timeout_at(deadline, installed.memory_write_scope(&caller, &call)).await
-        {
-            Ok(Ok(tool_scope)) => tool_scope,
-            Ok(Err(PolicyError::Refused)) => return Err(InProcessDispatchError::Unauthorized),
-            Ok(Err(PolicyError::Unavailable)) | Err(_) => {
-                return Err(InProcessDispatchError::SeamUnavailable);
-            }
-        };
-    if tokio::time::Instant::now() >= deadline {
-        return Err(InProcessDispatchError::SeamUnavailable);
-    }
-    if !admits(tool_scope, &call) {
-        return Err(InProcessDispatchError::Unauthorized);
-    }
-    bound.authority = DispatchAuthority::new(Lease(
-        Arc::downgrade(&bound.receipt),
-        Some((call, tool_scope)),
-    ));
-    invoke_native(
-        &tools,
-        Some(db),
-        (&routed, tool),
-        args,
-        &bound.receipt,
-        bound.authority().clone(),
-    )
-    .await
 }
 
 /// Binds a pipeline step's memory write under its daemon-owned scope: the run fact its
