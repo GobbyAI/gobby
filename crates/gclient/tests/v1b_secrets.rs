@@ -6,10 +6,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
 
-#[path = "support/cli_golden.rs"]
-mod cli_golden;
-
-use cli_golden::CliGolden;
+use super::sessions_verbs::cli_golden::CliGolden;
 
 fn operator(home: &std::path::Path) -> Result<Command> {
     let executable = home.join("gobby");
