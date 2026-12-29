@@ -122,7 +122,8 @@ async fn an_endpoint_model_never_gets_a_claude_window() -> Result<()> {
 #[tokio::test]
 async fn an_endpoint_on_another_machine_has_only_its_override() -> Result<()> {
     let (hub, endpoints) = Hub::with_endpoints().await?;
-    endpoints.configure("https://models.example.test/v1", Some(KEY));
+    // An address, because a name would be looked up.
+    endpoints.configure("https://10.0.0.9/v1", Some(KEY));
     assert_eq!(hub.window("endpoint:fixture").await?, None);
     hub.override_window("served", 1_000).await?;
     assert_eq!(hub.window("endpoint:fixture").await?, Some(1_000));
