@@ -148,12 +148,16 @@ struct Fixture<'a> {
 
 impl Fixture<'_> {
     fn begin(&self, step: &str) -> Result<NativeFuture> {
+        self.begin_with_epoch(step, ConfigEpoch::unpublished())
+    }
+
+    fn begin_with_epoch(&self, step: &str, epoch: ConfigEpoch) -> Result<NativeFuture> {
         let bound = self
             .registry
             .native(step)
             .with_context(|| format!("{step} is bound"))?;
         let attempt = AttemptContext {
-            epoch: ConfigEpoch::unpublished(),
+            epoch,
             utc_anchor: SystemTime::now(),
         };
         Ok(bound.run(NativeStop(self.stop.subscribe()), Some(&attempt), None))
@@ -656,6 +660,43 @@ fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Resu
                 "aged staged orphan survives retention"
             );
         }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn comms_retention_uses_one_age_and_the_configured_batch_limit() -> Result<()> {
+    with_bound_steps(|fixture| {
+        let orphans = [fixture.storage.join("one"), fixture.storage.join("two")];
+        for orphan in &orphans {
+            std::fs::write(orphan, b"old unreferenced attachment")?;
+            age_attachment(orphan)?;
+        }
+        let run = |days: i64| -> Result<()> {
+            let epoch = ConfigEpoch {
+                revision: days,
+                active_values: Arc::new(serde_json::Map::from_iter([
+                    ("communications.retention_days".to_owned(), days.into()),
+                    ("communications.retention_batch_limit".to_owned(), 1.into()),
+                ])),
+            };
+            let result = fixture
+                .runtime
+                .block_on(fixture.begin_with_epoch(COMMS, epoch)?);
+            assert!(result.ok, "{:?}", result.error);
+            Ok(())
+        };
+
+        let row_attachment = fixture.storage.join("old.txt");
+        run(50)?;
+        assert!(row_attachment.is_file());
+        assert!(orphans.iter().all(|orphan| orphan.is_file()));
+        run(30)?;
+        assert!(!row_attachment.exists());
+        assert_eq!(orphans.iter().filter(|orphan| orphan.is_file()).count(), 1);
+        run(30)?;
+        assert!(orphans.iter().all(|orphan| !orphan.exists()));
         Ok(())
     })
 }
