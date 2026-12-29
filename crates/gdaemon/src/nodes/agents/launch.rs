@@ -17,7 +17,7 @@ use super::{
     code_index,
     executable::find_on_path,
     provider_command::build_command,
-    provider_env::{EnvInputs, build_env, insert_identity, merge_spawn_path},
+    provider_env::{EnvInputs, build_env, policy_env},
     repair::require_mcp,
     sandbox::{
         PolicyInputs, explicit_provider_controls, operator_bootstrap_path,
@@ -411,21 +411,7 @@ fn policy_inputs(
     cwd: &Path,
     prompt_file: &Path,
 ) -> anyhow::Result<PolicyInputs> {
-    // Keep ambient inputs available to policy resolution so it can protect configured paths.
-    let mut env = context.ambient.clone();
-    env.extend(context.cache_env.clone());
-    insert_identity(&mut env, payload, &context.front_door_url, prompt_file);
-    let extra_path = payload.extra_env.get("PATH");
-    anyhow::ensure!(
-        extra_path
-            .into_iter()
-            .chain(env.get("PATH"))
-            .any(|path| path.split(':').any(|entry| !entry.is_empty())),
-        "sandboxed spawn requires PATH"
-    );
-    if let Some(path) = extra_path {
-        merge_spawn_path(&mut env, path, gobby_home, &context.ambient);
-    }
+    let env = policy_env(payload, context, gobby_home, prompt_file)?;
     Ok(PolicyInputs {
         project_name: payload.project_name.clone(),
         provider: payload.provider.clone(),
@@ -462,6 +448,11 @@ fn policy_inputs(
         persistent_workspace: false,
         read_all_agent_workspaces: false,
         predecessor_workspace_folders: Vec::new(),
+        endpoint_host: payload
+            .api_base
+            .as_deref()
+            .and_then(|base| reqwest::Url::parse(base.trim()).ok())
+            .and_then(|base| Some(base.host_str()?.trim_matches(['[', ']']).to_owned())),
     })
 }
 

@@ -8,7 +8,7 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::agent_spawn::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth};
+use gobby_daemon::agent_spawn::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth};
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
@@ -28,6 +28,8 @@ use crate::fixture_database::migrated_database;
 #[cfg(unix)]
 #[path = "mcp_spawn_checkout_admission.rs"]
 mod checkout_admission;
+#[path = "mcp_spawn_endpoints.rs"]
+mod endpoints;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
 #[path = "mcp_spawn_model_refresh.rs"]
@@ -96,6 +98,15 @@ pub(crate) struct FakeIo {
     /// The definition's model after a recollection.
     model_switch: OnceLock<(Arc<Pool>, &'static str)>,
     preflight_modes: Mutex<Vec<Option<String>>>,
+    /// The answer for every `endpoint:` model. A plain model has none.
+    endpoint: Mutex<Option<Result<SpawnEndpoint, &'static str>>>,
+    endpoint_requests: Mutex<Vec<(String, String)>>,
+    endpoint_pause: Option<Arc<Pause>>,
+    /// One stored secret, its name and its value.
+    secret: Option<(&'static str, &'static str)>,
+    secret_pause: Option<Arc<Pause>>,
+    /// What each launch was to start, on the hub or on a node.
+    payloads: Mutex<Vec<SpawnPayload>>,
 }
 
 #[cfg(unix)]
@@ -143,6 +154,7 @@ impl SpawnIo for FakeIo {
                 .lock()
                 .unwrap()
                 .push(payload.code_index_preflight.clone());
+            self.payloads.lock().unwrap().push(payload.clone());
             Some(LaunchPlan::new(
                 Vec::new(),
                 Default::default(),
@@ -187,6 +199,39 @@ impl SpawnIo for FakeIo {
                     .expect("switch the definition's model");
             }
             refreshed
+        })
+    }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        Box::pin(async move {
+            if !model.starts_with("endpoint:") {
+                return Ok(None);
+            }
+            self.endpoint_requests
+                .lock()
+                .unwrap()
+                .push((provider.to_owned(), model.to_owned()));
+            if let Some(pause) = &self.endpoint_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            self.endpoint.lock().unwrap().clone().transpose()
+        })
+    }
+
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            if let Some(pause) = &self.secret_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            self.secret
+                .filter(|(stored, _)| *stored == name)
+                .map(|(_, value)| value.to_owned())
         })
     }
 
@@ -257,6 +302,7 @@ impl SpawnIo for FakeIo {
                     *self.received_credential_roots.lock().unwrap() =
                         payload.credential_authority_roots.clone();
                     *self.received_sandbox.lock().unwrap() = Some(payload.sandbox.clone());
+                    self.payloads.lock().unwrap().push((*payload).clone());
                     self.node.fetch_add(1, Ordering::SeqCst);
                     if self.lose_node_reply {
                         LaunchOutcome::InDoubt
@@ -415,6 +461,14 @@ impl SpawnIo for PausedPreparation {
 
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
         self.effects.sandbox_settings()
+    }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        self.effects.local_endpoint(provider, model)
     }
 }
 

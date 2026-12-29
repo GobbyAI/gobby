@@ -1517,6 +1517,14 @@ impl SpawnIo for PromptStop {
     fn sandbox_settings(&self) -> Option<Arc<serde_json::Map<String, Value>>> {
         None
     }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<crate::agent_spawn::SpawnEndpoint>, &'static str>> {
+        panic!("launch prompt retirement prepares no endpoint");
+    }
 }
 
 #[tokio::test]

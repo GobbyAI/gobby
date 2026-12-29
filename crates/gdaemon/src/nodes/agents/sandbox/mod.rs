@@ -116,6 +116,9 @@ pub struct PolicyInputs {
     /// Existing same-definition predecessors selected by the hub's persistence,
     /// sequence and live-holder checks. Refresh at every launch/resume.
     pub predecessor_workspace_folders: Vec<PathBuf>,
+    /// The host of the model server the provider is pointed at. The run may reach it, and the
+    /// provider's key is injected there.
+    pub endpoint_host: Option<String>,
 }
 
 /// The resolved policy for one `srt` run.

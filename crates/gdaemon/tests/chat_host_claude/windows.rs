@@ -1,4 +1,5 @@
 //! The context window of a chat's model, and the observed limit of an endpoint on this machine.
+use gobby_ai::llm::endpoint_prepare::prepare_launch;
 use gobby_chat::hosts::claude::ports::{ClaudePort, PreparedModel};
 use serde_json::json;
 
@@ -170,6 +171,11 @@ async fn the_stored_route_follows_the_model() -> Result<()> {
     assert_eq!(observation["effective_limit"], 4_096);
     let stored = hub.stored(&hub.target).await?.context("variables")?.0;
     assert!(!stored.to_string().contains(KEY));
+    // An agent launched on the endpoint gets the same route.
+    let idle = Box::pin(async { false });
+    let launch = prepare_launch(&hub.port.ai, "claude", "endpoint:fixture", idle).await;
+    let launch = launch.map_err(anyhow::Error::msg)?.context("an endpoint")?;
+    assert_eq!(launch.stored_route(), Some(route));
 
     for (selector, endpoint, model) in [
         ("endpoint:fixture/other", "endpoint:fixture", "other"),

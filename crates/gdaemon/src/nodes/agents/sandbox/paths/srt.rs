@@ -359,14 +359,15 @@ fn provider_control_write_paths(
     dedupe(paths)
 }
 
-/// `allowed_domains`: provider, operator, Git, registry, and loopback domains.
-fn allowed_domains(config: &Sandbox, provider: &str) -> Vec<String> {
+/// `allowed_domains`: provider, operator, endpoint, Git, registry, and loopback domains.
+fn allowed_domains(config: &Sandbox, provider: &str, endpoint: Option<&str>) -> Vec<String> {
     let mut domains: Vec<String> = tables::provider_domains(provider)
         .iter()
         .chain(tables::provider_auth_domains(provider))
         .map(|domain| domain.to_string())
         .collect();
     domains.extend(config.allowed_domains.iter().cloned());
+    domains.extend(endpoint.map(str::to_owned));
     if config.allow_git_network {
         domains.extend(tables::GIT_DOMAINS.iter().map(|domain| domain.to_string()));
     }
@@ -387,11 +388,16 @@ fn allowed_domains(config: &Sandbox, provider: &str) -> Vec<String> {
 }
 
 /// `credential_env_vars` filtered to the names the run environment actually carries.
-fn credential_env_vars(provider: &str, env: &BTreeMap<String, String>) -> Vec<CredentialEnv> {
+fn credential_env_vars(
+    provider: &str,
+    env: &BTreeMap<String, String>,
+    endpoint: Option<&str>,
+) -> Vec<CredentialEnv> {
     let inject_hosts = dedupe(
         tables::provider_domains(provider)
             .iter()
-            .map(|host| host.to_string()),
+            .map(|host| host.to_string())
+            .chain(endpoint.map(str::to_lowercase)),
     );
     tables::credential_env(provider)
         .iter()
@@ -806,7 +812,7 @@ pub(in crate::nodes::agents::sandbox) fn compute(
         deny_read_paths,
         deny_write_paths,
         literal_deny_write_paths: git_paths.protected,
-        allowed_domains: allowed_domains(config, provider),
+        allowed_domains: allowed_domains(config, provider, inputs.endpoint_host.as_deref()),
         denied_domains: dedupe(
             config
                 .denied_domains
@@ -815,7 +821,7 @@ pub(in crate::nodes::agents::sandbox) fn compute(
                 .map(|domain| domain.to_lowercase()),
         ),
         allow_unix_sockets,
-        credential_env_vars: credential_env_vars(provider, env),
+        credential_env_vars: credential_env_vars(provider, env, inputs.endpoint_host.as_deref()),
         provider: provider.to_string(),
     })
 }

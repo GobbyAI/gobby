@@ -11860,6 +11860,16 @@ Native related-memory lookup uses the verified session or agent project for conf
 - A failed or declined collection keeps the refusal. The time the collection takes is subtracted from the launch limit. A model that changes between the check and the admission refuses the launch.
 - A provider without an authoritative catalog launches as before, unless another spawn provider serves the model; then the launch is refused, as in Python.
 
+### #26001 Native launches run on generation endpoints
+
+- `prepare_launch` (`crates/gai/src/llm/endpoint_prepare.rs`) ports `resolve_spawn_generation_endpoint`. The run row stores the resolved model. The resume metadata keeps the selector, so a relaunch selects the endpoint again.
+- **Difference from Python, Codex:** a Responses endpoint with a loopback address counts as local. Python never counts one.
+- **Difference from Python, definitions:** an agent definition whose `api_base` or `api_token` names `DATABASE_URL` or a `GOBBY_` name, as a variable or as a secret, is refused before anything is read (Josh, 2026-12-28 3:08 PM Central, through gobby#23332).
+- **Difference from Python, secrets:** `$secret:NAME` as the `api_token` of an agent definition reads the global secret, as in an endpoint's configuration. A missing or empty secret refuses the launch before any row is written (same answer).
+- **Difference from Python, the daemon's own key:** a run on another server address gets that server's key or, without one, a placeholder. The provider's other key and sign-in variables are unset for that run. Python leaves the daemon's own there. A run on the provider's own server is unchanged (same answer).
+- **Difference from Python, relaunch:** a relaunch prepares the endpoint as a fresh launch does, including the check that its model is served or loaded.
+- **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
+
 ### CIX-2 hourly prune (#27219)
 
 - R4 owns a separate hourly prune group on the hub or standalone daemon. The first tick waits one hour. The group binds behind `CP-WAVE3-CUT` with both code-index and Cron Native, an admitted native Cron lease, and the matching serve-pool fence. Both routes default to Proxy.

@@ -1,6 +1,6 @@
 use chrono::Utc;
 use gobby_agents::spawn_initial_variables::{
-    SpawnVariableFacts, SpawnVariableReasoning, build_initial_variables,
+    SpawnLocalContext, SpawnVariableFacts, SpawnVariableReasoning, build_initial_variables,
 };
 use gobby_agents::spawn_prepare::{FreshSpawn, SpawnTaskLease, prepare_fresh_spawn_in};
 use gobby_agents::spawn_resume_metadata::{ResumeLaunchFacts, build_resume_metadata};
@@ -239,6 +239,14 @@ pub(super) async fn prepare(
             worktree_id: worktree_id.as_deref(),
             clone_id: clone_id.as_deref(),
             reused_worktree: worktree_id.is_some(),
+            local_context: selection
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.local_context.as_ref())
+                .map(|(route, observation)| SpawnLocalContext {
+                    route,
+                    observation: Some(observation),
+                }),
             ..SpawnVariableFacts::default()
         },
     );
@@ -315,11 +323,14 @@ pub(super) async fn prepare(
         git_branch: selection.checkout.branch.as_deref(),
         workspace_path: Some(cwd),
         owns_workspace: selection.machine == host.machine,
-        is_local: false,
+        is_local: selection
+            .endpoint
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.launch.is_local),
         sandbox_enabled: true,
         sandbox_policy_hash: None,
         prompt: &args.prompt,
-        model: selection.model.as_deref(),
+        model: selection.launch_model(),
         reasoning,
         reasoning_message: resolved_reasoning.message.as_deref(),
         timeout_seconds: selection.run_timeout(args).map(|seconds| seconds as f32),
