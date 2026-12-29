@@ -11970,6 +11970,13 @@ Native related-memory lookup uses the verified session or agent project for conf
 - After the replacement binds, a fenced Cron write retires the old system schedule by exact name and handler. It preserves the job ID and run history. Only then does startup publish the worker exclusion and start the periodic driver. A same-handler user job uses the bound prune step through native Cron. If a prune pass already holds the slot, the user run records `skipped` and the active pass continues.
 - At RED pin `839107eb740f16aa6fd33d9229444e4d3d8ca163`, the two registration tests compiled and reached the expected missing-owner assertions. CIX-2 activation still requires the named cut and its live verification.
 
+### #27543 Direct pane I/O during a daemon outage
+
+- `gclient send-keys` and `capture-pane` accept `--direct` with a local terminal UUID or full numeric pane reference. The client uses the local host credential, verifies the live committed terminal, and prints the resolved UUID on stderr. A UUID resolves through the host inventory without a pane map.
+- Numeric references use the last committed layout published to `direct-pane-refs.json`. Native workspace cleanup withdraws that map before editing the layout and republishes it afterward. Numeric I/O refuses a missing map or an epoch mismatch.
+- While workspace operations are proxied, Python publishes layout changes through the workspace event broker. A crash between a Python layout commit and publication can leave the previous numeric mapping on disk. When working through an outage after a layout change, use the stable terminal UUID. This publication window ends when the native owner takes over workspace mutations and withdraws the map before each commit.
+- The hook permits the scoped direct shell invocations on connection refusal by default. An owner-only `hook-outage.json` in the Gobby home with `{"direct_pane_io": false}` disables that admission. An invalid policy closes it.
+
 ### Native MCP transport (#27504)
 
 - Failed opens retain the Python SDK's status and body. Native MCP issues a session ID only after it accepts initialization and creates an owned entry. A failed open omits the provisional session header the SDK can issue.
