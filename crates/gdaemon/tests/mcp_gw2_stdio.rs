@@ -44,7 +44,7 @@ use crate::common::gw2_harness::{
 };
 use crate::common::rest_fixture::{
     AGENT_SESSION, Ctx, DISPATCH_PROJECT, Ep, Fixture, Handed, Hub, NATIVE, NATIVE_BRIEF, REMOTE,
-    SIGNING_KEY, TICKET, agent_bearer, allow,
+    SIGNING_KEY, TICKET, agent_bearer, allow, seed_agent_sessions,
 };
 use crate::http_replay::corpus::{self, Case, Kind};
 use crate::http_replay::{Transports, mcp_session, observe, open_window, v3_manifest};
@@ -1022,6 +1022,9 @@ fn relayed(fixture: &Fixture) -> Vec<String> {
 fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        seed_agent_sessions(&hub.pool, &[AGENT_SESSION])
+            .await
+            .unwrap();
         let fixture = Fixture::new(&hub).await;
         let list = format!("GET /api/mcp/{NATIVE}/tools");
         // Python knows no Native server, so the Native entries are the whole list.
@@ -1099,6 +1102,7 @@ fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
             )],
             "the Native handler ran once"
         );
+        assert!(fixture.log.contexts().is_empty());
         assert_eq!(fixture.log.phases(), ["before", "after"], "one op a phase");
         assert_eq!(
             (fixture.log.sends(), relayed(&fixture)),

@@ -533,10 +533,10 @@ fn assert_admitted_without_a_worker(
     );
 
     std::thread::sleep(Duration::from_secs(2));
-    let tasks = get(port, "/api/tasks");
+    let unclaimed = get(port, "/api/unclaimed-probe");
     assert!(
         !root.path().join("backend-started").exists(),
-        "no backend child was spawned; /api/tasks answered {tasks:?}"
+        "no backend child was spawned; /api/unclaimed-probe answered {unclaimed:?}"
     );
     assert_eq!(
         count(run, "SELECT count(*) FROM deployment_runtime")?,
@@ -544,7 +544,7 @@ fn assert_admitted_without_a_worker(
         "the lease's row is held"
     );
     assert_eq!(
-        tasks,
+        unclaimed,
         Some((404, not_found())),
         "a row no family claims answers Python's 404"
     );
@@ -2286,7 +2286,7 @@ fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()
     let authorization = format!("Authorization: Bearer {key}\r\n");
 
     assert_eq!(
-        send_get(root.ports.http, "/api/tasks", &authorization),
+        send_get(root.ports.http, "/api/unclaimed-probe", &authorization),
         Some((404, not_found())),
         "an authenticated unclaimed row answers Python's 404 without dialing\nfixture stderr:\n{}",
         boot.stderr()
@@ -2336,7 +2336,7 @@ mod in_process {
     use super::not_found;
 
     /// A path no family's prefix covers.
-    const UNCLAIMED: &str = "/api/tasks";
+    const UNCLAIMED: &str = "/api/unclaimed-probe";
     /// A path under the native health family's prefix that its router does not route.
     const UNDER_PREFIX: &str = "/api/health/unrouted-probe";
     /// A WebSocket upgrade path no family claims.

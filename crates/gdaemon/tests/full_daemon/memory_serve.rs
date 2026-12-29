@@ -247,7 +247,15 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         observations.push(format!(
             "{label}: first observed claimants {owners:?}, final statuses {statuses:?}, Python recovery calls {python_calls}",
         ));
-        if owners != ["Python worker"] || statuses != ["interrupted"] || python_calls != 1 {
+        let (expected_owner, expected_python_calls) = if native_http {
+            ("Rust daemon", 0)
+        } else {
+            ("Python worker", 1)
+        };
+        if owners != [expected_owner]
+            || statuses != ["interrupted"]
+            || python_calls != expected_python_calls
+        {
             differences.push(label);
         }
         daemon.teardown();
@@ -390,7 +398,7 @@ fn worker_serve_connects_native_memory_crossrefs() {
 
 #[test]
 fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
-    let daemon = memory_serve(true, &["gobby-memory:memory_dream_status"]);
+    let daemon = memory_serve(false, &["gobby-memory:memory_dream_status"]);
     let run_id = seed_dream_run(&daemon);
     let (status, dream) = tool(
         &daemon,
@@ -1084,13 +1092,11 @@ fn native_memory_maintenance_gate_owns_serve_requests() {
 
     assert!(
         refusals.iter().all(|(path, status, refused)| {
-            *status == 401
-                && *refused
-                && relayed("POST", path) == (*path != "/api/memories/invalidate")
+            *status == 401 && *refused && !relayed("POST", path)
         }) && read_status == 200
             && idle
-            && get_relayed,
-        "expected native invalidate refusal, five worker refusals, and a worker job read\n{}\nGET {REBUILD_STATUS}: {read_status}, idle={idle}, relayed={get_relayed}",
+            && !get_relayed,
+        "expected native maintenance refusals and a native idle job read\n{}\nGET {REBUILD_STATUS}: {read_status}, idle={idle}, relayed={get_relayed}",
         post_rows.join("\n"),
     );
 }

@@ -15,6 +15,7 @@ use gobby_comms::runtime::{ActiveChannels, AdapterFactory};
 use gobby_comms::store::StoreError;
 use gobby_comms::telegram_actions::{ActionSession, OperatorConversation};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolServer};
+use gobby_core::write_fence::WriteFence;
 use gobby_runtime::secrets::SecretStore;
 
 use crate::comms_activation::{CommsActions, CommsActivation, NativeCommsInputs};
@@ -37,6 +38,18 @@ impl LiveOwner {
             .mode(0o700)
             .create(home.join("comms_attachments"))?;
         let pool = Arc::clone(&fixture.handles.pool);
+        // Every mirror test owns a fresh database and simulates the active daemon.
+        const DEPLOYMENT: &str = "stopmirrorowner1";
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO deployment_runtime
+                    (deployment_token, fencing_epoch, grant_signing_secret)
+                 VALUES ($1, 1, 'fixture')",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+        pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
         let config = fixture.handles.config.clone();
         let activation = CommsActivation::compose(
             true,

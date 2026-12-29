@@ -1330,10 +1330,11 @@ mod worker_creation {
         extensions.insert(gobby_ingress::Door::default());
         let (config_publisher, config) = config_channel(ConfigEpoch {
             revision: 1,
-            active_values: Arc::new(serde_json::Map::from_iter([(
-                "hooks.adapter_timeout".to_owned(),
-                json!(2.0),
-            )])),
+            // The default reserve is as long as this timeout, which refuses every tool.
+            active_values: Arc::new(serde_json::Map::from_iter([
+                ("hooks.adapter_timeout".to_owned(), json!(2.0)),
+                ("hooks.blocking_call_reserve".to_owned(), json!(0.0)),
+            ])),
         });
         let publisher = Arc::new(BroadcastBrokerPublisher::new(BroadcastBroker::default()));
         let mut lanes = fixture_lane_handles(Arc::clone(&pool), publisher.clone());

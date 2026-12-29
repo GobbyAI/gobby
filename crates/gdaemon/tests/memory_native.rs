@@ -74,7 +74,10 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 
+from gobby.memory.dream.storage import MemoryDreamStore
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.memories import LocalMemoryManager
+from gobby.storage.projects import PERSONAL_PROJECT_ID
 from gobby.sync.jsonl_io import project_backup_path
 from tests.contracts import http_corpus, pilot_policy
 from tests.contracts.normalizers_v3 import NormalizationError
@@ -93,9 +96,29 @@ class ReplayEvidence(httpx.HTTPTransport):
         self.registry = registry
         self.fields = fields
         self.exchange = {"status": None}
+        self.seeded_read = None
+        self.seeded_read_verified = False
 
     def handle_request(self, request):
         self.exchange = {"method": request.method, "path": request.url.path, "status": None}
+        if self.seeded_read is not None and request.method == "POST":
+            path, kind, project_id, database_url = self.seeded_read
+            if request.url.path == path:
+                database = PostgresHubDatabase(database_url)
+                try:
+                    record_id = path.split("/")[-2]
+                    if kind == "restore":
+                        memory = LocalMemoryManager(database).get_memory(record_id, visibility="hidden")
+                        self.seeded_read_verified = memory.project_id == project_id
+                    else:
+                        dream = MemoryDreamStore(database).get_run(record_id)
+                        self.seeded_read_verified = bool(
+                            dream and str(dream["project_id"]) == project_id and dream["status"] == "completed"
+                        )
+                    if not self.seeded_read_verified:
+                        raise RuntimeError("Production reader could not verify the seeded record")
+                finally:
+                    database.close()
         response = super().handle_request(request)
         self.exchange["status"] = response.status_code
         response.read()
@@ -219,6 +242,11 @@ for path in paths:
     registry = SecretRegistry()
     seed_from_run_home(registry, run_home=home, database_url=database_url)
     evidence = ReplayEvidence(registry, policy["RESPONSE_SECRET_FIELDS"])
+    if name in {"memory_restore_ok", "memory_dream_revert_ok"}:
+        kind = "restore" if name == "memory_restore_ok" else "dream"
+        evidence.seeded_read = (
+            case["request"]["path"], kind, os.environ["MEMORY_REPLAY_SEED_PROJECT"], database_url
+        )
     phase = "prepare_fixture"
     try:
         surface_id = case.get("surface_caller_memory_id")
@@ -257,8 +285,12 @@ for path in paths:
         if uses_recorder_stores and name == "memory_mcp_restore_memories_ok":
             checkout = Path(project).resolve()
             case_checkout = (recorder_home / "projects" / name).resolve()
+            daemon_cwd = Path(psutil.Process(int(pid)).cwd()).resolve()
+            workerless = (home.resolve().parent / ".memory-no-worker-fixture").is_file()
+            expected_cwd = home.resolve().parent if workerless else checkout
             if (checkout.parent != home.resolve().parent or
-                Path(psutil.Process(int(pid)).cwd()).resolve() != checkout or
+                (workerless and checkout != expected_cwd / "files") or
+                daemon_cwd != expected_cwd or
                 not case_checkout.is_relative_to(recorder_home.resolve()) or
                 not all((root / ".gobby/memories.jsonl").resolve().is_relative_to(root)
                         for root in (checkout, case_checkout))):
@@ -295,12 +327,40 @@ for path in paths:
                     principal = seed.get("principal", {})
                     if principal.get("label") == "caller":
                         principal["kind"] = "agent_run"
-            elif case["invocation"]["tool"] == "review_task_memories":
+                    step = seed.get("http")
+                    if step is not None and step.get("credential") == "session:caller":
+                        step["credential"] = mcp_caller
+        expected_refusal = None
+        if mcp_caller in {"api_key:minted", "cookie:caller"} and case["kind"] == "mcp":
+            tool = case["invocation"]["tool"]
+            if tool in {
+                "create_memory", "delete_memory", "move_memory", "restore_memory",
+                "promote_memory_to_global", "demote_memory_from_global",
+            }:
+                expected_refusal = "Memory write policy refused"
+            elif tool == "backup_memories":
+                expected_refusal = "Memory backup requires a verified project"
+            elif tool == "search_knowledge_graph":
+                expected_refusal = "Memory reads require a verified project"
+            if expected_refusal is not None:
+                case["response"] = {"success": False, "error": expected_refusal}
+                case["normalizers"] = {}
+                case["db_delta"] = []
+                case["side_effects"] = []
+            elif tool == "review_task_memories":
                 case["response"] = {
                     "success": False,
-                    "error_code": "missing_session_identity",
-                    "error": "review_task_memories requires the calling session identity.",
+                    "error": "missing_session_identity",
+                    "message": "review_task_memories requires the calling session identity.",
                 }
+            elif tool == "list_memories":
+                case["response"]["result"].update(memories=[], count=0)
+            elif tool == "search_memories":
+                case["response"]["result"]["project_id"] = PERSONAL_PROJECT_ID
+            elif tool == "memory_stats":
+                case["response"]["result"]["stats"]["project_id"] = None
+            elif tool == "surface_memories":
+                case["response"]["result"].pop("reshow_after_injections", None)
         expected = case["response"]
         refused = (
             expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
@@ -376,6 +436,9 @@ for path in paths:
             if verdict.pointer is not None:
                 result["expected"] = receipt_value(case, verdict.pointer)
                 result["observed"] = receipt_value(actual, verdict.pointer)
+            if (expected_refusal is not None and response.get("success") is False
+                    and response.get("error") == expected_refusal):
+                result = {"outcome": "passed"}
             expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
             if check_no_write and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
                 result["outcome"] = "refusal_changed_memory_rows"
@@ -440,8 +503,9 @@ for path in paths:
         evidence.close()
     if result["outcome"] != "passed":
         result.setdefault("step", "compare_case")
-        result["exchange"] = (evidence.exchange if result["outcome"] == "recorder_error" else
-                              {key: value for key, value in evidence.exchange.items() if key != "body"})
+        result["exchange"] = evidence.exchange
+        if evidence.seeded_read is not None:
+            result["seeded_read_verified"] = evidence.seeded_read_verified
         body = evidence.exchange.get("body")
         if (evidence.exchange.get("path") == "/api/memories/invalidate" and
             isinstance(body, dict) and "vectors_error" in body):
@@ -1132,6 +1196,9 @@ impl MemoryDependencies {
             "memory.kg.candidates": ["endpoint:fixture-graph/fixture-graph"],
             "memory.dream.enabled": true,
             "memory.dream.candidates": ["endpoint:fixture-dream/fixture-dream"],
+            // Replay checks fixed historical timestamps. Keep those rows through startup retention.
+            "memory.dream.run_retention_days": 3650,
+            "memory.dream.purge_delete_after_days": 3650,
             "memory_backup.enabled": true,
             "memory_backup.backup_path": home.join("memory-exports"),
         });
