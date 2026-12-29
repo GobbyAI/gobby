@@ -106,7 +106,7 @@ pub(super) async fn delete_runs(
     runs: &[(&String, &DateTime<Utc>)],
 ) -> Result<(), TransactionError> {
     if !runs.is_empty() {
-        let (keys, observed): (Vec<_>, Vec<_>) = runs.iter().copied().unzip();
+        let (keys, observed): (Vec<&String>, Vec<&DateTime<Utc>>) = runs.iter().copied().unzip();
         tx.execute(
             "DELETE FROM session_reported_usage AS stored
              USING unnest($2::text[], $3::timestamptz[]) AS prior(run_key, observed_at)
