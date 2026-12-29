@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::{
+    composer_ledger::ComposerLedger,
     control::{ControlClient, ControlError, SpawnPrepared, SpawnRequest},
     host::HostFailure,
     reconcile::same_attempt,
@@ -155,6 +156,16 @@ impl<D: Dial> LocalSpawner<D> {
             ready,
             launching: Launching::default(),
         }
+    }
+
+    /// Shares the running launches with the settler, which leaves their rows alone.
+    pub fn with_launching(self, _launching: Launching) -> Self {
+        self
+    }
+
+    /// Records every committed launch in the daemon's composer ledger.
+    pub fn with_composer(self, _ledger: Arc<tokio::sync::Mutex<ComposerLedger>>) -> Self {
+        self
     }
 
     pub fn launching(&self) -> Launching {

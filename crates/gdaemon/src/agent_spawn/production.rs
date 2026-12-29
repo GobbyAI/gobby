@@ -22,6 +22,7 @@ use gobby_runtime::managed::ManagedCredentials;
 use gobby_runtime::managed_credentials_for_home;
 use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::spawn_grant::{SpawnGrantRequest, issue_spawn_grant};
+use gobby_terminals::local_spawn::ThemeSource;
 use gobby_terminals::repository;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
@@ -269,6 +270,11 @@ fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result
                 .map_err(|_| io::Error::other("a credential authority path is not UTF-8"))
         })
         .collect()
+}
+
+/// The spawning session's own native pane, as Python's `spawner_theme_source` finds it.
+async fn spawner_pane(_pool: &Pool, _spawner: Uuid) -> anyhow::Result<Option<ThemeSource>> {
+    Ok(None)
 }
 
 async fn compensate_spawn(

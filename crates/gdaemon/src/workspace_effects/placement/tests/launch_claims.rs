@@ -146,6 +146,62 @@ async fn a_later_recovery_keeps_the_claims_and_releases_a_settled_one() -> Resul
     Ok(())
 }
 
+/// The placement cannot be read while its launch settles, and can be read again later.
+#[tokio::test]
+async fn a_settled_placement_is_released_once_it_can_be_read_again() -> Result<()> {
+    let daemon = Daemon::new().await?;
+    let settler = daemon.settler(Duration::from_secs(150))?;
+    let hold = daemon.launching.hold(ATTEMPT.terminal_id);
+    recover(&settler, vec![hosted()]).await?;
+    let in_flight = || {
+        daemon
+            .occupancy
+            .workspace_spawns_in_flight(&[ATTEMPT.pane_id])
+    };
+    assert_eq!(in_flight(), Ok(vec![ATTEMPT.pane_id]));
+    let database = daemon.fixture.pool.get().await?;
+    database
+        .execute(
+            "DELETE FROM workspace_panes WHERE id = $1",
+            &[&ATTEMPT.pane_id],
+        )
+        .await?;
+    database
+        .batch_execute("ALTER TABLE workspaces RENAME TO unreadable_workspaces")
+        .await?;
+
+    drop(hold);
+    recover(&settler, vec![hosted()]).await?;
+    assert_eq!(daemon.state(ATTEMPT.terminal_id).await?, State::Exited);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        in_flight(),
+        Ok(vec![ATTEMPT.pane_id]),
+        "nothing proves yet that the placement has settled"
+    );
+
+    database
+        .batch_execute("ALTER TABLE unreadable_workspaces RENAME TO workspaces")
+        .await?;
+    let released = tokio::time::timeout(Duration::from_secs(15), async {
+        while in_flight() != Ok(Vec::new()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        released.is_ok(),
+        "the claims stay until the daemon restarts"
+    );
+    assert_eq!(
+        daemon
+            .occupancy
+            .terminal_spawns_in_doubt(&[ATTEMPT.terminal_id]),
+        Ok(Vec::new())
+    );
+    Ok(())
+}
+
 /// The fixture's workspace attempt is old and its host does not list it.
 #[tokio::test]
 async fn a_running_launch_keeps_its_row_until_it_ends() -> Result<()> {

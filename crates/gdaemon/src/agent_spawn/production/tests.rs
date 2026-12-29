@@ -17,6 +17,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::SystemTime;
 
+mod theme;
+
 const DEPLOYMENT: &str = "9800000000000001";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
