@@ -32,9 +32,9 @@ mod preparation;
 #[path = "tests/provider_mode.rs"]
 mod provider_mode;
 mod recipients;
-mod retirement;
 #[path = "tests/relaunch.rs"]
 mod relaunch;
+mod retirement;
 pub(super) mod storage;
 #[cfg(unix)]
 pub(super) mod watchdog_fixture;
