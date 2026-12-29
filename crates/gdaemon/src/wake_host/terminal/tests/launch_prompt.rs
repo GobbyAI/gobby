@@ -2123,6 +2123,14 @@ impl SpawnIo for RelaunchIo {
         false
     }
 
+    fn local_endpoint<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<crate::agent_spawn::SpawnEndpoint>, &'static str>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn launch<'a>(
         &'a self,
         launch: AdmittedLaunch<'a>,
