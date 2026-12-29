@@ -34,30 +34,30 @@ const ROW: &[&str] = &[
 ];
 
 const GROUP: Click<'static> = Click {
-    command: "gobby worktrees",
-    usage: "Usage: gobby worktrees [OPTIONS] COMMAND [ARGS]...",
+    command: "worktrees",
+    usage: "Usage: gobby worktrees [OPTIONS] COMMAND [ARGS]...\n",
 };
 const LIST: Click<'static> = Click {
-    command: "gobby worktrees list",
-    usage: "Usage: gobby worktrees list [OPTIONS]",
+    command: "worktrees list",
+    usage: "Usage: gobby worktrees list [OPTIONS]\n",
 };
 const SHOW: Click<'static> = Click {
-    command: "gobby worktrees show",
-    usage: "Usage: gobby worktrees show [OPTIONS] WORKTREE_REF",
+    command: "worktrees show",
+    usage: "Usage: gobby worktrees show [OPTIONS] WORKTREE_REF\n",
 };
 const STALE: Click<'static> = Click {
-    command: "gobby worktrees stale",
-    usage: "Usage: gobby worktrees stale [OPTIONS]",
+    command: "worktrees stale",
+    usage: "Usage: gobby worktrees stale [OPTIONS]\n",
 };
 const STATS: Click<'static> = Click {
-    command: "gobby worktrees stats",
-    usage: "Usage: gobby worktrees stats [OPTIONS]",
+    command: "worktrees stats",
+    usage: "Usage: gobby worktrees stats [OPTIONS]\n",
 };
-const GROUP_HELP: &str = "\n\n  Manage git worktrees for parallel development.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  claim    Claim a worktree for a session (UUID or prefix).\n  cleanup  Clean up stale worktrees.\n  create   Create a new worktree for parallel development.\n  delete   Delete a worktree (UUID or prefix).\n  list     List worktrees.\n  release  Release a worktree (UUID or prefix).\n  show     Show details for a worktree (UUID or prefix).\n  stale    Detect stale worktrees.\n  stats    Show worktree statistics.\n  sync     Sync worktree with its base branch (UUID or prefix).\n";
-const LIST_HELP: &str = "\n\n  List worktrees.\n\nOptions:\n  -s, --status [active|stale|merged|abandoned]\n                                  Filter by status\n  -p, --project TEXT              Filter by project (name or UUID)\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
-const SHOW_HELP: &str = "\n\n  Show details for a worktree (UUID or prefix).\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
-const STALE_HELP: &str = "\n\n  Detect stale worktrees.\n\nOptions:\n  -d, --days INTEGER  Days of inactivity to consider stale\n  --json              Output as JSON\n  --help              Show this message and exit.\n";
-const STATS_HELP: &str = "\n\n  Show worktree statistics.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
+const GROUP_HELP: &str = "\n  Manage git worktrees for parallel development.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  claim    Claim a worktree for a session (UUID or prefix).\n  cleanup  Clean up stale worktrees.\n  create   Create a new worktree for parallel development.\n  delete   Delete a worktree (UUID or prefix).\n  list     List worktrees.\n  release  Release a worktree (UUID or prefix).\n  show     Show details for a worktree (UUID or prefix).\n  stale    Detect stale worktrees.\n  stats    Show worktree statistics.\n  sync     Sync worktree with its base branch (UUID or prefix).\n";
+const LIST_HELP: &str = "\n  List worktrees.\n\nOptions:\n  -s, --status [active|stale|merged|abandoned]\n                                  Filter by status\n  -p, --project TEXT              Filter by project (name or UUID)\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
+const SHOW_HELP: &str = "\n  Show details for a worktree (UUID or prefix).\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
+const STALE_HELP: &str = "\n  Detect stale worktrees.\n\nOptions:\n  -d, --days INTEGER  Days of inactivity to consider stale\n  --json              Output as JSON\n  --help              Show this message and exit.\n";
+const STATS_HELP: &str = "\n  Show worktree statistics.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
 const LIST_OPTIONS: &[ValueOption] = &[
     ValueOption {
         long: "--status",
