@@ -159,4 +159,32 @@ mod unix {
         output.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
+
+    #[cfg(test)]
+    #[test]
+    fn shadow_rotation_keeps_newest_private_records() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let directory = home.path().join("decisions/shadow");
+        let path = directory.join("tool_rerank.jsonl");
+        let record = |index| json!({"state": {"request": index}, "propositions": {}});
+        for index in 0..10_000 {
+            append(home.path(), record(index))?;
+        }
+        assert_eq!(count_lines(&File::open(&path)?)?, 10_000);
+
+        append(home.path(), record(10_000))?;
+
+        let lines = BufReader::new(File::open(&path)?).lines();
+        let retained: Vec<Value> = lines
+            .map(|line| Ok(serde_json::from_str::<Value>(&line?)?))
+            .collect::<anyhow::Result<_>>()?;
+        assert_eq!(retained.len(), 5_000);
+        for (index, entry) in (5_001..=10_000).zip(&retained) {
+            assert_eq!(entry["state"]["request"], index);
+            assert_eq!(entry["consumer"], "tool_rerank");
+        }
+        assert_eq!(fs::metadata(&directory)?.mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+        Ok(())
+    }
 }

@@ -178,6 +178,8 @@ struct Classifier {
     response_model: &'static str,
     second_batch_model: Option<&'static str>,
     reject_last_batch: bool,
+    deadline_probe: bool,
+    wire: Mutex<Vec<(usize, Duration)>>,
     first_batch_started: tokio::sync::Notify,
     first_batch_cancelled: AtomicBool,
 }
@@ -196,6 +198,10 @@ impl AiHost for Classifier {
             return self.generation.send(request);
         }
         Box::pin(async move {
+            self.wire
+                .lock()
+                .expect("classifier wire metrics")
+                .push((request.body.len(), request.timeouts.read));
             let body: Value = serde_json::from_slice(&request.body).expect("classifier request");
             let answers = body["questions"]
                 .as_object()
@@ -222,6 +228,15 @@ impl AiHost for Classifier {
                 .lock()
                 .expect("classifier requests")
                 .push(body);
+            if self.deadline_probe {
+                if answers.contains_key("c0") {
+                    let _cancel = MarkCancelled(&self.first_batch_cancelled);
+                    // Delay admission of the next sibling without advancing its own future.
+                    std::thread::sleep(Duration::from_millis(80));
+                    return std::future::pending().await;
+                }
+                return std::future::pending().await;
+            }
             if self.reject_last_batch {
                 if answers.contains_key("c64") {
                     self.first_batch_started.notified().await;
@@ -326,6 +341,8 @@ struct RerankCase<'a> {
     response_model: &'static str,
     second_batch_model: Option<&'static str>,
     reject_last_batch: bool,
+    deadline_probe: bool,
+    wire_byte_limit: Option<usize>,
     min_probability: f64,
     top_k: usize,
     probabilities: Vec<f64>,
@@ -341,6 +358,8 @@ impl Default for RerankCase<'_> {
             response_model: CLASSIFIER_MODEL,
             second_batch_model: None,
             reject_last_batch: false,
+            deadline_probe: false,
+            wire_byte_limit: None,
             min_probability: 0.7,
             top_k: 3,
             probabilities: vec![0.7, 0.9, 0.9, 0.69],
@@ -361,6 +380,8 @@ async fn classify_recommendations(
         response_model: case.response_model,
         second_batch_model: case.second_batch_model,
         reject_last_batch: case.reject_last_batch,
+        deadline_probe: case.deadline_probe,
+        wire: Mutex::new(Vec::new()),
         first_batch_started: tokio::sync::Notify::new(),
         first_batch_cancelled: AtomicBool::new(false),
     });
@@ -397,6 +418,7 @@ async fn classify_recommendations(
         "ai.decisions.wire_api": "systemone",
         "ai.decisions.model": CLASSIFIER_MODEL,
         "ai.decisions.identity_contract": "response_version",
+        "ai.decisions.max_request_bytes": case.wire_byte_limit,
         "ai.decisions.tool_rerank.mode": case.mode,
         "ai.decisions.tool_rerank.evaluated_model": case.evaluated_model,
         "ai.decisions.tool_rerank.evaluated_backend": case.evaluated_backend,
@@ -441,6 +463,73 @@ async fn classify_recommendations(
     assert_eq!(response.status, 200);
     assert!(fixture.log.relays().is_empty());
     Ok((response.body, host))
+}
+
+#[test]
+fn discovery_batches_fit_the_encoded_wire_byte_limit() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        const LIMIT: usize = 300;
+        let (response, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                wire_byte_limit: Some(LIMIT),
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(response["search_mode"], "decide", "{response}");
+        assert_eq!(response["recommendations"].as_array().unwrap().len(), 3);
+        let wire = host.wire.lock().expect("classifier wire metrics");
+        assert!(wire.len() > 1);
+        assert!(wire.iter().all(|&(bytes, _)| bytes <= LIMIT), "{wire:?}");
+        let requests = host.requests.lock().expect("classifier requests");
+        let keys: Vec<_> = requests
+            .iter()
+            .flat_map(|body| {
+                body["questions"]
+                    .as_object()
+                    .expect("classifier questions")
+                    .keys()
+                    .map(String::as_str)
+            })
+            .collect();
+        assert_eq!(keys, ["c0", "c1", "c2", "c3"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_classifier_batches_share_one_deadline() -> anyhow::Result<()> {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let (response, host) = classify_recommendations(
+            &hub,
+            RerankCase {
+                deadline_probe: true,
+                probabilities: vec![0.9; 65],
+                top_k: 33,
+                ..RerankCase::default()
+            },
+        )
+        .await?;
+        assert_eq!(response["search_mode"], "hybrid", "{response}");
+        assert!(host.first_batch_cancelled.load(Ordering::Acquire));
+        let wire = host.wire.lock().expect("classifier wire metrics");
+        let [(_, first), (_, second)] = wire.as_slice() else {
+            panic!("expected both pending requests, got {wire:?}");
+        };
+        assert!(
+            first.saturating_sub(*second) >= Duration::from_millis(70),
+            "{wire:?}"
+        );
+        let contents =
+            std::fs::read_to_string(host.home.path().join("decisions/shadow/tool_rerank.jsonl"))?;
+        let record: Value = serde_json::from_str(&contents)?;
+        assert_eq!(record["classifier"]["status"], "unavailable");
+        assert_eq!(record["classifier"]["reason"], "timeout");
+        Ok(())
+    })
 }
 
 fn assert_shadow_record(host: &Classifier, may_cancel: bool) -> anyhow::Result<()> {
