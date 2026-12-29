@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::time::Duration;
 
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -71,7 +72,13 @@ fn card_identity(body: &[u8], model: &str, max_state_tokens: u32) -> Option<Stri
         Json::Int(max_state_tokens.to_string()),
     ));
     let encoded = dumps(&Json::Object(fields), CANONICAL).ok()?;
-    Some(format!("sha256:{:x}", Sha256::digest(encoded.as_bytes())))
+    let digest = Sha256::digest(encoded.as_bytes());
+    let mut identity = String::with_capacity("sha256:".len() + digest.len() * 2);
+    identity.push_str("sha256:");
+    for byte in digest {
+        write!(identity, "{byte:02x}").ok()?;
+    }
+    Some(identity)
 }
 
 pub(super) fn decode(group: &Group<'_>, body: &[u8]) -> Result<Vec<(usize, Value)>, Failure> {
