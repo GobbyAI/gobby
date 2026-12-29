@@ -3371,6 +3371,7 @@ dependencies = [
  "dirs",
  "fernet",
  "flate2",
+ "form_urlencoded",
  "futures-util",
  "gobby-test-support",
  "hmac 0.13.0",
