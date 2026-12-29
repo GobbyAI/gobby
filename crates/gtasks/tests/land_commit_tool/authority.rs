@@ -126,7 +126,7 @@ fn a_project_without_a_local_checkout_is_refused() -> Result<()> {
 fn the_path_grant_covers_every_candidate_path() -> Result<()> {
     with_world(async |world| {
         world.judge(Judge::PathGrant);
-        let cases: [(&[&str], &[&str], bool); 10] = [
+        let cases: [(&[&str], &[&str], bool); 9] = [
             (&DIRECT, &["**"], true),
             (&DIRECT, &["src/**", "docs/*.md"], true),
             (&DIRECT, &["src/**"], false),
@@ -135,9 +135,8 @@ fn the_path_grant_covers_every_candidate_path() -> Result<()> {
             (&DIRECT, &[], false),
             (&["land_tasks"], &["**"], false),
             // The wildcard holds the capability; the paths still have to be granted.
-            (&["land_tasks", "*"], &["src/**"], false),
-            (&["land_tasks", "*"], &["**"], true),
             (&["*"], &["**"], true),
+            (&["*"], &["src/**"], false),
         ];
         for (lane, (capabilities, paths, allowed)) in cases.into_iter().enumerate() {
             let tip = world.tip()?;
