@@ -100,14 +100,21 @@ pub(super) async fn dispatch(
     verb: Verb,
     context: ToolContext,
     args: Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, ToolError> {
     if matches!(verb, Verb::Validate) {
-        return Ok(validate(pool, context, text(&args, "plan_file").unwrap_or_default()).await);
+        return Ok(validate(
+            pool,
+            context,
+            text(&args, "plan_file").unwrap_or_default(),
+            max_plan_bytes,
+        )
+        .await);
     }
     let result = if verb.is_write() {
         // An admitted write must settle an archive move and any compensation even if its
         // caller stops waiting for the answer.
-        tokio::spawn(async move { write(&pool, verb, &context, &args).await })
+        tokio::spawn(async move { write(&pool, verb, &context, &args, max_plan_bytes).await })
             .await
             .unwrap_or(Err(Refusal::Worker))
     } else {
@@ -274,9 +281,17 @@ async fn guarded_folder(
     context: &ToolContext,
     project: Uuid,
     overlay: Option<&str>,
+    max_plan_bytes: u64,
 ) -> Result<Arc<PlanFolder>, Refusal> {
     let root = checkout(tx, context, project, overlay).await?;
-    blocking(move || Ok(Arc::new(PlanFolder::open(root, &project.to_string())?))).await
+    blocking(move || {
+        Ok(Arc::new(PlanFolder::open_with_limit(
+            root,
+            &project.to_string(),
+            max_plan_bytes,
+        )?))
+    })
+    .await
 }
 
 async fn blocking<T: Send + 'static>(
@@ -382,13 +397,14 @@ async fn write(
     verb: Verb,
     context: &ToolContext,
     args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, Refusal> {
     let mut pending_archive = None;
     let result = pool
         .fenced_transaction(None, async |tx| {
             require_owned_machine(tx, context).await?;
             if matches!(verb, Verb::Create) {
-                return create(tx, context, args).await;
+                return create(tx, context, args, max_plan_bytes).await;
             }
             let project = resolve_project(tx, text(args, "project"), context).await?;
             let selector = text(args, "plan_id").unwrap_or_default();
@@ -396,7 +412,8 @@ async fn write(
                 .await?
                 .ok_or_else(|| Refusal::Missing(selector.to_owned()))?;
             if matches!(verb, Verb::Archive) && record.state == "archived" {
-                let folder = guarded_folder(tx, context, record.project_id, None).await?;
+                let folder =
+                    guarded_folder(tx, context, record.project_id, None, max_plan_bytes).await?;
                 lock_current(tx, &record).await?;
                 let path = folder.relative(Path::new(&record.plan_path))?;
                 let row = record.clone();
@@ -420,7 +437,8 @@ async fn write(
             let overlay = matches!(verb, Verb::Regenerate | Verb::UpdateHash)
                 .then(|| text(args, "project"))
                 .flatten();
-            let folder = guarded_folder(tx, context, record.project_id, overlay).await?;
+            let folder =
+                guarded_folder(tx, context, record.project_id, overlay, max_plan_bytes).await?;
             lock_current(tx, &record).await?;
             match verb {
                 Verb::Archive => {
@@ -538,6 +556,7 @@ async fn create(
     tx: &Transaction<'_>,
     context: &ToolContext,
     args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<(Value, Effect), Refusal> {
     let path = text(args, "plan_path").unwrap_or_default();
     let inferred = Path::new(path)
@@ -558,7 +577,7 @@ async fn create(
     let project = resolve_project(tx, text(args, "project"), context)
         .await?
         .ok_or(Refusal::ProjectRequired)?;
-    let folder = guarded_folder(tx, context, project, None).await?;
+    let folder = guarded_folder(tx, context, project, None, max_plan_bytes).await?;
     let plan = PlanInput::load(folder, path).await?;
     let plan_kind = text(args, "plan_kind").unwrap_or("implementation");
     let hash = plan.draft_hash(plan_kind).await?;
@@ -652,8 +671,13 @@ async fn generate(
     .await
 }
 
-async fn validate(pool: Arc<Pool>, context: ToolContext, plan_file: &str) -> Value {
-    match validate_inner(pool, context, plan_file).await {
+async fn validate(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    plan_file: &str,
+    max_plan_bytes: u64,
+) -> Value {
+    match validate_inner(pool, context, plan_file, max_plan_bytes).await {
         Ok(value) => value,
         Err(refusal) => json!({
             "valid": false, "errors": [refusal.message()], "warnings": [],
@@ -666,6 +690,7 @@ async fn validate_inner(
     pool: Arc<Pool>,
     context: ToolContext,
     plan_file: &str,
+    max_plan_bytes: u64,
 ) -> Result<Value, Refusal> {
     let machine = context
         .machine_id
@@ -702,13 +727,14 @@ async fn validate_inner(
     let relative = PathBuf::from(plan_file);
     let runtime = tokio::runtime::Handle::current();
     blocking(move || {
-        let folder = match PlanFolder::open(root.clone(), &project.to_string()) {
-            Ok(folder) => folder,
-            Err(FileError::Missing(_)) => {
-                return Ok(plan_answer(&plan_path, &PlanFileOutcome::NotFound));
-            }
-            Err(refusal) => return Err(refusal.into()),
-        };
+        let folder =
+            match PlanFolder::open_with_limit(root.clone(), &project.to_string(), max_plan_bytes) {
+                Ok(folder) => folder,
+                Err(FileError::Missing(_)) => {
+                    return Ok(plan_answer(&plan_path, &PlanFileOutcome::NotFound));
+                }
+                Err(refusal) => return Err(refusal.into()),
+            };
         let relative = match folder.relative(&relative) {
             Ok(relative) => relative,
             Err(_) => return Ok(plan_answer(&plan_path, &PlanFileOutcome::OutsideCheckout)),

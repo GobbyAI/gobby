@@ -9,6 +9,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use gobby_plans::guarded_files::{FileError, PlanFolder};
 use gobby_plans::plan_answer::{PlanFileOutcome, plan_answer};
 use gobby_plans::plan_file::read_plan_file;
 use serde_json::{Value, json};
@@ -16,6 +17,40 @@ use serde_json::{Value, json};
 const PLAN: &[u8] = b"# Plan\n";
 const OUTSIDE: &str = "Plan file is outside the project checkout";
 const SYMLINK: &str = "Plan file path contains a symlink";
+
+#[test]
+fn guarded_plan_reads_use_the_configured_limit() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path().canonicalize()?;
+    let plans = root.join(".gobby/plans");
+    fs::create_dir_all(&plans)?;
+    fs::write(
+        root.join(".gobby/project.json"),
+        r#"{"id":"fixture-project"}"#,
+    )?;
+    fs::write(plans.join("small.md"), PLAN)?;
+    fs::File::create(plans.join("large.md"))?.set_len(64 * 1024 * 1024 + 1)?;
+    let small = Path::new("small.md");
+    let large = Path::new("large.md");
+
+    {
+        let folder = PlanFolder::open_with_limit(root.clone(), "fixture-project", 1)?;
+        assert!(matches!(folder.read(small), Err(FileError::Limit)));
+        assert!(matches!(
+            folder.check_readable(large),
+            Err(FileError::Limit)
+        ));
+        assert_eq!(
+            folder.read_review_source(Path::new(".gobby/plans/small.md"))?,
+            PLAN
+        );
+    }
+
+    let folder = PlanFolder::open_with_limit(root, "fixture-project", u64::MAX)?;
+    assert_eq!(folder.read(small)?, PLAN);
+    assert!(folder.check_readable(large).is_ok());
+    Ok(())
+}
 
 /// A checkout with one plan file and, beside it, a file outside the checkout.
 struct Fixture {

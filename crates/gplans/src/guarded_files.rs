@@ -14,7 +14,7 @@ use rustix::fs::{self, AtFlags, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
 const PLAN_FOLDER: &str = ".gobby/plans";
-pub const MAX_PLAN_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CHECKOUT_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -50,11 +50,24 @@ pub struct PlanFolder {
     checkout: File,
     plans: OwnedFd,
     metadata: MetadataGuard,
+    max_plan_bytes: u64,
 }
 
 impl PlanFolder {
     /// Hold the project's metadata guard and open its plan folder without following links.
     pub fn open(root: PathBuf, project_id: &str) -> Result<Self, FileError> {
+        Self::open_with_limit(
+            root,
+            project_id,
+            gobby_core::config::plan_file_limit::effective(None),
+        )
+    }
+
+    pub fn open_with_limit(
+        root: PathBuf,
+        project_id: &str,
+        max_plan_bytes: u64,
+    ) -> Result<Self, FileError> {
         let checkout = held_directory::open(&root)?;
         let root = root.canonicalize()?;
         if !held_directory::still_names(&root, &checkout) {
@@ -64,7 +77,7 @@ impl PlanFolder {
         let metadata = project_metadata::lock_in(&checkout, &root, MAX_LOCK_WAIT)
             .map_err(FileError::Metadata)?;
         let marker = metadata
-            .read_bounded(MAX_PLAN_BYTES)
+            .read_bounded(MAX_CHECKOUT_SOURCE_BYTES)
             .map_err(FileError::Metadata)?;
         if !marker.as_ref().is_some_and(|object| {
             object
@@ -84,6 +97,7 @@ impl PlanFolder {
             checkout,
             plans,
             metadata,
+            max_plan_bytes,
         })
     }
 
@@ -136,8 +150,9 @@ impl PlanFolder {
     pub fn read(&self, relative: &Path) -> Result<Vec<u8>, FileError> {
         let file = self.open_plan(relative)?;
         let mut bytes = Vec::new();
-        file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_PLAN_BYTES {
+        file.take(self.max_plan_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > self.max_plan_bytes {
             return Err(FileError::Limit);
         }
         Ok(bytes)
@@ -155,8 +170,9 @@ impl PlanFolder {
             .and_then(Target::open_file)
             .map_err(|error| path_error(error, &self.root.join(relative)))?;
         let mut bytes = Vec::new();
-        file.take(MAX_PLAN_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_PLAN_BYTES {
+        file.take(MAX_CHECKOUT_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CHECKOUT_SOURCE_BYTES {
             return Err(FileError::Limit);
         }
         Ok(bytes)
@@ -164,7 +180,7 @@ impl PlanFolder {
 
     /// Verify that a plan can be opened through the guard without reading its contents.
     pub fn check_readable(&self, relative: &Path) -> Result<(), FileError> {
-        if self.open_plan(relative)?.metadata()?.len() > MAX_PLAN_BYTES {
+        if self.open_plan(relative)?.metadata()?.len() > self.max_plan_bytes {
             return Err(FileError::Limit);
         }
         Ok(())
