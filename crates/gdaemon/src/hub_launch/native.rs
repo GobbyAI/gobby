@@ -61,13 +61,26 @@ impl NativeLaunches {
 /// Launches once on the admitted machine: here through `native` if it is selected, else
 /// through the worker. A selected but unbound host never falls back to the worker.
 pub async fn route_launch<C: WorkerChannel + Send + 'static>(
-    _native: Option<(&NativeLaunches, Surroundings<'_>)>,
+    native: Option<(&NativeLaunches, Surroundings<'_>)>,
     worker: Option<&WorkerOpClient<C>>,
     nodes: &Registry,
     hub_machine: Uuid,
     launch: AdmittedLaunch<'_>,
     deadline: Instant,
 ) -> LaunchReceipt {
+    if let Some((native, surroundings)) = native
+        && matches!(launch.route, LaunchRoute::Hub(_))
+    {
+        return match native.runtime() {
+            Some(runtime) => {
+                launch_natively(&*runtime, hub_machine, launch, surroundings, deadline).await
+            }
+            None => LaunchReceipt {
+                identity: launch.identity,
+                outcome: LaunchOutcome::NotDispatched,
+            },
+        };
+    }
     match worker {
         Some(worker) => dispatch_launch(worker, nodes, hub_machine, launch, deadline).await,
         None => LaunchReceipt {

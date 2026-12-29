@@ -26,12 +26,11 @@ use gobby_terminals::local_spawn::ThemeSource;
 use gobby_terminals::repository;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use crate::hub_launch::composition::{
-    AdmittedLaunch, LaunchOutcome, LaunchReceipt, dispatch_launch,
-};
+use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute};
+use crate::hub_launch::native::{NativeLaunches, Surroundings, route_launch};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
 use crate::node_commands::SpawnPayload;
@@ -161,6 +160,7 @@ impl Binding {
         let terminals = RunTerminals::new(Arc::clone(pool), Arc::new(hub), Arc::new(System));
         let io = HostIo {
             worker,
+            native: context.extension(),
             nodes: Arc::clone(nodes),
             machine,
             home: home.to_owned(),
@@ -216,6 +216,7 @@ impl Binding {
 
 struct HostIo {
     worker: Arc<WorkerOps>,
+    native: Option<Arc<NativeLaunches>>,
     nodes: Arc<HubNodes>,
     machine: Uuid,
     home: PathBuf,
@@ -385,14 +386,33 @@ impl SpawnIo for HostIo {
         deadline: Instant,
     ) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
-            let Some(worker) = self.worker.under_lease(&self.pool).current() else {
-                return LaunchReceipt {
-                    identity: launch.identity,
-                    outcome: LaunchOutcome::NotDispatched,
-                };
+            let native = match (self.native.as_deref(), &launch.route) {
+                (Some(native), LaunchRoute::Hub(request)) => {
+                    let pane = async {
+                        spawner_pane(&self.pool, request.parent_session_id.parse()?).await
+                    };
+                    let Ok(Ok(theme_from)) = timeout_at(deadline, pane).await else {
+                        tracing::warn!(stage = "spawner_pane", "Native launch not dispatched");
+                        return LaunchReceipt {
+                            identity: launch.identity,
+                            outcome: LaunchOutcome::NotDispatched,
+                        };
+                    };
+                    let ambient = &self.launch.ambient;
+                    Some((
+                        native,
+                        Surroundings {
+                            ambient,
+                            theme_from,
+                        },
+                    ))
+                }
+                _ => None,
             };
-            dispatch_launch(
-                &worker,
+            let worker = self.worker.under_lease(&self.pool).current();
+            route_launch(
+                native,
+                worker.as_ref(),
                 &self.nodes.registry,
                 self.machine,
                 launch,
