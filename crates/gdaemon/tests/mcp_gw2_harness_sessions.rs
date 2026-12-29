@@ -7,6 +7,7 @@ use gobby_daemon::front_door::admission::cookie::BROWSER_COOKIE_PREFIX;
 
 use super::*;
 use crate::common::gw2_harness::{RECORDING_SERVER, RECORDING_TOOL, seed_recording_server};
+use crate::mcp_gw2_agent::poll_fixture;
 
 /// How long one answer may take. No call here is held longer than [`HELD`].
 const WAIT: Duration = Duration::from_secs(30);
@@ -410,23 +411,22 @@ fn a_running_calls_request_id_sent_again_by_a_second_caller() {
                 &call("first payload"),
             )
         });
-        while harness.recorded_calls().len() == handled {
-            assert!(
-                !first.is_finished(),
+        poll_fixture(Instant::now() + WAIT, || {
+            (harness.recorded_calls().len() != handled || first.is_finished()).then_some(())
+        })
+        .expect("the recording tool receives the first call before its deadline");
+        if harness.recorded_calls().len() == handled {
+            panic!(
                 "the call ended before its tool received it: {:?}",
                 first.join()
             );
-            std::thread::sleep(Duration::from_millis(20));
         }
         let repeated =
             scope.spawn(|| send(&harness, &second, &session, "POST", &call("second payload")));
-        let limit = Instant::now() + HELD;
-        while !repeated.is_finished()
-            && harness.recorded_calls().len() == handled + 1
-            && Instant::now() < limit
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // Release the first call at the deadline even if the repeated request is still pending.
+        let _ = poll_fixture(Instant::now() + HELD, || {
+            (repeated.is_finished() || harness.recorded_calls().len() != handled + 1).then_some(())
+        });
         drop(held);
         (
             first.join().expect("the first request ends"),
