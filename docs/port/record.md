@@ -3408,6 +3408,32 @@ after the cut. The task-detail case reuses the existing browser recording.
   revision unchanged.
 - Before serving agents without a Python worker, admit `agent-monitor` natively without a
   worker row (#27503/#27504) so the periodic sweep can renew managed logins.
+- **Cut 0206, Tasks and Runtime activation (#25977).** On December 28, 2026, the cut ran
+  from 6:20 PM to 6:51:54 PM Central and exited 0. Live source was
+  `c98e92f12b17ed0bfe57f38843e0c088087ff681`. Backup `20261229T000500Z` passed
+  its restore test. Schema stayed at 519. The installed gcode, gdaemon and ghook
+  reported the same embedded schema identity as the installation stamp.
+- **Installed binaries and SHA-256.**
+  - gcode 1.9.154 `61107e500204ecf0db890b208e54dfb63fdbc43ee9e5123c0619deca2b25cb5a`
+  - gdaemon 0.4.206 `6fe20bee6d2b92f86bcedfd4f5a1c2814e84d173cfe5d3b360d0724774d6d7fe`
+  - ghook 0.9.117 `00621fe1cda5c933aff284e91f9228db35ea9741f60a1fbb9df2f83a251240f4`
+  - gclient 0.1.177 `312c932f90dc939b077e2a08dcf19590df53a9b9e97df130a30b3f477145778c`
+  - gmcp 0.1.81 `f510ffd5789a62cff6d73428e713d76f53266780f9f31d2b22a652e33521696a`
+  - gterm 0.1.59 `53d375b04fc67a02f74d9359094d1a0ba00961655a3104f99e99f1a6fb9543dd`
+- **Startup and live traffic.** The front door returned HTTP 200. Startup recovery
+  completed, admission opened with a live worker, and health reported no degraded
+  services. MCP `get_task` succeeded through Native at 7:01:37 PM Central
+  (call `2444df65-0dad-4704-a149-d8c8a280a564`). MCP `record_attestation` succeeded
+  through Native at 7:04:01 PM Central (call `bb449331-c637-43a9-b692-f6f4f8c3749b`).
+  Both returned HTTP 200. The task read and write receipts establish routing and outcome.
+- **Proxy exceptions.** Assignment-producing HTTP `POST /api/tasks/{task_id}/claim`
+  and MCP `gobby-tasks:add_dependency` and `gobby-tasks:remove_dependency` remain Proxy.
+  These are the configured exceptions. Live route receipts for these calls were open
+  when the cut was recorded.
+- **Open live observations at record time.** A scoped Runtime read, a foreign-project
+  refusal, a native `rotate_due` completion, and one durable event joined to a real
+  task lifecycle write still needed attributable live receipts. The checkpoint task
+  holds the separate isolated evidence and tracks the native landing and close witness.
 <!-- gport:end debt:CP-TEMPLATE-CLOSE-CUT -->
 
 ### TERM-1: Terminal family: WS, inventory, viewports and operator input

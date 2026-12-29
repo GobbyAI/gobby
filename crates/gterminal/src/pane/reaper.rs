@@ -75,26 +75,10 @@ impl ChildReaper {
     }
 
     fn wait_exited(&self) -> std::io::Result<()> {
-        loop {
-            // SAFETY: siginfo_t is plain data that waitid fills.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: info is a valid out-pointer; WNOWAIT leaves the child
-            // for the reap below.
-            let rc = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOWAIT,
-                )
-            };
-            if rc == 0 {
-                return Ok(());
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err);
-            }
+        if gobby_core::child::wait_child_exit_unreaped(self.pid)? {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::ECHILD))
         }
     }
 
