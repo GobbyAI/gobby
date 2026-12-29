@@ -37,6 +37,7 @@ const SESSION: &str = "82596b93-1331-4761-aae4-0ada25ab8b24";
 const PROJECT: &str = "c7b4b961-f4be-4f73-9894-83db7f9a1684";
 const CONVERSATION: &str = "retirement-fixture";
 const PENDING: &str = "pending-retirement-fixture";
+const PENDING_SESSION: &str = "d3ba4dc0-d156-46b6-811e-04f610daccaf";
 const WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq)]
@@ -115,13 +116,16 @@ impl TurnHost for ChatProbe {
         _: Option<&'a str>,
     ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
         Box::pin(async move {
-            Ok(
-                matches!(conversation, CONVERSATION | PENDING).then(|| TurnIdentity {
-                    conversation_id: conversation.into(),
-                    project_id: PROJECT.into(),
-                    session_id: SESSION.into(),
-                }),
-            )
+            let session = match conversation {
+                CONVERSATION => SESSION,
+                PENDING => PENDING_SESSION,
+                _ => return Ok(None),
+            };
+            Ok(Some(TurnIdentity {
+                conversation_id: conversation.into(),
+                project_id: PROJECT.into(),
+                session_id: session.into(),
+            }))
         })
     }
 

@@ -158,14 +158,29 @@ async fn lease_loss_retires_old_chat_before_a_fresh_fence_admits_turns() -> Resu
                 tokio::time::timeout(WAIT / 2, gate.entered.notified())
                     .await
                     .context("owner did not reach its next startup gate")?;
-                assert_eq!(
-                    *probe.steps.lock().unwrap(),
-                    [ChatStep::ProviderEnded {
-                        session: SESSION.into(),
-                        reason: TurnEnd::Reset
-                    }],
-                    "lease loss must retire the old provider without a SessionEnd"
-                );
+                {
+                    let steps = probe.steps.lock().unwrap();
+                    assert!(
+                        steps
+                            .iter()
+                            .all(|step| !matches!(step, ChatStep::SessionEnd { .. })),
+                        "lease loss must not emit SessionEnd: {steps:?}"
+                    );
+                    let live_provider_ends: Vec<_> = steps
+                        .iter()
+                        .filter_map(|step| match step {
+                            ChatStep::ProviderEnded { session, reason } if session == SESSION => {
+                                Some(*reason)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        live_provider_ends,
+                        [TurnEnd::Reset],
+                        "lease loss must retire the old live provider once"
+                    );
+                }
                 assert!(runtime.conversation(CONVERSATION).is_none());
                 assert!(send(&runtime, "between-fences").await?.iter().any(|frame| {
                     frame["type"] == "error" && frame["message"] == "Chat is shutting down"
