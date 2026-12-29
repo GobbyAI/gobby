@@ -26,6 +26,9 @@ use super::*;
 #[path = "expansion_recovery/preflight.rs"]
 mod preflight;
 
+#[path = "expansion_recovery/model_context.rs"]
+mod model_context;
+
 const PLAN_ID: &str = "task-1-synthetic";
 const PLAN_PATH: &str = ".gobby/plans/task-1-synthetic.md";
 const ORIGINAL: &str = "> **Plan ID:** task-1-synthetic\n\n\

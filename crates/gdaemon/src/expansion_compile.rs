@@ -4,6 +4,8 @@ mod inputs;
 mod model;
 mod prompt;
 mod publication;
+#[cfg(test)]
+mod repository_context;
 
 use std::sync::Arc;
 
