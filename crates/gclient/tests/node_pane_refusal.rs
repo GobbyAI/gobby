@@ -12,14 +12,20 @@ fn client(program: &Path, home: &Path) -> Command {
     command
 }
 
-async fn invoke(home: &Path, daemon: &MockDaemon, args: &[&str]) -> Output {
-    client(Path::new(env!("CARGO_BIN_EXE_gclient")), home)
+fn pane_command(home: &Path, daemon: &MockDaemon, args: &[&str]) -> Command {
+    let mut command = client(Path::new(env!("CARGO_BIN_EXE_gclient")), home);
+    command
         .arg(args[0])
         .arg("--daemon-url")
         .arg(daemon.url())
         .arg("--token-file")
         .arg(home.join("token"))
-        .args(&args[1..])
+        .args(&args[1..]);
+    command
+}
+
+async fn invoke(home: &Path, daemon: &MockDaemon, args: &[&str]) -> Output {
+    pane_command(home, daemon, args)
         .output()
         .await
         .expect("run gclient")
@@ -104,6 +110,48 @@ async fn pane_usage_errors_exit_two_on_node() {
 async fn pane_verbs_refuse_on_unreadable_bootstrap() {
     let home = tempfile::tempdir().expect("temporary home");
     std::fs::write(home.path().join("bootstrap.yaml"), "datastore_mode: [").expect("bad bootstrap");
+    std::fs::write(home.path().join("token"), "fixture-token").expect("fake token");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let output = invoke(home.path(), &daemon, &["list", "--workspace", "default"]).await;
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).starts_with("gclient list: cannot read bootstrap:")
+    );
+    assert!(output.stdout.is_empty());
+    assert!(daemon.requests().is_empty());
+    assert!(daemon.workspace_requests().is_empty());
+}
+
+#[tokio::test]
+async fn pane_verbs_refuse_when_bootstrap_metadata_fails() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let not_directory = home.path().join("not-directory");
+    std::fs::write(&not_directory, "fixture file").expect("non-directory home");
+    std::fs::write(home.path().join("token"), "fixture-token").expect("fake token");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let output = pane_command(home.path(), &daemon, &["list", "--workspace", "default"])
+        .env("GOBBY_HOME", not_directory)
+        .output()
+        .await
+        .expect("run gclient");
+    assert_eq!(output.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).starts_with("gclient list: cannot read bootstrap:")
+    );
+    assert!(output.stdout.is_empty());
+    assert!(daemon.requests().is_empty());
+    assert!(daemon.workspace_requests().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pane_verbs_refuse_a_dangling_bootstrap_symlink() {
+    let home = tempfile::tempdir().expect("temporary home");
+    std::os::unix::fs::symlink(
+        home.path().join("missing"),
+        home.path().join("bootstrap.yaml"),
+    )
+    .expect("dangling bootstrap");
     std::fs::write(home.path().join("token"), "fixture-token").expect("fake token");
     let daemon = MockDaemon::start("fixture-token").await;
     let output = invoke(home.path(), &daemon, &["list", "--workspace", "default"]).await;
