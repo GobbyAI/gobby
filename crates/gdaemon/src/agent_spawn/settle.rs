@@ -386,7 +386,7 @@ pub(super) async fn found_model(
     tx: &Transaction<'_>,
     attempt: &Attempt,
     model: &str,
-) -> Result<u64, tokio_postgres::Error> {
+) -> Result<u64, TransactionError> {
     let id = &attempt.identity;
     tx.execute(
         "UPDATE agent_runs SET model = $5, updated_at = now()
