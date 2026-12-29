@@ -9,6 +9,7 @@ use super::operator::{escape_terminal_text, status_error, OperatorOutput, Operat
 use super::operator_dispatch::OperatorContext;
 use super::{sessions, CommandError};
 
+mod audit;
 mod parse;
 mod render;
 mod stats;
@@ -29,6 +30,7 @@ struct LedgerOptions<'a> {
 }
 
 enum Command<'a> {
+    Audit(audit::Options<'a>),
     Ledger(LedgerOptions<'a>),
     Quota(Vec<&'a str>),
     Stats(Option<&'a str>),
@@ -36,6 +38,7 @@ enum Command<'a> {
 
 pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
     let result = match parse::command(arguments) {
+        Ok(Command::Audit(options)) => audit::run(context, options).await,
         Ok(Command::Ledger(options)) => ledger(options, context).await,
         Ok(Command::Quota(providers)) => quota(&providers, context).await,
         Ok(Command::Stats(project)) => stats::run(context, project).await,

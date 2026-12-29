@@ -1,7 +1,7 @@
 use crate::command::click::{Click, ValueOption};
 use crate::command::operator::{escape_terminal_text, OperatorOutput};
 
-use super::{Command, LedgerOptions, Scope};
+use super::{audit, Command, LedgerOptions, Scope};
 
 const TOKENS: Click<'static> = Click {
     command: "tokens",
@@ -19,6 +19,24 @@ const STATS: Click<'static> = Click {
     command: "tokens stats",
     usage: "Usage: gobby tokens stats [OPTIONS]\n",
 };
+const AUDIT: Click<'static> = Click {
+    command: "tokens audit",
+    usage: "Usage: gobby tokens audit [OPTIONS]\n",
+};
+
+const AUDIT_HELP: &str = "\n  Audit transcript-derived token usage against token_events and sessions.\n\n\
+Options:\n  --session TEXT  Session UUID/#ref/prefix to audit.\n  --all           Audit all sessions with transcripts.\n  --fix           Rebuild token_events from the transcript.\n  --project TEXT  Project name or UUID for #ref resolution.\n  --help          Show this message and exit.\n";
+
+const AUDIT_VALUES: &[ValueOption] = &[
+    ValueOption {
+        long: "--session",
+        short: None,
+    },
+    ValueOption {
+        long: "--project",
+        short: None,
+    },
+];
 
 const TOKENS_HELP: &str = "\n  Inspect and repair token usage ledgers.\n\n\
 Options:\n  --help  Show this message and exit.\n\n\
@@ -77,11 +95,30 @@ pub(super) fn command(arguments: &[String]) -> Result<Command<'_>, OperatorOutpu
                 parsed.value("--project").filter(|value| !value.is_empty()),
             ))
         }
-        "audit" => {
-            Err(TOKENS.usage_error(&format!("Command '{name}' is not available in gclient.")))
-        }
+        "audit" => audit_options(rest).map(Command::Audit),
         _ => Err(TOKENS.unknown_command(name)),
     }
+}
+
+fn audit_options(arguments: &[String]) -> Result<audit::Options<'_>, OperatorOutput> {
+    let parsed = AUDIT.parse(arguments, &["--all", "--fix"], AUDIT_VALUES)?;
+    if parsed.has("--help") {
+        return Err(AUDIT.help(AUDIT_HELP));
+    }
+    AUDIT.exact_positions(&parsed.positions, &[])?;
+    let scope = match (
+        parsed.has("--all"),
+        parsed.value("--session").filter(|value| !value.is_empty()),
+    ) {
+        (true, _) => audit::Scope::All,
+        (false, Some(session)) => audit::Scope::Session(session),
+        (false, None) => return Err(AUDIT.usage_error("Provide --session or --all")),
+    };
+    Ok(audit::Options {
+        scope,
+        project: parsed.value("--project").filter(|value| !value.is_empty()),
+        fix: parsed.has("--fix"),
+    })
 }
 
 fn ledger(arguments: &[String]) -> Result<LedgerOptions<'_>, OperatorOutput> {

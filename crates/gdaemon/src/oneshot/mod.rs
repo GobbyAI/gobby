@@ -71,6 +71,9 @@ pub enum Oneshot {
     /// Print retained token event ledger statistics.
     #[command(hide = true)]
     TokenLedgerStats(token_ledger::StatsOptions),
+    /// Audit or repair the token event ledger from session transcripts.
+    #[command(hide = true)]
+    TokenLedgerAudit(token_ledger::AuditOptions),
     /// Repair indexes, and list or revoke scoped roles.
     #[command(hide = true)]
     PostgresAdmin(postgres_admin::Options),
@@ -102,6 +105,7 @@ impl Oneshot {
             Self::StartProof(options) => start_proof::run(options, caller),
             Self::StatusRead(options) => status_read::run(options, caller),
             Self::TokenLedgerStats(options) => token_ledger::stats(options),
+            Self::TokenLedgerAudit(options) => token_ledger::audit(options),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
