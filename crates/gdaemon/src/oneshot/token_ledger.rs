@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use clap::Args;
 use gobby_core::bootstrap::postgres_database_url_from_bootstrap_file;
+use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::{find_project_root, read_project_id};
 use gobby_core::tool_error_text::sanitize_record_text;
@@ -40,6 +41,19 @@ pub fn audit(options: AuditOptions) -> i32 {
     };
     let result = runtime().and_then(|runtime| {
         runtime.block_on(async {
+            let repair_on = if options.fix {
+                let machine = read_local_machine_id().map_err(|error| {
+                    token_audit::AuditError::Input(format!(
+                        "Could not read the local machine ID ({})",
+                        error.code()
+                    ))
+                })?;
+                Some(machine.parse().map_err(|_| {
+                    token_audit::AuditError::Input("The local machine ID is not a UUID".into())
+                })?)
+            } else {
+                None
+            };
             let pool = ledger_pool("gobby-gdaemon-token-ledger-audit")?;
             let current_project = std::env::current_dir()
                 .ok()
@@ -52,7 +66,7 @@ pub fn audit(options: AuditOptions) -> i32 {
                     scope,
                     project: options.project.as_deref().filter(|value| !value.is_empty()),
                     current_project,
-                    fix: options.fix,
+                    repair_on,
                 },
             )
             .await?)

@@ -31,7 +31,8 @@ pub struct Options<'a> {
     pub scope: Scope<'a>,
     pub project: Option<&'a str>,
     pub current_project: Option<Uuid>,
-    pub fix: bool,
+    /// The verified local machine for repair. A report needs no machine identity.
+    pub repair_on: Option<Uuid>,
 }
 
 #[derive(Default)]
@@ -45,6 +46,8 @@ pub struct AuditOutput {
 pub enum AuditError {
     #[error("{0}")]
     Input(String),
+    #[error("Session ran on machine {0}. Run the repair on that machine.")]
+    ForeignMachine(String),
     #[error("Could not read or repair the token event ledger.")]
     Database(#[from] TransactionError),
     #[error("Could not read or repair the token event ledger.")]
@@ -107,18 +110,29 @@ pub async fn audit(pool: &Pool, options: Options<'_>) -> Result<AuditOutput, Aud
         .await?;
     let mut output = AuditOutput::default();
     let mut summary = Summary::default();
+    let fix = options.repair_on.is_some();
     for (id, project) in sessions {
-        let result = if options.fix {
-            pool.transaction(None, async |tx| audit_session(tx, id, project, true).await)
-                .await
+        let result = if let Some(machine) = options.repair_on {
+            pool.transaction(None, async |tx| {
+                audit_session(tx, id, project, Some(machine)).await
+            })
+            .await
         } else {
-            pool.read_snapshot(async |tx| audit_session(tx, id, project, false).await)
+            pool.read_snapshot(async |tx| audit_session(tx, id, project, None).await)
                 .await
         };
         match result {
-            Ok(result) => result.report(id, options.fix, &mut summary, &mut output.stdout),
+            Ok(result) => result.report(id, fix, &mut summary, &mut output.stdout),
             Err(AuditError::Input(error)) => {
                 let _ = writeln!(output.stderr, "{id}: {}", sanitize_record_text(&error));
+            }
+            Err(error @ AuditError::ForeignMachine(_)) => {
+                let _ = writeln!(
+                    output.stderr,
+                    "{id}: {}",
+                    sanitize_record_text(&error.to_string())
+                );
+                output.failed |= matches!(options.scope, Scope::Session(_));
             }
             Err(error) => {
                 let _ = writeln!(output.stderr, "{id}: {error}");
@@ -132,7 +146,7 @@ pub async fn audit(pool: &Pool, options: Options<'_>) -> Result<AuditOutput, Aud
         "audited={} stale={} missing={}",
         summary.audited, summary.stale, summary.missing
     );
-    if options.fix {
+    if fix {
         let _ = write!(output.stdout, " repaired={}", summary.repaired);
     }
     output.stdout.push('\n');
@@ -185,14 +199,8 @@ async fn audit_session(
     tx: &Transaction<'_>,
     id: Uuid,
     project: Uuid,
-    fix: bool,
+    repair_on: Option<Uuid>,
 ) -> Result<SessionAudit, AuditError> {
-    if fix {
-        hold_ledger(tx).await?;
-    }
-    let stored = storage::events(tx, id).await?;
-    let stored_runs = storage::runs(tx, id).await?;
-    let archived = storage::archived_keys(tx, id).await?;
     let row = session_row(tx, id)
         .await?
         .ok_or_else(|| AuditError::Input(format!("Session {id} not found")))?;
@@ -201,6 +209,17 @@ async fn audit_session(
             "Session changed projects during audit".into(),
         ));
     }
+    if let Some(machine) = repair_on {
+        if row.machine_id != machine {
+            return Err(AuditError::ForeignMachine(
+                storage::machine_name(tx, row.machine_id).await?,
+            ));
+        }
+        hold_ledger(tx).await?;
+    }
+    let stored = storage::events(tx, id).await?;
+    let stored_runs = storage::runs(tx, id).await?;
+    let archived = storage::archived_keys(tx, id).await?;
     let row_totals = TokenUsage {
         input_tokens: row.usage_input_tokens.unwrap_or_default(),
         output_tokens: row.usage_output_tokens.unwrap_or_default(),
@@ -240,16 +259,18 @@ async fn audit_session(
         runs: storage::run_summary(tx, &derived.runs).await?,
         repaired: false,
     };
-    if fix && report.has_drift() {
+    if let Some(machine) = repair_on
+        && report.has_drift()
+    {
         storage::delete_events(tx, id, &events.doomed).await?;
         repair_keyed_events(tx, &events.repairable).await?;
         storage::delete_runs(tx, id, &stale_runs).await?;
         upsert_runs(tx, id, &derived.runs).await?;
         // Preserve ledger-before-session write order, and back out if a bound ingester
         // already holds the session row while waiting to write its token events.
-        if !storage::lock_repair_scope(tx, id, project).await? {
+        if !storage::lock_repair_scope(tx, id, project, machine).await? {
             return Err(AuditError::Input(
-                "Session changed projects, disappeared, or is busy; retry the audit if needed"
+                "Session changed projects or machines, disappeared, or is busy. Retry the audit if needed."
                     .into(),
             ));
         }

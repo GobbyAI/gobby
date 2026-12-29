@@ -123,15 +123,32 @@ pub(super) async fn lock_repair_scope(
     tx: &Transaction<'_>,
     id: Uuid,
     project: Uuid,
+    machine: Uuid,
 ) -> Result<bool, TransactionError> {
     Ok(tx
         .query_opt(
-            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2
+            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3
              FOR NO KEY UPDATE SKIP LOCKED",
-            &[&id, &project],
+            &[&id, &project, &machine],
         )
         .await?
         .is_some())
+}
+
+pub(super) async fn machine_name(
+    tx: &Transaction<'_>,
+    id: Uuid,
+) -> Result<String, TransactionError> {
+    let row = tx
+        .query_opt(
+            "SELECT COALESCE(NULLIF(btrim(hostname), ''), id::text) FROM machines WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+    match row {
+        Some(row) => Ok(row.try_get(0)?),
+        None => Ok(id.to_string()),
+    }
 }
 
 pub(super) async fn run_summary(
