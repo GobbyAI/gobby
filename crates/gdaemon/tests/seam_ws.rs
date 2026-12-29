@@ -432,6 +432,44 @@ async fn targeted_send_ack_waits_for_socket_write() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn broadcast_burst_drains_in_order_after_socket_backpressure() {
+    let broker = BroadcastBroker::default();
+    let id = ConnectionId::new(32);
+    let mut writer = gated_writer(&broker, id);
+    broker.add_subscriptions(id, vec![EVENT.to_owned()]);
+    let filter = json!({"type": EVENT});
+    let publish = |frame: String| {
+        broker.publish(&filter, &Batch::new(vec![frame]).expect("small batch"));
+    };
+
+    publish("in-flight".to_owned());
+    assert_eq!(
+        writer.attempts.recv().await,
+        Some(Message::text("in-flight"))
+    );
+    let queued: Vec<_> = (0..24).map(|index| format!("queued-{index}")).collect();
+    for frame in &queued {
+        publish(frame.clone());
+    }
+    assert_eq!(
+        broker.connection_count(),
+        1,
+        "small burst keeps socket registered"
+    );
+
+    for frame in queued {
+        writer.permits.send(()).expect("finish previous write");
+        assert_eq!(writer.attempts.recv().await, Some(Message::text(frame)));
+    }
+    writer.permits.send(()).expect("finish final write");
+    let fence = broker.sender(&writer.registration);
+    let receipt = fence.send(WsFrame::Text("fence".into()));
+    assert_eq!(writer.attempts.recv().await, Some(Message::text("fence")));
+    writer.permits.send(()).expect("finish fence write");
+    assert_eq!(receipt.await, Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn targeted_close_acknowledges_retirement_write_when_queue_is_full() {
     let broker = BroadcastBroker::default();
     let mut writer = gated_writer(&broker, ConnectionId::new(32));
@@ -1097,13 +1135,17 @@ async fn bridged_public_eof_after_early_frame_closes_silent_leg() {
 async fn bridged_early_frames_relay_in_order_after_welcome() {
     let mut fixture = BridgeFixture::start(RouteBackend::Native, true).await;
     let (mut public, mut leg) = fixture.keyed_before_welcome().await;
-    let early = [
-        Message::text(r#"{ "type": "fixture_early" }"#),
-        Message::binary(b"fixture".as_slice()),
-    ];
+    let mut early = vec![Message::text(r#"{ "type": "fixture_early" }"#)];
+    early.extend((0..24).map(|index| Message::binary(vec![index])));
     for frame in &early {
         public.send(frame.clone()).await;
     }
+    let fence = b"early frame fence".as_slice();
+    public.send(Message::Ping(fence.into())).await;
+    assert_eq!(
+        public.next("pong after the early burst").await,
+        Message::Pong(fence.into())
+    );
     leg.send(Message::text(BRIDGED_WELCOME)).await;
     assert_eq!(public.text("welcome before connect").await, BRIDGED_WELCOME);
     assert_eq!(public.text("connect reply").await, CONNECTED_REPLY);
