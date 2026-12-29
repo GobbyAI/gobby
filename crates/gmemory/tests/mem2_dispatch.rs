@@ -14,6 +14,7 @@ use gobby_core::{
     mcp::{LauncherScope, ToolCaller, ToolContext, ToolError},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
+    project::GLOBAL_PROJECT_ID,
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
     write_fence::WriteFence,
@@ -351,19 +352,22 @@ async fn selectors_follow_python_dispatch_projects() {
 }
 
 /// The scope an entity carries in the graph can be stale. PostgreSQL decides whether an entity
-/// with memories is visible. An entity without a memory stays, as Python returns it.
+/// with memories is visible. The caller's own entity without a memory stays, as Python returns
+/// it. A global entity needs a memory that PostgreSQL confirms as global.
 #[tokio::test]
 async fn graph_search_lets_postgres_decide_the_scope() {
     const OWN: &str = "ab300000-0000-4000-8000-00000000020a";
-    const FOREIGN: &str = "ab300000-0000-4000-8000-00000000020b";
+    const MOVED: &str = "ab300000-0000-4000-8000-00000000020b";
     const GLOBAL: &str = "ab300000-0000-4000-8000-00000000020c";
+    const WITHDRAWN: &str = "ab300000-0000-4000-8000-00000000020d";
     let mut graph = graph_fixture().await;
     let pool = graph.context.serve_pool().expect("fixture pool");
     let connection = pool.get().await.expect("fixture database connection");
     for (id, project, global) in [
         (OWN, DISPATCH, false),
-        (FOREIGN, EXPLICIT, false),
+        (MOVED, EXPLICIT, false),
         (GLOBAL, EXPLICIT, true),
+        (WITHDRAWN, EXPLICIT, false),
     ] {
         connection
             .execute(
@@ -374,23 +378,30 @@ async fn graph_search_lets_postgres_decide_the_scope() {
             .await
             .expect("seed scoped memory");
     }
-    // Every entity and memory node claims a scope the caller may see. The claims of the two
-    // stale entities contradict the memory's row.
+    // Seeded as the graph writers store them: a global entity carries the fixed global project,
+    // a memory node its own project. The claims of the two stale entities and of their memory
+    // nodes contradict the memory's row.
     for (key, global, memory) in [
         ("own", false, Some(OWN)),
-        ("stale-own", false, Some(FOREIGN)),
+        ("stale-own", false, Some(MOVED)),
         ("shared", true, Some(GLOBAL)),
-        ("stale-shared", true, Some(FOREIGN)),
+        ("stale-shared", true, Some(WITHDRAWN)),
         ("code-only", false, None),
+        ("unbacked-shared", true, None),
     ] {
+        let (project, owner) = if global {
+            (GLOBAL_PROJECT_ID, EXPLICIT)
+        } else {
+            (DISPATCH, DISPATCH)
+        };
         let mut cypher = format!(
             "CREATE (e:_Entity {{entity_key: '{key}', name: 'Ledger {key}',
-                entity_type: 'concept', project_id: '{DISPATCH}', is_global: {global}}})"
+                entity_type: 'concept', project_id: '{project}', is_global: {global}}})"
         );
         if let Some(memory) = memory {
             cypher.push_str(&format!(
                 " CREATE (e)-[:MENTIONED_IN]->(:Memory {{memory_id: '{memory}',
-                    project_id: '{DISPATCH}', is_global: {global}}})"
+                    project_id: '{owner}', is_global: {global}}})"
             ));
         }
         graph
