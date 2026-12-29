@@ -75,6 +75,7 @@ import httpx
 import psutil
 
 from gobby.memory.dream.storage import MemoryDreamStore
+from gobby.storage.definitions.revisions import advance_persistent_revision
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.memories import LocalMemoryManager
 from gobby.storage.projects import PERSONAL_PROJECT_ID
@@ -313,13 +314,30 @@ for path in paths:
                 else:
                     case["response"]["result"]["memories"][0]["project_id"] = case_project_id(name)
         if marker := case.get("expected_inline_memory"):
-            # Park the global fixture until the inline case so it cannot change other recordings.
-            with run.connect() as connection:
+            # The inline probe runs last. Publish its rule with the fixture just before it runs.
+            rule = {
+                "event": "before_tool",
+                "effects": [{
+                    "type": "mcp_call",
+                    "server": "gobby-memory",
+                    "tool": "surface_memories",
+                    "arguments": {"trigger": "turn", "text": marker},
+                    "inject_result": True,
+                    "block_on_failure": True,
+                }],
+            }
+            with run.connect() as connection, connection.transaction():
                 connection.execute(
                     "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type) "
                     "VALUES (gen_random_uuid(), %s, true, 'fact', %s, 'user')",
                     (os.environ["MEMORY_REPLAY_SEED_PROJECT"], marker),
                 )
+                connection.execute(
+                    "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags) "
+                    "VALUES (gen_random_uuid(), 'memory-acceptance-probe', 10, %s::jsonb, true, '[\"default\"]')",
+                    (json.dumps(rule),),
+                )
+                advance_persistent_revision(connection, "rules")
         if mcp_caller and case["kind"] == "mcp":
             case["credential"] = mcp_caller
             if mcp_caller == "agent_run:caller":
@@ -1705,27 +1723,6 @@ fn assert_live_config_key(
     Ok(())
 }
 
-fn seed_inline_memory_rule(database_url: &str) -> Result<()> {
-    let mut db = connect_readwrite_without_grant(database_url)?;
-    let rule = json!({
-        "event": "before_tool",
-        "effects": [{
-            "type": "mcp_call",
-            "server": "gobby-memory",
-            "tool": "surface_memories",
-            "arguments": {"trigger": "turn", "text": INLINE_MEMORY},
-            "inject_result": true,
-            "block_on_failure": true,
-        }],
-    });
-    db.execute(
-        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
-         VALUES (gen_random_uuid(), 'memory-acceptance-probe', 10, $1::text::jsonb, true, '[\"default\"]')",
-        &[&rule.to_string()],
-    )?;
-    Ok(())
-}
-
 fn write_inline_memory_case(home: &Path) -> Result<PathBuf> {
     let name = "memory_inline_injection";
     let case = json!({
@@ -1837,8 +1834,8 @@ fn replay_without_worker(
     let probes = if matches!(scope, ReplayScope::SyntheticProbes) {
         reject_rest_transport_identity(&serve, database_url)?;
         vec![
-            write_inline_memory_case(&home)?,
             write_surface_caller_case(&home)?,
+            write_inline_memory_case(&home)?,
         ]
     } else {
         Vec::new()
@@ -1958,7 +1955,6 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
         let database_url = database.url();
         seed_startup(database_url)?;
         let scope = if names.is_empty() {
-            seed_inline_memory_rule(database_url)?;
             ReplayScope::SyntheticProbes
         } else {
             ReplayScope::RecorderGroup(&names, caller)
