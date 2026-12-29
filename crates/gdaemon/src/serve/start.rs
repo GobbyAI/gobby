@@ -623,6 +623,7 @@ where
             machine_id.as_deref().ok(),
             &bootstrap.front_door.routes,
         )?;
+        extensions.insert(Arc::clone(&epoch_source));
         if let Some(backend) = extensions.get::<mcp::external::ExternalBackend>()
             && let Some(model) = extensions.get::<gobby_ai::llm::TextGenerationService>()
         {

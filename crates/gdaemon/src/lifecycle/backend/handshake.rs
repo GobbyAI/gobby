@@ -2,9 +2,11 @@
 //! and what a failed handshake does to the supervisor.
 
 use anyhow::Result;
+use gobby_core::family::ConfigEpoch;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout};
 
 use super::stop::{InFlight, StopEnd};
 use super::{
@@ -14,7 +16,7 @@ use super::{
 use crate::admin_lifecycle::bindings::WorkerNotices;
 use crate::admin_lifecycle::ports::{Notice, NoticePort};
 use crate::agent_tools::daemon_notices::MailboxNotices;
-use crate::family_start::{Disposition, disposition};
+use crate::family_start::{ConfigEpochSource, Disposition, disposition};
 use crate::front_door::worker_admission::AdmissionState;
 use crate::lifecycle::{
     recovery::driver::OrderReport,
@@ -37,6 +39,7 @@ use crate::lifecycle::{
 use crate::startup::progress::{StartupProgress, shared};
 
 const READINESS_DEADLINE: Duration = Duration::from_secs(300);
+const WORKER_CONFIG_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How a child's handshake ended.
 enum HandshakeStep<'a> {
@@ -229,6 +232,7 @@ impl BackendSupervisor {
         let order = if let WorkerHandshake::Ready(_) = handshake {
             self.initialize_worker(&mut channel, session, progress)
                 .await?;
+            self.refresh_worker_config().await;
             if let Some(focus) = &self.terminal_focus {
                 focus.restore(&mut channel, session).await?;
             }
@@ -244,6 +248,31 @@ impl BackendSupervisor {
             return Err(WorkerStartError::from_fence("worker_start", fence));
         }
         Ok(order)
+    }
+
+    async fn refresh_worker_config(&self) {
+        let Some(context) = self.lease_work.family.as_ref() else {
+            return;
+        };
+        let Some(source) = context.extension::<Arc<dyn ConfigEpochSource>>() else {
+            return;
+        };
+        let publisher = context.config_publisher();
+        // Read any active config the Worker published during initialization before starting
+        // services. The poller may have read before the Worker published it.
+        let reload = publisher.reload(|| async {
+            let epoch = source.read().await.map_err(|_| "config read failed")?;
+            if epoch == ConfigEpoch::unpublished() {
+                return Err("active config is unpublished");
+            }
+            Ok(epoch)
+        });
+        let reason = match timeout(WORKER_CONFIG_READ_TIMEOUT, reload).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(reason)) => reason,
+            Err(_) => "config read timed out",
+        };
+        tracing::warn!(reason, "Worker startup could not adopt the active config");
     }
 
     pub(crate) async fn start_services<C: WorkerChannel>(
