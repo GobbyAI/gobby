@@ -540,7 +540,7 @@ fn fifth_and_sixth_native_failure_each_record_once_after_four_parked_writers() {
     assert_did(
         &harness,
         &start,
-        &crate::mcp_gw2_agent::SIX_CALLER_CONTEXTS,
+        &crate::mcp_gw2_agent::NOTHING,
         &[],
         "the burst has no Native dispatch",
     );
