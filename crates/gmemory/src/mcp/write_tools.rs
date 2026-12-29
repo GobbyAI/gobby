@@ -5,6 +5,7 @@
 //! with "Internal server error", never with its message.
 
 use gobby_core::mcp::{ToolCaller, ToolContext};
+use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -83,12 +84,16 @@ impl From<StoreError> for Failure {
 
 type Reply = std::result::Result<Value, Failure>;
 
+/// Name a write with its resolved target. A refusal prevents the effect.
+pub type BeforeMemoryWrite<'a> = dyn Fn(Option<Uuid>) -> BoxFut<'a, bool> + Sync + 'a;
+
 pub(crate) async fn invoke(
     store: &MemoryStore,
     tool: WriteTool,
     context: &ToolContext,
     arguments: Value,
     policy: MemoryWritePolicy,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Value {
     let mut scope = match ToolScope::of_write(context) {
         Ok(scope) => scope,
@@ -109,13 +114,16 @@ pub(crate) async fn invoke(
         return json!({"success":false,"error":"Memory write policy does not apply to this operation"});
     }
     let result = match tool {
-        WriteTool::Create => create(store, &scope, arguments, policy).await,
-        WriteTool::Update => update(store, &scope, arguments, policy).await,
-        WriteTool::Delete => delete(store, &scope, arguments, policy).await,
-        WriteTool::Restore => restore(store, &scope, arguments).await,
-        WriteTool::Promote => promote(store, &scope, arguments, policy).await,
-        WriteTool::Demote => demote(store, &scope, arguments, policy).await,
-        WriteTool::Move => move_project(store, &scope, arguments).await,
+        WriteTool::Create => match name_write(before_write, None).await {
+            Ok(()) => create(store, &scope, arguments, policy).await,
+            Err(failure) => Err(failure),
+        },
+        WriteTool::Update => update(store, &scope, arguments, policy, before_write).await,
+        WriteTool::Delete => delete(store, &scope, arguments, policy, before_write).await,
+        WriteTool::Restore => restore(store, &scope, arguments, before_write).await,
+        WriteTool::Promote => promote(store, &scope, arguments, policy, before_write).await,
+        WriteTool::Demote => demote(store, &scope, arguments, policy, before_write).await,
+        WriteTool::Move => move_project(store, &scope, arguments, before_write).await,
     };
     match result {
         Ok(body) => body,
@@ -246,6 +254,7 @@ async fn update(
     scope: &ToolScope,
     arguments: Value,
     policy: MemoryWritePolicy,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Reply {
     let request: UpdateRequest = parse(arguments).map_err(Failure::Message)?;
     let content = request.content.as_deref();
@@ -256,7 +265,7 @@ async fn update(
     }
     let rationale = normalize_rationale(request.rationale.as_deref());
     let memory_type = update_type(request.memory_type.as_deref()).map_err(Failure::Message)?;
-    let id = resolve_id(store, scope, &request.memory_id).await?;
+    let id = resolve_id(store, scope, &request.memory_id, before_write).await?;
     let change = Change::Update {
         content: request.content,
         tags: request.tags,
@@ -291,9 +300,10 @@ async fn delete(
     scope: &ToolScope,
     arguments: Value,
     policy: MemoryWritePolicy,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Reply {
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
-    let id = resolve_id(store, scope, &request.memory_id).await?;
+    let id = resolve_id(store, scope, &request.memory_id, before_write).await?;
     let previous = store
         .delete_reaching(id, delete_reach(scope, policy))
         .await
@@ -327,9 +337,14 @@ fn restricted_delete_selects_the_callers_project_for_the_transaction() {
 }
 
 /// Port of `restore_memory` (memory_write.py:444-475).
-async fn restore(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Reply {
+async fn restore(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    arguments: Value,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
+) -> Reply {
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
-    let id = resolve_id(store, scope, &request.memory_id).await?;
+    let id = resolve_id(store, scope, &request.memory_id, before_write).await?;
     apply(
         store,
         owned(scope),
@@ -347,9 +362,10 @@ async fn promote(
     scope: &ToolScope,
     arguments: Value,
     policy: MemoryWritePolicy,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Reply {
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
-    let id = resolve_id(store, scope, &request.memory_id).await?;
+    let id = resolve_id(store, scope, &request.memory_id, before_write).await?;
     let change = Change::SetGlobal(true);
     let record = apply(
         store,
@@ -373,9 +389,10 @@ async fn demote(
     scope: &ToolScope,
     arguments: Value,
     policy: MemoryWritePolicy,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> Reply {
     let request: IdRequest = parse(arguments).map_err(Failure::Message)?;
-    let id = resolve_id(store, scope, &request.memory_id).await?;
+    let id = resolve_id(store, scope, &request.memory_id, before_write).await?;
     let change = Change::SetGlobal(false);
     let record = apply(
         store,
@@ -388,21 +405,16 @@ async fn demote(
     Ok(json!({"success":true,"memory":record}))
 }
 
-/// Port of `move_memory` (memory.py:283-298). A confined caller keeps its rows in its own
-/// project (operator ruling A); a row it does not own stays concealed, whatever the target.
-async fn move_project(store: &MemoryStore, scope: &ToolScope, arguments: Value) -> Reply {
+/// Port of `move_memory` (memory.py:283-298). A row the caller's project does not own stays
+/// concealed, whatever the target.
+async fn move_project(
+    store: &MemoryStore,
+    scope: &ToolScope,
+    arguments: Value,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
+) -> Reply {
     let request: MoveRequest = parse(arguments).map_err(Failure::Message)?;
-    let id = resolve_id(store, scope, &request.memory_id).await?;
-    if !scope.may_target(&request.new_project_id) {
-        return Err(if store.is_owned_by(id, Some(scope.project())).await? {
-            Failure::Message(format!(
-                "Memory {} cannot be moved outside its project",
-                request.memory_id
-            ))
-        } else {
-            not_found(&request.memory_id)
-        });
-    }
+    let id = resolve_id(store, scope, &request.memory_id, before_write).await?;
     let change = Change::Move(request.new_project_id);
     let record = apply(store, owned(scope), &request.memory_id, id, &change).await?;
     Ok(json!({"success":true,"memory":record}))
@@ -413,13 +425,31 @@ async fn resolve_id(
     store: &MemoryStore,
     scope: &ToolScope,
     reference: &str,
+    before_write: Option<&BeforeMemoryWrite<'_>>,
 ) -> std::result::Result<Uuid, Failure> {
     let project = scope.current_project.map(|id| id.to_string());
     match resolve(store, reference, project.as_deref()).await? {
-        IdResolution::Found(id) => Ok(id),
+        IdResolution::Found(id) => {
+            name_write(before_write, Some(id)).await?;
+            Ok(id)
+        }
         IdResolution::Missing => Err(not_found(reference)),
         IdResolution::Ambiguous(ids) => Err(Failure::Message(ambiguity_message(reference, &ids))),
     }
+}
+
+async fn name_write(
+    before_write: Option<&BeforeMemoryWrite<'_>>,
+    target: Option<Uuid>,
+) -> std::result::Result<(), Failure> {
+    if let Some(before_write) = before_write
+        && !before_write(target).await
+    {
+        return Err(Failure::Message(
+            "Memory write audit unavailable".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// The rows the current project owns, as Python's `memory_owned_by_current_project` check

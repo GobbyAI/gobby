@@ -21,6 +21,8 @@ pub mod session_reads;
 mod store;
 mod write;
 
+pub use mcp::write_tools::BeforeMemoryWrite;
+
 use std::sync::{Arc, OnceLock};
 
 use axum::{
@@ -396,9 +398,22 @@ impl MemoryFamily {
         arguments: serde_json::Value,
         policy: MemoryWritePolicy,
     ) -> Option<serde_json::Value> {
+        self.write_tool_before_effect(tool, context, arguments, policy, None)
+            .await
+    }
+
+    /// Run the same checked write, naming its resolved target before any effect.
+    pub async fn write_tool_before_effect(
+        &self,
+        tool: &str,
+        context: &gobby_core::mcp::ToolContext,
+        arguments: serde_json::Value,
+        policy: MemoryWritePolicy,
+        before_write: Option<&BeforeMemoryWrite<'_>>,
+    ) -> Option<serde_json::Value> {
         let tool = mcp::write_tools::WriteTool::from_name(tool)?;
         let store = self.record_store()?;
-        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy).await)
+        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy, before_write).await)
     }
 
     /// Resolve a memory reference in an isolated record fixture.

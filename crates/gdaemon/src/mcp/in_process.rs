@@ -43,6 +43,7 @@ pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCa
 mod hook_session;
 pub(crate) use hook_session::call_for_hook_session;
 pub mod memory;
+pub use memory::dispatch_memory_write;
 mod native_binding;
 pub(super) use native_binding::bind_native_dispatch;
 mod operator_call;
@@ -58,6 +59,7 @@ struct Receipt {
     project_id: Option<String>,
     dispatch_project_id: Option<String>,
     outbound: Outbound,
+    memory_audit: std::sync::OnceLock<gobby_pipelines::executor::MemoryStepAudit>,
     /// Set when the invocation ends. A call admitted after that is refused, whoever still
     /// holds the receipt for an earlier call in flight.
     ended: AtomicBool,
@@ -262,27 +264,6 @@ fn visible_global_memory_policy(call: &CanonicalCall) -> Option<MemoryWritePolic
     MemoryWritePolicy::visible_global_for(&call.tool)
 }
 
-/// Execute a native Memory write using the classification of this exact live call.
-/// The Memory family resolves the write tool and owns its transaction.
-pub async fn dispatch_memory_write(
-    memory: &MemoryFamily,
-    context: &ToolContext,
-    call: &CanonicalCall,
-) -> Result<Option<Value>, PolicyError> {
-    if call.server != "gobby-memory" {
-        return Err(PolicyError::Refused);
-    }
-    let policy = memory_write_policy(context, call)?;
-    Ok(memory
-        .write_tool_with_policy(
-            &call.tool,
-            context,
-            Value::Object(call.arguments.clone()),
-            policy,
-        )
-        .await)
-}
-
 /// The dispatch authority of one verified invocation. Dropping it ends the invocation: the
 /// carrier it lent out, and every clone of that carrier, stops authorizing.
 pub(crate) struct BoundDispatch {
@@ -306,6 +287,7 @@ impl BoundDispatch {
             project_id: scope.project_id().map(str::to_owned),
             dispatch_project_id: scope.dispatch_project_id().map(str::to_owned),
             outbound,
+            memory_audit: std::sync::OnceLock::new(),
             ended: AtomicBool::new(false),
         });
         let authority = DispatchAuthority::new(Lease(Arc::downgrade(&receipt), None));

@@ -12100,3 +12100,8 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The daemon restores `SpawnOccupancy` from the persisted spawn claims before it publishes readiness, once per process, and releases a claim when its row settles. The two claims of a workspace placement are released together, after the placement has settled. This happens only where `SpawnOccupancy` is installed.
 - Agent launches apply Python's native environment policy, including the removal of an inherited `GOBBY_AGENT_API_TOKEN` when the managed bootstrap is set. A child takes its spawner's colours only within the same host epoch.
 - Conditions for whoever installs `NativeRuntime`: write the composer ledger's `record_spawn` after a commit, as Python's `commit_spawn` does, and share the spawner's `Launching` with the settler. `terminal_theme` for web terminals is still open and comes with the web route.
+
+### Native memory moves follow Python (#27561)
+
+- `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
+- The vector is written again under the target project. For the graph, only the pending mark is proven.
