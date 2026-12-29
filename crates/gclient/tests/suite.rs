@@ -29,6 +29,7 @@ mod command_mode;
 #[path = "config_verb.rs"]
 mod config_verb;
 
+mod v1b_secrets;
 #[path = "v1b_tokens.rs"]
 mod v1b_tokens;
 
