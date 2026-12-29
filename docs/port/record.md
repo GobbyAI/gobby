@@ -11949,6 +11949,11 @@ Native related-memory lookup requires the resolved dispatch project to match the
 
 Native memory reads over REST still depend on Python for verified Session caller context until #27503 lands.
 
+### #27565 A rule's own tool call while the gateway decides a call
+
+- When an API key or a full browser user calls a tool for a session, the before-tool rules' own calls run under that user's verified authority for the decided session and project, as in Python. The session's identity is not used, and no result is cached, shared with the session or marked as shown to it.
+- **Temporary difference from Python:** on the gateway pass, a rule's own call to any tool Python still serves is refused, for operators and agents alike. The refusal ends for each tool when that tool is native, and none may remain when Python goes. The Memory cut (#26026) must end it for the memory tools.
+
 ### #27523 Native embedding switch production inputs
 
 - The production switch uses the native memory and tool rebuild seams when `ai-embedding-switch` is configured as `Native`.

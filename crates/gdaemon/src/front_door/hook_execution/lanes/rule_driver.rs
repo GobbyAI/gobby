@@ -8,7 +8,7 @@ use gobby_ingress::pipeline::DispatchError;
 use gobby_ingress::pipeline::ordering::Webhooks;
 use gobby_sessions::hook_rows::HookRows;
 
-use super::inline_mcp::VERIFIED_INLINE_AGENT;
+use super::inline_mcp::{INLINE_CALLER, InlineCaller};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
@@ -184,9 +184,9 @@ impl RuleDriver for DoorRuleDriver<'_> {
                     None => None,
                 };
                 let caller = session_binding.clone();
-                let evaluated = VERIFIED_INLINE_AGENT
+                let evaluated = INLINE_CALLER
                     .scope(
-                        self.agent.cloned(),
+                        InlineCaller::Hook(self.agent.cloned()),
                         self.inner.evaluate_within(
                             DriverInput {
                                 event: &mut *event,

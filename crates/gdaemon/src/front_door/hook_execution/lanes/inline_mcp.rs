@@ -23,9 +23,10 @@ use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::shown_items::{RECORD_VARIABLES, ShownItems};
 use serde_json::{Map, Value};
 
+use crate::mcp::authority::{AuthorityClass, EffectAuthority};
 use crate::mcp::dispatch::InstalledScope;
 use crate::mcp::in_process::{
-    DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall, call_for_hook_session,
+    DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall, call_for_hook_session, call_for_operator,
 };
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 use crate::mcp::registry_hook::NativeToolsSlot;
@@ -44,9 +45,36 @@ const CACHED_TOOLS: [(&str, &str); 4] = [
 const NO_CALLER: &str = "the hook has no session to call as";
 
 tokio::task_local! {
-    /// Present only while the admitted hook door evaluates its pass. A tokenless local hook
-    /// has an empty claim value. Other users of the rule driver have no value in scope.
-    pub(super) static VERIFIED_INLINE_AGENT: Option<AgentClaims>;
+    /// Who the inline calls of the rule pass being evaluated run as. It ends with the pass, and
+    /// no spawned task inherits it. A pass without a value runs them as [`InlineCaller::Bound`].
+    pub(in crate::front_door) static INLINE_CALLER: InlineCaller;
+}
+
+/// Who a rule pass runs its inline calls as. One value per pass, so an agent's pass never
+/// carries an operator, nor an operator's pass an agent.
+#[derive(Clone)]
+pub(in crate::front_door) enum InlineCaller {
+    /// The admitted hook door's pass, with its verified claims. A tokenless local hook has none.
+    Hook(Option<AgentClaims>),
+    /// The API key or browser user whose gateway call the pass decides. Its calls run under that
+    /// authority for the decided session, and never as the session.
+    Operator(EffectAuthority),
+    /// The session the pass is bound to, on native tools only.
+    Bound,
+}
+
+impl InlineCaller {
+    /// The caller of a gateway pass, from the authority its call was verified with.
+    pub(in crate::front_door) fn of_gateway(authority: Option<&EffectAuthority>) -> Self {
+        authority
+            .filter(|authority| {
+                matches!(
+                    authority.class(),
+                    AuthorityClass::ApiKey | AuthorityClass::Browser
+                )
+            })
+            .map_or(Self::Bound, |authority| Self::Operator(authority.clone()))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -105,11 +133,10 @@ pub(in crate::front_door) struct BoundCalls {
     tools: NativeToolsSlot,
     /// The gateway's installed-scope evaluator, which classifies a Native memory write.
     scope: Arc<InstalledScope>,
-    /// The row the calls run as. Absent, every call fails.
+    /// The row the calls run as, or an operator's calls run for. Absent, every call fails.
     session: Option<SessionBinding>,
-    agent: Option<AgentClaims>,
+    caller: InlineCaller,
     limits: Result<InlineLimits, &'static str>,
-    proxy_enabled: bool,
     prompt: Option<String>,
     project_path: Option<String>,
 }
@@ -121,14 +148,19 @@ impl BoundCalls {
         scope: Arc<InstalledScope>,
         delivery: &InlineMcpDelivery,
     ) -> Self {
-        let verified_hook = VERIFIED_INLINE_AGENT.try_with(Clone::clone);
+        let inline_caller = INLINE_CALLER
+            .try_with(Clone::clone)
+            .unwrap_or(InlineCaller::Bound);
+        let session = match &inline_caller {
+            InlineCaller::Operator(_) => decided_session(delivery),
+            InlineCaller::Hook(_) | InlineCaller::Bound => caller(delivery),
+        };
         Self {
             pool,
             tools,
             scope,
-            session: caller(delivery),
-            proxy_enabled: verified_hook.is_ok(),
-            agent: verified_hook.ok().flatten(),
+            session,
+            caller: inline_caller,
             limits: Ok(InlineLimits::default()),
             prompt: delivery.prompt.clone(),
             project_path: delivery.project_path.clone(),
@@ -154,23 +186,41 @@ impl BoundCalls {
             return Err(out_of_time());
         }
         let filled = self.filled(session, arguments);
-        let call = call_for_hook_session(
-            &self.pool,
-            &self.tools,
-            session,
-            (server, tool),
-            filled,
-            (
-                &self.scope,
-                tokio::time::Instant::now() + scope_budget(timeout),
-                self.proxy_enabled.then_some(HookProxyCall {
-                    agent: self.agent.as_ref(),
+        let call = async {
+            let proxy = match &self.caller {
+                InlineCaller::Operator(operator) => {
+                    return call_for_operator(
+                        &self.pool,
+                        &self.tools,
+                        operator,
+                        session,
+                        (server, tool),
+                        filled,
+                    )
+                    .await;
+                }
+                InlineCaller::Hook(agent) => Some(HookProxyCall {
+                    agent: agent.as_ref(),
                     rule_arguments: Some(arguments),
                     timeout,
                     credential_ttl: limits.credential_ttl,
                 }),
-            ),
-        );
+                InlineCaller::Bound => None,
+            };
+            call_for_hook_session(
+                &self.pool,
+                &self.tools,
+                session,
+                (server, tool),
+                filled,
+                (
+                    &self.scope,
+                    tokio::time::Instant::now() + scope_budget(timeout),
+                    proxy,
+                ),
+            )
+            .await
+        };
         let answer = match timeout {
             // Dropping the call at its limit cancels it, as Python does.
             Some(limit) => tokio::time::timeout(limit, call)
@@ -223,9 +273,14 @@ impl BoundCalls {
 /// caller is named only for a hook of this machine, in the row's own project, whose verified
 /// agent, if any, is the row's.
 pub(in crate::front_door) fn caller(delivery: &InlineMcpDelivery) -> Option<SessionBinding> {
+    decided_session(delivery).filter(|bound| bound.agent_matches)
+}
+
+/// The stored row of the session and project a delivery was decided for, on this machine. It says
+/// nothing of an agent, so only an operator, who never runs as the row, may use it alone.
+fn decided_session(delivery: &InlineMcpDelivery) -> Option<SessionBinding> {
     delivery.binding.clone().filter(|bound| {
-        bound.agent_matches
-            && delivery.checkout_origin == EpochScope::Local
+        delivery.checkout_origin == EpochScope::Local
             && delivery.session_id == Some(bound.session_id)
             && delivery.project == PassProject::Project(bound.project_id)
     })
@@ -302,10 +357,15 @@ impl InlineMcpPort {
         self.shown.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The record of the session the calls run as. Without one, or when the read fails, every
-    /// item shows and nothing is staged (C1, C5).
+    /// Whether the calls run as an operator. The session then shares no result of theirs.
+    fn for_operator(&self) -> bool {
+        matches!(self.calls.caller, InlineCaller::Operator(_))
+    }
+
+    /// The record of the session the calls run as. Without one, for an operator, or when the
+    /// read fails, every item shows and nothing is staged (C1, C5).
     async fn read_shown(&self) -> ShownItems {
-        let Some(session) = &self.calls.session else {
+        let Some(session) = self.calls.session.as_ref().filter(|_| !self.for_operator()) else {
             return ShownItems::sessionless();
         };
         let reads = HubObserverReads::new(Arc::clone(&self.calls.pool));
@@ -366,7 +426,8 @@ impl InlineMcpPort {
 
 impl InlineMcp for InlineMcpPort {
     fn cached(&self, call: &InlineMcpCall) -> bool {
-        !call.block_on_failure
+        !self.for_operator()
+            && !call.block_on_failure
             && !call.block_on_success
             && CACHED_TOOLS.contains(&(call.server.as_str(), call.tool.as_str()))
     }
@@ -442,6 +503,7 @@ impl InlineMcp for InlineMcpPort {
         Box::pin(async move {
             let session = self.calls.session.as_ref();
             session
+                .filter(|_| !self.for_operator())
                 .map(|session| self.results.take_late(session.session_id))
                 .unwrap_or_default()
         })

@@ -44,6 +44,8 @@ pub use decisions::DecisionsFamily;
 mod hook_compat;
 pub(crate) use hook_compat::{DEFAULT_CREDENTIAL_TTL, HOOK_NO_CALLER, HookProxyCall};
 pub mod memory;
+mod operator_call;
+pub(crate) use operator_call::call_for_operator;
 pub mod review_learning;
 
 /// What the gateway verified for one invocation. It has no `Debug` and no serde, because it
@@ -446,6 +448,21 @@ pub(crate) fn bind_daemon_owned(
     Ok(BoundDispatch::mint(&scope, Outbound::DaemonOwned(owned)))
 }
 
+/// Drops the arguments a registered tool does not declare (tool_execution.py:556-560).
+fn retain_declared(
+    tools: &NativeTools,
+    (routed, tool): (&str, &str),
+    args: &mut Map<String, Value>,
+) {
+    if let Some(registered) = tools.registry().tool(routed, tool) {
+        let declared = registered
+            .input_schema()
+            .get("properties")
+            .and_then(Value::as_object);
+        args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
+    }
+}
+
 /// Runs one tool call that a hook's rules make, as the session the hook is bound to. Its receipt
 /// is minted from the stored row and ends with the call, dropped or finished; a row that gives no
 /// caller makes no call. Arguments the tool does not declare are stripped
@@ -470,13 +487,7 @@ pub(crate) async fn call_for_hook_session(
     let tools = slot.get().ok_or(InProcessDispatchError::SeamUnavailable)?;
     let routed = super::resolve::routed(tools.table(), server, tool);
     let registered = tools.registry().tool(&routed, tool);
-    if let Some(registered) = registered {
-        let declared = registered
-            .input_schema()
-            .get("properties")
-            .and_then(Value::as_object);
-        args.retain(|name, _| declared.is_some_and(|declared| declared.contains_key(name)));
-    }
+    retain_declared(&tools, (&routed, tool), &mut args);
     if let Some(proxy) = proxy
         && matches!(
             tools.table().resolved_dispatch(&routed, tool),
