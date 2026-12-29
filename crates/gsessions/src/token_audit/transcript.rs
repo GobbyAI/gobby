@@ -71,9 +71,10 @@ pub(super) fn derive(row: &SessionRow, now: DateTime<Utc>) -> Result<Derived, Au
         }
     }
     for child in find_supplemental_transcripts("claude", path) {
-        let Ok(text) = fs::read_to_string(&child) else {
+        let Ok(bytes) = fs::read(&child) else {
             continue;
         };
+        let text = String::from_utf8_lossy(&bytes);
         let stem = child.file_stem().unwrap_or_default().to_string_lossy();
         let agent = stem.strip_prefix("agent-").unwrap_or(&stem);
         let records = TranscriptParser::new(

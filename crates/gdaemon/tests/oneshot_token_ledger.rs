@@ -220,6 +220,21 @@ fn audit_preview_and_transactional_repair() -> anyhow::Result<()> {
     );
     client.batch_execute("DROP TRIGGER reject_audit_run ON session_reported_usage")?;
 
+    let mut lock = client.transaction()?;
+    lock.query_one(
+        "SELECT id FROM sessions WHERE id = $1::text::uuid FOR NO KEY UPDATE",
+        &[&SESSION],
+    )?;
+    let busy = audit(
+        &home,
+        database.url(),
+        &["--all", "--project", PROJECT, "--fix"],
+    )?;
+    assert!(String::from_utf8(busy.stderr)?.contains("or is busy"));
+    lock.rollback()?;
+    let after_busy: String = client.query_one(AUDIT_STATE, &[])?.get(0);
+    assert_eq!(before, after_busy, "a busy session must not be repaired");
+
     let fixed = audit_command(&home, database.url(), &["--session", SESSION, "--fix"])?
         .env(AGENT_API_TOKEN_ENV, "synthetic-agent-token")
         .output()?;
@@ -279,23 +294,45 @@ fn audit_follows_recorded_path_and_skips_malformed_lines() -> anyhow::Result<()>
     let transcript = audit_transcript().replacen('\n', "\n{malformed}\n", 1);
     std::fs::write(&real, format!("{transcript}{{\"type\":"))?;
     std::os::unix::fs::symlink(&real, &path)?;
+    let children = path.with_extension("").join("subagents");
+    std::fs::create_dir_all(&children)?;
+    let child_usage = json!({
+        "type": "assistant",
+        "uuid": "child-line",
+        "sessionId": "fixture",
+        "timestamp": Utc::now().to_rfc3339(),
+        "message": {
+            "id": "child-call", "role": "assistant", "model": "claude-opus-4-8",
+            "content": [{"type": "text", "text": "Child fixture."}],
+            "usage": {"input_tokens": 19, "output_tokens": 2}
+        }
+    });
+    let mut child_transcript = b"{\xff}\n".to_vec();
+    child_transcript.extend_from_slice(format!("{child_usage}\n").as_bytes());
+    std::fs::write(children.join("agent-fixture.jsonl"), child_transcript)?;
     let preview = audit(&home, database.url(), &["--session", SESSION])?;
     assert!(preview.status.success());
     assert!(preview.stderr.is_empty());
-    assert!(String::from_utf8(preview.stdout)?.ends_with("audited=1 stale=1 missing=1\n"));
+    assert!(String::from_utf8(preview.stdout)?.ends_with("audited=1 stale=1 missing=2\n"));
     let after_preview: String = client.query_one(AUDIT_STATE, &[])?.get(0);
     assert_eq!(before, after_preview);
 
     let fixed = audit(&home, database.url(), &["--session", SESSION, "--fix"])?;
     assert!(fixed.status.success());
     assert!(fixed.stderr.is_empty());
-    assert!(String::from_utf8(fixed.stdout)?.ends_with("audited=1 stale=1 missing=1 repaired=1\n"));
+    assert!(String::from_utf8(fixed.stdout)?.ends_with("audited=1 stale=1 missing=2 repaired=1\n"));
     let repaired = client.query_one(
         "SELECT input_tokens FROM token_events
          WHERE session_id = $1::text::uuid AND message_id = 'new-call'",
         &[&SESSION],
     )?;
     assert_eq!(repaired.get::<_, i32>(0), 12);
+    let child = client.query_one(
+        "SELECT input_tokens FROM token_events
+         WHERE session_id = $1::text::uuid AND metadata->>'agent_id' = 'fixture'",
+        &[&SESSION],
+    )?;
+    assert_eq!(child.get::<_, i32>(0), 19);
     drop(client);
     database.teardown()?;
     Ok(())

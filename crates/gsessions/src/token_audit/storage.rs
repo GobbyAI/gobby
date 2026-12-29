@@ -103,16 +103,35 @@ pub(super) async fn delete_events(
 pub(super) async fn delete_runs(
     tx: &Transaction<'_>,
     id: Uuid,
-    keys: &[&String],
+    runs: &[(&String, &DateTime<Utc>)],
 ) -> Result<(), TransactionError> {
-    if !keys.is_empty() {
+    if !runs.is_empty() {
+        let (keys, observed): (Vec<_>, Vec<_>) = runs.iter().copied().unzip();
         tx.execute(
-            "DELETE FROM session_reported_usage WHERE session_id = $1 AND run_key = ANY($2)",
-            &[&id, &keys],
+            "DELETE FROM session_reported_usage AS stored
+             USING unnest($2::text[], $3::timestamptz[]) AS prior(run_key, observed_at)
+             WHERE stored.session_id = $1 AND stored.run_key = prior.run_key
+               AND stored.observed_at = prior.observed_at",
+            &[&id, &keys, &observed],
         )
         .await?;
     }
     Ok(())
+}
+
+pub(super) async fn lock_repair_scope(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    project: Uuid,
+) -> Result<bool, TransactionError> {
+    Ok(tx
+        .query_opt(
+            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2
+             FOR NO KEY UPDATE SKIP LOCKED",
+            &[&id, &project],
+        )
+        .await?
+        .is_some())
 }
 
 pub(super) async fn run_summary(

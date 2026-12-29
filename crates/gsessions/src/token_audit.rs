@@ -107,12 +107,12 @@ pub async fn audit(pool: &Pool, options: Options<'_>) -> Result<AuditOutput, Aud
         .await?;
     let mut output = AuditOutput::default();
     let mut summary = Summary::default();
-    for id in sessions {
+    for (id, project) in sessions {
         let result = if options.fix {
-            pool.transaction(None, async |tx| audit_session(tx, id, true).await)
+            pool.transaction(None, async |tx| audit_session(tx, id, project, true).await)
                 .await
         } else {
-            pool.read_snapshot(async |tx| audit_session(tx, id, false).await)
+            pool.read_snapshot(async |tx| audit_session(tx, id, project, false).await)
                 .await
         };
         match result {
@@ -142,7 +142,7 @@ pub async fn audit(pool: &Pool, options: Options<'_>) -> Result<AuditOutput, Aud
 async fn select_sessions(
     tx: &Transaction<'_>,
     options: &Options<'_>,
-) -> Result<Vec<Uuid>, AuditError> {
+) -> Result<Vec<(Uuid, Uuid)>, AuditError> {
     let project = match options.project {
         Some(reference) => Some(
             resolve_project(tx, reference)
@@ -154,14 +154,18 @@ async fn select_sessions(
     match options.scope {
         Scope::All => tx
             .query(
-                "SELECT id FROM sessions WHERE transcript_path IS NOT NULL
+                "SELECT id, project_id FROM sessions WHERE transcript_path IS NOT NULL
                    AND source != 'system' AND ($1::uuid IS NULL OR project_id = $1)
                  ORDER BY updated_at DESC",
                 &[&project],
             )
             .await?
             .iter()
-            .map(|row| Ok(row.try_get(0).map_err(TransactionError::from)?))
+            .map(|row| {
+                let id = row.try_get(0).map_err(TransactionError::from)?;
+                let project = row.try_get(1).map_err(TransactionError::from)?;
+                Ok((id, project))
+            })
             .collect(),
         Scope::Session(reference) => {
             let project = project.or(options.current_project);
@@ -169,7 +173,10 @@ async fn select_sessions(
                 .await?
                 .or_python_error(reference, project)
                 .map_err(AuditError::Input)?;
-            Ok(vec![id])
+            let row = session_row(tx, id)
+                .await?
+                .ok_or_else(|| AuditError::Input(format!("Session {id} not found")))?;
+            Ok(vec![(id, row.project_id)])
         }
     }
 }
@@ -177,6 +184,7 @@ async fn select_sessions(
 async fn audit_session(
     tx: &Transaction<'_>,
     id: Uuid,
+    project: Uuid,
     fix: bool,
 ) -> Result<SessionAudit, AuditError> {
     if fix {
@@ -188,6 +196,11 @@ async fn audit_session(
     let row = session_row(tx, id)
         .await?
         .ok_or_else(|| AuditError::Input(format!("Session {id} not found")))?;
+    if row.project_id != project {
+        return Err(AuditError::Input(
+            "Session changed projects during audit".into(),
+        ));
+    }
     let row_totals = TokenUsage {
         input_tokens: row.usage_input_tokens.unwrap_or_default(),
         output_tokens: row.usage_output_tokens.unwrap_or_default(),
@@ -206,8 +219,8 @@ async fn audit_session(
         .map(|run| run.run_key.as_str())
         .collect();
     let stale_runs: Vec<_> = stored_runs
-        .keys()
-        .filter(|key| !derived_keys.contains(key.as_str()))
+        .iter()
+        .filter(|(key, _)| !derived_keys.contains(key.as_str()))
         .collect();
     let missing_runs = derived
         .runs
@@ -232,6 +245,14 @@ async fn audit_session(
         repair_keyed_events(tx, &events.repairable).await?;
         storage::delete_runs(tx, id, &stale_runs).await?;
         upsert_runs(tx, id, &derived.runs).await?;
+        // Preserve ledger-before-session write order, and back out if a bound ingester
+        // already holds the session row while waiting to write its token events.
+        if !storage::lock_repair_scope(tx, id, project).await? {
+            return Err(AuditError::Input(
+                "Session changed projects, disappeared, or is busy; retry the audit if needed"
+                    .into(),
+            ));
+        }
         let totals = session_totals(tx, id).await?;
         write_session_usage(
             tx,
