@@ -47,6 +47,7 @@ impl NativeAfter for GatewayPolicy {
                 project,
                 machine: row.machine_id,
                 created_at: row.created_at,
+                agent_run_id: row.agent_run_id,
                 agent_matches: claimed_run_matches(authority.claimed_run(), row.agent_run_id),
             })
         })
@@ -73,8 +74,10 @@ impl NativeAfter for GatewayPolicy {
             {
                 return Err(NativeAfterFailure::Authority);
             }
+            // The handler can outlast the run its caller was admitted for.
+            let agent_matches = origin.agent_matches && row.agent_run_id == origin.agent_run_id;
             let evaluated = self
-                .evaluate_after(input, &row, origin.agent_matches, deadline)
+                .evaluate_after(input, &row, agent_matches, deadline)
                 .await;
             if Deadline::now() >= deadline || matches!(evaluated, Err(NativeAfterFailure::Deadline))
             {
