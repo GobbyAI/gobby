@@ -460,7 +460,7 @@ fn search_starts_one_fill_and_finds_its_points_afterwards() {
         let fixture = FillFixture::start(pool, instance).await;
         let project = fixture.rows.project;
         fixture.add_global_tool().await;
-        // Points of the global server must not hide the project's own unfilled one.
+        // The global point stays searchable while the project's own tool fills.
         let neighbour = fixture.add_project().await;
         assert_eq!(
             fixture.fill.fill(neighbour).await,
@@ -469,15 +469,9 @@ fn search_starts_one_fill_and_finds_its_points_afterwards() {
         fixture.services.embedding_started().await;
 
         fixture.services.hold();
-        assert_eq!(
-            fixture.fill.for_search(project).await,
-            SearchState::Generating
-        );
+        assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
         fixture.services.embedding_started().await;
-        assert_eq!(
-            fixture.fill.for_search(project).await,
-            SearchState::Generating
-        );
+        assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
         let mut running = Box::pin(fixture.fill.fill(project));
         assert!(poll!(running.as_mut()).is_pending());
         fixture.services.release();
@@ -585,19 +579,15 @@ fn search_resumes_partial_fill_without_reembedding_the_existing_tool() {
             .allow_refused
             .store(true, Ordering::Relaxed);
 
-        assert_eq!(
-            fixture.fill.for_search(project).await,
-            SearchState::Generating
-        );
+        assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
         tokio::time::timeout(FAMILY_STOP_BUDGET, async {
-            while fixture.fill.for_search(project).await != SearchState::Present {
-                tokio::task::yield_now().await;
+            while !fixture.services.stored(server, missing) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("lazy fill should converge after the embedding provider recovers");
 
-        assert!(fixture.services.stored(server, missing));
         assert_eq!(fixture.services.embedding_calls(), calls_before + 1);
         assert_eq!(
             fixture.services.points.lock().unwrap()[&first_id],

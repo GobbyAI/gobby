@@ -151,15 +151,20 @@ impl ToolEmbeddingFill {
         let Ok((serving, qdrant)) = self.services().await else {
             return SearchState::Unavailable;
         };
-        let present = has_all_points(&serving, qdrant, &tools).await;
+        let present = count_existing_points(&serving, qdrant, &tools).await;
         if !self.is_current(&serving) {
             return SearchState::Unavailable;
         }
         match present {
-            Ok(true) => SearchState::Present,
-            Ok(false) => {
-                drop(self.join(project));
-                SearchState::Generating
+            Ok(present) => {
+                if present < tools.len() {
+                    drop(self.join(project));
+                }
+                if present == 0 {
+                    SearchState::Generating
+                } else {
+                    SearchState::Present
+                }
             }
             Err(_) => SearchState::Unavailable,
         }
@@ -206,11 +211,12 @@ impl ToolEmbeddingFill {
             // Check under the write permit. A refresh or another project's fill may
             // already have indexed this tool after the search checked the collection.
             let present =
-                has_all_points(&serving, qdrant.clone(), std::slice::from_ref(&tool)).await?;
+                count_existing_points(&serving, qdrant.clone(), std::slice::from_ref(&tool))
+                    .await?;
             if !self.is_current(&serving) {
                 return Err(FillError::Unavailable);
             }
-            if present {
+            if present != 0 {
                 stats.skipped += 1;
                 stats.by_server.entry(tool.server).or_default().skipped += 1;
                 continue;
@@ -311,11 +317,11 @@ impl ToolEmbeddingFill {
     }
 }
 
-async fn has_all_points(
+async fn count_existing_points(
     serving: &ServingGeneration,
     qdrant: QdrantConfig,
     tools: &[CachedTool],
-) -> Result<bool, FillError> {
+) -> Result<usize, FillError> {
     let collection = serving
         .binding
         .collection(ProjectionSourceKind::Tool, TOOL_COLLECTION)
@@ -328,6 +334,7 @@ async fn has_all_points(
         .map(|tool| tool_point_id(&tool.server_id.to_string(), &tool.name).to_string())
         .collect();
     tokio::task::spawn_blocking(move || {
+        let mut present = 0;
         for batch in ids.chunks(qdrant::DEFAULT_UPSERT_BATCH_SIZE) {
             match qdrant::retrieve_point_vectors(
                 &qdrant,
@@ -335,18 +342,17 @@ async fn has_all_points(
                 batch,
                 Duration::from_secs(5),
             ) {
-                Ok(points) if batch.iter().all(|id| points.contains_key(id)) => {}
-                Ok(_) => return Ok(false),
+                Ok(points) => present += batch.iter().filter(|id| points.contains_key(*id)).count(),
                 Err(error)
                     if matches!(error.downcast_ref::<QdrantError>(),
                     Some(QdrantError::HttpStatus { status, .. }) if status.as_u16() == 404) =>
                 {
-                    return Ok(false);
+                    return Ok(0);
                 }
                 Err(_) => return Err(FillError::Unavailable),
             }
         }
-        Ok(true)
+        Ok(present)
     })
     .await
     .map_err(|_| FillError::Unavailable)?
