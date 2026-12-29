@@ -253,11 +253,21 @@ for path in paths:
         surface_id = case.get("surface_caller_memory_id")
         surface_principals = {}
         if surface_id:
-            recall_log = home.parent / "memory-serve.stderr"
+            recall_log = home.parent / "logs" / "daemon.log"
 
             def recall_stages():
-                return [line.rsplit(" ", 1)[-1] for line in recall_log.read_text().splitlines()
-                        if line.startswith("MEMORY_SURFACE_TASK ")]
+                # The workerless fixture logs JSON at debug, so each task recall leaves its stages.
+                recalls = []
+                for line in recall_log.read_text().splitlines():
+                    entry = json.loads(line)
+                    if entry.get("trigger") != "task":
+                        continue
+                    if entry["message"] == "surface_memories failed, returning no memories":
+                        recalls.append("error")
+                    elif entry["message"] == "memory recall":
+                        searched = any(stage.startswith("search=") for stage in entry["stages"].split())
+                        recalls.append("search" if searched else "no_search")
+                return recalls
 
             before_recall = len(recall_stages())
 
@@ -1417,8 +1427,6 @@ fn no_worker_child() -> Result<()> {
         std::env::var_os("GOBBY_HOME").as_deref() == Some(std::env::current_dir()?.as_os_str())
     );
     ensure!(Path::new(".memory-no-worker-fixture").is_file());
-    log::set_logger(&SurfaceSearchLog).map_err(|error| anyhow::anyhow!("{error}"))?;
-    log::set_max_level(log::LevelFilter::Debug);
     gobby_daemon::logging::install_pre_config();
     let native_tools: Vec<_> = OWNED_ROWS
         .iter()
@@ -1437,36 +1445,6 @@ fn no_worker_child() -> Result<()> {
         |_| IsolatedProbes,
     )?;
     Ok(())
-}
-
-// The child reports only fixed labels for the two task-trigger gateway calls.
-struct SurfaceSearchLog;
-
-impl log::Log for SurfaceSearchLog {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target() == "gobby_memory::mcp::surface"
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let message = record.args().to_string();
-        if let Some((_, stages)) = message
-            .strip_prefix("memory recall trigger=task ")
-            .and_then(|message| message.split_once(" stages: "))
-        {
-            let searched = stages
-                .split_whitespace()
-                .any(|stage| stage.starts_with("search="));
-            let receipt = if searched { "search" } else { "no_search" };
-            eprintln!("MEMORY_SURFACE_TASK {receipt}");
-        } else if message.starts_with("surface_memories failed for trigger task,") {
-            eprintln!("MEMORY_SURFACE_TASK error");
-        }
-    }
-
-    fn flush(&self) {}
 }
 
 struct NoWorker {
@@ -1539,7 +1517,8 @@ impl NoWorker {
         let machine = Uuid::parse_str(SEED_MACHINE_ID)?;
         let mut connection = connect_readwrite_without_grant(database_url)?;
         let deadline = Instant::now() + BOOT_TIMEOUT;
-        // A fresh acknowledgement for this revision follows the startup rebuild.
+        // A fresh acknowledgement follows the startup rebuild. A completed switch is
+        // acknowledged at its own revision, any other binding at the current one.
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait()? {
                 anyhow::bail!("memory serve child exited before embedding serving: {status}");
@@ -1549,7 +1528,11 @@ impl NoWorker {
                     "SELECT EXISTS (SELECT 1 FROM embedding_generation_acks ack \
                      JOIN config_state config ON config.id = true \
                      WHERE ack.daemon_instance_id = $1 AND ack.updated_at >= $2 \
-                       AND ack.committed_revision = config.revision AND ack.acknowledged \
+                       AND ack.committed_revision = COALESCE( \
+                           (SELECT (value::jsonb ->> 'committed_revision')::bigint \
+                            FROM config_store WHERE key = 'ai.embeddings.completed_switch'), \
+                           config.revision) \
+                       AND ack.acknowledged \
                        AND ack.lease_expires_at > clock_timestamp())",
                     &[&machine, &boot_started],
                 )?
@@ -1960,6 +1943,7 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
             ReplayScope::RecorderGroup(&names, caller)
         };
         let mut stores = None;
+        let boot_started = SystemTime::now();
         let serve = NoWorker::start(database_url, hub, |root| {
             let fixture = RecorderStores::start(
                 &python,
@@ -1973,8 +1957,13 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
             stores = Some(fixture);
             verified
         });
-        let result =
-            serve.and_then(|serve| replay_without_worker(database_url, serve, scope, None));
+        let result = serve.and_then(|mut serve| {
+            if let Err(error) = serve.wait_for_embedding_serving(database_url, boot_started) {
+                serve.stop()?;
+                return Err(error);
+            }
+            replay_without_worker(database_url, serve, scope, None)
+        });
         failures.extend(finish_recorder_group(&group, stores, result)?);
     }
     Ok(failures)

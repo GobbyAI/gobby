@@ -10,9 +10,14 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from gobby.ai.embedding_switch import managed_embedding_projection
+from gobby.config.embedding_keys import (
+    AI_EMBEDDING_CATALOG_KEY,
+    EMBEDDING_SWITCH_COMPLETED_KEY,
+)
 from gobby.config.runtime import ConfigRuntime
 from gobby.config.runtime_active_state import ActiveStatePublisher
 from gobby.deployment import deployment_token
+from gobby.storage.config_mutations import ConfigMutations, ConfigPatch
 from gobby.storage.config_repository import ConfigRepository
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.secrets import SecretStore
@@ -36,6 +41,7 @@ from tests.contracts.recorder_v3_stores import (
 from tests.fixtures.hub_guard import check_derived_url, check_test_hub
 
 CORPUS = Path(__file__).parent / "v3"
+SWITCH_CATALOG_KEY = "qwen3-0.6b-q8"
 
 
 def print_groups(names: list[str]) -> None:
@@ -91,6 +97,39 @@ def isolated_fixture_url(home: Path, project: Path) -> str:
     if not gateway and not workerless:
         raise RuntimeError("Memory acceptance requires a disposable home and checkout")
     return url
+
+
+def complete_switch(database: PostgresHubDatabase, home: Path, stores: RunStores) -> None:
+    """Leave the seeded switch as its real owner does: a catalog key and both collections.
+
+    Rust refuses a completed switch without a catalog key and does not serve vectors while a
+    physical collection is missing. The JSON debug log is the witness of the recall stages.
+    """
+    mutations = ConfigMutations(database, secret_store=SecretStore(database, gobby_home=home))
+    snapshot = mutations.repository.read()
+    completed = snapshot.overrides[EMBEDDING_SWITCH_COMPLETED_KEY]
+    if not isinstance(completed, dict):
+        raise RuntimeError("Memory recorder startup lacks its completed embedding switch")
+    mutations.patch_internal(
+        expected_revision=snapshot.revision,
+        patch=ConfigPatch(
+            values={
+                AI_EMBEDDING_CATALOG_KEY: SWITCH_CATALOG_KEY,
+                EMBEDDING_SWITCH_COMPLETED_KEY: {
+                    **completed,
+                    "catalog_key": SWITCH_CATALOG_KEY,
+                    "committed_revision": snapshot.revision + 1,
+                },
+                "logging.format": "json",
+                "logging.level": "debug",
+            }
+        ),
+        source="corpus-startup",
+    )
+    schema = {"vectors": {"size": EDGE_EMBEDDING_DIM, "distance": "Cosine"}}
+    with store_cleanup_client(stores.qdrant_url) as client:
+        for name in (stores.memory_collection, stores.tool_collection):
+            client.put(f"/collections/{name}", json=schema).raise_for_status()
 
 
 def publish_active_config(database: PostgresHubDatabase, home: Path) -> int:
@@ -161,6 +200,7 @@ def serve_group(group: str, home: Path, project: Path, machine_id: str) -> None:
                     entry, database=database, home=home, project_root=project, machine_id=machine_id
                 )
                 if (home / ".memory-no-worker-fixture").is_file():
+                    complete_switch(database, home, stores)
                     publish_active_config(database, home)
             finally:
                 database.close()
