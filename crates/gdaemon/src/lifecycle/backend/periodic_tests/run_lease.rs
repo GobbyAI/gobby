@@ -589,8 +589,9 @@ fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Resu
         let young_publication = young_publication_dir.join(uuid::Uuid::new_v4().to_string());
         let young = storage.join("young.txt");
         let retained = storage.join("retained.txt");
-        let outside = tempfile::NamedTempFile::new()?;
-        let link = storage.join("outside-link");
+        let outside = tempfile::tempdir()?;
+        let outside_attachment = outside.path().join(uuid::Uuid::new_v4().to_string());
+        let link = storage.join(uuid::Uuid::new_v4().to_string());
         std::os::unix::fs::symlink(outside.path(), &link)?;
         for path in [
             &legacy_orphan,
@@ -598,12 +599,14 @@ fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Resu
             &retained,
             &young,
             &young_publication,
+            &outside_attachment,
         ] {
             std::fs::write(path, b"attachment fixture")?;
         }
         for path in [&legacy_orphan, &staged_orphan, &retained, &publication_dir] {
             age_attachment(path)?;
         }
+        age_attachment(&outside_attachment)?;
         age_attachment(outside.path())?;
 
         let message_id = uuid::Uuid::new_v4();
@@ -642,7 +645,7 @@ fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Resu
             assert!(young.is_file());
             assert!(young_publication.is_file());
             assert!(retained.is_file());
-            assert!(outside.path().is_file());
+            assert!(outside_attachment.is_file());
             assert!(std::fs::symlink_metadata(&link)?.is_symlink());
             assert!(
                 !legacy_orphan.exists(),
