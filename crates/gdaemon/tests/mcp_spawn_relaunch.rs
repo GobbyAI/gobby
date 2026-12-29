@@ -23,6 +23,7 @@ use gobby_terminals::write::{
 };
 use tokio::task::JoinHandle;
 
+use super::endpoints::{SELECTOR, answering, arguments, served, uses};
 use super::*;
 
 const RECORDED: &str =
@@ -474,10 +475,6 @@ fn a_refusal_before_the_successor_writes_nothing() -> Result<()> {
                 "resume_unsupported_provider:synthetic-provider",
             ),
             (
-                json!({"model": "endpoint:synthetic/model"}),
-                "resume_endpoint_unavailable",
-            ),
-            (
                 json!({"cwd": null, "workspace_path": null}),
                 "resume_metadata_incomplete",
             ),
@@ -496,6 +493,154 @@ fn a_refusal_before_the_successor_writes_nothing() -> Result<()> {
             patch(pool, original.run, &json!({"external_write_grant": null})).await?;
             patch(pool, original.run, &metadata).await?;
         }
+        assert!(effects(&io).is_empty());
+        Ok(())
+    })
+}
+
+/// A daemon that parks one run on a generation endpoint.
+fn endpoint_fixture(test: impl AsyncFnOnce(&Arc<Pool>, &Parked) -> Result<()>) -> Result<()> {
+    let mut first = served();
+    first.launch.sandbox_host = Some("first.example.test".into());
+    fixture_with_binding(answering(first), async |pool, registry, _, _, _| {
+        let original = park(pool, registry, arguments(SELECTOR)).await?;
+        test(pool, &original).await
+    })
+}
+
+#[test]
+fn a_relaunch_prepares_its_endpoint_again() -> Result<()> {
+    const BASE: &str = "https://moved.example.test/v1";
+    const KEY: &str = "synthetic-replaced-key";
+    endpoint_fixture(async |pool, original| {
+        let mut moved = served();
+        moved.launch.model = "reloaded".into();
+        moved.launch.api_base = Some(BASE.into());
+        moved.launch.api_token = Some(KEY.into());
+        moved.launch.sandbox_host = Some("moved.example.test".into());
+        moved.launch.is_local = false;
+        moved.local_context = None;
+        let (host, io) = next_host(pool, answering(moved))?;
+        let run = started(host.relaunch(original.run).await);
+
+        assert_eq!(
+            *io.endpoint_requests.lock().unwrap(),
+            [(MACHINE.parse()?, "droid".to_owned(), SELECTOR.to_owned())]
+        );
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        let payload = payload.expect("a launch payload");
+        assert_eq!(payload.model.as_deref(), Some("reloaded"));
+        uses(&payload, Some(BASE), Some(KEY));
+        let allowed = &payload.sandbox.allowed_domains;
+        assert!(allowed.contains(&"moved.example.test".to_owned()));
+        assert!(!allowed.contains(&"first.example.test".to_owned()));
+
+        let row = run_row(pool, run).await?;
+        assert_eq!(row["model"], "reloaded");
+        assert_eq!(row["is_local"], false);
+        let metadata = &row["resume_metadata_json"];
+        assert_eq!(metadata["model"], SELECTOR);
+        // The first launch's observation is not inherited.
+        for key in ["_local_context_route", "_local_context_observation"] {
+            assert_eq!(
+                metadata["initial_variables"].get(key),
+                Some(&Value::Null),
+                "{key}"
+            );
+        }
+        assert!(!stored(pool).await?.to_string().contains(KEY));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refused_endpoint_leaves_the_run_parked() -> Result<()> {
+    endpoint_fixture(async |pool, original| {
+        let (host, io) = next_host(
+            pool,
+            FakeIo {
+                endpoint: Mutex::new(Some(Err("The endpoint is refused"))),
+                ..FakeIo::default()
+            },
+        )?;
+        let before = stored(pool).await?;
+        assert_eq!(
+            host.relaunch(original.run).await?,
+            Relaunch::Refused {
+                run: None,
+                error: "The endpoint is refused".into()
+            }
+        );
+        assert_eq!(stored(pool).await?, before);
+        assert!(effects(&io).is_empty());
+        Ok(())
+    })
+}
+
+/// Relaunch, change something while the endpoint is prepared, and let the relaunch go on.
+async fn relaunch_during(
+    pool: &Arc<Pool>,
+    original: &Parked,
+    change: impl AsyncFnOnce() -> Result<()>,
+) -> Result<(Outcome, Arc<FakeIo>)> {
+    let pause = Arc::new(Pause::default());
+    let mut io = answering(served());
+    io.endpoint_pause = Some(Arc::clone(&pause));
+    let (host, io) = next_host(pool, io)?;
+    let mut task = spawn_relaunch(&host, original.run);
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        ended = &mut task => panic!("the endpoint was never prepared: {ended:?}"),
+    }
+    change().await?;
+    pause.release.notify_one();
+    Ok((task.await?, io))
+}
+
+#[test]
+fn a_daemon_replaced_while_the_endpoint_loads_changes_nothing() -> Result<()> {
+    endpoint_fixture(async |pool, original| {
+        let before = stored(pool).await?;
+        let (outcome, io) =
+            relaunch_during(pool, original, async || store_epoch(pool, 2).await).await?;
+        assert!(
+            matches!(
+                outcome,
+                Err(gobby_daemon::agent_spawn::SpawnError::Unavailable)
+            ),
+            "{outcome:?}"
+        );
+        assert!(effects(&io).is_empty());
+        assert_eq!(stored(pool).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_definition_disabled_while_the_endpoint_loads_refuses_the_relaunch() -> Result<()> {
+    endpoint_fixture(async |pool, original| {
+        let (outcome, io) = relaunch_during(pool, original, async || {
+            let changed = pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE agent_definitions SET enabled = false
+                     WHERE name = 'synthetic-open-recipient'",
+                    &[],
+                )
+                .await?;
+            anyhow::ensure!(changed == 1, "the fixture definition is missing");
+            Ok(())
+        })
+        .await?;
+        assert_eq!(
+            outcome?,
+            Relaunch::Refused {
+                run: None,
+                error: "resume_agent_definition_unavailable:synthetic-open-recipient".into()
+            }
+        );
+        assert_restored(pool, original).await?;
         assert!(effects(&io).is_empty());
         Ok(())
     })
