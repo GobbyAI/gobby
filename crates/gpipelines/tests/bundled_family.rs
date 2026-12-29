@@ -19,7 +19,7 @@ use gobby_pipelines::dry_run::{StepOutcome, trace_pipeline};
 use gobby_pipelines::executions::ExecutionStatus;
 use gobby_pipelines::executor::{
     BoxFuture, ExecuteRequest, ToolCall, ToolCallFailure, ToolHost, ToolReply, WaitFailure,
-    WaitHost, WaitRequest,
+    WaitHost, WaitRequest, step_invocation_id,
 };
 use gobby_pipelines::render::Context;
 use gobby_templates::decode_definition_yaml;
@@ -528,10 +528,24 @@ fn bundled() -> Vec<(String, Value)> {
 }
 
 /// What one run left behind: the calls, and the rows without ids and times.
-fn result(fx: &Fixture, id: Uuid, calls: Value) -> Value {
+///
+/// A reserved run id comes from the run's own id and a step, so it differs between two runs.
+/// The step it belongs to replaces it; an id of no step of this run stays as it is.
+fn result(fx: &Fixture, id: Uuid, mut calls: Value) -> Value {
     let run = fx.execution(id).expect("the run's row");
-    let steps: Vec<Value> = fx
-        .steps(id)
+    let rows = fx.steps(id);
+    for call in calls.as_array_mut().expect("a list of calls") {
+        let Some(reserved) = call[2].get_mut("reserved_run_id") else {
+            continue;
+        };
+        let owner = rows
+            .iter()
+            .find(|step| *reserved == step_invocation_id(id, &step.step_id).to_string());
+        if let Some(step) = owner {
+            *reserved = json!(format!("<invocation of step {}>", step.step_id));
+        }
+    }
+    let steps: Vec<Value> = rows
         .iter()
         .map(|step| {
             json!([
