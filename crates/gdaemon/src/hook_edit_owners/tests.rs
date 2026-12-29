@@ -870,6 +870,138 @@ async fn claimed_edit(fixture: &Fixture) -> Result<HookEvent> {
     ))
 }
 
+#[tokio::test]
+async fn a_claim_locked_past_the_first_wait_keeps_the_structured_edit() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = claimed_edit(&fixture).await?;
+    let task = TASK.to_string();
+    let mut variables = fixture.variables(SESSION).await?;
+    variables["task_selection_history"] =
+        json!([{"epoch": "1970-01-01T00:01:40.000000", "task_id": task}]);
+    fixture.seed(SESSION, &variables).await?;
+    let variables = fixture.variables(SESSION).await?;
+    let variables = variables.as_object().context("session variables")?;
+    assert_eq!(
+        super::ledger::checkout_task(variables, fixture.root(), 120.0),
+        Some(task.as_str())
+    );
+    let current = fixture
+        .pool
+        .read_snapshot(async |tx| super::claim_is_current(tx, SESSION, PROJECT, &task).await)
+        .await?;
+    assert!(
+        current,
+        "the product claim reader recognizes the seeded claim"
+    );
+
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let mut holder = fixture.pool.get().await?;
+    let locked = holder.build_transaction().start().await?;
+    assert!(
+        locked
+            .query_opt("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", &[&TASK])
+            .await?
+            .is_some(),
+        "the row lock must cover the seeded task"
+    );
+
+    let (reran, result) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(
+            super::pause::Point::Rerun,
+            owner.record_file_mutation(fixture.scope(), &hook, true),
+            async { Ok(locked.commit().await?) },
+        ),
+    )
+    .await
+    .context("the attribution must answer within its delivery envelope")??;
+    result?;
+
+    let stored = fixture.variables(SESSION).await?;
+    let root = fixture.root();
+    assert!(
+        stored["session_unclaimed_edits"][root]["ours.rs"].is_null(),
+        "the claimed edit was downgraded: {}",
+        stored["session_unclaimed_edits"][root]
+    );
+    assert!(reran, "the lock was held through the first transaction");
+    assert_eq!(stored["task_edited_files"][&task], json!(["ours.rs"]));
+
+    let later = legacy_edit(
+        HookEventType::BeforeTool,
+        &fixture.worktree,
+        "next-edit",
+        "ours.rs",
+    );
+    owner.reserve_edit_path(fixture.scope(), &later).await?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(stored[CALLS][format!("edit:next-edit:{root}")]["root"], root);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_persistent_claim_lock_leaves_the_structured_edit_unsettled() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = claimed_edit(&fixture).await?;
+    let task = TASK.to_string();
+    let before = fixture.variables(SESSION).await?;
+    let current = fixture
+        .pool
+        .read_snapshot(async |tx| super::claim_is_current(tx, SESSION, PROJECT, &task).await)
+        .await?;
+    assert!(
+        current,
+        "the product claim reader recognizes the seeded claim"
+    );
+
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let mut holder = fixture.pool.get().await?;
+    let locked = holder.build_transaction().start().await?;
+    let row = locked
+        .query_one(
+            "SELECT claimed_by_session_id FROM tasks WHERE id = $1 FOR UPDATE",
+            &[&TASK],
+        )
+        .await?;
+    assert_eq!(row.get::<_, Option<Uuid>>(0), Some(SESSION));
+
+    let scope = HookEditScope {
+        deadline: Instant::now() + Duration::from_secs(3),
+        ..fixture.scope()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        owner.record_file_mutation(scope, &hook, true),
+    )
+    .await
+    .context("contention must not extend hook delivery")?;
+    locked.rollback().await?;
+
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["session_unclaimed_edits"],
+        before["session_unclaimed_edits"]
+    );
+    assert_eq!(
+        stored["task_edited_files"][&task],
+        before["task_edited_files"][&task]
+    );
+    let error = result.expect_err("a persistent lock must be reported to AfterTool");
+    assert!(error.is::<super::ClaimSpent>(), "unexpected error: {error:#}");
+
+    let later = legacy_edit(
+        HookEventType::BeforeTool,
+        &fixture.worktree,
+        "next-edit",
+        "ours.rs",
+    );
+    owner.reserve_edit_path(fixture.scope(), &later).await?;
+    let stored = fixture.variables(SESSION).await?;
+    let root = fixture.root();
+    assert_eq!(stored[CALLS][format!("edit:next-edit:{root}")]["root"], root);
+    Ok(())
+}
+
 /// The edit of [`claimed_edit`] is recorded for the session and gives the task nothing.
 fn assert_path_unclaimed(stored: &Value, root: &str) {
     let task = TASK.to_string();
