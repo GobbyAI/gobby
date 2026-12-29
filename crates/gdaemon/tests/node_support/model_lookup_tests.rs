@@ -24,11 +24,13 @@ struct Gate {
     release: Notify,
 }
 
+/// A request's method and path, and its Authorization value.
+type Seen = (String, Option<String>);
+
 /// A model server on a free loopback port that gives every request the same answer.
 struct ModelServer {
     port: u16,
-    /// Each request's method and path, and its Authorization value.
-    seen: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    seen: Arc<Mutex<Vec<Seen>>>,
     /// Ends the server when it is dropped.
     _tasks: JoinSet<()>,
 }
@@ -79,7 +81,7 @@ impl ModelServer {
         Self::start(StatusCode::OK, None, running(loaded), None).await
     }
 
-    fn requests(&self) -> Vec<(String, Option<String>)> {
+    fn requests(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 }
