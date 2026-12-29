@@ -281,6 +281,15 @@ pub async fn run_operator(arguments: &[String], context: &OperatorContext) -> Op
 }
 
 #[cfg(test)]
+async fn run_with_relay(
+    arguments: &[String],
+    context: &OperatorContext,
+    _relay: &mut dyn FnMut(&str),
+) -> OperatorOutput {
+    run_operator(arguments, context).await
+}
+
+#[cfg(test)]
 async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
     match parse(arguments) {
         Ok((verb, call)) => dispatch(verb, &call, cwd, client)

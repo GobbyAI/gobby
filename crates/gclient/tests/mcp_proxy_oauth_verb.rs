@@ -4,6 +4,7 @@ use std::path::Path;
 use gobby_core::pid_file::{claim_pid_file, Role};
 use serde_json::json;
 
+use super::super::run_with_relay;
 use super::{healthy, marked, registered, unmarked, words, CliGolden, MockDaemon, PROJECT, SERVER};
 use crate::command::operator_dispatch::{run, OperatorContext};
 
@@ -98,14 +99,26 @@ async fn auth_updates_the_project_only_after_successful_login() {
     let _claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)
         .expect("claim test daemon singleton")
         .expect("test daemon singleton is free");
+    let heading = format!("Authorize {SERVER} in your browser:\nhttp://127.0.0.1:40123/\n");
     let mut transcripts = Vec::new();
     for child_exit in [7, 0] {
         let daemon = MockDaemon::start("operator").await;
         daemon.allow_anonymous_health();
         let script = if child_exit == 0 {
-            "printf '%s\\n' 'http://127.0.0.1:40123/' 'https://provider.invalid/authorize?state=fixture'"
+            concat!(
+                "printf '%s\\n' 'http://127.0.0.1:40123/' ",
+                "'https://provider.invalid/authorize?state=fixture'\n",
+                "ack=\"$(dirname \"$0\")/relay-ack\"\n",
+                "attempt=0\n",
+                "until [ -f \"$ack\" ]; do\n",
+                "  attempt=$((attempt + 1))\n",
+                "  [ \"$attempt\" -lt 100 ] || exit 42\n",
+                "  sleep 0.05\n",
+                "done\n",
+                "touch \"$(dirname \"$0\")/relay-observed\"",
+            )
         } else {
-            "printf '%s\\n' 'http://127.0.0.1:40123/?code=fixture'; \
+            "printf '%s\\n' 'http://127.0.0.1:40123/' 'http://127.0.0.1:40123/?code=fixture'; \
              echo 'Error: OAuth authorization timed out' >&2; exit 7"
         };
         let context = operator(cwd.path(), home.path(), &daemon, script);
@@ -125,12 +138,19 @@ async fn auth_updates_the_project_only_after_successful_login() {
         if child_exit == 0 {
             daemon.enqueue("PUT", &target, 200, json!({"success": true}));
         }
-        let output = run(
-            &words(&["mcp-proxy", "auth", SERVER, "--timeout", "9"]),
+        let mut relay = String::new();
+        let output = run_with_relay(
+            &words(&["auth", SERVER, "--timeout", "9"]),
             &context,
+            &mut |chunk| {
+                relay.push_str(chunk);
+                if child_exit == 0 && relay == heading {
+                    std::fs::write(context.bin_dir.join("relay-ack"), b"")
+                        .expect("acknowledge relay");
+                }
+            },
         )
         .await;
-        assert_eq!(output.exit, i32::from(child_exit != 0));
         let argv =
             std::fs::read_to_string(context.bin_dir.join("invoked")).expect("child arguments");
         assert_eq!(
@@ -139,7 +159,7 @@ async fn auth_updates_the_project_only_after_successful_login() {
         );
         let requests = daemon.requests();
         assert_eq!(requests[0].authorization, None);
-        if child_exit == 0 {
+        if output.exit == 0 {
             assert_eq!(requests.len(), 4);
             assert_eq!(requests[3].method, "PUT");
             assert_eq!(requests[3].target, target);
@@ -150,21 +170,30 @@ async fn auth_updates_the_project_only_after_successful_login() {
         } else {
             assert_eq!(requests.len(), 3);
         }
-        transcripts.push((output.stdout, output.stderr));
+        transcripts.push((
+            output.exit,
+            relay,
+            output.stdout,
+            output.stderr,
+            context.bin_dir.join("relay-observed").is_file(),
+        ));
     }
     assert_eq!(
         transcripts,
         [
             (
+                1,
+                heading.clone(),
                 String::new(),
                 "Error: OAuth authorization timed out; run auth again to retry\n".to_owned(),
+                false,
             ),
             (
-                format!(
-                    "Authorize {SERVER} in your browser:\nhttp://127.0.0.1:40123/\n\
-                     Authorized MCP server: {SERVER}\n"
-                ),
+                0,
+                heading,
+                format!("Authorized MCP server: {SERVER}\n"),
                 String::new(),
+                true,
             ),
         ],
     );
