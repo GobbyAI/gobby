@@ -150,13 +150,15 @@ fn a_managed_node_launch_never_inherits_an_older_agent_token() -> Result<()> {
     };
 
     let plain = launched(&[("GOBBY_MANAGED_EXECUTION_BOOTSTRAP", "")])?;
-    assert_eq!(plain.argv_prefix, unsetting(&CARGO));
+    // The recorded case names its own server, so the other Codex key goes too.
+    let removed = [&CARGO[..], &["CODEX_API_KEY"]].concat();
+    assert_eq!(plain.argv_prefix, unsetting(&removed));
 
     let managed = launched(&[
         ("GOBBY_MANAGED_EXECUTION_BOOTSTRAP", "/fixture/bootstrap"),
         ("GOBBY_AGENT_API_TOKEN", "fixture"),
     ])?;
-    let removed = [&CARGO[..], &["GOBBY_AGENT_API_TOKEN"]].concat();
+    let removed = [&removed[..], &["GOBBY_AGENT_API_TOKEN"]].concat();
     assert_eq!(managed.argv_prefix, unsetting(&removed));
     assert!(!managed.env.contains_key("GOBBY_AGENT_API_TOKEN"));
     Ok(())
