@@ -170,6 +170,7 @@ const CLASSIFIER_MODEL: &str = "classification-fixture";
 const HYBRID_PROMPT: &str = "fixture/classified-hybrid";
 
 struct Classifier {
+    home: tempfile::TempDir,
     generation: Model,
     requests: Mutex<Vec<Value>>,
     probabilities: Vec<f64>,
@@ -352,6 +353,7 @@ async fn classify_recommendations(
 ) -> anyhow::Result<(Value, Arc<Classifier>)> {
     seed_classifier_catalog(hub).await?;
     let host = Arc::new(Classifier {
+        home: tempfile::tempdir()?,
         generation: Model::default(),
         requests: Mutex::new(Vec::new()),
         probabilities: case.probabilities,
@@ -424,6 +426,7 @@ async fn classify_recommendations(
     );
     let mut handles = ContextHandles::new(None, epoch);
     handles.serve_pool = Some(Arc::clone(&hub.pool));
+    handles.home = host.home.path().to_owned();
     let context = handles
         .install(extensions, GatewayMount::Native, no_node_name())
         .await;
@@ -436,6 +439,77 @@ async fn classify_recommendations(
     assert_eq!(response.status, 200);
     assert!(fixture.log.relays().is_empty());
     Ok((response.body, host))
+}
+
+fn assert_shadow_record(host: &Classifier, may_cancel: bool) -> anyhow::Result<()> {
+    let directory = host.home.path().join("decisions/shadow");
+    let path = directory.join("tool_rerank.jsonl");
+    let contents = std::fs::read_to_string(&path)?;
+    let mut lines = contents.lines();
+    let record: Value = serde_json::from_str(lines.next().expect("one shadow record"))?;
+    assert_eq!(lines.next(), None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&directory)?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(record["consumer"], "tool_rerank");
+    assert_eq!(record["state"], json!({"request": "inspect the project"}));
+    assert_eq!(
+        record["propositions"],
+        json!({
+            "c0": "Tool `shared/inspect` (`Inspect a project`) materially applies to the request.",
+            "c1": "Tool `shared/inspect_1` (`Inspect a project`) materially applies to the request.",
+            "c2": "Tool `shared/inspect_2` (`Inspect a project`) materially applies to the request.",
+            "c3": "Tool `shared/inspect_3` (`Inspect a project`) materially applies to the request.",
+        })
+    );
+    assert_eq!(
+        record["candidate_keys"],
+        json!({
+            "shared/inspect": "c0", "shared/inspect_1": "c1", "shared/inspect_2": "c2", "shared/inspect_3": "c3",
+        })
+    );
+    assert_eq!(record["k"], 3);
+    assert_eq!(
+        record["incumbent"],
+        json!({"status": "ok", "verdict": ["shared/inspect"]})
+    );
+    assert_eq!(
+        record["content_hash"],
+        "ce1274ea1852455822e118dff3364dd73aeb48663c0847320bdf3ba51ff3267a"
+    );
+    assert!(
+        record
+            .as_object()
+            .expect("record")
+            .contains_key("backend_identity")
+    );
+    if may_cancel && record["classifier"]["status"] == "unavailable" {
+        assert_eq!(record["classifier"]["reason"], "cancelled");
+        assert!(record["classifier"]["answers"].is_null());
+        assert!(record["backend_identity"].is_null());
+    } else {
+        assert_eq!(record["classifier"]["status"], "ok");
+        assert_eq!(
+            record["backend_identity"],
+            format!("response:{}", host.response_model)
+        );
+        assert_eq!(
+            record["classifier"]["answers"],
+            json!({
+                "shared/inspect": 0.7, "shared/inspect_1": 0.9, "shared/inspect_2": 0.9, "shared/inspect_3": 0.69,
+            })
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -535,6 +609,7 @@ fn discovery_preserves_the_incumbent_on_backend_mismatch() -> anyhow::Result<()>
             host.generation.0.lock().expect("generation requests").len(),
             1
         );
+        assert_shadow_record(&host, false)?;
         Ok(())
     })
 }
@@ -640,7 +715,7 @@ fn discovery_shadow_keeps_the_incumbent_when_classifier_matches() -> anyhow::Res
                 {"server": "shared", "tool": "inspect", "reason": "matches the task"}
             ])
         );
-        assert_eq!(host.requests.lock().expect("classifier requests").len(), 1);
+        assert_shadow_record(&host, true)?;
         Ok(())
     })
 }
