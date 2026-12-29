@@ -13,6 +13,7 @@ use gobby_core::route_family::BoxFut;
 use gobby_runtime::config::ActiveState;
 use gobby_runtime::secrets::SecretError;
 use tokio::sync::watch;
+use uuid::Uuid;
 
 use super::discovery_vectors::{LOCAL, POINT, Vectors, catalog, hit};
 use super::*;
@@ -413,7 +414,8 @@ async fn classify_recommendations(
             document,
         },
         "classified-discovery-fixture",
-    )?;
+    )
+    .map_err(|error| anyhow::anyhow!("invalid classifier fixture AI configuration: {error:?}"))?;
     let (_config_sender, receiver) = watch::channel(Some(Arc::new(config)));
     let ai = AiState::new(receiver, Arc::new(NoSecrets), host.clone());
     extensions.insert(TextGenerationService::new(Arc::clone(&ai)));
