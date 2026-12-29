@@ -11963,7 +11963,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Difference from Python, another machine:** for an agent on another machine, a loopback address is that machine's own server. The hub asks its own server nothing, passes a named model on unchecked and stores no local route (Josh, 2026-12-28 3:17 PM Central, through gobby#23332). Python checks and loads the model on the hub.
 - **Difference from Python, `auto` on another machine:** with a loopback address the agent's machine asks its own vLLM, LM Studio or Ollama server for the loaded model before it accepts the run (`model_lookup` in `docs/contracts/node-commands.md`). The name goes into the run row. Without a loaded model, without a server, or on a machine whose Gobby cannot look it up, the launch fails with the reason. Python takes the hub's own loaded model (Josh, 2026-12-28 5:58 PM Central, through gobby#23332). When the machine's answer is lost, the run row keeps `auto`.
 - **Difference from Python, masked keys:** the sandbox sends the endpoint's key only to the endpoint's host and every other key only to the provider's hosts. Python sends each key to both.
-- **Difference from Python, relaunch:** a relaunch prepares the endpoint as a fresh launch does, including the check that its model is served or loaded.
+- **Not connected yet, relaunch:** a native relaunch still refuses a run on a local model endpoint with `resume_endpoint_unavailable`. It must prepare the endpoint as a fresh launch does before it goes live.
 - **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
 - **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on. Both are built; they still have to land.
 
@@ -11972,7 +11972,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Difference from Python, names:** Rust refuses to save a secret or an MCP server's environment key whose name starts with `GOBBY_`, without regard to case (Josh, 2026-12-28 3:08 PM Central, through gobby#23332). The check on agent definitions above ignores case too.
 - **Difference from Python, placeholders:** Rust refuses to save an MCP server whose arguments or environment values use `${DATABASE_URL}` or `${GOBBY_...}`, also with a default (Josh, 2026-12-28 4:21 PM Central, through gobby#23332). Every other placeholder keeps working. The checks cover direct saves, templates, the template refresh and the import from another project.
 - **Difference from Python, secret values:** a stdio server does not start when filling in its secrets adds one of these placeholders. The error names the setting, never the value.
-- Existing entries keep running and can be switched on and off or removed. Saving one again is refused, and the error names the key. An import from another project lists the server under `failed` with its fixed text, without the key.
+- Existing entries keep running and can be switched on and off or removed. Saving one again is refused, and the error names the key. An import from another project drops that reason: its answer lists the server under `failed` with the fixed text "Invalid stored MCP server configuration".
 - Session variables are outside the rule: they live in the database and never reach a process environment.
 
 ### CIX-2 hourly prune (#27219)

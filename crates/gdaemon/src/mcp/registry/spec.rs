@@ -332,7 +332,7 @@ where
 
 /// A stored JSON column as Python's `_loads_server_json_field` reads it: a string is parsed,
 /// and an empty or null value is absent. `Err` is invalid JSON.
-fn stored(value: Option<&Value>) -> Result<Option<Value>, ()> {
+pub(super) fn stored(value: Option<&Value>) -> Result<Option<Value>, ()> {
     let value = match value {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::String(text)) if text.is_empty() => return Ok(None),
@@ -347,7 +347,7 @@ fn stored(value: Option<&Value>) -> Result<Option<Value>, ()> {
     })
 }
 
-fn string_list(value: Value) -> Option<Vec<String>> {
+pub(super) fn string_list(value: Value) -> Option<Vec<String>> {
     let Value::Array(items) = value else {
         return None;
     };
@@ -361,7 +361,7 @@ fn string_list(value: Value) -> Option<Vec<String>> {
 }
 
 /// Entries keep their stored order, which Python's secret discovery follows.
-fn string_map(value: Option<Value>) -> Option<Vec<(String, String)>> {
+pub(super) fn string_map(value: Option<Value>) -> Option<Vec<(String, String)>> {
     match value {
         None => Some(Vec::new()),
         Some(Value::Object(fields)) => fields

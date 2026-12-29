@@ -26,12 +26,13 @@ pub fn is_daemon_credential(name: &str) -> bool {
     name.eq_ignore_ascii_case("DATABASE_URL") || is_reserved(name)
 }
 
-/// How often `text` reads each of the daemon's own credentials. Case does not matter.
+/// How often `text` reads each of the daemon's own credentials. Case does not matter for what
+/// counts as one, but a name in another case is another variable to the host.
 fn credential_references(text: &str) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
     for capture in REFERENCE.captures_iter(text) {
         if is_daemon_credential(&capture[1]) {
-            *found.entry(capture[1].to_ascii_uppercase()).or_default() += 1;
+            *found.entry(capture[1].to_owned()).or_default() += 1;
         }
     }
     found

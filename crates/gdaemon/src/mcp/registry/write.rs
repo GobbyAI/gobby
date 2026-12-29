@@ -10,21 +10,24 @@ use gobby_runtime::validation::validate_endpoint_url;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::ServerRow;
+use super::{ServerRow, spec};
 
-/// Why Gobby refuses to save this row's names and placeholders.
+/// Why Gobby refuses to save this row's names and placeholders. The settings are read as the
+/// start reads them, so what does not parse here does not start either.
 pub(super) fn reserved_refusal(server: &ServerRow) -> Option<String> {
-    // A stored list may also be one JSON text, which the start parses.
-    let args = match &server.args {
-        Some(Value::Array(args)) => args.as_slice(),
-        args => args.as_slice(),
-    };
-    let env = server.env.as_ref().and_then(Value::as_object);
+    let args = spec::stored(server.args.as_ref())
+        .ok()
+        .flatten()
+        .and_then(spec::string_list)
+        .unwrap_or_default();
+    let env = spec::stored(server.env.as_ref())
+        .ok()
+        .and_then(spec::string_map)
+        .unwrap_or_default();
     mcp_refusal(
-        args.iter().filter_map(Value::as_str),
-        env.into_iter()
-            .flatten()
-            .map(|(key, value)| (key.as_str(), value.as_str().unwrap_or_default())),
+        args.iter().map(String::as_str),
+        env.iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
     )
 }
 
