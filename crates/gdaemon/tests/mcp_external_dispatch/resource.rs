@@ -84,12 +84,46 @@ async fn rest_resource(entry: &FixtureEntry, project: Uuid, server: &str, uri: &
     .result
 }
 
+/// Python's `ReadResourceResult` for the fixture's contents, as its MCP server writes the model.
+fn python_payload() -> Value {
+    json!({
+        "_meta": null,
+        "ttlMs": 0,
+        "cacheScope": "private",
+        "resultType": "complete",
+        "contents": [{"uri": URI, "mimeType": null, "_meta": null, "text": "hello"}],
+    })
+}
+
+#[tokio::test]
+async fn resource_read_fills_the_payload_over_the_old_handshake() -> Result<()> {
+    let world = World::new().await?;
+    let id = world.server(SERVER, "stdio", None).await?;
+    let env = json!({"GDAEMON_MCP_FIXTURE_LEGACY": "1"});
+    world
+        .db
+        .get()
+        .await?
+        .execute(
+            "UPDATE mcp_servers SET env = env || $1 WHERE id = $2",
+            &[&env, &id],
+        )
+        .await?;
+    let entry = resource_entry(&world)?;
+    assert_eq!(
+        rest_resource(&entry, PROJECT, SERVER, URI).await,
+        python_payload()
+    );
+    world.backend.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn resource_read_preserves_the_payload_at_both_gateway_entries() -> Result<()> {
     let world = World::new().await?;
     world.server(SERVER, "stdio", None).await?;
     let entry = resource_entry(&world)?;
-    let expected = json!({"contents": [{"uri": URI, "text": "hello"}]});
+    let expected = python_payload();
     assert_eq!(rest_resource(&entry, PROJECT, SERVER, URI).await, expected);
 
     let project = PROJECT.to_string();
