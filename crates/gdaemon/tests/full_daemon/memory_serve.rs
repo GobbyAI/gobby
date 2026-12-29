@@ -67,7 +67,7 @@ fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
 }
 
 #[test]
-fn memory_maintenance_missing_project_refuses_native_invalidate() {
+fn memory_maintenance_missing_project_matches_python() {
     let missing = uuid::Uuid::new_v4();
     let paths = [
         "/api/memories/embeddings/reindex",
@@ -121,12 +121,7 @@ fn memory_maintenance_missing_project_refuses_native_invalidate() {
             "{path}: Worker {worker_status} {worker_body} Python={} | Native selection {native_status} {native_body} Python={}",
             worker_relayed[index], native_relayed[index],
         ));
-        let native_expected = if *path == "/api/memories/invalidate" {
-            native_status == 500
-                && native[index].1["detail"] == format!("Project {missing} is absent or deleted")
-        } else {
-            worker_status == native_status && worker_body == native_body
-        };
+        let native_expected = worker_status == native_status && worker_body == native_body;
         if !worker_expected || !native_expected || !worker_relayed[index] || native_relayed[index] {
             differences.push(*path);
         }

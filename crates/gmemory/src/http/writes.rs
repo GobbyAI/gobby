@@ -30,7 +30,7 @@ use crate::{
 
 type WriteReply = Result<Response, Failure>;
 
-enum Failure {
+pub(crate) enum Failure {
     Refused(Refusal),
     Reply(StatusCode, Json<Value>),
 }
@@ -296,13 +296,13 @@ fn failure(raw_id: &str, cause: &StoreError) -> Failure {
 }
 
 /// A JSON body validated field by field, with the errors FastAPI reports for it.
-struct Fields {
+pub(crate) struct Fields {
     body: Map<String, Value>,
     errors: Vec<Value>,
 }
 
 impl Fields {
-    fn required(headers: &HeaderMap, bytes: &Bytes) -> Result<Self, Failure> {
+    pub(crate) fn required(headers: &HeaderMap, bytes: &Bytes) -> Result<Self, Failure> {
         Self::optional_body(headers, bytes)?.ok_or_else(|| {
             unprocessable(vec![json!({
                 "type": "missing", "loc": ["body"], "msg": "Field required", "input": null
@@ -348,7 +348,7 @@ impl Fields {
         }
     }
 
-    fn finish(self) -> Result<(), Failure> {
+    pub(crate) fn finish(self) -> Result<(), Failure> {
         if self.errors.is_empty() {
             Ok(())
         } else {
@@ -414,7 +414,7 @@ impl Fields {
         text
     }
 
-    fn optional_text(&mut self, name: &str) -> Option<String> {
+    pub(crate) fn optional_text(&mut self, name: &str) -> Option<String> {
         self.optional(name, Self::text)
     }
 
@@ -433,7 +433,7 @@ impl Fields {
     }
 
     /// A field with a default, where null is invalid.
-    fn defaulted<T>(
+    pub(crate) fn defaulted<T>(
         &mut self,
         name: &str,
         default: T,
@@ -483,7 +483,7 @@ impl Fields {
     }
 
     /// The JSON forms Pydantic reads as a boolean.
-    fn boolean(&mut self, loc: Value, input: Value) -> Option<bool> {
+    pub(crate) fn boolean(&mut self, loc: Value, input: Value) -> Option<bool> {
         let parsed = match &input {
             Value::Bool(value) => Some(*value),
             Value::Number(number) => match number.as_f64() {
