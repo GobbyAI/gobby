@@ -50,6 +50,10 @@ impl<'a> NoulRanking<'a> {
         start + self.0.timeout
     }
 
+    pub fn failure_cooldown_seconds(&self) -> f64 {
+        self.0.failure_cooldown_seconds
+    }
+
     /// Pack propositions in order using the same admission checks as ordinary decisions.
     pub fn batches<'batch>(
         &'batch self,

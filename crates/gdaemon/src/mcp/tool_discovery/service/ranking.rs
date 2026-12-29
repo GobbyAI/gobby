@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures_util::future::try_join_all;
 use gobby_ai::AiState;
@@ -18,7 +17,7 @@ const MODE: &str = "ai.decisions.tool_rerank.mode";
 const MODEL: &str = "ai.decisions.tool_rerank.evaluated_model";
 const BACKEND: &str = "ai.decisions.tool_rerank.evaluated_backend";
 const FLOOR: &str = "ai.decisions.tool_rerank.min_probability";
-static MISMATCH_WARNED: AtomicBool = AtomicBool::new(false);
+static MISMATCH_WARNED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[derive(Default)]
 struct Outcome {
@@ -84,26 +83,26 @@ pub(super) async fn recommend(
     };
 
     let enforce = mode == Some("enforce");
-    let model_matches = route
-        .as_ref()
-        .is_some_and(|route| settings.get(MODEL).and_then(Value::as_str) == Some(route.model()));
-    let (outcome, incumbent) = if enforce && model_matches {
+    let evaluated_route = route.as_ref().filter(|route| {
+        enforce && settings.get(MODEL).and_then(Value::as_str) == Some(route.model())
+    });
+    let (outcome, incumbent) = if let Some(route) = evaluated_route {
         let outcome = classifier.await;
         if outcome.reason.is_none() {
             let identity = outcome.backend_identity.as_deref();
-            if identity.is_some()
-                && identity == settings.get(BACKEND).and_then(Value::as_str)
-                && context.config_epoch().revision == epoch.revision
-            {
-                let floor = settings.get(FLOOR).and_then(Value::as_f64).unwrap_or(0.5);
-                return ranked(query, rows, outcome.probabilities, floor, top_k);
+            if identity.is_some() && identity == settings.get(BACKEND).and_then(Value::as_str) {
+                if context.config_epoch().revision == epoch.revision {
+                    let floor = settings.get(FLOOR).and_then(Value::as_f64).unwrap_or(0.5);
+                    return ranked(query, rows, outcome.probabilities, floor, top_k);
+                }
+            } else {
+                warn_mismatch(route);
             }
-            warn_mismatch();
         }
         (outcome, incumbent.await)
     } else {
-        if enforce {
-            warn_mismatch();
+        if enforce && let Some(route) = &route {
+            warn_mismatch(route);
         }
         tokio::pin!(classifier, incumbent);
         tokio::select! {
@@ -250,8 +249,17 @@ fn ranked(
     })
 }
 
-fn warn_mismatch() {
-    if !MISMATCH_WARNED.swap(true, Ordering::Relaxed) {
-        tracing::warn!("tool rerank enforce identity did not match");
+fn warn_mismatch(route: &NoulRanking<'_>) {
+    let now = Instant::now();
+    let mut warned_at = MISMATCH_WARNED_AT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if warned_at.is_some_and(|last| {
+        now.saturating_duration_since(last).as_secs_f64() < route.failure_cooldown_seconds()
+    }) {
+        return;
     }
+    *warned_at = Some(now);
+    drop(warned_at);
+    tracing::warn!("tool rerank enforce identity did not match");
 }
