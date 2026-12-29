@@ -11873,7 +11873,8 @@ Native related-memory lookup requires the resolved dispatch project to match the
   - A failure of the port itself is the fixed text "Tool call failed", with no exception text in the frame or the log. A tool that panics gets the fixed failure "Tool call ended without a result", put in before the after-tool step. The other routes still name the panic text, as Python does.
   - Results have the shape of the native REST route: a successful one carries no added top-level `success: true`.
   - Arguments that do not match a tool's schema are refused with that schema.
-  - Only Native tools run. Any other target gets "Tool call failed" until external tools follow. `SERVER_NOT_FOUND` is answered only where no external or worker backend could know the server.
+  - Native tools and the tools of external MCP servers (#27539) run. A tool that a native server does not have, and any target only the worker could serve, gets "Tool call failed".
+  - An external call that fails answers a `tool_result` with the gateway's own error code and text. Python sends an error frame with the exception text.
 - **Dropped connection:** a call that has started finishes after its socket is gone, and a frame queued behind it never runs.
 
 ### #27539 The project of an operator's REST tool call
@@ -11882,6 +11883,12 @@ Native related-memory lookup requires the resolved dispatch project to match the
 - **External servers** are looked up and run in that project.
 - **Native tools** keep the project values of the session and the headers. When those name none, only a `project_id` in the body fills them, so a call without a project never resolves `#N` in the global project. As in Python, a body with both `scope: global` and a `project_id` gives a Native tool the global project.
 - Agents keep their own project, and a browser session confined to one project is refused before this step.
+
+### #27539 Answers of external MCP servers (dormant)
+
+- **Result shape:** on the REST tool routes and the socket message `tool_call`, a result carries every field of Python's MCP models, with Python's defaults for the unset ones (`crates/gdaemon/src/mcp/external/result_defaults.rs`). `/mcp` and calls made in process keep the shorter form without them. The recordings `mux_ws_tool_call_stdio.json` and `mux_rest_call_stdio_fixed.json` are compared in full.
+- **Missing server:** a name with no server row in the project answers `SERVER_NOT_FOUND` with Python's text, and with its "Did you mean" suggestion everywhere except on the socket. A disabled server, and one replaced during the call, stay `SERVER_UNAVAILABLE`. A resource read of a missing server also answers `SERVER_NOT_FOUND`, with the same answer for a server of another project.
+- **Tool suggestions** for a failed external call are left out on the socket, as in Python.
 
 ### #27256 Dispatch lease renewal by the agent monitor
 

@@ -45,6 +45,7 @@ mod connections;
 mod failure;
 mod lifecycle;
 mod repair;
+mod result_defaults;
 
 pub(in crate::mcp) use connections::failure_text;
 use failure::{CANCELLED, FENCED, PREPARE_TIMEOUT, TIMEOUT, oauth_target, transport_failure};
@@ -451,7 +452,7 @@ impl ExternalBackend {
                     .remove(&key);
                 Err(REFUSED)
             }
-            None => Err(REFUSED),
+            None => Err(Failure::not_found(project)),
         }
     }
 
@@ -720,9 +721,23 @@ async fn dispatch_bound(
 ) -> RestAnswer {
     let context = &leg.context;
     let original = &leg.canonical;
+    // As in Python, only the socket's answers carry no suggestion.
+    let socket = leg.served == Served::Socket;
+    let refusal = |failure: Failure, call: &CanonicalCall| {
+        let missing = failure.not_found_in.is_some();
+        let mut result = failure.reply(call);
+        if missing
+            && !socket
+            && let Some(target) = tools.table().aliases().target(&call.server)
+            && let Some(error) = result["error"].as_str()
+        {
+            result["error"] = format!("{error}. Did you mean '{target}'?").into();
+        }
+        result
+    };
     let attempt = match external.begin(context, original, leg.timeout).await {
         Ok(attempt) => attempt,
-        Err(failure) => return RestAnswer::plain(failure.reply(original)),
+        Err(failure) => return RestAnswer::plain(refusal(failure, original)),
     };
     let call = if leg.enforce {
         let policy = &**external.policy();
@@ -773,8 +788,9 @@ async fn dispatch_bound(
         Ok(value) => value,
         Err(failure) => {
             let connect_failed = failure.connect_failed;
-            let mut result = failure.reply(&call);
+            let mut result = refusal(failure, &call);
             if connect_failed
+                && !socket
                 && let Some(scope) = context.authorized_scope.get()
                 && let Some(suggestions) = super::tool_discovery::remote_suggestions(
                     leg.discovery.as_deref(),
@@ -790,8 +806,17 @@ async fn dispatch_bound(
         }
     };
     let scope = context.authorized_scope.get();
-    let mut value = legacy_tool_result(value);
-    if let Some(scope) = scope {
+    // Python writes unset fields as null on REST and the socket, and leaves them out elsewhere.
+    let full = matches!(
+        leg.served,
+        Served::RestCall | Served::RestPerTool | Served::Socket
+    );
+    let mut value = if full {
+        value
+    } else {
+        legacy_tool_result(value)
+    };
+    if let Some(scope) = scope.filter(|_| !socket) {
         super::tool_discovery::enrich_remote_failure(
             leg.discovery.as_deref(),
             scope,
@@ -800,6 +825,9 @@ async fn dispatch_bound(
             &mut value,
         )
         .await;
+    }
+    if full {
+        result_defaults::fill(&mut value);
     }
     let result = completion::finish(
         &**tools.post_dispatch(),
@@ -841,10 +869,4 @@ pub fn authorize_fixture_scope(context: &super::dispatch::CallContext) {
         context.project_id.clone(),
     );
     let _ = context.authorized_scope.set(scope);
-}
-
-/// A recorded tool result in the shape an external dispatch answers, for the replays.
-#[cfg(feature = "mcp-fixture")]
-pub fn legacy_fixture_result(result: Value) -> Value {
-    legacy_tool_result(result)
 }

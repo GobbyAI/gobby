@@ -6,6 +6,7 @@ use gobby_core::mcp::ToolError;
 use gobby_core::postgres_pool::TransactionError;
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::mcp::dispatch::CanonicalCall;
 use crate::mcp::oauth::OAuthTarget;
@@ -19,6 +20,8 @@ pub(in crate::mcp) struct Failure {
     pub(super) message: &'static str,
     pub(super) auth_command: Option<String>,
     pub(super) connect_failed: bool,
+    /// The project that has no server of the called name.
+    pub(super) not_found_in: Option<Uuid>,
 }
 
 impl fmt::Display for Failure {
@@ -58,6 +61,14 @@ impl Failure {
             message,
             auth_command: None,
             connect_failed: false,
+            not_found_in: None,
+        }
+    }
+
+    pub(super) fn not_found(project: Uuid) -> Self {
+        Self {
+            not_found_in: Some(project),
+            ..Self::new("SERVER_NOT_FOUND", REFUSED.message)
         }
     }
 
@@ -76,6 +87,18 @@ impl Failure {
     }
 
     pub(in crate::mcp) fn reply(self, call: &CanonicalCall) -> Value {
+        if let Some(project) = self.not_found_in {
+            return json!({
+                "success": false,
+                "error": format!(
+                    "Server '{}' not found in project scope {project}",
+                    call.server
+                ),
+                "error_code": self.code,
+                "server_name": call.server,
+                "tool_name": call.tool,
+            });
+        }
         json!({
             "success": false,
             "error": self.public_message(),

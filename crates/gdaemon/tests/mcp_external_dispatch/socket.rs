@@ -6,8 +6,8 @@ use gobby_core::family::websocket::{
     WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
 };
 use gobby_core::project::GLOBAL_PROJECT_ID;
-use gobby_daemon::mcp::external::legacy_fixture_result;
 use gobby_daemon::mcp::registry::{ServerRow, write};
+use gobby_daemon::mcp::resolve::AliasTable;
 use gobby_daemon::mcp::ws_call::ToolCallWs;
 
 use super::*;
@@ -83,13 +83,6 @@ fn recorded(contract: &str) -> (Value, Value) {
     )
 }
 
-/// The frame with its tool result in the shape an external dispatch answers, which leaves out
-/// unset fields and the result type.
-fn comparable(mut frame: Value) -> Value {
-    frame["result"] = legacy_fixture_result(frame["result"].take());
-    frame
-}
-
 #[tokio::test]
 async fn a_socket_call_reaches_an_external_server_and_names_a_missing_one() -> Result<()> {
     let world = World::new().await?;
@@ -103,7 +96,7 @@ async fn a_socket_call_reaches_an_external_server_and_names_a_missing_one() -> R
         },
         sender: sent.clone(),
     };
-    for (contract, tool_result) in [(STDIO, true), (UNKNOWN, false), (STDIO, true)] {
+    for contract in [STDIO, UNKNOWN, STDIO] {
         let (frame, expected) = recorded(contract);
         port.handle(&connection, "tool_call", frame)
             .await
@@ -114,13 +107,57 @@ async fn a_socket_call_reaches_an_external_server_and_names_a_missing_one() -> R
             .expect("sent frames")
             .pop()
             .expect("one answer");
-        if tool_result {
-            assert_eq!(comparable(answer), comparable(expected));
-        } else {
-            assert_eq!(answer, expected);
-        }
+        assert_eq!(answer, expected);
     }
     assert!(sent.0.lock().expect("sent frames").is_empty());
+    world.backend.shutdown().await;
+    Ok(())
+}
+
+/// A known alias of the missing name is suggested on the REST call route, and never on the
+/// socket.
+#[tokio::test]
+async fn only_the_rest_answer_suggests_a_server_for_a_missing_one() -> Result<()> {
+    let aliases = AliasTable::bundled();
+    let (alias, target) = aliases.entries().next().expect("a bundled alias");
+    let world = World::new().await?;
+    let missing = |project: &str, hint: &str| {
+        json!({
+            "success": false,
+            "error": format!("Server '{alias}' not found in project scope {project}{hint}"),
+            "error_code": "SERVER_NOT_FOUND",
+            "server_name": alias,
+            "tool_name": "echo",
+        })
+    };
+
+    let entry = world.entry(true);
+    let answer = call(&entry, PROJECT, alias, "echo", json!({}), None, 10.0).await;
+    assert_eq!(
+        answer.result,
+        missing(&PROJECT.to_string(), &format!(". Did you mean '{target}'?"))
+    );
+
+    let port = ToolCallWs::new(world.entry(true).entry);
+    let sent = Arc::new(Sent::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(1),
+        caller: Caller::Browser {
+            user_id: Uuid::from_u128(904).to_string(),
+        },
+        sender: sent.clone(),
+    };
+    let frame = json!({
+        "type": "tool_call", "request_id": "fixture", "mcp": alias, "tool": "echo", "args": {},
+    });
+    port.handle(&connection, "tool_call", frame)
+        .await
+        .expect("the call answers");
+    let answer = sent.0.lock().expect("sent frames").pop();
+    assert_eq!(
+        answer.expect("one answer")["result"],
+        missing(GLOBAL_PROJECT_ID, "")
+    );
     world.backend.shutdown().await;
     Ok(())
 }

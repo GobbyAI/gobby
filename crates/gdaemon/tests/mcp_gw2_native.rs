@@ -107,7 +107,7 @@ fn a_rest_call_of_an_external_server_answers_as_recorded() {
     ))
     .expect("the recording");
     let before = mark(&harness);
-    let (status, mut answer) = post(
+    let (status, answer) = post(
         &harness,
         recording["request"]["path"].as_str().expect("a path"),
         &[(
@@ -116,12 +116,8 @@ fn a_rest_call_of_an_external_server_answers_as_recorded() {
         )],
         &recording["request"]["body"],
     );
-    let mut expected = recording["response"]["body"].clone();
-    for body in [&mut answer, &mut expected] {
-        body["result"] = gobby_daemon::mcp::external::legacy_fixture_result(body["result"].take());
-    }
     assert_eq!(json!(status), recording["response"]["status"]);
-    assert_eq!(answer, expected);
+    assert_eq!(answer, recording["response"]["body"]);
     assert_eq!(
         events(&harness, &before, "dispatch").len(),
         0,

@@ -134,7 +134,7 @@ async fn resource_read_refuses_foreign_and_missing_servers_identically() -> Resu
     let id = world.server(SERVER, "stdio", None).await?;
     let entry = resource_entry(&world)?;
     let missing = rest_resource(&entry, FOREIGN, "absent-fixture", URI).await;
-    assert_eq!(missing["error_code"], "SERVER_UNAVAILABLE");
+    assert_eq!(missing["error_code"], "SERVER_NOT_FOUND");
     assert_eq!(rest_resource(&entry, FOREIGN, SERVER, URI).await, missing);
     assert_eq!(
         rest_resource(&entry, FOREIGN, &id.to_string(), URI).await,
