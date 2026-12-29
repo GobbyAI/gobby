@@ -39,7 +39,7 @@ pub(crate) async fn call_for_operator(
         project.clone(),
         project,
     );
-    let bound = BoundDispatch::mint(&scope, Outbound::NativeOnly);
+    let bound = BoundDispatch::mint(&scope, operator.tool_caller(), Outbound::NativeOnly);
     dispatch(
         Some(tools),
         Some(db),

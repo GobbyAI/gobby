@@ -254,12 +254,9 @@ fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow:
     }
     // Policy events may name a Memory tool before native dispatch. The backend log
     // is the witness for requests and tool invocations that actually reach Python.
-    let python_called_memory = harness
-        .backend_log()
-        .iter()
-        .any(|entry| {
-            entry["tool_name"] == "list_memories" || entry["tool_name"] == "create_memory"
-        });
+    let python_called_memory = harness.backend_log().iter().any(|entry| {
+        entry["tool_name"] == "list_memories" || entry["tool_name"] == "create_memory"
+    });
     assert!(
         !python_called_memory,
         "the Python worker handled a Memory tool"

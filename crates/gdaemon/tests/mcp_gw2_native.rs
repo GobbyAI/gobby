@@ -245,6 +245,8 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
+#[path = "mcp_gw2_native_successor.rs"]
+mod native_successor;
 #[path = "mcp_gw2_native_task_reads.rs"]
 mod native_task_reads;
 
@@ -942,7 +944,10 @@ fn a_refused_successor_gets_the_fixed_pre_dispatch_refusal() {
 
     let start = before(&harness);
     let called = call(&harness, &agent, "fixed-refusal", (TASKS, GET_TASK));
-    assert_eq!(called, (403, json!({"detail": "Invalid agent run identity"})));
+    assert_eq!(
+        called,
+        (403, json!({"detail": "Invalid agent run identity"}))
+    );
     assert_did(&harness, &start, &NOTHING, &[], "foreign successor");
     assert_eq!(stored_results(&harness), 0, "no stored result");
     harness.teardown();

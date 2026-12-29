@@ -1047,6 +1047,12 @@ fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
             Vec::<String>::new(),
             "discovery runs no op"
         );
+        // Discovery still uses the compatibility context endpoint for its leases.
+        let discovery_contexts = fixture.log.contexts();
+        assert!(
+            !discovery_contexts.is_empty(),
+            "schema resolves discovery context"
+        );
         fixture.decide(allow(
             NATIVE,
             "native_tool",
@@ -1102,7 +1108,11 @@ fn the_native_mount_serves_gmcp_a_native_tool_with_no_python_dispatch() {
             )],
             "the Native handler ran once"
         );
-        assert!(fixture.log.contexts().is_empty());
+        assert_eq!(
+            fixture.log.contexts(),
+            discovery_contexts,
+            "the native agent tool call resolves its context locally"
+        );
         assert_eq!(fixture.log.phases(), ["before", "after"], "one op a phase");
         assert_eq!(
             (fixture.log.sends(), relayed(&fixture)),

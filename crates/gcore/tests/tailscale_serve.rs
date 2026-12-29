@@ -166,7 +166,7 @@ fn a_failed_route_does_not_block_the_next() {
     );
     assert_eq!(results.len(), 2);
     let error = results[0].as_ref().unwrap_err().to_string();
-    assert!(error.contains("fixture refused route"), "{error}");
+    assert!(error.contains("exit code 1"), "{error}");
     assert!(results[1].as_ref().unwrap().changed);
     assert_eq!(fake.mutations(), [UI_COMMAND, MCP_COMMAND].concat());
 }

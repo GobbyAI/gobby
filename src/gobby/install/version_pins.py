@@ -4,12 +4,12 @@ from __future__ import annotations
 
 MANAGED_BIN_VERSION_PINS: dict[str, str] = {
     # Floors track shipped helper versions.
-    "ghook": "0.9.116",
-    "gcode": "1.9.153",
-    "gdaemon": "0.4.205",
-    "gterm": "0.1.58",
-    "gclient": "0.1.176",
-    "gmcp": "0.1.80",
+    "ghook": "0.9.119",
+    "gcode": "1.9.156",
+    "gdaemon": "0.4.208",
+    "gterm": "0.1.60",
+    "gclient": "0.1.179",
+    "gmcp": "0.1.83",
 }
 
 UNPUBLISHED_MANAGED_BINS: frozenset[str] = frozenset({"gterm", "gclient", "gmcp"})

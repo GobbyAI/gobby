@@ -14,7 +14,10 @@ fn serve_logs_unavailable_singleton() -> anyhow::Result<()> {
         home.path().join("bootstrap.yaml"),
         "mode: standalone\ndatabase_url: postgresql://gobby_test@127.0.0.1:1/gobby_test\n",
     )?;
-    std::fs::write(home.path().join("machine_id"), "21000000-0000-4000-8000-000000000002")?;
+    std::fs::write(
+        home.path().join("machine_id"),
+        "21000000-0000-4000-8000-000000000002",
+    )?;
     let pid_file = home.path().join("gobby.pid");
     let _claim = claim_pid_file(&pid_file, Role::Maintenance)?
         .expect("isolated singleton claim must be available");

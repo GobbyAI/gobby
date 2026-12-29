@@ -455,12 +455,18 @@ impl Call<'_> {
             return Some(session_not_found());
         };
         let bound = if matches!(&target, Target::Native) {
-            let Ok(bound) =
-                in_process::bind_native_dispatch(self.parts, &context, &call, Some(&*policy)).await
-            else {
-                return failure("policy evaluation unavailable".into());
-            };
-            bound
+            match in_process::bind_native_dispatch(
+                self.parts,
+                &context,
+                &call,
+                Some(&*policy),
+                self.metrics_pool.map(Arc::as_ref),
+            )
+            .await
+            {
+                Ok(bound) => bound,
+                Err(error) => return failure(error.text().into()),
+            }
         } else {
             None
         };
@@ -539,7 +545,7 @@ impl Call<'_> {
                             .as_ref()
                             .and_then(EffectAuthority::verified_machine),
                         principal: handler_principal(&context),
-                        caller: handler_caller(&context),
+                        caller: handler_caller(&context, bound.as_ref()),
                         machine_id: tools.machine().map(str::to_owned),
                         intent: read.intent.clone(),
                         dispatch_authority: bound.as_ref().map(|bound| bound.authority().clone()),
@@ -681,9 +687,16 @@ pub(super) fn handler_principal(context: &CallContext) -> Option<String> {
     authority_principal(handler_authority(context)?)
 }
 
-/// The verified caller a Native handler is given, from its [`handler_authority`].
-pub(super) fn handler_caller(context: &CallContext) -> Option<ToolCaller> {
-    handler_authority(context).map(EffectAuthority::tool_caller)
+/// The verified caller a Native handler is given: the one its dispatch was bound for, which
+/// after a rebind is the run's successor, else its [`handler_authority`]'s.
+pub(super) fn handler_caller(
+    context: &CallContext,
+    bound: Option<&BoundDispatch>,
+) -> Option<ToolCaller> {
+    match bound {
+        Some(bound) => Some(bound.caller().clone()),
+        None => handler_authority(context).map(EffectAuthority::tool_caller),
+    }
 }
 
 /// The principal a Native handler running under `authority` is given: the operator for an

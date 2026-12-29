@@ -1,10 +1,10 @@
-//! Automatic native seat repair for Codex terminal sessions.
+//! Automatic native seat repair for local Codex and Claude terminal sessions.
 //!
-//! A Codex TUI resumed in place has no argv thread key, so its hooks cannot name their
-//! pane. Before such a hook runs, this owner rechecks the saved seat, or binds the one
-//! native pane whose shell runs the session's CLI in the foreground. Every proof comes
-//! from the kernel; the hook supplies nothing. Refusals change nothing and are not
-//! errors: the hook proceeds unbound, as in Python.
+//! A Codex TUI resumed in place has no argv thread key. A Claude prompt can arrive after
+//! its durable native binding was lost. Before an eligible hook runs, this owner rechecks
+//! the saved seat or binds the one native pane whose shell runs the session's CLI in the
+//! foreground. The kernel proves ownership. A refusal leaves ownership as it was and
+//! lets the hook proceed.
 
 use std::sync::Arc;
 

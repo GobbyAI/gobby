@@ -333,8 +333,11 @@ async fn resolver_error_is_503_and_missing_authority_refuses_start() {
         format!("daemon_port: {}\nwebsocket_port: {}\n", ports[0], ports[1]),
     )
     .expect("bootstrap");
-    std::fs::write(home.path().join("machine_id"), "21000000-0000-4000-8000-000000000002")
-        .expect("standalone machine ID");
+    std::fs::write(
+        home.path().join("machine_id"),
+        "21000000-0000-4000-8000-000000000002",
+    )
+    .expect("standalone machine ID");
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(writer);
     let output = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home.path())

@@ -786,8 +786,7 @@ impl Lanes {
     }
 }
 
-/// The automatic terminal repair a Codex terminal hook runs: the terminal domain's native seat
-/// repair, or the one a test seam put in its place.
+/// Automatic native seat repair for eligible terminal hooks, with an override for tests.
 enum TerminalRepair {
     Native(NativeSeatRepair),
     Override(Arc<dyn AutomaticTerminalRepair>),
