@@ -510,7 +510,7 @@ async fn periodic_work_runs_before_optional_dream_recovery_retries() -> anyhow::
                 RunMode::Standalone,
                 0,
             )));
-            rig.start();
+            rig.start().await;
 
             let (stop, stopped) = watch::channel(false);
             let observe = async {
