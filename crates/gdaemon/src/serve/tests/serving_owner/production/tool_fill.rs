@@ -94,12 +94,11 @@ impl Services {
                     }}}}))
                 }),
             )
-            .route("/collections/{collection}/points", put(write_points))
-            .route("/collections/{collection}/points/delete", post(end_write))
             .route(
-                "/collections/{collection}/points/search",
-                post(search_points),
+                "/collections/{collection}/points",
+                put(write_points).post(retrieve_points),
             )
+            .route("/collections/{collection}/points/delete", post(end_write))
             .layer(from_fn_with_state(Arc::clone(self), vector_outage))
             .with_state(Arc::clone(self))
     }
@@ -160,28 +159,16 @@ async fn write_points(
     qdrant_ok()
 }
 
-async fn search_points(
+async fn retrieve_points(
     State(services): State<Arc<Services>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let conditions = body["filter"]["must"]
+    let points = services.points.lock().unwrap();
+    let hits: Vec<_> = body["ids"]
         .as_array()
-        .expect("a presence check filters by project and server");
-    let hits: Vec<_> = services
-        .points
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|point| {
-            conditions.iter().all(|condition| {
-                let found = &point["payload"][condition["key"].as_str().unwrap()];
-                match condition["match"]["any"].as_array() {
-                    Some(any) => any.contains(found),
-                    None => condition["match"]["value"] == *found,
-                }
-            })
-        })
-        .map(|point| json!({"id": point["id"], "score": 1.0, "payload": point["payload"]}))
+        .expect("a presence check uses exact point IDs")
+        .iter()
+        .filter_map(|id| points.get(id.as_str().unwrap()))
         .collect();
     Json(json!({"status": "ok", "result": hits}))
 }
@@ -495,12 +482,12 @@ fn search_starts_one_fill_and_finds_its_points_afterwards() {
         assert!(poll!(running.as_mut()).is_pending());
         fixture.services.release();
 
-        assert_eq!(
-            running.await,
-            Ok(embedded(&[(EXTERNAL_SERVER, 1), (GLOBAL_SERVER, 1)]))
-        );
+        let stats = running.await.unwrap();
+        assert_eq!((stats.embedded, stats.skipped, stats.failed), (1, 1, 0));
+        assert_eq!(stats.by_server[EXTERNAL_SERVER].embedded, 1);
+        assert_eq!(stats.by_server[GLOBAL_SERVER].skipped, 1);
         assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
-        assert_eq!(fixture.services.embedding_calls(), 3);
+        assert_eq!(fixture.services.embedding_calls(), 2);
     });
 }
 
