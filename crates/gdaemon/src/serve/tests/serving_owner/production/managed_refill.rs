@@ -347,7 +347,7 @@ async fn exercise(pool: Arc<Pool>, daemon: Uuid, case: Case) {
 #[test]
 fn managed_start_restores_missing_collections() {
     // The blocked embed holds a row session and project permit. Observe the ack independently.
-    with_hub_pool_size(3, async |pool, daemon| {
+    super::super::with_hub_pool_size(3, async |pool, daemon| {
         exercise(pool, daemon, Case::Missing).await
     });
 }
