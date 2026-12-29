@@ -28,7 +28,9 @@ use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-use executor_support::{Fixture, Gate, PROJECT, Project, Runner, TODAY, object, pipeline};
+use executor_support::{
+    CALLER, CHILD, Fixture, Gate, PROJECT, Project, Runner, Sessions, TODAY, object, pipeline,
+};
 
 /// The one completion that exists, on both engines.
 const COMPLETION: &str = "773100ab-00cd-4e00-8000-0000000000aa";
@@ -39,6 +41,7 @@ import asyncio, copy, json, os, sys
 from gobby.events.completion_registry import CompletionEventRegistry
 from gobby.storage.hub.postgres import PostgresHubDatabase
 from gobby.storage.pipelines import LocalPipelineExecutionManager
+from gobby.storage.sessions import SessionManager
 from gobby.utils.project_context import set_project_context
 from gobby.workflows.pipeline import renderer
 from gobby.workflows.pipeline_executor import PipelineExecutor
@@ -58,6 +61,16 @@ class Tools:
         return copy.deepcopy(self.reply)
 
 
+class Sessions(SessionManager):
+    """Every run gets the same stored child session, which stays open for the next one."""
+
+    def register(self, **_options):
+        return self.get(work["child"])
+
+    def update_status(self, *_arguments, **_options):
+        return None
+
+
 async def run(db, case):
     set_project_context({"id": work["project"], "project_path": case["project_path"]})
     registry = CompletionEventRegistry()
@@ -71,6 +84,7 @@ async def run(db, case):
         None,
         TemplateEngine(),
         tool_proxy_getter=lambda: tools,
+        session_manager=Sessions(db),
         completion_registry=registry,
     )
     definition = PipelineDefinition.model_validate(case["definition"])
@@ -79,7 +93,11 @@ async def run(db, case):
     )
     try:
         await executor.execute(
-            definition, case["inputs"], work["project"], execution_id=pending.id
+            definition,
+            case["inputs"],
+            work["project"],
+            execution_id=pending.id,
+            session_id=work["caller"],
         )
     except Exception as error:
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
@@ -249,10 +267,21 @@ impl Expression<'_> {
         at > 0 && self.tokens[at - 1].name() == Some("in")
     }
 
+    /// The dot that follows token `at`, also behind the end of `(... or {})`.
+    fn dot(&self, at: usize) -> Option<usize> {
+        let defaulted = self.tokens.get(at).and_then(Token::name) == Some("or")
+            && self.is(at + 1, "{")
+            && self.is(at + 2, "}")
+            && self.is(at + 3, ")");
+        let at = if defaulted { at + 4 } else { at };
+        self.is(at, ".").then_some(at)
+    }
+
     /// The field path read from the value that ends at token `at`, and how it is used.
     fn read(&self, at: usize) -> Option<Read> {
         let (mut path, mut next, mut field) = (Vec::new(), at + 1, Field::Text);
-        while self.is(next, ".") {
+        while let Some(dot) = self.dot(next) {
+            next = dot;
             let name = self.tokens.get(next + 1)?.name()?;
             if !self.is(next + 2, "(") {
                 path.push(name.to_owned());
@@ -533,14 +562,16 @@ fn native(fx: &Fixture, case: &Value) -> Value {
             branch: None,
             branch_queries: Mutex::new(Vec::new()),
         }))
+        .with_sessions(Sessions::new())
         .with_tool_host(fake.clone())
         .with_wait_host(fake.clone());
-    let request = ExecuteRequest::new(
+    let mut request = ExecuteRequest::new(
         pipeline(case["definition"].clone()),
         object(case["inputs"].clone()),
         PROJECT,
         gobby_core::mcp::LauncherScope::unbound(),
     );
+    request.session_id = Some(CALLER);
     let before: Vec<Uuid> = fx.executions().iter().map(|run| run.id).collect();
     // A failed run is a result as well; its row says so.
     let _ = fx.run(executor.execute(request));
@@ -556,6 +587,7 @@ fn native(fx: &Fixture, case: &Value) -> Value {
 fn python(fx: &Fixture, home: &Path, cases: &[Value]) -> Vec<Value> {
     let work = json!({
         "cases": cases, "today": TODAY, "project": PROJECT, "completion": COMPLETION,
+        "caller": CALLER, "child": CHILD,
     });
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut child = Command::new(root.join(".venv/bin/python"))
