@@ -11997,3 +11997,8 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - The Rust hook door runs native terminal repair on verified local Claude prompts when the session has no pending or live terminal binding on this machine. It uses the existing process and pane proofs to restore the binding shared by wake delivery and handoff target lookup.
 - A held Claude compact start carries its original verified caller for compact identity matching. Replay rechecks that process and preserves the saved pane link and durable holder while processing the canonical compact start and its receipt.
+
+### Native memory moves follow Python (#27561)
+
+- `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
+- The vector is written again under the target project. For the graph, only the pending mark is proven.

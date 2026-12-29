@@ -184,20 +184,6 @@ impl MemoryStore {
         Some(crate::mark_due::Scheduled { handle, wake })
     }
 
-    /// Whether the memory exists and, with an owner, belongs to it.
-    pub(crate) async fn is_owned_by(&self, id: Uuid, owner: Option<Uuid>) -> Result<bool> {
-        let row = self
-            .pool
-            .get()
-            .await?
-            .query_opt(
-                "SELECT 1 FROM memories WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2)",
-                &[&id, &owner],
-            )
-            .await?;
-        Ok(row.is_some())
-    }
-
     pub(crate) fn settings(&self) -> SearchSettings {
         SearchSettings::from_epoch(self.context.config_epoch())
     }

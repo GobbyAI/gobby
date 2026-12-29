@@ -91,11 +91,6 @@ impl ToolScope {
     pub(crate) fn project(&self) -> Uuid {
         self.current_project.unwrap_or(PERSONAL_PROJECT)
     }
-
-    /// Whether a confined caller may write into `project_id`. Unconfined callers may.
-    pub(crate) fn may_target(&self, project_id: &str) -> bool {
-        !self.confined || Uuid::parse_str(project_id).ok() == self.current_project
-    }
 }
 
 #[cfg(test)]
@@ -131,8 +126,6 @@ mod tests {
             confined.session_id.map(|id| id.to_string()).as_deref(),
             Some(session)
         );
-        assert!(confined.may_target(project));
-        assert!(!confined.may_target("5e55a0f1-0000-4000-8000-0000000000d2"));
 
         for project_id in [None, Some("not-a-project-id".to_owned())] {
             let operator = ToolScope::of(&ToolContext {
@@ -145,7 +138,6 @@ mod tests {
             .expect("unconfined scope");
             assert_eq!(operator.current_project, None);
             assert_eq!(operator.project(), PERSONAL_PROJECT);
-            assert!(operator.may_target("5e55a0f1-0000-4000-8000-0000000000d2"));
         }
 
         for refused in [
