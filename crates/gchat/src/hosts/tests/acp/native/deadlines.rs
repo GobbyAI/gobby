@@ -155,7 +155,7 @@ impl StartupGroup {
             .split_whitespace()
             .map(|pid| pid.parse().expect("fixture member PID"))
             .collect();
-        let [peer, child] = members.try_into().expect("fixture peer and descendant");
+        let [peer, child]: [u32; 2] = members.try_into().expect("fixture peer and descendant");
         let pgid = terminal_facts(peer).expect("live fixture peer").pgid;
         assert_eq!(terminal_facts(child).expect("live descendant").pgid, pgid);
         Self {
@@ -344,4 +344,84 @@ async fn runtime_shutdown_reaps_acp_after_a_starting_caller_drops() {
         shutdown_initializing_peer(true).await,
         "starting provider group survived runtime shutdown after caller drop"
     );
+}
+
+#[tokio::test]
+async fn serving_stop_reaps_acp_during_a_hung_model_switch() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    let identity = target();
+    fs::write(root.join("can-resume"), "").unwrap();
+    rig.hosts
+        .prepare(&super::super::super::request("grok"))
+        .await
+        .expect("start the original fixture provider");
+    fs::write(root.join("hold-initialize"), "").unwrap();
+    fs::write(root.join("record-start-group"), "").unwrap();
+
+    let hosts = rig.hosts.clone();
+    let switching = tokio::spawn(async move { hosts.switch_model(&target(), "new-model").await });
+    wait_for_record_within(&root.join("initializing"), Duration::from_secs(12)).await;
+    let group = StartupGroup::observe(root);
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let stopped = timeout_at(cutoff, host.stop_serving(&identity, cutoff)).await;
+    let group_gone = group.exited();
+
+    fs::write(root.join("release-initialize"), "").unwrap();
+    let switched = timeout(Duration::from_secs(6), switching)
+        .await
+        .expect("fixture model switch settles after release")
+        .expect("join the fixture model switch");
+    timeout(Duration::from_secs(12), host.stop(&identity))
+        .await
+        .expect("fixture model switch cleanup settles")
+        .expect("fixture model switch cleanup confirms exit");
+    assert!(group.exited(), "model switch cleanup left a group member");
+
+    stopped
+        .expect("serving stop finishes before the model switch cutoff")
+        .expect("serving stop confirms replacement group exit");
+    assert!(group_gone, "replacement group survived serving stop");
+    assert!(
+        switched.is_err(),
+        "stopped model switch published a replacement"
+    );
+}
+
+#[tokio::test]
+async fn serving_stop_reaps_acp_during_a_blocked_prompt_write() {
+    let (workspace, rig, host, _) = fixture(false);
+    let root = &workspace.0;
+    let identity = target();
+    fs::write(root.join("hold-prompt-write"), "").unwrap();
+    let frame = json!({
+        "type": "chat_message", "conversation_id": ID, "request_id": TURN,
+        "content": "x".repeat(1024 * 1024), "provider": "grok"
+    });
+    rig.runtime
+        .handle(&rig.connection, "chat_message", frame)
+        .await
+        .expect("admit the fixture turn");
+    let pid: u32 = wait_for_record_within(&root.join("prompt-write-peer"), Duration::from_secs(12))
+        .await
+        .trim()
+        .parse()
+        .expect("fixture process PID");
+    assert_eq!(fs::read(root.join("prompt-write-byte")).unwrap(), b"{");
+
+    let cutoff = Instant::now() + Duration::from_secs(2);
+    let stopped = timeout_at(cutoff, host.stop_serving(&identity, cutoff)).await;
+    let peer_exited = !is_alive(pid);
+
+    fs::write(root.join("release-prompt-write"), "").unwrap();
+    timeout(Duration::from_secs(12), host.stop(&identity))
+        .await
+        .expect("fixture prompt write cleanup settles")
+        .expect("fixture prompt write cleanup confirms exit");
+    assert!(!is_alive(pid), "prompt write cleanup left the peer alive");
+
+    stopped
+        .expect("serving stop finishes before the blocked prompt write cutoff")
+        .expect("serving stop confirms the blocked peer exited");
+    assert!(peer_exited, "blocked prompt peer survived serving stop");
 }
