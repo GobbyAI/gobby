@@ -7,21 +7,34 @@ import os
 import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
-from shutil import copyfile
 from typing import Any, cast
 
 import pytest
 
 from scripts.parity_waivers import cite_waiver, load_waivers
-from tests.contracts import pilot_family, pilot_replay, recorder_v3
+from tests.contracts import pilot_family, pilot_replay
+from tests.fixtures.build_timeout import outside_test_timeout
 
 FIXTURES = Path(__file__).with_name("fixtures") / "b0_read"
 DETAIL_CASE = "tasks_http_get_uuid"
 RELAY_COUNTS = {"default": (1, 0), "proxy": (1, 0), "compare": (1, 1), "native": (0, 1)}
 OBSERVATION_TEST = "tasks_read::tasks_differential_observations"
 OBSERVATION_PREFIX = "B0-READ observations "
+OBSERVATION_TIMEOUT_SECONDS = 90
+SUITE_BUILD_TIMEOUT_SECONDS = 1800
+CONFINEMENT_CASES = {
+    "tasks.http-detail.foreign-object": "tasks_http_get_browser_cross_project",
+    "tasks.http-comments.foreign-object": "tasks_http_comments_list_browser_cross_project",
+    "tasks.http-dependencies.foreign-root": "tasks_http_dependencies_foreign_browser_root",
+    "tasks.http-dependencies.foreign-branch": "tasks_http_dependencies_foreign_browser_branch",
+}
+# The shared SQL seeds and request headers carry UUIDs derived from these case names.
+CONFINEMENT_SEED_NAMES = {
+    "tasks_http_comments_list_browser_cross_project": "tasks_http_get_browser_cross_project",
+    "tasks_http_dependencies_foreign_browser_root": "tasks_http_get_browser_cross_project",
+    "tasks_http_dependencies_foreign_browser_branch": "tasks_http_dependencies_list_browser",
+}
 
 
 @dataclass(frozen=True)
@@ -59,26 +72,35 @@ def _case(name: str) -> dict[str, Any]:
 @pytest.fixture(scope="session")
 def replay_suite() -> Path:
     """Build the owning integration suite once, then invoke its adapter on each seed."""
-    listed = subprocess.run(
-        [
-            "cargo",
-            "nextest",
-            "list",
-            "--locked",
-            "-p",
-            "gobby-daemon",
-            "--test",
-            "suite",
-            "--list-type",
-            "binaries-only",
-            "--message-format",
-            "json",
-        ],
-        cwd=pilot_family.REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    with outside_test_timeout():
+        try:
+            listed = subprocess.run(
+                [
+                    "cargo",
+                    "nextest",
+                    "list",
+                    "--locked",
+                    "-p",
+                    "gobby-daemon",
+                    "--test",
+                    "suite",
+                    "--list-type",
+                    "binaries-only",
+                    "--message-format",
+                    "json",
+                ],
+                cwd=pilot_family.REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=SUITE_BUILD_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"Preparing the Rust replay suite exceeded {SUITE_BUILD_TIMEOUT_SECONDS}s "
+                "before any confinement case ran",
+                pytrace=False,
+            )
     assert listed.returncode == 0, listed.stderr
     binaries = json.loads(listed.stdout)["rust-binaries"]
     paths = [
@@ -86,6 +108,19 @@ def replay_suite() -> Path:
     ]
     assert len(paths) == 1, "the daemon integration suite must have exactly one binary"
     return paths[0]
+
+
+@pytest.fixture
+def task_http_recorder(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = pilot_replay.group_startup
+
+    def startup(group: str, family: str, manifest: Mapping[str, Any]) -> Mapping[str, Any]:
+        entry = dict(original(group, family, manifest) or {})
+        # These HTTP cases never use a terminal. Keep recorder startup independent of gterm.
+        entry["config"] = {**(entry.get("config") or {}), "terminal_host.enabled": False}
+        return entry
+
+    monkeypatch.setattr(pilot_replay, "group_startup", startup)
 
 
 def _isolated_observations(
@@ -108,22 +143,30 @@ def _isolated_observations(
         # The Python runner renews its embedding lease in this database while alive.
         daemon.stop_daemon()
         assert not instance.is_alive(), "stop the recorder before the Rust database census"
-        run = subprocess.run(
-            [str(suite), "--ignored", "--exact", "--nocapture", OBSERVATION_TEST],
-            cwd=pilot_family.REPO_ROOT,
-            env={**os.environ, "GOBBY_HOME": str(daemon.daemon.home)},
-            input=json.dumps(
-                {
-                    "case": case["name"],
-                    "database_url": daemon.run.url,
-                    "http_case": case if case["kind"] == "http" else None,
-                    "response": baseline.response,
-                }
-            ),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        try:
+            run = subprocess.run(
+                [str(suite), "--ignored", "--exact", "--nocapture", OBSERVATION_TEST],
+                cwd=pilot_family.REPO_ROOT,
+                env={**os.environ, "GOBBY_HOME": str(daemon.daemon.home)},
+                input=json.dumps(
+                    {
+                        "case": case["name"],
+                        "database_url": daemon.run.url,
+                        "http_case": case if case["kind"] == "http" else None,
+                        "response": baseline.response,
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=OBSERVATION_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(
+                f"{case.get('waiver', case['name'])}: Python replay and shutdown completed; "
+                f"Rust observations exceeded {OBSERVATION_TIMEOUT_SECONDS}s",
+                pytrace=False,
+            )
         assert run.returncode == 0, f"{case['name']}\n{run.stdout}\n{run.stderr}"
         lines = [
             line.removeprefix(OBSERVATION_PREFIX)
@@ -160,12 +203,7 @@ def test_each_b0_read_has_isolated_dual_replay() -> None:
         assert not pilot_family.has_recorded_delta(case), name
 
     waivers = load_waivers(FIXTURES / "parity-waivers.json", surfaces=expected)
-    assert set(waivers) == {
-        "tasks.http-detail.foreign-object",
-        "tasks.http-comments.foreign-object",
-        "tasks.http-dependencies.foreign-root",
-        "tasks.http-dependencies.foreign-branch",
-    }
+    assert waivers.keys() == CONFINEMENT_CASES.keys()
 
 
 def test_b0_read_activation_profile_names_the_owned_rows() -> None:
@@ -197,50 +235,30 @@ def test_b0_read_replay_preserves_database_and_proxy_authority(
         assert observed.compare_matched == (mode == "compare"), label
 
 
-def _confinement_variants() -> dict[str, dict[str, Any]]:
-    vectors = json.loads((FIXTURES / "confinement.json").read_text(encoding="utf-8"))
-    return {variant["waiver"]: variant for variant in vectors}
+def _confinement_case(waiver_id: str) -> dict[str, Any]:
+    name = CONFINEMENT_CASES[waiver_id]
+    path = pilot_family.V3_DIR / f"{name}.json"
+    case = cast("dict[str, Any]", json.loads(path.read_text(encoding="utf-8")))
+    assert case["name"] == name
+    case["name"] = CONFINEMENT_SEED_NAMES.get(name, name)
+    return case
 
 
-@pytest.mark.parametrize("waiver_id", tuple(_confinement_variants()))
+@pytest.mark.parametrize("waiver_id", tuple(CONFINEMENT_CASES))
+@pytest.mark.usefixtures("task_http_recorder")
 def test_b0_read_replays_approved_confinement_difference(
-    waiver_id: str, tmp_path: Path, replay_suite: Path, monkeypatch: pytest.MonkeyPatch
+    waiver_id: str, tmp_path: Path, replay_suite: Path
 ) -> None:
-    variant = _confinement_variants()[waiver_id]
-    case = _case(variant["source"])
+    case = _confinement_case(waiver_id)
+    assert case["waiver"] == waiver_id
     request = case["request"]
-    request["path"] += variant.get("path_suffix", "")
-    case["waiver"] = waiver_id
     waivers = load_waivers(FIXTURES / "parity-waivers.json", surfaces=_owned_keys())
     waiver = cite_waiver(
         waivers, waiver_id, kind="http", method=request["method"], path=request["path"]
     )
-    case["ledger_key"] = waiver.surface
+    assert case["ledger_key"] == waiver.surface
     response = case["response"]
-    native = {**response, "status": 404, "body": {"detail": "Not Found"}}
-    if "python_blocker" in variant:
-        native = response.copy()
-        blockers = [*response["body"]["blockers"], variant["python_blocker"]]
-        response = {**response, "body": {**response["body"], "blockers": blockers}}
-        case["normalizers"] = {"/response/body/blockers": {"name": "unordered", "key": "title"}}
-        response["body"]["blockers"].sort(key=lambda blocker: blocker["title"])
-    elif "python_body" in variant:
-        response = {**response, "body": variant["python_body"]}
-    case["response"] = response
-    case["native_response"] = native
-
-    if "seed" in variant:
-        seed_dir = tmp_path / "seeds"
-        seed_dir.mkdir()
-        for step in case["seed"]:
-            if "sql" in step:
-                copyfile(recorder_v3.SEED_DIR / step["sql"], seed_dir / step["sql"])
-        copyfile(FIXTURES / variant["seed"], seed_dir / variant["seed"])
-        case["seed"].append({"sql": variant["seed"]})
-        monkeypatch.setattr(recorder_v3, "SEED_DIR", seed_dir)
-        monkeypatch.setattr(
-            recorder_v3, "apply_seed", partial(recorder_v3.apply_seed, seed_dir=seed_dir)
-        )
+    native = case["native_response"]
 
     observations = _isolated_observations(case, scratch=tmp_path, suite=replay_suite)
     assert observations.keys() == RELAY_COUNTS.keys()
