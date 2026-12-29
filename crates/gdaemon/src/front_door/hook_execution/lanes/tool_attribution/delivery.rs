@@ -24,7 +24,9 @@ use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::front_door::hook_runtime::git_operation_ownership::{
     GitOperationOwnership, GitOperationScope, HubGitOperationHost,
 };
-use crate::hook_edit_owners::{HookEditOwner, IndexNotification, is_named_edit};
+use crate::hook_edit_owners::{
+    HookEditOwner, IndexNotification, is_named_edit, structured_claim_wait,
+};
 use crate::hook_fact_reads::HookFactReads;
 use crate::hook_handlers::after_tool::after_tool;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
@@ -87,10 +89,14 @@ impl Lanes {
             project_id: delivery.project,
         });
         let notify = delivery.edit_trigger.map(super::index_notifier);
-        let cutoff = if event.event_type == HookEventType::AfterTool {
-            settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
-        } else {
-            delivery.deadline
+        let (cutoff, claim_wait) = {
+            let config = handles.config.borrow();
+            let cutoff = if event.event_type == HookEventType::AfterTool {
+                settlement_cutoff(delivery.deadline, &config.active_values)
+            } else {
+                delivery.deadline
+            };
+            (cutoff, structured_claim_wait(&config.active_values))
         };
         let edits = HookEditOwner::new(
             Arc::clone(pool),
@@ -99,7 +105,7 @@ impl Lanes {
                 .as_ref()
                 .map(|callback| callback as IndexNotification<'_>),
         )
-        .with_structured_cutoff(cutoff);
+        .with_structured_limits(cutoff, claim_wait);
         let services = LaneToolServices {
             pool,
             execution_machine: machine,

@@ -1134,23 +1134,29 @@ async fn a_claim_budget_spent_during_the_parse_retries_the_claim() -> Result<()>
 }
 
 /// Under a hook deadline shorter than the claim budget, a spent claim scope is the hook's own
-/// deadline, so the mutation fails and records nothing. When the claim scope is reached before
-/// that deadline it parks there; otherwise the deadline ends the mutation before the claim.
+/// deadline, so the mutation reports the unsettled claim and records nothing.
 #[tokio::test]
-async fn a_hook_deadline_inside_the_claim_budget_still_fails_the_mutation() -> Result<()> {
+async fn a_hook_deadline_inside_the_claim_budget_leaves_a_visible_refusal() -> Result<()> {
     let fixture = Fixture::new().await?;
-    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
     let hook = claimed_edit(&fixture).await?;
     let before = fixture.variables(SESSION).await?;
     let scope = HookEditScope {
-        deadline: Instant::now() + Duration::from_millis(240),
+        deadline: Instant::now() + Duration::from_millis(600),
         ..fixture.scope()
     };
+    let values = Map::from_iter([("hooks.edit_claim_wait_ms".to_owned(), json!(750))]);
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None)
+        .with_structured_limits(scope.deadline, super::structured_claim_wait(&values));
 
-    let (_, recorded) =
+    let (parked, recorded) =
         record_parked_at(Phase::Save, owner.record_file_mutation(scope, &hook, true)).await?;
 
-    recorded.expect_err("the mutation outlived its hook deadline");
+    assert!(parked, "the first attempt reached the claim query");
+    let error = recorded.expect_err("the mutation outlived its hook deadline");
+    assert!(
+        error.is::<super::ClaimSpent>(),
+        "unexpected error: {error:#}"
+    );
     assert_eq!(fixture.variables(SESSION).await?, before);
     Ok(())
 }
@@ -1375,7 +1381,15 @@ async fn a_spent_claim_budget_answers_unclaimed_without_a_query() -> Result<()> 
             .pool
             .transaction(None, async |tx| {
                 tx.bounded_scope(until.into(), async |claims| {
-                    super::hold_claim(claims, SESSION, PROJECT, &task, until, true, false).await
+                    super::hold_claim_with_limit(
+                        claims,
+                        SESSION,
+                        PROJECT,
+                        &task,
+                        until,
+                        super::ClaimLimit::ClaimBudget,
+                    )
+                    .await
                 })
                 .await
             })

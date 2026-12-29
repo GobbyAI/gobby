@@ -254,12 +254,16 @@ async fn settle(
         }
     }
     if !failed && !pending && edit {
-        match ports.record_file_mutation(event, session_id, canonical_edit).await {
+        match ports
+            .record_file_mutation(event, session_id, canonical_edit)
+            .await
+        {
             Ok(FileMutationOutcome::Completed) => {}
             Ok(FileMutationOutcome::ClaimUnsettled) => response.add_context(
                 [(
                     "edit-attribution".to_owned(),
-                    "The file changed. Gobby could not safely record its task attribution after retrying a locked task row.".to_owned(),
+                    "The file changed. Gobby could not safely record its task attribution in time."
+                        .to_owned(),
                 )],
                 false,
             ),

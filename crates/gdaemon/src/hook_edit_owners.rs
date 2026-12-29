@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, bail, ensure};
 use gobby_core::git_child::GitExit;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::{BoundedScope, Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in};
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::variables::full_layered_variables;
@@ -24,9 +24,10 @@ use uuid::Uuid;
 
 use crate::hook_fact_reads::HookFactReads;
 use crate::hook_handlers::shell_receipts::{CheckoutTries, lock_checkout, overlaps};
+use claim::{CLAIM_BUDGET, ClaimLimit, claim_is_current, hold_claim_with_limit};
 use ledger::{CALLS, EDIT_KEYS};
 
-pub(crate) use claim::ClaimSpent;
+pub(crate) use claim::{ClaimSpent, structured_claim_wait};
 pub(crate) use ledger::{checkout_task, edit_call_key};
 
 mod claim;
@@ -105,10 +106,6 @@ pub(crate) mod claim_retry_probe {
 
 const SEQUENCER_REFUSAL: &str = "Sequencer recovery outside the seat's own checkout is blocked.";
 const GIT_BUDGET: Duration = Duration::from_secs(3);
-/// How long one recording keeps trying to hold its claimed task rows, and the pause between tries.
-/// With less than one pause left the budget is spent.
-const CLAIM_BUDGET: Duration = Duration::from_millis(250);
-const CLAIM_RETRY: Duration = Duration::from_millis(25);
 
 /// The identity and checkout epoch fixed by ingress admission.
 #[derive(Clone, Copy)]
@@ -158,6 +155,7 @@ pub struct HookEditOwner<'a, B> {
     open_node: Arc<dyn Fn() -> B + Send + Sync>,
     notify_index: Option<IndexNotification<'a>>,
     structured_cutoff: Option<Instant>,
+    structured_claim_wait: Duration,
 }
 
 struct EditSnapshot {
@@ -179,11 +177,13 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             open_node: Arc::new(open_node),
             notify_index,
             structured_cutoff: None,
+            structured_claim_wait: CLAIM_BUDGET,
         }
     }
 
-    pub(crate) fn with_structured_cutoff(mut self, cutoff: Instant) -> Self {
+    pub(crate) fn with_structured_limits(mut self, cutoff: Instant, claim_wait: Duration) -> Self {
         self.structured_cutoff = Some(cutoff);
+        self.structured_claim_wait = claim_wait;
         self
     }
 
@@ -360,6 +360,11 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             scope.deadline = scope.deadline.min(cutoff);
         }
         let edited_at = ledger::epoch(event.timestamp);
+        let claim_wait = if structured {
+            self.structured_claim_wait
+        } else {
+            CLAIM_BUDGET
+        };
         let lock = SessionVariableMutation {
             session_id: scope.session,
         };
@@ -439,14 +444,21 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 // deadlock with a task move, which can hold the table and then wait for that row.
                 tx.execute("LOCK TABLE session_variables IN ROW EXCLUSIVE MODE", &[]).await?;
                 // Hold the claims only now, so that no writer of a task waits for the reads above.
-                let until = scope.deadline.min(Instant::now() + CLAIM_BUDGET);
-                // Under the hook's own deadline the budget is not what ran out.
-                let owned = until < scope.deadline;
+                let now = Instant::now();
+                let until = now.checked_add(claim_wait)
+                    .map_or(scope.deadline, |cap| cap.min(scope.deadline));
+                let limit = if structured {
+                    ClaimLimit::Structured
+                } else if until < scope.deadline {
+                    ClaimLimit::ClaimBudget
+                } else {
+                    ClaimLimit::DirectDelivery
+                };
                 let edits = tx.bounded_scope(until.into(), async |claims| -> anyhow::Result<_> {
                     let mut edits = Vec::new();
                     for (root, named, task, paths, eligible, digests) in observed {
                         let task = match task {
-                            Some(task) if hold_claim(claims, scope.session, scope.project, task, until, owned, structured).await? => Some(task),
+                            Some(task) if hold_claim_with_limit(claims, scope.session, scope.project, task, until, limit).await? => Some(task),
                             _ => None,
                         };
                         let paths = if task.is_some() { eligible } else { paths };
@@ -484,25 +496,28 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 mark_had_edits(tx, scope.session, scope.project).await
             }).await
         };
-        match attempt(None).await {
+        let outcome = match attempt(None).await {
             // The first attempt rolled back, so it held and wrote nothing.
-            Err(error) if error.is::<ClaimSpent>() => {
+            Err(error)
+                if error.is::<ClaimSpent>() && (!structured || Instant::now() < scope.deadline) =>
+            {
                 #[cfg(test)]
                 pause::at(pause::Point::Rerun).await;
                 let first =
                     std::mem::take(&mut *first.lock().unwrap_or_else(PoisonError::into_inner));
-                match attempt(Some(&first)).await {
-                    Err(error)
-                        if structured
-                            && matches!(
-                                error.downcast_ref::<TransactionError>(),
-                                Some(TransactionError::DeadlinePassed)
-                            ) =>
-                    {
-                        return Err(ClaimSpent.into());
-                    }
-                    outcome => outcome?,
-                }
+                attempt(Some(&first)).await
+            }
+            outcome => outcome,
+        };
+        match outcome {
+            Err(error)
+                if structured
+                    && matches!(
+                        error.downcast_ref::<TransactionError>(),
+                        Some(TransactionError::DeadlinePassed)
+                    ) =>
+            {
+                return Err(ClaimSpent.into());
             }
             outcome => outcome?,
         }
@@ -830,126 +845,6 @@ async fn mark_had_edits(tx: &Transaction<'_>, session: Uuid, project: Uuid) -> a
     )
     .await?;
     Ok(())
-}
-
-const CLAIM: &str = "SELECT id FROM tasks WHERE id = $1 AND project_id = $2
-     AND claimed_by_session_id = $3 AND closed_at IS NULL";
-
-/// An unlocked read: the claim can end at any time after it.
-async fn claim_is_current(
-    tx: &Transaction<'_>,
-    session: Uuid,
-    project: Uuid,
-    task: &str,
-) -> anyhow::Result<bool> {
-    let Ok(task) = Uuid::parse_str(task) else {
-        return Ok(false);
-    };
-    Ok(tx
-        .query_opt(CLAIM, &[&task, &project, &session])
-        .await?
-        .is_some())
-}
-
-#[derive(Clone, Copy)]
-enum ClaimLimit {
-    Structured { owned: bool },
-    ClaimBudget,
-    DirectDelivery,
-    ShellDelivery,
-}
-
-async fn hold_claim(
-    claims: &BoundedScope<'_, '_>,
-    session: Uuid,
-    project: Uuid,
-    task: &str,
-    until: Instant,
-    owned: bool,
-    structured: bool,
-) -> anyhow::Result<bool> {
-    let limit = if structured {
-        ClaimLimit::Structured { owned }
-    } else if owned {
-        ClaimLimit::ClaimBudget
-    } else {
-        ClaimLimit::DirectDelivery
-    };
-    hold_claim_with_limit(claims, session, project, task, until, limit).await
-}
-
-/// Whether `session` claims `task`, its row then locked until `tx` ends. False when the claim is
-/// gone, or when `until` is spent between tries, for example while another writer holds the row.
-/// A try that `until` ends fails, so `tx` rolls back: with [`ClaimSpent`] when `owned` says
-/// `until` is the claim budget and the budget is what ended it, else with the try's own error.
-///
-/// The row lock is never waited for: a claim release locks the task row before the
-/// session-variable lock that the caller holds, so a wait could deadlock. Each try must see
-/// what has committed since the last, so `tx` must be READ COMMITTED. At a stricter level the
-/// claim is refused or the transaction fails.
-async fn hold_claim_with_limit(
-    claims: &BoundedScope<'_, '_>,
-    session: Uuid,
-    project: Uuid,
-    task: &str,
-    until: Instant,
-    limit: ClaimLimit,
-) -> anyhow::Result<bool> {
-    let Ok(id) = Uuid::parse_str(task) else {
-        return Ok(false);
-    };
-    let hold = format!("{CLAIM} FOR SHARE SKIP LOCKED");
-    #[cfg(not(test))]
-    let spent = || until.saturating_duration_since(Instant::now()) < CLAIM_RETRY;
-    #[cfg(test)]
-    let spent = || until.saturating_duration_since(claim_retry_probe::now()) < CLAIM_RETRY;
-    let fails = |error| {
-        claim::claim_error(
-            error,
-            matches!(
-                limit,
-                ClaimLimit::ClaimBudget | ClaimLimit::Structured { owned: true }
-            ),
-        )
-    };
-    while !spent() {
-        if claims
-            .query_opt(&hold, &[&id, &project, &session])
-            .await
-            .map_err(fails)?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        if spent() {
-            break;
-        }
-        if claims
-            .query_opt(CLAIM, &[&id, &project, &session])
-            .await
-            .map_err(fails)?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        #[cfg(test)]
-        claim_retry_probe::selected();
-        if spent() {
-            break;
-        }
-        tokio::time::sleep(CLAIM_RETRY).await;
-    }
-    #[cfg(test)]
-    claim_retry_probe::last_window();
-    if matches!(limit, ClaimLimit::Structured { .. }) {
-        return Err(ClaimSpent.into());
-    }
-    if matches!(limit, ClaimLimit::ShellDelivery) {
-        // The selected task may still be claimed. An exhausted delivery cannot downgrade it.
-        return Err(TransactionError::DeadlinePassed.into());
-    }
-    tracing::warn!(session_id = %session, task_id = %id, "no time left to hold the claimed task row; recording the edit as unclaimed");
-    Ok(false)
 }
 
 async fn committed_after(reads: &dyn FactReads, root: &str, path: &str, event_time: f64) -> bool {
