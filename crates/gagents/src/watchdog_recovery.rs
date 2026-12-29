@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_sessions::activity_pulse::ActivityPulse;
 use gobby_tasks::query::projected_state;
 use uuid::Uuid;
@@ -287,7 +287,7 @@ async fn record_reprompt(pool: &Pool, task: Uuid, run: Uuid, session: Uuid) {
         .fenced_transaction(None, async |tx| {
             tx.execute(&statement, &[&task, &run, &reason, &session])
                 .await?;
-            Ok(())
+            Ok::<(), TransactionError>(())
         })
         .await
         .is_err()
