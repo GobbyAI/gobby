@@ -2,10 +2,12 @@
 //! of the worker operation. The attempt's terminal row already exists and is pending.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_core::route_family::BoxFut;
-use gobby_terminals::local_spawn::{Launching, LocalSpawn, SpawnOutcome, ThemeSource};
+use gobby_terminals::local_spawn::{
+    Dial, Launching, LocalSpawn, LocalSpawner, SpawnOutcome, ThemeSource,
+};
 use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
@@ -24,10 +26,17 @@ pub trait NativeRuntime: Send + Sync {
     fn launch(&self, spawn: LocalSpawn) -> BoxFut<'_, SpawnOutcome>;
 }
 
+impl<D: Dial> NativeRuntime for LocalSpawner<D> {
+    fn launch(&self, spawn: LocalSpawn) -> BoxFut<'_, SpawnOutcome> {
+        Box::pin(LocalSpawner::launch(self, spawn))
+    }
+}
+
 /// Selects native launches on this machine. A daemon without this extension uses the worker.
 #[derive(Default)]
 pub struct NativeLaunches {
     launching: Launching,
+    runtime: Mutex<Option<Arc<dyn NativeRuntime>>>,
 }
 
 impl NativeLaunches {
@@ -37,10 +46,15 @@ impl NativeLaunches {
     }
 
     /// Set by the owner of the terminal host while it runs.
-    pub fn bind(&self, _runtime: Option<Arc<dyn NativeRuntime>>) {}
+    pub fn bind(&self, runtime: Option<Arc<dyn NativeRuntime>>) {
+        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = runtime;
+    }
 
     pub fn runtime(&self) -> Option<Arc<dyn NativeRuntime>> {
-        None
+        self.runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 

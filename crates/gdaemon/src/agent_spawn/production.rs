@@ -45,6 +45,7 @@ use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
 use crate::nodes::code_index_warning::append_warning;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
+use crate::terminal_tools::terminal_for_session;
 
 use super::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
 
@@ -273,8 +274,28 @@ fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result
 }
 
 /// The spawning session's own native pane, as Python's `spawner_theme_source` finds it.
-async fn spawner_pane(_pool: &Pool, _spawner: Uuid) -> anyhow::Result<Option<ThemeSource>> {
-    Ok(None)
+async fn spawner_pane(pool: &Pool, spawner: Uuid) -> anyhow::Result<Option<ThemeSource>> {
+    let session = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT project_id, session_type, terminal_context FROM sessions WHERE id = $1",
+            &[&spawner],
+        )
+        .await?;
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let terminal = terminal_for_session(
+        pool,
+        &spawner.to_string(),
+        session.try_get(0)?,
+        session.try_get(1)?,
+        session.try_get::<_, Option<Value>>(2)?.as_ref(),
+        true,
+    )
+    .await?;
+    Ok(terminal.as_ref().and_then(ThemeSource::of))
 }
 
 async fn compensate_spawn(
