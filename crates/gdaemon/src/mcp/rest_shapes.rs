@@ -149,7 +149,7 @@ pub(super) fn server_checks(
 ) -> Option<Response<Body>> {
     let checks = checks?;
     let Some(route) = &checks.route else {
-        return Some(unknown_server(server));
+        return Some(unknown_server_reply(server));
     };
     if let Some(unresolved) = &checks.unresolved {
         return Some(super::request_budget::tag_reply(&shape(
@@ -161,7 +161,7 @@ pub(super) fn server_checks(
     None
 }
 
-pub(super) fn unknown_server(server: &str) -> Response<Body> {
+pub(super) fn unknown_server_reply(server: &str) -> Response<Body> {
     let error = format!("Unknown MCP server: '{server}'");
     ok(&json!({"success": false, "error": error}))
 }

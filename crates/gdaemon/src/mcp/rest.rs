@@ -749,7 +749,7 @@ async fn dispatch_call(
                 .is_some();
         match rest.resolve_id(ready.pool, project).await {
             Ok(false) if !named_internal => {
-                return Outcome::Answer(rest_shapes::unknown_server(
+                return Outcome::Answer(rest_shapes::unknown_server_reply(
                     rest.server_id.as_deref().unwrap_or(&rest.server),
                 ));
             }

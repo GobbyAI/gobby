@@ -12,7 +12,7 @@ use crate::mcp::compat_client::CallReq;
 use crate::mcp::intercept::NativeTools;
 use crate::mcp::py_text::writes_an_integer_held_as_float;
 use crate::mcp::request_budget::tag_reply;
-use crate::mcp::rest_shapes::unknown_server;
+use crate::mcp::rest_shapes::unknown_server_reply;
 use crate::mcp::routing::{Backend, BackendTable};
 use crate::mcp::{registry, resolve};
 
@@ -99,7 +99,7 @@ impl RestCall {
         if external {
             let project = project_uuid(project)?;
             let Some(row) = resolve::resolve_external(pool, project, &self.server).await? else {
-                return Ok(unknown_server(&self.server));
+                return Ok(unknown_server_reply(&self.server));
             };
             // Guidance is optional. An unavailable cache cannot hide the argument error.
             let schema =
