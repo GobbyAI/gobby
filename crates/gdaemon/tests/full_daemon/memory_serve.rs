@@ -215,22 +215,70 @@ fn memory_serve_seeded(
     tools: &[&str],
     seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
 ) -> GatewayHarness {
+    let daemon = start_memory_serve(native, tools, seed);
+    if native {
+        wait_for_memory_admission(&daemon);
+    }
+    daemon
+}
+
+/// On a fresh hub native Memory answers 503 until the daemon's next configuration poll reads
+/// the active row that the Python worker wrote at its own start.
+fn wait_for_memory_admission(daemon: &GatewayHarness) {
+    let begun = Instant::now();
+    loop {
+        let (status, body) =
+            daemon.request("GET", "/api/memories/stats", operator(daemon), json!({}));
+        if status != 503 || body["code"] != "memory_unavailable" {
+            assert_eq!(status, 200, "Memory admission: {body}");
+            eprintln!("Memory admitted after {} ms", begun.elapsed().as_millis());
+            return;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(30),
+            "Memory stayed unavailable for 30 s: {body}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Starts the daemon as on a hub that has run before. On a fresh hub the Dream reconcile
+/// refuses at revision 0 and the dream routes answer 503 until the next worker start. That
+/// product fault has its own row and fix (an open condition of #26026); no row here covers it.
+fn seed_applied_config(context: &SeedContext<'_>) -> Result<(), String> {
+    let token = gobby_core::grant::deployment_token(context.home);
+    let state = json!({
+        "desired_values": {},
+        "active_values": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    });
+    postgres::Client::connect(context.database_url, postgres::NoTls)
+        .and_then(|mut database| {
+            database.execute(
+                "INSERT INTO config_active_state (deployment_token, revision, state)
+                 VALUES ($1, 1, $2::text::jsonb)",
+                &[&token, &state.to_string()],
+            )
+        })
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+fn start_memory_serve(
+    native: bool,
+    tools: &[&str],
+    seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
+) -> GatewayHarness {
     GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
                 if native {
                     select_native_fixture_route(context, "memory")?;
                 }
-                // At revision 0 the worker answers 503 until the daemon's next configuration
-                // poll. An applied setting that no row reads starts it at revision 1.
-                let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
-                read_tools::write_config(
-                    context,
-                    &json!({"ui.knowledge_graph_limit": 499}),
-                    Vec::new(),
-                    &runtime,
-                )
-                .map_err(|error| format!("{error:#}"))?;
                 seed(context)
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
@@ -254,7 +302,8 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         let orphan = uuid::Uuid::new_v4().to_string();
         let seed_orphan = orphan.clone();
         let (observed, witness) = mpsc::channel();
-        let daemon = memory_serve_seeded(native_http, tools, move |context| {
+        let daemon = start_memory_serve(native_http, tools, move |context| {
+            seed_applied_config(context)?;
             let (connection, locker) = lock_recovery_fixture(context.database_url, &seed_orphan)
                 .map_err(|error| error.to_string())?;
             thread::spawn(move || {
@@ -453,7 +502,7 @@ fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
 
 #[test]
 fn worker_serve_connects_native_memory_dream_routes() {
-    let daemon = memory_serve(true, &[]);
+    let daemon = memory_serve_seeded(true, &[], seed_applied_config);
     let run_id = seed_dream_run(&daemon);
     let (status, body) = daemon.get(&format!("/memory/dream/{run_id}"));
     assert_eq!(status, 200, "{body}");

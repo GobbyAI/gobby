@@ -248,11 +248,10 @@ async fn embedding_fixture(body: Json<Value>) -> (StatusCode, Json<Value>) {
     }
 }
 
-/// Writes settings before the daemon starts, which also raises the configuration revision.
-pub(super) fn write_config(
+fn configure_graph(
     context: &SeedContext<'_>,
-    settings: &Value,
-    updates: Vec<(String, SecretUpdate)>,
+    graph: Option<(&FalkorConfig, &str, u16)>,
+    embedding_url: Option<&str>,
     runtime: &tokio::runtime::Runtime,
 ) -> Result<()> {
     let pool = Arc::new(Pool::build(
@@ -268,36 +267,6 @@ pub(super) fn write_config(
     let revision = database
         .query_one("SELECT revision FROM config_state WHERE id = true", &[])?
         .get(0);
-    let patch = ConfigPatch {
-        values: settings
-            .as_object()
-            .context("fixture settings")?
-            .iter()
-            .map(|(key, value)| (key.clone(), gobby_core::json::Json::from(value)))
-            .collect(),
-        unset: BTreeSet::new(),
-        secrets: updates,
-    };
-    runtime.block_on(commit(
-        &pool,
-        &secrets,
-        &ConfigWrite {
-            patch: &patch,
-            expected_revision: revision,
-            source: "fixture",
-            allow_internal: true,
-            namespace: None,
-        },
-    ))?;
-    Ok(())
-}
-
-fn configure_graph(
-    context: &SeedContext<'_>,
-    graph: Option<(&FalkorConfig, &str, u16)>,
-    embedding_url: Option<&str>,
-    runtime: &tokio::runtime::Runtime,
-) -> Result<()> {
     let mut settings = json!({"databases.falkordb.graph_search": graph.is_some()});
     let mut graph_secrets = Vec::new();
     if let Some((config, graph_name, port)) = graph {
@@ -323,7 +292,28 @@ fn configure_graph(
         settings["ai.embeddings.model"] = json!("fixture-embedding");
         settings["ai.embeddings.dim"] = json!(3);
     }
-    write_config(context, &settings, graph_secrets, runtime)
+    let patch = ConfigPatch {
+        values: settings
+            .as_object()
+            .context("graph settings")?
+            .iter()
+            .map(|(key, value)| (key.clone(), gobby_core::json::Json::from(value)))
+            .collect(),
+        unset: BTreeSet::new(),
+        secrets: graph_secrets,
+    };
+    runtime.block_on(commit(
+        &pool,
+        &secrets,
+        &ConfigWrite {
+            patch: &patch,
+            expected_revision: revision,
+            source: "fixture",
+            allow_internal: true,
+            namespace: None,
+        },
+    ))?;
+    Ok(())
 }
 
 #[test]
