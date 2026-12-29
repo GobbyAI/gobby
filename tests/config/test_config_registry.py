@@ -6,7 +6,7 @@ from types import UnionType
 from typing import Union, cast, get_args, get_origin
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from gobby.config.app import DaemonConfig
 from gobby.config.bootstrap import BootstrapConfig
@@ -184,6 +184,28 @@ def test_structured_voice_api_key_secrecy_is_registry_owned() -> None:
 def test_postgres_pool_is_bootstrap_only() -> None:
     with pytest.raises(UnknownConfigKeyError):
         CONFIG_REGISTRY.resolve("postgres_pool")
+
+
+@pytest.mark.parametrize(
+    ("field", "default", "override"),
+    [
+        ("volume_stop_grace_seconds", 45, 12),
+        ("volume_restart_health_seconds", 120, 51),
+    ],
+)
+def test_hub_backup_limits_are_positive_runtime_config(
+    field: str, default: int, override: int
+) -> None:
+    key = f"hub_backup.{field}"
+    assert CONFIG_REGISTRY.resolve(key).source_path == key
+    assert DaemonConfig().model_dump()["hub_backup"][field] == default
+
+    configured = DaemonConfig.model_validate({"hub_backup": {field: override}})
+    assert configured.model_dump()["hub_backup"][field] == override
+
+    for invalid in (0, -1, 1.25, 2**32):
+        with pytest.raises(ValidationError, match=field):
+            DaemonConfig.model_validate({"hub_backup": {field: invalid}})
 
 
 def test_shared_token_hash_is_retired() -> None:
