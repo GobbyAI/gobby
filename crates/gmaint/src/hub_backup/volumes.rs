@@ -168,7 +168,7 @@ pub async fn capture_cold(
                     "managed container {id} still running after stop"
                 )));
             }
-            if state.exit_code == 137 {
+            if state.exit_code == 137 && running.contains(id) {
                 return Err(io::Error::other(format!(
                     "managed container {id} had an unclean stop (exit 137)"
                 )));

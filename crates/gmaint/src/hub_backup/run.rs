@@ -3,6 +3,7 @@
 use std::{
     fs, io,
     io::{Read as _, Write as _},
+    os::unix::ffi::OsStrExt as _,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -15,11 +16,11 @@ use serde_json::{Map, Value, json};
 
 use super::integrity::{
     PublishError, StagingBackup, create_artifact, digest_reader, open_regular_binary,
-    publish_with_parent_sync, verify_artifacts,
+    verify_artifacts,
 };
 use super::manifest::{
     ArtifactRecord, HubBackupManifest, MANIFEST_FORMAT, MANIFEST_NAME, MANIFEST_VERSION,
-    StoreRecord, VerificationState, write_manifest,
+    STORE_KEYS, StoreRecord, VerificationState, write_manifest,
 };
 use super::restore::{FILES_PATH, claim, prove_target};
 use super::verify::{VerifyContext, verify_store};
@@ -62,9 +63,11 @@ pub async fn run(
     let target = runner.target_with_claim(&claim).await?;
     let docker = runner.docker()?;
     prove_target(runner, &HubDatabase, &docker, &target, cancel).await?;
-    let stage_owner = Arc::new(StagingBackup::create(request.output).map_err(publication_error)?);
+    let mut stage_owner =
+        Arc::new(StagingBackup::create(request.output).map_err(publication_error)?);
     let staging = stage_owner.path();
     let environment = runner.environment();
+    check_staging(&stage_owner)?;
     let mut postgres = postgres::capture(runner, &target, staging, cancel).await?;
     // Capture drains ended managed roles before dumping. Probe the same cold state.
     let source = postgres::inventory(&target.database_url).await?;
@@ -72,6 +75,7 @@ pub async fn run(
         .details
         .insert("schema_object_counts".into(), json!(source.object_counts));
     postgres.details.insert("roles".into(), json!(source.roles));
+    check_staging(&stage_owner)?;
     let (qdrant_artifacts, qdrant_details) = qdrant::capture(
         request.qdrant_url,
         request.qdrant_api_key,
@@ -81,6 +85,7 @@ pub async fn run(
     )
     .await
     .map_err(|error| format!("Unable to capture Qdrant: {error}"))?;
+    check_staging(&stage_owner)?;
     let (falkor_artifacts, falkor_details) = falkordb::capture(
         &docker,
         environment,
@@ -91,6 +96,7 @@ pub async fn run(
     )
     .await
     .map_err(|error| format!("Unable to capture FalkorDB: {error}"))?;
+    check_staging(&stage_owner)?;
     let (volume_artifacts, volume_details) = volumes::capture_cold(
         &docker,
         environment,
@@ -111,9 +117,12 @@ pub async fn run(
     let stage = Arc::clone(&stage_owner);
     let (claim, (files_artifact, files_store), ancillary) =
         tokio::task::spawn_blocking(move || {
-            let files = archive_hub_files(&claim, &files_home, stage.path())?;
+            check_staging(&stage)?;
+            let files = archive_hub_files(&claim, &files_home, &stage)?;
+            check_staging(&stage)?;
             let mut ancillary =
                 postgres::archive_allow_audit_logs(&claim.gobby_home().join("logs"), stage.path())?;
+            check_staging(&stage)?;
             ancillary
                 .extend(archive_machine_identity(&claim, stage.path()).map_err(publication_error)?);
             Ok::<_, String>((claim, files, ancillary))
@@ -162,6 +171,7 @@ pub async fn run(
         ("falkordb", request.images.falkordb),
         ("volumes", request.images.volumes),
     ] {
+        check_staging(&stage_owner)?;
         let context = VerifyContext {
             docker: &docker,
             environment,
@@ -192,7 +202,14 @@ pub async fn run(
     if cancel.is_cancelled() {
         return Err("Hub backup was interrupted before publication".into());
     }
-    finish_backup(&claim, staging, request.output, &manifest)?;
+    let stage = Arc::get_mut(&mut stage_owner).ok_or("Hub backup staging is still in use")?;
+    finish_staging(
+        &claim,
+        stage,
+        request.output,
+        &manifest,
+        sync_parent_directory,
+    )?;
     Ok(manifest)
 }
 
@@ -219,16 +236,17 @@ fn verified(method: &str) -> VerificationState {
 fn archive_hub_files(
     claim: &HomeClaim,
     files_home: &Path,
-    stage: &Path,
+    stage: &StagingBackup,
 ) -> Result<(ArtifactRecord, StoreRecord), String> {
-    fs::create_dir(stage.join("files")).map_err(publication_error)?;
-    let path = stage.join(FILES_PATH);
+    fs::create_dir(stage.path().join("files")).map_err(publication_error)?;
+    let path = stage.path().join(FILES_PATH);
     let summary = archive_files_home(files_home, claim.gobby_home(), &path)
         .map_err(|error| error.to_string())?;
     let mut store = archived(
         "cold files_home tar",
         Map::from_iter([("members".into(), json!(summary.members))]),
     );
+    check_staging(stage)?;
     if open_regular_binary(&path)
         .ok()
         .and_then(|archive| verify_archive(archive, &summary.sha256).ok())
@@ -310,9 +328,11 @@ pub fn finish_backup(
     output: &Path,
     manifest: &HubBackupManifest,
 ) -> Result<(), String> {
-    finish_backup_with_parent_sync(claim, stage, output, manifest, |parent| {
-        rustix::fs::fsync(parent).map_err(io::Error::from)
-    })
+    finish_backup_with_parent_sync(claim, stage, output, manifest, sync_parent_directory)
+}
+
+fn sync_parent_directory(parent: &OwnedFd) -> io::Result<()> {
+    rustix::fs::fsync(parent).map_err(io::Error::from)
 }
 
 fn finish_backup_with_parent_sync(
@@ -322,38 +342,121 @@ fn finish_backup_with_parent_sync(
     manifest: &HubBackupManifest,
     sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
 ) -> Result<(), String> {
+    let mut stage = StagingBackup::open(stage).map_err(publication_error)?;
+    finish_staging(claim, &mut stage, output, manifest, sync_parent)
+}
+
+fn finish_staging(
+    claim: &HomeClaim,
+    stage: &mut StagingBackup,
+    output: &Path,
+    manifest: &HubBackupManifest,
+    sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
+) -> Result<(), String> {
     if !claim.holds_home(claim.gobby_home()) {
         return Err("Maintenance claim does not hold this Gobby home".into());
     }
-    verify_artifacts(stage, &manifest.artifacts).map_err(publication_error)?;
-    write_manifest(manifest, &stage.join(MANIFEST_NAME)).map_err(publication_error)?;
-    match publish_with_parent_sync(stage, output, sync_parent) {
-        Ok(()) => {}
+    check_staging(stage)?;
+    let failure = if let Some(store) = STORE_KEYS.into_iter().find(|name| {
+        manifest.stores.get(*name).is_none_or(|store| {
+            !store.archive_verified.verified || !store.restore_verified.verified
+        })
+    }) {
+        Some((store, "store proof did not pass".to_owned()))
+    } else {
+        verify_artifacts(stage.path(), &manifest.artifacts)
+            .err()
+            .map(|error| ("artifacts", error.to_string()))
+    };
+    check_staging(stage)?;
+    if let Some((check, detail)) = failure {
+        stage.retain();
+        return Err(retain_unverified(
+            stage,
+            output,
+            manifest,
+            check,
+            &detail,
+            sync_parent,
+        ));
+    }
+    write_manifest(manifest, &stage.path().join(MANIFEST_NAME)).map_err(publication_error)?;
+    match stage.publish(output, sync_parent) {
+        Ok(()) => Ok(()),
         Err(PublishError::PublishedParentSyncFailed { source, retained }) => {
-            return match retained.reverify(output, manifest) {
+            match retained.reverify(output, manifest) {
                 Ok(()) => Err(format!(
                     "Backup retained and reverified after parent sync failed: {source}"
                 )),
                 Err(_) => Err(format!(
                     "Backup retained but could not reverify it after parent sync failed: {source}"
                 )),
-            };
+            }
         }
-        Err(error) => return Err(error.to_string()),
+        Err(error) => Err(format!(
+            "Backup staging {}: {error}",
+            stage.path().display()
+        )),
     }
-    let missing: Vec<_> = manifest
-        .stores
-        .iter()
-        .filter(|(_, store)| !store.archive_verified.verified || !store.restore_verified.verified)
-        .map(|(name, _)| name.as_str())
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "Unverified backup retained. Stores without verification: {}",
-            missing.join(", ")
+}
+
+fn check_staging(stage: &StagingBackup) -> Result<(), String> {
+    stage
+        .check_path()
+        .map_err(|error| format!("Backup staging {}: {error}", stage.path().display()))
+}
+
+fn retain_unverified(
+    stage: &StagingBackup,
+    output: &Path,
+    manifest: &HubBackupManifest,
+    check: &str,
+    detail: &str,
+    sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
+) -> String {
+    use std::ffi::{OsStr, OsString};
+
+    let mut message = format!("{check} verification failed: {detail}");
+    if let Err(error) = write_manifest(manifest, &stage.path().join("manifest.unverified.json")) {
+        message.push_str(&format!(
+            ". Could not write the unverified backup manifest: {error}"
         ));
     }
-    Ok(())
+    let output_name = output.file_name().unwrap_or_default();
+    let stage_name = stage.path().file_name().unwrap_or_default().as_bytes();
+    let mut prefix = OsString::from(".");
+    prefix.push(output_name);
+    prefix.push(".");
+    let suffix = stage_name
+        .strip_prefix(prefix.as_bytes())
+        .unwrap_or(stage_name);
+    let suffix = suffix.strip_suffix(b".tmp").unwrap_or(suffix);
+    let mut name = output_name.to_owned();
+    name.push(format!(".unverified-{check}-"));
+    name.push(OsStr::from_bytes(suffix));
+    let quarantine = output.with_file_name(name);
+    let retained = match stage.publish(&quarantine, sync_parent) {
+        Ok(()) => quarantine.as_path(),
+        Err(error @ PublishError::PublishedParentSyncFailed { .. }) => {
+            message.push_str(&format!(
+                ". Could not sync the unverified backup parent: {error}"
+            ));
+            quarantine.as_path()
+        }
+        Err(error) => {
+            message.push_str(&format!(
+                ". Could not rename the unverified backup: {error}"
+            ));
+            if let Err(identity_error) = check_staging(stage) {
+                return format!("{message}. {identity_error}");
+            }
+            stage.path()
+        }
+    };
+    format!(
+        "{message}. Unverified backup retained at {}",
+        retained.display()
+    )
 }
 
 fn publication_error(error: io::Error) -> String {
@@ -459,6 +562,49 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_staging_directory_cannot_be_published() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use super::{StagingBackup, create_artifact, finish_staging, sync_parent_directory};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("home");
+        fs::create_dir(&home)?;
+        let claim = maintenance_claim(&home)?;
+        let parent = root.join("shared");
+        fs::create_dir(&parent)?;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770))?;
+        let output = parent.join("backup");
+        let mut stage = StagingBackup::create(&output)?;
+        let original_path = stage.path().to_owned();
+        let manifest = fixture(&original_path)?;
+        create_artifact(&original_path, "postgres/extra")?.write_all(b"original")?;
+
+        let moved = parent.join("moved");
+        fs::rename(&original_path, &moved)?;
+        fs::create_dir(&original_path)?;
+        fs::set_permissions(&original_path, fs::Permissions::from_mode(0o700))?;
+        fixture(&original_path)?;
+
+        let error = finish_staging(
+            &claim,
+            &mut stage,
+            &output,
+            &manifest,
+            sync_parent_directory,
+        )
+        .expect_err("staging identity changed");
+        assert!(error.contains("backup staging changed"), "{error}");
+        assert!(error.contains(&*original_path.to_string_lossy()), "{error}");
+        drop(stage);
+
+        assert_eq!(fs::read(moved.join("postgres/extra"))?, b"original");
+        assert_eq!(fs::read_dir(&original_path)?.count(), 1);
+        assert_eq!(fs::read_dir(&parent)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn no_daemon_starts_during_a_backup() -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -508,11 +654,11 @@ mod tests {
             assert!(error.contains("parent sync"), "{error}");
             assert_eq!(
                 error.contains("could not reverify"),
-                damaged.is_some(),
+                matches!(damaged, Some("manifest" | "artifact")),
                 "{error}"
             );
             assert!(output.is_dir());
-            if damaged.is_none() {
+            if matches!(damaged, None | Some("parent")) {
                 let kept = load_manifest(&output.join(MANIFEST_NAME))?;
                 assert_eq!(kept, manifest);
                 verify_artifacts(&output, &kept.artifacts)?;
