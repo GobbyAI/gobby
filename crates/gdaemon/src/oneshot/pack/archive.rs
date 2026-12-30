@@ -5,7 +5,10 @@ use std::{
 };
 
 use chrono::{SecondsFormat, Utc};
-use gobby_core::{bootstrap::read_files_home_view_at, child::CancelSignal};
+use gobby_core::{
+    bootstrap::{postgres_database_url_from_bootstrap_file, read_files_home_view_at},
+    child::CancelSignal,
+};
 use gobby_maintenance::{
     files_archive::{HomeClaim, KEY_FILE_NAMES, maintenance_claim},
     pack::{ArchiveSummary, Locations, PackArchive, UnpackPlan},
@@ -81,20 +84,30 @@ async fn pack(
     preflight: bool,
     cancel: &CancelSignal,
 ) -> Result<i32, String> {
-    let output = options.output.unwrap_or_else(|| {
-        cwd.join(format!(
-            "gobby-pack-{}.tar.gz",
-            Utc::now().format("%Y%m%d-%H%M%S")
-        ))
-    });
+    let output = cwd.join(options.output.unwrap_or_else(|| {
+        format!("gobby-pack-{}.tar.gz", Utc::now().format("%Y%m%d-%H%M%S")).into()
+    }));
+    let project = cwd.join(".gobby");
     if options.dry_run {
-        let files_home = destination_files(home)?;
         if preflight {
-            PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect())
-                .target()
-                .await?;
+            check_pack_output(&output)?;
+        }
+        let files_home = destination_files(home)?;
+        let postgres_configured = pack_has_postgres(home)?;
+        if preflight {
+            if postgres_configured {
+                PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect())
+                    .target()
+                    .await?;
+            }
         } else {
-            pack_preview(home, &files_home, options.no_transcripts)?;
+            pack_preview(
+                home,
+                &files_home,
+                &project,
+                options.no_transcripts,
+                postgres_configured,
+            )?;
         }
         return Ok(0);
     }
@@ -102,28 +115,30 @@ async fn pack(
     println!("Packing Gobby data to {}...", output.display());
     let claim = maintenance_claim(home).map_err(|error| error.to_string())?;
     let home = claim.gobby_home();
+    check_pack_output(&output)?;
     let files_home = destination_files(home)?;
-    let project = cwd.join(".gobby");
     let locations = Locations {
         home,
         files_home: &files_home,
         project_gobby: &project,
     };
-    let postgres = PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect());
+    let postgres_configured = pack_has_postgres(home)?;
     check_pack_cancel(cancel)?;
-    println!("  Creating PostgreSQL logical backup...");
-    postgres.target().await?;
     let mut archive =
         PackArchive::create(&locations, &output, &claim).map_err(|error| error.to_string())?;
-    archive
-        .append_postgres(&postgres, &HubDatabase, cancel)
-        .await
-        .map_err(|error| error.to_string())?;
 
-    let mut items: Vec<_> = [DUMP_NAME, METADATA_NAME, SUMS_NAME]
-        .into_iter()
-        .map(|name| format!("gobby/postgres/{name}"))
-        .collect();
+    let mut items = Vec::new();
+    if postgres_configured {
+        let postgres = PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect());
+        println!("  Creating PostgreSQL logical backup...");
+        archive
+            .append_postgres(&postgres, &HubDatabase, cancel)
+            .await
+            .map_err(|error| error.to_string())?;
+        items.extend(
+            [DUMP_NAME, METADATA_NAME, SUMS_NAME].map(|name| format!("gobby/postgres/{name}")),
+        );
+    }
     for item in FILES
         .into_iter()
         .chain(pack_directories(options.no_transcripts))
@@ -144,6 +159,13 @@ async fn pack(
         items.push("gobby/files".into());
     }
     check_pack_cancel(cancel)?;
+    if archive
+        .append_project()
+        .map_err(|error| error.to_string())?
+    {
+        items.push("project-gobby".into());
+    }
+    check_pack_cancel(cancel)?;
     if !options.no_docker {
         println!(
             "  Skipped Docker volume export. Use the Python command to include Docker volumes."
@@ -155,7 +177,7 @@ async fn pack(
         "hostname": std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_owned()),
         "items": items,
         "docker_volumes": [],
-        "postgres_backup": true,
+        "postgres_backup": postgres_configured,
     });
     archive
         .append_manifest(manifest.to_string().as_bytes())
@@ -176,6 +198,28 @@ fn check_pack_cancel(cancel: &CancelSignal) -> Result<(), String> {
         return Err("Pack was interrupted before the archive was published".into());
     }
     Ok(())
+}
+
+fn pack_has_postgres(home: &Path) -> Result<bool, String> {
+    postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
+        .map(|url| url.is_some())
+        .map_err(|error| error.to_string())
+}
+
+fn check_pack_output(output: &Path) -> Result<(), String> {
+    let parent = output
+        .parent()
+        .filter(|parent| output.file_name().is_some() && parent.is_dir())
+        .ok_or("The archive output must have an existing parent directory")?;
+    match fs::symlink_metadata(output) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err("The archive output must be a regular file, never a directory or link".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "Could not check the archive output in {}: {error}",
+            parent.display()
+        )),
+    }
 }
 
 async fn unpack(
@@ -336,7 +380,13 @@ fn pack_directories(no_transcripts: bool) -> impl Iterator<Item = &'static str> 
         .filter(move |name| !no_transcripts || *name != "session_transcripts")
 }
 
-fn pack_preview(home: &Path, files_home: &Path, no_transcripts: bool) -> Result<(), String> {
+fn pack_preview(
+    home: &Path,
+    files_home: &Path,
+    project: &Path,
+    no_transcripts: bool,
+    postgres_configured: bool,
+) -> Result<(), String> {
     println!("Pack contents (dry run):\n");
     let mut total = 0_u64;
     let mut skipped = Vec::new();
@@ -351,16 +401,25 @@ fn pack_preview(home: &Path, files_home: &Path, no_transcripts: bool) -> Result<
     }
     for directory in pack_directories(no_transcripts) {
         if exists(&home.join(directory))? {
-            total = total.saturating_add(show_directory(directory, &home.join(directory))?);
+            total = total.saturating_add(show_directory(
+                &format!("gobby/{directory}"),
+                &home.join(directory),
+            )?);
         } else {
             skipped.push(format!("{directory}/"));
         }
     }
     if exists(files_home)? {
-        total = total.saturating_add(show_directory("files", files_home)?);
+        total = total.saturating_add(show_directory("gobby/files", files_home)?);
     }
-    for file in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
-        println!("  gobby/postgres/{file} (created during pack)");
+    if exists(project)? {
+        let resolved = project.canonicalize().map_err(|error| error.to_string())?;
+        total = total.saturating_add(show_directory("project-gobby", &resolved)?);
+    }
+    if postgres_configured {
+        for file in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
+            println!("  gobby/postgres/{file} (created during pack)");
+        }
     }
     if !skipped.is_empty() {
         println!("\nSkipped (not found): {}", skipped.join(", "));
@@ -400,7 +459,7 @@ fn show_directory(name: &str, root: &Path) -> Result<u64, String> {
             }
         }
     }
-    println!("  gobby/{name}/ ({}, {count} files)", human_size(bytes));
+    println!("  {name}/ ({}, {count} files)", human_size(bytes));
     Ok(bytes)
 }
 

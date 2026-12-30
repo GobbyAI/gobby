@@ -16,7 +16,7 @@ use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use gobby_core::durable_file::try_exclusive_file_lock;
 use gobby_core::files_home::FilesHomeError;
 use gobby_core::pid_file::{Role, claim_pid_file};
-use gobby_maintenance::files_archive::maintenance_claim;
+use gobby_maintenance::files_archive::{FilesArchiveError, maintenance_claim};
 use gobby_maintenance::hub_backup::integrity::file_digest;
 use gobby_maintenance::pack::{ArchiveError, Locations, PackArchive, UnpackPlan};
 use gobby_maintenance::postgres_backup::{
@@ -907,7 +907,7 @@ fn archives_are_created_private() -> TestResult {
     let output = host.output();
     let locations = host.locations();
     let claim = maintenance_claim(&host.home)?;
-    for root in [&host.home, &host.files] {
+    for root in [&host.home, &host.files, &host.project_gobby] {
         let recursive_output = root.join("archive.tar.gz");
         assert!(PackArchive::create(&locations, &recursive_output, &claim).is_err());
         assert!(!recursive_output.exists());
@@ -942,6 +942,18 @@ fn archives_are_created_private() -> TestResult {
     assert!(error.to_string().contains("linked"));
     drop(staged);
     assert!(!stage.exists());
+    assert_eq!(fs::read(&output)?, b"old output");
+
+    let mut staged = PackArchive::create(&locations, &output, &claim)?;
+    staged.append_home(Path::new("config"))?;
+    let cancel = CancelSignal::new();
+    cancel.cancel();
+    assert!(matches!(
+        staged.publish_with_cancel(&cancel),
+        Err(ArchiveError::FilesArchive(FilesArchiveError::Io(
+            std::io::ErrorKind::Interrupted
+        )))
+    ));
     assert_eq!(fs::read(&output)?, b"old output");
 
     let mut staged = PackArchive::create(&locations, &output, &claim)?;

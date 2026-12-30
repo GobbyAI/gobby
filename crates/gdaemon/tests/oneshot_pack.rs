@@ -166,9 +166,7 @@ fn archive_goldens_replay() -> anyhow::Result<()> {
             };
             corpus_archive(&cwd, variant)?;
         } else {
-            let bootstrap = home.join("bootstrap.yaml");
-            fs::write(&bootstrap, format!("database_url: {FIXTURE_DATABASE}\n"))?;
-            fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o600))?;
+            write_pack_fixture_bootstrap(&home, Some(FIXTURE_DATABASE))?;
             fs::write(
                 home.join("machine_id"),
                 b"00000000-0000-4000-8000-000000000001",
@@ -177,7 +175,6 @@ fn archive_goldens_replay() -> anyhow::Result<()> {
                 home.join(".secret_kek"),
                 b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             )?;
-            fs::create_dir(home.join("files"))?;
         }
         let arguments = golden
             .invocation
