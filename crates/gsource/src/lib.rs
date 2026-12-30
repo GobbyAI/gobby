@@ -19,7 +19,7 @@ pub mod merge;
 pub use http::branches::list_branches;
 pub use http::commits::list_branch_commits;
 pub use http::diff::get_diff;
-pub use http::status::get_local_status;
+pub use http::status::{BranchStatus, get_local_status, parse_branch_status};
 pub use http::status_route::{
     RemoteGitStatus, StatusDispatcher, StatusPort, StatusScope, StatusTarget, WorkspaceCounts,
 };

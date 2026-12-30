@@ -53,7 +53,12 @@ impl Fixture {
     fn git(&self, args: &[&str]) -> Result<()> {
         let output = clean_git()
             .current_dir(&self.checkout)
-            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"])
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
             .args(args)
             .output()?;
         ensure!(output.status.success(), "fixture git failed");
@@ -124,7 +129,12 @@ fn track_parser_matches_golden() -> Result<()> {
     for case in cases {
         let refs = format!("*\tmain\tupstream\t{}", case.track);
         let status = gobby_source::parse_branch_status(&refs);
-        assert_eq!((status.ahead, status.behind), (Some(case.ahead), Some(case.behind)), "{}", case.track);
+        assert_eq!(
+            (status.ahead, status.behind),
+            (Some(case.ahead), Some(case.behind)),
+            "{}",
+            case.track
+        );
     }
     Ok(())
 }

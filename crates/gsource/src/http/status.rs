@@ -80,14 +80,15 @@ async fn status_with_git(
 }
 
 #[derive(Default)]
-struct BranchStatus<'a> {
-    current: Option<&'a str>,
-    branch_count: usize,
-    ahead: Option<i64>,
-    behind: Option<i64>,
+pub struct BranchStatus<'a> {
+    pub current: Option<&'a str>,
+    pub branch_count: usize,
+    pub ahead: Option<i64>,
+    pub behind: Option<i64>,
 }
 
-fn parse_branch_status(stdout: &str) -> BranchStatus<'_> {
+/// Parse the branch status fields shared by local and node checkout reads.
+pub fn parse_branch_status(stdout: &str) -> BranchStatus<'_> {
     let mut status = BranchStatus::default();
     // Match Python's splitlines, which treats Unicode line separators as boundaries too.
     let lines = stdout.split([
