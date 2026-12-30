@@ -1588,6 +1588,62 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.outbound_attachment_limits.default",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.discord",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.email",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.slack",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.sms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.teams",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.outbound_attachment_limits.telegram",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.retention_batch_limit",
       "public": "plain",
       "removed": false
