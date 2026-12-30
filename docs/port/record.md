@@ -12279,3 +12279,10 @@ Follow-up: #27597.
 - A CLI on a different terminal than its pane's shell, such as one nested in another terminal program, stays refused as in Python. It gets no binding and no typed delivery, and its start still releases an earlier one.
 - This does not cover the binding that session gobby#23464 lost. That session ran in the nested layout.
 - Source only. It takes effect with the native session start.
+
+### #27610 Project settings at a Stop
+
+- A Stop reads the project settings of the session's own folder: the main checkout, or a worktree or clone registered for the same project and machine, in any status.
+- **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
+- **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
+- The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
