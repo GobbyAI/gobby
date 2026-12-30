@@ -87,6 +87,11 @@ fn shared_actions_require_fresh_bound_thread_state() {
         interrupt, active_read,
         "interrupt sees exact active turn and both waiting flags"
     );
+    assert!(permits_action(
+        &active,
+        &interrupt,
+        CodexThreadAction::Interrupt
+    ));
     assert!(!permits_action(
         &active,
         &interrupt,
