@@ -2038,29 +2038,32 @@ fn workerless_hub_managed_agent() -> Result<()> {
     assert_workerless_replay(true, ReplayScope::Matrix(Some("agent_run:caller")))
 }
 
-fn replay_hub_api_key_group(group: &str) -> Result<()> {
-    let failures = replay_workerless_groups(true, Some("api_key:minted"), Some(group))?;
-    assert_workerless_receipts(&failures)
+fn replay_hub_api_key_group(group: &str) -> Result<Vec<Value>> {
+    replay_workerless_groups(true, Some("api_key:minted"), Some(group))
 }
 
 #[test]
 fn workerless_hub_api_key_mcp() -> Result<()> {
-    replay_hub_api_key_group("memory/mcp")
+    let failures = replay_hub_api_key_group("memory/mcp")?;
+    assert_workerless_receipts(&failures)
 }
 
 #[test]
 fn workerless_hub_api_key_mcp_global() -> Result<()> {
-    replay_hub_api_key_group("memory/mcp_global")
+    let failures = replay_hub_api_key_group("memory/mcp_global")?;
+    assert_workerless_receipts(&failures)
 }
 
 #[test]
 fn workerless_hub_api_key_mcp_reindex() -> Result<()> {
-    replay_hub_api_key_group("memory/mcp_reindex")
+    let failures = replay_hub_api_key_group("memory/mcp_reindex")?;
+    assert_workerless_receipts(&failures)
 }
 
 #[test]
 fn workerless_hub_api_key_mcp_stats() -> Result<()> {
-    replay_hub_api_key_group("memory/mcp_stats")
+    let failures = replay_hub_api_key_group("memory/mcp_stats")?;
+    assert_workerless_receipts(&failures)
 }
 
 #[test]
