@@ -650,17 +650,23 @@ fn a_retry_ends_only_the_attempt_the_intent_was_stored_for() {
         "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
         terminal_for(RUN)
     );
-    let restarted =
-        format!("UPDATE agent_runs SET started_at = to_timestamp(99) WHERE id = '{RUN}'");
+    let start_at = |seconds: u32| {
+        format!("UPDATE agent_runs SET started_at = to_timestamp({seconds}) WHERE id = '{RUN}'")
+    };
+    // A run whose start was not recorded yet is still on the same attempt once it is.
     let cases = [
-        ("same attempt", None),
-        ("terminal respawned", Some(respawned)),
-        ("run restarted", Some(restarted)),
+        ("same attempt", true, None, false),
+        ("run started", false, Some(start_at(98)), false),
+        ("terminal respawned", true, Some(respawned), true),
+        ("run restarted", true, Some(start_at(99)), true),
     ]
-    .map(|(case, replacement)| {
+    .map(|(case, started, change, replaced)| {
         let fixture = Fixture::new();
         fixture.seed_run(RUN, "running", None);
         fixture.seed_terminal(RUN, "live");
+        if started {
+            fixture.change_binding(&start_at(98));
+        }
         let stuck = Arc::new(FakeTerminal {
             stop: StopReply::Fails,
             ..FakeTerminal::live()
@@ -668,7 +674,7 @@ fn a_retry_ends_only_the_attempt_the_intent_was_stored_for() {
         let binding = Binding::new(&fixture, [on(&stuck)]);
         let cut_short = runtime().block_on(binding.fail(RUN));
         drop(binding);
-        if let Some(statement) = &replacement {
+        if let Some(statement) = &change {
             fixture.change_binding(statement);
         }
         let selected = candidates(&fixture, 10);
@@ -679,7 +685,6 @@ fn a_retry_ends_only_the_attempt_the_intent_was_stored_for() {
         assert_eq!(cut_short, UNAVAILABLE, "{case}");
         assert_eq!(selected.len(), 1, "{case}");
         assert_eq!(selected[0].action, Some(TerminalAction::Fail), "{case}");
-        let replaced = replacement.is_some();
         (case, replaced, outcome, terminal.calls(), deliveries, run)
     });
     for (case, replaced, outcome, calls, deliveries, run) in cases {
