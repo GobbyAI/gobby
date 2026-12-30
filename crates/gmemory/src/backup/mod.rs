@@ -32,7 +32,7 @@ pub(crate) enum Error {
     Encoding,
     #[error("invalid memory backup record on line {line}: {reason}")]
     Invalid { line: usize, reason: &'static str },
-    #[error("memory backup file {} holds another project's memories", .0.display())]
+    #[error("memory backup file {} may hold another project's memories", .0.display())]
     OtherProject(PathBuf),
     #[error("memory backup worker failed")]
     Worker(#[from] tokio::task::JoinError),

@@ -758,7 +758,8 @@ with export_file_lock(Path(sys.argv[1])):
     let backup = BackupFile::new();
     let path = backup.path();
     let lock_path = path.with_file_name(".memories.jsonl.lock");
-    fs::write(&path, b"previous snapshot\n").unwrap();
+    let previous = format!("{}\n", incoming(MEMORY, "Previous snapshot"));
+    fs::write(&path, &previous).unwrap();
     fs::write(&lock_path, b"").unwrap();
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o400)).unwrap();
     let write_open = fs::OpenOptions::new().write(true).open(&lock_path);
@@ -798,7 +799,7 @@ with export_file_lock(Path(sys.argv[1])):
 
     let mut export = Box::pin(family.backup_file_fixture(&path, Some(PROJECT), ready(())));
     let early = tokio::time::timeout(Duration::from_secs(1), &mut export).await;
-    assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), previous);
     drop(holder.0.stdin.take());
     let status = holder.0.wait().unwrap();
     assert!(status.success());
@@ -822,6 +823,7 @@ with export_file_lock(Path(sys.argv[1])):
     );
     let row: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(row["id"], MEMORY);
+    assert_ne!(row["content"], "Previous snapshot");
 }
 
 #[tokio::test]
@@ -840,23 +842,32 @@ async fn a_configured_absolute_backup_path_cannot_replace_another_projects_expor
         assert_eq!(exported, Some(json!({"success": true, "backed_up": 1})));
     }
     let preserved = fs::read_to_string(&path).unwrap();
-    let record: Value = serde_json::from_str(&preserved).unwrap();
+    let mut record: Value = serde_json::from_str(&preserved).unwrap();
     assert_eq!(record["project_id"], PROJECT);
+    record.as_object_mut().unwrap().remove("project_id");
 
     let other = ToolContext {
         project_id: Some(OTHER_BACKUP_PROJECT.to_owned()),
         ..caller
     };
-    let refused = family
-        .write_tool_fixture("backup_memories", &other, json!({}))
-        .await
-        .unwrap();
-    assert_eq!(refused["success"], false, "{refused}");
-    assert_eq!(fs::read_to_string(&path).unwrap(), preserved);
-    // The refusal names the file and the setting that gives each project its own.
-    let error = refused["error"].as_str().unwrap();
-    assert!(error.contains(path.to_str().unwrap()), "{error}");
-    assert!(error.contains("memory_backup.backup_path"), "{error}");
+    // A line that cannot be read or names no project may be another project's.
+    for contents in [
+        preserved,
+        "unreadable line\n".to_owned(),
+        format!("{record}\n"),
+    ] {
+        fs::write(&path, &contents).unwrap();
+        let refused = family
+            .write_tool_fixture("backup_memories", &other, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(refused["success"], false, "{refused}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        // The refusal names the file and the setting that gives each project its own.
+        let error = refused["error"].as_str().unwrap();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("memory_backup.backup_path"), "{error}");
+    }
 }
 
 fn incoming(id: &str, content: &str) -> Value {

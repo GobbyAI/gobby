@@ -172,7 +172,8 @@ impl BackupTool {
             (Self::Restore, Ok(count)) => json!({"success": true, "restored": count}),
             (_, Err(backup::Error::Store(StoreError::RestoreScope(reason)))) => failure(reason),
             (_, Err(backup::Error::OtherProject(path))) => failure(&format!(
-                "Memory backup refused: {} holds another project's memories. Unset \
+                "Memory backup refused: {} holds another project's memories or lines whose \
+                 project cannot be read. Move the file away, or unset \
                  memory_backup.backup_path to give each project its own backup file.",
                 path.display()
             )),

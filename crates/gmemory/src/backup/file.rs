@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use super::{Error, Result, format};
 
-/// Replace the file at `path`. The export of one `project` never replaces another project's
-/// memories; an export of every project replaces any file.
+/// Replace the file at `path`. The export of one `project` never replaces a file that may hold
+/// another project's memories; an export of every project replaces any file.
 pub(super) fn export(path: &Path, records: &[Value], project: Option<&str>) -> Result<()> {
     let bytes = format::encode(records)?;
     let _lock = exclusive_export_file_lock(path)?;
@@ -14,7 +14,7 @@ pub(super) fn export(path: &Path, records: &[Value], project: Option<&str>) -> R
         return Ok(());
     }
     if let Some(project) = project
-        && holds_another_project(path, project)?
+        && may_hold_another_project(path, project)?
     {
         return Err(Error::OtherProject(path.to_owned()));
     }
@@ -22,9 +22,9 @@ pub(super) fn export(path: &Path, records: &[Value], project: Option<&str>) -> R
     Ok(())
 }
 
-/// Whether any record in the file names another owner. A line without a readable owner
-/// belongs to no project.
-fn holds_another_project(path: &Path, project: &str) -> Result<bool> {
+/// Whether any line in the file is not readable as a record of `project`. Blank lines do not
+/// count.
+fn may_hold_another_project(path: &Path, project: &str) -> Result<bool> {
     let contents = match fs::read(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
@@ -32,10 +32,9 @@ fn holds_another_project(path: &Path, project: &str) -> Result<bool> {
     };
     Ok(contents
         .split(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .any(|record| {
-            record["project_id"]
-                .as_str()
-                .is_some_and(|owner| owner != project)
+        .filter(|line| !line.trim_ascii().is_empty())
+        .any(|line| {
+            !serde_json::from_slice::<Value>(line)
+                .is_ok_and(|record| record["project_id"] == project)
         }))
 }
