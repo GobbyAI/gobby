@@ -44,24 +44,27 @@ fn check_artifact(path: &Path, generated: &str) -> Result<()> {
 }
 
 #[test]
-fn checkout_marker_limit_rejects_values_above_the_registry_ceiling() -> Result<()> {
-    use gobby_core::admission::{
-        CHECKOUT_MARKER_LIMIT_KEY, NodeAdmissionReply, checkout_marker_limit,
-    };
-    use serde_json::json;
-
+fn checkout_marker_registry_keeps_the_default_and_ceiling() -> Result<()> {
     let registry = Registry::load()?;
     let marker = registry
         .root
         .at("entries")
         .array()
         .iter()
-        .find(|entry| key(entry) == CHECKOUT_MARKER_LIMIT_KEY)
+        .find(|entry| key(entry) == "node_checkouts.marker_max_bytes")
         .context("checkout marker registry key")?;
-    let maximum = 8 * 1024 * 1024;
-    assert_eq!(marker.at("schema").at("le").index(), maximum);
+    assert_eq!(marker.at("schema").at("le").index(), 8 * 1024 * 1024);
     assert_eq!(marker.at("default").index(), 1024 * 1024);
+    Ok(())
+}
 
+#[cfg(feature = "route-family")]
+#[test]
+fn checkout_marker_limit_rejects_values_above_the_registry_ceiling() -> Result<()> {
+    use gobby_core::admission::{NodeAdmissionReply, checkout_marker_limit};
+    use serde_json::json;
+
+    let maximum = 8 * 1024 * 1024;
     let mut admitted = json!({
         "admitted": true,
         "class": "A",
