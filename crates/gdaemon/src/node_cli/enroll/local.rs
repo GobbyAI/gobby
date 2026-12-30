@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 use super::MintedKey;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) struct LocalEnrollment {
     bootstrap: PathBuf,
     pem: PathBuf,

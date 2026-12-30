@@ -63,6 +63,8 @@ fn enroll_refuses_insecure_transport() {
 
 #[test]
 fn enroll_refuses_rehome_and_local_bootstrap() {
+    use std::os::unix::fs::PermissionsExt;
+
     let sandbox = NodeSandbox::new();
     let bootstrap = sandbox.home().join("bootstrap.yaml");
     for (original, expected) in [
@@ -73,6 +75,7 @@ fn enroll_refuses_rehome_and_local_bootstrap() {
         ),
     ] {
         std::fs::write(&bootstrap, original).unwrap();
+        std::fs::set_permissions(&bootstrap, std::fs::Permissions::from_mode(0o600)).unwrap();
         let output = sandbox
             .daemon()
             .args([
@@ -90,6 +93,62 @@ fn enroll_refuses_rehome_and_local_bootstrap() {
         assert!(error.contains(expected), "{error}");
         assert_eq!(std::fs::read_to_string(&bootstrap).unwrap(), original);
         assert!(!sandbox.home().join("tls/hub.pem").exists());
+        sandbox.assert_no_toolchain();
+    }
+}
+
+#[test]
+fn enroll_refuses_unsafe_local_inputs_before_networking() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for (relative, setup, expected) in [
+        ("", "writable directory", "home"),
+        ("tls", "writable directory", "tls"),
+        ("tls", "linked directory", "tls"),
+        ("bootstrap.yaml", "linked file", "bootstrap.yaml"),
+        ("bootstrap.yaml", "readable file", "bootstrap.yaml"),
+        ("machine_id", "linked file", "machine_id"),
+    ] {
+        let sandbox = NodeSandbox::new();
+        let target = tempfile::tempdir().unwrap();
+        let home = sandbox.home();
+        let path = home.join(relative);
+        match setup {
+            "writable directory" => {
+                fs::create_dir_all(&path).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o775)).unwrap();
+            }
+            "linked directory" => symlink(target.path(), &path).unwrap(),
+            "linked file" => {
+                let file = target.path().join("input");
+                fs::write(&file, "fixture\n").unwrap();
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+                symlink(file, &path).unwrap();
+            }
+            "readable file" => {
+                fs::write(&path, "{}\n").unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let output = sandbox
+            .daemon()
+            .args([
+                "node",
+                "enroll",
+                "--hub",
+                "https://example.invalid",
+                "--email",
+                "node@example.test",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{setup}: {relative}");
+        assert!(stderr.contains(expected), "{setup}: {stderr}");
+        assert!(!stderr.contains("--fingerprint"), "{setup}: {stderr}");
+        assert!(output.stdout.is_empty(), "{setup}: {relative}");
         sandbox.assert_no_toolchain();
     }
 }
@@ -204,7 +263,7 @@ async fn enroll_creates_node_bootstrap_without_python() {
         .unwrap();
     sandbox.assert_no_toolchain();
 
-    let home = sandbox.home();
+    let home = std::fs::canonicalize(sandbox.home()).unwrap();
     let bootstrap = home.join("bootstrap.yaml");
     let bootstrap_text = std::fs::read_to_string(&bootstrap).unwrap();
     let parsed = parse_hub_database_bootstrap(&bootstrap_text)
@@ -219,14 +278,37 @@ async fn enroll_creates_node_bootstrap_without_python() {
             .is_some_and(|value| value == expected_key.as_str())
     );
     assert!(bootstrap_text.contains(&key_id.to_string()));
-    let pin = home.join("tls/hub.pem");
+    let pin = home.join(format!("tls/hub-{key_id}.pem"));
+    assert_eq!(
+        parsed.hub_cert.as_deref().map(std::path::Path::new),
+        Some(pin.as_path())
+    );
     assert_eq!(
         gobby_daemon::front_door::tls::fingerprint(&std::fs::read(&pin).unwrap()).unwrap(),
         fingerprint
     );
     let machine = home.join("machine_id");
     assert!(Uuid::parse_str(std::fs::read_to_string(&machine).unwrap().trim()).is_ok());
-    for path in [bootstrap, pin, machine] {
+    for path in [&bootstrap, &pin, &machine] {
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
     }
+
+    // The legacy writer publishes its own pin and changes the bootstrap field.
+    let native_pin = std::fs::read(&pin).unwrap();
+    let legacy_pin = home.join("tls/hub.pem");
+    std::fs::write(&legacy_pin, &pem).unwrap();
+    std::fs::set_permissions(&legacy_pin, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let legacy_bootstrap =
+        bootstrap_text.replace(pin.to_str().unwrap(), legacy_pin.to_str().unwrap());
+    std::fs::write(&bootstrap, &legacy_bootstrap).unwrap();
+    assert_eq!(std::fs::read(&pin).unwrap(), native_pin);
+    std::fs::remove_file(&pin).unwrap();
+    let legacy = parse_hub_database_bootstrap(&std::fs::read_to_string(&bootstrap).unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        gobby_daemon::state::NodeServices::prepare(&legacy, &bootstrap, &home)
+            .unwrap()
+            .is_some()
+    );
 }
