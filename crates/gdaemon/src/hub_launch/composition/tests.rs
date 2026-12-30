@@ -615,7 +615,7 @@ async fn a_selected_native_host_leaves_other_machines_to_their_node() {
         );
 
         assert_eq!(command, Some(CommandFrame::Spawn(Box::new(frame.clone()))));
-        assert_eq!(receipt.outcome, LaunchOutcome::NodeAccepted);
+        assert_eq!(receipt.outcome, LaunchOutcome::NodeAccepted(None));
         assert!(host.launched.lock().unwrap().is_empty());
         assert!(worker.worker.frames().is_empty());
     }
