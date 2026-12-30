@@ -12008,7 +12008,7 @@ The native refusals for a task claimed by another session and for a spawn alread
 
 - **Failed start:** when the first prompt fails after the workspace pane was bound to the run's terminal, the pane is removed with the exited terminal, as in Python. A pane bound to another terminal stays.
 - **Activation condition of #26041:** native removes such a pane without publishing the change to open workspace clients. Python publishes it. Before native spawn goes live, the removal must be published after the commit at all three places: the failed relaunch (`agent_spawn/relaunch.rs`), the stopped or failed start (`agent_spawn/retirement.rs`) and the settled launch (`agent_spawn/settle.rs`).
-- **External write roots:** the node refuses a root that contains a protected folder or lies inside one, as `external_write_grants.py` does. Protected are Gobby's own credential and runtime folders, the user's credential folders such as `~/.ssh`, and the credential paths the hub names.
+- **External write roots:** the node refuses a requested root that contains a protected folder or lies inside one, as `external_write_grants.py` does. The native hub names the requested roots in `external_write_roots`; the operator's configured paths meet only the policy compiler. Python's hub does not name them, so its spawns keep the previous check of every path until Python goes. Protected are Gobby's own credential and runtime folders, the user's credential folders such as `~/.ssh`, and the credential paths the hub names.
 
 ### #26001 Native launches run on generation endpoints
 

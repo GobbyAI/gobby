@@ -170,6 +170,7 @@ Payload, in order:
 | `source_root` | string |
 | `build_root` | string, the daemon's configured build-output root (`agent_build.build_root`), absolute and canonical; cargo target folders for every launch live under it |
 | `credential_authority_roots` | string array, default empty: credential authorities the hub resolved outside the child environment, carried into the node's sandbox policy |
+| `external_write_roots` | string array: the roots of the requested write grant, also listed in `sandbox.extra_write_paths`. The node applies the strict grant check to these alone. Python's hub leaves the field out; the node then checks every path in `sandbox.extra_write_paths` by the rule of the policy compiler |
 | `workspace` | `{mode, path, branch_name, base_branch}` |
 | `agent_name`, `api_base`, `api_token`, `codex_oss_provider`, `resume_session_id`, `execution_mode`, `code_index_preflight`, `task_id` | string or null |
 | `extra_env` | object of strings |

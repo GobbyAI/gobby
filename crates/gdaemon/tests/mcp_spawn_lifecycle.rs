@@ -468,6 +468,9 @@ fn external_write_grant_requires_absolute_paths_and_records_the_asserting_root()
             )
             .await?;
         assert_eq!(row.get::<_, Value>(0), *grant);
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        let payload = payload.expect("a launch payload");
+        assert_eq!(payload.external_write_roots, Some(vec![root.to_owned()]));
         Ok(())
     })
 }

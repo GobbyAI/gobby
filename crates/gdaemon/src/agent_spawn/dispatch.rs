@@ -109,15 +109,21 @@ pub(super) fn resolve_sandbox(
         sandbox.allow_git_network = true;
         sandbox.allow_package_registries = true;
     }
-    if let Some(roots) = write_grant.and_then(|grant| grant["canonical_roots"].as_array()) {
-        for entry in roots {
-            let root = entry.as_str()?;
-            if !sandbox.extra_write_paths.iter().any(|path| path == root) {
-                sandbox.extra_write_paths.push(root.to_owned());
-            }
+    for root in grant_roots(write_grant)? {
+        if !sandbox.extra_write_paths.contains(&root) {
+            sandbox.extra_write_paths.push(root);
         }
     }
     Some(sandbox)
+}
+
+/// The canonical roots of a write grant, empty without one. `None` is a grant that cannot be read.
+pub(super) fn grant_roots(write_grant: Option<&Value>) -> Option<Vec<String>> {
+    let Some(roots) = write_grant.and_then(|grant| grant["canonical_roots"].as_array()) else {
+        return Some(Vec::new());
+    };
+    let roots = roots.iter().map(|root| root.as_str().map(str::to_owned));
+    roots.collect()
 }
 
 pub(super) fn payload(
@@ -179,6 +185,7 @@ pub(super) fn payload(
         source_root: selected.root.clone(),
         build_root: selected.build_root.clone(),
         credential_authority_roots: Vec::new(),
+        external_write_roots: None,
         workspace,
         agent_name: Some(args.agent.clone()),
         api_base: None,

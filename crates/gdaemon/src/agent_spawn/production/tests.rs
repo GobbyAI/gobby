@@ -109,6 +109,7 @@ async fn exercise_spawn_base(url: &str) -> Result<()> {
         source_root: cwd.to_owned(),
         build_root: String::new(),
         credential_authority_roots: Vec::new(),
+        external_write_roots: None,
         workspace: SpawnWorkspace {
             mode: SpawnMode::Worktree,
             path: None,

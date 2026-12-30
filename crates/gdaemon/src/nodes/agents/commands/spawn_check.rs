@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use gobby_runtime::probe::codex::KEY_VARIABLE as CODEX_ENDPOINT_API_KEY_ENV;
 
 use super::super::sandbox::{
-    external_roots::validate_external_write_roots, operator_bootstrap_path,
+    external_roots::{validate_external_write_roots, validate_unmarked_write_paths},
+    operator_bootstrap_path,
     runtime::require_managed_srt,
 };
 use super::{LaunchContext, NodeAgents, SpawnPayload, model_lookup};
@@ -57,16 +58,17 @@ pub(super) fn check(
     };
     let hub = payload.credential_authority_roots.iter();
     let hub: Vec<PathBuf> = hub.map(PathBuf::from).collect();
-    if let Err(message) = validate_external_write_roots(
-        &payload.sandbox.extra_write_paths,
-        &agents.home,
-        &context.home,
-        &context.ambient,
-        &hub,
-        operator_bootstrap.as_deref(),
-    ) {
-        return Err(("invalid_write_grant", message));
-    }
+    // The operator's own paths wait for the policy compiler, which also takes a missing one.
+    let (gobby, home, env) = (&agents.home, &context.home, &context.ambient);
+    let operator = operator_bootstrap.as_deref();
+    let checked = match &payload.external_write_roots {
+        Some(roots) => validate_external_write_roots(roots, gobby, home, env, &hub, operator),
+        None => {
+            let paths = &payload.sandbox.extra_write_paths;
+            validate_unmarked_write_paths(paths, gobby, home, env, &hub, operator)
+        }
+    };
+    checked.map_err(|message| ("invalid_write_grant", message))?;
     if context.installation.root.as_os_str().is_empty() {
         let message = "SRT install is not verified; managed spawns are refused";
         return Err(("command_failed", message.into()));

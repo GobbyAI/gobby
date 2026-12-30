@@ -360,6 +360,10 @@ pub struct SpawnPayload {
     /// Credential authorities resolved by the hub outside the child environment.
     #[serde(default)]
     pub credential_authority_roots: Vec<String>,
+    /// The roots of the requested write grant. `sandbox.extra_write_paths` holds them too, beside
+    /// the operator's own paths. Python's hub leaves this out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_write_roots: Option<Vec<String>>,
     pub workspace: SpawnWorkspace,
     #[serde(deserialize_with = "Option::deserialize")]
     pub agent_name: Option<String>,

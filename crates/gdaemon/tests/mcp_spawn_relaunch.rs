@@ -918,6 +918,26 @@ fn a_granted_root_removed_before_the_successor_is_refused() -> Result<()> {
     refuses_a_changed_grant(|root| std::fs::remove_dir(root))
 }
 
+#[test]
+fn a_relaunch_names_the_granted_roots_again() -> Result<()> {
+    relaunch_fixture(async |pool, registry, _| {
+        let output = tempfile::tempdir()?;
+        let root = output.path().canonicalize()?;
+        let mut args = spawn_arguments();
+        args["write_paths_reason"] = json!("Synthetic fixture output");
+        args["extra_write_paths"] = json!([root]);
+        let original = park(pool, registry, args).await?;
+        let (host, io) = next_host(pool, FakeIo::default())?;
+        started(host.relaunch(original.run).await);
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        let payload = payload.expect("a launch payload");
+        let root = root.to_str().expect("fixture path").to_owned();
+        assert!(payload.sandbox.extra_write_paths.contains(&root));
+        assert_eq!(payload.external_write_roots, Some(vec![root]));
+        Ok(())
+    })
+}
+
 fn refuses_a_changed_grant(change: fn(&std::path::Path) -> std::io::Result<()>) -> Result<()> {
     relaunch_fixture(async |pool, registry, _| {
         let output = tempfile::tempdir()?;

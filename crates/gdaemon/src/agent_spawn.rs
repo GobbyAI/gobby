@@ -606,6 +606,7 @@ impl SpawnHost {
         };
         let mut payload = dispatch::payload(&attempt, &selection, &args, sandbox);
         payload.credential_authority_roots = credential_roots;
+        payload.external_write_roots = dispatch::grant_roots(grant.as_ref());
         if !remote {
             dispatch::use_own_endpoint(&mut payload, &selection.body, own_key);
         }

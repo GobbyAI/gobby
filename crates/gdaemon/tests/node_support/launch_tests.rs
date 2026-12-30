@@ -1024,6 +1024,7 @@ async fn spawn_refuses_a_root_inside_the_hubs_credentials_before_accepting() -> 
     case.payload.run_id = "run-hub-credentials".into();
     case.payload.credential_authority_roots = vec![credentials.display().to_string()];
     case.payload.sandbox.extra_write_paths = vec![child.display().to_string()];
+    case.payload.external_write_roots = Some(vec![child.display().to_string()]);
     let frame = json!({
         "type": "command",
         "v": CONTRACT_VERSION,
@@ -1070,6 +1071,52 @@ async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Resul
     assert!(!persisted.runs.contains_key("run-missing-root"));
     let requests = case.host.requests();
     assert!(requests.iter().all(|request| request["method"] != "spawn"));
+    Ok(())
+}
+
+/// The strict rule for a requested root does not cover what the operator configured.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_configured_path_starts_where_the_same_requested_root_is_refused() -> Result<()> {
+    let mut case = LaunchFixture::build(false).await?;
+    let inside = case.tree.path("gobby_home").join("gcode-runtime/nested");
+    fs::create_dir_all(&inside)?;
+    let missing = case.tree.path("home").join("absent-root");
+    let configured = [&inside, &missing].map(|path| path.display().to_string());
+    let sandbox = &mut case.payload.sandbox;
+    sandbox.extra_write_paths.extend(configured.clone());
+    case.payload.external_write_roots = Some(Vec::new());
+    case.launch().await?;
+    let requests = case.host.requests();
+    assert!(requests.iter().any(|request| request["method"] == "spawn"));
+
+    let context = Arc::new(case.context);
+    let [inside, missing] = configured;
+    for (requested, refusal) in [
+        (Some(inside), Some("protected root")),
+        (Some(missing), Some("cannot resolve")),
+        (None, None),
+    ] {
+        let run = uuid::Uuid::new_v4().to_string();
+        let mut payload = case.payload.clone();
+        payload.run_id = run.clone();
+        payload.terminal_id = uuid::Uuid::new_v4().to_string();
+        payload.external_write_roots = Some(requested.into_iter().collect());
+        let frame = json!({
+            "type": "command",
+            "v": CONTRACT_VERSION,
+            "request_id": run,
+            "command": "agent.spawn",
+            "payload": payload,
+        });
+        let reply = commands::dispatch(case.agents.clone(), context.clone(), frame).await;
+        assert_eq!(reply["ok"], refusal.is_none(), "{reply}");
+        if let Some(refusal) = refusal {
+            assert_eq!(reply["error"]["code"], "invalid_write_grant", "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(refusal), "{reply}");
+        }
+    }
     Ok(())
 }
 
