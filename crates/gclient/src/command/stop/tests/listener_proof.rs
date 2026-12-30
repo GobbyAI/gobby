@@ -122,10 +122,12 @@ async fn a_foreign_or_shared_listener_is_never_polled() -> anyhow::Result<()> {
                 (child.id().context("fixture holder ended")?, None, child)
             };
 
+            refusing_gdaemon(&context)?;
             let output = stop(flag, &context).await;
             assert_no_request(&listener, &case).await;
             let expected = format!("Refusing to stop the daemon: {}", not_exclusive(port, pid));
             assert_refused(&output, &expected, &case);
+            assert_no_signal(home.path(), &case);
         }
     }
     Ok(())
@@ -254,22 +256,77 @@ async fn an_outside_address_is_never_dialled() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `gdaemon` that records its arguments and refuses. A confirmed signal would end in the
+/// user's own service manager.
+fn refusing_gdaemon(context: &OperatorContext) -> anyhow::Result<()> {
+    fs::create_dir(&context.bin_dir)?;
+    let gdaemon = context.bin_dir.join("gdaemon");
+    fs::write(
+        &gdaemon,
+        br#"#!/bin/sh
+printf '%s\n' "$@" >> "$GOBBY_HOME/arguments"
+printf '%s\n' '{"status":"refused","reason":"fixture"}'
+"#,
+    )?;
+    fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn assert_no_signal(home: &Path, case: &str) {
+    assert!(
+        !home.join("arguments").exists(),
+        "{case}: gdaemon was asked for a signal"
+    );
+}
+
+/// Stops a recorded daemon whose configured port has no listener.
+async fn stop_without_listener(
+    home: &Path,
+    flag: &str,
+) -> anyhow::Result<(OperatorOutput, CheckedDaemonIdentity)> {
+    let (_claim, identity) = holder(home)?;
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    bootstrap(
+        home,
+        Ipv4Addr::LOCALHOST.into(),
+        closed.local_addr()?.port(),
+    )?;
+    drop(closed);
+    let (configured, context) = outside(home).await?;
+    refusing_gdaemon(&context)?;
+    let output = stop(flag, &context).await;
+    assert_no_request(&configured, flag).await;
+    Ok((output, identity))
+}
+
 #[tokio::test]
 async fn a_daemon_without_a_listener_gets_no_request() -> anyhow::Result<()> {
-    for flag in ["", "--force"] {
+    for flag in ["", "--wait", "--force --terminals"] {
         let home = tempfile::tempdir()?;
-        let (_claim, _) = holder(home.path())?;
-        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        bootstrap(
-            home.path(),
-            Ipv4Addr::LOCALHOST.into(),
-            closed.local_addr()?.port(),
-        )?;
-        drop(closed);
-        let (configured, context) = outside(home.path()).await?;
-        let output = stop(flag, &context).await;
-        assert_no_request(&configured, flag).await;
+        let (output, _) = stop_without_listener(home.path(), flag).await?;
         assert_refused(&output, "Refusing to stop", flag);
+        assert_no_signal(home.path(), flag);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_forced_stop_without_a_listener_asks_for_the_signal() -> anyhow::Result<()> {
+    let flag = "--force";
+    let home = tempfile::tempdir()?;
+    let (output, identity) = stop_without_listener(home.path(), flag).await?;
+    assert_refused(&output, "was not signalled (fixture)", flag);
+    let unknown = "proceeding without knowing whether a cron run is active";
+    assert!(output.stdout.contains(unknown), "{}", output.stdout);
+
+    let arguments = fs::read_to_string(home.path().join("arguments"))?;
+    let arguments: Vec<&str> = arguments.lines().collect();
+    assert_eq!(arguments.len(), 4, "{arguments:?}");
+    assert_eq!(arguments[..2], ["stop-signal", "--identity"]);
+    assert_eq!(
+        serde_json::from_str::<CheckedDaemonIdentity>(arguments[2])?,
+        identity
+    );
+    assert_eq!(arguments[3], flag);
     Ok(())
 }

@@ -19,6 +19,9 @@ use super::*;
 use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuard, HeldLease, PortUnavailable};
 use crate::front_door::peer_identity::AcceptedTuple;
 
+#[path = "tests/no_listener.rs"]
+mod no_listener;
+
 const KEY: &str = "stop-signal-fixture-key";
 const MACHINE: &str = "6f1c1f0e-4c4b-4f53-9d55-0a4f0f6b2c11";
 const OTHER: u32 = u32::MAX - 1;
