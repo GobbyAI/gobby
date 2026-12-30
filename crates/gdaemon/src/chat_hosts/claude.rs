@@ -198,6 +198,26 @@ impl ClaudeChatPort {
     fn environment(&self, endpoint: Option<&EndpointLaunch>) -> BTreeMap<String, String> {
         let provider = if endpoint.is_some() { "" } else { "claude" };
         let mut env = allowed_ambient(provider, &self.ambient);
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CLAUDE_CODE_CLIENT_CERT",
+            "CLAUDE_CODE_CLIENT_KEY",
+            "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+        ] {
+            if let Some(value) = self.ambient.get(name).filter(|value| !value.is_empty()) {
+                env.insert(name.into(), value.clone());
+            }
+        }
         // A relative entry would be looked up in the chat's folder.
         let path = env.remove("PATH").unwrap_or_default();
         let path: Vec<&str> = path
