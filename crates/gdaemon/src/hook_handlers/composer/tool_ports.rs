@@ -31,9 +31,11 @@ use crate::{
             GitOperationError, GitOperationOwnership, GitOperationScope,
         },
     },
-    hook_edit_owners::{EditReservationError, HookEditOwner, HookEditScope, is_named_edit},
+    hook_edit_owners::{
+        ClaimSpent, EditReservationError, HookEditOwner, HookEditScope, is_named_edit,
+    },
     hook_handlers::{
-        after_tool::AfterToolPorts,
+        after_tool::{AfterToolPorts, FileMutationOutcome},
         shell_receipts::{ShellReceiptOwner, ShellWriteLedger},
         tool::{
             BeforeToolAdmission, BeforeToolOwnershipError, BeforeToolPorts, BeforeToolSkillError,
@@ -527,12 +529,17 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         event: &HookEvent,
         session: &str,
         canonical: bool,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<FileMutationOutcome, HandlerError> {
         let owner = self.after_owner(session).await?;
-        self.edits
+        match self
+            .edits
             .record_file_mutation(self.edit_scope(owner), &self.correlated(event), canonical)
             .await
-            .map_err(|error| self.failed(error))
+        {
+            Ok(()) => Ok(FileMutationOutcome::Completed),
+            Err(error) if error.is::<ClaimSpent>() => Ok(FileMutationOutcome::ClaimUnsettled),
+            Err(error) => Err(self.failed(error)),
+        }
     }
 
     async fn adopt_shell_writes(

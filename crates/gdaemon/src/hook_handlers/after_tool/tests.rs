@@ -14,6 +14,7 @@ struct Recorder {
     calls: Mutex<Vec<String>>,
     job_tree: Option<String>,
     normalize_marks_write: bool,
+    edit_claim_unsettled: bool,
     fail: Option<&'static str>,
 }
 
@@ -115,11 +116,16 @@ impl AfterToolPorts for Recorder {
         _event: &HookEvent,
         _session_id: &str,
         is_canonical_edit: bool,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<FileMutationOutcome, HandlerError> {
         self.step(
             "file_mutation",
             format!("file_mutation canonical={is_canonical_edit}"),
-        )
+        )?;
+        if self.edit_claim_unsettled {
+            Ok(FileMutationOutcome::ClaimUnsettled)
+        } else {
+            Ok(FileMutationOutcome::Completed)
+        }
     }
 
     async fn adopt_shell_writes(
@@ -276,6 +282,30 @@ async fn structured_edit_attributes_then_releases_edit_calls() {
             "bindings fixture-platform-session",
         ],
     );
+}
+
+#[tokio::test]
+async fn an_unsettled_edit_claim_is_visible_after_call_cleanup() {
+    let ports = Recorder {
+        edit_claim_unsettled: true,
+        ..Recorder::default()
+    };
+    let response = after_tool(&mut after_tool_event("Edit", json!({})), &ports)
+        .await
+        .expect("deliver the attribution refusal");
+
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.context_parts.len(), 1);
+    assert_eq!(response.context_parts[0].0, "edit-attribution");
+    assert!(
+        response.context_parts[0]
+            .1
+            .contains("could not safely record")
+    );
+    assert!(ports.calls().ends_with(&[
+        "release".to_owned(),
+        "bindings fixture-platform-session".to_owned(),
+    ]));
 }
 
 #[tokio::test]
