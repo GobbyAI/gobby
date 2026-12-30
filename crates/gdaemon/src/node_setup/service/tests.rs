@@ -118,18 +118,19 @@ async fn installs_the_systemd_user_unit_and_only_advises_about_linger() {
 
     use super::control::{BackendProgram, LingerStatus, install_with};
 
-    let home = tempfile::tempdir().unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
     let service = NodeService::render(
         ServiceBackend::Systemd,
-        home.path(),
-        &home.path().join(".gobby"),
+        home.as_path(),
+        &home.as_path().join(".gobby"),
         OsStr::new("/usr/bin"),
         None,
     )
     .unwrap();
-    let commands = home.path().join("commands");
-    let systemctl = home.path().join("systemctl");
-    let loginctl = home.path().join("loginctl");
+    let commands = home.as_path().join("commands");
+    let systemctl = home.as_path().join("systemctl");
+    let loginctl = home.as_path().join("loginctl");
     fs::write(
         &systemctl,
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/commands\"\n",
@@ -184,17 +185,18 @@ async fn bootstraps_the_launch_agent_after_an_unloaded_result() {
 
     use super::control::{BackendProgram, LingerStatus, install_with};
 
-    let home = tempfile::tempdir().unwrap();
-    let gobby_home = home.path().join("Gobby & Tools");
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let gobby_home = home.as_path().join("Gobby & Tools");
     let service = NodeService::render(
         ServiceBackend::Launchd,
-        home.path(),
+        home.as_path(),
         &gobby_home,
         OsStr::new("/usr/bin"),
         Some(gobby_home.as_os_str()),
     )
     .unwrap();
-    let launchctl = home.path().join("launchctl");
+    let launchctl = home.as_path().join("launchctl");
     fs::write(
         &launchctl,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"${0%/*}/commands\"\nif [ \"$1\" = bootout ]; then\n  printf 'No such process\\n' >&2\n  exit 3\nfi\n",
@@ -216,10 +218,141 @@ async fn bootstraps_the_launch_agent_after_an_unloaded_result() {
     assert_eq!(result, LingerStatus::NotApplicable);
     assert!(gobby_home.join("logs").is_dir());
     assert_eq!(
-        fs::read_to_string(home.path().join("commands")).unwrap(),
+        fs::read_to_string(home.as_path().join("commands")).unwrap(),
         format!(
             "bootout\ngui/502/com.gobby.node\nbootstrap\ngui/502\n{}\n",
             service.unit_path.display()
         )
     );
+}
+
+#[tokio::test]
+async fn refuses_a_symlinked_unit_parent_before_writing() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    use super::control::{BackendProgram, ServiceInstallError, install_with};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    symlink(outside.path(), home.as_path().join("Library")).unwrap();
+    let service = NodeService::render(
+        ServiceBackend::Launchd,
+        home.as_path(),
+        &home.as_path().join(".gobby"),
+        OsStr::new("/usr/bin"),
+        None,
+    )
+    .unwrap();
+    let error = install_with(
+        &service,
+        BackendProgram::Launchd {
+            launchctl: &home.as_path().join("unused-manager"),
+            domain: "gui/502",
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ServiceInstallError::Write { .. }));
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn failed_manager_command_can_be_retried_with_a_fresh_unit() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use super::control::{BackendProgram, LingerStatus, ServiceInstallError, install_with};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let gobby_home = home.as_path().join(".gobby");
+    let systemctl = home.as_path().join("systemctl");
+    fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
+    let loginctl = home.as_path().join("loginctl");
+    let manager = || BackendProgram::Systemd {
+        systemctl: &systemctl,
+        loginctl: &loginctl,
+        user: "operator",
+        runtime_dir: None,
+    };
+    let render = |install_path: &str| {
+        NodeService::render(
+            ServiceBackend::Systemd,
+            home.as_path(),
+            &gobby_home,
+            OsStr::new(install_path),
+            None,
+        )
+        .unwrap()
+    };
+    let timeout = Duration::from_secs(3);
+
+    let first = render("/first/bin");
+    let error = install_with(&first, manager(), timeout).await.unwrap_err();
+    assert!(matches!(
+        error,
+        ServiceInstallError::Command {
+            operation: "systemctl --user daemon-reload",
+            ..
+        }
+    ));
+    assert_eq!(
+        fs::read_to_string(first.unit_path()).unwrap(),
+        first.contents()
+    );
+
+    fs::write(&systemctl, "#!/bin/sh\nexit 0\n").unwrap();
+    let retry = render("/retry/bin");
+    let result = install_with(&retry, manager(), timeout).await.unwrap();
+    assert_eq!(result, LingerStatus::Unknown);
+    assert_eq!(
+        fs::read_to_string(retry.unit_path()).unwrap(),
+        retry.contents()
+    );
+}
+
+#[tokio::test]
+async fn refuses_a_redirected_launch_agent_log() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::time::Duration;
+
+    use super::control::{BackendProgram, ServiceInstallError, install_with};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let gobby_home = home.join(".gobby");
+    let log_dir = gobby_home.join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+    let other_file = home.join("other-file");
+    fs::write(&other_file, "keep this content").unwrap();
+    symlink(&other_file, log_dir.join("node.log")).unwrap();
+
+    let service = NodeService::render(
+        ServiceBackend::Launchd,
+        &home,
+        &gobby_home,
+        OsStr::new("/usr/bin"),
+        None,
+    )
+    .unwrap();
+    let error = install_with(
+        &service,
+        BackendProgram::Launchd {
+            launchctl: &home.join("unused-manager"),
+            domain: "gui/502",
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ServiceInstallError::Write { .. }));
+    assert!(!service.unit_path().exists());
+    assert_eq!(fs::read_to_string(other_file).unwrap(), "keep this content");
 }
