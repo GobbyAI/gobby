@@ -107,6 +107,11 @@ fn operator_can_write_preserve_and_unset_a_config_secret() {
     assert_eq!(unset.0, written.0 + 1);
     assert!(unset.1.get(SECRET_KEY).is_none());
     assert_eq!(unset.1[PUBLIC_KEY], written.1[PUBLIC_KEY]);
+    let rows = daemon.query(
+        "SELECT count(*) FROM secrets WHERE name = 'embeddings_api_key' AND project_id IS NULL",
+        &[],
+    );
+    assert_eq!(rows[0].get::<_, i64>(0), 0);
     daemon.teardown();
 }
 
@@ -129,6 +134,72 @@ fn operator_config_patch_rejects_a_secret_reference_without_writing() {
     );
     assert!(!body.to_string().contains(REFERENCE));
     assert_eq!(stored_config(&daemon), initial);
+    daemon.teardown();
+}
+
+#[test]
+fn operator_config_patch_preserves_structured_secret_references() {
+    const KEY: &str = "voice.openai_compatible_audio";
+    const PLAINTEXT: &str = "fixture-structured-secret";
+    const SECRET: &str = "fixture_audio_key";
+    const REFERENCE: &str = "$secret:fixture_audio_key";
+    let daemon = config_harness("native");
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let (status, body) = daemon.request(
+        "POST",
+        "/api/config/secrets",
+        operator.clone(),
+        json!({"name": SECRET, "value": PLAINTEXT}),
+    );
+    assert_eq!(status, 200, "{body}");
+    let allowed_agent = daemon.agent_session(SEED_PROJECT_ID);
+    install_rule(
+        &daemon,
+        "fixture-structured-patch-permit",
+        AUTH_EVENT,
+        &allowed_agent,
+        json!([{"type": "set_permission_response", "permission_decision": "allow"}]),
+    );
+    let initial = stored_config(&daemon);
+    let mut items = json!([{
+        "provider": "fixture",
+        "model": "fixture",
+        "url": "https://example.invalid",
+        "api_key": REFERENCE,
+    }]);
+    let (status, body) = patch(
+        &daemon,
+        agent_headers(&allowed_agent),
+        initial.0,
+        KEY,
+        items.clone(),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "secret_key_requires_secrets_route");
+    assert_eq!(stored_config(&daemon), initial);
+
+    let (status, body) = patch(&daemon, operator.clone(), initial.0, KEY, items.clone());
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.to_string().contains(PLAINTEXT));
+    let written = stored_config(&daemon);
+    assert_eq!(written.0, initial.0 + 1);
+    let raw = written.1[KEY]["value"]
+        .as_str()
+        .expect("serialized config value");
+    let stored: Value = serde_json::from_str(raw).expect("structured config JSON");
+    assert_eq!(stored[0]["api_key"], REFERENCE);
+    items[0]["api_key"] = json!("********");
+    let (status, body) = patch(&daemon, operator.clone(), written.0, KEY, items.clone());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(stored_config(&daemon), written);
+
+    items[0]["api_key"] = json!(PLAINTEXT);
+    let (status, body) = patch(&daemon, operator, written.0, KEY, items);
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["error"]["code"], "validation_error");
+    assert_eq!(body["error"]["path"], json!(["values", KEY]));
+    assert!(!body.to_string().contains(PLAINTEXT));
+    assert_eq!(stored_config(&daemon), written);
     daemon.teardown();
 }
 
