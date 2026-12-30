@@ -899,6 +899,39 @@ async fn native_inventory_redacts_external_discovery_errors() -> Result<()> {
 }
 
 #[tokio::test]
+async fn native_inventory_keeps_healthy_servers_after_one_discovery_fails() -> Result<()> {
+    let fixture = Fixture::open_with_external_inventory().await?;
+    let broken = ExternalInventory::serve(None).await?;
+    let live = ExternalInventory::serve(Some("known")).await?;
+    broken
+        .register(&fixture, "synthetic-broken", CALLER_PROJECT)
+        .await?;
+    live.register(&fixture, "synthetic-live", GLOBAL_PROJECT)
+        .await?;
+    let internal_ref = format!("{SERVER}:{TOOL}");
+    seed_inventory_gates(
+        &fixture,
+        &[
+            "synthetic-broken:known",
+            "synthetic-live:known",
+            &internal_ref,
+        ],
+    )
+    .await?;
+
+    let result = evaluate_inventory(&fixture).await?;
+    broken.assert_no_dispatch();
+    live.assert_no_dispatch();
+    assert_eq!((broken.lists(), live.lists()), (1, 1));
+    assert!(!result.to_string().contains(INVENTORY_SENTINEL));
+    assert_eq!(
+        inventory_findings(&result)?,
+        [("UNKNOWN_MCP_TOOL", "synthetic-broken:known")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn evaluation_can_select_native_alongside_a_proxied_workflow_tool() -> Result<()> {
     let fixture = Fixture::open_with_external_inventory().await?;
     let defaults = BackendTable::compiled_default(&fixture.registry);
