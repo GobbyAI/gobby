@@ -255,6 +255,32 @@ fn a_machine_at_its_agent_limit_refuses_before_any_row() -> Result<()> {
 }
 
 #[test]
+fn a_disabled_sandbox_refuses_before_any_row() -> Result<()> {
+    let settings = Map::from_iter([("agent_sandbox.enabled".into(), json!(false))]);
+    let io = FakeIo {
+        sandbox_settings: Some(Arc::new(settings)),
+        ..FakeIo::default()
+    };
+    fixture(io, async |pool, registry, io| {
+        let recording =
+            include_str!("../../../tests/contracts/agents_launch/cases/remote_spawn.json");
+        let expected = recorded(recording, "remote-sandbox-required")?;
+        let before = launch_rows(pool).await?;
+        for machine in [MACHINE, NODE] {
+            let mut args = spawn_arguments();
+            args["machine"] = json!(machine);
+            let answer = call(registry, PARENT, args).await?;
+            for field in ["success", "error_code", "stage"] {
+                assert_eq!(answer[field], expected[field], "{field} on {machine}");
+            }
+        }
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(io.dispatches(), 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn an_ended_seat_resumes_with_the_recorded_answer() -> Result<()> {
     fixture(FakeIo::default(), async |pool, registry, _| {
         end_seat(pool, MACHINE).await?;
