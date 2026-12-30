@@ -31,6 +31,7 @@ fn context(home: &Path, daemon: &MockDaemon) -> OperatorContext {
         gobby_home: home.to_path_buf(),
         bin_dir: home.join("bin"),
         search_path: None,
+        cargo_target_dir: None,
         session: None,
         daemon_url: Some(daemon.url().to_owned()),
     }
