@@ -174,7 +174,6 @@ impl Process {
             settings,
             hooks: Some(Value::Object(hooks)),
             resume: launch.provider_resume_id.clone().map(SessionId),
-            continue_conversation: launch.provider_resume_id.is_some(),
             include_partial_messages: true,
             ..ClaudeLaunchOptions::default()
         };
