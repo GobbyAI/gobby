@@ -32,9 +32,9 @@ const DEPLOYMENT: &str = "restart-fixture";
 const PATIENCE: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(50);
 
-/// Numbers its input lines, so a pane that started again would count from one.
-const COUNTING: &str =
-    "n=0; echo ready; while read -r line; do n=$((n+1)); echo \"$n:$line\"; done";
+/// Numbers its input lines, so a pane that started again would count from one. Ends on `quit`.
+const COUNTING: &str = "n=0; echo ready; while read -r line && [ \"$line\" != quit ]; \
+                        do n=$((n+1)); echo \"$n:$line\"; done";
 
 struct World {
     database: RunDatabase,
@@ -161,7 +161,7 @@ impl World {
             .context("the terminal row")
     }
 
-    async fn reaches(&self, id: Uuid, state: State) -> Result<Terminal> {
+    async fn reaches(&self, name: &str, id: Uuid, state: State) -> Result<Terminal> {
         timeout(PATIENCE, async {
             loop {
                 let row = self.row(id).await?;
@@ -172,7 +172,7 @@ impl World {
             }
         })
         .await
-        .with_context(|| format!("the terminal never became {state:?}"))?
+        .with_context(|| format!("the {name} terminal never became {state:?}"))?
     }
 
     /// Waits until the host shows `text` in the pane.
@@ -355,7 +355,7 @@ async fn restarts(world: &World) -> Result<()> {
         (host.pid, &host.epoch),
         "the new daemon adopts the running host"
     );
-    world.reaches(left.id, State::Exited).await?;
+    world.reaches("left", left.id, State::Exited).await?;
 
     let now = world.row(kept.id).await?;
     assert_eq!(now.state, State::Live);
@@ -367,9 +367,8 @@ async fn restarts(world: &World) -> Result<()> {
     world.shows(&pane, "2:after").await?;
 
     // An end that only the host reports reaches the new daemon.
-    let (mut control, _) = open_control(&world.options().await?).await?;
-    assert!(control.kill_reporting(&pane, 1000).await?);
-    world.reaches(kept.id, State::Exited).await?;
+    second.types(kept.id, "quit").await?;
+    world.reaches("kept", kept.id, State::Exited).await?;
     second.services.stop(false, None).await
 }
 
