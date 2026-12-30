@@ -207,7 +207,7 @@ impl VoiceWsHost for NativeVoiceWsHost {
         request_id: &'a str,
         text: &'a str,
         enable_speech: bool,
-    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+    ) -> BoxFut<'a, Result<bool, WsHandlerError>> {
         Box::pin(async move {
             if matches!(&destination, VoiceDestination::Conversation { .. }) {
                 let admission = recording
@@ -221,7 +221,8 @@ impl VoiceWsHost for NativeVoiceWsHost {
                 return self
                     .chat
                     .submit_voice_transcript(connection, admission, frame)
-                    .await;
+                    .await
+                    .map(|()| true);
             }
             if recording.defers_speech() {
                 return Err(WsHandlerError);
@@ -234,6 +235,7 @@ impl VoiceWsHost for NativeVoiceWsHost {
                 text,
             )
             .await
+            .map(|()| true)
         })
     }
 

@@ -175,14 +175,18 @@ pub trait VoiceWsHost: Send + Sync {
         request_id: &'a str,
         text: &'a str,
         _enable_speech: bool,
-    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        self.submit_transcript(
-            connection,
-            admission.target(),
-            destination,
-            request_id,
-            text,
-        )
+    ) -> BoxFut<'a, Result<bool, WsHandlerError>> {
+        Box::pin(async move {
+            self.submit_transcript(
+                connection,
+                admission.target(),
+                destination,
+                request_id,
+                text,
+            )
+            .await
+            .map(|()| true)
+        })
     }
 
     /// Check for idle Voice resources after an owner event releases speech state.

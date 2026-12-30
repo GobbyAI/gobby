@@ -13,7 +13,7 @@ use gobby_voice::VoiceService;
 use gobby_voice::attached::{AttachedSpeech, ReplySpeech};
 use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerWire};
 use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
-use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWs, VoiceWsHost};
+use gobby_voice::ws::{VoiceAudioTarget, VoiceDestination, VoiceTarget, VoiceWs, VoiceWsHost};
 use serde_json::{Map, Value, json};
 
 #[path = "ws/recorded.rs"]
@@ -55,6 +55,8 @@ impl WsSender for Socket {
 }
 
 struct Host {
+    defer_speech: bool,
+    deferred_preferences: Mutex<Vec<bool>>,
     events: Mutex<Vec<&'static str>>,
     submissions: Mutex<Vec<(String, String, String)>>,
     broadcasts: Mutex<Vec<(String, Value)>>,
@@ -64,6 +66,8 @@ struct Host {
 impl Default for Host {
     fn default() -> Self {
         Self {
+            defer_speech: false,
+            deferred_preferences: Mutex::default(),
             events: Mutex::default(),
             submissions: Mutex::default(),
             broadcasts: Mutex::default(),
@@ -73,6 +77,49 @@ impl Default for Host {
 }
 
 impl VoiceWsHost for Host {
+    fn resolve_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        conversation_id: Option<&'a str>,
+    ) -> BoxFut<'a, Option<VoiceAudioTarget>> {
+        Box::pin(async move {
+            self.resolve(connection, conversation_id)
+                .await
+                .map(|target| VoiceAudioTarget::with_owner(target, (), self.defer_speech))
+        })
+    }
+
+    fn submit_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        admission: &'a VoiceAudioTarget,
+        destination: VoiceDestination<'a>,
+        request_id: &'a str,
+        text: &'a str,
+        enable_speech: bool,
+    ) -> BoxFut<'a, Result<bool, WsHandlerError>> {
+        Box::pin(async move {
+            if self.defer_speech {
+                self.deferred_preferences
+                    .lock()
+                    .unwrap()
+                    .push(enable_speech);
+                if request_id == "refused" {
+                    return Ok(false);
+                }
+            }
+            self.submit_transcript(
+                connection,
+                admission.target(),
+                destination,
+                request_id,
+                text,
+            )
+            .await
+            .map(|()| true)
+        })
+    }
+
     fn resolve<'a>(
         &'a self,
         connection: &'a WsConnection,
@@ -457,6 +504,44 @@ async fn prebind_speech_preference_follows_the_first_authorized_audio_target() {
         .await
         .expect("authorized audio");
     assert!(attached.is_voice_mode("session"));
+}
+
+#[tokio::test]
+async fn a_refused_first_transcript_keeps_speech_preference_for_the_accepted_retry() {
+    let host = Arc::new(Host {
+        defer_speech: true,
+        ..Host::default()
+    });
+    let attached = Arc::new(AttachedSpeech::new(|_, _, _| None, NoWire));
+    let voice = VoiceWs::new(
+        host.clone(),
+        attached.clone(),
+        Some(VoiceService::new(
+            Some(Arc::new(Transcriber::default())),
+            None,
+        )),
+    );
+    let connection = browser(1, Arc::new(Socket::default()));
+    voice
+        .handle(
+            &connection,
+            "voice_prepare",
+            json!({
+                "conversation_id": "foreign", "stt_enabled": false, "tts_enabled": true,
+            }),
+        )
+        .await
+        .expect("pending speech");
+    for request_id in ["refused", "accepted", "later"] {
+        voice.handle(&connection, "voice_audio", json!({
+            "conversation_id": "conversation", "audio_data": "YQ==", "request_id": request_id,
+        })).await.expect("audio handled");
+        assert!(!attached.is_voice_mode("session"));
+    }
+    assert_eq!(
+        *host.deferred_preferences.lock().unwrap(),
+        [true, true, false]
+    );
 }
 
 #[tokio::test]
