@@ -609,7 +609,8 @@ impl SpawnHost {
                  FROM agent_runs r JOIN sessions s ON s.id = r.child_session_id
                  LEFT JOIN terminals t ON t.id = r.terminal_id
                  WHERE r.machine_id = $1
-                   AND r.resume_metadata_json ->> 'daemon_stop_resume_phase' IS NULL AND (
+                   AND (r.resume_metadata_json ->> 'daemon_stop_resume_phase' IS NULL
+                     OR r.resume_metadata_json ->> 'native_spawn_phase' = 'prompt_attention') AND (
                     r.resume_metadata_json ->> 'native_spawn_phase' = 'prompt_attention'
                     OR (r.status IN ('pending', 'running') AND (
                     ($2 AND r.resume_metadata_json ->> 'spawn_host_generation' = $3

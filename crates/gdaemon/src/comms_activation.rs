@@ -267,7 +267,7 @@ impl CommsActivation {
                     wakes,
                 ),
                 Arc::clone(&telegram),
-                events,
+                Arc::clone(&events),
             ),
         };
         let store = Arc::new(HubInboundStore::new(
@@ -316,6 +316,7 @@ impl CommsActivation {
             operator.transcript_bindings(),
             limiter,
             transcript_config,
+            events,
         ));
         Ok(Some(Self {
             sender,

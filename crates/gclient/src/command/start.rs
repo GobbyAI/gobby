@@ -32,6 +32,8 @@ mod direct;
 const USAGE: &str = "Usage: gobby start [OPTIONS]";
 #[cfg(unix)]
 const READINESS_TIMEOUT: Duration = Duration::from_secs(90);
+#[cfg(unix)]
+pub(super) const NODE_REFUSAL: &str = "datastore_mode: remote is a node; a node runs no Python daemon and never takes the hub lease. See docs/guides/shared-stack.md (Client setup).";
 
 fn parse(arguments: &[String]) -> Result<bool, OperatorOutput> {
     use super::operator::escape_terminal_text;
@@ -148,7 +150,7 @@ async fn start_on_host(
             }
         };
     if bootstrap.mode == RunMode::Node {
-        fail(&mut output, "datastore_mode: remote is a node; a node runs no Python daemon and never takes the hub lease. See docs/guides/shared-stack.md (Client setup).");
+        fail(&mut output, NODE_REFUSAL);
         return output;
     }
     if let Err(error) =
@@ -407,7 +409,7 @@ fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
 }
 
 #[cfg(unix)]
-async fn oneshot(
+pub(super) async fn oneshot(
     daemon: &Path,
     context: &OperatorContext,
     bootstrap: &HubDatabaseBootstrap,
@@ -459,7 +461,7 @@ async fn oneshot(
 }
 
 #[cfg(unix)]
-fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> String {
+pub(super) fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> String {
     use reqwest::Url;
 
     let mut safe = text.to_owned();

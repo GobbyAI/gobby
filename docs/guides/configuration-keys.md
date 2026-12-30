@@ -244,6 +244,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `communications.chat_stop_timeout_seconds` | `integer` | `30` | ≥ `1` | live | public | Seconds a native chat command waits for a stopped turn to end |
 | `communications.enabled` | `boolean` | `false` | — | live | public | — |
 | `communications.operator_alert_channel` | `string` | `""` | — | live | public | — |
+| `communications.retention_batch_limit` | `integer` | `500` | ≥ `1`, ≤ `500` | live | public | Maximum messages and maximum orphan attachments removed per native retention pass |
+| `communications.retention_days` | `integer` | `30` | ≥ `1`, ≤ `3650` | live | public | Days the native retention pass keeps communications messages and attachments |
 | `communications.webhook_base_url` | `string` | `""` | — | live | public | — |
 | `communications.webhook_max_body_bytes` | `integer` | `1048576` | ≥ `1` | live | public | Largest webhook body, in bytes, that the native webhook route reads |
 | `communications.webhook_max_verifications` | `integer` | `16` | ≥ `1` | live | public | Webhook signature checks the native webhook route runs at once |
@@ -330,6 +332,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `gobby-tasks.file_extraction.file_extensions` | `array` | `[".py",".pyi",".pyx",".pxd",".js",".jsx",".ts",".tsx",".mjs",".cjs",".html",".htm",".css",".scss",".sass",".less",".vue",".svelte",".astro",".json",".yaml",".yml",".toml",".ini",".cfg",".conf",".env",".xml",".csv",".tsv",".md",".markdown",".rst",".txt",".adoc",".sh",".bash",".zsh",".fish",".ps1",".bat",".cmd",".go",".mod",".sum",".rs",".toml",".java",".kt",".kts",".scala",".groovy",".gradle",".c",".h",".cpp",".hpp",".cc",".hh",".cxx",".hxx",".cs",".csproj",".sln",".fs",".fsx",".swift",".m",".mm",".rb",".rake",".gemspec",".php",".phtml",".pl",".pm",".lua",".r",".R",".rmd",".Rmd",".jl",".ex",".exs",".erl",".hrl",".hs",".lhs",".ml",".mli",".sql",".psql",".mysql",".graphql",".gql",".proto",".thrift",".dockerfile",".tf",".tfvars",".hcl",".k8s",".nix",".prisma",".lock",".log",".diff",".patch"]` | — | live | public | File extensions to recognize when extracting paths from task descriptions |
 | `gobby-tasks.file_extraction.known_files` | `array` | `["Makefile","makefile","GNUmakefile","Dockerfile","dockerfile","Containerfile","Jenkinsfile","Vagrantfile","Rakefile","rakefile","Gemfile","Podfile","Brewfile","Procfile","Taskfile","Justfile","justfile","Earthfile","Tiltfile","BUILD","WORKSPACE","CMakeLists","meson.build","SConstruct","SConscript","CHANGELOG","CHANGES","HISTORY","README","INSTALL","LICENSE","COPYING","AUTHORS","CONTRIBUTORS","MAINTAINERS","CODEOWNERS",".gitignore",".gitattributes",".gitmodules",".dockerignore",".editorconfig",".eslintrc",".prettierrc",".stylelintrc",".babelrc",".nvmrc",".node-version",".python-version",".ruby-version","requirements.txt","constraints.txt","package.json","package-lock.json","yarn.lock","pnpm-lock.yaml","Cargo.toml","Cargo.lock","go.mod","go.sum","composer.json","composer.lock","pyproject.toml","setup.py","setup.cfg","poetry.lock","Pipfile","Pipfile.lock","tsconfig.json","jsconfig.json","webpack.config.js","vite.config.js","rollup.config.js","jest.config.js","vitest.config.js","playwright.config.js",".env.local",".env.development",".env.production",".env.test"]` | — | live | public | Known filenames without extensions to recognize |
 | `gobby-tasks.file_extraction.path_prefixes` | `array` | `["src/","lib/","pkg/","packages/","test/","tests/","spec/","specs/","__tests__/","app/","apps/","internal/","cmd/","bin/","scripts/","tools/","utils/","config/","configs/","conf/","settings/","docs/","doc/","documentation/","assets/","static/","public/","resources/","components/","pages/","views/","templates/","models/","controllers/","services/","handlers/","api/","routes/","middleware/","fixtures/","mocks/","stubs/","fakes/","migrations/","seeds/","schemas/",".github/",".circleci/",".gitlab/",".gobby/",".vscode/",".idea/"]` | — | live | public | Common path prefixes that indicate a file path |
+| `gobby-tasks.plan_file_max_bytes` | `integer` | `8388608` | ≥ `1` | live | public | Maximum bytes the native plan reader accepts for one plan file |
 | `gobby-tasks.show_result_on_create` | `boolean` | `false` | — | live | public | Show full task result on create_task (False = minimal output with just id) |
 | `gobby-tasks.validation.candidates` | `string` | `[{"candidate":"codex/gpt-6-luna","reasoning_effort":null},{"candidate":"claude/sonnet","reasoning_effort":null}]` | — | live | public | Ordered provider/model candidates with optional reasoning pins, for example [{'candidate': 'codex/gpt-5.6-sol', 'reasoning_effort': 'xhigh'}, {'candidate': 'claude/haiku'}]. |
 | `gobby-tasks.validation.confirmation_timeout_seconds` | `number` | `8.0` | > `0` | live | public | Wall-clock bound for found-work confirmation, including provider fallbacks. |
@@ -363,6 +366,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.codex_window_search_seconds` | `number` | `2.0` | > `0`, ≤ `10` | live | public | Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it. |
 | `hooks.compact_ghost_wait_seconds` | `number` | `5.0` | > `0`, ≤ `10` | live | public | Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it. |
 | `hooks.composer_submit_wait_seconds` | `number` | `120.0` | > `0`, ≤ `600` | live | public | Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item. |
+| `hooks.edit_claim_wait_ms` | `integer` | `250` | > `0` | live | public | Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff. |
 | `hooks.grok_pending_message_selection` | `integer` | `16` | > `0` | live | public | Maximum pending inter-session messages considered for one Native Grok briefing. |
 | `hooks.hold_answer_margin_seconds` | `number` | `30.0` | > `0`, ≤ `300` | live | public | Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install. |
 | `hooks.inline_mcp_credential_ttl_seconds` | `integer` | `30` | ≥ `1`, ≤ `60` | live | public | Lifetime in seconds of a per-call credential for inline MCP compatibility. |
@@ -552,6 +556,9 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `node_reports.max_pending_bytes_per_machine` | `integer` | `16777216` | ≥ `1` | live | public | Report data the hub holds for one machine until it is taken; a report that would exceed it gets 429 and is retried. |
 | `node_reports.max_request_bytes` | `integer` | `8388608` | ≥ `1` | live | public | Largest node request body the hub reads, for run reports and checkout registrations; larger bodies get 413. |
+| `node_reports.reconcile_initial_delay_seconds` | `integer` | `5` | ≥ `0` | restart_required | public | Seconds before the hub's first native remote reconciliation pass. |
+| `node_reports.reconcile_interval_seconds` | `integer` | `30` | ≥ `1`, ≤ `18446744073709551` | live | public | Seconds between native remote reconciliation passes on the hub. |
+| `node_reports.reconcile_stop_timeout_seconds` | `integer` | `5` | ≥ `1`, ≤ `18446744073709551` | live | public | Seconds the hub waits for an exact stop reply during native reconciliation. |
 
 ### pipelines
 
@@ -651,6 +658,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `session_lifecycle.transcript_archive_dir` | `string or null` | `null` | — or null | live | public | Directory for gzip-compressed transcript backups; unset uses <GOBBY_HOME>/session_transcripts |
 | `session_lifecycle.transcript_processing_batch_size` | `integer` | `10` | — | live | public | Maximum sessions to process per batch |
 | `session_lifecycle.transcript_processing_interval_minutes` | `integer` | `5` | — | live | public | How often to process pending transcripts (minutes) |
+| `session_lifecycle.wake_replay_delay.max_seconds` | `integer` | `240` | ≥ `1`, ≤ `4294967295` | live | public | — |
+| `session_lifecycle.wake_replay_delay.min_seconds` | `integer` | `15` | ≥ `1`, ≤ `4294967295` | live | public | — |
 | `session_lifecycle.workflow_audit_retention_days` | `integer` | `7` | — | live | public | Days to retain workflow audit rows before maintenance prunes them |
 
 ### session_summary
@@ -895,6 +904,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `websocket.broadcast_queue_max_bytes` | `integer` | `67108864` | > `0` | restart_required | public | Charged byte budget for each native WebSocket queue, including queue overhead. An empty queue accepts one item within the ingress limit. |
 | `websocket.enabled` | `boolean` | `true` | — | restart_required | public | Enable WebSocket server for real-time communication |
 | `websocket.ping_interval` | `integer` | `30` | — | live | public | Ping interval in seconds for keepalive |
 | `websocket.ping_timeout` | `integer` | `10` | — | live | public | Pong timeout in seconds before considering connection dead |

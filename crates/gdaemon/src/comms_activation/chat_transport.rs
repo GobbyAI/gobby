@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use gobby_chat::turn_output::provider_failure_text;
 use gobby_comms::email::first_reply_thread;
 use gobby_comms::responder::ResponderContext;
 use gobby_comms::teams::TEAMS_REPLY_SERVICE_URL;
@@ -14,7 +15,8 @@ use uuid::Uuid;
 
 use super::chat_backend::{ChatComms, is_private};
 
-/// What a group or topic gets in place of an error's own text.
+/// What a group or topic gets in place of an error's own text, unless its code names a kind of
+/// provider failure.
 pub const GROUP_ERROR: &str = "The agent could not answer this message.";
 
 /// Routes a reply to its admitted conversation and thread.
@@ -66,7 +68,11 @@ struct Turn {
 /// How a turn ended, with the text it leaves to send.
 enum End {
     Reply(String),
-    Error(String),
+    Error {
+        text: String,
+        /// What any chat may read of the failure; `None` tells it nothing but that it failed.
+        kind: Option<&'static str>,
+    },
 }
 
 impl Turn {
@@ -103,7 +109,10 @@ impl Turn {
                     return Some(End::Reply(text));
                 }
                 // Nobody here saw the wait, so its end is told.
-                (telegram && self.waited).then(|| End::Error(String::new()))
+                (telegram && self.waited).then(|| End::Error {
+                    text: String::new(),
+                    kind: None,
+                })
             }
             "error" => {
                 self.ended = true;
@@ -112,7 +121,8 @@ impl Turn {
                 } else {
                     std::mem::take(&mut self.text)
                 };
-                Some(End::Error(text))
+                let kind = frame["code"].as_str().and_then(provider_failure_text);
+                Some(End::Error { text, kind })
             }
             _ => None,
         }
@@ -160,11 +170,19 @@ impl ChatReplyTransport {
         let text = match end {
             End::Reply(_) if telegram && self.mirrored(session_id).await? => return Ok(()),
             End::Reply(text) => text,
-            End::Error(text) if py_strip(&text).is_empty() => GROUP_ERROR.to_owned(),
-            End::Error(text) if !telegram => format!("{text}\n\n{GROUP_ERROR}"),
-            // Only Telegram's private conversation receives the provider's diagnostic.
-            End::Error(text) if is_private(&self.context) => text,
-            End::Error(_) => GROUP_ERROR.to_owned(),
+            End::Error { text, kind } => {
+                let shown = kind.unwrap_or(GROUP_ERROR);
+                if py_strip(&text).is_empty() {
+                    shown.to_owned()
+                } else if !telegram {
+                    format!("{text}\n\n{shown}")
+                } else if is_private(&self.context) {
+                    // Only Telegram's private conversation receives the error's own text.
+                    text
+                } else {
+                    shown.to_owned()
+                }
+            }
         };
         let metadata = reply_metadata(
             &self.context,

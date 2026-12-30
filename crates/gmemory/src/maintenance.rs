@@ -17,7 +17,7 @@ mod reindex;
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::AtomicBool},
     time::Duration,
 };
 
@@ -59,7 +59,9 @@ enum GraphClearMode {
 #[derive(Default)]
 pub struct MaintenanceCoordination {
     jobs: Arc<Jobs>,
-    graph_exclusion: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) graph_exclusion: Arc<tokio::sync::Mutex<()>>,
+    // Access only while holding graph_exclusion.
+    pub(crate) graph_scopes_repaired: AtomicBool,
 }
 
 pub(crate) type MaintenanceBinding = Arc<OnceLock<Arc<Maintenance>>>;

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use gobby_ai::llm::endpoint_prepare::ModelLookup;
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -340,6 +341,9 @@ pub struct SpawnPayload {
     pub provider: String,
     #[serde(deserialize_with = "Option::deserialize")]
     pub model: Option<String>,
+    /// The node's own model server, which names the model in place of `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_lookup: Option<ModelLookup>,
     pub prompt: String,
     /// Native producers set this even for an empty prompt. Legacy Python launches omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -495,6 +499,9 @@ pub enum CommandFrame {
 #[serde(deny_unknown_fields)]
 pub struct AcceptedResult {
     pub accepted: TrueFlag,
+    /// The name that a `model_lookup` found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

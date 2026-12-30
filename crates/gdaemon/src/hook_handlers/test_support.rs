@@ -102,6 +102,38 @@ pub(crate) async fn with_session_held<T>(
     Ok((pane_locked?, result?))
 }
 
+#[derive(Clone, Default)]
+struct LogOutput(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The answer of `case`, with the lines this thread logged meanwhile.
+pub(crate) async fn logged<T>(case: impl Future<Output = T>) -> (T, Vec<String>) {
+    let output = LogOutput::default();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer({
+            let output = output.clone();
+            move || output.clone()
+        })
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let answer = case.await;
+    drop(guard);
+    let bytes = output.0.lock().expect("log").clone();
+    let text = String::from_utf8(bytes).expect("utf-8 log");
+    (answer, text.lines().map(str::to_owned).collect())
+}
+
 pub(crate) fn event(event_type: HookEventType) -> HookEvent {
     HookEvent {
         event_type,

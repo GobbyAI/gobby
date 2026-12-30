@@ -17,6 +17,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::SystemTime;
 
+mod theme;
+
 const DEPLOYMENT: &str = "9800000000000001";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -83,6 +85,7 @@ async fn exercise_spawn_base(url: &str) -> Result<()> {
         workflow_name: None,
         provider: "claude".to_owned(),
         model: None,
+        model_lookup: None,
         prompt: "Synthetic".to_owned(),
         prompt_transport: None,
         provider_args: Vec::new(),
@@ -162,6 +165,17 @@ fn attaching_spawn_agent_does_not_install_a_workspace_occupancy_owner() {
     let mut extensions = Extensions::new();
     Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
     assert!(extensions.get::<SpawnOccupancy>().is_none());
+}
+
+#[test]
+fn attaching_spawn_agent_does_not_select_native_launches() {
+    let mut extensions = Extensions::new();
+    Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
+    assert!(
+        extensions
+            .get::<crate::hub_launch::native::NativeLaunches>()
+            .is_none()
+    );
 }
 
 #[test]

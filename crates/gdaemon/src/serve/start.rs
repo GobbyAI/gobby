@@ -633,6 +633,10 @@ where
             machine_id.as_deref().ok(),
             &bootstrap.front_door.routes,
         )?;
+        extensions.insert(Arc::clone(&epoch_source));
+        if form == StartForm::NoWorker {
+            extensions.insert(crate::active_config::Workerless::new(Arc::clone(&epoch_source)));
+        }
         if let Some(backend) = extensions.get::<mcp::external::ExternalBackend>()
             && let Some(model) = extensions.get::<gobby_ai::llm::TextGenerationService>()
         {
@@ -747,6 +751,7 @@ where
         };
         let (applier, mut first_read) = match &started {
             Ok(started) => {
+                broker.configure_queue(&started.ctx.subscribe_config().borrow());
                 let routed = RoutedActivation {
                     settings: crate::logging::LogSettings::for_home(home),
                     backend_command: routed_backend_command(form, home)?,

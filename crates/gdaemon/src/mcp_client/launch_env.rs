@@ -21,12 +21,12 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
+use gobby_runtime::reserved_names::REFERENCE;
 use gobby_templates::sync::mcp_templates::{
     LaunchConfig, LaunchConfigSource, runtime_launch_config,
 };
-use regex::{Captures, Regex};
+use regex::Captures;
 
 use super::wire::ServerSpec;
 
@@ -34,10 +34,6 @@ use super::wire::ServerSpec;
 const INHERITED: [&str; 6] = ["HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER"];
 const CHROME_HOOK: &str = "chrome_executable_path";
 const LOOPBACK_HOOK: &str = "loopback_browser";
-
-static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}").expect("a valid pattern")
-});
 
 /// The executing machine as a launch sees it. [`Host::current`] is this process; tests build one
 /// over a synthetic tree. Its `Debug` names the variables and never shows a value.
@@ -110,7 +106,7 @@ impl fmt::Debug for Prepared {
 
 /// Expands every `${VAR}` and `${VAR:-default}` in `value` once, reading `lookup`.
 pub fn expand(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
-    VARIABLE
+    REFERENCE
         .replace_all(value, |captures: &Captures<'_>| {
             match lookup(&captures[1]) {
                 Some(found) if !found.is_empty() => found,

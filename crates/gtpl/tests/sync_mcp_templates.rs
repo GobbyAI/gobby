@@ -458,6 +458,53 @@ fn mcp_template_refresh_preserves_instance_owned_metadata() {
 }
 
 #[test]
+fn mcp_template_refresh_refuses_gobbys_names_and_leaves_the_server_unchanged() {
+    let Some(database) = isolated_database() else {
+        return;
+    };
+    let mut fixture = Fixture::new(&database);
+    for (name, extra) in [
+        ("synth-key", json!({"env": {"GOBBY_FIXTURE": "plain"}})),
+        ("synth-args", json!({"args": ["${DATABASE_URL}"]})),
+        ("synth-valid", json!({"args": ["${HOME}"]})),
+    ] {
+        fixture.seed_template(name, "user", true, extra);
+        fixture.seed_server(&json!({
+            "name": name, "project_id": "<global>", "transport": "stdio",
+            "command": "previous-command", "template_id": format!("<template:{name}>"),
+        }));
+    }
+    let result = fixture.refresh();
+    assert_eq!(result["refreshed"], json!(1));
+    let errors: BTreeMap<_, _> = result["errors"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|error| {
+            (
+                error["name"].as_str().unwrap(),
+                error["error"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(errors.len(), 2);
+    assert!(errors["synth-args"].starts_with("MCP args may not use DATABASE_URL"));
+    assert!(errors["synth-key"].starts_with("MCP env \"GOBBY_FIXTURE\": names"));
+    for (name, command) in [
+        ("synth-key", "previous-command"),
+        ("synth-args", "previous-command"),
+        ("synth-valid", "synthetic-command"),
+    ] {
+        let stored: String = fixture
+            .client
+            .query_one("SELECT command FROM mcp_servers WHERE name = $1", &[&name])
+            .unwrap()
+            .get(0);
+        assert_eq!(stored, command, "{name}");
+    }
+}
+
+#[test]
 fn mcp_template_adoption_preserves_synthetic_references_without_values() {
     let Some(database) = isolated_database() else {
         return;

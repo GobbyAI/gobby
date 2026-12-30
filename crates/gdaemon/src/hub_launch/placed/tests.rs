@@ -348,7 +348,7 @@ async fn launch_in_doubt_holds_without_compensation() -> Result<()> {
 
 #[tokio::test]
 async fn node_acceptance_holds_without_compensation() -> Result<()> {
-    let (result, fixture) = observe(LaunchOutcome::NodeAccepted, false).await?;
+    let (result, fixture) = observe(LaunchOutcome::NodeAccepted(None), false).await?;
     assert!(
         matches!(result.placement, SpawnPlacement::Retained),
         "an accepted remote launch holds the pane"

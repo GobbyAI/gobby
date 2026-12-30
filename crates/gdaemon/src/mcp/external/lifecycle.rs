@@ -121,6 +121,10 @@ impl ExternalBackend {
                     global: row.project_id.to_string() == GLOBAL_PROJECT_ID,
                 };
             }
+            Ok(Err(SpecError::ReservedSecretValue { .. })) => {
+                self.note_configuration(row.id, true);
+                return ListToolsOutcome::Unavailable;
+            }
             _ => return ListToolsOutcome::Unavailable,
         };
         let request = McpRequest {

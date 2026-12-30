@@ -37,6 +37,7 @@ use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions_with_backend,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
+use crate::front_door::sessions::TranscriptProcessorSlot;
 use crate::hold_open_interactions::ConversationLookup;
 use crate::hold_open_interactions::startup::{self, StartedInteractions, WebChatStart};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
@@ -311,11 +312,16 @@ fn bind_wake_replay(
                 .await
         })
     });
-    let replay = Arc::new(WakeReplay::new(
-        Arc::clone(&inputs.pool),
-        inputs.hub,
-        dispatch,
-    ));
+    let replay = WakeReplay::new(Arc::clone(&inputs.pool), inputs.hub, dispatch);
+    let replay = if let Some(processor) = parts.extensions.get::<TranscriptProcessorSlot>() {
+        replay.with_transcript_refresh(
+            move |session| processor.refresh_for_wake(session),
+            ctx.config_publisher(),
+        )
+    } else {
+        replay
+    };
+    let replay = Arc::new(replay);
     if let Err(error) = replay.register(&registry) {
         tracing::warn!(target: TARGET, ?error, "native wake replay registration refused");
         return None;
@@ -719,6 +725,9 @@ async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
 mod tests;
 
 #[cfg(all(test, unix))]
+mod processor_registration_tests;
+
+#[cfg(all(test, unix))]
 mod processor_tests;
 
 #[cfg(all(test, unix))]
@@ -749,8 +758,23 @@ async fn install_processor(
         return Err("native processor requires an armed hook door");
     }
     let processor = registered_processor(&mut parts.extensions, pool)?;
-    processor.start().await;
+    #[cfg(all(test, unix))]
+    let gate = parts
+        .extensions
+        .get::<processor_registration_tests::SnapshotGate>();
+    processor
+        .start_registered(pool, async {
+            #[cfg(all(test, unix))]
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+        })
+        .await
+        .map_err(|_| "native processor registration snapshot unavailable")?;
     served.processor = Some(Arc::clone(&processor));
+    if let Some(slot) = parts.extensions.get::<TranscriptProcessorSlot>() {
+        slot.bind(&processor);
+    }
     served.handoff_owner = parts.extensions.get();
     if let Some(handoff) = parts
         .extensions

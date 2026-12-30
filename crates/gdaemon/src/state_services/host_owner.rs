@@ -17,7 +17,7 @@ use gobby_core::write_fence::WriteFence;
 use gobby_sessions::mutate::StatusSink;
 use gobby_terminals::control::Inventory;
 use gobby_terminals::host::{EpochSnapshot, HostOptions, HostSupervisor, open_control};
-use gobby_terminals::local_spawn::Launching;
+use gobby_terminals::local_spawn::{Launching, LocalSpawner};
 use gobby_terminals::reconcile::{Effects, ProcessStatus};
 use gobby_terminals::repository::{State, Terminal};
 use gobby_terminals::settler::{HostEffects, Ready, Settler, clear_viewer_latches};
@@ -30,19 +30,23 @@ use uuid::Uuid;
 
 use super::host_health::{HostHealth, follow_host};
 use crate::front_door::health::GtermHealthPort;
+use crate::hub_launch::native::NativeLaunches;
 use crate::run_terminal::recorded_group_identity;
 use crate::startup::workspace_occupancy;
-use crate::wake_host::NativeAttentionHost;
 use crate::wake_host::settle::{HostStream, HostView, reap_recorded, settle, signal_recorded};
+use crate::wake_host::{NativeAttentionHost, NativeComposerLedger};
 
 const KILL_GRACE_MS: u64 = 1000;
 const LIST_DEADLINE: Duration = Duration::from_secs(5);
+/// How long to wait before a settled launch's placement is read again.
+const CLAIM_RETRY: Duration = Duration::from_secs(1);
 
 /// The settling and reporting tasks. Dropping it ends them.
 pub(super) struct HostOwner {
     _tasks: JoinSet<()>,
     health: Option<Arc<GtermHealthPort>>,
     attention: Option<Arc<NativeAttentionHost>>,
+    launches: Option<Arc<NativeLaunches>>,
 }
 
 impl HostOwner {
@@ -56,6 +60,7 @@ impl HostOwner {
         let mut tasks = JoinSet::new();
         let health = ctx.extension::<GtermHealthPort>();
         let attention = ctx.extension::<NativeAttentionHost>();
+        let launches = ctx.extension::<NativeLaunches>();
         if let Some(port) = &health {
             let host = Arc::clone(&supervisor);
             let health = Arc::new(HostHealth {
@@ -83,7 +88,10 @@ impl HostOwner {
                 viewers: ctx.extension::<TerminalHandle>(),
                 publisher: ctx.publisher(),
                 occupancy: ctx.extension::<SpawnOccupancy>(),
-                launching: Launching::default(),
+                launching: launches
+                    .as_ref()
+                    .map(|launches| launches.launching())
+                    .unwrap_or_default(),
             };
             let view = OwnerView {
                 supervisor: Arc::clone(&supervisor),
@@ -102,12 +110,22 @@ impl HostOwner {
                     })
                 })));
             }
+            if let Some(launches) = &launches {
+                let mut spawner =
+                    LocalSpawner::new(Arc::clone(pool), Arc::new(options.clone()), settler.ready())
+                        .with_launching(launches.launching());
+                if let Some(composer) = ctx.extension::<NativeComposerLedger>() {
+                    spawner = spawner.with_composer(Arc::clone(&composer.0));
+                }
+                launches.bind(Some(Arc::new(spawner)));
+            }
             tasks.spawn(async move { settle(&settler, &view, streams).await });
         }
         Ok(Self {
             _tasks: tasks,
             health,
             attention,
+            launches,
         })
     }
 }
@@ -119,6 +137,9 @@ impl Drop for HostOwner {
         }
         if let Some(host) = &self.attention {
             host.bind_orphan_sweep(None);
+        }
+        if let Some(launches) = &self.launches {
+            launches.bind(None);
         }
     }
 }
@@ -239,19 +260,31 @@ impl OwnerEffects {
         };
         let (pool, occupancy) = (Arc::clone(&self.pool), Arc::clone(occupancy));
         let fence = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
-        tokio::spawn(fence.scope(async move {
-            match pool
-                .read_snapshot(async |tx| is_settled(tx, placement).await)
-                .await
-            {
-                Ok(true) => release(&occupancy, &claims),
-                // The pane still waits for its rollback, whose owner releases the claims.
-                Ok(false) => {}
-                Err(error) => tracing::warn!(
-                    target: "gobby.daemon",
-                    terminal_id = %placement.terminal_id,
-                    "a settled launch keeps its claims for now: {error:#}"
-                ),
+        tokio::spawn(fence.clone().scope(async move {
+            let mut warned = false;
+            loop {
+                let settled = pool
+                    .read_snapshot(async |tx| is_settled(tx, placement).await)
+                    .await;
+                match settled {
+                    Ok(true) => return release(&occupancy, &claims),
+                    // The pane still waits for its rollback, whose owner releases the claims.
+                    Ok(false) => return,
+                    Err(error) if !warned => {
+                        warned = true;
+                        tracing::warn!(
+                            target: "gobby.daemon",
+                            terminal_id = %placement.terminal_id,
+                            "a settled launch keeps its claims for now: {error:#}"
+                        );
+                    }
+                    Err(_) => {}
+                }
+                // A successor restores the claims for itself.
+                if !fence.is_current_for(&pool) {
+                    return;
+                }
+                tokio::time::sleep(CLAIM_RETRY).await;
             }
         }));
     }

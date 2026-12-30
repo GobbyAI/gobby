@@ -1473,6 +1473,38 @@
       "definition": "text|text|NO|'sent'::text|NEVER"
     },
     {
+      "name": "comms_teams_verified_routes.app_id",
+      "definition": "text|text|NO||NEVER"
+    },
+    {
+      "name": "comms_teams_verified_routes.app_secret_id",
+      "definition": "uuid|uuid|NO||NEVER"
+    },
+    {
+      "name": "comms_teams_verified_routes.app_secret_updated_at",
+      "definition": "timestamp with time zone|timestamptz|NO||NEVER"
+    },
+    {
+      "name": "comms_teams_verified_routes.channel_id",
+      "definition": "uuid|uuid|NO||NEVER"
+    },
+    {
+      "name": "comms_teams_verified_routes.conversation_id",
+      "definition": "text|text|NO||NEVER"
+    },
+    {
+      "name": "comms_teams_verified_routes.password_secret_id",
+      "definition": "uuid|uuid|NO||NEVER"
+    },
+    {
+      "name": "comms_teams_verified_routes.password_secret_updated_at",
+      "definition": "timestamp with time zone|timestamptz|NO||NEVER"
+    },
+    {
+      "name": "comms_teams_verified_routes.service_root",
+      "definition": "text|text|YES||NEVER"
+    },
+    {
       "name": "completion_subscribers.completion_id",
       "definition": "uuid|uuid|NO||NEVER"
     },
@@ -6363,6 +6395,14 @@
       "definition": "FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE SET NULL DEFERRABLE"
     },
     {
+      "name": "comms_teams_verified_routes.comms_teams_verified_routes_channel_id_fkey",
+      "definition": "FOREIGN KEY (channel_id) REFERENCES comms_channels(id) ON DELETE CASCADE"
+    },
+    {
+      "name": "comms_teams_verified_routes.comms_teams_verified_routes_pkey",
+      "definition": "PRIMARY KEY (channel_id, app_id, conversation_id)"
+    },
+    {
       "name": "completion_subscribers.completion_subscribers_pkey",
       "definition": "PRIMARY KEY (completion_id, session_id)"
     },
@@ -8325,6 +8365,10 @@
     {
       "name": "comms_messages_pkey",
       "definition": "CREATE UNIQUE INDEX comms_messages_pkey ON $schema.comms_messages USING btree (id)"
+    },
+    {
+      "name": "comms_teams_verified_routes_pkey",
+      "definition": "CREATE UNIQUE INDEX comms_teams_verified_routes_pkey ON $schema.comms_teams_verified_routes USING btree (channel_id, app_id, conversation_id)"
     },
     {
       "name": "completion_subscribers_pkey",

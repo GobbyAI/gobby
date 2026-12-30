@@ -91,12 +91,14 @@ pub(super) async fn preflight_plan(
     project: Uuid,
     session: Uuid,
     requested: &str,
+    max_plan_bytes: u64,
 ) -> Result<AdmittedPlan> {
     let requested = PathBuf::from(requested);
     let (root, _, checkout) =
         resolve_root(pool, machine, project, Some(session), requested.clone()).await?;
     tokio::task::spawn_blocking(move || {
-        let folder = PlanFolder::open(root.clone(), &project.to_string())?;
+        let folder =
+            PlanFolder::open_with_limit(root.clone(), &project.to_string(), max_plan_bytes)?;
         let checkout = CheckoutPin::capture(checkout, &folder, &root)?;
         let path = folder.relative(&requested)?;
         folder.check_readable(&path)?;
@@ -112,12 +114,20 @@ pub(super) async fn preflight_plan(
     .await?
 }
 
-pub(super) async fn open_folder(root: PathBuf, project: Uuid) -> Result<PlanFolder> {
-    Ok(tokio::task::spawn_blocking(move || PlanFolder::open(root, &project.to_string())).await??)
+pub(super) async fn open_folder(
+    root: PathBuf,
+    project: Uuid,
+    max_plan_bytes: u64,
+) -> Result<PlanFolder> {
+    Ok(tokio::task::spawn_blocking(move || {
+        PlanFolder::open_with_limit(root, &project.to_string(), max_plan_bytes)
+    })
+    .await??)
 }
 
 pub(super) struct Source {
     pub root: PathBuf,
+    pub max_plan_bytes: u64,
     pub machine: Uuid,
     pub checkout: CheckoutPin,
     pub path: PathBuf,
@@ -131,6 +141,7 @@ pub(super) async fn read_source(
     machine: Uuid,
     run: &ExpansionRun,
     parent: &ParentTask,
+    max_plan_bytes: u64,
 ) -> Result<Source> {
     let project = run.project_id;
     let plan_file = PathBuf::from(run.plan_file.as_deref().context("run has no plan file")?);
@@ -171,13 +182,17 @@ pub(super) async fn read_source(
         })
         .await?;
     tokio::task::spawn_blocking(move || {
-        let folder = PlanFolder::open(root.clone(), &project.to_string()).map_err(|error| {
-            if admitted.is_some() && matches!(&error, FileError::Io(_) | FileError::WrongProject) {
-                anyhow::Error::new(error).context(AdmittedCheckoutUnavailable)
-            } else {
-                error.into()
-            }
-        })?;
+        let folder =
+            PlanFolder::open_with_limit(root.clone(), &project.to_string(), max_plan_bytes)
+                .map_err(|error| {
+                    if admitted.is_some()
+                        && matches!(&error, FileError::Io(_) | FileError::WrongProject)
+                    {
+                        anyhow::Error::new(error).context(AdmittedCheckoutUnavailable)
+                    } else {
+                        error.into()
+                    }
+                })?;
         let checkout = match admitted {
             Some(pin) => {
                 pin.verify(&folder, &root)
@@ -200,6 +215,7 @@ pub(super) async fn read_source(
         });
         Ok(Source {
             root,
+            max_plan_bytes,
             machine,
             checkout,
             path,

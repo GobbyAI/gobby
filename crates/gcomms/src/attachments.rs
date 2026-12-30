@@ -415,7 +415,7 @@ impl ConversationBindings {
         };
         let channel = &channel;
         let mut holder = self.raw_holder(channel.id, conversation_id);
-        if let Some(live) = self.live_terminal(channel, holder).await? {
+        if let Some(live) = self.live_terminal(holder).await? {
             return Ok(OperatorTarget::Live(live));
         }
         let Some(project) = channel
@@ -430,29 +430,18 @@ impl ConversationBindings {
             .live_project_sessions(project, crate::telegram_fallback::LIVE_SESSION_LIMIT)
             .await?;
         holder = self.raw_holder(channel.id, conversation_id);
-        if let Some(live) = self.live_terminal(channel, holder).await? {
+        if let Some(live) = self.live_terminal(holder).await? {
             return Ok(OperatorTarget::Live(live));
         }
         if let Some(ended) = holder {
             let key = BindingKey::new(channel.id, conversation_id);
             if self.state().managed.contains(&key) {
                 match crate::telegram_fallback::lineage(sessions, ended).await? {
-                    // A resume brings the session back only to a channel that still owns it.
-                    Some(lineage)
-                        if lineage.resumable
-                            && self
-                                .comms
-                                .session(ended)
-                                .await?
-                                .is_some_and(|session| owns_channel(channel, &session)) =>
-                    {
-                        return Ok(OperatorTarget::Offline);
-                    }
+                    Some(lineage) if lineage.resumable => return Ok(OperatorTarget::Offline),
                     Some(_) => {}
-                    // Live again since the check above, though perhaps not as a terminal the
-                    // channel owns.
+                    // Live again since the check above, though perhaps not as a terminal.
                     None => {
-                        if let Some(live) = self.live_terminal(channel, holder).await? {
+                        if let Some(live) = self.live_terminal(holder).await? {
                             return Ok(OperatorTarget::Live(live));
                         }
                     }
@@ -481,13 +470,9 @@ impl ConversationBindings {
         Ok(OperatorTarget::Nobody)
     }
 
-    /// `holder`, if it is a live terminal session that `channel` still owns: a resume can move
-    /// a session to another project, and the channel can move too.
-    async fn live_terminal(
-        &self,
-        channel: &ChannelConfig,
-        holder: Option<Uuid>,
-    ) -> Result<Option<Uuid>, StoreError> {
+    /// `holder`, if it is a live terminal session. As in Python, a session that holds the chat
+    /// keeps it when a resume or the channel moves to another project.
+    async fn live_terminal(&self, holder: Option<Uuid>) -> Result<Option<Uuid>, StoreError> {
         let Some(holder) = holder else {
             return Ok(None);
         };
@@ -496,7 +481,6 @@ impl ConversationBindings {
                 && !UNATTACHABLE_SOURCES.contains(&session.source.as_str())
                 && session.source != "system"
                 && session.session_type.as_deref() != Some(WEB_CHAT_SESSION_TYPE)
-                && owns_channel(channel, &session)
         });
         Ok(live.then_some(holder))
     }

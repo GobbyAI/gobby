@@ -495,13 +495,16 @@ impl MemoryFamily {
                 .into(),
             message: "Memory tools are not active".into(),
         })?;
-        // Related-memory reads with no project can span projects. Require the gateway's
-        // verified dispatch project before invoking either search.
-        if !context
+        let has_verified_project = context
             .project_id
             .as_deref()
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-        {
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+        // Graph search without a project reads global entities. Related-memory reads
+        // without a project can span projects and still require a dispatch project.
+        let global_graph_search = tool == "search_knowledge_graph"
+            && context.project_id.is_none()
+            && mcp::scope::ToolScope::of(context).is_ok_and(|scope| !scope.confined);
+        if !has_verified_project && !global_graph_search {
             return Err(ToolError::Failed {
                 code: "PROJECT_REQUIRED".into(),
                 message: "Memory reads require a verified project".into(),

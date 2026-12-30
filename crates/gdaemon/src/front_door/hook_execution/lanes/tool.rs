@@ -117,6 +117,11 @@ impl ToolServices for LaneToolServices<'_> {
                 // another machine than this delivery's trusted one, the session no longer matches
                 // its admission, or the snapshot failed, so nothing is admitted or written.
                 Ok(BindingStart::CheckoutSnapshotUnavailable) => {
+                    tracing::warn!(
+                        session_id = %owner.session,
+                        reason = %"checkout snapshot unavailable",
+                        "Failed to update the task tool binding"
+                    );
                     Err(not_started(SNAPSHOT_UNAVAILABLE))
                 }
                 Err(error) => {
