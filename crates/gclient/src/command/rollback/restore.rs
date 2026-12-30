@@ -110,7 +110,10 @@ fn live(
         |candidate, identity| {
             let installed;
             let (daemon, expected) = if let Some(candidate) = candidate {
-                (candidate, Some(identity.to_string()))
+                (
+                    candidate,
+                    (!identity.is_null()).then(|| identity.to_string()),
+                )
             } else {
                 installed = context.gdaemon().map_err(|error| error.message)?;
                 (installed.path(), None)
@@ -120,6 +123,7 @@ fn live(
                 &context,
                 &bootstrap,
                 &context.cwd,
+                candidate.is_some(),
                 expected.as_deref(),
             )?;
             host.protected_runs(parsed.flag("--wait"))?;

@@ -480,6 +480,7 @@ pub(super) fn prove_start(
     context: &OperatorContext,
     bootstrap: &HubDatabaseBootstrap,
     checkout: &Path,
+    staged: bool,
     candidate_identity: Option<&str>,
 ) -> Result<(), String> {
     let mut proof = vec![
@@ -487,13 +488,14 @@ pub(super) fn prove_start(
         "--checkout".into(),
         checkout.as_os_str().to_owned(),
     ];
-    if let Some(identity) = candidate_identity {
-        proof.extend([
-            OsString::from("--candidate"),
-            daemon.as_os_str().to_owned(),
-            OsString::from("--expected-identity"),
-            OsString::from(identity),
-        ]);
+    if staged {
+        proof.extend([OsString::from("--candidate"), daemon.as_os_str().to_owned()]);
+        if let Some(identity) = candidate_identity {
+            proof.extend([
+                OsString::from("--expected-identity"),
+                OsString::from(identity),
+            ]);
+        }
     }
     ask_candidate(daemon, context, bootstrap, proof, PROOF_TIMEOUT)
 }
@@ -614,7 +616,7 @@ fn cutover(
         .ok_or_else(|| refuse("the candidate gdaemon has no schema identity".into()))?;
     let daemon = tools.artifact("gdaemon");
     let pin = serde_json::to_string(&pin).map_err(|error| refuse(error.to_string()))?;
-    prove_start(&daemon, context, &bootstrap, root, Some(&pin)).map_err(refuse)?;
+    prove_start(&daemon, context, &bootstrap, root, true, Some(&pin)).map_err(refuse)?;
     host.protected_runs(options.wait).map_err(refuse)?;
     guard_handoffs(&daemon, context, &bootstrap, options.wait).map_err(refuse)?;
     // Again after the build, which spends the disk space that a generation needs.
