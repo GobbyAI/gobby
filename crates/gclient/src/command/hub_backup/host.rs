@@ -12,10 +12,11 @@ use gobby_core::child::{
 use gobby_core::pid_file::{probe_daemon_lock, CheckedDaemonIdentity, ProbeState};
 
 use crate::command::comms::Console;
+use crate::command::daemon_probe::serving_daemon;
 use crate::command::offline_operation::{self, Interrupt};
 use crate::command::operator::{escape_terminal_multiline, OperatorClient};
 use crate::command::protected_runs::clear_proved_runs;
-use crate::command::restart::host::{prove_start, serving_daemon};
+use crate::command::restart::host::prove_start;
 use crate::command::{start, stop};
 
 use super::workflow::{failed, Host, DATABASE_ENV};
@@ -174,11 +175,25 @@ impl Host for LiveHost<'_> {
             return Err("Hub backup was interrupted before shutdown".into());
         }
         self.admission()?;
-        self.prove_original().await?;
         let client = self.client()?;
         // Force has already passed the proven protected-run policy. Forward it so the
         // route does not refuse the very run the operator approved interrupting.
-        stop::stop_for_backup(self.context, &client, self.original()?, force, wait).await
+        stop::stop_checked(
+            self.context,
+            &client,
+            self.original()?,
+            force,
+            wait,
+            async || {
+                self.prove_original().await?;
+                self.interrupt.arm()?;
+                if self.interrupt.token().is_cancelled() {
+                    return Err("Hub backup was interrupted before shutdown".into());
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn original_daemon_gone(&self) -> Result<bool, String> {

@@ -5,16 +5,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gobby_core::bootstrap::read_daemon_endpoint_at;
+use gobby_core::daemon_url::local_daemon_url;
 use gobby_core::pid_file::{read_checked_daemon, CheckedDaemonIdentity, ProbeState};
 use reqwest::header::HeaderValue;
 use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::time::{sleep_until, timeout_at, Instant};
 
+use super::daemon_probe::serving_daemon;
 use super::install_assets::managed_services_assets;
 use super::operator::{escape_terminal_text, status_error, OperatorClient, OperatorOutput};
 use super::operator_dispatch::OperatorContext;
-use super::protected_runs::clear_protected_runs;
+use super::protected_runs::clear_proved_runs;
+use super::restart::seat_address;
 use super::service::{recover_service_stop, service_stop_hold_refusal, ServiceStopRecovery};
 
 mod local;
@@ -169,16 +173,24 @@ async fn stop(
     let identity = singleton(context, &pid_file).await?;
     output.stdout.push_str("Stopping Gobby daemon...\n");
     if let Some(identity) = identity {
-        let client = context.client().map_err(|error| error.message)?;
-        if !clear_protected_runs(&client, options.force, options.wait, |message, error| {
-            step(output, message, error);
-        })
+        let (port, client) = local_daemon(context)?;
+        let prove = async || prove_serving(&pid_file, port, &identity).await;
+        if !clear_proved_runs(
+            &client,
+            prove,
+            options.force,
+            options.wait,
+            |message, error| step(output, message, error),
+        )
         .await
         {
             output.exit = 1;
             return Ok(());
         }
-        request_stop(context, &client, &pid_file, &identity, options, output).await?;
+        request_stop(
+            context, &client, &pid_file, &identity, options, output, prove,
+        )
+        .await?;
         finish_stop(&identity, || remove_service(context, &identity)).await?;
         step(output, "Daemon stopped", false);
     } else {
@@ -188,6 +200,34 @@ async fn stop(
         stop_containers(context, output).await?;
     }
     Ok(())
+}
+
+/// The daemon's local port and a client for it. A configured address counts only on loopback,
+/// where the listener can be proved before it gets the operator key.
+fn local_daemon(context: &OperatorContext) -> Result<(u16, OperatorClient), String> {
+    let endpoint = read_daemon_endpoint_at(&context.gobby_home.join("bootstrap.yaml"))
+        .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    let configured = context.daemon_url().map_err(|error| error.message)?;
+    let port = seat_address(&configured).map_or(endpoint.port, |address| address.port());
+    let key = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
+    let url = local_daemon_url(&endpoint.host, port);
+    OperatorClient::new(&url, key.as_deref().map(str::trim))
+        .map(|client| (port, client))
+        .map_err(|error| error.message)
+}
+
+/// Both waits can be long, so this runs before every request that carries the key.
+async fn prove_serving(
+    pid_file: &Path,
+    port: u16,
+    identity: &CheckedDaemonIdentity,
+) -> Result<(), String> {
+    match serving_daemon(pid_file, port).await? {
+        Some(current) if current == *identity => Ok(()),
+        Some(_) => Err(IDENTITY_CHANGED.into()),
+        // Nothing listens, so a request would only fail.
+        None => Err("daemon request failed".into()),
+    }
 }
 
 async fn singleton(
@@ -242,13 +282,15 @@ pub(super) async fn checked_identity(
         .map_err(|error| format!("cannot read the daemon identity: {error}"))
 }
 
+/// Stop an admitted offline operation's exact daemon through the checked route.
 #[cfg(unix)]
-pub(super) async fn stop_for_backup(
+pub(super) async fn stop_checked(
     context: &OperatorContext,
     client: &OperatorClient,
     identity: &CheckedDaemonIdentity,
     force: bool,
     wait: bool,
+    prove: impl AsyncFnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let pid_file = context.gobby_home.join("gobby.pid");
     let options = Options {
@@ -258,7 +300,16 @@ pub(super) async fn stop_for_backup(
         ..Options::default()
     };
     let mut output = OperatorOutput::default();
-    request_stop(context, client, &pid_file, identity, &options, &mut output).await?;
+    request_stop(
+        context,
+        client,
+        &pid_file,
+        identity,
+        &options,
+        &mut output,
+        prove,
+    )
+    .await?;
     finish_stop(identity, || remove_service(context, identity)).await
 }
 
@@ -269,6 +320,7 @@ async fn request_stop(
     identity: &CheckedDaemonIdentity,
     options: &Options,
     output: &mut OperatorOutput,
+    mut prove: impl AsyncFnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let encoded = serde_json::to_vec(identity).map_err(|error| error.to_string())?;
     let header = HeaderValue::from_bytes(&encoded)
@@ -280,6 +332,7 @@ async fn request_stop(
             if checked_identity(pid_file.to_owned()).await?.as_ref() != Some(identity) {
                 return Err(IDENTITY_CHANGED.into());
             }
+            prove().await?;
             client
                 .checked_shutdown(
                     header.clone(),
