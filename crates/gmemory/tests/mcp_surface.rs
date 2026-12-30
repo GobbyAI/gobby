@@ -468,4 +468,40 @@ async fn surface_memories_never_fails_its_caller() {
     )
     .await;
     assert_eq!(ids(other.as_ref()), vec![LIGHTHOUSE]);
+
+    let run = "00000000-0000-4000-8000-00000000e5e2";
+    let pool = pool(db.url());
+    let step_id: i64 = pool
+        .get()
+        .await
+        .expect("isolated fixture connection")
+        .query_one(
+            "WITH execution AS (
+                INSERT INTO pipeline_executions (id, project_id, pipeline_name, status)
+                VALUES ($1::text::uuid, $2::text::uuid, 'surface-fixture', 'running')
+                RETURNING id
+             )
+             INSERT INTO step_executions (execution_id, step_id, status)
+             SELECT id, 'surface', 'running' FROM execution RETURNING id::int8",
+            &[&run, &PROJECT],
+        )
+        .await
+        .expect("isolated pipeline step")
+        .get(0);
+    let fact = gobby_core::admission::verify_run_fact(&pool, run, step_id, PROJECT)
+        .await
+        .expect("read the fixture run fact")
+        .expect("the fixture step is running");
+    let pipeline = gobby_core::mcp::ToolContext {
+        caller: Some(gobby_core::mcp::ToolCaller::DaemonOwned {
+            launcher: gobby_core::mcp::LauncherScope::unbound().with_run_fact(fact),
+        }),
+        ..caller(PROJECT, SESSION)
+    };
+    let own = surface(&family, &pipeline, SIX_WORDS, "task", SESSION).await;
+    assert_eq!(ids(own.as_ref()), vec![LIGHTHOUSE]);
+    assert_eq!(
+        surface(&family, &pipeline, SIX_WORDS, "task", OTHER_SESSION).await,
+        Some(empty("task"))
+    );
 }
