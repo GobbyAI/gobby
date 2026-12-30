@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::attachment_send::operator::OperatorIdentity;
+use crate::attachments::TranscriptPoint;
 use crate::inbound::files::StoredInboundAttachment;
 use crate::inbound::{InboundIdentity, OperatorQuestionClaim, insert_with_attachments};
 use crate::inbound_access::allowed_senders;
@@ -328,12 +329,13 @@ RETURNING config_json->'telegram_agent_targets'";
 
 /// Mutate one durable Telegram target and retire the displaced queue in the same transaction.
 /// The named sessions also cover local dispositions such as an incoming holder's old queue.
-/// Returns the committed targets for the active overlay.
+/// Returns the committed targets for the active overlay. The start is not stored yet.
 pub async fn set_telegram_agent_target(
     pool: &Pool,
     channel_id: Uuid,
     conversation_id: &str,
     session_id: Option<Uuid>,
+    _start: Option<TranscriptPoint>,
     retire_sessions: &[Uuid],
 ) -> Result<Value, StoreError> {
     let target = session_id.map(|id| id.to_string());

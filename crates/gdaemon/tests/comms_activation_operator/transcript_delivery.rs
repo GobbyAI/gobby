@@ -436,20 +436,41 @@ async fn committed_same_tuple_reattach_restores_no_old_transcript_queue() -> Res
     // Only storage participates until the fresh owner is composed. There is no old
     // in-memory holder to publish either durable target mutation.
     let conversation = format!("dm:{CHAT}");
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
-        .await?;
+    store::set_telegram_agent_target(
+        &rig.pool,
+        channel.id,
+        &conversation,
+        Some(session),
+        None,
+        &[],
+    )
+    .await?;
     let queued = seed_transcript_queue(&rig, channel.id, session).await?;
     // Empty caller inputs force the store to find the displaced holder under its row lock.
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, None, &[]).await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, None, None, &[]).await?;
     assert_eq!(
         rig.config(&channel).await?["telegram_agent_targets"],
         json!({})
     );
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
-        .await?;
+    store::set_telegram_agent_target(
+        &rig.pool,
+        channel.id,
+        &conversation,
+        Some(session),
+        None,
+        &[],
+    )
+    .await?;
     let new = seed_transcript_row(&rig, channel.id, session, "after-reattach", "pending").await?;
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
-        .await?;
+    store::set_telegram_agent_target(
+        &rig.pool,
+        channel.id,
+        &conversation,
+        Some(session),
+        None,
+        &[],
+    )
+    .await?;
 
     assert_eq!(
         assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)

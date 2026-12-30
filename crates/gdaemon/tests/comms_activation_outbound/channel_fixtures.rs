@@ -13,7 +13,9 @@ use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, SecretLookup,
 };
-use gobby_comms::attachments::{BindingComms, BindingSession, ConversationBindings};
+use gobby_comms::attachments::{
+    BindingComms, BindingSession, ConversationBindings, TranscriptPoint,
+};
 use gobby_comms::channels::{ChannelTools, channel_router};
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::polling::{InboundSink, PollingManager, SinkError};
@@ -245,6 +247,7 @@ impl BindingComms for Unused {
         _: Uuid,
         _: &'a str,
         _: Option<Uuid>,
+        _: Option<TranscriptPoint>,
         _: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         unreachable!("binding write")
@@ -254,7 +257,7 @@ impl BindingComms for Unused {
         unreachable!("binding write")
     }
 
-    fn transcript_offset<'a>(&'a self, _: &'a str) -> BoxFut<'a, u64> {
+    fn transcript_point<'a>(&'a self, _: &'a str) -> BoxFut<'a, Option<TranscriptPoint>> {
         unreachable!("binding lookup")
     }
 }

@@ -388,7 +388,8 @@ impl OperatorIo for NativeOperator {
             let file = tokio::task::spawn_blocking(move || open_transcript(&roots, &path))
                 .await
                 .map_err(|_| StoreError::Insert)?;
-            Ok(file.map(|file| (file, self.bindings.attachment_mirror_offset(session))))
+            let start = self.bindings.attachment_start(session);
+            Ok(file.map(|file| (file, start.map_or(0, |start| start.offset))))
         })
     }
 

@@ -435,11 +435,13 @@ impl TranscriptMirror for NativeTranscriptMirror {
     ) -> Effect<'a, Option<MirrorStart>> {
         Box::pin(async move {
             let session = session_id.parse().map_err(|_| unavailable())?;
-            Ok(Some(self.bindings.attachment_mirror_offset(session))
-                .filter(|offset| *offset > 0)
-                .map(|offset| MirrorStart {
-                    offset,
-                    expired: false,
+            Ok(self
+                .bindings
+                .attachment_start(session)
+                .filter(|start| start.offset > 0)
+                .map(|start| MirrorStart {
+                    offset: start.offset,
+                    expired: start.expired,
                     kept_for: TimeDelta::days(RETENTION_DAYS),
                 }))
         })
