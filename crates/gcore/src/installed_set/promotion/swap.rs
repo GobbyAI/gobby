@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use super::generations::{GenerationLock, promotion_refusal};
 use super::release::native::probe_native_version;
 use super::release::{
-    ReleaseIdentity, open_regular, recheck_component_release, write_release_identity,
+    ReleaseIdentity, file_digest, open_regular, recheck_component_release, write_release_identity,
 };
 use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory};
 use super::stamps::write_stamp;
@@ -45,19 +45,53 @@ pub struct ComponentSwapRequest<'a> {
 const CLIENT_ALIAS: &str = "gobby";
 const CLIENT_ALIAS_SOURCE: &str = ".gobby-source-sha256";
 
-fn client_alias_enabled(bin_dir: &Path) -> bool {
+fn client_alias_enabled(bin_dir: &Path) -> io::Result<bool> {
     // The naming cutover writes this stamp when it first publishes the alias.
-    fs::symlink_metadata(bin_dir.join(CLIENT_ALIAS_SOURCE)).is_ok_and(|meta| meta.is_file())
+    match fs::symlink_metadata(bin_dir.join(CLIENT_ALIAS_SOURCE)) {
+        Ok(metadata) => {
+            require_owner_controlled(&metadata, false, 0o022).map_err(|error| {
+                io::Error::new(error.kind(), format!("{CLIENT_ALIAS_SOURCE}: {error}"))
+            })?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
-/// Before the naming cutover only `gclient` is required. Afterward both names
-/// must be present and record the same build artifact before cutover can skip the swap.
+/// Before the naming cutover only `gclient` is required. Afterward the alias
+/// must have the expected source stamp and match the installed signed executable.
 pub fn client_alias_matches_source(bin_dir: &Path, artifact_sha256: &str) -> bool {
-    !client_alias_enabled(bin_dir)
-        || (fs::symlink_metadata(bin_dir.join(native_bin_name(CLIENT_ALIAS)))
-            .is_ok_and(|meta| meta.is_file())
-            && fs::read_to_string(bin_dir.join(CLIENT_ALIAS_SOURCE))
-                .is_ok_and(|source| source.trim() == artifact_sha256))
+    // Route invalid installations through the existing promotion path for a diagnostic.
+    check_client_alias_source(bin_dir, artifact_sha256).unwrap_or(false)
+}
+
+fn check_client_alias_source(bin_dir: &Path, artifact_sha256: &str) -> io::Result<bool> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let bin_dir = trusted_bin_dir(bin_dir)?;
+    if !client_alias_enabled(&bin_dir)? {
+        return Ok(true);
+    }
+    let _lock = GenerationLock::acquire(&bin_dir)?;
+    if !client_alias_enabled(&bin_dir)?
+        || fs::read_to_string(bin_dir.join(CLIENT_ALIAS_SOURCE))?.trim() != artifact_sha256
+    {
+        return Ok(false);
+    }
+
+    let alias = bin_dir.join(native_bin_name(CLIENT_ALIAS));
+    let client = bin_dir.join(native_bin_name("gclient"));
+    for path in [&alias, &client] {
+        let metadata = fs::symlink_metadata(path)?;
+        require_owner_controlled(&metadata, false, 0o022)?;
+        #[cfg(unix)]
+        if metadata.mode() & 0o100 == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(file_digest(&alias)? == file_digest(&client)?)
 }
 
 /// Promote one companion and settle its source-hash and version under the generation lock.
@@ -122,6 +156,8 @@ fn swap_component_locked(
     let receipt = recheck_component_release(name, &source, &bin_dir, receipt, probe_version)
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     check_component_stage(&bin_dir, directory, &source, staged)?;
+    let refresh_alias =
+        refresh_client_alias && name == "gclient" && client_alias_enabled(&bin_dir)?;
     let mut progress = PromotionProgress::retain_with_lock(lock, &[name], 1)?;
 
     let mut report = SwapReport::default();
@@ -156,7 +192,7 @@ fn swap_component_locked(
         )
     })
     .and_then(|()| {
-        if refresh_client_alias && name == "gclient" && client_alias_enabled(&bin_dir) {
+        if refresh_alias {
             install_binary_link(&bin_dir, CLIENT_ALIAS, &source, |from, to| {
                 check_component_stage(&bin_dir, directory, from, staged)?;
                 fs::rename(from, to)
