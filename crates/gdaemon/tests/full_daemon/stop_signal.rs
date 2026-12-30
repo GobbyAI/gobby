@@ -20,8 +20,6 @@ use super::{admission_open, start_daemon, test_hub, wait_for};
 const COPY: &str = "GOBBY_FIXTURE_STOP_SIGNAL_IDENTITY";
 /// Set when that copy stops the daemon for a restart.
 const RESTART: &str = "GOBBY_FIXTURE_STOP_SIGNAL_RESTART";
-/// The last recorded stop. It stays after the daemon ends.
-const SOURCE: &str = "shutdown_source.json";
 
 #[derive(clap::Parser)]
 struct Line {
@@ -98,8 +96,9 @@ fn an_unavailable_daemon_gets_the_signal() -> anyhow::Result<()> {
     assert!(pid_alive(identity.pid), "the daemon still runs");
 
     signal_without_a_worker(&daemon, &identity, false)?;
-    let source = std::fs::read_to_string(home.join(SOURCE)).unwrap_or_default();
-    assert!(!source.contains("cli_restart"), "a stop records no restart");
+    let record = last_stop(&home)?;
+    assert_eq!(record["source"], "cli_stop");
+    assert_eq!(record["intent"], "stop");
     daemon.teardown()?;
     Ok(())
 }
@@ -116,13 +115,19 @@ fn a_restart_is_recorded_before_an_unavailable_daemon_is_signalled() -> anyhow::
         read_checked_daemon(&home.join("gobby.pid"))?.context("the daemon holds its singleton")?;
 
     signal_without_a_worker(&daemon, &identity, true)?;
-    let source = std::fs::read(home.join(SOURCE)).context("no stop was recorded")?;
-    let record: Value = serde_json::from_slice(&source)?;
+    let record = last_stop(&home)?;
     assert_eq!(record["source"], "cli_restart");
     assert_eq!(record["intent"], "restart");
     assert_eq!(record["details"]["restart_scope"], "supervisor");
     daemon.teardown()?;
     Ok(())
+}
+
+/// The last recorded stop. A stopping daemon can consume the active record, but not this one.
+fn last_stop(home: &Path) -> anyhow::Result<Value> {
+    let record =
+        std::fs::read(home.join("shutdown_source.json")).context("no stop was recorded")?;
+    Ok(serde_json::from_slice(&record)?)
 }
 
 /// Kills the worker, then has the one-shot end the daemon, which cannot stop itself.

@@ -195,7 +195,7 @@ pub(crate) struct Ports<'a> {
     pub table: &'a dyn ProcessTable,
     pub guard: &'a dyn HandoffGuardPort,
     pub process: &'a dyn TargetProcess,
-    pub marker: &'a dyn RestartMarker,
+    pub marker: &'a dyn StopMarker,
     /// How long the signalled process may take to exit.
     pub exit_limit: Duration,
 }
@@ -206,19 +206,19 @@ pub(crate) trait TargetProcess: Send + Sync {
     fn presence(&self, identity: &CheckedDaemonIdentity) -> ProcessPresence;
 }
 
-/// The restart record that a signalled daemon reads while it stops.
-pub(crate) trait RestartMarker {
-    /// Whether the record was written.
-    fn publish(&self) -> bool;
+/// The stop record that the signalled daemon and the hooks of running seats read.
+pub(crate) trait StopMarker {
+    /// Records a stop, or a restart of the whole daemon. Whether the record was written.
+    fn publish(&self, restart: bool) -> bool;
     /// Removes the record that this process wrote. Another writer's record stays.
     fn withdraw(&self);
 }
 
 /// The record in the Gobby home.
-struct HomeMarker<'a>(&'a Path);
+pub(crate) struct HomeMarker<'a>(pub &'a Path);
 
-impl RestartMarker for HomeMarker<'_> {
-    fn publish(&self) -> bool {
+impl StopMarker for HomeMarker<'_> {
+    fn publish(&self, _restart: bool) -> bool {
         false
     }
 

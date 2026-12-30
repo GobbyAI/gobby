@@ -193,12 +193,12 @@ struct Marker {
     events: Events,
 }
 
-impl RestartMarker for Marker {
-    fn publish(&self) -> bool {
-        lock(&self.events).push(if self.written {
-            "marker"
-        } else {
-            "marker_failed"
+impl StopMarker for Marker {
+    fn publish(&self, restart: bool) -> bool {
+        lock(&self.events).push(match (self.written, restart) {
+            (true, true) => "restart_marker",
+            (true, false) => "marker",
+            (false, _) => "marker_failed",
         });
         self.written
     }
@@ -418,8 +418,8 @@ fn refused(reason: &'static str) -> Outcome {
 #[tokio::test]
 async fn the_proven_daemon_gets_one_sigterm() -> anyhow::Result<()> {
     for (force, events) in [
-        (false, vec!["guard", "term", "exit", "release"]),
-        (true, vec!["term", "exit"]),
+        (false, vec!["guard", "marker", "term", "exit", "release"]),
+        (true, vec!["marker", "term", "exit"]),
     ] {
         for answer in [UNAVAILABLE, Answer(503, "not json")] {
             let seen = attempt(Scenario {
@@ -632,7 +632,7 @@ async fn a_pending_handoff_or_an_unread_lock_holds_the_signal() -> anyhow::Resul
         })
         .await?;
         assert_eq!(forced.outcome, Outcome::Signalled);
-        assert_eq!(forced.events, ["term", "exit"]);
+        assert_eq!(forced.events, ["marker", "term", "exit"]);
     }
     Ok(())
 }
@@ -644,15 +644,20 @@ async fn a_daemon_that_outlives_the_limit_gets_one_sigkill() -> anyhow::Result<(
             false,
             Exit::AfterKill,
             Outcome::Killed,
-            vec!["guard", "term", "kill", "exit", "release"],
+            vec!["guard", "marker", "term", "kill", "exit", "release"],
         ),
         (
             true,
             Exit::AfterKill,
             Outcome::Killed,
-            vec!["term", "kill", "exit"],
+            vec!["marker", "term", "kill", "exit"],
         ),
-        (true, Exit::Never, Outcome::Incomplete, vec!["term", "kill"]),
+        (
+            true,
+            Exit::Never,
+            Outcome::Incomplete,
+            vec!["marker", "term", "kill"],
+        ),
     ] {
         let started = Instant::now();
         let seen = attempt(Scenario {
@@ -740,9 +745,9 @@ async fn a_restart_is_asked_for_and_recorded_before_the_signal() -> anyhow::Resu
         (
             false,
             true,
-            vec!["guard", "marker", "term", "exit", "release"],
+            vec!["guard", "restart_marker", "term", "exit", "release"],
         ),
-        (true, true, vec!["marker", "term", "exit"]),
+        (true, true, vec!["restart_marker", "term", "exit"]),
         // The stop goes on without the record.
         (true, false, vec!["marker_failed", "term", "exit"]),
     ] {
@@ -770,19 +775,28 @@ async fn a_restart_is_asked_for_and_recorded_before_the_signal() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn a_restart_without_a_signal_leaves_no_record() -> anyhow::Result<()> {
+async fn a_stop_without_a_signal_leaves_no_record() -> anyhow::Result<()> {
     use Owners::{Nobody, Other, Own};
     let restart = Scenario {
         force: true,
         restart: true,
         ..REFUSING_DAEMON
     };
+    // Each proof reads the table twice. The third proof belongs to the signal itself.
+    let changed_before_the_signal = Scenario {
+        owners: &[Own, Own, Own, Own, Other],
+        ..restart
+    };
     for (index, (scenario, expected, events)) in [
-        // Each proof reads the table twice. The third proof belongs to the signal itself.
+        (
+            changed_before_the_signal,
+            refused("owner_mismatch"),
+            vec!["restart_marker", "withdraw"],
+        ),
         (
             Scenario {
-                owners: &[Own, Own, Own, Own, Other],
-                ..restart
+                restart: false,
+                ..changed_before_the_signal
             },
             refused("owner_mismatch"),
             vec!["marker", "withdraw"],
@@ -841,26 +855,31 @@ async fn a_restart_without_a_signal_leaves_no_record() -> anyhow::Result<()> {
 }
 
 #[test]
-fn the_home_marker_records_a_supervisor_restart_and_removes_only_its_own() -> anyhow::Result<()> {
+fn the_home_marker_records_the_stop_and_removes_only_its_own() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let paths =
         ["shutdown_source.json", "shutdown_intent_active.json"].map(|name| home.path().join(name));
     let marker = HomeMarker(home.path());
 
-    assert!(marker.publish(), "the record is written");
-    for path in &paths {
-        let record: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        assert_eq!(record["source"], "cli_restart");
-        assert_eq!(record["intent"], "restart");
-        assert_eq!(record["sender_pid"], std::process::id());
-        assert_eq!(record["details"]["restart_scope"], "supervisor");
-    }
-    marker.withdraw();
-    for path in &paths {
-        assert!(!path.exists(), "{}", path.display());
+    for (restart, source, intent, scope) in [
+        (false, "cli_stop", "stop", Value::Null),
+        (true, "cli_restart", "restart", "supervisor".into()),
+    ] {
+        assert!(marker.publish(restart), "{source} is written");
+        for path in &paths {
+            let record: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            assert_eq!(record["source"], source);
+            assert_eq!(record["intent"], intent);
+            assert_eq!(record["sender_pid"], std::process::id());
+            assert_eq!(record["details"]["restart_scope"], scope);
+        }
+        marker.withdraw();
+        for path in &paths {
+            assert!(!path.exists(), "{}", path.display());
+        }
     }
 
-    assert!(marker.publish(), "the record is written again");
+    assert!(marker.publish(true), "the record is written again");
     let other = format!(
         r#"{{"source":"cli_restart","intent":"restart","sender_pid":{OTHER},"timestamp":1.0}}"#
     );
