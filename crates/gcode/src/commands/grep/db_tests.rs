@@ -770,7 +770,11 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
             "src/context.rs",
             &[
                 (0, 1, "before context line"),
-                (1, 2, "prefilterneedle in second chunk\nanother scopedneedle"),
+                (
+                    1,
+                    2,
+                    "prefilterneedle in second chunk\nanother scopedneedle",
+                ),
             ],
         ),
     ];
