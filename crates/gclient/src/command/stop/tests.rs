@@ -552,6 +552,10 @@ async fn a_replaced_daemon_is_not_stopped() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let (original, identity) = holder(home.path())?;
         let (listener, context) = mock(home.path()).await?;
+        fs::write(
+            home.path().join("bootstrap.yaml"),
+            format!("daemon_port: {}\n", listener.local_addr()?.port()),
+        )?;
         let server = async {
             let (request, socket) = receive(&listener).await?;
             assert!(request.starts_with(&format!("GET {PROTECTED_RUNS} HTTP/1.1")));

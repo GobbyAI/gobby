@@ -1,21 +1,23 @@
 //! The readiness and liveness polls that the lifecycle verbs share.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::Duration;
 
+use gobby_core::pid_file::CheckedDaemonIdentity;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::{sleep_until, Instant};
 
 use super::operator::{escape_terminal_text, probe::Probe, OperatorClient};
+use super::stop::checked_identity;
 
 pub(super) const HEALTH_PATH: &[&str] = &["api", "health"];
 const STARTUP_PATH: &[&str] = &["api", "admin", "startup-progress"];
 const READINESS_INTERVAL: Duration = Duration::from_millis(500);
 const STOP_INTERVAL: Duration = Duration::from_millis(250);
 
-#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListenerOwner {
     Daemon,
@@ -24,7 +26,6 @@ pub(super) enum ListenerOwner {
 }
 
 /// Check whether the given PID is the only observed listener on the local port.
-#[cfg(unix)]
 pub(super) async fn listener_owner(
     pid: u32,
     port: u16,
@@ -38,6 +39,25 @@ pub(super) async fn listener_owner(
         }
     })
     .await
+}
+
+/// The singleton's daemon, once it is also proved to be the only listener on its port.
+pub(super) async fn serving_daemon(
+    pid_file: &Path,
+    port: u16,
+) -> Result<Option<CheckedDaemonIdentity>, String> {
+    let Some(identity) = checked_identity(pid_file.to_owned()).await? else {
+        return Ok(None);
+    };
+    match listener_owner(identity.pid, port).await {
+        Ok(ListenerOwner::Daemon) => Ok(Some(identity)),
+        Ok(ListenerOwner::Unobserved) => Ok(None),
+        Ok(ListenerOwner::Foreign) => Err(format!(
+            "the listener on port {port} does not belong exclusively to daemon PID {}",
+            identity.pid
+        )),
+        Err(_) => Err("could not inspect the daemon's listener".into()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
