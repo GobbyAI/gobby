@@ -506,6 +506,65 @@ pub(crate) async fn store_intent(
     }))
 }
 
+/// The attempt that `run` and its terminal are on now, with the request time of the stored
+/// intent, which tells that intent from a later one.
+const INTENT_ATTEMPT: &str = "jsonb_build_object(
+    'requested_at', EXTRACT(EPOCH FROM run.termination_requested_at),
+    'started_at', EXTRACT(EPOCH FROM run.started_at),
+    'terminal_id', run.terminal_id,
+    'attempt_generation',
+        (SELECT attempt_generation FROM terminals WHERE id = run.terminal_id))";
+
+/// Names the run's current attempt beside the intent just stored, and returns the intent's
+/// request time. Whoever finds the intent later asks [`withdraw_replaced_intent`] first. The
+/// caller holds the run's and the terminal's locks.
+pub(crate) async fn bind_intent(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<Option<SystemTime>, RunReadError> {
+    let row = tx
+        .query_one(
+            &format!(
+                "UPDATE agent_runs AS run
+                 SET resume_metadata_json = COALESCE(run.resume_metadata_json, '{{}}'::jsonb)
+                     || jsonb_build_object('terminal_intent_attempt', {INTENT_ATTEMPT})
+                 WHERE run.id = $1
+                 RETURNING run.termination_requested_at"
+            ),
+            &[&run_id],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// Clears the run's stored intent when [`bind_intent`] named another attempt for it than the
+/// one the run is on now, and returns whether it did. An intent that names no attempt stays.
+/// The caller holds the run's and the terminal's locks.
+pub(crate) async fn withdraw_replaced_intent(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<bool, RunReadError> {
+    let withdrawn = tx
+        .execute(
+            &format!(
+                "UPDATE agent_runs AS run
+                 SET pending_terminal_action = NULL,
+                     pending_terminal_reason = NULL,
+                     termination_requested_at = NULL,
+                     updated_at = statement_timestamp()
+                 WHERE run.id = $1
+                   AND run.status IN ('pending', 'running')
+                   AND run.resume_metadata_json -> 'terminal_intent_attempt' -> 'requested_at'
+                       = to_jsonb(EXTRACT(EPOCH FROM run.termination_requested_at))
+                   AND run.resume_metadata_json -> 'terminal_intent_attempt'
+                       <> {INTENT_ATTEMPT}"
+            ),
+            &[&run_id],
+        )
+        .await?;
+    Ok(withdrawn == 1)
+}
+
 /// Terminal text to keep with a run, and what its snapshot had to drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCapture<'a> {

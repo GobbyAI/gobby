@@ -56,6 +56,7 @@ use crate::capture::{
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     Admitted, CaptureState, IntentOutcome, TerminationIntent, status_from_stored, store_intent,
+    withdraw_replaced_intent,
 };
 
 pub mod process;
@@ -625,7 +626,8 @@ struct Admission {
 /// Lock the run, its terminal and its child session, in the order every ending takes them, and
 /// check it again. `own` is stored as the run's intent; without it the stored intent is read,
 /// since a writer can replace the action and keep the request time. `None` when the run is no
-/// longer the one selected.
+/// longer the one selected, or when its stored intent was for a replaced attempt, which
+/// withdraws the intent.
 async fn admit(
     tx: &Transaction<'_>,
     machine_id: Uuid,
@@ -657,6 +659,10 @@ async fn admit(
     let incarnation = current.incarnation();
     let counters = current.counters;
     let Some((action, reason)) = own else {
+        // An intent for a replaced attempt ends nothing.
+        if withdraw_replaced_intent(tx, run.id).await? {
+            return Ok(None);
+        }
         let selected = run.intent.as_ref().map(|intent| intent.requested_at);
         return Ok(current
             .intent

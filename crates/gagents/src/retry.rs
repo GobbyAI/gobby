@@ -19,7 +19,7 @@ use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, store_intent,
-    superseded,
+    superseded, withdraw_replaced_intent,
 };
 
 /// An active run whose termination was recorded, or whose session ended under a terminal that
@@ -262,7 +262,8 @@ enum Admission {
 /// candidate: the same terminal, start time, stored intent and request time, and for a
 /// candidate selected for its ended session, the same child, a terminal that may still run
 /// and a session that still ended. That session is the child, or with no child, one linked
-/// to the run. `None` when it is not.
+/// to the run. `None` when it is not, or when its intent was for a replaced attempt, which
+/// withdraws the intent.
 /// A run that is gone or no longer active is reported as the intent write finds it.
 async fn admit(
     tx: &Transaction<'_>,
@@ -314,6 +315,7 @@ async fn admit(
         || action != candidate.action.map(TerminalAction::as_str)
         || reason != candidate.reason.as_deref()
         || requested_at != candidate.requested_at
+        || withdraw_replaced_intent(tx, candidate.run_id).await?
     {
         return Ok(None);
     }

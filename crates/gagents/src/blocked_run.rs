@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
@@ -26,8 +25,8 @@ use crate::effects::EffectFailure;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, release_intent,
-    status_from_stored, store_intent,
+    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
+    release_intent, status_from_stored, store_intent,
 };
 
 /// What only the daemon side knows about a run that is about to end.
@@ -346,14 +345,9 @@ async fn admit(
         IntentOutcome::NotActive { status } => return Ok(Err(StopFailure::NotActive { status })),
         IntentOutcome::NotFound => return Ok(Err(StopFailure::NotFound)),
     };
-    let requested_at: Option<SystemTime> = tx
-        .query_one(
-            "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-            &[&intent.run_id],
-        )
-        .await?
-        .get(0);
-    admitted.requested_at = Some(requested_at);
+    // The intent outlives this call when the stop fails or the daemon goes, so it names its
+    // attempt.
+    admitted.requested_at = Some(bind_intent(tx, intent.run_id).await?);
     Ok(Ok(Admission {
         admitted,
         attempt: Some((state, TerminalIncarnation::from(&own))),
