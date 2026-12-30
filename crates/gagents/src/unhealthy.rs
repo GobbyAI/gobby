@@ -626,8 +626,8 @@ struct Admission {
 /// Lock the run, its terminal and its child session, in the order every ending takes them, and
 /// check it again. `own` is stored as the run's intent; without it the stored intent is read,
 /// since a writer can replace the action and keep the request time. `None` when the run is no
-/// longer the one selected, or when its stored intent was for a replaced attempt, which
-/// withdraws the intent.
+/// longer the one selected, when its terminal is not proven to be its own on this machine, or
+/// when its stored intent was for a replaced attempt, which withdraws the intent.
 async fn admit(
     tx: &Transaction<'_>,
     machine_id: Uuid,
@@ -643,8 +643,11 @@ async fn admit(
     else {
         return Ok(None);
     };
-    if let Some(terminal) = row.get::<_, Option<Uuid>>(0) {
-        get_for_update(tx, terminal).await?;
+    if let Some(terminal) = row.get::<_, Option<Uuid>>(0)
+        && let Some(terminal) = get_for_update(tx, terminal).await?
+        && (terminal.machine_id != machine_id || terminal.agent_run_id != Some(run.id))
+    {
+        return Ok(None);
     }
     if let Some(child) = row.get::<_, Option<Uuid>>(1) {
         tx.execute("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", &[&child])

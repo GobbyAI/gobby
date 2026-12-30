@@ -203,9 +203,10 @@ pub async fn fail_uninitialized_run(
 /// Stops the pending or live terminal of `run`, selected by [`uninitialized_runs`], and
 /// fails the run with its timeout error, as `_terminate_terminal_run` in
 /// `src/gobby/agents/agent_health.py` does. `None` means the run was not stopped: its exit
-/// is not a terminal, it is no longer selected the same way, it already holds a terminal
-/// intent, it became another instance before its terminal was stopped, or the host holds
-/// another attempt of the terminal, which releases the intent stored here.
+/// is not a terminal, it is no longer selected the same way, its terminal is not proven to be
+/// its own on this machine, it already holds a terminal intent, it became another instance
+/// before its terminal was stopped, or the host holds another attempt of the terminal, which
+/// releases the intent stored here.
 ///
 /// The fail intent is stored in the transaction that holds the run, terminal and child
 /// session locks and selects the run again with the same exit, start time and child
@@ -252,9 +253,13 @@ pub async fn stop_uninitialized_run(
     };
     let admission = pool
         .fenced_transaction(None, async |tx| {
-            let incarnation = match requalify(tx, machine_id, init_timeout, run).await? {
-                Some(locked) if !locked.intent_pending => locked.incarnation,
-                _ => return Ok(None),
+            let Some(Locked {
+                intent_pending: false,
+                incarnation: Some(incarnation),
+                ..
+            }) = requalify(tx, machine_id, init_timeout, run).await?
+            else {
+                return Ok(None);
             };
             let outcome = store_intent(tx, &intent).await?;
             let requested_at = match outcome {
@@ -292,8 +297,15 @@ pub async fn stop_uninitialized_run(
             superseded_only,
         )
     };
-    let bound = incarnation.as_ref();
-    let stopped = match stop_recorded(pool, terminal, &intent, state, Some(&admitted), bound).await
+    let stopped = match stop_recorded(
+        pool,
+        terminal,
+        &intent,
+        state,
+        Some(&admitted),
+        Some(&incarnation),
+    )
+    .await
     {
         // The host holds a newer attempt of the terminal, which this intent does not own.
         Err(StopFailure::OtherAttempt) => {
@@ -328,7 +340,7 @@ pub async fn stop_uninitialized_run(
         &stopped,
         None,
         Some(&admitted),
-        bound.map_or(EndBinding::Run, EndBinding::Terminal),
+        EndBinding::Terminal(&incarnation),
     )
     .await?;
     // Still active: the run, its intent or its terminal's attempt was replaced.
@@ -346,7 +358,8 @@ struct Locked {
     terminal_exited: bool,
     /// Whether any part of a terminal intent is stored.
     intent_pending: bool,
-    /// The terminal attempt read under the terminal row's lock.
+    /// The terminal attempt read under the terminal row's lock. `None` when the terminal is not
+    /// proven to be the run's own on this machine.
     incarnation: Option<TerminalIncarnation>,
 }
 
@@ -379,6 +392,9 @@ async fn requalify(
     if let Some(terminal_id) = terminal_id {
         incarnation = get_for_update(tx, terminal_id)
             .await?
+            .filter(|terminal| {
+                terminal.machine_id == machine_id && terminal.agent_run_id == Some(run.id)
+            })
             .as_ref()
             .map(TerminalIncarnation::from);
     }

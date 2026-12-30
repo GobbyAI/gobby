@@ -273,8 +273,8 @@ enum Admission {
 /// candidate: the same terminal, start time, stored intent and request time, and for a
 /// candidate selected for its ended session, the same child, a terminal that may still run
 /// and a session that still ended. That session is the child, or with no child, one linked
-/// to the run. `None` when it is not, or when its intent was for a replaced attempt, which
-/// withdraws the intent.
+/// to the run. `None` when it is not, when the terminal is not proven to be the run's own on
+/// its machine, or when its intent was for a replaced attempt, which withdraws the intent.
 /// A run that is gone or no longer active is reported as the intent write finds it.
 async fn admit(
     tx: &Transaction<'_>,
@@ -285,7 +285,8 @@ async fn admit(
         .query_opt(
             "SELECT status IN ('pending', 'running'), terminal_id, child_session_id,
                     pending_terminal_action, pending_terminal_reason,
-                    result, capture_id, capture_revision, started_at, termination_requested_at
+                    result, capture_id, capture_revision, started_at, termination_requested_at,
+                    machine_id
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&candidate.run_id],
         )
@@ -301,6 +302,12 @@ async fn admit(
     let mut locked = None;
     if let Some(terminal_id) = terminal_id {
         locked = get_for_update(tx, terminal_id).await?;
+    }
+    if locked.as_ref().is_some_and(|terminal| {
+        terminal.machine_id != row.get::<_, Uuid>(10)
+            || terminal.agent_run_id != Some(candidate.run_id)
+    }) {
+        return Ok(None);
     }
     let terminal_runs = locked
         .as_ref()
