@@ -87,7 +87,7 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
     }
 
     /// Settings that certainly cannot be used read as missing, so Stop goes on with the
-    /// defaults as Python does. Only an unanswered read stays unavailable.
+    /// defaults as Python does. An unanswered or untrusted read stays unavailable.
     pub(super) async fn read_project_metadata(
         &self,
         project_path: &str,
@@ -213,7 +213,13 @@ fn read_registered_metadata(
         }
         Ok(Some(_)) => Err("project.json names another project".into()),
         Ok(None) => Ok(Read::Missing),
-        Err(MetadataRefusal::LockDeadline) => Ok(Read::Unavailable),
+        // These say nothing about the settings in force, so Stop waits for a trusted read.
+        Err(
+            MetadataRefusal::LockDeadline
+            | MetadataRefusal::LockInvalid
+            | MetadataRefusal::PendingRecovery
+            | MetadataRefusal::RecoveryInvalid,
+        ) => Ok(Read::Unavailable),
         Err(refusal) => Err(format!("project.json was refused: {refusal:?}")),
     }
 }

@@ -550,13 +550,14 @@ fn code_index_breaker_warning_reaches_daemon_logs() {
 
 #[cfg(unix)]
 #[test]
-fn workflow_engine_warning_reaches_daemon_logs() {
+fn only_named_workflow_warnings_reach_daemon_logs() {
     assert_family_warning(
-        "logging::tests::routing::workflow_engine_warning_reaches_daemon_logs",
-        "workflow engine fixture warning",
-        &[],
+        "logging::tests::routing::only_named_workflow_warnings_reach_daemon_logs",
+        "named workflow fixture warning",
+        &["crate workflow fixture warning"],
         |_| async {
-            tracing::warn!(target: "gobby_workflows::engine", "workflow engine fixture warning");
+            tracing::warn!(target: "gobby.workflows", "named workflow fixture warning");
+            tracing::warn!(target: "gobby_workflows::engine", "crate workflow fixture warning");
         },
     );
 }

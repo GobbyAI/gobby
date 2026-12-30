@@ -222,6 +222,23 @@ fn a_stop_in_a_linked_worktree_reads_its_validation_evidence() -> Result<()> {
 }
 
 #[test]
+fn a_stop_blocks_and_logs_why_while_the_project_settings_cannot_be_trusted() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let paths = seed_failed_validation(&hub)?;
+    let recovery = Path::new(&hub.project_dir).join(".gobby/.project-update-recovery");
+    std::fs::write(recovery, "")?;
+    let (blocked, log) = stop_in(&hub, paths, json!({"validation_detection.enabled": false}))?;
+    ensure!(blocked, "an unread fact blocks");
+    ensure!(
+        log.matches("gobby.workflows: Stop analysis project metadata read refused")
+            .count()
+            == 1,
+        "one line under a logged target names the reason: {log}"
+    );
+    Ok(())
+}
+
+#[test]
 fn a_stop_uses_the_default_settings_when_project_json_is_malformed() -> Result<()> {
     for (values, expected) in [
         (json!({}), true),

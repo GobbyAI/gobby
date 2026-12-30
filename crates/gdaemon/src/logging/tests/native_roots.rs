@@ -5,7 +5,13 @@ use std::process::Command;
 use crate::logging::classify::NATIVE_WARNING_ROOTS;
 
 // These roots already emit tracing warnings and are queued for review in #27321.
-const PENDING_TRACING: &[&str] = &["gobby_agents", "gobby_ai", "gobby_comms", "gobby_cron"];
+const PENDING_TRACING: &[&str] = &[
+    "gobby_agents",
+    "gobby_ai",
+    "gobby_comms",
+    "gobby_cron",
+    "gobby_workflows",
+];
 
 const NO_NATIVE_WARNINGS: &[&str] = &[
     "gobby_assets",

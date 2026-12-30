@@ -1041,6 +1041,55 @@ async fn found_work_project_metadata_distinguishes_absence_from_admission_refusa
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn found_work_project_metadata_waits_for_a_trusted_read() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    let (_database, pool) = checkout_database().await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.to_str().expect("UTF-8 fixture");
+    let gobby = root.join(".gobby");
+    std::fs::create_dir(&gobby)?;
+    let metadata = json!({"id": PROJECT});
+    std::fs::write(gobby.join("project.json"), metadata.to_string())?;
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &path],
+        )
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+
+    let lock = gobby.join(".project.json.lock");
+    symlink(root.join("elsewhere"), &lock)?;
+    let lock_invalid = reads.found_work_project_metadata(path).await;
+    std::fs::remove_file(&lock)?;
+
+    let recovery = gobby.join(".project-update-recovery");
+    std::fs::write(&recovery, "")?;
+    let recovery_invalid = reads.found_work_project_metadata(path).await;
+    std::fs::remove_file(&recovery)?;
+
+    std::fs::DirBuilder::new().mode(0o700).create(&recovery)?;
+    std::fs::write(recovery.join("interrupted"), "")?;
+    let pending_recovery = reads.found_work_project_metadata(path).await;
+    std::fs::remove_dir_all(&recovery)?;
+
+    assert_eq!(
+        [lock_invalid, recovery_invalid, pending_recovery],
+        [Read::Unavailable, Read::Unavailable, Read::Unavailable]
+    );
+    assert_eq!(
+        reads.found_work_project_metadata(path).await,
+        Read::Available(metadata.as_object().expect("object fixture").clone()),
+        "the repaired folder is read again"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn found_work_project_metadata_reads_registered_worktrees_and_clones() -> Result<()> {
     let (_database, pool) = checkout_database().await?;
