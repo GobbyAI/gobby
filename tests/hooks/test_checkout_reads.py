@@ -198,6 +198,40 @@ async def test_path_facts_retries_first_entry_cut_by_reply_budget(
 
 
 @pytest.mark.asyncio
+async def test_path_facts_refuses_a_cut_singleton_without_latching_delivery(
+    node: FakeNode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cwd = str(tmp_path)
+    path = f"{cwd}/alpha.txt"
+    node.add_file(NODE_MACHINE, path, b"alpha")
+    node.set_checkout(NODE_MACHINE, cwd, root=cwd, project_id="project-a")
+    send = node.send
+
+    async def budgeted_send(
+        machine_id: str, command: str, payload: dict[str, Any], timeout_ms: int
+    ) -> dict[str, Any]:
+        reply = await send(machine_id, command, payload, timeout_ms)
+        if len(node.requests) == 1:
+            reply["files"][0]["data"] = ""
+            reply["files"][0]["truncated"] = True
+        return reply
+
+    monkeypatch.setattr(node, "send", budgeted_send)
+    with delivery_scope(NODE_MACHINE, asyncio.get_running_loop(), cwd):
+        with pytest.raises(CheckoutReadUnavailable) as refusal:
+            await asyncio.to_thread(path_facts, [path], read_limit=64)
+        assert refusal.value.code == "truncated"
+        assert len(node.requests) == 1
+
+        facts = await asyncio.to_thread(path_facts, [path], read_limit=64)
+        assert [(fact.path, fact.data, fact.truncated) for fact in facts.files] == [
+            (path, b"alpha", False)
+        ]
+
+    assert [request[2]["query"]["paths"] for request in node.requests] == [[path], [path]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("code", [*_LATCHING, *_NON_LATCHING])
 async def test_unavailable_answers_latch_per_delivery(
     node: FakeNode, tmp_path: Path, code: str
