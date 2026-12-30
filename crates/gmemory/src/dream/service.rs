@@ -613,7 +613,7 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         aggregate: bool,
     ) -> Result<Admission, DreamServiceError> {
         // A queued launch and its spawned job both belong to the same lease.
-        let capture = self.capture().map_err(DreamStoreError::from)?;
+        let capture = self.capture()?;
         let mut background = self.background.lock().await;
         if !matches!(background.state, BackgroundState::Open) {
             return Err(DreamServiceError::ShuttingDown);
@@ -638,20 +638,20 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
     }
 
     /// Runs `work` as a job of this service, so a suspend, a stop or a caller that goes away ends it.
-    /// `None` says that the service is closed or closed before the work was done.
+    /// `None` says that the service is closed or closed before the work was done. The job keeps the
+    /// caller's fence. Without one it uses the pool's own, so a local revoke still refuses it.
     async fn own<T: Send + 'static>(
         &self,
         work: impl Future<Output = T> + Send + 'static,
-    ) -> Result<Option<T>, TransactionError> {
-        let capture = self.capture()?;
+    ) -> Option<T> {
         let answer = {
             let mut background = self.background.lock().await;
             if !matches!(background.state, BackgroundState::Open) {
-                return Ok(None);
+                return None;
             }
             while background.jobs.try_join_next().is_some() {}
             let (mut reply, answer) = oneshot::channel();
-            background.jobs.spawn(capture.scope(async move {
+            background.jobs.spawn(FenceCapture::carry(async move {
                 tokio::select! {
                     output = work => drop(reply.send(output)),
                     () = reply.closed() => {}
@@ -659,7 +659,7 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
             }));
             answer
         };
-        Ok(answer.await.ok())
+        answer.await.ok()
     }
 
     pub async fn run(
@@ -687,7 +687,6 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
             service.execute_admission(admission).await
         })
         .await
-        .map_err(DreamStoreError::from)?
         .ok_or(DreamServiceError::ShuttingDown)?
     }
 
@@ -696,7 +695,6 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         let run = self
             .own(async move { service.execute_with_settings(id, None).await })
             .await
-            .map_err(DreamStoreError::from)?
             .ok_or(DreamServiceError::ShuttingDown)?;
         Ok(run?)
     }
@@ -706,7 +704,6 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         let service = Arc::clone(self);
         self.own(async move { service.nightly().await })
             .await
-            .map_err(DreamStoreError::from)?
             .ok_or(DreamServiceError::ShuttingDown)?
     }
 
@@ -714,7 +711,7 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
     pub async fn revert(self: &Arc<Self>, id: Uuid) -> Result<Value, DreamApplyError> {
         let service = Arc::clone(self);
         self.own(async move { service.revert_and_reconcile(id).await })
-            .await?
+            .await
             .ok_or(DreamApplyError::ShuttingDown)?
     }
 
@@ -722,17 +719,17 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         let capture = self.capture();
         let owned = self.can_reconcile();
         let mut background = self.background.lock().await;
-        let mut prepare: Result<(), DreamStoreError> = Ok(());
+        let mut prepare = Ok(());
         if owned && self.can_reconcile() {
             match background.state {
                 BackgroundState::Open => match capture {
                     Ok(capture) => background.state = BackgroundState::Stopping(capture),
                     Err(error) => {
                         background.state = BackgroundState::Stopped;
-                        prepare = Err(error.into());
+                        prepare = Err(error);
                     }
                 },
-                BackgroundState::Stopping(_) => prepare = capture.map(|_| ()).map_err(Into::into),
+                BackgroundState::Stopping(_) => prepare = capture.map(|_| ()),
                 BackgroundState::Stopped => {}
                 BackgroundState::Suspended => background.state = BackgroundState::Stopped,
             }
@@ -762,11 +759,11 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         )
     }
 
-    fn capture(&self) -> Result<FenceCapture, TransactionError> {
+    fn capture(&self) -> Result<FenceCapture, DreamStoreError> {
         if let Some(capture) = FenceCapture::current_for(&self.store.pool) {
             Ok(capture)
         } else if FenceCapture::current().is_some() {
-            Err(TransactionError::Unfenced)
+            Err(TransactionError::Unfenced.into())
         } else {
             Ok(self.store.pool.capture_fence())
         }
