@@ -373,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_config_refuses_before_capture() {
         let started = Cell::new(false);
-        let result = capture_with_config(
+        let result: Result<(), String> = capture_with_config(
             ready(Err(std::io::Error::other("fixture hub unavailable").into())),
             async |_, _| {
                 started.set(true);
