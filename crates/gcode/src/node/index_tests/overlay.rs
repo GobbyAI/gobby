@@ -225,6 +225,37 @@ fn overlay_filtered_final_batch_tombstones_only_in_scope() -> anyhow::Result<()>
     Ok(())
 }
 
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires the PostgreSQL test database"
+)]
+#[serial_test::serial(serial_db)]
+fn overlay_rejects_mismatched_facts_before_writing_any_selector() -> anyhow::Result<()> {
+    let (mut h, _parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
+    let present = overlay.hashes();
+    overlay.write("src/lib.rs", "pub fn changed_after_hashing() {}\n");
+    let paths = ["src/lib.rs".to_owned()];
+    let ctx = hub.context(&scope).map_err(route_error)?;
+    let files = parse_facts(&ctx, &overlay.request(true), &paths)?;
+
+    let error = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope,
+            full: true,
+            path_filter: None,
+            files,
+            final_batch: Some(final_batch(&present, &paths)),
+        },
+    )
+    .expect_err("mismatched contents must be refused before apply");
+
+    assert_eq!(error.code, "invalid_index_batch");
+    assert!(h.rows(&overlay)?.states.is_empty());
+    Ok(())
+}
+
 fn indexed_parent_and_overlay() -> anyhow::Result<(Harness, Project, Project, HubScope, NodeScope)>
 {
     let mut h = Harness::new()?;
