@@ -18,7 +18,6 @@ mod model_tests;
 #[cfg(all(test, unix))]
 mod reply_tests;
 mod runtime;
-#[cfg(test)]
 pub(crate) mod shared;
 
 pub use runtime::SpeechRuntime;
@@ -87,6 +86,10 @@ pub trait SpeechEngine: Send + Sync {
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>>;
     /// Releases the engine's connections and cancels its live replies.
     fn unload(&self) -> BoxFut<'_, ()>;
+    /// Retires a cached model so the same selected engine can serve again.
+    fn retire_idle(&self) -> BoxFut<'_, ()> {
+        self.unload()
+    }
 }
 
 /// Trusted process and model paths supplied by the host for local speech.

@@ -103,6 +103,7 @@ async fn failed_models_retry_independently_only_after_backoff() {
     until(|| models.status(None, None)["stt_warmup_status"] == "error").await;
     tokio::time::advance(Duration::from_secs(30)).await;
     models.prepare(None, None);
+    assert_eq!(models.status(None, None)["stt_warmup_status"], "error");
     until(|| models.status(None, None)["tts_warmup_status"] == "error").await;
     assert_eq!(stt.warmed.load(Ordering::SeqCst), 1);
     assert_eq!(tts.warmed.load(Ordering::SeqCst), 1);
@@ -172,9 +173,14 @@ async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
 
 async fn until(predicate: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !predicate() {
+        // A paused clock may not advance while a task keeps yielding.
+        for _ in 0..100_000 {
+            if predicate() {
+                return;
+            }
             tokio::task::yield_now().await;
         }
+        panic!("scripted model state changed before the poll limit");
     })
     .await
     .expect("scripted model state changed");

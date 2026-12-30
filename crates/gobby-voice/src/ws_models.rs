@@ -2,17 +2,23 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use gobby_core::family::ConfigEpoch;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::Instant;
 
-use crate::engine::SpeechEngine;
+use crate::engine::{SpeechEngine, SpeechSettings};
 use crate::http::{configured_status, speech_capabilities};
 use crate::stt::{SttEngine, WhisperSettings};
 
 type SelectSpeech = dyn Fn(&ConfigEpoch) -> Option<Arc<dyn SpeechEngine>> + Send + Sync;
+
+// Python's first failure waits 30 × 2 seconds, with a 600-second ceiling.
+const FIRST_RETRY: Duration = Duration::from_secs(60);
+const MAX_RETRY: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Phase {
@@ -20,7 +26,10 @@ enum Phase {
     Idle,
     Loading,
     Ready,
-    Error,
+    Error {
+        retry_at: Instant,
+        next_delay: Duration,
+    },
 }
 
 impl Phase {
@@ -29,7 +38,18 @@ impl Phase {
             Self::Idle => "idle",
             Self::Loading => "loading",
             Self::Ready => "ready",
-            Self::Error => "error",
+            Self::Error { .. } => "error",
+        }
+    }
+
+    fn delay(self) -> Option<Duration> {
+        match self {
+            Self::Idle => Some(FIRST_RETRY),
+            Self::Error {
+                retry_at,
+                next_delay,
+            } if Instant::now() >= retry_at => Some(next_delay),
+            _ => None,
         }
     }
 }
@@ -47,7 +67,8 @@ impl<T> Drop for ModelJob<T> {
 
 #[derive(Default)]
 struct ModelState {
-    epoch: Option<ConfigEpoch>,
+    stt_settings: Option<(String, bool)>,
+    tts_settings: Option<SpeechSettings>,
     stt: Option<ModelJob<Phase>>,
     tts: Option<ModelJob<Phase>>,
     unloading: Option<ModelJob<bool>>,
@@ -95,14 +116,24 @@ impl VoiceModelRuntime {
         let Value::Object(mut fields) = configured_status(None, values) else {
             return Map::new();
         };
-        let (configured_stt, configured_tts) = configured_models(values);
-        let (mut stt, mut tts) = {
+        let stt_settings = stt_settings(&epoch);
+        let tts_settings = tts_settings(&epoch);
+        let configured_stt = stt_settings.is_some();
+        let configured_tts = tts_settings.is_some();
+        let (stt, tts) = {
             let state = self.state();
-            if state.epoch.as_ref() == Some(&epoch) {
-                (phase(&state.stt), phase(&state.tts))
-            } else {
-                (Phase::Idle, Phase::Idle)
-            }
+            (
+                if state.stt_settings == stt_settings {
+                    phase(&state.stt)
+                } else {
+                    Phase::Idle
+                },
+                if state.tts_settings == tts_settings {
+                    phase(&state.tts)
+                } else {
+                    Phase::Idle
+                },
+            )
         };
         if configured_stt
             && self
@@ -113,18 +144,13 @@ impl VoiceModelRuntime {
             fields.insert("stt_available".into(), json!(true));
             fields.insert("stt_reason".into(), json!(""));
         }
-        if configured_tts && (self.speech)(&epoch).is_some() && tts != Phase::Error {
+        if configured_tts && (self.speech)(&epoch).is_some() && !matches!(tts, Phase::Error { .. })
+        {
             fields.insert("tts_available".into(), json!(true));
             fields.insert("tts_reason".into(), json!(""));
             if fields.get("tts_provider") == Some(&json!("local")) {
                 fields.insert("tts_capabilities".into(), speech_capabilities(true));
             }
-        }
-        if !configured_stt {
-            stt = Phase::Idle;
-        }
-        if !configured_tts {
-            tts = Phase::Idle;
         }
         let scope_stt = configured_stt && want_stt.unwrap_or(true);
         let scope_tts = configured_tts && want_tts.unwrap_or(true);
@@ -159,24 +185,29 @@ impl VoiceModelRuntime {
 
     pub fn prepare(&self, want_stt: Option<bool>, want_tts: Option<bool>) {
         let epoch = self.config.borrow().clone();
-        let (configured_stt, configured_tts) = configured_models(&epoch.active_values);
+        let current_stt = stt_settings(&epoch);
+        let current_tts = tts_settings(&epoch);
         let mut state = self.state();
-        if state.epoch.as_ref() != Some(&epoch) {
+        if state.stt_settings != current_stt {
             state.stt = None;
+            state.stt_settings = current_stt.clone();
+        }
+        if state.tts_settings != current_tts {
             state.tts = None;
-            state.epoch = Some(epoch.clone());
+            state.tts_settings = current_tts.clone();
         }
         let after_unload = state.unloading.as_ref().map(|job| job.state.clone());
-        if configured_stt
+        if current_stt.is_some()
             && want_stt.unwrap_or(true)
-            && needs_warmup(&state.stt)
+            && let Some(delay) = phase(&state.stt).delay()
             && let Some(stt) = self.stt.clone()
         {
             let values = Arc::clone(&epoch.active_values);
             state.stt = Some(start_warmup(
                 self.config.clone(),
-                epoch.clone(),
+                move |next| stt_settings(next) != current_stt,
                 after_unload.clone(),
+                delay,
                 async move {
                     let probe = Arc::clone(&stt);
                     spawn_blocking(move || probe.is_available())
@@ -189,15 +220,16 @@ impl VoiceModelRuntime {
                 },
             ));
         }
-        if configured_tts
+        if current_tts.is_some()
             && want_tts.unwrap_or(true)
-            && needs_warmup(&state.tts)
+            && let Some(delay) = phase(&state.tts).delay()
             && let Some(engine) = (self.speech)(&epoch)
         {
             state.tts = Some(start_warmup(
                 self.config.clone(),
-                epoch,
+                move |next| tts_settings(next) != current_tts,
                 after_unload,
+                delay,
                 async move { engine.ready().await.is_ok() },
             ));
         }
@@ -223,7 +255,7 @@ impl VoiceModelRuntime {
                 let _ = spawn_blocking(move || stt.unload_model()).await;
             }
             if let Some(tts) = tts {
-                tts.unload().await;
+                tts.retire_idle().await;
             }
             done.send_replace(true);
         });
@@ -238,34 +270,23 @@ impl VoiceModelRuntime {
     }
 }
 
-fn configured_models(values: &Map<String, Value>) -> (bool, bool) {
-    let enabled = values
-        .get("voice.enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let stt = enabled
-        && values
-            .get("voice.stt_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-    let tts = enabled
-        && values
-            .get("voice.tts_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-    (stt, tts)
+fn stt_settings(epoch: &ConfigEpoch) -> Option<(String, bool)> {
+    let values = &epoch.active_values;
+    let settings = WhisperSettings::from_values(values);
+    WhisperSettings::enabled(values).then(|| (settings.model.to_owned(), settings.use_gpu))
+}
+
+fn tts_settings(epoch: &ConfigEpoch) -> Option<SpeechSettings> {
+    let settings = SpeechSettings::from_epoch(epoch);
+    settings.enabled().then_some(settings)
 }
 
 fn phase(job: &Option<ModelJob<Phase>>) -> Phase {
     job.as_ref().map_or(Phase::Idle, |job| *job.state.borrow())
 }
 
-fn needs_warmup(job: &Option<ModelJob<Phase>>) -> bool {
-    matches!(phase(job), Phase::Idle | Phase::Error)
-}
-
 fn warmup_error(scope: bool, phase: Phase, error: &str) -> &str {
-    if scope && phase == Phase::Error {
+    if scope && matches!(phase, Phase::Error { .. }) {
         error
     } else {
         ""
@@ -274,8 +295,9 @@ fn warmup_error(scope: bool, phase: Phase, error: &str) -> &str {
 
 fn start_warmup(
     mut config: watch::Receiver<ConfigEpoch>,
-    epoch: ConfigEpoch,
+    mut changed: impl FnMut(&ConfigEpoch) -> bool + Send + 'static,
     after_unload: Option<watch::Receiver<bool>>,
+    delay: Duration,
     warmup: impl Future<Output = bool> + Send + 'static,
 ) -> ModelJob<Phase> {
     let (phase, state) = watch::channel(Phase::Loading);
@@ -288,9 +310,12 @@ fn start_warmup(
         };
         tokio::select! {
             biased;
-            _ = config.wait_for(|current| current != &epoch) => {},
+            _ = config.wait_for(&mut changed) => { phase.send_replace(Phase::Idle); },
             ready = warmup => {
-                phase.send_replace(if ready { Phase::Ready } else { Phase::Error });
+                phase.send_replace(if ready { Phase::Ready } else { Phase::Error {
+                    retry_at: Instant::now() + delay,
+                    next_delay: (delay * 2).min(MAX_RETRY),
+                } });
             }
         }
     });
