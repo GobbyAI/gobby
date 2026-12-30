@@ -16,6 +16,11 @@ use tempfile::TempDir;
 
 const TIMESTAMP: &str = "2026-12-29T22:59:59Z";
 const SETTLE: Duration = Duration::from_millis(200);
+static EMPTY_COMPOSER: ComposerActivity = ComposerActivity {
+    state: ComposerState::Empty,
+    blocked_reason: None,
+    open_turn_fingerprint: None,
+};
 
 fn timestamp() -> DateTime<Utc> {
     TIMESTAMP.parse().unwrap()
@@ -46,6 +51,22 @@ fn capacity_turn() -> [Value; 3] {
             }),
         ),
         event("task_complete", json!({})),
+    ]
+}
+
+fn followed_by_capacity_with(output: Value) -> Vec<Value> {
+    let mut records = [capacity_turn(), capacity_turn()].concat();
+    records.insert(4, output);
+    records
+}
+
+fn codex_quota_turn() -> [Value; 2] {
+    [
+        event("task_started", json!({})),
+        event(
+            "task_complete",
+            json!({"error": {"codex_error_info": "usage_limit_exceeded"}}),
+        ),
     ]
 }
 
@@ -99,7 +120,7 @@ fn observation<'a>(path: &'a Path, snapshot: &'a WatchdogSnapshot) -> ProviderOb
         parked: false,
         focused: false,
         live_turn: false,
-        composer: None,
+        composer: Some(&EMPTY_COMPOSER),
         stale: false,
         work_finished: false,
         now: timestamp() + TimeDelta::seconds(1),
@@ -198,13 +219,7 @@ async fn capacity_deduplicates_acknowledged_error_and_user_input_cannot_reset() 
     let transcript = Transcript::new();
     let first = transcript.snapshot(&capacity_turn()).await;
     let next = transcript
-        .snapshot(
-            &capacity_turn()
-                .into_iter()
-                .chain([item("message", "user")])
-                .chain(capacity_turn())
-                .collect::<Vec<_>>(),
-        )
+        .snapshot(&followed_by_capacity_with(item("message", "user")))
         .await;
     let initially = ProviderObservation {
         pane_capacity: true,
@@ -240,13 +255,7 @@ async fn capacity_model_output_resets_success_budget() {
     let transcript = Transcript::new();
     let first = transcript.snapshot(&capacity_turn()).await;
     let next = transcript
-        .snapshot(
-            &capacity_turn()
-                .into_iter()
-                .chain([item("message", "assistant")])
-                .chain(capacity_turn())
-                .collect::<Vec<_>>(),
-        )
+        .snapshot(&followed_by_capacity_with(item("message", "assistant")))
         .await;
     let initially = ProviderObservation {
         pane_capacity: true,
@@ -319,6 +328,16 @@ async fn standalone_capacity_preserves_draft_and_retry_on_a_refreshed_observatio
         blocked_reason: None,
         open_turn_fingerprint: None,
     };
+    let held = ComposerActivity {
+        state: ComposerState::Held {
+            text: "daemon continuation".into(),
+            unsubmitted: true,
+        },
+        ..draft.clone()
+    };
+    let waiting = Action::WaitForInteractiveComposer {
+        error_line: capacity.current_provider_error().unwrap().event.line,
+    };
     let mut effects = Effects::default();
     assert_eq!(
         effects
@@ -330,18 +349,26 @@ async fn standalone_capacity_preserves_draft_and_retry_on_a_refreshed_observatio
                 Applied::Acknowledged,
             )
             .await,
-        None
+        Some(waiting)
     );
-    assert!(effects.actions.is_empty(), "a draft must receive no write");
+    assert_eq!(effects.actions, [waiting], "a draft must receive no write");
     assert_eq!(effects.attempt(observed, Applied::Refused).await, None);
     assert_eq!(
-        effects.attempt(observed, Applied::Acknowledged).await,
+        effects
+            .attempt(
+                ProviderObservation {
+                    composer: Some(&held),
+                    ..observed
+                },
+                Applied::Acknowledged,
+            )
+            .await,
         Some(Action::RepromptCapacity),
         "a refused recheck must leave interactive capacity eligible to retry"
     );
     assert_eq!(
         effects.actions,
-        [Action::RepromptCapacity, Action::RepromptCapacity]
+        [waiting, Action::RepromptCapacity, Action::RepromptCapacity]
     );
 }
 
@@ -376,6 +403,33 @@ async fn standalone_capacity_exhaustion_blocks_without_ending_a_run() {
         effects.actions,
         [Action::RepromptCapacity, Action::BlockInteractiveCapacity]
     );
+
+    let latest = transcript
+        .snapshot(&followed_by_capacity_with(item("message", "assistant")))
+        .await;
+    let mut delivery = Effects::default();
+    let observed = ProviderObservation {
+        max_reprompt_attempts: 2,
+        ..observed
+    };
+    assert_eq!(delivery.attempt(observed, Applied::Undelivered).await, None);
+    let resumed = ProviderObservation {
+        snapshot: Some(&latest),
+        ..observed
+    };
+    assert_eq!(delivery.attempt(resumed, Applied::Undelivered).await, None);
+    let outcome = delivery
+        .recovery
+        .recover(resumed, async |action| {
+            delivery.actions.push(action);
+            if action == Action::RepromptCapacity {
+                Applied::Undelivered
+            } else {
+                Applied::Acknowledged
+            }
+        })
+        .await;
+    assert_eq!(outcome, Some(Action::BlockInteractiveCapacity));
 }
 
 #[tokio::test]
@@ -423,15 +477,7 @@ async fn only_stale_codex_reasoning_interrupts_with_the_configured_settle() {
 #[tokio::test]
 async fn quota_uses_a_fresh_completed_error_from_this_attempt() {
     let transcript = Transcript::new();
-    let quota = transcript
-        .snapshot(&[
-            event("task_started", json!({})),
-            event(
-                "task_complete",
-                json!({"error": {"codex_error_info": "usage_limit_exceeded"}}),
-            ),
-        ])
-        .await;
+    let quota = transcript.snapshot(&codex_quota_turn()).await;
     let verified = observation(&transcript.path, &quota);
     let mut effects = Effects::default();
     for refused in [
@@ -499,5 +545,21 @@ async fn terminal_provider_error_completes_finished_work_and_fails_unfinished_wo
         (finished.actions, unfinished.actions),
         (vec![Action::Complete], vec![Action::FailProvider]),
         "finished work takes precedence over a hard provider error"
+    );
+    let codex = Transcript::new();
+    let quota = codex.snapshot(&codex_quota_turn()).await;
+    let mut finished = Effects::default();
+    assert_eq!(
+        finished
+            .attempt(
+                ProviderObservation {
+                    work_finished: true,
+                    ..observation(&codex.path, &quota)
+                },
+                Applied::Acknowledged,
+            )
+            .await,
+        Some(Action::Complete),
+        "finished work takes precedence over verified quota exhaustion"
     );
 }
