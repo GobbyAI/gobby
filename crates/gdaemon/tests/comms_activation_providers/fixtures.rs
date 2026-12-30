@@ -71,8 +71,9 @@ pub(crate) struct Rig {
     pub(super) providers: Arc<ProviderAdapters>,
     pub(super) pool: Arc<Pool>,
     pub(super) secrets: Arc<SecretStore>,
+    pub(super) machine_id: Uuid,
     config: watch::Sender<ConfigEpoch>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
     _database: RunDatabase,
 }
 
@@ -90,14 +91,16 @@ impl Rig {
         let home = tempfile::tempdir()?;
         private_dir(&home.path().join("comms_attachments"))?;
         let (config, receiver) = watch::channel(epoch(options.base_url.as_deref()));
+        let secrets = Arc::new(SecretStore::new(pool.clone(), home.path().to_owned()));
         let providers = Arc::new(
             ProviderAdapters::for_loopback(options.endpoints)
-                .map_err(|error| anyhow::anyhow!("loopback providers: {error}"))?,
+                .map_err(|error| anyhow::anyhow!("loopback providers: {error}"))?
+                .with_teams_storage(pool.clone(), secrets.clone()),
         );
-        let secrets = Arc::new(SecretStore::new(pool.clone(), home.path().to_owned()));
+        let machine_id = Uuid::new_v4();
         let inputs = NativeCommsInputs {
             pool: pool.clone(),
-            machine_id: Uuid::new_v4(),
+            machine_id,
             actions: CommsActions::Supplied(Arc::new(Actions)),
             adapters: providers.clone(),
             secrets: secrets.clone(),
@@ -123,10 +126,35 @@ impl Rig {
             providers,
             pool,
             secrets,
+            machine_id,
             config,
-            _home: home,
+            home,
             _database: database,
         })
+    }
+
+    /// Reopen the communications owner and adapter factory over the same durable state.
+    pub(super) fn reopen_activation(
+        &self,
+        endpoints: LoopbackEndpoints,
+    ) -> Result<CommsActivation> {
+        let adapters = ProviderAdapters::for_loopback(endpoints)
+            .map_err(|error| anyhow::anyhow!("loopback providers: {error}"))?
+            .with_teams_storage(self.pool.clone(), self.secrets.clone());
+        CommsActivation::compose(
+            true,
+            self.home.path(),
+            self.config.subscribe(),
+            NativeCommsInputs {
+                pool: self.pool.clone(),
+                machine_id: self.machine_id,
+                actions: CommsActions::Supplied(Arc::new(Actions)),
+                adapters: Arc::new(adapters),
+                secrets: self.secrets.clone(),
+            },
+        )
+        .map_err(|error| anyhow::anyhow!("reopened native composition failed: {error}"))?
+        .context("native owner enabled for the reopened fixture")
     }
 
     /// Stores (or rotates) a synthetic credential under `name`.

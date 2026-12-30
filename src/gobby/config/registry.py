@@ -634,6 +634,7 @@ _RESTART_PREFIXES = (
 _RESTART_NESTED_PATHS = frozenset(
     {
         "websocket.enabled",
+        "websocket.broadcast_queue_max_bytes",
         "ui.enabled",
         "ui.mode",
         "ui.web_dir",

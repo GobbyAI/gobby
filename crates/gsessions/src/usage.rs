@@ -7,6 +7,53 @@ use serde::Serialize;
 use tokio_postgres::Row;
 use uuid::Uuid;
 
+use crate::refs::resolve_project;
+
+/// All-time statistics for rows still in the token event ledger.
+#[derive(Debug, Serialize)]
+pub struct LedgerStats {
+    rows: i64,
+    sessions: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_creation_tokens: i64,
+    cache_read_tokens: i64,
+}
+
+/// A missing report indicates an explicit project reference could not be resolved.
+pub async fn ledger_stats(
+    tx: &Transaction<'_>,
+    project_ref: Option<&str>,
+) -> Result<Option<LedgerStats>, TransactionError> {
+    let project = if let Some(project_ref) = project_ref {
+        let Some(project) = resolve_project(tx, project_ref).await? else {
+            return Ok(None);
+        };
+        Some(project)
+    } else {
+        None
+    };
+    let row = tx
+        .query_one(
+            "SELECT COUNT(*) AS rows, COUNT(DISTINCT session_id) AS sessions,
+                    COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                    COALESCE(SUM(cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
+                    COALESCE(SUM(cache_read_tokens), 0)::bigint AS cache_read_tokens
+             FROM token_events WHERE $1::uuid IS NULL OR project_id = $1",
+            &[&project],
+        )
+        .await?;
+    Ok(Some(LedgerStats {
+        rows: row.try_get("rows")?,
+        sessions: row.try_get("sessions")?,
+        input_tokens: row.try_get("input_tokens")?,
+        output_tokens: row.try_get("output_tokens")?,
+        cache_creation_tokens: row.try_get("cache_creation_tokens")?,
+        cache_read_tokens: row.try_get("cache_read_tokens")?,
+    }))
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct UsageBucket {
     pub input_tokens: i64,

@@ -86,6 +86,31 @@ async fn seen(pool: &Pool, server: &ServerSpec, name: &str) -> Option<String> {
     value["value"].as_str().map(str::to_owned)
 }
 
+/// A stdio server is asked for the modern protocol first. One that does not know the question is
+/// initialized on the same process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stdio_server_is_probed_before_it_is_initialized() {
+    for (id, legacy, expected) in [
+        ("modern", None, "discover\n"),
+        ("legacy", Some("1"), "discover\ninitialized\n"),
+    ] {
+        let dir = fixture_dir();
+        let record = dir.path().display().to_string();
+        let mut env = vec![("GDAEMON_MCP_FIXTURE_DIR", record.as_str())];
+        env.extend(legacy.map(|value| ("GDAEMON_MCP_FIXTURE_LEGACY", value)));
+        let server = spec(id, FIXTURE, &env);
+        let pool = Pool::new(one_shot_config(dir.path()));
+
+        let answered = seen(&pool, &server, "GDAEMON_MCP_FIXTURE_DIR").await;
+        pool.shutdown().await;
+
+        assert_eq!(answered.as_deref(), Some(record.as_str()), "{id}");
+        let recorded = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap_or_default();
+        assert_eq!(recorded("handshake"), expected, "{id}");
+        assert_eq!(recorded("launches"), "launch\n", "{id}: one process");
+    }
+}
+
 /// The spec env is expanded, the SDK's inherited variables come from the daemon with the spec
 /// env over them, and no other daemon variable reaches the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

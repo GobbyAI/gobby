@@ -888,7 +888,8 @@ async fn a_registration_from_a_lost_lease_stores_nothing() -> Result<()> {
     Ok(())
 }
 
-/// The sender is admitted and has a session, on a channel that also carries an agent's question.
+/// The sender is named and has a session, on a channel that also carries an agent's question. As
+/// in Python they may choose an agent in their private chat, but not answer another chat's.
 #[tokio::test]
 async fn a_registered_sender_has_no_operator_rights() -> Result<()> {
     let native = registering().await?;
@@ -905,9 +906,8 @@ async fn a_registered_sender_has_no_operator_rights() -> Result<()> {
     deliver_telegram_update(&native.rig, &asked.channel, &command).await?;
     let sent = native.sends().split_off(before);
     assert_eq!(sent.len(), 1, "{sent:?}");
-    let refusal = "Agent controls require an authorized private chat.";
-    assert!(says(&sent[0], refusal), "{}", sent[0]);
-    assert!(keyboard(&sent[0]).is_empty(), "{}", sent[0]);
+    assert!(says(&sent[0], "Choose an agent:"), "{}", sent[0]);
+    assert!(!keyboard(&sent[0]).is_empty(), "{}", sent[0]);
 
     for chat in [4999, 4200] {
         let update = asked.press(&native, "Left", 4999, chat).await?;

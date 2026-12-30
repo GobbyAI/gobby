@@ -28,20 +28,20 @@ type Published = (Value, Vec<String>);
 
 /// Records every publish, then refuses it when `broken`.
 #[derive(Default)]
-struct Browser {
+pub(super) struct Browser {
     published: Mutex<Vec<Published>>,
     broken: bool,
 }
 
 impl Browser {
-    fn new(broken: bool) -> Arc<Self> {
+    pub(super) fn new(broken: bool) -> Arc<Self> {
         Arc::new(Self {
             broken,
             ..Self::default()
         })
     }
 
-    fn take(&self) -> Vec<Published> {
+    pub(super) fn take(&self) -> Vec<Published> {
         std::mem::take(&mut self.published.lock().unwrap())
     }
 }
@@ -86,7 +86,7 @@ fn message_from(frame: &Value) -> CommsMessage {
 }
 
 /// The only frame of the only publish. Subscriptions read the same object.
-fn only_frame(published: &[Published], what: &str) -> Value {
+pub(super) fn only_frame(published: &[Published], what: &str) -> Value {
     let [(filter, frames)] = published else {
         panic!("{what}: one publish, got {published:?}");
     };

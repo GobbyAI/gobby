@@ -8,6 +8,8 @@ use deadpool_postgres::tokio_postgres::Row;
 use gobby_agents::runs::relaunch as transitions;
 use gobby_agents::spawn_eligibility::MAX_AGENT_DEPTH;
 use gobby_agents::spawn_write_grants::revalidate_write_grant;
+use gobby_core::postgres_pool::Transaction;
+use gobby_templates::{FencedReadError, read_enabled_agent_definition_fenced};
 use gobby_terminals::workspace_placement::PlacementTarget;
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -20,7 +22,7 @@ use crate::node_commands::{
 use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 
 use super::super::safety::canonical_roots;
-use super::super::{SpawnError, SpawnHost, preflight};
+use super::super::{OWN_CREDENTIALS, SpawnError, SpawnHost, dispatch, preflight};
 
 const PROVIDERS: [&str; 5] = ["agy", "claude", "grok", "codex", "droid"];
 const CONTINUATION: &str = concat!(
@@ -101,6 +103,46 @@ impl Parked {
             .map(str::to_owned)
     }
 
+    /// The definition of the run while it still allows a launch in `project`, null when the run
+    /// names none.
+    async fn definition(
+        &self,
+        tx: &Transaction<'_>,
+        project: Uuid,
+    ) -> anyhow::Result<Option<Value>> {
+        let Some(agent) = self.agent.as_deref() else {
+            return Ok(Some(Value::Null));
+        };
+        let definition = preflight::definition(tx, agent, Some(project))
+            .await
+            .map_err(|_| anyhow::anyhow!("agent definition could not be read"))?;
+        Ok(definition.and_then(|(enabled, body)| enabled.then_some(body)))
+    }
+
+    fn undefined(&self) -> String {
+        format!(
+            "resume_agent_definition_unavailable:{}",
+            self.agent.as_deref().unwrap_or_default()
+        )
+    }
+
+    /// The authority a successor needs, read in the transaction that writes it. No definition
+    /// can change between this check and that commit.
+    pub(super) async fn recheck(&self, tx: &Transaction<'_>, project: Uuid) -> Result<(), String> {
+        if let Some(agent) = self.agent.as_deref() {
+            // Read for its locks. `definition` answers behind them, as it did for the plan.
+            match read_enabled_agent_definition_fenced(tx, agent, Some(project)).await {
+                Ok(_) | Err(FencedReadError::Invalid) => {}
+                Err(error) => return Err(format!("resume_preflight_failed:{error}")),
+            }
+        }
+        match self.definition(tx, project).await {
+            Ok(Some(_)) => self.check_grant().await,
+            Ok(None) => Err(self.undefined()),
+            Err(error) => Err(format!("resume_preflight_failed:{error}")),
+        }
+    }
+
     pub(super) async fn check_grant(&self) -> Result<(), String> {
         revalidate_write_grant(&Value::Object(self.metadata.clone()), canonical_roots)
             .await
@@ -121,6 +163,8 @@ pub(super) struct Plan {
     pub(super) thread: String,
     pub(super) prompt: String,
     sandbox: Sandbox,
+    /// The agent definition as it is now, null without one.
+    pub(super) definition: Value,
 }
 
 impl Plan {
@@ -162,6 +206,7 @@ impl Plan {
             agent_name: parked.agent.clone(),
             api_base: None,
             api_token: None,
+            model_lookup: None,
             codex_oss_provider: None,
             resume_session_id: Some(self.thread.clone()),
             execution_mode: Some(mode.to_owned()),
@@ -227,11 +272,6 @@ impl SpawnHost {
                 parked.provider
             )));
         }
-        if parked.model.as_deref().is_some_and(|model| {
-            matches!(model, "endpoint" | "local") || model.starts_with("endpoint:")
-        }) {
-            return refuse("resume_endpoint_unavailable");
-        }
         let Some(thread) = parked.thread() else {
             return refuse("provider_native_session_id_missing");
         };
@@ -245,7 +285,7 @@ impl SpawnHost {
         if !Path::new(cwd).is_absolute() {
             return refuse("resume_cwd_not_absolute");
         }
-        let (project_name, defined) = self
+        let (project_name, definition) = self
             .pool
             .read_snapshot(async |tx| {
                 let name: Option<String> = tx
@@ -253,22 +293,12 @@ impl SpawnHost {
                     .await?
                     .map(|row| row.try_get(0))
                     .transpose()?;
-                let defined = match parked.agent.as_deref() {
-                    Some(agent) => preflight::definition(tx, agent, Some(project))
-                        .await
-                        .map_err(|_| anyhow::anyhow!("agent definition could not be read"))?
-                        .is_some_and(|(enabled, _)| enabled),
-                    None => true,
-                };
-                Ok::<_, anyhow::Error>((name, defined))
+                Ok::<_, anyhow::Error>((name, parked.definition(tx, project).await?))
             })
             .await
             .map_err(|_| SpawnError::Failed)?;
-        if !defined {
-            let error = format!(
-                "resume_agent_definition_unavailable:{}",
-                parked.agent.as_deref().unwrap_or_default()
-            );
+        let Some(definition) = definition else {
+            let error = parked.undefined();
             let fenced = transitions::refuse(&self.pool, parked.run, parked.child, &error)
                 .await
                 .map_err(|_| SpawnError::Failed)?;
@@ -276,6 +306,9 @@ impl SpawnHost {
                 self.deliver_failed_completion(parked.run).await;
             }
             return Ok(Err(error));
+        };
+        if dispatch::names_daemon_credentials(&definition) {
+            return refuse(OWN_CREDENTIALS);
         }
         let Some(project_name) = project_name else {
             return refuse("resume_metadata_incomplete");
@@ -305,6 +338,7 @@ impl SpawnHost {
                 .clone()
                 .unwrap_or_else(|| CONTINUATION.to_owned()),
             sandbox,
+            definition,
         }))
     }
 

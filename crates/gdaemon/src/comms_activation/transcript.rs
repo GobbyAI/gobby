@@ -4,9 +4,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use gobby_comms::adapter::{OutboundMessage, TranscriptSendError};
-use gobby_comms::attachments::{
-    BindingError, ConversationBindings, Refusal, TranscriptBinding, TranscriptBindingGuard,
-};
+use gobby_comms::attachments::{ConversationBindings, TranscriptBinding, TranscriptBindingGuard};
 use gobby_comms::model::{CommsMessage, Direction};
 use gobby_comms::outbound::{rate_limits, transcript as ledger};
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
@@ -19,6 +17,7 @@ use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
 use super::ConfigEpoch;
+use super::outbound::{BrowserEvents, OutboundEvents};
 use super::telegram::sender_label;
 
 #[derive(Default)]
@@ -55,6 +54,7 @@ pub(super) struct NativeTranscriptMirror {
     bindings: Arc<ConversationBindings>,
     limiter: Arc<TokenBucketRateLimiter>,
     config: watch::Receiver<ConfigEpoch>,
+    events: Arc<BrowserEvents>,
     permits: RowPermits,
 }
 
@@ -66,6 +66,7 @@ impl NativeTranscriptMirror {
         bindings: Arc<ConversationBindings>,
         limiter: Arc<TokenBucketRateLimiter>,
         config: watch::Receiver<ConfigEpoch>,
+        events: Arc<BrowserEvents>,
     ) -> Self {
         Self {
             pool,
@@ -74,6 +75,7 @@ impl NativeTranscriptMirror {
             bindings,
             limiter,
             config,
+            events,
             permits: RowPermits::default(),
         }
     }
@@ -198,16 +200,7 @@ impl NativeTranscriptMirror {
         gate: &TranscriptBindingGuard<'_>,
         session: Uuid,
     ) -> Result<Option<TranscriptBinding>, MirrorError> {
-        match gate.resolve(session).await {
-            Ok(binding) => Ok(binding),
-            Err(BindingError::Refused(Refusal::ProjectOwnership)) => {
-                store::cancel_transcript_messages(&self.pool, session)
-                    .await
-                    .map_err(storage)?;
-                Ok(None)
-            }
-            Err(error) => Err(storage(error)),
-        }
+        gate.resolve(session).await.map_err(storage)
     }
 
     async fn retire_other_routes(
@@ -306,6 +299,7 @@ impl NativeTranscriptMirror {
                 ledger::PartProgress::Ready { confirmed } => confirmed,
                 ledger::PartProgress::Unavailable => return self.defer_claim(row, claim).await,
                 ledger::PartProgress::Incompatible => {
+                    self.publish_outcome(row.id).await;
                     return Err(failed("transcript render changed"));
                 }
             };
@@ -371,18 +365,39 @@ impl NativeTranscriptMirror {
         claim: Uuid,
         end: ledger::AttemptEnd,
     ) -> Result<(), MirrorError> {
-        ledger::end_attempt(&self.pool, row, claim, end)
+        let failed = matches!(
+            end,
+            ledger::AttemptEnd::Failed(_) | ledger::AttemptEnd::Incompatible
+        );
+        let stored = ledger::end_attempt(&self.pool, row, claim, end)
             .await
             .map_err(storage)?;
+        if stored && failed {
+            self.publish_outcome(row.id).await;
+        }
         Err(unavailable())
     }
 
     async fn finish(&self, row: &CommsMessage, claim: Uuid) -> Result<(), MirrorError> {
-        ledger::finish_parts(&self.pool, row, claim)
+        if !ledger::finish_parts(&self.pool, row, claim)
             .await
             .map_err(storage)?
-            .then_some(())
-            .ok_or_else(unavailable)
+        {
+            return Err(unavailable());
+        }
+        self.publish_outcome(row.id).await;
+        Ok(())
+    }
+
+    /// Tells the browser how an attempt ended, as stored. The outcome stands if this fails.
+    async fn publish_outcome(&self, id: Uuid) {
+        let heard = match store::get_message(&self.pool, id).await {
+            Ok(Some(message)) => self.events.message_sent(&message).await.is_ok(),
+            _ => false,
+        };
+        if !heard {
+            tracing::warn!(message_id = %id, "a transcript reply's event was not delivered");
+        }
     }
 }
 

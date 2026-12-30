@@ -1,6 +1,7 @@
 //! `AcpClient` lifecycle: launch, handshake, sessions, prompts and stop.
 
 use std::collections::VecDeque;
+use std::future::{Future, pending};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,7 +73,17 @@ impl AcpClient {
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
     ) -> Result<Self, StartFailure> {
-        Self::start_inner(options, callbacks, true).await
+        Self::start_inner(options, callbacks, true, pending()).await
+    }
+
+    /// Interrupt initialization on serving shutdown and return any started client to
+    /// the caller for a confirmed stop under its serving deadline.
+    pub async fn start_with_serving_stop(
+        options: AcpLaunchOptions,
+        callbacks: AcpCallbacks,
+        serving_stop: impl Future<Output = ()> + Send,
+    ) -> Result<Self, StartFailure> {
+        Self::start_inner(options, callbacks, true, serving_stop).await
     }
 
     /// Launch the provider under the watchdog and complete the ACP handshake.
@@ -80,7 +91,7 @@ impl AcpClient {
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
     ) -> Result<Self, ClientError> {
-        Self::start_inner(options, callbacks, false)
+        Self::start_inner(options, callbacks, false, pending())
             .await
             .map_err(|failure| failure.error)
     }
@@ -89,10 +100,11 @@ impl AcpClient {
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
         checked_cleanup: bool,
+        serving_stop: impl Future<Output = ()> + Send,
     ) -> Result<Self, StartFailure> {
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (options, callbacks, checked_cleanup);
+            let _ = (options, callbacks, checked_cleanup, serving_stop);
             return Err(ClientError::Unsupported(
                 "ACP clients are not available on this platform".into(),
             )
@@ -100,13 +112,24 @@ impl AcpClient {
         }
         #[cfg(any(unix, windows))]
         {
-            let plan = plan_launch(&options, &callbacks).await?;
+            tokio::pin!(serving_stop);
+            let stopped = || ClientError::Refused("ACP serving is shutting down".into());
+            let prepared = async {
+                let plan = plan_launch(&options, &callbacks).await?;
+                // Pin these paths before the provider runs, so it cannot choose what they name.
+                let caller_roots =
+                    admit_roots(options.roots.iter().map(|root| lossy(root)).collect()).await?;
+                let cwd_root = admit_cwd(options.cwd.to_str().map(str::to_owned)).await?;
+                Ok::<_, ClientError>((plan, caller_roots, cwd_root))
+            };
+            let (plan, caller_roots, cwd_root) = tokio::select! {
+                biased;
+                () = &mut serving_stop => return Err(stopped().into()),
+                prepared = prepared => prepared?,
+            };
             // Dropped on every early return or cancelled start, which runs it once.
             let sandbox_cleanup = plan.sandbox_cleanup;
-            // Pinned before the provider runs, so it cannot choose what they name.
-            let caller_roots =
-                admit_roots(options.roots.iter().map(|root| lossy(root)).collect()).await?;
-            let cwd_root = admit_cwd(options.cwd.to_str().map(str::to_owned)).await?;
+            // Once the watchdog launch begins, join it so the caller can prove cleanup.
             let mut process = super::launch::launch_supervised(
                 &options.supervisor,
                 &plan.argv,
@@ -161,32 +184,43 @@ impl AcpClient {
                 reasoning_effort: options.reasoning_effort.clone(),
                 stopped: false,
             };
-            let handshake = if checked_cleanup {
-                tokio::time::timeout(
-                    options.request_timeout.saturating_mul(3),
-                    client.handshake(&options, &callbacks),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ClientError::Timeout("ACP initialization timed out".into()))
-                })
-            } else {
-                client.handshake(&options, &callbacks).await
+            let handshake = tokio::select! {
+                biased;
+                () = &mut serving_stop => None,
+                result = async {
+                    if checked_cleanup {
+                        tokio::time::timeout(
+                            options.request_timeout.saturating_mul(3),
+                            client.handshake(&options, &callbacks),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ClientError::Timeout("ACP initialization timed out".into()))
+                        })
+                    } else {
+                        client.handshake(&options, &callbacks).await
+                    }
+                } => Some(result),
+            };
+            let Some(handshake) = handshake else {
+                return Err(StartFailure {
+                    error: stopped(),
+                    unconfirmed: Some(Box::new(client)),
+                });
             };
             if let Err(error) = handshake {
                 if checked_cleanup {
-                    return match tokio::time::timeout(
-                        CHECKED_START_CLEANUP_LIMIT,
-                        client.stop_checked(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => Err(error.into()),
-                        _ => Err(StartFailure {
-                            error,
-                            unconfirmed: Some(Box::new(client)),
-                        }),
+                    let confirmed = tokio::select! {
+                        biased;
+                        () = &mut serving_stop => false,
+                        result = tokio::time::timeout(CHECKED_START_CLEANUP_LIMIT, client.stop_checked()) => {
+                            matches!(result, Ok(Ok(())))
+                        }
                     };
+                    return Err(StartFailure {
+                        error,
+                        unconfirmed: (!confirmed).then(|| Box::new(client)),
+                    });
                 }
                 // The landed path signalled TERM before the stop ladder; a graceful stop is
                 // that TERM, now confirmed across the whole tree.

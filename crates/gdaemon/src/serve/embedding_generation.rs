@@ -16,6 +16,7 @@ use gobby_core::{
         EmbeddingGenerationError as Error, EmbeddingGenerationState, EmbeddingServingBinding,
         EmbeddingServingLease, EmbeddingServingOwner, EmbeddingServingSlot, ServingGeneration,
     },
+    family::FamilyContext,
     postgres_pool::{FenceCapture, Pool},
     route_family::BoxFut,
     write_fence::WriteFence,
@@ -88,6 +89,7 @@ pub(crate) struct ServingRegistration {
     pool: Arc<Pool>,
     consumer: Arc<ServingConsumer>,
     daemon_id: Uuid,
+    refill_context: Option<FamilyContext>,
 }
 
 impl ServingRegistration {
@@ -96,7 +98,13 @@ impl ServingRegistration {
             pool,
             consumer,
             daemon_id,
+            refill_context: None,
         }
+    }
+
+    pub(crate) fn with_memory_refill(mut self, context: FamilyContext) -> Self {
+        self.refill_context = Some(context);
+        self
     }
 
     pub(crate) fn group() -> GroupSpec {
@@ -110,13 +118,19 @@ impl ServingRegistration {
             );
             return Ok(());
         };
-        let owner = Arc::new(ServingOwner::new(
+        let mut owner = ServingOwner::new(
             EmbeddingGenerationState::new(Arc::clone(&self.pool)),
             self.daemon_id,
             LEASE_DURATION,
             Arc::clone(&self.consumer.source),
             authority,
-        ));
+        );
+        owner.refill = self.refill_context.clone().map(|context| MemoryRefill {
+            pool: Arc::clone(&self.pool),
+            context,
+            task: Mutex::new(None),
+        });
+        let owner = Arc::new(owner);
         let previous = {
             let mut installed = self
                 .consumer
@@ -144,6 +158,32 @@ pub(crate) struct ServingOwner {
     slot: OnceLock<EmbeddingServingOwner>,
     transition: tokio::sync::Mutex<()>,
     lifecycle: watch::Sender<OwnerState>,
+    refill: Option<MemoryRefill>,
+}
+
+struct MemoryRefill {
+    pool: Arc<Pool>,
+    context: FamilyContext,
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for MemoryRefill {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
+impl MemoryRefill {
+    fn abort(&self) {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,6 +210,7 @@ impl ServingOwner {
             slot: OnceLock::new(),
             transition: tokio::sync::Mutex::new(()),
             lifecycle: watch::channel(OwnerState::Pending).0,
+            refill: None,
         }
     }
 
@@ -207,10 +248,16 @@ impl ServingOwner {
         if let Some(current) = self.current() {
             current.lease.fence();
         }
+        if let Some(refill) = &self.refill {
+            refill.abort();
+        }
         let binding = self.source.capture().await?;
         let capture = slot.begin_retarget(&binding)?;
         if capture.rebuild_required {
-            self.source.rebuild(&binding).await?;
+            self.authority
+                .clone()
+                .scope(self.source.rebuild(&binding))
+                .await?;
             if self.source.capture().await? != binding {
                 return Err(Error::StaleRetarget);
             }
@@ -226,7 +273,24 @@ impl ServingOwner {
                 .with_write_fence(self.authority.clone())?,
         );
         lease.activate().await?;
-        slot.publish_retarget(capture, binding, lease)
+        slot.publish_retarget(capture, binding, lease)?;
+        if let (Some(refill), Some(generation)) = (&self.refill, slot.current()) {
+            let mut task = refill
+                .task
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if generation.binding.physical_names.is_some()
+                && *self.lifecycle.borrow() == OwnerState::Running
+            {
+                let pool = Arc::clone(&refill.pool);
+                let context = refill.context.clone();
+                let authority = self.authority.clone();
+                *task = Some(tokio::spawn(authority.scope(async move {
+                    gobby_memory::refill_pending_vectors(pool, context, &generation).await;
+                })));
+            }
+        }
+        Ok(())
     }
 
     async fn maintain(&self) -> Result<(), Error> {
@@ -248,6 +312,9 @@ impl ServingOwner {
             slot.retire();
         }
         self.lifecycle.send_replace(OwnerState::Disposed);
+        if let Some(refill) = &self.refill {
+            refill.abort();
+        }
     }
 }
 

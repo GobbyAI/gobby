@@ -114,8 +114,8 @@ pub(super) struct LeaseWork {
     cron_lease: Mutex<Option<Arc<CronLease>>>,
     /// The families this process runs Native; only their family-gated natives bind.
     native_families: BTreeSet<&'static str>,
-    /// The process's family context, which every native constructor receives.
-    family: Option<FamilyContext>,
+    /// The process's family context, shared by startup and native periodic work.
+    pub(super) family: Option<FamilyContext>,
     embedding_serving: Option<ServingRegistration>,
     /// The queue size of every generation's exchange.
     queue_capacity: QueueCapacity,

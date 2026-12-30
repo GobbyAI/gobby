@@ -12,17 +12,27 @@ const REQUEST_BYTES: usize = 1027;
 
 struct DecisionFixture {
     reply: Bytes,
+    model_card: Option<Bytes>,
     requests: mpsc::UnboundedSender<HostRequest>,
 }
 
 impl AiHost for DecisionFixture {
     fn send(&self, request: HostRequest) -> BoxFut<'_, Result<HostResponse, TransportError>> {
         Box::pin(async move {
-            self.requests.send(request).expect("capture decision POST");
+            let body = if request.method == Method::GET {
+                self.model_card
+                    .clone()
+                    .expect("scripted model card request")
+            } else {
+                self.reply.clone()
+            };
+            self.requests
+                .send(request)
+                .expect("capture decision request");
             Ok(HostResponse {
                 status: StatusCode::OK,
                 headers: HeaderMap::new(),
-                body: self.reply.clone(),
+                body,
             })
         })
     }
@@ -95,6 +105,7 @@ async fn evaluate_decision(
                 json!({"model": MODEL, "answers": {"ready": answer}, "usage": {"input_tokens": input_tokens}})
                     .to_string(),
             ),
+            model_card: None,
             requests: sender,
         }),
     );
@@ -105,6 +116,93 @@ async fn evaluate_decision(
     )
     .await;
     (result, requests)
+}
+
+async fn evaluate_identity(
+    contract: Option<&str>,
+    model_card: Option<Value>,
+) -> (Value, Vec<(Method, String)>) {
+    let settings = Map::from_iter([
+        ("ai.decisions.api_base".into(), json!(BASE)),
+        ("ai.decisions.wire_api".into(), json!("systemone")),
+        ("ai.decisions.model".into(), json!(MODEL)),
+        ("ai.decisions.max_input_tokens".into(), json!(256)),
+        ("ai.decisions.backend_max_state_tokens".into(), json!(4096)),
+        ("ai.decisions.identity_contract".into(), json!(contract)),
+    ]);
+    let (sender, mut requests) = mpsc::unbounded_channel();
+    let ai = decision_state(
+        settings,
+        Arc::new(DecisionFixture {
+            reply: Bytes::from(
+                json!({
+                    "model": "fixture-response-v2",
+                    "answers": {"ready": {"type": "noul", "noul": 0.75}},
+                    "usage": {"input_tokens": 100}
+                })
+                .to_string(),
+            ),
+            model_card: model_card.map(|body| Bytes::from(body.to_string())),
+            requests: sender,
+        }),
+    );
+    let result = gobby_ai::decisions::evaluate_tool(
+        &ai,
+        &json!({"fixture": "synthetic"}),
+        &[("ready".into(), question())],
+    )
+    .await;
+    let mut exchanges = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        exchanges.push((request.method, request.url));
+    }
+    (result["answers"]["ready"].clone(), exchanges)
+}
+
+#[tokio::test]
+async fn systemone_noul_without_an_identity_contract_still_decides() {
+    let (answer, exchanges) = evaluate_identity(None, None).await;
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["answer"]["probability"], 0.75);
+    assert_eq!(answer["backend_identity"], Value::Null);
+    assert_eq!(exchanges, [(Method::POST, format!("{BASE}/v1/systemone"))]);
+}
+
+#[tokio::test]
+async fn systemone_noul_response_version_uses_the_returned_model() {
+    let (answer, exchanges) = evaluate_identity(Some("response_version"), None).await;
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["response_model"], "fixture-response-v2");
+    assert_eq!(exchanges.len(), 1);
+    assert_eq!(exchanges[0].0, Method::POST);
+    assert_eq!(answer["backend_identity"], "response:fixture-response-v2");
+}
+
+#[tokio::test]
+async fn systemone_noul_model_card_uses_the_configured_models_complete_card() {
+    let card = json!({"data": [
+        {"id": "wrong-model", "run_path": "other/run"},
+        {"id": MODEL, "run_path": "fixture/run", "base_model": "fixture-base",
+         "lora_config": null, "dtype": "float16", "temperature": 0.5}
+    ]});
+    let (answer, exchanges) = evaluate_identity(Some("model_card"), Some(card)).await;
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(exchanges.len(), 2);
+    assert!(exchanges.contains(&(Method::GET, format!("{BASE}/v1/models"))));
+    assert_eq!(
+        answer["backend_identity"],
+        "sha256:51a835794683432264bfc5501a63dcb41727ae9a8a9c14607d4cc9d773e3fc03"
+    );
+}
+
+#[tokio::test]
+async fn systemone_noul_incomplete_model_card_cannot_supply_identity() {
+    let card = json!({"data": [{"id": MODEL, "run_path": "fixture/run"}]});
+    let (answer, exchanges) = evaluate_identity(Some("model_card"), Some(card)).await;
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["backend_identity"], Value::Null);
+    assert_eq!(exchanges.len(), 2);
+    assert!(exchanges.contains(&(Method::GET, format!("{BASE}/v1/models"))));
 }
 
 fn assert_post(requests: mpsc::UnboundedReceiver<HostRequest>, expected_header: Option<&str>) {
