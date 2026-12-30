@@ -2,7 +2,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation};
@@ -44,9 +44,12 @@ use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
 use crate::nodes::code_index_warning::append_warning;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
+use crate::state::TerminalRouteSlot;
 use crate::terminal_tools::terminal_for_session;
 
-use super::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
+use super::{
+    LaunchPlan, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation,
+};
 
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -179,6 +182,7 @@ impl Binding {
             ai: context.extension::<Arc<AiState>>().as_deref().cloned(),
             fence,
             capabilities: context.extension::<CapabilityCoordinator>(),
+            write_route: context.extension(),
         };
         if let Ok(host) = SpawnHost::new(
             Arc::clone(pool),
@@ -229,6 +233,7 @@ struct HostIo {
     ai: Option<Arc<AiState>>,
     fence: WriteFence,
     capabilities: Option<Arc<CapabilityCoordinator>>,
+    write_route: Option<TerminalRouteSlot>,
 }
 
 fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result<Vec<String>> {
@@ -606,6 +611,34 @@ impl SpawnIo for HostIo {
                     TerminalHealth::Dead { snapshot }
                 }
                 _ => TerminalHealth::Uncertain,
+            }
+        })
+    }
+
+    fn prompt_route(&self) -> Option<PromptRoute> {
+        let slot = self.write_route.as_ref()?;
+        let slot = slot.read().unwrap_or_else(PoisonError::into_inner);
+        let route = slot.as_ref()?;
+        Some(PromptRoute {
+            coordinator: Arc::clone(route.coordinator()),
+            fence: Some(route.capture_fence()?),
+        })
+    }
+
+    fn pane_text(&self, run: Uuid, terminal: Uuid) -> BoxFut<'_, Option<String>> {
+        Box::pin(async move {
+            let row = self
+                .pool
+                .read_snapshot(async |tx| repository::get(tx, terminal).await)
+                .await
+                .ok()??;
+            if row.agent_run_id != Some(run) || row.machine_id != self.machine {
+                return None;
+            }
+            let port = self.terminals.terminal(run, terminal);
+            match port.capture(Some(&TerminalIncarnation::from(&row))).await {
+                Ok(Held::Attempt(capture)) => capture.map(|capture| capture.text),
+                _ => None,
             }
         })
     }

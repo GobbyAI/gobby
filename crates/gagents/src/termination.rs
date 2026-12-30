@@ -746,6 +746,28 @@ pub async fn settle_remote_prompt_delivery_failure(
     failure: &RemotePromptFailure<'_>,
 ) -> Result<RemotePromptFailureOutcome, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
+        settle_prompt_failure_in(tx, sessions, failure, true).await
+    })
+    .await
+}
+
+/// The same for a run on the caller's own machine. The caller stops the terminal and records
+/// that stop in this transaction.
+pub async fn settle_local_prompt_delivery_failure_in(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    failure: &RemotePromptFailure<'_>,
+) -> Result<RemotePromptFailureOutcome, RunReadError> {
+    settle_prompt_failure_in(tx, sessions, failure, false).await
+}
+
+/// `remote` also records the stop that the run's node owes.
+async fn settle_prompt_failure_in(
+    tx: &Transaction<'_>,
+    sessions: StatusSink,
+    failure: &RemotePromptFailure<'_>,
+    remote: bool,
+) -> Result<RemotePromptFailureOutcome, RunReadError> {
         let Some(row) = tx
             .query_opt(
                 "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
@@ -789,7 +811,7 @@ pub async fn settle_remote_prompt_delivery_failure(
         if terminal_id.is_some() && terminal.is_none() {
             return Ok(RemotePromptFailureOutcome::Ineligible);
         }
-        if let Some(terminal) = terminal {
+        if remote && let Some(terminal) = terminal {
             crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
         }
         let ending = RunEnding {
@@ -805,9 +827,9 @@ pub async fn settle_remote_prompt_delivery_failure(
             composed: None,
         };
         store_ending(tx, sessions, &ending).await?;
-        crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
+        if remote {
+            crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
+        }
         let terminal = terminal.map(TerminalIncarnation::from);
         Ok(RemotePromptFailureOutcome::Settled { terminal })
-    })
-    .await
 }

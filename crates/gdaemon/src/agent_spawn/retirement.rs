@@ -129,7 +129,7 @@ impl SpawnHost {
             .is_ok_and(|count| count == 1)
     }
 
-    async fn stop_and_retire(
+    pub(super) async fn stop_and_retire(
         &self,
         run: Uuid,
         terminal: Uuid,

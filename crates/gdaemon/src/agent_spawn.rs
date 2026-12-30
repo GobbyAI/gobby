@@ -3,6 +3,7 @@
 mod admission;
 mod authority;
 mod checkout;
+mod codex_prompt;
 mod dispatch;
 #[cfg(unix)]
 mod isolation;
@@ -46,7 +47,7 @@ use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
-use crate::nodes::agents::commands::PREPARE_TIMEOUT;
+use crate::nodes::agents::{codex_prompt::typed_prompt, commands::PREPARE_TIMEOUT};
 use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
 use self::admission::{Attempt, Reservation};
@@ -739,6 +740,7 @@ impl SpawnHost {
         response: tokio::sync::oneshot::Sender<RemoteAnswer>,
     ) {
         let clean_isolation = args.cleanup_isolation_on_failure;
+        let typed = typed_prompt(&payload);
         let mut launch = if let Some(source) = launch_prompt_source(&payload) {
             let registered = self.launch_attention.as_ref().and_then(|host| {
                 host.register_launch_prompt(
@@ -832,8 +834,10 @@ impl SpawnHost {
                         }
                         let _ = response.send(RemoteAnswer::Accepted);
                     }
-                    self.health_check(&attempt, &args.prompt, clean_isolation)
-                        .await;
+                    tokio::join!(
+                        self.health_check(&attempt, &args.prompt, clean_isolation),
+                        self.type_codex_prompt(id, typed.as_deref(), clean_isolation),
+                    );
                 } else {
                     tracing::warn!(run_id = %id.run_id, stage = "settle_start", "Agent start was not committed");
                     let stopping = if let Some(terminal) = receipt_terminal {

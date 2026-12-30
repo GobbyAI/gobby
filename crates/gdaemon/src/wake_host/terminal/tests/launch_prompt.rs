@@ -2327,7 +2327,7 @@ fn relaunch_io(
     rig: &Rig,
     prompt: &std::path::Path,
     lose_reply: bool,
-) -> Result<(Arc<RelaunchIo>, SpawnHost)> {
+) -> Result<(Arc<RelaunchIo>, Arc<SpawnHost>)> {
     let host = &rig.published.as_ref().context("published host")?.host;
     let io = Arc::new(RelaunchIo {
         host: Arc::clone(host),
@@ -2347,7 +2347,7 @@ fn relaunch_io(
         Duration::ZERO,
     )?
     .with_launch_attention(Some(Arc::clone(host)));
-    Ok((io, spawn))
+    Ok((io, Arc::new(spawn)))
 }
 
 /// The daemon stops after the process started and before it recorded that.

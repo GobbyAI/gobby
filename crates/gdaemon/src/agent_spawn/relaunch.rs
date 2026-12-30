@@ -10,6 +10,7 @@
 mod plan;
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -35,7 +36,7 @@ use crate::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use crate::node_commands::SpawnPayload;
-use crate::nodes::agents::commands::PREPARE_TIMEOUT;
+use crate::nodes::agents::{codex_prompt::typed_prompt, commands::PREPARE_TIMEOUT};
 use crate::wake_host::{LaunchPromptDelivery, PROMPT_WINDOW};
 
 use self::plan::{Parked, Plan, text};
@@ -105,7 +106,7 @@ struct Unsettled {
 
 impl SpawnHost {
     /// Relaunch one parked run in its recorded provider session.
-    pub async fn relaunch(&self, original: Uuid) -> Result<Relaunch, SpawnError> {
+    pub async fn relaunch(self: &Arc<Self>, original: Uuid) -> Result<Relaunch, SpawnError> {
         let relaunch = async {
             let _guard = self.relaunch_lock.lock().await;
             self.relaunch_from(original, false).await
@@ -116,7 +117,7 @@ impl SpawnHost {
     /// Settle the successors an earlier daemon left before their hand-off, or handed over by
     /// their first hook before their start was recorded or their prompt confirmed. Returns how
     /// many were settled.
-    pub async fn settle_relaunches(&self) -> Result<usize, SpawnError> {
+    pub async fn settle_relaunches(self: &Arc<Self>) -> Result<usize, SpawnError> {
         let settle = async {
             let _guard = self.relaunch_lock.lock().await;
             if !self.authorized().await {
@@ -132,11 +133,11 @@ impl SpawnHost {
     }
 
     /// Relaunch the parked runs that no task owns. Returns how many were relaunched.
-    pub async fn retry_parked(&self) -> Result<usize, SpawnError> {
+    pub async fn retry_parked(self: &Arc<Self>) -> Result<usize, SpawnError> {
         self.fence.clone().scope(self.retry_parked_scoped()).await
     }
 
-    async fn retry_parked_scoped(&self) -> Result<usize, SpawnError> {
+    async fn retry_parked_scoped(self: &Arc<Self>) -> Result<usize, SpawnError> {
         let _guard = self.relaunch_lock.lock().await;
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
@@ -272,7 +273,11 @@ impl SpawnHost {
     }
 
     /// The caller holds the relaunch lock. `revoked` when the original's credential has ended.
-    async fn relaunch_from(&self, original: Uuid, revoked: bool) -> Result<Relaunch, SpawnError> {
+    async fn relaunch_from(
+        self: &Arc<Self>,
+        original: Uuid,
+        revoked: bool,
+    ) -> Result<Relaunch, SpawnError> {
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
         }
@@ -472,6 +477,7 @@ impl SpawnHost {
             return Ok(Relaunch::InDoubt { run });
         }
         self.release_settled_placement(&successor.attempt).await;
+        self.schedule_codex_prompt(successor.attempt.identity.clone(), typed_prompt(&payload));
         if let Some(mut prompt) = prompt {
             let window = Instant::now() + PROMPT_WINDOW;
             let delivery = self
@@ -824,7 +830,7 @@ impl SpawnHost {
             .collect())
     }
 
-    async fn settle_relaunch(&self, unsettled: Unsettled) -> bool {
+    async fn settle_relaunch(self: &Arc<Self>, unsettled: Unsettled) -> bool {
         let Unsettled {
             successor,
             phase,
