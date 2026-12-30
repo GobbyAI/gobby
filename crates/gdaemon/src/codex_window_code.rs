@@ -289,14 +289,24 @@ impl WindowLinker {
         match self.prove(code, limits).await {
             Ok(terminal) => {
                 self.codes.count(&code.owner.thread, |_| 0);
-                tracing::info!(%session, %terminal, "A printed code linked a Codex thread to its pane");
+                tracing::info!(
+                    target: "gobby.daemon",
+                    %session,
+                    %terminal,
+                    "A printed code linked a Codex thread to its pane"
+                );
                 LinkOutcome::Bound(terminal)
             }
             Err(refusal) => {
                 if refusal != LinkRefusal::Bind(Refusal::HolderBusy) {
                     self.codes.count(&code.owner.thread, |failed| failed + 1);
                 }
-                tracing::info!(%session, ?refusal, "A printed code linked no pane");
+                tracing::info!(
+                    target: "gobby.daemon",
+                    %session,
+                    ?refusal,
+                    "A printed code linked no pane"
+                );
                 LinkOutcome::Refused(refusal)
             }
         }
