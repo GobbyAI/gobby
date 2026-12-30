@@ -27,7 +27,7 @@ const DEADLINE: Duration = Duration::from_secs(105);
 const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 const REPORT_DEADLINE: Duration = Duration::from_secs(10);
 const FAILURE: &str = "/api/nodes/runs/prompt-delivery-failure";
-const PANE_LINES: usize = 40;
+pub(crate) const PANE_LINES: usize = 40;
 const PANE_BYTES: usize = 262_144;
 
 /// How delivery ended before the prompt was fully typed.

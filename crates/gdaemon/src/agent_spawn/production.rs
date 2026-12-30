@@ -35,6 +35,7 @@ use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
 use crate::node_commands::SpawnPayload;
 use crate::nodes::agents::code_index;
+use crate::nodes::agents::codex_prompt::PANE_LINES;
 use crate::nodes::agents::commands::SEED_TIMEOUT;
 use crate::nodes::agents::executable::find_on_path;
 use crate::nodes::agents::launch::{LaunchContext, prepare};
@@ -636,7 +637,8 @@ impl SpawnIo for HostIo {
                 return None;
             }
             let port = self.terminals.terminal(run, terminal);
-            match port.capture(Some(&TerminalIncarnation::from(&row))).await {
+            // A resumed session shows the composer mark in its older output too.
+            match port.capture_tail(&row, PANE_LINES).await {
                 Ok(Held::Attempt(capture)) => capture.map(|capture| capture.text),
                 _ => None,
             }
