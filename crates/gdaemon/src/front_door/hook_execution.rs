@@ -569,6 +569,16 @@ impl HookExecution {
                 let response = adapter
                     .render_answer(cause.denial())
                     .map_err(|_| unavailable("the denial could not be rendered"))?;
+                cause
+                    .audit(
+                        &pool,
+                        &rows,
+                        &adapter,
+                        admitted_machine,
+                        verified_agent.as_ref(),
+                        deadline,
+                    )
+                    .await;
                 return Ok(AdapterOutcome { response, ..empty });
             }
         };
