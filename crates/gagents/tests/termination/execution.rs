@@ -516,29 +516,30 @@ fn a_run_that_is_gone_is_reported_as_missing() {
 
 #[test]
 fn a_stop_that_needs_a_process_signal_is_refused_as_not_ported() {
-    let expected = Refusal::NotPorted(NotPorted::ProcessSignal);
+    let expected = || Refusal::NotPorted(NotPorted::ProcessSignal);
     let terminal = FakeTerminal::live();
     let (fixture, run) = seeded("running", "live");
-    assert_refused(&fixture, &Call::new(&terminal, Tool::Debug), &run, expected);
+    let debug = Call::new(&terminal, Tool::Debug);
+    assert_refused(&fixture, &debug, &run, expected());
     fixture.teardown();
 
     // A run whose terminal row cannot be stopped through the host.
     let (fixture, run) = seeded("running", "orphaned");
     for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected);
+        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected());
     }
     fixture.teardown();
 
     // A finished run whose terminal still runs.
     let (fixture, run) = seeded("success", "live");
-    assert_refused(&fixture, &Call::new(&terminal, CANCEL), &run, expected);
+    assert_refused(&fixture, &Call::new(&terminal, CANCEL), &run, expected());
     fixture.teardown();
 
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
     let run = admitted(&fixture, RUN);
     for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected);
+        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected());
     }
     fixture.teardown();
 }

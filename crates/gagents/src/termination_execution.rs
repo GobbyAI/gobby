@@ -1,6 +1,6 @@
 //! What `stop_agent` and `kill_agent` do once [`crate::termination_requests`] admits them,
 //! ported from `src/gobby/mcp_proxy/tools/agent_cancellation.py` for a run with a managed
-//! terminal on this machine. Dormant: no production caller yet.
+//! terminal on this machine, or a run its node stops. Dormant: no production caller yet.
 //!
 //! The daemon caller owns what Python does around this: it refuses the call while the daemon
 //! stops, and it cleans up after the run, including its task claim.
@@ -18,7 +18,7 @@ use crate::capture::{
     TerminalIncarnation, end_admitted_run, stop_recorded,
 };
 use crate::messaging::admission::DefinitionSource;
-use crate::node_cancel::Reach;
+use crate::node_cancel::{NodeSignal, NodeStop, Reach};
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
@@ -26,8 +26,10 @@ use crate::termination::{
     stored_text,
 };
 use crate::termination_authority::{caller_may_terminate_in, not_owned_refusal};
-use crate::termination_requests::{AdmittedKill, KillStatus};
+use crate::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use crate::watchdog_recovery::Failure as WatchdogFailure;
+
+mod remote;
 
 /// The reason a cancelled run stores, as Python's tools record it.
 const USER_CANCELLED: &str = "user_cancelled";
@@ -64,21 +66,37 @@ pub enum NotPorted {
     ProcessSignal,
     /// A daemon stop parked the run, so a kill asks for its processes to be reaped.
     ParkedRun,
-    /// The run is on another machine and is stopped through its node.
-    OtherMachine,
     /// A run that ends itself as a success.
     SelfCompletion,
 }
 
-/// Why nothing was stopped. The run and its terminal are untouched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Why the run was not ended. The run and its terminal are untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     NotFound,
     /// The caller lost the authority the request was admitted with.
     NotOwned,
+    /// The caller's user does not own the run's machine, or the caller reaches only this one.
+    MachineNotOwned,
     /// `stop_agent` takes only a pending or running run.
     NotActive {
         status: RunStatus,
+    },
+    /// A node stops a run by its terminal, and this run has none.
+    NoTerminal,
+    /// A node accepts only TERM and KILL.
+    UnsupportedSignal,
+    /// The node answered that the run is still there.
+    NotStopped {
+        machine_id: Uuid,
+    },
+    /// The node's answer was not a cancel result.
+    ReplyLost {
+        machine_id: Uuid,
+    },
+    /// The node command failed.
+    NodeFailed {
+        code: String,
     },
     NotPorted(NotPorted),
 }
@@ -87,15 +105,36 @@ impl Refusal {
     /// The tool's answer.
     #[must_use]
     pub fn answer(self, run_id: Uuid) -> Value {
+        let coded =
+            |error: &str, code: &str| json!({"success": false, "error": error, "error_code": code});
         let error = match self {
             Self::NotFound => format!("Agent run {run_id} not found"),
             Self::NotOwned => return not_owned_refusal(&run_id.to_string()),
+            Self::MachineNotOwned => return coded("machine_not_owned", "machine_not_owned"),
             Self::NotActive { status } => {
                 format!("Cannot stop agent in status: {}", stored_text(status))
             }
-            Self::NotPorted(case) => {
-                return json!({"success": false, "error": case.text(), "error_code": "not_ported"});
+            Self::NoTerminal => return coded("agent run has no terminal", "no_terminal"),
+            Self::UnsupportedSignal => {
+                return coded(
+                    "An agent on another machine can only be stopped with TERM or KILL",
+                    "unsupported_signal",
+                );
             }
+            Self::NotStopped { machine_id } => {
+                return coded(
+                    &format!("Node machine {machine_id} did not stop run {run_id}"),
+                    "not_stopped",
+                );
+            }
+            Self::ReplyLost { machine_id } => {
+                return coded(
+                    &format!("Node machine {machine_id} sent an unreadable cancel reply"),
+                    "node_reply_lost",
+                );
+            }
+            Self::NodeFailed { code } => return coded(&code, &code),
+            Self::NotPorted(case) => return coded(case.text(), "not_ported"),
         };
         json!({"success": false, "error": error})
     }
@@ -106,7 +145,6 @@ impl NotPorted {
         match self {
             Self::ProcessSignal => "Stopping an agent by process signal is not ported yet",
             Self::ParkedRun => "Killing an agent parked by a daemon stop is not ported yet",
-            Self::OtherMachine => "Stopping an agent on another machine is not ported yet",
             Self::SelfCompletion => "Ending an agent's own run as a success is not ported yet",
         }
     }
@@ -116,7 +154,7 @@ impl NotPorted {
 pub type Executed = Result<Result<EndedRun, Refusal>, StopFailure>;
 
 /// Cancels the run that [`crate::termination_requests::check_stop`] admitted. `reach` is
-/// `None` for a caller that admits only runs of this machine.
+/// `None` for a caller that admits only runs of this machine, and refuses every other run.
 ///
 /// # Errors
 ///
@@ -124,16 +162,18 @@ pub type Executed = Result<Result<EndedRun, Refusal>, StopFailure>;
 /// stored. A run that changed since it was admitted is a [`StopFailure::CaptureConflict`].
 pub async fn stop_run(
     execution: Execution<'_>,
-    _reach: Option<Reach<'_>>,
+    reach: Option<Reach<'_>>,
     caller: Option<Uuid>,
     run: &AgentRunRow,
 ) -> Executed {
     let request = Request {
         action: TerminalAction::Cancel,
+        signal: KillSignal::Term,
+        close_terminal: true,
         kill: false,
         idle_reason: None,
     };
-    execute(execution, caller, run, request).await
+    execute(execution, reach, caller, run, request).await
 }
 
 /// Cancels or fails the run that [`crate::termination_requests::check_kill`] admitted. A run
@@ -144,12 +184,12 @@ pub async fn stop_run(
 /// As [`stop_run`].
 pub async fn kill_run(
     execution: Execution<'_>,
-    _reach: Option<Reach<'_>>,
+    reach: Option<Reach<'_>>,
     caller: Option<Uuid>,
     kill: &AdmittedKill,
     debug: bool,
 ) -> Executed {
-    if debug {
+    if debug && kill.run.machine_id == execution.machine_id {
         return Ok(Err(Refusal::NotPorted(NotPorted::ProcessSignal)));
     }
     let action = match kill.status {
@@ -159,10 +199,12 @@ pub async fn kill_run(
     };
     let request = Request {
         action,
+        signal: kill.signal,
+        close_terminal: !debug,
         kill: true,
         idle_reason: None,
     };
-    execute(execution, caller, &kill.run, request).await
+    execute(execution, reach, caller, &kill.run, request).await
 }
 
 /// Finish an idle run through the same fenced capture, stop and settlement as
@@ -175,15 +217,21 @@ pub(crate) async fn finish_idle_run(
 ) -> Executed {
     let request = Request {
         action: failure.map_or(TerminalAction::Complete, |_| TerminalAction::Fail),
+        signal: KillSignal::Term,
+        close_terminal: true,
         kill: false,
         idle_reason: Some(failure.map_or("completed idle agent work", WatchdogFailure::reason)),
     };
-    execute(execution, None, run, request).await
+    execute(execution, None, None, run, request).await
 }
 
 #[derive(Clone, Copy)]
 struct Request {
     action: TerminalAction,
+    /// What a node sends the run. This machine's host decides its own stop.
+    signal: KillSignal,
+    /// False keeps the terminal of a run a node stopped.
+    close_terminal: bool,
     /// `kill_agent`, which answers a finished run's stored ending.
     kill: bool,
     /// The native watchdog is allowed to settle a running, unparked run without a terminal.
@@ -198,6 +246,15 @@ enum Locked {
     /// A finished run whose terminal exited.
     Finished(RunStatus),
     Recorded(Box<Recorded>),
+    /// A run on another machine. Nothing was stored.
+    Remote(Remote),
+}
+
+struct Remote {
+    signal: NodeSignal,
+    /// The attempt the ending is bound to.
+    terminal: TerminalIncarnation,
+    counters: [i32; 2],
 }
 
 struct Recorded {
@@ -210,13 +267,15 @@ struct Recorded {
 
 async fn execute(
     execution: Execution<'_>,
+    reach: Option<Reach<'_>>,
     caller: Option<Uuid>,
     run: &AgentRunRow,
     request: Request,
 ) -> Executed {
-    if run.machine_id != execution.machine_id {
-        return Ok(Err(Refusal::NotPorted(NotPorted::OtherMachine)));
+    if run.machine_id != execution.machine_id && reach.is_none() {
+        return Ok(Err(Refusal::MachineNotOwned));
     }
+    let user = reach.and_then(|reach| reach.user);
     let reason = request.idle_reason.unwrap_or(match request.action {
         TerminalAction::Fail => SELF_REPORTED_ERROR,
         _ => USER_CANCELLED,
@@ -230,10 +289,18 @@ async fn execute(
     let locked = execution
         .pool
         .fenced_transaction(None, async |tx| {
-            lock(tx, execution, caller, run, request, &intent).await
+            lock(tx, execution, caller, user, run, request, &intent).await
         })
         .await
         .map_err(StopFailure::Storage)?;
+    let ending = |counters, held_terminals| RunTermination {
+        intent,
+        terminal_reason: request.idle_reason,
+        close_details: None,
+        counters,
+        sandbox_violations: None,
+        held_terminals,
+    };
     let recorded = match locked {
         Locked::Refused(refusal) => return Ok(Err(refusal)),
         Locked::Conflict => return Err(StopFailure::CaptureConflict),
@@ -244,6 +311,32 @@ async fn execute(
                 ended_here: false,
                 effect: StopEffect::AlreadyAbsent,
             }));
+        }
+        Locked::Remote(locked) => {
+            let Some(reach) = reach else {
+                return Ok(Err(Refusal::MachineNotOwned));
+            };
+            let terminal_id = locked.terminal.terminal_id;
+            let stop = NodeStop {
+                machine_id: run.machine_id,
+                run_id: run.id,
+                terminal_id,
+                signal: locked.signal,
+                close_terminal: request.close_terminal,
+            };
+            let kept = [terminal_id];
+            let held = if request.close_terminal {
+                execution.held_terminals
+            } else {
+                kept.as_slice()
+            };
+            let ending = ending(locked.counters, held);
+            let ended =
+                remote::stop(execution, reach.nodes, stop, &locked.terminal, &ending).await?;
+            if ended.is_ok() {
+                deliver(execution, run.id, request).await;
+            }
+            return Ok(ended);
         }
         Locked::Recorded(recorded) => *recorded,
     };
@@ -264,14 +357,7 @@ async fn execute(
             captured: None,
         },
     };
-    let ending = RunTermination {
-        intent,
-        terminal_reason: request.idle_reason,
-        close_details: None,
-        counters: recorded.counters,
-        sandbox_violations: None,
-        held_terminals: execution.held_terminals,
-    };
+    let ending = ending(recorded.counters, execution.held_terminals);
     let (ended, _) = end_admitted_run(
         execution.pool,
         execution.sessions.clone(),
@@ -291,11 +377,12 @@ async fn execute(
 
 /// Holds the run and its terminal, checks them against the admitted row, decides the
 /// caller's authority while they are held, and records the intent. Nothing is written
-/// before the intent.
+/// before the intent. A run on another machine records none.
 async fn lock(
     tx: &Transaction<'_>,
     execution: Execution<'_>,
     caller: Option<Uuid>,
+    user: Option<Uuid>,
     run: &AgentRunRow,
     request: Request,
     intent: &TerminationIntent<'_>,
@@ -339,6 +426,16 @@ async fn lock(
     {
         return Ok(Locked::Conflict);
     }
+    if let Some(user) = user
+        && !remote::owns_machine(tx, run.machine_id, user).await?
+    {
+        return Ok(Locked::Refused(Refusal::MachineNotOwned));
+    }
+    let counters = [
+        row.get::<_, Option<i32>>("tool_calls_count")
+            .unwrap_or_default(),
+        row.get::<_, Option<i32>>("turns_used").unwrap_or_default(),
+    ];
     let status = status_from_stored(row.get("status"))?;
     if request.idle_reason.is_some() && status != RunStatus::Running {
         return Ok(Locked::Refused(Refusal::NotActive { status }));
@@ -355,6 +452,27 @@ async fn lock(
         )
     {
         return Ok(Locked::Refused(Refusal::NotPorted(NotPorted::ParkedRun)));
+    }
+    if run.machine_id != execution.machine_id {
+        if terminal_id.is_none() {
+            return Ok(Locked::Refused(Refusal::NoTerminal));
+        }
+        let Some(terminal) = terminal.filter(|terminal| {
+            terminal.machine_id == run.machine_id && terminal.agent_run_id == Some(run.id)
+        }) else {
+            return Ok(Locked::Conflict);
+        };
+        if !active && terminal.state == State::Exited {
+            return Ok(Locked::Finished(status));
+        }
+        let Some(signal) = remote::node_signal(request.signal) else {
+            return Ok(Locked::Refused(Refusal::UnsupportedSignal));
+        };
+        return Ok(Locked::Remote(Remote {
+            signal,
+            terminal: TerminalIncarnation::from(&terminal),
+            counters,
+        }));
     }
     let signal = Locked::Refused(Refusal::NotPorted(NotPorted::ProcessSignal));
     let host = match (terminal_id, terminal) {
@@ -398,11 +516,7 @@ async fn lock(
             requested_at: Some(requested_at),
         },
         host,
-        counters: [
-            row.get::<_, Option<i32>>("tool_calls_count")
-                .unwrap_or_default(),
-            row.get::<_, Option<i32>>("turns_used").unwrap_or_default(),
-        ],
+        counters,
     })))
 }
 

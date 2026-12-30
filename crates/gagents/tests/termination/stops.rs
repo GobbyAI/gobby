@@ -261,6 +261,21 @@ fn a_caller_who_does_not_own_the_machine_is_refused_before_anything_else() {
 }
 
 #[test]
+fn a_caller_that_reaches_no_node_is_refused_a_run_on_another_machine() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let refused = coded("machine_not_owned", "machine_not_owned");
+    for tool in [Tool::Stop, CANCEL, FAIL, Tool::Debug] {
+        let call = Call {
+            machine_id: HUB,
+            ..Call::new(&terminal, tool)
+        };
+        assert_answer(&fixture, &call, &run, &refused);
+    }
+    fixture.teardown();
+}
+
+#[test]
 fn a_remote_run_without_a_terminal_is_refused_before_the_node_is_asked() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
