@@ -11993,6 +11993,17 @@ Replaying Python's recorded spawn cases against `crates/gdaemon/src/agent_spawn`
 
 The native refusals for a task claimed by another session and for a spawn already in progress keep their own shape.
 
+### #26001 Spawns on another machine against Python's recorded cases
+
+`tests/contracts/agents_launch/cases/remote_spawn.json` compared with `crates/gdaemon/src/agent_spawn` (gobby#23322, 2026-12-30):
+
+- **Now as in Python:** on the way to another machine, the depth limit is refused with `spawn_refused` and an unusable generation endpoint with `invalid_model`, both with `stage` `none`. A launch the node refused names its `run_id`. Local refusals carry only the error.
+- **Difference from Python, depth:** the caller's and the reporting parent's depth are both checked, and both answer with the one code `spawn_refused`.
+- **Difference from Python, partial delivery:** a launch delivered in part answers `spawn_in_doubt` with the error `node_reply_lost` and no stage, the same as a lost reply. Python's error is `node_timeout` with the stage `partial`.
+- **Difference from Python, rows:** the session, run, terminal and lease of a launch are written in one transaction. Python's cases of a terminal row or a lease that fails after the others cannot leave rows behind.
+- **Difference from Python, offline node:** a node without a live channel is refused with `node_offline` before any row exists, so the answer has no `run_id`. Python writes the rows first and settles them.
+- **Condition before Python goes:** the native launch still refuses Droid. That is a temporary gap; the capture of #27325 is the source for the port.
+
 ### #26001 Native launches run on generation endpoints
 
 - `prepare_launch` (`crates/gai/src/llm/endpoint_prepare.rs`) ports `resolve_spawn_generation_endpoint`. The run row stores the resolved model. The resume metadata keeps the selector, so a relaunch selects the endpoint again.

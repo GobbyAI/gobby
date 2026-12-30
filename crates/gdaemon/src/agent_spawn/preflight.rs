@@ -236,10 +236,6 @@ pub(super) async fn select(
         Ok(authority) => authority,
         Err(error) => return Ok(Err(refusal(error))),
     };
-    let depth = match authority.child_depth() {
-        Ok(depth) => depth,
-        Err(error) => return Ok(Err(refusal(error))),
-    };
     let Some(project) = authority.parent.project_id else {
         return Ok(Err(refusal("Reporting parent has no project")));
     };
@@ -296,6 +292,10 @@ pub(super) async fn select(
             row.try_get(0).map_err(RowError::from)?
         }
         None => authority.parent.machine_id,
+    };
+    let depth = match authority.child_depth() {
+        Ok(depth) => depth,
+        Err(error) => return Ok(Err(refusal_on(machine != local, "spawn_refused", error))),
     };
     if machine == local && !authority.parent_explicit {
         return Ok(Err(refusal("parent_session_id is required")));

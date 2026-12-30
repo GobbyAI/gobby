@@ -51,7 +51,7 @@ use crate::nodes::agents::{codex_prompt::typed_prompt, commands::PREPARE_TIMEOUT
 use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
 use self::admission::{Attempt, Reservation};
-use self::request::{SpawnArgs, refusal, routed_refusal};
+use self::request::{SpawnArgs, refusal, refusal_on, routed_refusal};
 
 const OWN_CREDENTIALS: &str = "An agent definition cannot use the daemon's own credentials";
 
@@ -392,7 +392,10 @@ impl SpawnHost {
                 .local_endpoint(selection.machine, &selection.provider, model);
             selection.endpoint = match prepared.await {
                 Ok(endpoint) => endpoint,
-                Err(error) => return Ok(refusal(error)),
+                Err(error) => {
+                    let remote = selection.machine != self.machine;
+                    return Ok(refusal_on(remote, "invalid_model", error));
+                }
             };
         }
         // A selected endpoint brings its own key, and a node gets none from the definition.
@@ -663,7 +666,9 @@ impl SpawnHost {
                 Ok(RemoteAnswer::Refused(reason)) => {
                     let reason =
                         reason.unwrap_or_else(|| "Launch node did not admit the attempt".into());
-                    return Ok(routed_refusal("spawn_not_dispatched", reason));
+                    let mut answer = routed_refusal("spawn_not_dispatched", reason);
+                    answer["run_id"] = json!(run);
+                    return Ok(answer);
                 }
                 Ok(RemoteAnswer::InDoubt) | Err(_) => {
                     return Ok(json!({
