@@ -677,20 +677,73 @@ async fn expired_worktrees_keep_unproven_work_and_remove_the_safe_checkout() -> 
 }
 
 #[tokio::test]
-async fn expired_clones_report_candidates_without_removing_checkouts() -> Result<()> {
-    let (removed, refusals) = unproven_checkout_results(Kind::Clone, EXPIRED_CLONES).await?;
+async fn expired_clones_remove_only_local_clean_work_retained_in_the_parent() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let kind = Kind::Clone;
+
+    let safe = fixture.checkout(kind, "retained-in-parent")?;
+    fixture
+        .register_expired(kind, "retained-in-parent", &safe)
+        .await?;
+    let dirty = fixture.checkout(kind, "dirty")?;
+    fs::write(dirty.join("tracked.txt"), "uncommitted fixture work")?;
+    let dirty_id = fixture.register_expired(kind, "dirty", &dirty).await?;
+
+    let unpushed = fixture.checkout(kind, "unpushed")?;
+    fs::write(unpushed.join("tracked.txt"), "work only in this clone")?;
+    git(&unpushed, &["commit", "-am", "Keep this clone-only commit"])?;
+    let unpushed_id = fixture
+        .register_expired(kind, "unpushed", &unpushed)
+        .await?;
+
+    let missing_base = fixture.checkout(kind, "missing-base")?;
+    let missing_id = fixture
+        .register_expired(kind, "missing-base", &missing_base)
+        .await?;
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE clones SET base_branch='branch-that-does-not-exist' WHERE id=$1",
+            &[&missing_id],
+        )
+        .await?;
+
+    let remote = fixture.checkout(kind, "other-machine")?;
+    let remote_id = fixture
+        .register_expired(kind, "other-machine", &remote)
+        .await?;
+    fixture
+        .move_to_machine(kind, remote_id, fixture.remote_machine().await?)
+        .await?;
+
+    fixture.run(EXPIRED_CLONES).await?;
     assert!(
-        removed.is_empty(),
-        "unproven clones were deleted: {removed:?}"
+        !safe.exists(),
+        "remove the clean clone with HEAD retained in the parent"
     );
-    for (path, outcome) in refusals {
-        assert!(
-            matches!(&outcome, LocalRemoveOutcome::Refused { error_code: Some(code), .. }
-                if code == "checkout_expiry_unproven"),
-            "{}: {outcome:?}",
-            path.display()
-        );
-    }
+    assert_eq!(
+        fixture.rows(kind).await?,
+        BTreeSet::from([dirty_id, unpushed_id, missing_id, remote_id])
+    );
+    assert_eq!(
+        fs::read_to_string(dirty.join("tracked.txt"))?,
+        "uncommitted fixture work"
+    );
+    assert_eq!(
+        fs::read_to_string(unpushed.join("tracked.txt"))?,
+        "work only in this clone"
+    );
+    assert!(
+        missing_base.is_dir(),
+        "keep the clone when its base cannot be proven"
+    );
+    assert!(
+        remote.is_dir(),
+        "keep a clone registered to another machine"
+    );
     Ok(())
 }
 
