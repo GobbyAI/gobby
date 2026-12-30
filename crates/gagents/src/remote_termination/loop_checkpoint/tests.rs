@@ -249,7 +249,7 @@ fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs()
         database.url(),
         PoolSettings {
             max_size: 3,
-            application_name: DEPLOYMENT.into(),
+            application_name: "gobby-gdaemon-loop-checkpoint-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
     )?;
