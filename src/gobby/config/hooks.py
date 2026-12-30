@@ -75,6 +75,12 @@ class HookTimeoutConfig(BaseModel):
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
     )
+    codex_thread_action_timeout_ms: int = Field(
+        default=5_000,
+        ge=500,
+        le=30_000,
+        description="Maximum duration in milliseconds for one Codex thread wake or stop action.",
+    )
     hold_answer_margin_seconds: float = Field(
         default=30.0,
         gt=0,
