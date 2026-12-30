@@ -7,6 +7,8 @@ use gobby_agents::attention::AttentionStore;
 use gobby_core::postgres_pool::Pool;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use gobby_core::route_family::BoxFut;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, WaitOutcome};
 use gobby_terminals::repository::{self, State, session_binding};
 use serde_json::Value;
@@ -26,8 +28,40 @@ pub(in super::super) struct LinkedLedger {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl LinkedSubmit for LinkedLedger {
-    fn settle<'a>(&'a self, _owner: &'a CodeOwner, _terminal: Uuid) -> BoxFut<'a, ()> {
-        Box::pin(async {})
+    fn settle<'a>(&'a self, owner: &'a CodeOwner, terminal: Uuid) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let row = self
+                .pool
+                .read_snapshot(async |tx| -> Result<_, repository::RepositoryError> {
+                    Ok(gobby_sessions::store::session_row(tx, owner.session).await?)
+                })
+                .await;
+            let settled = match row {
+                Ok(Some(row)) => {
+                    let binding = WakeBinding {
+                        session: owner.session,
+                        scope: HookMutationScope {
+                            machine_id: row.machine_id,
+                            project_id: row.project_id,
+                        },
+                        source: "codex",
+                        external_id: &owner.thread,
+                    };
+                    self.native
+                        .settle(&self.pool, binding, owner.submitted_at, Some(terminal))
+                        .await
+                }
+                Ok(None) | Err(_) => None,
+            };
+            if settled.is_none() {
+                tracing::info!(
+                    target: "gobby.daemon",
+                    session = %owner.session,
+                    %terminal,
+                    "The linked prompt was not settled in the composer ledger"
+                );
+            }
+        })
     }
 }
 
@@ -51,11 +85,22 @@ impl NativeLedger {
     }
 
     pub(super) async fn submitted(&self, pool: &Pool, binding: WakeBinding<'_>, at: DateTime<Utc>) {
+        self.settle(pool, binding, at, None).await;
+    }
+
+    /// Settles the submit of `at`. With `expected`, only while the session holds that terminal.
+    async fn settle(
+        &self,
+        pool: &Pool,
+        binding: WakeBinding<'_>,
+        at: DateTime<Utc>,
+        expected: Option<Uuid>,
+    ) -> Option<u64> {
         let submitted_at = seconds(at.min(Utc::now()));
-        self.update(pool, binding, Some(submitted_at), |ledger, id| {
+        self.update(pool, binding, expected, Some(submitted_at), |ledger, id| {
             ledger.record_late_submit(id, submitted_at);
         })
-        .await;
+        .await
     }
 
     pub(super) async fn apply(
@@ -68,7 +113,7 @@ impl NativeLedger {
         if op == ComposerOp::RecordSubmit {
             return None;
         }
-        self.update(pool, binding, None, |ledger, id| match op {
+        self.update(pool, binding, None, None, |ledger, id| match op {
             ComposerOp::RecordSubmit => (),
             ComposerOp::RecordQueuedSubmit => {
                 if let Some(at) = extra
@@ -93,10 +138,13 @@ impl NativeLedger {
         .await
     }
 
+    /// Applies `effect` to the terminal that `binding`'s session holds. The locks below keep that
+    /// link until the ledger has changed, so an `expected` terminal cannot be swapped meanwhile.
     async fn update(
         &self,
         pool: &Pool,
         binding: WakeBinding<'_>,
+        expected: Option<Uuid>,
         submitted_at: Option<f64>,
         effect: impl FnOnce(&mut ComposerLedger, &str),
     ) -> Option<u64> {
@@ -114,6 +162,7 @@ impl NativeLedger {
                     return Ok(None);
                 };
                 Ok((terminal.state == State::Live
+                    && expected.is_none_or(|id| id == terminal.id)
                     && terminal.machine_id == self.machine
                     && terminal.project_id == binding.scope.project_id
                     && terminal.session_id == Some(binding.session))

@@ -323,6 +323,10 @@ impl WindowLinker {
                     %terminal,
                     "A printed code linked a Codex thread to its pane"
                 );
+                // `prove` has committed the link, which the settlement reads and locks.
+                if let Some(submit) = &self.submit {
+                    submit.settle(&code.owner, terminal).await;
+                }
                 LinkOutcome::Bound(terminal)
             }
             Err(refusal) => {
