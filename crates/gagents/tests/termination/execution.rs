@@ -1,6 +1,7 @@
 //! Stopping and killing an admitted run, as `stop_agent_run` and `terminate_agent_run` in
 //! `src/gobby/mcp_proxy/tools/agent_cancellation.py` do for a managed terminal.
 
+use chrono::{TimeDelta, Utc};
 use gobby_agents::messaging::admission::{DefinitionFacts, DefinitionSource};
 use gobby_agents::runs::store::HubRuns;
 use gobby_agents::runs::{AgentRunRow, RunRowRead};
@@ -9,9 +10,17 @@ use gobby_agents::termination_execution::{
     Executed, Execution, NotPorted, Refusal, kill_run, stop_run,
 };
 use gobby_agents::termination_requests::{AdmittedKill, KillSignal, KillStatus};
+use gobby_agents::watchdog_recovery::provider::{ProviderAction, ProviderObservation, Seat};
+use gobby_agents::watchdog_recovery::{Action, CompletedTurnRecovery, NativeRecovery, Observation};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
+use gobby_sessions::activity_pulse::ActivityPulse;
+use gobby_sessions::tail_cursor::read_watchdog;
+use gobby_sessions::transcripts::paths::TranscriptFolders;
 
 use super::*;
+
+#[path = "watchdog_writes.rs"]
+mod watchdog_writes;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 const SEAT: Uuid = Uuid::from_u128(302);
@@ -179,31 +188,32 @@ fn assert_ended(outcome: &Executed, expected: EndedRun) {
 
 /// The call is refused, and neither the host, the run nor its waiters saw it.
 #[track_caller]
-fn assert_refused(fixture: &Fixture, call: &Call<'_>, run: &AgentRunRow, expected: Refusal) {
+fn refusal_without_effects(fixture: &Fixture, call: &Call<'_>, run: &AgentRunRow) -> Refusal {
     let before = stored_run(fixture, RUN);
     let (outcome, deliveries) = call.on(fixture, run);
-    assert!(
-        matches!(&outcome, Ok(Err(refusal)) if *refusal == expected),
-        "{:?}: {outcome:?}",
-        call.tool
-    );
+    let Ok(Err(refusal)) = outcome else {
+        panic!("{:?}: {outcome:?}", call.tool);
+    };
     assert_eq!(call.terminal.effects(), Vec::<&str>::new());
     assert_eq!(stored_run(fixture, RUN), before);
     assert_eq!(deliveries, []);
+    refusal
 }
 
 /// The host stops nothing, the run stays as it was, and no waiter wakes.
 #[track_caller]
-fn assert_conflict(fixture: &Fixture, terminal: &FakeTerminal, tool: Tool, run: &AgentRunRow) {
+fn attempt_without_effects(
+    fixture: &Fixture,
+    terminal: &FakeTerminal,
+    tool: Tool,
+    run: &AgentRunRow,
+) -> Executed {
     let before = stored_run(fixture, RUN);
     let (outcome, deliveries) = Call::new(terminal, tool).on(fixture, run);
-    assert!(
-        matches!(outcome, Err(StopFailure::CaptureConflict)),
-        "{tool:?}: {outcome:?}"
-    );
     assert_eq!(terminal.effects(), Vec::<&str>::new());
     assert_eq!(stored_run(fixture, RUN), before);
     assert_eq!(deliveries, []);
+    outcome
 }
 
 #[test]
@@ -329,7 +339,11 @@ fn a_run_that_changed_since_it_was_admitted_is_not_stopped() {
         for tool in [Tool::Stop, FAIL] {
             let (fixture, run) = seeded("running", "live");
             fixture.change_binding(&update_run(change));
-            assert_conflict(&fixture, &FakeTerminal::live(), tool, &run);
+            let outcome = attempt_without_effects(&fixture, &FakeTerminal::live(), tool, &run);
+            assert!(
+                matches!(outcome, Err(StopFailure::CaptureConflict)),
+                "{outcome:?}"
+            );
             fixture.teardown();
         }
     }
@@ -342,7 +356,11 @@ fn a_terminal_that_is_not_bound_to_the_run_is_not_stopped() {
         "UPDATE terminals SET agent_run_id = NULL WHERE id = '{}'",
         terminal_for(RUN)
     ));
-    assert_conflict(&fixture, &FakeTerminal::live(), Tool::Stop, &run);
+    let outcome = attempt_without_effects(&fixture, &FakeTerminal::live(), Tool::Stop, &run);
+    assert!(
+        matches!(outcome, Err(StopFailure::CaptureConflict)),
+        "{outcome:?}"
+    );
     fixture.teardown();
 }
 
@@ -367,6 +385,286 @@ fn a_run_that_changes_during_the_capture_is_not_stopped() {
     }
 }
 
+fn finish_from_watchdog(
+    fixture: &Fixture,
+    run: &AgentRunRow,
+    terminal: &FakeTerminal,
+    parked: bool,
+    still_eligible: impl AsyncFnMut() -> bool,
+) -> (Option<Action>, Vec<Delivery>) {
+    let pool = fixture.armed_pool("watchdog-capture-fence");
+    let recorder = Recorder::new(fixture, run.id, false);
+    let sessions = ignore_transitions();
+    let pulse = ActivityPulse::default();
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET updated_at = to_timestamp(1) WHERE id = '{}'",
+        session_for(run.id)
+    ));
+    let watchdog = NativeRecovery {
+        execution: Execution {
+            pool: &pool,
+            definitions: &Definitions::Plain,
+            terminal,
+            delivery: &recorder,
+            sessions: &sessions,
+            machine_id: MACHINE,
+            held_terminals: &[],
+        },
+        pulse: &pulse,
+        run,
+    };
+    let now = Utc::now();
+    let observation = Observation {
+        status: run.status,
+        parked,
+        focused: false,
+        live_turn: false,
+        composer: None,
+        remote: false,
+        interactive_without_idle_ttl: false,
+        transcript: "fixture.jsonl",
+        completion_line: 10,
+        completed_at: now - TimeDelta::minutes(10),
+        workflow_fingerprint: Some("fixture-step"),
+        work_finished: true,
+        task_or_workflow_bound: true,
+        requires_gobby_mcp: false,
+        gobby_startup_failed: false,
+        successful_mcp_call: None,
+        now,
+        awake_elapsed: Duration::from_secs(600),
+        idle_timeout: Duration::from_secs(120),
+        max_reprompt_attempts: 1,
+    };
+    let mut recovery = CompletedTurnRecovery::default();
+    let outcome = runtime().block_on(watchdog.recover(
+        &mut recovery,
+        observation,
+        still_eligible,
+        async || panic!("finished work must never reprompt"),
+    ));
+    (outcome, recorder.finish())
+}
+
+#[test]
+fn watchdog_withdraws_its_unissued_stop_if_eligibility_changes_during_capture() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let (outcome, deliveries) =
+        finish_from_watchdog(&fixture, &run, &terminal, false, async || {
+            !terminal.effects().contains(&"capture")
+        });
+    assert_eq!(outcome, None, "the capture made the stop ineligible");
+    assert_eq!(terminal.effects(), ["capture"]);
+    assert!(deliveries.is_empty());
+    let row = stored_run(&fixture, run.id);
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["pending_terminal_action"], Value::Null);
+    assert_eq!(row["pending_terminal_reason"], Value::Null);
+    assert_eq!(row["termination_requested_at"], Value::Null);
+    let later_candidates = runtime()
+        .block_on(termination_candidates(
+            &fixture.pool("watchdog-following-reconciliation"),
+            MACHINE,
+            10,
+        ))
+        .expect("read the next reconciliation batch");
+    assert!(
+        later_candidates.is_empty(),
+        "refusal must leave no deferred stop"
+    );
+
+    let (outcome, deliveries) =
+        finish_from_watchdog(&fixture, &run, &terminal, false, async || true);
+    assert_eq!(
+        outcome,
+        Some(Action::Complete),
+        "a fresh eligible attempt can complete"
+    );
+    assert_eq!(stored_run(&fixture, run.id)["status"], "success");
+    assert_eq!(deliveries, existing("success", None));
+    fixture.teardown();
+}
+
+#[test]
+fn watchdog_leaves_an_existing_operator_stop_for_reconciliation() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let pool = fixture.armed_pool("watchdog-existing-operator-stop");
+    let (recorded, [_, before]) = record(&fixture, &pool, &cancel_intent(run.id));
+    assert!(matches!(recorded, Ok(IntentOutcome::Recorded(_))));
+    let before = before.expect("run with an operator intent");
+
+    let (outcome, deliveries) =
+        finish_from_watchdog(&fixture, &run, &terminal, false, async || true);
+    assert_eq!(outcome, None);
+    assert!(deliveries.is_empty());
+    assert!(terminal.effects().is_empty());
+    assert_eq!(stored_run(&fixture, run.id), before);
+    let later_candidates = runtime()
+        .block_on(termination_candidates(&pool, MACHINE, 10))
+        .expect("read the next reconciliation batch");
+    assert_eq!(later_candidates.len(), 1);
+    let (ended, _) = retry(&fixture, &terminal, &later_candidates[0], [1, 2], false);
+    assert_eq!(ended.unwrap().unwrap().status, RunStatus::Cancelled);
+    assert_eq!(stored_run(&fixture, run.id)["status"], "cancelled");
+    fixture.teardown();
+}
+
+#[test]
+fn watchdog_completes_idle_work_without_a_terminal_and_refuses_parked_or_ended_runs() {
+    for (status, parked, expected) in [
+        ("running", false, Some(Action::Complete)),
+        ("running", true, None),
+        ("success", false, None),
+    ] {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, status, None);
+        let run = admitted(&fixture, RUN);
+        let terminal = FakeTerminal::live();
+
+        let (outcome, deliveries) =
+            finish_from_watchdog(&fixture, &run, &terminal, parked, async || true);
+        assert_eq!(outcome, expected, "status={status}, parked={parked}");
+        assert!(terminal.effects().is_empty());
+        if expected.is_some() {
+            assert_eq!(stored_run(&fixture, run.id)["status"], "success");
+            assert_eq!(deliveries, existing("success", None));
+        } else {
+            assert_eq!(stored_run(&fixture, run.id)["status"], status);
+            assert!(deliveries.is_empty());
+        }
+        fixture.teardown();
+    }
+}
+
+#[test]
+fn watchdog_fails_only_the_verified_pending_provider_attempt_and_persists_classification() {
+    let (fixture, _) = seeded("pending", "live");
+    let home = tempfile::TempDir::new().expect("fixture transcript home");
+    let path = home.path().join(".claude/projects/project/startup.jsonl");
+    std::fs::create_dir_all(path.parent().expect("fixture transcript folder")).unwrap();
+    let stamp = Utc::now();
+    let rows = [
+        json!({"type": "user", "timestamp": stamp, "message": {"role": "user", "content": "start"}}),
+        json!({"type": "assistant", "timestamp": stamp, "isApiErrorMessage": true,
+               "apiErrorStatus": 502, "message": {"role": "assistant",
+               "content": [{"type": "text", "text": "private fixture transcript diagnostic"}]}}),
+        json!({"type": "system", "subtype": "turn_duration", "timestamp": stamp,
+               "durationMs": 150, "messageCount": 2}),
+    ];
+    let jsonl = rows
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, format!("{jsonl}\n")).unwrap();
+
+    let start = stamp - TimeDelta::seconds(1);
+    let session = session_for(RUN);
+    let terminal_id = terminal_for(RUN);
+    {
+        let mut client = connect_readwrite_without_grant(fixture.database.url()).unwrap();
+        client
+            .execute(
+                "UPDATE sessions SET source = 'claude', transcript_path = $2 WHERE id = $1",
+                &[&session, &path.to_str().unwrap()],
+            )
+            .unwrap();
+        client
+            .execute(
+                "UPDATE agent_runs SET provider = 'claude', created_at = $2 WHERE id = $1",
+                &[&RUN, &start],
+            )
+            .unwrap();
+        client.execute(
+            "UPDATE terminals SET session_id = $2, attempt_generation = $3, attempt_started_at = $4 WHERE id = $1",
+            &[&terminal_id, &session, &ATTEMPT, &start],
+        ).unwrap();
+    }
+    let run = admitted(&fixture, RUN);
+    let pool = fixture.armed_pool("watchdog-startup-fence");
+    let recorder = Recorder::new(&fixture, RUN, false);
+    let sessions = ignore_transitions();
+    let terminal = FakeTerminal::live();
+    let pulse = ActivityPulse::default();
+    let watchdog = NativeRecovery {
+        execution: Execution {
+            pool: &pool,
+            definitions: &Definitions::Plain,
+            terminal: &terminal,
+            delivery: &recorder,
+            sessions: &sessions,
+            machine_id: MACHINE,
+            held_terminals: &[],
+        },
+        pulse: &pulse,
+        run: &run,
+    };
+    let rt = runtime();
+    let snapshot = rt
+        .block_on(read_watchdog(
+            &TranscriptFolders::new(home.path(), None),
+            "claude",
+            &path,
+        ))
+        .expect("read the verified fixture transcript");
+    let observed = ProviderObservation {
+        seat: Seat::Spawned {
+            status: RunStatus::Pending,
+        },
+        source: "claude",
+        transcript: &path,
+        snapshot: Some(&snapshot),
+        pane_capacity: false,
+        pane_active: false,
+        parked: false,
+        focused: false,
+        live_turn: false,
+        composer: None,
+        stale: false,
+        work_finished: false,
+        now: stamp,
+        attempt_not_before: start,
+        max_reprompt_attempts: 1,
+        reasoning_settle: None,
+    };
+    let current = TerminalIncarnation {
+        terminal_id,
+        attempt_generation: ATTEMPT,
+        host_epoch: Some("synthetic-epoch".into()),
+    };
+    let superseded = TerminalIncarnation {
+        attempt_generation: ATTEMPT - 1,
+        ..current.clone()
+    };
+    assert_eq!(
+        rt.block_on(watchdog.recover_startup_provider(&superseded, observed, async || true))
+            .unwrap(),
+        None
+    );
+    assert!(terminal.effects().is_empty());
+    assert_eq!(stored_run(&fixture, RUN)["status"], "pending");
+
+    assert_eq!(
+        rt.block_on(watchdog.recover_startup_provider(&current, observed, async || true))
+            .unwrap(),
+        Some(ProviderAction::FailProvider)
+    );
+    let row = stored_run(&fixture, RUN);
+    assert_eq!(row["status"], "error");
+    assert_eq!(
+        row["error"],
+        "Claude provider error: server_error (HTTP 502)"
+    );
+    assert_eq!(row["terminal_reason"], "provider_error");
+    assert_eq!(
+        recorder.finish(),
+        existing("error", Some(&format!("Agent {RUN} failed")))
+    );
+    fixture.teardown();
+}
+
 #[test]
 fn authority_is_checked_again_before_anything_is_stored() {
     for tool in [Tool::Stop, CANCEL] {
@@ -377,7 +675,10 @@ fn authority_is_checked_again_before_anything_is_stored() {
             caller: Some(SEAT),
             ..Call::new(&terminal, tool)
         };
-        assert_refused(&fixture, &call, &run, Refusal::NotOwned);
+        assert_eq!(
+            refusal_without_effects(&fixture, &call, &run),
+            Refusal::NotOwned
+        );
         call.definitions = Definitions::StopsAnySeat;
         let (outcome, _) = call.on(&fixture, &run);
         assert_ended(&outcome, ended(RunStatus::Cancelled, StopEffect::Killed));
@@ -477,13 +778,19 @@ fn a_stop_refuses_a_run_that_is_not_active() {
         let (fixture, run) = seeded(stored, "exited");
         let terminal = FakeTerminal::live();
         let call = Call::new(&terminal, Tool::Stop);
-        assert_refused(&fixture, &call, &run, Refusal::NotActive { status });
+        assert_eq!(
+            refusal_without_effects(&fixture, &call, &run),
+            Refusal::NotActive { status }
+        );
         // The same when the run ended after the request was admitted.
         let stale = AgentRunRow {
             status: RunStatus::Running,
             ..run
         };
-        assert_refused(&fixture, &call, &stale, Refusal::NotActive { status });
+        assert_eq!(
+            refusal_without_effects(&fixture, &call, &stale),
+            Refusal::NotActive { status }
+        );
         fixture.teardown();
     }
 }
@@ -498,7 +805,10 @@ fn a_run_that_is_gone_is_reported_as_missing() {
     for tool in [Tool::Stop, CANCEL] {
         let terminal = FakeTerminal::live();
         let call = Call::new(&terminal, tool);
-        assert_refused(&fixture, &call, &gone, Refusal::NotFound);
+        assert_eq!(
+            refusal_without_effects(&fixture, &call, &gone),
+            Refusal::NotFound
+        );
     }
     fixture.teardown();
 }
@@ -513,7 +823,7 @@ fn a_run_on_another_machine_is_refused_as_not_ported() {
             ..Call::new(&terminal, tool)
         };
         let expected = Refusal::NotPorted(NotPorted::OtherMachine);
-        assert_refused(&fixture, &call, &run, expected);
+        assert_eq!(refusal_without_effects(&fixture, &call, &run), expected);
     }
     fixture.teardown();
 }
@@ -523,26 +833,38 @@ fn a_stop_that_needs_a_process_signal_is_refused_as_not_ported() {
     let expected = Refusal::NotPorted(NotPorted::ProcessSignal);
     let terminal = FakeTerminal::live();
     let (fixture, run) = seeded("running", "live");
-    assert_refused(&fixture, &Call::new(&terminal, Tool::Debug), &run, expected);
+    assert_eq!(
+        refusal_without_effects(&fixture, &Call::new(&terminal, Tool::Debug), &run),
+        expected
+    );
     fixture.teardown();
 
     // A run whose terminal row cannot be stopped through the host.
     let (fixture, run) = seeded("running", "orphaned");
     for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected);
+        assert_eq!(
+            refusal_without_effects(&fixture, &Call::new(&terminal, tool), &run),
+            expected
+        );
     }
     fixture.teardown();
 
     // A finished run whose terminal still runs.
     let (fixture, run) = seeded("success", "live");
-    assert_refused(&fixture, &Call::new(&terminal, CANCEL), &run, expected);
+    assert_eq!(
+        refusal_without_effects(&fixture, &Call::new(&terminal, CANCEL), &run),
+        expected
+    );
     fixture.teardown();
 
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
     let run = admitted(&fixture, RUN);
     for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected);
+        assert_eq!(
+            refusal_without_effects(&fixture, &Call::new(&terminal, tool), &run),
+            expected
+        );
     }
     fixture.teardown();
 }
@@ -555,7 +877,7 @@ fn a_kill_of_a_run_parked_by_a_daemon_stop_is_refused_as_not_ported() {
     let terminal = FakeTerminal::live();
     let call = Call::new(&terminal, CANCEL);
     let expected = Refusal::NotPorted(NotPorted::ParkedRun);
-    assert_refused(&fixture, &call, &run, expected);
+    assert_eq!(refusal_without_effects(&fixture, &call, &run), expected);
 
     // Once recovery takes the run over, it is an ordinary finished run.
     for marker in [
@@ -585,7 +907,7 @@ fn a_run_ending_itself_as_a_success_is_refused_as_not_ported() {
         ..Call::new(&terminal, Tool::Kill(KillStatus::Success))
     };
     let expected = Refusal::NotPorted(NotPorted::SelfCompletion);
-    assert_refused(&fixture, &call, &run, expected);
+    assert_eq!(refusal_without_effects(&fixture, &call, &run), expected);
     fixture.teardown();
 }
 

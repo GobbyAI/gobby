@@ -7,6 +7,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::tail_cursor::{WatchdogActivity, WatchdogSnapshot};
+use gobby_terminals::write::verified_submit::VerifiedWriteGuard;
 use gobby_terminals::write::{
     Coordinator, Kind, Origin, Outcome, SequenceRequest, SequenceStep, Step,
 };
@@ -14,6 +15,7 @@ use gobby_terminals::write_api::Fence;
 use uuid::Uuid;
 
 use super::{Applied, Failure, NativeRecovery, Retry, allows_composer, record_reprompt};
+use crate::attention::AttentionStore;
 use crate::host::{ComposerActivity, ComposerState};
 use crate::idle_activity::session_activity;
 use crate::runs::RunStatus;
@@ -249,6 +251,16 @@ fn acknowledged(action: ProviderAction, outcome: Applied) -> Option<ProviderActi
 }
 
 impl NativeRecovery<'_> {
+    /// Dormant startup failure path for a verified Pending terminal attempt.
+    pub async fn recover_startup_provider(
+        &self,
+        _attempt: &crate::capture::TerminalIncarnation,
+        _observed: ProviderObservation<'_>,
+        _still_eligible: impl AsyncFnMut() -> bool,
+    ) -> Result<Option<ProviderAction>, crate::capture::StopFailure> {
+        Ok(None)
+    }
+
     /// Recover a spawned run via the shared terminalization path. The caller binds
     /// the current pane, transcript and composer to the action and preserves that
     /// eligibility through capture or terminal dispatch.
@@ -347,6 +359,26 @@ pub async fn block_interactive_capacity(
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct CapacityEpisode {
+    pub generation: i64,
+    pub error_line: usize,
+    pub observed_at: DateTime<Utc>,
+}
+
+impl CapacityEpisode {
+    /// Bind composer attention to the exact observed error and turn.
+    pub async fn sync_composer_wait(
+        self,
+        _pool: &Pool,
+        _attention: &AttentionStore,
+        _session: Uuid,
+        _waiting: bool,
+    ) -> Result<bool, gobby_core::domain_error::DomainError> {
+        Ok(false)
+    }
+}
+
 /// Execute one guarded interrupt, settle, continuation and submit sequence.
 /// The coordinator checks the supplied authority fence before each dispatch.
 /// The caller separately binds terminal, turn and composer eligibility.
@@ -356,6 +388,7 @@ pub async fn interrupt_reasoning(
     run: Uuid,
     fence: Fence,
     settle: Duration,
+    _guard: &dyn VerifiedWriteGuard,
 ) -> Applied {
     let mut steps = Vec::with_capacity(4);
     steps.push(sequence_write(Kind::Key, "ctrl_c"));

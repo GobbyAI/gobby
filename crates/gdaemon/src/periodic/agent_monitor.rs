@@ -8,6 +8,9 @@ use crate::lifecycle::recovery::driver::{RecoveryDriver, reclassify_fenced_runs}
 use crate::lifecycle::worker_exchange::{ExchangeClient, ExchangeError, Request, lend};
 use crate::lifecycle::worker_handshake::WorkerChannel;
 
+#[cfg(test)]
+mod idle_watchdog;
+
 pub(crate) const GROUP: &str = "agent-monitor";
 const STEP: &str = "reconciliation-pending-reclassify";
 

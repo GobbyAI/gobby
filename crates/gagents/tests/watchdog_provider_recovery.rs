@@ -251,6 +251,46 @@ async fn capacity_deduplicates_acknowledged_error_and_user_input_cannot_reset() 
 }
 
 #[tokio::test]
+async fn spawned_capacity_exhaustion_with_a_draft_or_unknown_composer_requests_only_finish() {
+    let transcript = Transcript::new();
+    let first = transcript.snapshot(&capacity_turn()).await;
+    let next = transcript
+        .snapshot(&followed_by_capacity_with(item("message", "user")))
+        .await;
+    let initially = ProviderObservation {
+        pane_capacity: true,
+        ..observation(&transcript.path, &first)
+    };
+
+    for state in [ComposerState::Draft, ComposerState::Unknown] {
+        let composer = ComposerActivity {
+            state,
+            blocked_reason: None,
+            open_turn_fingerprint: None,
+        };
+        let mut effects = Effects::default();
+        assert_eq!(
+            effects.attempt(initially, Applied::Acknowledged).await,
+            Some(Action::RepromptCapacity)
+        );
+        let exhausted = ProviderObservation {
+            snapshot: Some(&next),
+            composer: Some(&composer),
+            ..initially
+        };
+        assert_eq!(
+            effects.attempt(exhausted, Applied::Acknowledged).await,
+            Some(Action::FailCapacity),
+            "exhaustion can finish without writing to the composer"
+        );
+        assert_eq!(
+            effects.actions,
+            [Action::RepromptCapacity, Action::FailCapacity]
+        );
+    }
+}
+
+#[tokio::test]
 async fn capacity_model_output_resets_success_budget() {
     let transcript = Transcript::new();
     let first = transcript.snapshot(&capacity_turn()).await;
@@ -523,8 +563,14 @@ async fn quota_rejects_future_evidence_and_expires_after_900_seconds() {
     ] {
         let mut effects = Effects::default();
         let observation = ProviderObservation { now, ..observed };
-        assert_eq!(effects.attempt(observation, Applied::Acknowledged).await, None);
-        assert!(effects.actions.is_empty(), "refused quota must have no effect");
+        assert_eq!(
+            effects.attempt(observation, Applied::Acknowledged).await,
+            None
+        );
+        assert!(
+            effects.actions.is_empty(),
+            "refused quota must have no effect"
+        );
     }
 
     let mut effects = Effects::default();
