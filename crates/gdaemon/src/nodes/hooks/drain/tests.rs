@@ -306,3 +306,27 @@ fn node_quarantine_policy_uses_machine_settings_and_historical_defaults() {
     assert_eq!(policy.retention, Duration::from_secs(120));
     assert_eq!(policy.scan_limit, 45);
 }
+
+#[tokio::test]
+async fn node_quarantine_registration_runs_a_pass_before_starting_heartbeat() -> Result<()> {
+    let (_directory, _path, _identity, ledger) = fixture()?;
+    let quarantine_dir = ledger.inbox.join("quarantine");
+    fs::create_dir(&quarantine_dir)?;
+    let old = quarantine_dir.join("n-1-old.json");
+    let fresh = quarantine_dir.join("n-2-fresh.json");
+    File::create(&old)?.set_modified(SystemTime::now() - Duration::from_secs(180))?;
+    File::create(&fresh)?;
+    let settings = BTreeMap::from([("hooks.quarantine_retention_seconds".into(), "120".into())]);
+    let mut host = HeartbeatHost::new();
+
+    register_quarantine_job(&mut host, &ledger, &settings).await?;
+
+    assert!(!old.try_exists()?);
+    assert!(fresh.try_exists()?);
+    assert!(
+        register_quarantine_job(&mut host, &ledger, &settings)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
