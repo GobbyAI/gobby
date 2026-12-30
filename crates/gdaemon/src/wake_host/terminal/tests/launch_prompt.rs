@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::Path;
 
 use gobby_agents::capture::TerminalIncarnation;
-use gobby_agents::runs::restart;
+use gobby_agents::runs::{relaunch as transitions, restart};
 use gobby_agents::spawn_resume_metadata::record_provider_native_session;
 use gobby_core::admission::{AgentClaims, PeerClaimant, ProcessStart, VerifiedSocketPeer};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
@@ -2113,6 +2113,10 @@ struct RelaunchIo {
     prompt: std::path::PathBuf,
     /// The first launch starts its process but its reply is lost, and no other is prepared.
     lose_reply: bool,
+    /// The operator types into the pane as soon as it is live.
+    draft: AtomicBool,
+    /// The parked run whose successor's first hook finishes the hand-off before the reply.
+    first_hook: StdMutex<Option<Uuid>>,
     launched: StdMutex<Vec<LaunchIdentity>>,
     stopped: PromptStop,
     revoked: StdMutex<Vec<Uuid>>,
@@ -2162,6 +2166,21 @@ impl SpawnIo for RelaunchIo {
                 identity.run_id,
             );
             self.launched.lock().unwrap().push(identity.clone());
+            if self.draft.load(Ordering::SeqCst) {
+                self.pane.fire(Interrupt::Draft(terminal)).await;
+            }
+            let hook = self.first_hook.lock().unwrap().take();
+            if let Some(original) = hook {
+                // The write of the first hook.
+                let relaunch = transitions::Relaunch {
+                    original,
+                    successor: identity.run_id,
+                    child_session: identity.child_session_id,
+                };
+                transitions::finalize(&self.pane.pool, relaunch)
+                    .await
+                    .expect("the first hook finishes the hand-off");
+            }
             if self.lose_reply {
                 return LaunchReceipt {
                     identity,
@@ -2313,6 +2332,8 @@ fn relaunch_io(
         pane: Arc::clone(&rig.pane),
         prompt: prompt.to_owned(),
         lose_reply,
+        draft: AtomicBool::new(false),
+        first_hook: StdMutex::default(),
         launched: StdMutex::default(),
         stopped: PromptStop::default(),
         revoked: StdMutex::default(),
@@ -2331,11 +2352,24 @@ fn relaunch_io(
 #[tokio::test]
 async fn a_live_relaunch_whose_prompt_was_never_sent_is_stopped_and_not_handed_over() -> Result<()>
 {
+    never_sent(false).await
+}
+
+/// The stop lands after the first hook finished the hand-off and before the start was recorded.
+#[tokio::test]
+async fn a_handed_over_relaunch_whose_prompt_was_never_sent_is_stopped() -> Result<()> {
+    never_sent(true).await
+}
+
+async fn never_sent(first_hook: bool) -> Result<()> {
     let (rig, _lease) = launch_rig().await?;
     let pool = &rig.pane.pool;
     let (child, original, _workspace) = parked_run(&rig).await?;
     let file = private_prompt(MULTILINE)?;
     let (io, spawn) = relaunch_io(&rig, file.path(), true)?;
+    if first_hook {
+        *io.first_hook.lock().unwrap() = Some(original);
+    }
 
     let outcome = spawn.relaunch(original).await;
 
@@ -2379,11 +2413,23 @@ async fn a_live_relaunch_whose_prompt_was_never_sent_is_stopped_and_not_handed_o
 
 #[tokio::test]
 async fn a_relaunch_with_an_unconfirmed_prompt_stops_its_process_and_parks_again() -> Result<()> {
+    unconfirmed(false).await
+}
+
+#[tokio::test]
+async fn a_handed_over_relaunch_with_an_unconfirmed_prompt_parks_again() -> Result<()> {
+    unconfirmed(true).await
+}
+
+async fn unconfirmed(first_hook: bool) -> Result<()> {
     let (rig, _lease) = launch_rig().await?;
     let pool = &rig.pane.pool;
     let (child, original, _workspace) = parked_run(&rig).await?;
     let file = private_prompt(MULTILINE)?;
     let (io, spawn) = relaunch_io(&rig, file.path(), false)?;
+    if first_hook {
+        *io.first_hook.lock().unwrap() = Some(original);
+    }
     rig.pane.uncertain_paste.store(true, Ordering::SeqCst);
 
     let outcome = spawn.relaunch(original).await;
@@ -2435,6 +2481,193 @@ async fn a_relaunch_with_an_unconfirmed_prompt_stops_its_process_and_parks_again
     assert_eq!(*io.revoked.lock().unwrap(), [original, run]);
     assert_eq!(rig.pane.writes(), [(Kind::Paste, MULTILINE.to_owned())]);
     assert!(!file.path().try_exists()?);
+    Ok(())
+}
+
+/// A prompt waits for the first hook of its process, which finishes the hand-off as well.
+#[tokio::test]
+async fn a_relaunch_handed_over_by_its_first_hook_still_gets_its_prompt() -> Result<()> {
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let (child, original, _workspace) = parked_run(&rig).await?;
+    let file = private_prompt(MULTILINE)?;
+    let (io, spawn) = relaunch_io(&rig, file.path(), false)?;
+    *io.first_hook.lock().unwrap() = Some(original);
+
+    let relaunch = spawn.relaunch(original);
+    tokio::pin!(relaunch);
+    let outcome = tokio::select! {
+        outcome = &mut relaunch => outcome,
+        () = rig.pane.launch_entered.notified() => {
+            let launch = io.launched.lock().unwrap()[0].clone();
+            let mut submitted = event(HookEventType::BeforeAgent);
+            submitted.source = SessionSource::Claude;
+            submitted.data.insert("prompt".into(), json!(MULTILINE));
+            rig.host().observe_launch_submit(
+                launch.child_session_id,
+                launch.project_id,
+                &submitted,
+                launch.run_id,
+            );
+            relaunch.await
+        }
+    };
+
+    let launched = io.launched.lock().unwrap().clone();
+    let [successor] = launched.as_slice() else {
+        anyhow::bail!("expected one launch: {outcome:?}");
+    };
+    let run = successor.run_id;
+    assert_eq!(outcome.ok(), Some(Relaunch::Started { run }));
+    assert_eq!(
+        rig.pane.writes(),
+        [
+            (Kind::Paste, MULTILINE.to_owned()),
+            (Kind::Key, "enter".to_owned()),
+        ]
+    );
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT r.status, r.pid, r.resume_metadata_json ->> 'daemon_stop_resume_phase',
+                    r.resume_metadata_json ? 'native_spawn_phase',
+                    (SELECT count(*) FROM inter_session_messages
+                     WHERE from_session = $2 AND message_type = 'agent_recovery')
+             FROM agent_runs r WHERE r.id = $1",
+            &[&run, &child],
+        )
+        .await?;
+    assert_eq!(row.get::<_, &str>(0), "running");
+    assert_eq!(row.get::<_, Option<i32>>(1), Some(4242));
+    assert_eq!(row.get::<_, Option<&str>>(2), Some("finalized"));
+    assert!(!row.get::<_, bool>(3));
+    assert_eq!(row.get::<_, i64>(4), 1, "the parent is told once");
+    assert!(io.stopped.0.lock().unwrap().is_empty());
+    Ok(())
+}
+
+/// As at a fresh launch, a pane that holds an operator's draft keeps it: nothing is typed, the
+/// process goes on without its prompt, and its session is handed over.
+#[tokio::test]
+async fn a_relaunch_leaves_an_operator_draft_untouched() -> Result<()> {
+    const REASON: &str = "agent_running_without_launch_prompt_operator_draft";
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let (child, original, _workspace) = parked_run(&rig).await?;
+    let file = private_prompt(MULTILINE)?;
+    let (io, spawn) = relaunch_io(&rig, file.path(), false)?;
+    io.draft.store(true, Ordering::SeqCst);
+
+    let outcome = spawn.relaunch(original).await;
+
+    let launched = io.launched.lock().unwrap().clone();
+    let [successor] = launched.as_slice() else {
+        anyhow::bail!("expected one launch: {outcome:?}");
+    };
+    let run = successor.run_id;
+    let terminal = successor.terminal_id.context("successor terminal")?;
+    assert!(
+        io.stopped.0.lock().unwrap().is_empty(),
+        "the pane with the draft was stopped: {outcome:?}"
+    );
+    assert!(rig.pane.writes().is_empty());
+    assert!(matches!(
+        rig.ledger(terminal).await,
+        ComposerRead::Draft { .. }
+    ));
+    assert_eq!(
+        rig.pane.frame.lock().unwrap().as_deref(),
+        Some("operator draft")
+    );
+    assert_eq!(outcome.ok(), Some(Relaunch::Started { run }));
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT r.status, t.state, s.agent_run_id = r.id,
+                    r.resume_metadata_json ->> 'daemon_stop_resume_phase',
+                    r.resume_metadata_json ? 'native_spawn_phase',
+                    (SELECT count(*) FROM inter_session_messages
+                     WHERE from_session = $2 AND to_session = r.parent_session_id
+                       AND message_type = 'agent_launch_prompt_failed'
+                       AND metadata_json ->> 'error_code' = $3)
+             FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id
+             JOIN sessions s ON s.id = r.child_session_id WHERE r.id = $1",
+            &[&run, &child, &REASON],
+        )
+        .await?;
+    assert_eq!(row.get::<_, &str>(0), "running");
+    assert_eq!(row.get::<_, &str>(1), "live");
+    assert_eq!(row.get::<_, Option<bool>>(2), Some(true));
+    assert_eq!(row.get::<_, Option<&str>>(3), Some("finalized"));
+    assert!(!row.get::<_, bool>(4), "the launch prompt is settled");
+    assert_eq!(row.get::<_, i64>(5), 1, "the parent is told once");
+    assert!(!file.path().try_exists()?, "the private prompt is removed");
+    Ok(())
+}
+
+/// The daemon stops after the process started, and an operator types into the pane before the
+/// next daemon settles the relaunch. As after a fresh launch, the pane and the draft stay.
+#[tokio::test]
+async fn a_stopped_relaunch_with_an_operator_draft_keeps_its_pane() -> Result<()> {
+    const REASON: &str = "launch_prompt_recovered_before_paste";
+    let (rig, _lease) = launch_rig().await?;
+    let pool = &rig.pane.pool;
+    let (child, original, _workspace) = parked_run(&rig).await?;
+    let file = private_prompt(MULTILINE)?;
+    let (io, spawn) = relaunch_io(&rig, file.path(), true)?;
+    io.draft.store(true, Ordering::SeqCst);
+
+    let outcome = spawn.relaunch(original).await;
+
+    let launched = io.launched.lock().unwrap().clone();
+    let [successor] = launched.as_slice() else {
+        anyhow::bail!("expected one launch: {outcome:?}");
+    };
+    let run = successor.run_id;
+    let terminal = successor.terminal_id.context("successor terminal")?;
+    assert_eq!(outcome.ok(), Some(Relaunch::InDoubt { run }));
+
+    assert_eq!(spawn.settle_relaunches().await?, 1);
+
+    assert!(
+        io.stopped.0.lock().unwrap().is_empty(),
+        "the pane with the draft was stopped"
+    );
+    assert!(rig.pane.writes().is_empty(), "no prompt was typed");
+    assert!(matches!(
+        rig.ledger(terminal).await,
+        ComposerRead::Draft { .. }
+    ));
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT r.status, r.error, t.state,
+                    r.resume_metadata_json ->> 'daemon_stop_resume_phase',
+                    r.resume_metadata_json ? 'native_spawn_phase',
+                    (SELECT count(*) FROM inter_session_messages
+                     WHERE from_session = $2 AND to_session = r.parent_session_id
+                       AND message_type = 'agent_launch_prompt_failed'
+                       AND metadata_json ->> 'error_code' = $3)
+             FROM agent_runs r JOIN terminals t ON t.id = r.terminal_id WHERE r.id = $1",
+            &[&run, &child, &REASON],
+        )
+        .await?;
+    assert_eq!(row.get::<_, &str>(0), "error");
+    assert_eq!(row.get::<_, Option<&str>>(1), Some(REASON));
+    assert_eq!(row.get::<_, &str>(2), "live");
+    assert_eq!(row.get::<_, Option<&str>>(3), Some("finalized"));
+    assert!(!row.get::<_, bool>(4), "the launch prompt is settled");
+    assert_eq!(row.get::<_, i64>(5), 1, "the parent is told once");
+
+    assert_eq!(spawn.settle_relaunches().await?, 0);
+    assert_eq!(
+        io.launched.lock().unwrap().len(),
+        1,
+        "nothing is relaunched"
+    );
     Ok(())
 }
 

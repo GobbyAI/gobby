@@ -23,7 +23,9 @@ use gobby_terminals::repository::{self, State};
 use gobby_terminals::workspace_placement::{
     PlacementAttempt, bind_owned, insert_pending, reserve_spawn_pane, rollback_owned,
 };
-use gobby_terminals::write::verified_submit::reserve_launch_prompt_in;
+use gobby_terminals::write::verified_submit::{
+    LaunchPromptMarker, launch_prompt_marker, reserve_launch_prompt_in,
+};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -39,9 +41,8 @@ use crate::wake_host::{LaunchPromptDelivery, PROMPT_WINDOW};
 use self::plan::{Parked, Plan, text};
 use super::admission::{Attempt, Seat, pending_terminal};
 use super::{
-    LAUNCH_PROMPT_DRAFT, LAUNCH_PROMPT_FOCUS_EXPIRED, LAUNCH_PROMPT_NOT_READY,
-    LAUNCH_PROMPT_UNCONFIRMED, LaunchPlan, SpawnError, SpawnHost, TerminalHealth,
-    launch_prompt_source,
+    LAUNCH_PROMPT_FOCUS_EXPIRED, LAUNCH_PROMPT_NOT_READY, LAUNCH_PROMPT_UNCONFIRMED, LaunchPlan,
+    SpawnError, SpawnHost, TerminalHealth, launch_prompt_source,
 };
 
 /// Failed relaunches after which a run waits for the reaper.
@@ -95,7 +96,7 @@ impl Successor {
     }
 }
 
-/// A successor of an earlier attempt that was not handed over.
+/// A successor of an earlier attempt whose start was not settled.
 struct Unsettled {
     successor: Successor,
     phase: String,
@@ -112,8 +113,9 @@ impl SpawnHost {
         self.fence.clone().scope(relaunch).await
     }
 
-    /// Settle the successors an earlier daemon left before their hand-off. Returns how many
-    /// were settled.
+    /// Settle the successors an earlier daemon left before their hand-off, or handed over by
+    /// their first hook before their start was recorded or their prompt confirmed. Returns how
+    /// many were settled.
     pub async fn settle_relaunches(&self) -> Result<usize, SpawnError> {
         let settle = async {
             let _guard = self.relaunch_lock.lock().await;
@@ -248,7 +250,7 @@ impl SpawnHost {
             parked.run,
             &parked.metadata,
             &spawn,
-            async || parked.check_grant().await,
+            async |tx| parked.recheck(tx, plan.project).await,
         )
         .await;
         match prepared {
@@ -424,14 +426,20 @@ impl SpawnHost {
             return Ok(Relaunch::InDoubt { run });
         }
         self.release_settled_placement(&successor.attempt).await;
-        if let Some(prompt) = prompt {
+        if let Some(mut prompt) = prompt {
             let window = Instant::now() + PROMPT_WINDOW;
             let delivery = self
                 .deliver_and_settle_prompt(&prompt, &successor.attempt, false, window)
                 .await;
             let reason = match delivery {
                 LaunchPromptDelivery::Confirmed(_) => None,
-                LaunchPromptDelivery::OperatorDraft(_) => Some(LAUNCH_PROMPT_DRAFT),
+                // The process goes on without its prompt, and its parent is told.
+                LaunchPromptDelivery::OperatorDraft(bound) => {
+                    prompt.retire_artifact();
+                    self.settle_launch_draft(&prompt, &successor.attempt, false, &bound)
+                        .await;
+                    None
+                }
                 LaunchPromptDelivery::NotReady => Some(LAUNCH_PROMPT_NOT_READY),
                 LaunchPromptDelivery::FocusExpired => Some(LAUNCH_PROMPT_FOCUS_EXPIRED),
                 LaunchPromptDelivery::Unconfirmed(_) => Some(LAUNCH_PROMPT_UNCONFIRMED),
@@ -717,8 +725,11 @@ impl SpawnHost {
                      FROM agent_runs r JOIN sessions s ON s.id = r.child_session_id
                      LEFT JOIN terminals t ON t.id = r.terminal_id
                      WHERE r.machine_id = $1 AND r.status IN ('pending', 'running')
-                       AND r.resume_metadata_json ->> 'daemon_stop_resume_phase'
-                           IN ('prepared', 'launch_requested', 'runtime_persisted')
+                       AND (r.resume_metadata_json ->> 'daemon_stop_resume_phase'
+                               IN ('prepared', 'launch_requested', 'runtime_persisted')
+                           OR (r.resume_metadata_json ->> 'daemon_stop_resume_phase' = 'finalized'
+                               AND (r.status = 'pending'
+                                   OR r.resume_metadata_json ->> 'native_spawn_phase' = 'prompt')))
                      ORDER BY r.created_at, r.id",
                     &[&self.machine],
                 )
@@ -780,10 +791,14 @@ impl SpawnHost {
         if phase == "prepared" {
             return self.take_back(successor.relaunch).await;
         }
-        match self.successor_health(&successor).await {
+        let health = self.successor_health(&successor).await;
+        let live = matches!(health, TerminalHealth::Live);
+        match health {
             TerminalHealth::Dead { .. } => {}
-            // Nothing tells whether its prompt was submitted.
             _ if prompt => {
+                if let Some(settled) = self.keep_possible_draft(&successor, &phase, live).await {
+                    return settled;
+                }
                 if !self.stop(&successor).await {
                     return false;
                 }
@@ -807,6 +822,55 @@ impl SpawnHost {
             Err(error) => tracing::warn!(run_id = %run, %error, "Dead relaunch stays parked"),
         }
         true
+    }
+
+    /// A pane whose prompt was never sent can hold an operator's draft. Unless its composer is
+    /// proven empty, the pane stays, its run ends with an error and the parent is told, as after
+    /// a fresh launch. `None` when the process can be stopped, else whether the run is settled.
+    async fn keep_possible_draft(
+        &self,
+        successor: &Successor,
+        phase: &str,
+        live: bool,
+    ) -> Option<bool> {
+        let id = &successor.attempt.identity;
+        let terminal = id.terminal_id?;
+        let row = self
+            .pool
+            .read_snapshot(async |tx| repository::get(tx, terminal).await)
+            .await;
+        let Ok(row) = row else {
+            return Some(false);
+        };
+        let row = row?;
+        let key = format!("launch:{}", id.attempt_id);
+        let recorded = match launch_prompt_marker(&row, &key) {
+            Some(LaunchPromptMarker::Reserved) => true,
+            // The daemon stopped before it recorded the start, which reserves the prompt.
+            None if row.unresolved_writes.get(&key).is_none() => false,
+            _ => return None,
+        };
+        if let Some(host) = &self.launch_attention
+            && host.composer_proven_empty(terminal).await
+        {
+            return None;
+        }
+        if !live || !(recorded || self.record_start(successor, phase, None, true).await) {
+            return Some(false);
+        }
+        if let Err(error) = transitions::finalize(&self.pool, successor.relaunch).await {
+            tracing::warn!(run_id = %id.run_id, %error, "Relaunched agent was not handed over");
+            return Some(false);
+        }
+        self.retire_prompt_launch(
+            &successor.attempt,
+            None,
+            LAUNCH_PROMPT_UNCONFIRMED,
+            false,
+            true,
+        )
+        .await;
+        Some(true)
     }
 
     async fn successor_health(&self, successor: &Successor) -> TerminalHealth {
