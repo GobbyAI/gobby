@@ -394,8 +394,37 @@ pub(crate) fn delete(handle: &impl AsRawHandle) -> io::Result<()> {
 /// Deletes the directory `directory` names and everything below it, when the handle closes. The
 /// handle needs `DELETE` access. Every entry is opened below its held parent and deleted on that
 /// handle, so a renamed or replaced name never redirects it. A reparse point is deleted itself.
+/// The open levels are on the heap, so a deep tree cannot exhaust the stack.
 pub(crate) fn delete_tree(directory: &impl AsRawHandle) -> io::Result<()> {
-    // Reopened from the handle, and closed before the directory itself is deleted.
+    let (mut held, mut names) = open_entries(directory)?;
+    // The levels above the current one, each with the current one's `DELETE` handle below it.
+    let mut above = Vec::new();
+    loop {
+        if let Some(name) = names.pop() {
+            let child = open_at(&held, &entry_name(&name)?, DELETE, SHARE_ALL, FILE_OPEN, 0)?;
+            let info = info(&child)?;
+            if info.is_directory() && !info.is_reparse() {
+                let (child_held, child_names) = open_entries(&child)?;
+                let parent_held = std::mem::replace(&mut held, child_held);
+                let parent_names = std::mem::replace(&mut names, child_names);
+                above.push((parent_held, parent_names, child));
+            } else {
+                delete(&child)?;
+            }
+        } else if let Some((parent_held, parent_names, child)) = above.pop() {
+            // Assigning `held` closes the emptied directory's own handle before its deletion.
+            held = parent_held;
+            names = parent_names;
+            delete(&child)?;
+        } else {
+            drop(held);
+            return delete(directory);
+        }
+    }
+}
+
+/// Reopens `directory` from its handle, with the names of its entries.
+fn open_entries(directory: &impl AsRawHandle) -> io::Result<(OwnedHandle, Vec<OsString>)> {
     let held = open_at(
         directory,
         &[],
@@ -409,18 +438,7 @@ pub(crate) fn delete_tree(directory: &impl AsRawHandle) -> io::Result<()> {
     while let Some(name) = listing.next_name()? {
         names.push(name);
     }
-    drop(listing);
-    for name in names {
-        let child = open_at(&held, &entry_name(&name)?, DELETE, SHARE_ALL, FILE_OPEN, 0)?;
-        let info = info(&child)?;
-        if info.is_directory() && !info.is_reparse() {
-            delete_tree(&child)?;
-        } else {
-            delete(&child)?;
-        }
-    }
-    drop(held);
-    delete(directory)
+    Ok((held, names))
 }
 
 /// Flushes `handle`'s buffers to the device.
