@@ -553,6 +553,9 @@ mod oneshot_postgres_admin;
 #[path = "oneshot_postgres_backup.rs"]
 mod oneshot_postgres_backup;
 
+#[path = "oneshot_provider_hook_settings.rs"]
+mod oneshot_provider_hook_settings;
+
 #[path = "oneshot_start_proof.rs"]
 mod oneshot_start_proof;
 
