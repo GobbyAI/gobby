@@ -38,6 +38,7 @@ const DIRECTORIES: [&str; 6] = [
 const OVERWRITE_REFUSAL: i32 = 3;
 // The client leaves the daemon stopped when unpack may have modified it.
 const UNPACK_MAY_HAVE_WRITTEN: i32 = 4;
+const NO_POSTGRES_BACKUP: &str = "No PostgreSQL backup: no database is configured.";
 
 pub(super) fn run(action: ArchiveCommand) -> i32 {
     match perform(action) {
@@ -138,6 +139,8 @@ async fn pack(
         items.extend(
             [DUMP_NAME, METADATA_NAME, SUMS_NAME].map(|name| format!("gobby/postgres/{name}")),
         );
+    } else {
+        println!("  {NO_POSTGRES_BACKUP}");
     }
     for item in FILES
         .into_iter()
@@ -420,6 +423,8 @@ fn pack_preview(
         for file in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
             println!("  gobby/postgres/{file} (created during pack)");
         }
+    } else {
+        println!("  {NO_POSTGRES_BACKUP}");
     }
     if !skipped.is_empty() {
         println!("\nSkipped (not found): {}", skipped.join(", "));

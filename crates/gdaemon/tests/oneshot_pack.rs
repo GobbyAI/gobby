@@ -371,6 +371,7 @@ fn pack_dry_run_lists_the_current_project_state() -> anyhow::Result<()> {
 
 #[test]
 fn pack_without_a_database_includes_project_state_and_no_postgres_payload() -> anyhow::Result<()> {
+    const NO_POSTGRES_BACKUP: &str = "No PostgreSQL backup: no database is configured.";
     let root = tempfile::tempdir()?;
     let (home, account) = pack_fixture_home(root.path(), None)?;
     let output = root.path().join("out.tar.gz");
@@ -386,6 +387,8 @@ fn pack_without_a_database_includes_project_state_and_no_postgres_payload() -> a
         "pack requires a database even though none is configured: {}",
         String::from_utf8_lossy(&child.stderr)
     );
+    let stdout = String::from_utf8(child.stdout)?;
+    assert!(stdout.contains(NO_POSTGRES_BACKUP), "{stdout}");
     let listing = std::process::Command::new("tar")
         .arg("-tzf")
         .arg(&output)
@@ -425,6 +428,8 @@ fn pack_without_a_database_includes_project_state_and_no_postgres_payload() -> a
         "{}",
         String::from_utf8_lossy(&child.stderr)
     );
-    assert!(!String::from_utf8(child.stdout)?.contains("gobby/postgres/"));
+    let stdout = String::from_utf8(child.stdout)?;
+    assert!(stdout.contains(NO_POSTGRES_BACKUP), "{stdout}");
+    assert!(!stdout.contains("gobby/postgres/"), "{stdout}");
     Ok(())
 }
