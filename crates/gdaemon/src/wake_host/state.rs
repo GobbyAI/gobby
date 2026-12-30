@@ -70,7 +70,7 @@ pub(super) async fn facts(
         let Some(session) = session(tx, id).await? else {
             return Ok(None);
         };
-        let terminal = match route(tx, machine_id, &session).await? {
+        let terminal = match route(tx, machine_id, &session).await?.0 {
             WakeRoute::LocalTerminal(terminal) => terminal.parse().ok(),
             _ => None,
         };
