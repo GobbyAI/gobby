@@ -607,6 +607,74 @@ async fn caller_turns_make_no_speech_calls() {
 }
 
 #[tokio::test]
+async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, output) = web_connection();
+    let live = || gobby_chat::ws_heartbeat::LiveConversation {
+        project_id: PROJECT.into(),
+        session_id: SESSION.into(),
+        last_activity: chrono::Utc::now(),
+    };
+    runtime.register_conversation(SHARED.into(), live());
+    dispatch(
+        &runtime,
+        &connection,
+        json!({
+            "type": "heartbeat", "conversation_id": SHARED,
+        }),
+    )
+    .await;
+    let recording = runtime
+        .capture_voice_admission(&connection, SHARED)
+        .expect("voice admitted to the bound chat");
+
+    runtime.register_conversation(SHARED.into(), live());
+    dispatch(
+        &runtime,
+        &connection,
+        json!({
+            "type": "heartbeat", "conversation_id": SHARED,
+        }),
+    )
+    .await;
+    runtime
+        .submit_voice_transcript(
+            &connection,
+            &recording,
+            json!({
+                "type": "chat_message", "conversation_id": SHARED, "session_id": SESSION,
+                "project_id": PROJECT, "request_id": "stale-voice", "content": "stale speech",
+            }),
+        )
+        .await
+        .expect("sent chat refusal");
+
+    let refused = output.take();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["type"], "error");
+    assert_eq!(refused[0]["request_id"], "stale-voice");
+    assert!(host.events().is_empty());
+
+    let recording = runtime
+        .capture_voice_admission(&connection, SHARED)
+        .expect("voice admitted to the replacement");
+    runtime
+        .submit_voice_transcript(
+            &connection,
+            &recording,
+            json!({
+                "type": "chat_message", "conversation_id": SHARED, "session_id": SESSION,
+                "project_id": PROJECT, "request_id": "fresh-voice", "content": "current speech",
+            }),
+        )
+        .await
+        .expect("submitted current transcript");
+    output.wait_for_done().await;
+    assert!(!host.events().is_empty());
+}
+
+#[tokio::test]
 async fn reset_ends_the_live_session_once() {
     let host = Arc::new(FakeHost::default());
     let runtime = runtime(&host);
