@@ -127,16 +127,23 @@ fn unpinned_actions_are_refused_in_the_workflow_and_in_local_actions() {
 fn release_workflow_publishes_node_bundles() {
     let workflow = include_str!("../../../.github/workflows/release-gdaemon.yml");
     let (_, jobs) = workflow.split_once("\n  prepare-bundles:\n").unwrap();
-    let (prepare, release) = jobs.split_once("\n  release:\n").unwrap();
+    let (prepare, jobs) = jobs.split_once("\n  probe-bundles:\n").unwrap();
+    let (probe, release) = jobs.split_once("\n  release:\n").unwrap();
     let (seal, signing) = release.split_once("- name: Sign checksums").unwrap();
     let (signing, upload) = signing.split_once("- name: Create GitHub Release").unwrap();
     assert!(prepare.contains("contents: read"));
     assert!(prepare.contains("node_bundle.sh\" prepare --tag \"$tag\""));
-    assert!(!prepare.contains("GOBBY_RELEASE_SIGNING_KEY"));
-    assert!(!prepare.contains("environment: release"));
+    assert!(probe.contains("node_bundle.sh\" probe --tag \"$tag\""));
+    assert!(probe.contains("contents: read"));
+    for job in [prepare, probe] {
+        assert!(!job.contains("GOBBY_RELEASE_SIGNING_KEY"));
+        assert!(!job.contains("environment: release"));
+    }
     assert!(seal.contains("- name: Generate SHA-256 checksums"));
     assert!(seal.contains("node_bundle.sh\" seal --tag \"$tag\""));
+    assert!(seal.contains("needs.prepare-bundles.outputs.manifest-sha256"));
     assert!(!release.contains("node_bundle.sh\" prepare"));
+    assert!(!release.contains("node_bundle.sh\" probe"));
     for step in [signing, upload] {
         assert!(step.contains("gobby-node-*.tar.gz"));
         assert!(step.contains("node-release.json node-release.json.sig"));

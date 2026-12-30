@@ -255,7 +255,14 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
             .env("FIXTURE_RELEASES", root.join("upstream"))
             .env_remove("GOBBY_RELEASE_SIGNING_KEY");
         if mode == "seal" {
-            command.env("GOBBY_RELEASE_SIGNING_KEY", &fixture.private_key);
+            let hash =
+                run(Command::new("sha256sum").arg(root.join("node-inputs/node-release.json")));
+            command
+                .env("GOBBY_RELEASE_SIGNING_KEY", &fixture.private_key)
+                .env(
+                    "NODE_BUNDLE_MANIFEST_SHA256",
+                    std::str::from_utf8(&hash.stdout[..64]).unwrap(),
+                );
         }
         command
     }
@@ -265,7 +272,9 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
         let fixture = fixture(false);
         run(&mut assembler(&fixture, "prepare", "gdaemon-v1.2.3"));
         assert!(!fixture.path().join("node-release.json.sig").exists());
-        run(&mut assembler(&fixture, "seal", "gdaemon-v1.2.3"));
+        let probe = run(&mut assembler(&fixture, "probe", "gdaemon-v1.2.3"));
+        assert_eq!(probe.stdout, b"42\n");
+        run(assembler(&fixture, "seal", "gdaemon-v1.2.3").env("NODE_BUNDLE_CONTRACT", "42"));
         fixture.verify("node-release.json");
         let root = fixture.path();
         let signed_manifest = fs::read(root.join("node-release.json")).unwrap();
@@ -323,6 +332,7 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
         .unwrap();
 
         let output = assembler(&fixture, "seal", "gdaemon-v1.2.3")
+            .env("NODE_BUNDLE_CONTRACT", "42")
             .output()
             .unwrap();
         assert!(!output.status.success());
@@ -373,11 +383,16 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
                 }
                 _ => "gdaemon-v1.2.3",
             };
-            let output = assembler(&fixture, "prepare", tag).output().unwrap();
+            let output = if damage == "identity" {
+                run(&mut assembler(&fixture, "prepare", tag));
+                assembler(&fixture, "probe", tag).output().unwrap()
+            } else {
+                assembler(&fixture, "prepare", tag).output().unwrap()
+            };
             assert!(!output.status.success(), "assembler accepted {damage}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(message), "{damage}: {stderr}");
-            assert!(!root.join("node-inputs").exists(), "{damage}");
+            assert_eq!(root.join("node-inputs").exists(), damage == "identity");
             assert!(!root.join("node-release.json").exists(), "{damage}");
             assert!(!root.join("node-release.json.sig").exists(), "{damage}");
             for (target, _) in TARGETS {
