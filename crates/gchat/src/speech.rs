@@ -31,6 +31,9 @@ pub trait ChatSpeech: Send + Sync {
 
     /// Stops any speech for the session; called wherever its chat is cancelled.
     fn stop<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, ()>;
+
+    /// Queues model retirement when the chat owner releases the last web chat.
+    fn last_web_chat_released(&self) {}
 }
 
 impl ChatRuntime {

@@ -36,6 +36,7 @@ fn socket(id: u64) -> WsConnection {
 }
 
 const CHAT: &str = "conversation";
+const PROJECT: &str = "project";
 const SESSION: &str = "stored-session";
 const OTHER_CHAT: &str = "other-conversation";
 
@@ -46,7 +47,7 @@ async fn bound_chat() -> (ChatRuntime, WsConnection) {
         chat.register_conversation(
             id.into(),
             LiveConversation {
-                project_id: "project".into(),
+                project_id: PROJECT.into(),
                 session_id: session_id.into(),
                 last_activity: Utc::now(),
             },

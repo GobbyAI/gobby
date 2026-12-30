@@ -188,6 +188,13 @@ impl TurnHost for FakeHost {
 struct SpeechLog(Mutex<Vec<String>>);
 
 impl ChatSpeech for SpeechLog {
+    fn last_web_chat_released(&self) {
+        self.0
+            .lock()
+            .expect("speech")
+            .push("last web chat released".into());
+    }
+
     fn set_speech<'a>(
         &'a self,
         _connection: WsConnectionId,
@@ -800,6 +807,58 @@ async fn voice_broadcast_requires_a_live_binding_to_the_exact_target() {
             ..target
         }
     ));
+}
+
+#[tokio::test]
+async fn clearing_and_deleting_the_last_web_chat_retires_speech_with_caller_chat_open() {
+    let host = Arc::new(FakeHost::default());
+    let speech = Arc::new(SpeechLog::default());
+    let runtime = runtime(&host).with_speech(speech.clone());
+    finished_turn(&runtime, "caller").await;
+    let (connection, output) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    for conversation in ["web-a", "web-b"] {
+        runtime.handle(&connection, "chat_message", json!({
+            "conversation_id": conversation, "content": "web chat", "request_id": conversation,
+        })).await.expect("web message");
+        output.wait_for_done().await;
+        output.take();
+    }
+    runtime
+        .handle(
+            &connection,
+            "clear_chat",
+            json!({"conversation_id": "web-a"}),
+        )
+        .await
+        .expect("clear");
+    assert!(
+        !speech
+            .0
+            .lock()
+            .expect("speech")
+            .iter()
+            .any(|event| event == "last web chat released")
+    );
+    runtime
+        .handle(
+            &connection,
+            "delete_chat",
+            json!({"conversation_id": "web-b"}),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(
+        speech
+            .0
+            .lock()
+            .expect("speech")
+            .iter()
+            .filter(|event| *event == "last web chat released")
+            .count(),
+        1
+    );
+    assert!(runtime.live_configuration(SHARED).is_some());
 }
 
 #[tokio::test]
