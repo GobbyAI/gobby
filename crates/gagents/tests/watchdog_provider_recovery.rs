@@ -512,6 +512,34 @@ async fn quota_uses_a_fresh_completed_error_from_this_attempt() {
 }
 
 #[tokio::test]
+async fn quota_rejects_future_evidence_and_expires_after_900_seconds() {
+    let transcript = Transcript::new();
+    let quota = transcript.snapshot(&codex_quota_turn()).await;
+    let observed = observation(&transcript.path, &quota);
+
+    for now in [
+        timestamp() - TimeDelta::milliseconds(1),
+        timestamp() + TimeDelta::seconds(900) + TimeDelta::milliseconds(1),
+    ] {
+        let mut effects = Effects::default();
+        let observation = ProviderObservation { now, ..observed };
+        assert_eq!(effects.attempt(observation, Applied::Acknowledged).await, None);
+        assert!(effects.actions.is_empty(), "refused quota must have no effect");
+    }
+
+    let mut effects = Effects::default();
+    let at_limit = ProviderObservation {
+        now: timestamp() + TimeDelta::seconds(900),
+        ..observed
+    };
+    assert_eq!(
+        effects.attempt(at_limit, Applied::Acknowledged).await,
+        Some(Action::FailQuota),
+        "quota at the freshness limit is still actionable"
+    );
+}
+
+#[tokio::test]
 async fn terminal_provider_error_completes_finished_work_and_fails_unfinished_work() {
     let transcript = Transcript::for_source("claude", ".claude/projects/project/session.jsonl");
     let terminal = transcript
