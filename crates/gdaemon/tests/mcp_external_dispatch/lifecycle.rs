@@ -202,23 +202,8 @@ async fn enabled_template_add_with_missing_required_parameters_does_not_warm() -
 }
 
 async fn template_add_reports_only_required_missing_parameters(enabled: bool) -> Result<()> {
-    use gobby_daemon::mcp::registry::lifecycle::{LifecycleEffect, ServerHealth};
-
-    type LifecyclePort =
-        Arc<dyn Fn(Uuid, Uuid, LifecycleEffect) -> BoxFut<'static, ServerHealth> + Send + Sync>;
-
     let world = World::new().await?;
-    let warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = Arc::clone(&warmed);
-    let lifecycle: LifecyclePort = Arc::new(move |_, _, effect| {
-        if matches!(effect, LifecycleEffect::Warm { .. }) {
-            observed.store(true, Ordering::Relaxed);
-        }
-        Box::pin(async { ServerHealth::default() })
-    });
-    let mut extensions = Extensions::new();
-    extensions.insert(lifecycle);
-    let mut router = management_router_with(&world, extensions, ConfigEpoch::unpublished())?;
+    let mut router = management_router(&world)?;
     let template = json!({
         "name": "registry-secret-fixture",
         "transport": "stdio",
@@ -248,6 +233,14 @@ async fn template_add_reports_only_required_missing_parameters(enabled: bool) ->
             "values": {"required_token": "$secret:mux_fixture_required", "optional_token": "$secret:mux_fixture_optional"}}),
     )
     .await?;
+    let (list_status, listed) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::GET,
+        COLLECTION,
+        Value::Null,
+    )
+    .await?;
     let row = world
         .db
         .get()
@@ -265,7 +258,17 @@ async fn template_add_reports_only_required_missing_parameters(enabled: bool) ->
     assert_eq!(body["needs_configuration"], true);
     assert_eq!(body["missing_secrets"], json!(["mux_fixture_required"]));
     assert_eq!(row.get::<_, bool>(0), enabled);
-    assert!(!warmed.load(Ordering::Relaxed));
+    assert_eq!(list_status, StatusCode::OK);
+    let rows = listed["servers"].as_array().context("MCP registry rows")?;
+    let server = rows
+        .iter()
+        .find(|server| server["id"] == body["id"])
+        .context("added template instance")?;
+    assert_eq!(
+        server["state"],
+        if enabled { "pending" } else { "disabled" }
+    );
+    assert_eq!(server["missing_secrets"], json!([]));
     assert_eq!(
         body["configure"],
         json!(["gobby secrets set mux_fixture_required"])
