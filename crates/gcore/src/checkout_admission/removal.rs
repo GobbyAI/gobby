@@ -14,6 +14,9 @@ use crate::git_child::{GitExit, GitOutput, run_git_for_local_removal_with_input}
 
 const REF_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+mod stale;
+
 mod receipt;
 pub use receipt::{Receipt, ReceiptError, ReceiptIntent, Reservation};
 
