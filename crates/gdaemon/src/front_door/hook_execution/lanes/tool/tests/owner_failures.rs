@@ -142,7 +142,7 @@ fn assert_checkout_refusal(records: &Records, class: &str, in_use: u64, attempte
     assert!(
         fields
             .iter()
-            .any(|field| field == "owner=tool_hook_admission"),
+            .any(|field| field == "owner=\"tool_hook_admission\""),
         "{fields:?}"
     );
     assert!(
