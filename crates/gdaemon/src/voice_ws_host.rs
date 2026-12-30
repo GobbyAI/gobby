@@ -115,7 +115,9 @@ impl VoiceWsHost for NativeVoiceWsHost {
             if target.attached_session_id.is_some() {
                 return Some(VoiceAudioTarget::new(target));
             }
-            let admission = self.chat.capture_voice_admission(connection, &target.conversation_id)?;
+            let admission = self
+                .chat
+                .capture_voice_admission(connection, Some(&target.conversation_id))?;
             let bound = admission.target();
             let target = VoiceTarget {
                 conversation_id: bound.conversation_id.clone(),
@@ -160,10 +162,10 @@ impl VoiceWsHost for NativeVoiceWsHost {
         Box::pin(async move {
             if matches!(&destination, VoiceDestination::Conversation { .. })
                 || self
-                .resolve(connection, Some(&target.conversation_id))
-                .await
-                .as_ref()
-                != Some(target)
+                    .resolve(connection, Some(&target.conversation_id))
+                    .await
+                    .as_ref()
+                    != Some(target)
             {
                 return Err(WsHandlerError);
             }
@@ -189,12 +191,24 @@ impl VoiceWsHost for NativeVoiceWsHost {
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
             if matches!(&destination, VoiceDestination::Conversation { .. }) {
-                let admission = recording.owner::<VoiceChatAdmission>().ok_or(WsHandlerError)?;
-                let (_, frame) = transcript_frame(recording.target(), destination, request_id, text);
-                return self.chat.submit_voice_transcript(connection, admission, frame).await;
+                let admission = recording
+                    .owner::<VoiceChatAdmission>()
+                    .ok_or(WsHandlerError)?;
+                let (_, frame) =
+                    transcript_frame(recording.target(), destination, request_id, text);
+                return self
+                    .chat
+                    .submit_voice_transcript(connection, admission, frame)
+                    .await;
             }
-            self.submit_transcript(connection, recording.target(), destination, request_id, text)
-                .await
+            self.submit_transcript(
+                connection,
+                recording.target(),
+                destination,
+                request_id,
+                text,
+            )
+            .await
         })
     }
 

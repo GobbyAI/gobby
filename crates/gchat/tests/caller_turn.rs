@@ -629,6 +629,16 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
         .capture_voice_admission(&connection, Some(SHARED))
         .expect("voice admitted to the bound chat");
 
+    dispatch(
+        &runtime,
+        &connection,
+        json!({
+            "type": "clear_chat", "conversation_id": SHARED, "session_id": SESSION,
+        }),
+    )
+    .await;
+    let cleared = output.take();
+    assert_eq!(cleared[0]["type"], "chat_cleared");
     runtime.register_conversation(SHARED.into(), live());
     dispatch(
         &runtime,
@@ -638,6 +648,7 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
         }),
     )
     .await;
+    let events_before = host.events();
     runtime
         .submit_voice_transcript(
             &connection,
@@ -654,11 +665,17 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0]["type"], "error");
     assert_eq!(refused[0]["request_id"], "stale-voice");
-    assert!(host.events().is_empty());
+    assert_eq!(host.events(), events_before);
 
     let recording = runtime
         .capture_voice_admission(&connection, Some(SHARED))
         .expect("voice admitted to the replacement");
+    dispatch(
+        &runtime,
+        &connection,
+        json!({ "type": "heartbeat", "conversation_id": SHARED }),
+    )
+    .await;
     runtime
         .submit_voice_transcript(
             &connection,
@@ -671,7 +688,7 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
         .await
         .expect("submitted current transcript");
     output.wait_for_done().await;
-    assert!(!host.events().is_empty());
+    assert!(host.events().len() > events_before.len());
 }
 
 #[tokio::test]

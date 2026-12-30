@@ -81,6 +81,12 @@ async fn voice_uses_the_session_resolved_by_chat_ingress() {
 #[tokio::test]
 async fn voice_payload_cannot_replace_or_create_a_chat_binding() {
     let (chat, connection) = bound_chat().await;
+    assert_eq!(
+        resolve_chat_target(&chat, &connection, Some(CHAT))
+            .expect("bound conversation can be selected")
+            .session_id,
+        SESSION
+    );
     assert!(resolve_chat_target(&chat, &connection, Some(OTHER_CHAT)).is_none());
     assert!(resolve_chat_target(&chat, &connection, Some(SESSION)).is_none());
     assert!(resolve_chat_target(&chat, &socket(2), Some(CHAT)).is_none());

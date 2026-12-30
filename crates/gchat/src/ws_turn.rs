@@ -308,7 +308,6 @@ impl ChatRuntime {
         })
     }
 
-
     /// Supersedes the conversation's running turn, prepares the new one, records
     /// the live conversation and spawns the stream. The receiver reports a
     /// stream that ran to its end; it closes when the turn is cancelled.

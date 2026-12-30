@@ -81,7 +81,10 @@ pub struct VoiceAudioTarget {
 
 impl VoiceAudioTarget {
     pub fn new(target: VoiceTarget) -> Self {
-        Self { target, owner: None }
+        Self {
+            target,
+            owner: None,
+        }
     }
 
     pub fn with_owner<T: Any + Send + Sync>(target: VoiceTarget, owner: T) -> Self {
@@ -159,7 +162,13 @@ pub trait VoiceWsHost: Send + Sync {
         request_id: &'a str,
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        self.submit_transcript(connection, admission.target(), destination, request_id, text)
+        self.submit_transcript(
+            connection,
+            admission.target(),
+            destination,
+            request_id,
+            text,
+        )
     }
 
     /// Check for idle Voice resources after an owner event releases speech state.

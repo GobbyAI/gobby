@@ -38,7 +38,9 @@ impl ChatRuntime {
     ) -> Option<VoiceChatAdmission> {
         let mut state = self.state();
         let target = Arc::new(state.voice_chat_target(connection, conversation)?);
-        state.voice_admissions.insert(connection.id, Arc::downgrade(&target));
+        state
+            .voice_admissions
+            .insert(connection.id, Arc::downgrade(&target));
         Some(VoiceChatAdmission { target })
     }
 
@@ -58,7 +60,8 @@ impl ChatRuntime {
         ] {
             fields.entry(field).or_insert_with(|| json!(value));
         }
-        self.start_turn(connection, host, &frame, Some(admission)).await
+        self.start_turn(connection, host, &frame, Some(admission))
+            .await
     }
 }
 

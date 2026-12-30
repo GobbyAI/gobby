@@ -224,7 +224,8 @@ impl ChatRuntime {
 
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
-        let same_voice_target = state.voice_chat_target(connection, Some(id)).is_some();
+        let stale_voice_admission = state.voice_admissions.contains_key(&connection.id)
+            && state.voice_chat_target(connection, Some(id)).is_none();
         let Some((conversation, _)) = state.conversations.get_mut(id) else {
             return;
         };
@@ -243,7 +244,7 @@ impl ChatRuntime {
             &connection.caller,
             &connection.sender,
         );
-        if !same_voice_target {
+        if stale_voice_admission {
             state.forget_voice_admission(connection.id);
         }
         state.connections.insert(connection.id, binding);
