@@ -42,8 +42,25 @@ pub struct ComponentSwapRequest<'a> {
     pub source_commit: Option<&'a str>,
 }
 
-/// Promote one companion under the generation lock, then settle its source-hash
-/// and version stamps under the same lock. The `gobby` alias is not written here.
+const CLIENT_ALIAS: &str = "gobby";
+const CLIENT_ALIAS_SOURCE: &str = ".gobby-source-sha256";
+
+fn client_alias_enabled(bin_dir: &Path) -> bool {
+    // The naming cutover writes this stamp when it first publishes the alias.
+    fs::symlink_metadata(bin_dir.join(CLIENT_ALIAS_SOURCE)).is_ok_and(|meta| meta.is_file())
+}
+
+/// Before the naming cutover only `gclient` is required. Afterward both names
+/// must be present and record the same build artifact before cutover can skip the swap.
+pub fn client_alias_matches_source(bin_dir: &Path, artifact_sha256: &str) -> bool {
+    !client_alias_enabled(bin_dir)
+        || (fs::symlink_metadata(bin_dir.join(native_bin_name(CLIENT_ALIAS)))
+            .is_ok_and(|meta| meta.is_file())
+            && fs::read_to_string(bin_dir.join(CLIENT_ALIAS_SOURCE))
+                .is_ok_and(|source| source.trim() == artifact_sha256))
+}
+
+/// Promote one companion and settle its source-hash and version under the generation lock.
 pub fn swap_staged_component(request: ComponentSwapRequest<'_>) -> SwapReport {
     swap_component_with(request, super::release::native::probe_native_version)
 }
@@ -52,7 +69,8 @@ fn swap_component_with(
     request: ComponentSwapRequest<'_>,
     probe_version: impl Fn(&Path) -> Option<String>,
 ) -> SwapReport {
-    swap_component_settled(request, probe_version, || Ok(()))
+    swap_component_locked(request, probe_version, true, || Ok(()))
+        .unwrap_or_else(SwapReport::preparation_failed)
 }
 
 /// Promote one companion like `swap_staged_component`, then run `settle` under the same lock
@@ -63,15 +81,15 @@ pub(super) fn swap_component_settled(
     probe_version: impl Fn(&Path) -> Option<String>,
     settle: impl FnOnce() -> io::Result<()>,
 ) -> SwapReport {
-    match swap_component_locked(request, probe_version, settle) {
-        Ok(report) => report,
-        Err(cause) => SwapReport::preparation_failed(cause),
-    }
+    // Restore settles the alias from its selected generation.
+    swap_component_locked(request, probe_version, false, settle)
+        .unwrap_or_else(SwapReport::preparation_failed)
 }
 
 fn swap_component_locked(
     request: ComponentSwapRequest<'_>,
     probe_version: impl Fn(&Path) -> Option<String>,
+    refresh_client_alias: bool,
     settle: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<SwapReport> {
     let bin_dir = trusted_bin_dir(request.bin_dir)?;
@@ -124,10 +142,11 @@ fn swap_component_locked(
             "{name}: could not write new release receipt: {error}"
         ));
     }
+    let source_stamp = format!("{}\n", staged.artifact_sha256);
     let settled = write_stamp(
         &bin_dir,
         &format!(".{name}-source-sha256"),
-        format!("{}\n", staged.artifact_sha256).as_bytes(),
+        source_stamp.as_bytes(),
     )
     .and_then(|()| {
         write_stamp(
@@ -136,7 +155,16 @@ fn swap_component_locked(
             format!("{}\n", staged.version).as_bytes(),
         )
     })
-    .and_then(|()| settle());
+    .and_then(|()| {
+        if refresh_client_alias && name == "gclient" && client_alias_enabled(&bin_dir) {
+            install_binary_link(&bin_dir, CLIENT_ALIAS, &source, |from, to| {
+                check_component_stage(&bin_dir, directory, from, staged)?;
+                fs::rename(from, to)
+            })?;
+            write_stamp(&bin_dir, CLIENT_ALIAS_SOURCE, source_stamp.as_bytes())?;
+        }
+        settle()
+    });
     if let Err(cause) = settled {
         report.failure = Some(SwapFailure::Settlement {
             unsettled: vec![name],
@@ -570,18 +598,7 @@ fn replace_binary(
         Err(error) => return Err(error),
     }
 
-    // Install a second name of the staged inode, never the stage itself: a probed stage path
-    // must still exist for a deferred exec scan. One fresh inode replaces the installed name.
-    let name = native_bin_name(member);
-    let link = bin_dir.join(format!(".{name}-install-{}", uuid::Uuid::new_v4().simple()));
-    let installed = fs::hard_link(staged, &link).and_then(|()| {
-        rename(&link, &bin_dir.join(&name)).inspect_err(|_| {
-            if let Err(error) = fs::remove_file(&link) {
-                tracing::warn!(error_kind = ?error.kind(), "could not remove install link");
-            }
-        })
-    });
-    if let Err(replace) = installed {
+    if let Err(replace) = install_binary_link(bin_dir, member, staged, rename) {
         if let Some(backup) = backup
             && let Err(restore) = fs::rename(backup.path().join("receipt"), &receipt)
         {
@@ -593,6 +610,23 @@ fn replace_binary(
         return Err(replace);
     }
     Ok(())
+}
+
+fn install_binary_link(
+    bin_dir: &Path,
+    member: &str,
+    staged: &Path,
+    rename: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Keep the probed stage path for a deferred exec scan on macOS.
+    let name = native_bin_name(member);
+    let link = bin_dir.join(format!(".{name}-install-{}", uuid::Uuid::new_v4().simple()));
+    fs::hard_link(staged, &link)?;
+    rename(&link, &bin_dir.join(&name)).inspect_err(|_| {
+        if let Err(error) = fs::remove_file(&link) {
+            tracing::warn!(error_kind = ?error.kind(), "could not remove install link");
+        }
+    })
 }
 
 pub(super) fn require_regular_stage(staged: &Path) -> io::Result<()> {
