@@ -186,10 +186,13 @@ fn a_failed_record_is_logged_by_its_run_and_the_sweep_goes_on() -> anyhow::Resul
         set_status(&fixture, OTHER_RUN, "error").await?;
         fixture
             .sql(&format!(
-                "CREATE FUNCTION refuse_record() RETURNS trigger LANGUAGE plpgsql AS
+                "BEGIN;
+                 SET LOCAL ROLE NONE;
+                 CREATE FUNCTION refuse_record() RETURNS trigger LANGUAGE plpgsql AS
                      $$ BEGIN RAISE EXCEPTION 'fixture refusal'; END $$;
                  CREATE TRIGGER refuse_record BEFORE UPDATE ON agent_runs
-                     FOR EACH ROW WHEN (OLD.id = '{RUN}') EXECUTE FUNCTION refuse_record()"
+                     FOR EACH ROW WHEN (OLD.id = '{RUN}') EXECUTE FUNCTION refuse_record();
+                 COMMIT"
             ))
             .await?;
         let roots = [leftover(&fixture, RUN)?, leftover(&fixture, OTHER_RUN)?];
@@ -252,7 +255,12 @@ fn a_failed_status_read_keeps_the_roots() -> anyhow::Result<()> {
         let logs = Logs::default();
         let _logging = logs.capture();
         fixture
-            .sql("ALTER TABLE agent_runs RENAME TO agent_runs_hidden")
+            .sql(
+                "BEGIN;
+                 SET LOCAL ROLE NONE;
+                 ALTER TABLE agent_runs RENAME TO agent_runs_hidden;
+                 COMMIT",
+            )
             .await?;
 
         cleanup.sweep_leftovers().await;
@@ -273,7 +281,12 @@ fn a_failed_status_read_keeps_the_roots() -> anyhow::Result<()> {
         );
 
         fixture
-            .sql("ALTER TABLE agent_runs_hidden RENAME TO agent_runs")
+            .sql(
+                "BEGIN;
+                 SET LOCAL ROLE NONE;
+                 ALTER TABLE agent_runs_hidden RENAME TO agent_runs;
+                 COMMIT",
+            )
             .await?;
         cleanup.sweep_leftovers().await;
         assert!(!root.exists(), "the read was the only reason");
