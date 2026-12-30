@@ -122,6 +122,7 @@ mod lifecycle {
         Seat,
         StartProof,
         ProtectedRun,
+        UnreadableProtectedRuns,
         Handoff,
     }
 
@@ -164,6 +165,7 @@ exit 99
             (Refusal::Seat, "spawned_agent_refused"),
             (Refusal::StartProof, "fixture cannot start the daemon"),
             (Refusal::ProtectedRun, "fixture protected run"),
+            (Refusal::UnreadableProtectedRuns, "held no valid run list"),
             (Refusal::Handoff, "a handoff is pending"),
         ] {
             let root = tempfile::tempdir()?;
@@ -187,13 +189,21 @@ exit 99
                 daemon_url: Some(format!("http://{}", listener.local_addr()?)),
                 cargo_target_dir: None,
             };
-            let arguments = [archive(root.path())?, "--no-postgres".to_owned()];
+            let mut arguments = vec![archive(root.path())?, "--no-postgres".to_owned()];
+            if refusal == Refusal::UnreadableProtectedRuns {
+                arguments.push("--force".to_owned());
+            }
             let server = async {
-                if matches!(refusal, Refusal::ProtectedRun | Refusal::Handoff) {
-                    let runs = if refusal == Refusal::ProtectedRun {
-                        r#"{"runs":[{"job_name":"fixture protected run","elapsed_seconds":2.0,"remaining_seconds":4.0}]}"#
-                    } else {
-                        r#"{"runs":[]}"#
+                if matches!(
+                    refusal,
+                    Refusal::ProtectedRun | Refusal::UnreadableProtectedRuns | Refusal::Handoff
+                ) {
+                    let runs = match refusal {
+                        Refusal::ProtectedRun => {
+                            r#"{"runs":[{"job_name":"fixture protected run","elapsed_seconds":2.0,"remaining_seconds":4.0}]}"#
+                        }
+                        Refusal::UnreadableProtectedRuns => r#"{"runs":"unavailable"}"#,
+                        _ => r#"{"runs":[]}"#,
                     };
                     answer(
                         &listener,
@@ -226,6 +236,12 @@ exit 99
             );
             assert_eq!(output.exit, 1, "{expected}: {output:?}");
             assert!(output.stderr.contains(expected), "{expected}: {output:?}");
+            if matches!(
+                refusal,
+                Refusal::ProtectedRun | Refusal::UnreadableProtectedRuns
+            ) {
+                assert!(output.stderr.contains("gobby stop --force"), "{output:?}");
+            }
             served?;
             let commands = bin.join("commands");
             assert!(
