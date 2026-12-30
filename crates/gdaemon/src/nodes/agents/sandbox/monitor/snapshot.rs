@@ -1,5 +1,14 @@
+//! Bounded startup retention for an SRT monitor backlog selected by its owner.
+
+use super::{LOCK_NAME, current_uid, validate_run_key};
 use gobby_core::durable_file::FileLock;
-use std::{fs::File, io};
+use gobby_core::held_directory;
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, linkat, openat, statat, unlinkat};
+use rustix::io::Errno;
+use std::fs::{File, Metadata};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::MetadataExt;
+use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 pub enum BacklogKind {
@@ -8,20 +17,147 @@ pub enum BacklogKind {
 }
 
 pub struct RetainedBacklog {
+    /// The offered source identity stays pinned while startup owns this receipt.
     pub source: File,
     pub source_name: String,
     pub retained_name: String,
 }
 
+/// Retain one complete snapshot under a fresh name without consuming the source.
+/// The startup owner must have settled the predecessor and holds the monitor lock
+/// across this call. Both directory descriptors must come from its admitted roots.
 pub fn retain_backlog_snapshot(
-    _monitor: &File,
-    _retention: &File,
-    _lock: &FileLock,
-    _run_key: &str,
-    _kind: BacklogKind,
-    _limit: u64,
+    monitor: &File,
+    retention: &File,
+    lock: &FileLock,
+    run_key: &str,
+    kind: BacklogKind,
+    limit: u64,
 ) -> io::Result<Option<RetainedBacklog>> {
-    Ok(None)
+    validate_run_key(run_key).map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+    check_private_directory(monitor)?;
+    check_private_directory(retention)?;
+    let lock_meta = lock.file().metadata()?;
+    if !private_file(&lock_meta) || !still_names(monitor, LOCK_NAME, lock.file())? {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "unbound monitor lock",
+        ));
+    }
+    let suffix = match kind {
+        BacklogKind::Pending => "",
+        BacklogKind::Active => ".active",
+    };
+    let source_name = format!("{run_key}.srt-backlog.jsonl{suffix}");
+    let mut source = match openat(
+        monitor,
+        source_name.as_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let before = source.metadata()?;
+    if !private_file(&before) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "untrusted monitor backlog",
+        ));
+    }
+    let read_limit = limit.checked_add(1).ok_or_else(|| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "monitor backlog limit is too large",
+        )
+    })?;
+    if before.len() > limit {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "monitor backlog exceeds its limit",
+        ));
+    }
+
+    let generation = Uuid::new_v4();
+    let staged_name = format!(".{generation}.monitor-backlog.tmp");
+    let retained_name = format!("{run_key}.{generation}.monitor-backlog.jsonl");
+    let mut staged = File::from(openat(
+        retention,
+        staged_name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let result = (|| -> io::Result<()> {
+        let copied = io::copy(&mut (&mut source).take(read_limit), &mut staged)?;
+        let after = source.metadata()?;
+        if copied != before.len()
+            || !private_file(&after)
+            || revision(&before) != revision(&after)
+            || !still_names(monitor, &source_name, &source)?
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "monitor backlog changed during retention",
+            ));
+        }
+        staged.sync_all()?;
+        linkat(
+            retention,
+            staged_name.as_str(),
+            retention,
+            retained_name.as_str(),
+            AtFlags::empty(),
+        )?;
+        Ok(())
+    })();
+    let cleanup = unlinkat(retention, staged_name.as_str(), AtFlags::empty());
+    result?;
+    cleanup?;
+    retention.sync_all()?;
+    Ok(Some(RetainedBacklog {
+        source,
+        source_name,
+        retained_name,
+    }))
+}
+
+fn check_private_directory(directory: &File) -> io::Result<()> {
+    let meta = directory.metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != current_uid()
+        || meta.mode() & 0o077 != 0
+        || held_directory::has_extended_acl(directory)?
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "untrusted monitor retention directory",
+        ));
+    }
+    Ok(())
+}
+
+fn private_file(meta: &Metadata) -> bool {
+    meta.is_file() && meta.uid() == current_uid() && meta.mode() & 0o077 == 0 && meta.nlink() == 1
+}
+
+fn still_names(directory: &File, name: &str, file: &File) -> io::Result<bool> {
+    let held = fstat(file)?;
+    match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok((stat.st_dev, stat.st_ino) == (held.st_dev, held.st_ino)),
+        Err(Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn revision(meta: &Metadata) -> (u64, i64, i64, i64, i64) {
+    (
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
 }
 
 #[cfg(test)]
