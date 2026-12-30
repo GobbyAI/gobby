@@ -12,7 +12,7 @@ use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
-use super::CommandError;
+use super::{daemon_probe::LocalOperatorListener, CommandError};
 
 pub mod probe;
 #[path = "projects.rs"]
@@ -100,6 +100,7 @@ pub struct OperatorClient {
     http: Client,
     base_url: Url,
     authorization: Option<HeaderValue>,
+    local_listener: Option<LocalOperatorListener>,
 }
 
 /// A completed HTTP exchange. Callers can handle selected statuses before using the fallback.
@@ -138,7 +139,32 @@ impl OperatorClient {
     }
 
     pub fn new(base_url: &str, token: Option<&str>) -> Result<Self, CommandError> {
-        let base_url = Self::parse_daemon_url(base_url)?;
+        Self::with_credential(Self::parse_daemon_url(base_url)?, token, None)
+    }
+
+    pub(super) fn for_local_listener(
+        base_url: &str,
+        gobby_home: &Path,
+    ) -> Result<Self, CommandError> {
+        let mut base_url = Self::parse_daemon_url(base_url)?;
+        let address = LocalOperatorListener::loopback_address(&mut base_url)?;
+        let local_listener = LocalOperatorListener {
+            address,
+            pid_file: gobby_home.join("gobby.pid"),
+        };
+        let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();
+        Self::with_credential(
+            base_url,
+            token.as_deref().map(str::trim),
+            Some(local_listener),
+        )
+    }
+
+    fn with_credential(
+        base_url: Url,
+        token: Option<&str>,
+        local_listener: Option<LocalOperatorListener>,
+    ) -> Result<Self, CommandError> {
         let authorization = token
             .map(|token| {
                 if token.trim().is_empty() {
@@ -150,13 +176,18 @@ impl OperatorClient {
                 Ok(header)
             })
             .transpose()?;
-        let http = Self::http_builder()
+        let mut http = Self::http_builder();
+        if local_listener.is_some() {
+            http = http.retry(reqwest::retry::never());
+        }
+        let http = http
             .build()
             .map_err(|_| CommandError::connection("could not start daemon HTTP client"))?;
         Ok(Self {
             http,
             base_url,
             authorization,
+            local_listener,
         })
     }
 
@@ -193,6 +224,7 @@ impl OperatorClient {
             http,
             base_url,
             authorization: None,
+            local_listener: None,
         })
     }
 
@@ -323,6 +355,9 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<reqwest::Result<Response>, CommandError> {
+        if let Some(listener) = &self.local_listener {
+            listener.verify().await?;
+        }
         let request = self.request_builder(method, path, query, project, body, deadline)?;
         Ok(request.send().await)
     }

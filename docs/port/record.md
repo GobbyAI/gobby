@@ -12201,6 +12201,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #26047 Worktree reads
 
 - `worktrees show` reports a worktree on another owner's machine as not found. For a worktree on another machine owned by the caller, it keeps Python's machine-mismatch diagnostic.
+- The native worktree reads require proof that the checked daemon owns the loopback listener before sending the operator key, an intentional difference from Python.
 
 ### #27576 Native Memory and its graph
 

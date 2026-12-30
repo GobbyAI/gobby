@@ -94,6 +94,20 @@ async fn worktree_reads_refuse_without_a_checked_daemon() {
     assert_eq!(daemon.http_request_count(), 0);
 }
 
+#[tokio::test]
+async fn worktree_reads_keep_the_connection_error_when_no_listener_exists() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("allocate fixture port");
+    let address = listener.local_addr().expect("fixture address");
+    drop(listener);
+    let context = context(home.path(), &format!("http://{address}"));
+
+    let output = run(&context, &["worktrees", "list"]).await;
+    assert_eq!(output.exit, 3);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "daemon request failed\n");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn worktree_reads_refuse_a_listener_owned_by_another_process() {
@@ -149,17 +163,19 @@ async fn worktree_reads_refuse_a_listener_owned_by_another_process() {
 async fn help_and_usage_match_recorded_cli_without_requests() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), daemon.url());
-    for name in [
-        "help",
-        "unknown_subcommand",
-        "list_unknown_option",
-        "stale_unknown_option",
-        "stats_unknown_option",
-    ] {
-        let case = golden(name);
-        let output = operator_dispatch::run(&case.invocation.argv, &context).await;
-        case.assert_output(output.exit, &output.stdout, &output.stderr);
+    for url in [daemon.url(), "invalid daemon address"] {
+        let context = context(home.path(), url);
+        for name in [
+            "help",
+            "unknown_subcommand",
+            "list_unknown_option",
+            "stale_unknown_option",
+            "stats_unknown_option",
+        ] {
+            let case = golden(name);
+            let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+            case.assert_output(output.exit, &output.stdout, &output.stderr);
+        }
     }
     assert!(daemon.requests().is_empty());
 }
@@ -308,6 +324,42 @@ async fn list_resolves_project_and_sends_status_filter() {
     let query: std::collections::BTreeMap<_, _> = target.query_pairs().collect();
     assert_eq!(query.get("project_id").map(AsRef::as_ref), Some(PROJECT));
     assert_eq!(query.get("status").map(AsRef::as_ref), Some("stale"));
+}
+
+#[tokio::test]
+async fn worktree_list_checks_again_after_project_resolution() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    let projects_reply = daemon.enqueue_held(
+        "GET",
+        "/api/projects",
+        200,
+        json!([{"id": PROJECT, "name": "fixture"}]),
+    );
+    daemon.enqueue("GET", LIST, 200, json!({"worktrees": []}));
+    let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            run(&context, &["worktrees", "list", "-p", "fixture"]),
+            async {
+                daemon
+                    .wait_for_request(|request| request.target == "/api/projects")
+                    .await;
+                drop(claim);
+                projects_reply.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("worktree list finished after the daemon claim was released");
+    assert_eq!(daemon.http_request_count(), 1);
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        "Error: Cannot verify the local Gobby daemon listener\n"
+    );
 }
 
 #[tokio::test]
