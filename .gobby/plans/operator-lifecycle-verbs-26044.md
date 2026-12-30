@@ -28,7 +28,7 @@ Missing: `rollback restore` and `rollback hold clear` (both answer "not ported")
 - **D4 Dormancy.** gclient reads the operator verbs only when it runs under the program name `gobby`. No install writes that name before S3-NAME and CP-PREDELETE-CUT. Under the name `gclient` its behavior does not change, and the workspace verbs keep their names. The new gdaemon subcommands have no other caller. The program name selects a presentation and keeps the deployment dormant; it is never an authority. A person or a seat can start a gdaemon subcommand directly, so each one enforces its own admission (D11). The lead approved this on 2026-12-25.
 - **D5 Existing HTTP helper.** The verbs use `OperatorClient` in `crates/gclient/src/command/operator.rs`, which landed after the brief was written. No second helper `api.rs` is built. Leaf 1.1 adds `OperatorClient::probe` in `operator/probe.rs` for the verbs that ask about the daemon's own state: it tells a refused connection from every other failure, and keeps the bounded JSON of a 503. Its error output already escapes terminal text and hides 5xx bodies.
 - **D6 hub-backup is ported as it is.** The map rejects plan #20997's `gbackup` (`docs/port/map-v2.md`, line 3038). Restore covers PostgreSQL and files_home only, and the rehearsal profile target stays.
-- **D7 Protected runs.** The check refuses on every answer from a running daemon except a 200 that lists no run, as the brief says. A connection refused by the operating system means that no daemon runs. Ruling of the lead on 2026-12-26: `--force` interrupts the runs of a valid list and passes no unknown answer; passing one needs an explicit operator decision. Python's readable 503 (state `unbound` or `sealed`, `opened_worker_live` exactly false) also refuses, with and without `--force`, and says that the daemon was not stopped and why. The source audit of 1.3 found that this answer does not attest the absence of native protected runs; the lead and the security reader confirmed the refusal. The admin-stop fallback of 3.2 is separate and keeps its own handoff guard.
+- **D7 Protected runs.** The check refuses on every answer from a running daemon except a 200 that lists no run, as the brief says. A connection refused by the operating system means that no daemon runs. `--force` interrupts the runs of a valid list. Decision of Josh on 2026-12-29, 7:53 PM Central: `--force` also passes every unknown answer, as in Python, and says that it could not tell whether a protected run is active. Without `--force`, also with `--wait`, every unknown answer refuses and says that the daemon was not stopped and why. This replaces the ruling of the lead on 2026-12-26 and holds for stop and restart. Python's readable 503 (state `unbound` or `sealed`, `opened_worker_live` exactly false) counts as an unknown answer. The source audit of 1.3 found that this answer does not attest the absence of native protected runs; the lead and the security reader confirmed the refusal. The admin-stop fallback of 3.2 is separate and keeps its own handoff guard.
 - **D8 Archives.** `tar` is exact-pinned in `crates/gmaint` only (D125), at the newest release that is two weeks old when leaf 1.1 starts. `crates/gcore/src/tar.rs` only reads and stays as it is.
 - **D9 Accepted differences.** A difference from a REC-CLI golden is replayed against a fixture copy that names its reason (D84). The parity entries go into the activation commit, never into a leaf. D11's wider admission is one such difference, and a deliberate one.
 - **D10 Test safety.** No leaf touches the real `~/.gobby`, a real launchd or systemd unit, production containers or the live hub. Tests use a temporary home, a fake `docker`, `launchctl`, `systemctl` or `tailscale` on PATH, and the isolated test hub.
@@ -203,7 +203,7 @@ Targets:
 **Research context:**
 
 - `src/gobby/releases/activation.py`: `agent_activation_refusal` refuses stop, start, restart, cutover, hold clear and restore for a spawned seat, and for an unmarked caller with no readable operator credential. `spawned_restart_refusal` lets the daemon route decide a seat's restart. No native counterpart exists. The credential path comes from the account's passwd home, not from HOME; `crates/gcore/src/files_home.rs::named_account_home` shows that read.
-- `src/gobby/cli/_daemon_protected_runs.py`: `clear_protected_runs` with `--force` and `--wait` (600 seconds at most), `describe_protected_run`, the 3 second request limit, and the one readable 503 of a generation that never opened. D7 is stricter than Python on that 503 and on `--force` with an unknown answer.
+- `src/gobby/cli/_daemon_protected_runs.py`: `clear_protected_runs` with `--force` and `--wait` (600 seconds at most), `describe_protected_run`, the 3 second request limit, and the one readable 503 of a generation that never opened. D7 is stricter than Python only on that 503: without `--force` it refuses. `--force` with an unknown answer proceeds as in Python.
 - `src/gobby/cli/utils_shutdown.py::stop_daemon` never asks the activation refusal, so with a service installed a seat could stop the daemon through `hub-backup`, `pack` or `unpack` (open debt at `docs/port/record.md`, line 7529). Every native caller that stops the daemon calls this admission first.
 - Python tests to replay: `tests/releases/test_activation_guard.py`, `tests/releases/test_activation_cleared_environment.py`, `tests/cli/test_daemon_protected_runs.py`. Security read required.
 
@@ -211,8 +211,11 @@ Targets:
 
 - 1.3.1 - Each operation gives Python's refusal text for a marked seat, and for an unmarked caller without the credential. test: `crates/gcore/src/activation/tests.rs::refusals_match_python`.
 - 1.3.2 - A cleared environment does not pass a seat as the operator. test: `crates/gcore/src/activation/tests.rs::a_cleared_environment_still_refuses`.
-- 1.3.3 - A 401, a 500, a malformed 200, a 503 and a timeout from a running daemon refuse the stop, with and without `--force`; no listener passes. test: `crates/gclient/src/command/protected_runs/tests.rs::only_an_empty_list_admits_a_running_daemon`.
+- 1.3.3 - Without `--force`, a 401, a 500, a malformed 200, a 503 and a timeout from a running daemon refuse the stop; no listener passes. test: `crates/gclient/src/command/protected_runs/tests.rs::only_an_empty_list_admits_a_running_daemon`.
 - 1.3.4 - `--wait` admits when the run ends and refuses at its limit, and `--force` names the interrupted runs. test: `crates/gclient/src/command/protected_runs/tests.rs::wait_and_force_match_python`.
+- 1.3.5 - With `--force`, the unknown answers of 1.3.3 pass after one message that it could not tell whether a protected run is active. test: `crates/gclient/src/command/protected_runs/tests.rs::force_passes_an_unreadable_list_and_says_so`.
+- 1.3.6 - With `--wait`, the unknown answers of 1.3.3 refuse. test: `crates/gclient/src/command/protected_runs/tests.rs::wait_refuses_an_unreadable_list`.
+- 1.3.7 - A list that becomes unreadable while `--wait` waits refuses. test: `crates/gclient/src/command/protected_runs/tests.rs::wait_refuses_a_list_that_becomes_unreadable`.
 
 ### 1.4 Dependency contracts and the distribution read (depends: 1.1)
 `kind: deliverable`
@@ -524,7 +527,7 @@ Targets:
 
 - Python: `src/gobby/cli/daemon_lifecycle.py::restart`, `_restart_backend`, `_restart_from_spawned_seat`, `_restart_unreachable_reason`, `_spawned_daemon_port`.
 - The start half is proved with `gdaemon start-proof` before anything stops. The route restart is tried first. The full stop and start run only when no daemon answers.
-- With no worker, the route answers a null `backend_pid`; the verb then waits for startup readiness alone.
+- With no worker, the route answers a null `backend_pid`. The verb then waits for startup readiness and for a singleton generation higher than the one it read before the request, because the old daemon can still answer ready. Without both in the time limit it exits 1 and says that the restart was requested but could not be confirmed. An operator without a readable record is refused before the request; a seat sends its request and ends with the same unconfirmed answer.
 - On 503 `shutdown_in_progress` the verb refuses, as it does on 200 `already_restarting`. Python goes on to its own full stop there, which `docs/port/record.md`, line 7537, records as wrong.
 - A spawned seat signs its request with the key that `crates/gruntime/src/signed.rs` verifies, sends no bearer, runs no local stop or start, and reads no operator bootstrap.
 - Golden: `cli_v1a_restart_unknown_option`. Security read required for the signed path.
@@ -532,10 +535,11 @@ Targets:
 **Acceptance:**
 
 - 3.4.1 - A failed proof refuses while the daemon keeps running. test: `crates/gclient/src/command/restart/tests.rs::a_failed_proof_stops_nothing`.
-- 3.4.2 - A null `backend_pid` ends in readiness. test: `crates/gclient/src/command/restart/tests.rs::a_restart_without_a_worker_waits_for_readiness`.
+- 3.4.2 - A null `backend_pid` ends in readiness under a higher singleton generation, and without one in the time limit in exit 1, requested but could not be confirmed. test: `crates/gclient/src/command/restart/tests.rs::a_restart_without_a_worker_waits_for_readiness`.
 - 3.4.3 - A shutdown already in progress refuses. test: `crates/gclient/src/command/restart/tests.rs::a_running_shutdown_refuses`.
 - 3.4.4 - A seat sends one signed request, and its bearer never leaves the process. test: `crates/gclient/src/command/restart/tests.rs::a_seat_sends_one_signed_request`.
 - 3.4.5 - The restart golden replays. test: `crates/gclient/src/command/restart/tests.rs::goldens_replay`.
+- 3.4.6 - A seat without a readable record sends its request once and, on a null `backend_pid`, exits 1 as unconfirmed without calling it a failure. test: `crates/gclient/src/command/restart/tests.rs::a_seat_without_a_readable_record_cannot_confirm_a_restart`.
 
 ### 3.5 service (depends: 1.2, 1.3, 1.4)
 `kind: deliverable`

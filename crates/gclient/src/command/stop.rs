@@ -37,11 +37,13 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(30 * 60);
 const IDENTITY_CHANGED: &str = "the daemon identity changed before shutdown";
 
 #[derive(Default)]
-struct Options {
-    docker: bool,
-    force: bool,
-    wait: bool,
-    terminals: bool,
+pub(super) struct Options {
+    pub(super) docker: bool,
+    pub(super) force: bool,
+    pub(super) wait: bool,
+    pub(super) terminals: bool,
+    /// A start follows, so the daemon records a restart. `gobby stop` never sets it.
+    pub(super) restart: bool,
 }
 
 impl Options {
@@ -135,7 +137,23 @@ pub(super) async fn run_with_admission(
         refuse(&mut output, refusal);
         return output;
     }
-    if let Err(error) = stop(context, &options, &mut output).await {
+    stop_admitted(context, &options, output).await
+}
+
+/// The stop half of a full restart, which has its own admission.
+pub(super) async fn stop_for_restart(
+    context: &OperatorContext,
+    options: &Options,
+) -> OperatorOutput {
+    stop_admitted(context, options, OperatorOutput::default()).await
+}
+
+async fn stop_admitted(
+    context: &OperatorContext,
+    options: &Options,
+    mut output: OperatorOutput,
+) -> OperatorOutput {
+    if let Err(error) = stop(context, options, &mut output).await {
         refuse(&mut output, &error);
     }
     output
@@ -214,7 +232,9 @@ async fn singleton(
     }
 }
 
-async fn checked_identity(pid_file: PathBuf) -> Result<Option<CheckedDaemonIdentity>, String> {
+pub(super) async fn checked_identity(
+    pid_file: PathBuf,
+) -> Result<Option<CheckedDaemonIdentity>, String> {
     tokio::task::spawn_blocking(move || read_checked_daemon(&pid_file))
         .await
         .map_err(|error| format!("cannot read the daemon identity: {error}"))?
@@ -240,7 +260,12 @@ async fn request_stop(
                 return Err(IDENTITY_CHANGED.into());
             }
             client
-                .checked_shutdown(header.clone(), options.force, options.terminals)
+                .checked_shutdown(
+                    header.clone(),
+                    options.force,
+                    options.terminals,
+                    options.restart,
+                )
                 .await
                 .map_err(|error| error.message)
         };
@@ -408,7 +433,7 @@ fn refuse(output: &mut OperatorOutput, message: &str) {
     step(output, &format!("Refusing to stop: {message}"), true);
 }
 
-fn step(output: &mut OperatorOutput, message: &str, error: bool) {
+pub(super) fn step(output: &mut OperatorOutput, message: &str, error: bool) {
     let (stream, marker) = if error {
         (&mut output.stderr, "!")
     } else {

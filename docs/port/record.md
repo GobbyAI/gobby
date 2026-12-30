@@ -12257,3 +12257,17 @@ Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
 - **Accepted limit:** macOS has no signal call bound to a process birth. PID, birth and singleton are read immediately before SIGTERM. If the process exits and its PID is reused between that read and the call, the signal reaches the new process.
 - SIGKILL follows only after 75 seconds. It checks PID and birth again and leaves out the singleton, because a stopping daemon may already have released it.
 - Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
+
+### Native `gobby restart` (#27373, dormant)
+
+Differences from Python:
+
+- Every 503 on the restart route refuses. Python falls through to a full stop and start.
+- Before the operator key is sent, the client proves that the daemon holding the singleton is the only listener on its port. It repeats the proof before every protected-run poll and every restart request, and a failed proof refuses also under `--force`.
+- When the daemon names no worker to retire, a restart counts as done only under a higher singleton generation and after readiness. Without one it exits 1, requested but unconfirmed. The old daemon can still answer as ready right after it accepted.
+- The operator's real `--force` value reaches the route. Python's CLI always sends true, because it holds the handoff guard itself.
+- When the protected-run list cannot be read, `--force` says so and goes on, for stop and restart alike, as in Python. Without it, also with `--wait`, both refuse (Josh, December 29, 2026).
+
+Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
+
+Follow-up: #27597.
