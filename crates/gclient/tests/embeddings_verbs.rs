@@ -251,6 +251,31 @@ async fn switch_preserves_gateway_error_details() {
 }
 
 #[tokio::test]
+async fn switch_prints_daemon_authentication_detail() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    daemon.enqueue(
+        "GET",
+        "/api/embeddings/switch/status",
+        401,
+        json!({"detail": "Daemon authentication failed"}),
+    );
+    let output = OperatorProgram::new()
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["embeddings", "switch", "--status"],
+        )
+        .await;
+    assert_exit(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "Error: Daemon authentication failed\n"
+    );
+    assert_eq!(daemon.http_request_count(), 1);
+}
+
+#[tokio::test]
 async fn switch_preserves_empty_http_error_detail() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
