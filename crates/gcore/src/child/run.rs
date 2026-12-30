@@ -296,8 +296,9 @@ pub async fn run(spec: RunSpec<'_>, deadline: Instant, cancel: CancelSignal) -> 
 }
 
 /// Run a Unix child that owns its cleanup. On cancellation send TERM to the
-/// child and wait for it to exit. The child remains responsible for its own
-/// subprocesses and for bounding individual operations.
+/// child and report its actual exit. The child remains responsible for its
+/// subprocesses and for bounding individual operations. A pre-cancelled run
+/// launches nothing and returns `RunOutcome::Cancelled`.
 #[cfg(unix)]
 pub async fn run_cooperative(mut spec: RunSpec<'_>, cancel: CancelSignal) -> RunOutcome {
     spec.leader_exit = LeaderExit::Return;

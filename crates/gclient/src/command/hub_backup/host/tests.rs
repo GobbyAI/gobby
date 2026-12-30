@@ -3,10 +3,25 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::Duration;
 
-use super::{Host, LiveHost, OperatorContext};
+use super::{Host, LiveHost, OperatorContext, OperatorOutput};
 
 #[tokio::test]
 async fn cancellation_waits_for_the_backup_child_cleanup() -> anyhow::Result<()> {
+    let output = interrupt_child("run").await?;
+    assert_eq!(output.exit, 130);
+    assert!(output.stderr.contains("fixture cleanup complete"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_restore_preserves_the_child_exit_and_diagnostic() -> anyhow::Result<()> {
+    let output = interrupt_child("restore").await?;
+    assert_eq!(output.exit, 17);
+    assert!(output.stderr.contains("fixture cleanup complete"));
+    Ok(())
+}
+
+async fn interrupt_child(action: &str) -> anyhow::Result<OperatorOutput> {
     let temporary = tempfile::tempdir()?;
     let home = temporary.path();
     let context = OperatorContext {
@@ -22,7 +37,7 @@ async fn cancellation_waits_for_the_backup_child_cleanup() -> anyhow::Result<()>
     fs::write(
         &daemon,
         br#"#!/bin/sh
-trap 'sleep 0.05; printf "%s\n" cleaned > "$GOBBY_HOME/cleaned"; exit 0' TERM
+trap 'sleep 0.05; printf "%s\n" cleaned > "$GOBBY_HOME/cleaned"; printf "%s\n" "fixture cleanup complete" >&2; exit 17' TERM
 printf '%s\n' ready > "$GOBBY_HOME/ready"
 while :; do sleep 0.1; done
 "#,
@@ -31,7 +46,7 @@ while :; do sleep 0.1; done
 
     let host = LiveHost::new(&context);
     let mut child = Command::new("gdaemon");
-    child.args(["hub-backup", "run"]);
+    child.args(["hub-backup", action]);
     let interrupt = async {
         let ready = home.join("ready");
         let mut ticks = tokio::time::interval(Duration::from_millis(20));
@@ -49,11 +64,10 @@ while :; do sleep 0.1; done
     };
     let (output, ready) = tokio::join!(host.one_shot(&mut child), interrupt);
     ready?;
-    assert_eq!(output.exit, 130);
     assert_eq!(
         fs::read_to_string(home.join("cleaned")).ok().as_deref(),
         Some("cleaned\n"),
         "the TERM cleanup must finish before the client returns to restart the daemon",
     );
-    Ok(())
+    Ok(output)
 }

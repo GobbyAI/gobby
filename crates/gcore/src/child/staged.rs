@@ -142,9 +142,9 @@ pub(super) async fn run_shared(
     };
     #[cfg(unix)]
     if deadline.is_none() {
-        let cleanup = duty.terminate_and_wait().await;
-        let capture = finish_readers(&stdout, &stderr, Duration::ZERO).await;
-        return RunOutcome::Cancelled { capture, cleanup };
+        let (status, cleanup) = duty.terminate_and_wait().await;
+        let capture = finish_readers(&stdout, &stderr, ladder.force_grace).await;
+        return exited_outcome(status, capture, cleanup);
     }
     let cleanup = duty.stop().await;
     let capture = finish_readers(&stdout, &stderr, ladder.force_grace).await;

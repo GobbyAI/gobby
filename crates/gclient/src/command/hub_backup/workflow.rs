@@ -377,13 +377,11 @@ fn command(action: &str) -> Command {
 }
 
 fn redact_target(text: &str, target: &str) -> String {
-    let mut safe = text.replace(target, "<redacted database URL>");
-    if let Ok(url) = reqwest::Url::parse(target) {
-        if let Some(password) = url.password().filter(|password| !password.is_empty()) {
-            safe = safe.replace(password, "<redacted credential>");
-        }
+    let safe = text.replace(target, "<redacted database URL>");
+    match reqwest::Url::parse(target) {
+        Ok(url) => crate::command::start::redact_database_password(safe, &url),
+        Err(_) => safe,
     }
-    safe
 }
 
 fn usage(command: &str, syntax: &str, message: &str) -> OperatorOutput {

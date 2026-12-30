@@ -87,13 +87,13 @@ impl Duty {
     }
 
     #[cfg(unix)]
-    pub(super) async fn terminate_and_wait(&mut self) -> Cleanup {
+    pub(super) async fn terminate_and_wait(&mut self) -> (Option<ExitStatus>, Cleanup) {
         let Some(tree) = self.tree.take() else {
-            return Cleanup::Unconfirmed;
+            return (None, Cleanup::Unconfirmed);
         };
         match tokio::task::spawn_blocking(move || tree.terminate_and_wait()).await {
-            Ok(Some(_)) => Cleanup::LeaderOnly,
-            _ => Cleanup::Unconfirmed,
+            Ok(Some(status)) => (Some(status), Cleanup::LeaderOnly),
+            _ => (None, Cleanup::Unconfirmed),
         }
     }
 

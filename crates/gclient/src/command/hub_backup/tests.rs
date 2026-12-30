@@ -599,10 +599,13 @@ fn a_partial_restore_is_a_failure() {
         assert!(!unconfirmed.trace.borrow().contains(&Step::OneShot));
     }
 
+    const ENCODED_URL: &str = "postgresql://fixture:p%40ss@127.0.0.1:9/fixture";
     let host = FakeHost {
         child_exit: 1,
-        child_error: format!("Error: files_home restore failed after writing some files: {URL}\n"),
-        configured_url: Some(URL),
+        child_error: format!(
+            "Error: files_home restore failed after writing some files: {ENCODED_URL} p%40ss p@ss\n"
+        ),
+        configured_url: Some(ENCODED_URL),
         cold: true,
         ..FakeHost::default()
     };
@@ -610,7 +613,8 @@ fn a_partial_restore_is_a_failure() {
     assert_ne!(output.exit, 0);
     assert!(output.stdout.is_empty());
     assert!(output.stderr.contains("files_home restore failed"));
-    assert!(!output.stderr.contains("synthetic-secret"));
+    assert!(!output.stderr.contains("p%40ss"));
+    assert!(!output.stderr.contains("p@ss"));
     let trace = host.trace.borrow();
     assert_eq!(trace.last(), Some(&Step::OneShot));
     assert!(!trace.contains(&Step::Stop));

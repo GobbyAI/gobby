@@ -218,7 +218,8 @@ impl Host for LiveHost<'_> {
             stderr: Capture::Head(OUTPUT_LIMIT),
             leader_exit: LeaderExit::Return,
         };
-        let result = if command.get_args().nth(1) == Some(OsStr::new("preflight")) {
+        let action = command.get_args().nth(1);
+        let result = if action == Some(OsStr::new("preflight")) {
             gobby_core::child::run(
                 spec,
                 Instant::now() + PREFLIGHT_LIMIT,
@@ -233,26 +234,31 @@ impl Host for LiveHost<'_> {
         };
         let bootstrap =
             bootstrap::private::read(&self.context.gobby_home.join("bootstrap.yaml")).ok();
-        match result {
-            RunOutcome::Exited { code, capture, .. } => {
-                child_output(code, capture, bootstrap.as_ref())
-            }
+        let (code, capture, cleanup) = match result {
+            RunOutcome::Exited {
+                code,
+                capture,
+                cleanup,
+            } => (code, capture, cleanup),
             RunOutcome::Signaled {
-                signal, capture, ..
-            } => child_output(signal.saturating_add(128), capture, bootstrap.as_ref()),
+                signal,
+                capture,
+                cleanup,
+            } => (signal.saturating_add(128), capture, cleanup),
             RunOutcome::Cancelled { capture, cleanup } => {
-                if cleanup == Cleanup::Unconfirmed {
-                    self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
-                }
-                let mut output = failed("Hub backup was interrupted");
-                output.exit = 130;
-                let stderr = child_stderr(&capture.stderr, bootstrap.as_ref());
-                output.stderr.push_str(&stderr);
-                output
+                return self.interrupted(capture, cleanup, bootstrap.as_ref());
             }
-            RunOutcome::TimedOut { .. } => failed("The hub-backup child timed out"),
-            _ => failed("The hub-backup child could not complete"),
+            RunOutcome::TimedOut { .. } => return failed("The hub-backup child timed out"),
+            _ => return failed("The hub-backup child could not complete"),
+        };
+        if action == Some(OsStr::new("run")) && self.interrupt.token().is_cancelled() {
+            return self.interrupted(capture, cleanup, bootstrap.as_ref());
         }
+        if cleanup == Cleanup::Unconfirmed {
+            self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
+            return failed("The hub-backup child did not confirm exit");
+        }
+        child_output(code, capture, bootstrap.as_ref())
     }
 
     async fn start(&self) -> Result<(), String> {
@@ -283,6 +289,25 @@ impl Host for LiveHost<'_> {
                     output.stderr.trim().to_owned()
                 }
             })
+    }
+}
+
+impl LiveHost<'_> {
+    fn interrupted(
+        &self,
+        capture: Captured,
+        cleanup: Cleanup,
+        bootstrap: Option<&HubDatabaseBootstrap>,
+    ) -> OperatorOutput {
+        if cleanup == Cleanup::Unconfirmed {
+            self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
+        }
+        let mut output = failed("Hub backup was interrupted");
+        output.exit = 130;
+        output
+            .stderr
+            .push_str(&child_stderr(&capture.stderr, bootstrap));
+        output
     }
 }
 
