@@ -55,6 +55,10 @@ mod v1b_tokens;
 #[path = "v1b_ui.rs"]
 mod v1b_ui;
 
+#[cfg(unix)]
+#[path = "v1b_provider_hooks.rs"]
+mod v1b_provider_hooks;
+
 #[path = "sessions_verbs.rs"]
 mod sessions_verbs;
 

@@ -77,6 +77,7 @@ pub mod posix_glob;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod provider_hook_config;
 pub mod pydantic_int;
 pub mod pyyaml;
 pub mod redaction;
