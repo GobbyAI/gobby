@@ -98,7 +98,7 @@ impl CheckoutPin {
         let root = folder
             .verify_checkout_root(registered)
             .map_err(|_| anyhow::anyhow!("prepared checkout root is unavailable"))?;
-        Ok(Self::capture_path(id, &root))
+        Ok(Self::capture_path(id, root))
     }
 
     pub(super) fn capture_path(id: CheckoutId, root: &Path) -> Self {
