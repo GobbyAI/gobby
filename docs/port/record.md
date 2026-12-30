@@ -9499,6 +9499,9 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Run recovery test releases survive hub latency (#26898, landing 1471).** Candidate `a34b7182250df8ffc9274d4eca4e0cdf56bb5355` landed at `1556cc58f0451ee18ed0fc8b6e08f7272b0b36c3`. GREEN 5401 r2 repairs the recovery witnesses so hub latency does not lose the test release.
 - **Linux sandbox reaper skips a redundant mode conversion (#27108, landing 1528).** Candidate `35ae92aa285907d7575512721cf1119d6a360d27` landed at `5409d044117d3323b68da0b34518c992dc4fc697`. RED 5523 and GREEN 5524 cover the Linux-only compile fix. Main-tip check b347 passed.
 - **Dormant expiry of sessions for terminal runs (#27249).** Candidate `591917d6e29ab7ba764ca491dfd2790a0206490a` landed at `8db5ef7ebc20746daf55a85d27aa071a5a287c15`. Orders 5737 and 5738 cover the native sweep. The close receipt verified the three candidate paths at the integration merge.
+- **Agents route family (#27256).** The agents family is registered (`53003450ccea4dc7a981ec62dbe12ecb77d185f9`). Registration changes no route: the family stays on Proxy. Two conditions apply before it goes to Native:
+  1. Native also opens every step, wake and delivery owner that names this family. The switch therefore waits for the full native spawn conditions and the coordinator's call.
+  2. The family needs a `browser_scope` that names GET /api/agents/runs and GET /api/agents/running. Without one, a confined browser is refused on both, where Python serves it. Python (src/gobby/servers/middleware/auth.py:131-172) checks only the request's project and session selectors and its body, and does not filter /running by project. The native reads return a confined caller only its own project's runs, under the rule at SEAM-CALLERS (#24910).
 <!-- gport:end found:AG-2 -->
 
 ### CP-WAVE2-REVIEW
