@@ -559,6 +559,9 @@ mod oneshot_start_proof;
 #[path = "oneshot_status_read.rs"]
 mod oneshot_status_read;
 
+#[path = "oneshot_token_ledger.rs"]
+mod oneshot_token_ledger;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 
