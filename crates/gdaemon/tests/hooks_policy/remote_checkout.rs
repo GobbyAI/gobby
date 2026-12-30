@@ -1,0 +1,288 @@
+//! Checkout reads through the composed hook door, with an in-process node effects fixture.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow};
+use gobby_agents::effects::{
+    CheckoutQuery, CheckoutRead, CheckoutReadReply, CheckoutStatus, CheckoutStatusRequest,
+    DeliveryStage, EffectFailure, EntryKind, FileEntry, GitResult, LocalRemoveOutcome,
+    LocalWorkspaceRemove, MachineEffects, MergeOutcome, RemoveOutcome, WorkspaceMerge,
+    WorkspaceRemove,
+};
+use gobby_core::family::Extensions;
+use gobby_core::hook_ledger::EpochScope;
+use gobby_core::route_family::BoxFut;
+use gobby_daemon::front_door::hook_runtime::hook_extensions::{
+    HookExtensionInputs, hook_extensions_with_watchdog,
+};
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use serde_json::json;
+use uuid::Uuid;
+
+use super::{
+    AdapterExecutionPort, AdapterOutcome, ConfigEpoch, ContextParts, FamilyContext, FramePublisher,
+    Frames, NativeToolsSlot, config_channel, lane_handles, seams_with_config, tool,
+};
+use crate::hook_execution::{
+    Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, SESSION, uuid,
+};
+
+const ROOT: &str = "/srv/node-app";
+
+#[derive(Default)]
+struct Node {
+    requests: Mutex<Vec<(Uuid, CheckoutRead)>>,
+    refuse: Option<&'static str>,
+}
+
+impl MachineEffects for Node {
+    fn workspace_merge(
+        &self,
+        _: Uuid,
+        _: WorkspaceMerge,
+    ) -> BoxFut<'_, Result<MergeOutcome, EffectFailure>> {
+        panic!("a hook read requested a workspace merge")
+    }
+
+    fn workspace_remove(
+        &self,
+        _: Uuid,
+        _: WorkspaceRemove,
+    ) -> BoxFut<'_, Result<RemoveOutcome, EffectFailure>> {
+        panic!("a hook read requested a workspace removal")
+    }
+
+    fn checkout_status(
+        &self,
+        _: Uuid,
+        _: CheckoutStatusRequest,
+    ) -> BoxFut<'_, Result<CheckoutStatus, EffectFailure>> {
+        panic!("a hook read requested checkout.status")
+    }
+
+    fn checkout_read(
+        &self,
+        machine: Uuid,
+        request: CheckoutRead,
+    ) -> BoxFut<'_, Result<CheckoutReadReply, EffectFailure>> {
+        Box::pin(async move {
+            self.requests
+                .lock()
+                .unwrap()
+                .push((machine, request.clone()));
+            if let Some(code) = self.refuse {
+                return Err(EffectFailure {
+                    code: code.to_owned(),
+                    stage: Some(DeliveryStage::None),
+                });
+            }
+            let (files, git) = match request.query {
+                CheckoutQuery::Files { paths, .. } => {
+                    (Some(paths.into_iter().map(file_fact).collect()), None)
+                }
+                CheckoutQuery::Git { .. } => (
+                    None,
+                    Some(GitResult {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        truncated: false,
+                    }),
+                ),
+            };
+            Ok(CheckoutReadReply {
+                root: ROOT.to_owned(),
+                project_id: NODE_PROJECT.to_owned(),
+                home: "/srv/node-home".to_owned(),
+                temp_dir: "/srv/node-temp".to_owned(),
+                files,
+                git,
+            })
+        })
+    }
+
+    fn local_workspace_remove(&self, _: LocalWorkspaceRemove) -> BoxFut<'_, LocalRemoveOutcome> {
+        panic!("a hook read requested a local workspace removal")
+    }
+}
+
+fn file_fact(path: String) -> FileEntry {
+    let resolved = if path.starts_with('/') {
+        path.clone()
+    } else {
+        format!("{ROOT}/{}", path.trim_start_matches("./"))
+    };
+    FileEntry {
+        path,
+        resolved,
+        kind: EntryKind::File,
+        checkout_root: Some(ROOT.to_owned()),
+        git_common_dir: Some(format!("{ROOT}/.git")),
+        project_root: Some(ROOT.to_owned()),
+        project_id: Some(NODE_PROJECT.to_owned()),
+        data: None,
+        truncated: false,
+    }
+}
+
+fn deliver(hub: &Hub, node: Arc<Node>, delivery: Delivery) -> Result<AdapterOutcome> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(deliver_async(hub, node, delivery))
+}
+
+async fn deliver_async(hub: &Hub, node: Arc<Node>, delivery: Delivery) -> Result<AdapterOutcome> {
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let mut extensions = Extensions::new();
+    extensions.insert(node as Arc<dyn MachineEffects>);
+    extensions.insert(lane_handles(
+        &hub.pool,
+        &hub.transcripts,
+        &hub.home,
+        uuid(HUB)?,
+    ));
+    let door = hook_extensions_with_watchdog(
+        HookExtensionInputs {
+            pool: Arc::clone(&hub.pool),
+            hub: uuid(HUB)?,
+            home: hub.home.clone(),
+            user_home: Some(hub.home.clone()),
+            environment: Vec::new(),
+            observer: seams_with_config(hub, config.clone()).observer_host,
+            tools: NativeToolsSlot::default(),
+            coordinator: Arc::new(SessionCoordinator::default()),
+        },
+        &mut extensions,
+        None,
+    )
+    .await;
+    let context = FamilyContext::new(ContextParts {
+        publisher: Arc::new(Frames::default()) as Arc<dyn FramePublisher>,
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&hub.pool)),
+        config,
+        home: hub.home.clone(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    door.bind(&context);
+    let port = context
+        .extension::<AdapterExecutionPort>()
+        .context("composed hook door")?;
+    port.0
+        .execute(delivery.admitted())
+        .await
+        .map_err(|error| anyhow!("hook delivery: {error:?}"))
+}
+
+fn remote_shell(command: &str) -> Result<Delivery> {
+    Ok(Delivery::claude(
+        "pre-tool-use",
+        EpochScope::Remote(uuid(NODE)?),
+        json!({
+            "cwd": ROOT,
+            "machine_id": NODE,
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+        }),
+    )
+    .header(SESSION))
+}
+
+#[test]
+fn remote_shell_path_facts_reach_the_admitted_checkout() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let node = Arc::new(Node::default());
+    let delivery = remote_shell("bash ./deploy.sh")?;
+    let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+    let requests = node.requests.lock().unwrap();
+    let machine = uuid(NODE)?;
+    assert!(
+        requests.iter().any(|(_, read)| matches!(&read.query,
+            CheckoutQuery::Files { paths, read_limit: None }
+            if paths.iter().any(|path| path.ends_with("deploy.sh"))
+        )),
+        "shell path facts were never requested: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|(owner, read)| *owner == machine && read.cwd == ROOT)
+    );
+    assert!(
+        outcome.evaluated,
+        "path facts must let the composed pass evaluate"
+    );
+    Ok(())
+}
+
+#[test]
+fn remote_git_probe_keeps_its_deadline_and_reaches_the_rule_pass() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let node = Arc::new(Node::default());
+    let delivery = remote_shell("git checkout fixture-branch")?;
+    let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+    let requests = node.requests.lock().unwrap();
+    let machine = uuid(NODE)?;
+    assert!(
+        requests.iter().any(|(owner, read)| {
+            *owner == machine
+                && read.cwd == ROOT
+                && matches!(&read.query, CheckoutQuery::Git { args, stdin: None, timeout_ms: 1_000 }
+                if args.iter().any(|arg| arg == "fixture-branch^{commit}"))
+        }),
+        "the revision probe did not reach the node with its deadline: {requests:?}"
+    );
+    assert!(
+        outcome.evaluated,
+        "the Git result must reach the composed pass"
+    );
+    Ok(())
+}
+
+#[test]
+fn one_refused_read_blocks_the_hook_without_another_node_attempt() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let node = Arc::new(Node {
+        refuse: Some("node_offline"),
+        ..Node::default()
+    });
+    let delivery = remote_shell("bash ./first.sh && bash ./second.sh")?;
+    let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+    let requests = node.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "expected one refused node read: {requests:?}"
+    );
+    assert_eq!(requests[0].0, uuid(NODE)?);
+    assert!(!outcome.evaluated);
+    assert_eq!(
+        outcome.response["hookSpecificOutput"]["permissionDecision"],
+        json!("deny")
+    );
+    Ok(())
+}
+
+#[test]
+fn local_hook_does_not_request_a_node_read() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let node = Arc::new(Node::default());
+    let delivery =
+        Delivery::claude("pre-tool-use", EpochScope::Local, tool("Glob", &hub)).header(SESSION);
+    let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+    assert!(outcome.evaluated);
+    assert!(node.requests.lock().unwrap().is_empty());
+    Ok(())
+}

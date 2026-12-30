@@ -30,6 +30,8 @@ mod observer_host;
 mod proxy_block_audit;
 #[path = "hooks_policy/queued_calls.rs"]
 mod queued_calls;
+#[path = "hooks_policy/remote_checkout.rs"]
+mod remote_checkout;
 #[path = "hooks_policy/run_successor.rs"]
 mod run_successor;
 #[path = "hooks_policy/runtime_state.rs"]
