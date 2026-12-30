@@ -12,8 +12,8 @@ use gobby_terminals::repository::{State, get_for_update};
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, NoTerminal, RunTerminal, RunTermination, StopFailure, TerminalIncarnation,
-    end_admitted_run, stop_recorded,
+    EndBinding, EndedRun, NoTerminal, RunTerminal, RunTermination, StopFailure,
+    TerminalIncarnation, end_bound_run, stop_recorded,
 };
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
@@ -124,10 +124,11 @@ fn pending_action(text: &str) -> Option<TerminalAction> {
 }
 
 /// Ends one candidate, then hands its completion off once if this call ended it. `None` when
-/// the run is no longer the candidate that was selected, which leaves its intent in place.
-/// `terminal` must be the candidate's terminal. Every host call is bound to the terminal
-/// attempt read under admission's lock, and a run with no terminal makes none; a host
-/// holding another attempt ends nothing and also returns `None`.
+/// the run is no longer the candidate that was selected, which leaves its intent in place, or
+/// when [`withdraw_replaced_intent`] cleared the intent.
+/// `terminal` must be the candidate's terminal. Every host call and the ending are bound to the
+/// terminal attempt read under admission's lock, and a run with no terminal makes no call; a
+/// host or a terminal row holding another attempt ends nothing and also returns `None`.
 pub async fn retry_termination(
     pool: &Pool,
     terminal: &dyn RunTerminal,
@@ -226,9 +227,19 @@ pub async fn retry_termination(
         }
         stopped => stopped?,
     };
-    let (ended, _) =
-        end_admitted_run(pool, sessions, &request, &stopped, None, Some(&admitted)).await?;
-    // Another instance holds the run, and the next pass may select it again.
+    let (ended, _) = end_bound_run(
+        pool,
+        sessions,
+        &request,
+        &stopped,
+        None,
+        Some(&admitted),
+        incarnation
+            .as_ref()
+            .map_or(EndBinding::Run, EndBinding::Terminal),
+    )
+    .await?;
+    // Another instance holds the run or its terminal, and the next pass may select it again.
     if !ended.ended_here && matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Ok(None);
     }
