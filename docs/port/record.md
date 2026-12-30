@@ -12021,6 +12021,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 
 - Failed opens retain the Python SDK's status and body. Native MCP issues a session ID only after it accepts initialization and creates an owned entry. A failed open omits the provisional session header the SDK can issue.
 - An unbound operator or browser call that carries `X-Gobby-Session-Id` or `X-Gobby-Project-Id` goes to Python, which takes the call's project from those headers. Without either header Rust answers the call.
+- An API-key call with neither a session nor a project takes the project of the task its UUID names, as Python does: the five annotation writes, `delete_task`, `link_commit`, `auto_link_commits` and `update_observed_files`. `update_observed_files` also serves such a call in a named project, and takes the daemon's machine as the caller's. **Named difference:** a UUID that names no task is refused for the missing project; Python answers that the task does not exist.
 - Memory activation requires #26026 and #27504 to close. On the named integrated tip with #27503 and #26966, verify untracked operator Memory over an initialized native transport makes zero native before-tool, Python policy and Python tool calls, and verify the bound control runs its expected hook.
 
 ### #27521 Native external MCP servers in serve (dormant)

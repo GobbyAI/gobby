@@ -105,29 +105,40 @@ async fn update(
             Ok(id) => id,
             Err(error) => return Ok(json!({"error": format!("Invalid task_id: {error}")})),
         };
-        // The context's machine is the dispatching daemon's own, so it says nothing about the
-        // session. Python judges the session's machine after the task reference.
-        let machine = client
-            .query_opt(
-                "SELECT machine_id::text FROM sessions WHERE id = $1::text::uuid",
-                &[session_id],
-            )
-            .await
-            .map_err(raised)?
-            .map(|row| row.try_get::<_, Option<String>>(0))
-            .transpose()
-            .map_err(raised)?
-            .flatten()
-            .ok_or_else(|| {
-                raised(format!(
-                    "session {session_id} has no machine_id for project checkout"
-                ))
-            })?;
+        // The context's machine is the dispatching daemon's own, so it says nothing about a
+        // session; a call without one has only that machine. Python judges the session's
+        // machine after the task reference.
+        let machine = match session_id {
+            Some(session_id) => client
+                .query_opt(
+                    "SELECT machine_id::text FROM sessions WHERE id = $1::text::uuid",
+                    &[session_id],
+                )
+                .await
+                .map_err(raised)?
+                .map(|row| row.try_get::<_, Option<String>>(0))
+                .transpose()
+                .map_err(raised)?
+                .flatten()
+                .ok_or_else(|| {
+                    raised(format!(
+                        "session {session_id} has no machine_id for project checkout"
+                    ))
+                })?,
+            None => context
+                .machine_id
+                .clone()
+                .ok_or_else(|| raised(UNVERIFIED))?,
+        };
         (task_id, machine)
     };
     if caller_machine != *current_machine {
+        let caller = session_id.map_or_else(
+            || "the call".to_owned(),
+            |session_id| format!("session {session_id}"),
+        );
         return Err(raised(format!(
-            "session {session_id} belongs to machine {caller_machine}, not current machine {current_machine}"
+            "{caller} belongs to machine {caller_machine}, not current machine {current_machine}"
         )));
     }
     let checkout = ProjectCheckoutScope {
