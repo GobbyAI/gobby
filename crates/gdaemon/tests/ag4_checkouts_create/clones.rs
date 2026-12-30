@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::world::{
     BASE, CALLER_TIP, Effect, Fixture, OWNER, PARENT, PROJECT, PROJECT_HOME, Setup,
 };
-use super::world::{api_key, git, recorded_git};
+use super::world::{Call, MarkerChange, api_key, git, recorded_git};
 
 const SERVER: &str = "gobby-clones";
 const TOOL: &str = "create_clone";
@@ -128,8 +128,13 @@ async fn recorded_clone_create_replays_schema_rows_and_git() -> Result<()> {
         let expected_git = fixture.materialize(&recorded_git(&case["git"]["after"]), None)?;
         if id.is_some() && matches!(variant, "default" | "explicit") {
             let checkout = clone_path(&fixture, "created");
-            let metadata: Value =
-                serde_json::from_slice(&std::fs::read(checkout.join(".gobby/project.json"))?)?;
+            let bytes = std::fs::read(checkout.join(".gobby/project.json"))?;
+            assert_eq!(
+                bytes,
+                std::fs::read(fixture.repo.join(".gobby/project.json"))?,
+                "{variant}: exact source metadata bytes"
+            );
+            let metadata: Value = serde_json::from_slice(&bytes)?;
             let key = format!("gobby/clones/{PROJECT_HOME}/created");
             let recorded = &case["git"]["after"][key.as_str()]["project_metadata"];
             assert_eq!(metadata, fixture.materialize(recorded, None)?, "{variant}");
@@ -240,6 +245,22 @@ async fn clone_create_reuses_a_branch_name_only_inside_the_clone() -> Result<()>
         BASE
     );
     assert_eq!(fixture.branch_tip("caller")?.as_deref(), Some(CALLER_TIP));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clone_create_releases_source_guard_before_destination_effect() -> Result<()> {
+    let fixture = Fixture::open_default().await?;
+    fixture.change_at_marker(MarkerChange::RequireSourceUnlocked);
+
+    let reply = create(&fixture, &json!({"branch_name": "released"})).await;
+    assert!(reply["result"]["clone"]["id"].is_string(), "{reply}");
+    let destination = clone_path(&fixture, "released");
+    assert!(destination.is_dir());
+    assert!(fixture.calls().iter().any(|call| matches!(
+        call,
+        Call::Marker { checkout, .. } if checkout == &destination
+    )));
     Ok(())
 }
 

@@ -22,6 +22,26 @@ fn source_metadata(fixture: &Fixture) -> PathBuf {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_create_refuses_pending_project_recovery() -> Result<()> {
+    let fixture = open().await?;
+    let journal = fixture.repo.join(".gobby/.project-update-recovery");
+    std::fs::create_dir(&journal)?;
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700))?;
+    let pending = journal.join("pending.json");
+    std::fs::write(&pending, b"{}")?;
+    let candidate = json!({"id": PROJECT, "name": "pending candidate"}).to_string();
+    std::fs::write(source_metadata(&fixture), &candidate)?;
+
+    assert_marker_refused(&fixture, None, "pending project recovery").await?;
+    assert_eq!(
+        std::fs::read_to_string(source_metadata(&fixture))?,
+        candidate
+    );
+    assert_eq!(std::fs::read(pending)?, b"{}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_create_records_the_new_branch_base_without_exposing_it_in_mcp() -> Result<()> {
     let fixture = open().await?;
     anyhow::ensure!(

@@ -148,6 +148,7 @@ pub(super) struct PinPause {
 pub(super) enum MarkerChange {
     Rotate(tokio_postgres::Client),
     Replace(Arc<Pool>),
+    RequireSourceUnlocked,
 }
 
 impl CreateEffects for Recorder {
@@ -169,6 +170,7 @@ impl CreateEffects for Recorder {
             });
         let result = self.marker.apply(checkout);
         let change = self.at_marker.lock().unwrap().take();
+        let source = source_root.to_path_buf();
         Box::pin(async move {
             match change {
                 Some(MarkerChange::Rotate(owner)) => crate::ag4_checkouts_fence::rotate(&owner)
@@ -184,6 +186,17 @@ impl CreateEffects for Recorder {
                         .await
                         .unwrap();
                     assert_eq!(changed, 1);
+                }
+                Some(MarkerChange::RequireSourceUnlocked) => {
+                    tokio::task::spawn_blocking(move || {
+                        use gobby_core::project_metadata;
+
+                        project_metadata::lock(&source, std::time::Duration::ZERO)
+                            .map(drop)
+                            .map_err(|error| format!("source metadata lock: {error}"))
+                    })
+                    .await
+                    .expect("source metadata lock probe")?;
                 }
                 None => {}
             }
