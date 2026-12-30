@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{bin, now};
+use super::bin;
 
 #[derive(Deserialize)]
 struct Golden {
