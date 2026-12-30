@@ -705,3 +705,43 @@ fn a_retry_ends_only_the_attempt_the_intent_was_stored_for() {
         }
     }
 }
+
+/// The retry stops the attempt it admitted. An attempt that takes its place before the ending
+/// is stored is not ended, and the next pass withdraws the intent.
+#[test]
+fn a_retry_does_not_end_an_attempt_that_appears_during_its_stop() {
+    let respawned = format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+        terminal_for(RUN)
+    );
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    let stuck = Arc::new(FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    });
+    let binding = Binding::new(&fixture, [on(&stuck)]);
+    let cut_short = runtime().block_on(binding.fail(RUN));
+    drop(binding);
+    let replaced = FakeTerminal::live().meanwhile(&fixture, "stop", respawned);
+    let successor = FakeTerminal::live();
+    let passes = [&replaced, &successor].map(|terminal| {
+        let selected = candidates(&fixture, 10);
+        let (outcome, deliveries) = retry(&fixture, terminal, &selected[0], [0, 0], false);
+        (outcome, deliveries, stored_run(&fixture, RUN))
+    });
+    let state = fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"].take();
+    fixture.teardown();
+    assert_eq!(cut_short, UNAVAILABLE);
+    assert_eq!(replaced.effects().last(), Some(&"stop"));
+    assert!(successor.calls().is_empty(), "{:?}", successor.calls());
+    assert_eq!(state, json!("live"));
+    let intents = passes.map(|(outcome, deliveries, mut run)| {
+        assert_done(&outcome, &None);
+        assert!(deliveries.is_empty(), "{deliveries:?}");
+        assert_eq!(run["status"], json!("running"));
+        run["pending_terminal_action"].take()
+    });
+    assert_eq!(intents, [json!("fail"), Value::Null]);
+}
