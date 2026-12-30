@@ -250,7 +250,7 @@ async fn one_deadline_spans_send_and_body() {
     )
     .expect("rest client");
     let started = Instant::now();
-    let mut call = tokio::spawn(async move { client.projects().await });
+    let mut call = tokio::spawn(async move { client.projects(None).await });
 
     request_read.notified().await;
     tokio::time::pause();
