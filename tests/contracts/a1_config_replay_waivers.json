@@ -40,25 +40,5 @@
       "path": ["content"],
       "retryable": false
     }
-  },
-  "a1_config_patch_secret_ok": {
-    "decision": "#26236 bf88527d46",
-    "status": 403,
-    "error": {
-      "code": "secret_key_requires_secrets_route",
-      "message": "Secret-classified keys require a secret-specific route",
-      "path": [],
-      "retryable": false
-    }
-  },
-  "a1_config_patch_secret_reference_422": {
-    "decision": "#26236 bf88527d46",
-    "status": 403,
-    "error": {
-      "code": "secret_key_requires_secrets_route",
-      "message": "Secret-classified keys require a secret-specific route",
-      "path": [],
-      "retryable": false
-    }
   }
 }
