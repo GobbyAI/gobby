@@ -95,7 +95,14 @@ fn with_archive_door(
         .build()?;
     runtime.block_on(async {
         record_call(&fixture.pool, NODE_A, SESSION_A, "ext-node-door-a", CALL).await?;
-        record_call(&fixture.pool, NODE_A, SESSION_A, "ext-node-door-a", OTHER_CALL).await?;
+        record_call(
+            &fixture.pool,
+            NODE_A,
+            SESSION_A,
+            "ext-node-door-a",
+            OTHER_CALL,
+        )
+        .await?;
         record_call(&fixture.pool, NODE_B, SESSION_B, "ext-node-door-b", CALL).await
     })?;
     let home = Home::new(Some(HUB));
@@ -143,7 +150,13 @@ async fn record_call(
     Ok(())
 }
 
-fn send(runtime: &Runtime, door: &FrontDoor, machine: &str, session: &str, external: &str) -> Value {
+fn send(
+    runtime: &Runtime,
+    door: &FrontDoor,
+    machine: &str,
+    session: &str,
+    external: &str,
+) -> Value {
     let body = json!({
         "v": 1,
         "envelope_id": ENVELOPE,
