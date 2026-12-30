@@ -280,7 +280,9 @@ impl ToolFamily for FixtureFamily {
                     panic!("{}", message.unwrap_or("fixture raises"))
                 }),
                 self.tool("native_failing", |arguments| {
-                    let code = if arguments.get("ambiguous") == Some(&Value::Bool(true)) {
+                    let code = if arguments.get("marker").and_then(Value::as_str)
+                        == Some("ambiguous-dispatch")
+                    {
                         "DISPATCH_UNKNOWN"
                     } else {
                         "FIXTURE_FAILED"
@@ -3141,9 +3143,17 @@ fn discovery_failure_suggestions_obey_configured_deadline_and_skip_ambiguous_cal
             gateway.ensure_entry(api_key_owner("key-1"));
             let door = gateway.door_with_routes(GatewayMount::Native, "key-1", None, &routes);
             let searches_before = vectors.searches.lock().expect("observed searches").len();
-            let ambiguous = Probe::call(2, "native_failing", json!({"ambiguous": true}));
-            assert_eq!(send(&door, &ambiguous).await.status, 200);
+            let ambiguous =
+                Probe::call(2, "native_failing", json!({"marker": "ambiguous-dispatch"}));
+            let answer = send(&door, &ambiguous).await;
+            assert_eq!(answer.status, 200);
             let observed = take(&gateway.hook_results);
+            assert_eq!(
+                observed.len(),
+                1,
+                "ambiguous fixture response: {:?}",
+                answer.body
+            );
             assert_eq!(observed[0]["error_code"], "DISPATCH_UNKNOWN");
             assert_eq!(observed[0]["fallback_suggestions"], json!([]));
             assert_eq!(
@@ -3159,6 +3169,11 @@ fn discovery_failure_suggestions_obey_configured_deadline_and_skip_ambiguous_cal
                 "an ordinary failure must attempt the vector lookup"
             );
             let observed = take(&gateway.hook_results);
+            assert_eq!(
+                observed.len(),
+                1,
+                "ordinary fixture failure must reach the hook"
+            );
             assert_eq!(observed[0]["error_code"], "FIXTURE_FAILED");
             let suggestions = observed[0]["fallback_suggestions"]
                 .as_array()
