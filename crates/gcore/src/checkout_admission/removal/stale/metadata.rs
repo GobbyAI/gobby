@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -21,6 +22,15 @@ pub(super) struct Registration {
     identity: (u64, u64),
     parent: (u64, u64),
     quarantine: Uuid,
+    #[serde(default)]
+    birth_times: Option<BirthTimes>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct BirthTimes {
+    registration: SystemTime,
+    parent: SystemTime,
+    common: SystemTime,
 }
 
 impl Registration {
@@ -66,8 +76,10 @@ impl Common {
         let mut selected = None;
         for entry in sys::list_directory(&parent)? {
             let name = sys::c_name(entry.as_bytes())?;
-            let admin = directory(parent.as_raw_fd(), &name)?;
-            if !backlink_matches(&admin, path)? {
+            let Ok(admin) = directory(parent.as_raw_fd(), &name) else {
+                continue;
+            };
+            if !backlink_matches(&admin, path).unwrap_or(false) {
                 continue;
             }
             if selected.is_some() || !unlocked_branch(&admin, branch)? {
@@ -78,6 +90,11 @@ impl Common {
                 identity: identity(&admin)?,
                 parent: identity(&parent)?,
                 quarantine: Uuid::new_v4(),
+                birth_times: Some(BirthTimes {
+                    registration: birth_time(&File::from(admin))?,
+                    parent: birth_time(&File::from(parent.try_clone()?))?,
+                    common: birth_time(&self.directory)?,
+                }),
             });
         }
         selected.ok_or(RegistrationMismatch)
@@ -91,6 +108,10 @@ impl Common {
         listed: bool,
         before_write: impl FnOnce() -> bool,
     ) -> Result<(), StaleWorktreeError> {
+        let birth_times = record.birth_times.ok_or(Changed)?;
+        if birth_time(&self.directory)? != birth_times.common {
+            return Err(Changed);
+        }
         let common = self.directory.as_raw_fd();
         let quarantine_name = record.quarantine_name();
         let quarantine_name = sys::c_name(quarantine_name.as_bytes())?;
@@ -100,7 +121,7 @@ impl Common {
         }
         let parent = directory(common, c"worktrees")?;
         let parent_fd = parent.as_raw_fd();
-        if identity(&parent)? != record.parent {
+        if !same_generation(&parent, record.parent, birth_times.parent)? {
             return Err(Changed);
         }
         let entry = entry_name(&record.entry)?;
@@ -128,6 +149,9 @@ impl Common {
         if held_directory::acl_allows_access(quarantine.as_fd())? {
             return Err(Changed);
         }
+        // Publish the private directory before moving anything into it. Recovery
+        // must distinguish a missing registration from a captured one.
+        self.directory.sync_all()?;
         let custody = quarantine.as_raw_fd();
         let candidate = entry_exists(custody, c"candidate")?;
         let verified = optional_directory(custody, c"verified")?;
@@ -144,20 +168,24 @@ impl Common {
                 sys::rename_no_replace(parent_fd, &entry, custody, c"candidate")?;
                 verify_capture(record, path, branch, &parent, &quarantine, &entry)?;
             }
-            (false, Some(verified)) if identity(&verified)? == record.identity && !listed => {}
+            (false, Some(_)) if !listed => {}
             (false, None) => {}
             _ => return Err(RegistrationParked(record.quarantine)),
         }
         if let Some(verified) = optional_directory(custody, c"verified")? {
-            if !missing(path) || identity(&verified)? != record.identity {
+            if !missing(path)
+                || !same_generation(&verified, record.identity, birth_times.registration)?
+            {
                 return Err(RegistrationParked(record.quarantine));
             }
-            sys::sync_directory(&quarantine)
+            sys::sync_directory(&parent)
+                .and_then(|()| sys::sync_directory(&quarantine))
                 .and_then(|()| empty_private_tree(&verified, record.identity.0))
                 .and_then(|()| unlink_directory(custody, c"verified", &verified))
                 .map_err(|_| RegistrationParked(record.quarantine))?;
         }
         unlink_directory(common, &quarantine_name, &quarantine)?;
+        self.directory.sync_all()?;
         Ok(())
     }
 }
@@ -206,6 +234,20 @@ fn optional_directory(parent: libc::c_int, name: &CStr) -> io::Result<Option<Own
 fn identity(directory: &impl AsFd) -> io::Result<(u64, u64)> {
     let id = sys::identity(&sys::fstat(directory.as_fd())?);
     Ok((id.dev, id.ino))
+}
+
+fn birth_time(file: &File) -> io::Result<SystemTime> {
+    let created = file.metadata()?.created()?;
+    if created <= SystemTime::UNIX_EPOCH {
+        return Err(io::Error::other(
+            "the administration directory has no usable birth time",
+        ));
+    }
+    Ok(created)
+}
+
+fn same_generation(directory: &OwnedFd, id: (u64, u64), created: SystemTime) -> io::Result<bool> {
+    Ok(identity(directory)? == id && birth_time(&File::from(directory.try_clone()?))? == created)
 }
 
 fn entry_exists(parent: libc::c_int, name: &CStr) -> io::Result<bool> {
@@ -303,7 +345,12 @@ fn matches_record(
     path: &Path,
     branch: &str,
 ) -> io::Result<bool> {
-    Ok(identity(admin)? == record.identity
-        && backlink_matches(admin, path)?
-        && unlocked_branch(admin, branch)?)
+    let Some(birth_times) = record.birth_times else {
+        return Ok(false);
+    };
+    Ok(
+        same_generation(admin, record.identity, birth_times.registration)?
+            && backlink_matches(admin, path)?
+            && unlocked_branch(admin, branch)?,
+    )
 }

@@ -75,7 +75,6 @@ pub fn prepare_missing_worktree(
     source: &Path,
     branch: &str,
     policy: BranchDeletion<'_>,
-    _force_remove: bool,
 ) -> Result<Option<PreparedMissingWorktree>, StaleWorktreeError> {
     use StaleWorktreeError::{Changed, RegistrationMismatch, Unmerged};
 
@@ -137,6 +136,8 @@ pub fn prepare_missing_worktree(
 
 impl StaleRemovalIntent {
     /// Resume a persisted removal using its original witness and exact registration.
+    /// If Git removes or replaces the administration parent before replay, the
+    /// retry refuses and leaves any private quarantine in place.
     pub fn finish(
         &self,
         witness: &Witness,
@@ -180,7 +181,7 @@ impl StaleRemovalIntent {
             }
         }
         let Some(metadata) = &self.metadata else {
-            return if selected.is_none() {
+            return if self.expected_registration.is_none() && selected.is_none() {
                 Ok(())
             } else {
                 Err(Changed)

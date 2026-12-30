@@ -103,7 +103,7 @@ impl Fixture {
         &self,
         policy: BranchDeletion<'_>,
     ) -> Result<Option<PreparedMissingWorktree>, StaleWorktreeError> {
-        prepare_missing_worktree(&self.selected, &self.source, "topic", policy, false)
+        prepare_missing_worktree(&self.selected, &self.source, "topic", policy)
     }
 
     fn diverge(&self) -> Result<()> {
@@ -192,6 +192,8 @@ fn persisted_keep_intent_clears_only_the_stale_registration() -> Result<()> {
         &["commit", "--allow-empty", "-m", "unmerged"],
     )?;
     fs::remove_dir_all(&case.selected)?;
+    let stray = case.source.join(".git/worktrees/.DS_Store");
+    fs::write(&stray, b"unrelated")?;
     let plan = case
         .plan(BranchDeletion::Keep)
         .map_err(|error| anyhow::anyhow!("{error:?}"))?
@@ -209,6 +211,7 @@ fn persisted_keep_intent_clears_only_the_stale_registration() -> Result<()> {
         case.assert_branch(true)?;
         case.assert_registration(&case.unrelated, true)?;
     }
+    assert_eq!(fs::read(stray)?, b"unrelated");
     Ok(())
 }
 
@@ -340,12 +343,28 @@ fn restarts_resume_captured_and_partially_removed_metadata() -> Result<()> {
         fs::DirBuilder::new().mode(0o700).create(&quarantine)?;
         let captured = quarantine.join(stage);
         fs::rename(common.join("worktrees/selected"), &captured)?;
+        let serialized = serde_json::to_value(&plan.intent)?;
         if stage == "verified" {
             fs::remove_file(captured.join("HEAD"))?;
+            let mut legacy = serialized.clone();
+            legacy["metadata"]["birth_times"] = serde_json::Value::Null;
+            let legacy: StaleRemovalIntent = serde_json::from_value(legacy)?;
+            assert_eq!(
+                legacy.finish(&plan.witness, &case.selected, &case.source, || true),
+                Err(StaleWorktreeError::Changed)
+            );
+            let mut reused = serialized.clone();
+            let other_birth = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+            reused["metadata"]["birth_times"]["registration"] = serde_json::to_value(other_birth)?;
+            let reused: StaleRemovalIntent = serde_json::from_value(reused)?;
+            assert!(matches!(
+                reused.finish(&plan.witness, &case.selected, &case.source, || true),
+                Err(StaleWorktreeError::RegistrationParked(_))
+            ));
+            assert!(captured.join("gitdir").is_file());
         }
 
-        let intent: StaleRemovalIntent =
-            serde_json::from_str(&serde_json::to_string(&plan.intent)?)?;
+        let intent: StaleRemovalIntent = serde_json::from_value(serialized)?;
         assert_eq!(
             intent.finish(&plan.witness, &case.selected, &case.source, || true),
             Ok(())

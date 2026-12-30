@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     async fn persist(&self, policy: BranchDeletion<'_>) -> Result<WorkspaceRecord> {
-        let plan = prepare_missing_worktree(&self.selected, &self.source, "topic", policy, false)
+        let plan = prepare_missing_worktree(&self.selected, &self.source, "topic", policy)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?
             .context("pending removal proof")?;
         let record = WorkspaceRecord {
