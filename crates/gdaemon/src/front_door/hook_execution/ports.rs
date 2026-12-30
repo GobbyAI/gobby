@@ -149,12 +149,20 @@ mod tests {
                 let path = home
                     .join(folder)
                     .join("projects/workspace/session/tool-results/result.txt");
-                let root = roots.0.as_deref().expect("Claude projects root");
-                assert_eq!(read_saved_result(root, &path, 1024)?, folder);
+                assert!(
+                    roots.0.iter().any(|root| {
+                        read_saved_result(root, &path, 1024).is_ok_and(|text| text == folder)
+                    }),
+                    "saved result under {folder} was not read"
+                );
             }
             let outside = home.join("outside/projects/workspace/session/tool-results/result.txt");
-            let root = roots.0.as_deref().expect("Claude projects root");
-            assert!(read_saved_result(root, &outside, 1024).is_err());
+            assert!(
+                roots
+                    .0
+                    .iter()
+                    .all(|root| read_saved_result(root, &outside, 1024).is_err())
+            );
             return Ok(());
         }
 

@@ -167,24 +167,34 @@ async fn parts_that_wait_always_come_with_text() -> Result<()> {
 }
 
 #[tokio::test]
-async fn an_unreadable_queue_is_an_error() -> Result<()> {
+async fn malformed_context_is_skipped_but_a_queue_read_failure_is_an_error() -> Result<()> {
     let hub = Hub::open().await?;
     hub.paged(&[], &["part"]).await?;
-    for queue in [
-        json!("text"),
-        json!({"part": "body"}),
-        json!([entry("good"), "bad"]),
-        json!([["part"]]),
-        json!([["part", 1]]),
-        json!([["part", "body", 0, 2]]),
-        json!([["part", "body", 3, 2]]),
-        json!([["part", "body", "1", 2]]),
+    for (queue, expected) in [
+        (json!("text"), "part"),
+        (json!({"part": "body"}), "part"),
+        (json!([entry("good"), "bad"]), "good\n\npart"),
+        (json!([["part"]]), "part"),
+        (json!([["part", 1]]), "part"),
+        (json!([["part", "body", 0, 2]]), "part"),
+        (json!([["part", "body", 3, 2]]), "part"),
+        (json!([["part", "body", "1", 2]]), "part"),
     ] {
         hub.store(&hub.target, json!({QUEUE: queue})).await?;
-        let error = hub.page(None, &[], &["part"]).await.err();
-        assert_eq!(error.as_deref(), Some(QUEUE_UNREADABLE), "{queue}");
+        let paged = hub.paged(&[], &["part"]).await?;
+        assert_eq!(paged.text.as_deref(), Some(expected), "{queue}");
         assert_eq!(hub.queue(&hub.target).await?, queue);
     }
+
+    hub.store(&hub.target, json!({QUEUE: "text"})).await?;
+    let part = long("word", 30_000);
+    let paged = hub.paged(&[], &[&part]).await?;
+    assert!(!paged.context.rest.is_empty());
+    hub.commit(&paged.context)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(hub.queue(&hub.target).await?, json!(paged.context.rest));
+
     // Without a value there is nothing to misread.
     for variables in [json!({}), json!({QUEUE: null})] {
         hub.store(&hub.target, variables).await?;
