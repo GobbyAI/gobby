@@ -30,6 +30,9 @@ use std::{
 #[cfg(unix)]
 pub(crate) const MAX_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
 
+#[cfg(unix)]
+pub(crate) mod node_quarantine;
+
 pub(crate) fn directory(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
     match fs::read_dir(path) {
         Ok(entries) => Ok(Some(entries).into_iter().flatten()),
@@ -200,20 +203,16 @@ pub(crate) async fn quarantine(
             path.file_stem().unwrap_or_default().to_string_lossy(),
             uuid::Uuid::new_v4()
         );
-        let payload = format!("{stem}.json");
-        let meta = directory.join(format!("{payload}.meta.json"));
+        let meta = directory.join(format!("{stem}.meta.json"));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&meta)?;
-        file.write_all(&serde_json::to_vec(&json!({
-            "reason": reason,
-            "quarantined_at": chrono::Utc::now().to_rfc3339(),
-        }))?)?;
+        file.write_all(&serde_json::to_vec(&json!({"reason":reason}))?)?;
         file.sync_all()?;
         boundary(&path, "quarantine");
-        fs::rename(&claim.path, directory.join(payload))?;
+        fs::rename(&claim.path, directory.join(format!("{stem}.json")))?;
         File::open(&directory)?.sync_all()?;
         File::open(claim.path.parent().context("claim has no parent")?)?.sync_all()?;
         Ok::<_, anyhow::Error>(true)

@@ -3867,6 +3867,18 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 65536,
+      "description": "Maximum sidecar bytes read for each node-local hook quarantine record.",
+      "key": "hooks.quarantine_sidecar_bytes",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 4,
       "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it.",
       "key": "hooks.terminal_probe_max_threads",

@@ -2388,6 +2388,14 @@
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.quarantine_sidecar_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.terminal_probe_max_threads",
       "public": "plain",
       "removed": false

@@ -641,6 +641,7 @@ _RESTART_NESTED_PATHS = frozenset(
         "hooks.quarantine_interval_seconds",
         "hooks.quarantine_retention_seconds",
         "hooks.quarantine_scan_limit",
+        "hooks.quarantine_sidecar_bytes",
         "node_reports.reconcile_initial_delay_seconds",
         "terminal_host.composer_ledger_save_interval_seconds",
         "terminal_host.wake_dispatch_timeout_ms",
@@ -682,6 +683,7 @@ _MACHINE_EXPORT_KEYS = frozenset(
         "hooks.quarantine_interval_seconds",
         "hooks.quarantine_retention_seconds",
         "hooks.quarantine_scan_limit",
+        "hooks.quarantine_sidecar_bytes",
         "indexing.respect_gitignore",
         "runtime_handshake_timeout_seconds",
     }

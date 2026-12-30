@@ -374,6 +374,10 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.pre_dispatch_error_queue_capacity` | `integer` | `256` | — | restart_required | public | Maximum pending Native pre-dispatch failure records. |
 | `hooks.pre_dispatch_error_writers` | `integer` | `4` | — | restart_required | public | Concurrent writers for Native pre-dispatch failure records. |
 | `hooks.provider_timeout` | `integer` | `120` | > `0` | live | public | Provider hook timeout in seconds emitted by supported installers. |
+| `hooks.quarantine_interval_seconds` | `integer` | `3600` | ≥ `5`, ≤ `31536000` | restart_required | public | Seconds between node-local hook quarantine retention passes. |
+| `hooks.quarantine_retention_seconds` | `integer` | `86400` | ≥ `1`, ≤ `31536000` | restart_required | public | Age in seconds before node-local quarantined hook files can be pruned. |
+| `hooks.quarantine_scan_limit` | `integer` | `100000` | ≥ `1`, ≤ `100000` | restart_required | public | Maximum entries examined per node-local hook quarantine retention pass. |
+| `hooks.quarantine_sidecar_bytes` | `integer` | `65536` | ≥ `128`, ≤ `1048576` | restart_required | public | Maximum sidecar bytes read for each node-local hook quarantine record. |
 | `hooks.terminal_probe_max_threads` | `integer` | `4` | ≥ `1`, ≤ `16` | restart_required | public | Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it. |
 | `hooks.terminal_probe_timeout_ms` | `integer` | `100` | ≥ `1`, ≤ `1000` | live | public | Milliseconds a native hook may spend proving that its CLI runs in the pane it reports. Over it the stored pane stays as it is. Python does not read it. |
 

@@ -79,6 +79,12 @@ class HookTimeoutConfig(BaseModel):
         le=100_000,
         description="Maximum entries examined per node-local hook quarantine retention pass.",
     )
+    quarantine_sidecar_bytes: int = Field(
+        default=65_536,
+        ge=128,
+        le=1_048_576,
+        description="Maximum sidecar bytes read for each node-local hook quarantine record.",
+    )
 
     adapter_timeout: float = Field(
         default=26.0,

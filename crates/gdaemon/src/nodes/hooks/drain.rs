@@ -131,6 +131,7 @@ struct QuarantinePolicy {
     interval: Duration,
     retention: Duration,
     scan_limit: usize,
+    sidecar_bytes: u64,
 }
 
 #[cfg(unix)]
@@ -162,6 +163,7 @@ impl QuarantinePolicy {
                 QUARANTINE_PRUNE_MAX_ENTRIES as u64,
                 QUARANTINE_PRUNE_MAX_ENTRIES as u64,
             ) as usize,
+            sidecar_bytes: read("hooks.quarantine_sidecar_bytes", 128, 1_048_576, 65_536),
         }
     }
 }
@@ -207,9 +209,13 @@ async fn prune_quarantined_hooks(
     let cancelled = Arc::clone(&cancel_on_drop.0);
     let result =
         tokio::task::spawn_blocking(move || match QuarantineDirectory::open(&quarantine) {
-            Ok(directory) => directory.prune(now, policy.retention, policy.scan_limit, || {
-                cancelled.load(Ordering::Relaxed)
-            }),
+            Ok(directory) => directory.prune(
+                now,
+                policy.retention,
+                policy.scan_limit,
+                policy.sidecar_bytes,
+                || cancelled.load(Ordering::Relaxed),
+            ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
             Err(error) => Err(error),
         })
@@ -435,9 +441,11 @@ async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
 }
 
 async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity) -> Result<()> {
-    hook_spool::quarantine(path, reason, identity, boundary)
-        .await
-        .map(|_| ())
+    #[cfg(unix)]
+    let result = hook_spool::node_quarantine::write(path, reason, identity, boundary).await;
+    #[cfg(not(unix))]
+    let result = hook_spool::quarantine(path, reason, identity, boundary).await;
+    result.map(|_| ())
 }
 
 #[cfg(all(test, unix))]

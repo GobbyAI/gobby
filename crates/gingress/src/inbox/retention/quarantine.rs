@@ -1,48 +1,92 @@
 //! Descriptor-relative quarantine retention for the node spool.
 
 use super::{DirectoryPrune, META_SUFFIX, parse_quarantined_at, quarantine_payload_name};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, statat, unlinkat};
+use rustix::io::Errno;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
-#[cfg(target_os = "macos")]
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
+const QUARANTINE: &str = "quarantine";
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// A quarantine directory proven to be owner-controlled and held open for a prune pass.
+/// A node hook spool held below the owner-controlled Gobby home.
+pub struct NodeHookInbox(File);
+
+impl NodeHookInbox {
+    /// Open `hooks/inbox` component by component beneath its Gobby home.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let hooks = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if path.file_name() != Some(OsStr::new("inbox"))
+            || hooks.file_name() != Some(OsStr::new("hooks"))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected node hooks/inbox",
+            ));
+        }
+        let home = hooks.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let home = owner_controlled(gobby_core::held_directory::open(home)?)?;
+        let hooks = open_owned_child(&home, "hooks")?;
+        Ok(Self(open_owned_child(&hooks, "inbox")?))
+    }
+
+    /// Create and hold a private spool subdirectory, or hold its existing owner-controlled inode.
+    pub fn create_child(&self, name: &str) -> io::Result<File> {
+        if Path::new(name).file_name() != Some(OsStr::new(name)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        match mkdirat(&self.0, name, Mode::RWXU) {
+            Ok(()) => self.0.sync_all()?,
+            Err(Errno::EXIST) => (),
+            Err(error) => return Err(error.into()),
+        }
+        open_owned_child(&self.0, name)
+    }
+
+    /// Make changes to the inbox directory durable.
+    pub fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+}
+
+impl AsFd for NodeHookInbox {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+/// An owner-controlled quarantine directory held open for a write or prune pass.
 pub struct QuarantineDirectory(File);
 
 impl QuarantineDirectory {
-    /// Open the spool and its quarantine without following either component as a link.
+    /// Open the quarantine beneath the trusted node spool without following links.
     pub fn open(path: &Path) -> io::Result<Self> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        let parent = gobby_core::held_directory::open(parent)?;
-        let directory = File::from(openat(&parent, name, DIRECTORY_FLAGS, Mode::empty())?);
-        let metadata = directory.metadata()?;
-        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "quarantine directory must be owner-controlled",
-            ));
+        if path.file_name() != Some(OsStr::new(QUARANTINE)) {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        #[cfg(target_os = "macos")]
-        if gobby_core::held_directory::acl_allows_write(directory.as_fd())? {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "quarantine directory allows mutation by ACL",
-            ));
-        }
-        Ok(Self(directory))
+        let inbox = NodeHookInbox::open(parent)?;
+        Ok(Self(open_owned_child(&inbox.0, QUARANTINE)?))
+    }
+
+    /// Create or open quarantine beneath the already verified spool.
+    pub fn create(inbox: &NodeHookInbox) -> io::Result<Self> {
+        Ok(Self(inbox.create_child(QUARANTINE)?))
+    }
+
+    /// Make staged changes to the quarantine directory durable.
+    pub fn sync_all(&self) -> io::Result<()> {
+        self.0.sync_all()
     }
 
     /// Retire expired pairs and orphans under the held descriptor. Cancellation stops between pairs.
@@ -51,6 +95,7 @@ impl QuarantineDirectory {
         now: SystemTime,
         retention: Duration,
         limit: usize,
+        sidecar_bytes: u64,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<DirectoryPrune> {
         let mut result = DirectoryPrune::default();
@@ -76,13 +121,13 @@ impl QuarantineDirectory {
                 continue;
             };
             if seen.insert(payload.as_ref().to_owned()) {
-                result.deleted += self.prune_pair(&payload, cutoff);
+                result.deleted += self.prune_pair(&payload, cutoff, sidecar_bytes);
             }
         }
         Ok(result)
     }
 
-    fn prune_pair(&self, payload: &str, cutoff: SystemTime) -> usize {
+    fn prune_pair(&self, payload: &str, cutoff: SystemTime, sidecar_bytes: u64) -> usize {
         let meta = format!("{payload}{META_SUFFIX}");
         // Both sidecar spellings can survive a restart. The old Rust writer omitted .json.
         let stem = payload.strip_suffix(".json").unwrap_or(payload);
@@ -91,8 +136,8 @@ impl QuarantineDirectory {
         let meta_time = self.regular_mtime(&meta);
         let legacy_time = self.regular_mtime(&legacy);
         let timestamp = meta_time
-            .and_then(|_| self.sidecar_time(&meta))
-            .or_else(|| legacy_time.and_then(|_| self.sidecar_time(&legacy)))
+            .and_then(|_| self.sidecar_time(&meta, sidecar_bytes))
+            .or_else(|| legacy_time.and_then(|_| self.sidecar_time(&legacy, sidecar_bytes)))
             .or(payload_time)
             .or(meta_time)
             .or(legacy_time);
@@ -120,27 +165,60 @@ impl QuarantineDirectory {
             .map(Into::into)
     }
 
-    fn sidecar_time(&self, name: &str) -> Option<SystemTime> {
+    fn sidecar_time(&self, name: &str, limit: u64) -> Option<SystemTime> {
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         let file = File::from(openat(&self.0, name, flags, Mode::empty()).ok()?);
         let metadata = file.metadata().ok()?;
         if !metadata.is_file()
             || metadata.uid() != rustix::process::geteuid().as_raw()
             || metadata.nlink() != 1
-            || metadata.len() > MAX_SIDECAR_BYTES
+            || metadata.len() > limit
         {
             return None;
         }
         let mut bytes = Vec::new();
-        file.take(MAX_SIDECAR_BYTES + 1)
+        file.take(limit.checked_add(1)?)
             .read_to_end(&mut bytes)
             .ok()?;
-        if bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        if bytes.len() as u64 > limit {
             return None;
         }
         let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
         parse_quarantined_at(value.get("quarantined_at")?.as_str()?)
     }
+}
+
+impl AsFd for QuarantineDirectory {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+fn open_owned_child(parent: &File, name: &str) -> io::Result<File> {
+    owner_controlled(File::from(openat(
+        parent,
+        name,
+        DIRECTORY_FLAGS,
+        Mode::empty(),
+    )?))
+}
+
+fn owner_controlled(directory: File) -> io::Result<File> {
+    let metadata = directory.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "node spool directories must be owner-controlled",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if gobby_core::held_directory::acl_allows_write(directory.as_fd())? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "node spool directory allows mutation by ACL",
+        ));
+    }
+    Ok(directory)
 }
 
 fn payload_name(name: &str) -> Option<Cow<'_, str>> {

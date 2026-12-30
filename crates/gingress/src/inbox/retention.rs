@@ -15,7 +15,7 @@ use gobby_core::hook_ledger;
 #[cfg(unix)]
 mod quarantine;
 #[cfg(unix)]
-pub use quarantine::QuarantineDirectory;
+pub use quarantine::{NodeHookInbox, QuarantineDirectory};
 
 /// Python `PROCESSED_MARKER_RETENTION_SECONDS`.
 pub const PROCESSED_MARKER_RETENTION: Duration = Duration::from_secs(86_400);
