@@ -19,7 +19,8 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, assert_completed, poll_fixture, post};
 
 const AGENT: &str = "synthetic-token-holder";
-const PARENT: &str = "97000000-0000-4000-8000-0000000000a1";
+/// Another active session of the same project.
+const BYSTANDER: &str = "97000000-0000-4000-8000-0000000000a1";
 /// What the stand-in sends: once as another session, then as its own.
 const FOREIGN: &str = "called as another session";
 const OWN: &str = "called as the spawned session";
@@ -44,7 +45,7 @@ call() {{
     -o "$1.body" -w '%{{http_code}}' "$GOBBY_DAEMON_URL{CALL_PATH}" > "$1.part"
   /bin/mv "$1.part" "$1.status"
 }}
-call foreign '{PARENT}' '{FOREIGN}'
+call foreign '{BYSTANDER}' '{FOREIGN}'
 call own "$GOBBY_SESSION_ID" '{OWN}'
 exec /bin/sleep 300
 "#
@@ -116,15 +117,16 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
     daemon.execute(
         "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
                                agent_depth)
-         VALUES ($1::text::uuid, 'token-parent', $2::text::uuid, 'codex', $3::text::uuid,
+         VALUES ($1::text::uuid, 'token-bystander', $2::text::uuid, 'codex', $3::text::uuid,
                  'active', 0)",
-        &[&PARENT, &SEED_MACHINE_ID, &SEED_PROJECT_ID],
+        &[&BYSTANDER, &SEED_MACHINE_ID, &SEED_PROJECT_ID],
     );
 
+    let parent = daemon.session_credential(SEED_PROJECT_ID);
     let headers = [
-        ("authorization", format!("Bearer {}", daemon.operator_key())),
-        ("x-gobby-caller-project-id", SEED_PROJECT_ID.to_owned()),
-        ("x-gobby-session-id", PARENT.to_owned()),
+        ("authorization", format!("Bearer {}", parent.token)),
+        ("x-gobby-caller-project-id", parent.project_id.clone()),
+        ("x-gobby-session-id", parent.session_id.clone()),
     ];
     let (status, spawned) = post(
         &daemon,
@@ -136,7 +138,7 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
             "arguments": {
                 "agent": AGENT,
                 "prompt": "Synthetic prompt.",
-                "parent_session_id": PARENT,
+                "parent_session_id": parent.session_id,
             },
         }),
     );
@@ -147,7 +149,13 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
     let (run, child) = (id("run_id"), id("child_session_id"));
 
     let project = daemon.gobby_home().with_file_name("project");
-    // The token admits no other session, not even the parent that asked for the spawn.
+    // The token admits no other session: the one it names exists and is active in this project.
+    let bystander = daemon.query(
+        "SELECT status, project_id::text FROM sessions WHERE id = $1::text::uuid",
+        &[&BYSTANDER],
+    );
+    assert_eq!(bystander[0].get::<_, String>(0), "active");
+    assert_eq!(bystander[0].get::<_, String>(1), SEED_PROJECT_ID);
     let (status, _) = answer(&project, "foreign");
     assert_eq!(status, 401, "the token was admitted as another session");
     assert_completed(&answer(&project, "own"), OWN);

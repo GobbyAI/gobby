@@ -453,7 +453,10 @@ fn a_refused_prompt_fails_the_run_and_releases_its_placed_pane() -> Result<()> {
                  VALUES ('{WORKSPACE}', '{MACHINE}', 0, 'codex-prompt')"
             ))
             .await?;
-        let io = Arc::new(Pane::io(Keyboard::Delivers));
+        let launch = Arc::new(Pause::default());
+        let mut io = Pane::io(Keyboard::Delivers);
+        io.launch_pause = Some(Arc::clone(&launch));
+        let io = Arc::new(io);
         let pane = pane(&io);
         pane.open(pool);
         let occupancy = SpawnOccupancy::default();
@@ -468,7 +471,14 @@ fn a_refused_prompt_fails_the_run_and_releases_its_placed_pane() -> Result<()> {
         binding.send_replace(Some(Arc::new(host)));
         let mut args = spawn_arguments();
         args["placement"] = json!({"tab": {"workspace": WORKSPACE}});
-        let (run, _) = launched(pool, registry, args).await?;
+        let answer = call(registry, PARENT, args).await?;
+        anyhow::ensure!(answer["success"] == true, "fixture spawn: {answer}");
+        let run = read_id(&answer, "run_id");
+        // Only a live terminal takes its pane, so it is live before the launch answers.
+        tokio::time::timeout(Duration::from_secs(5), launch.entered.notified()).await?;
+        promote_terminal(pool, run).await?;
+        launch.release.notify_one();
+        wait_for_status(pool, run, "running").await?;
         let terminal = terminal_of(pool, run).await?;
         assert_eq!(panes(pool, terminal).await?, 1);
         let quarantined = pane.coordinator().quarantine(terminal, "synthetic-other");

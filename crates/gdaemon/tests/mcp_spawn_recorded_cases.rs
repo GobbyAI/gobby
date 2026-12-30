@@ -42,15 +42,21 @@ fn assert_recorded(answer: &Value, expected: &Value) {
 }
 
 async fn set_task(pool: &Pool, closed: bool) -> Result<()> {
-    let row = pool
-        .get()
-        .await?
-        .query_one(
+    let client = pool.get().await?;
+    client
+        .execute(
             "UPDATE tasks SET claimed_by_session_id = NULL,
                 closed_at = CASE WHEN $2 THEN now() END,
                 closed_reason = CASE WHEN $2 THEN 'done' END
-             WHERE id = $1::text::uuid RETURNING state_bucket",
+             WHERE id = $1::text::uuid",
             &[&TASK, &closed],
+        )
+        .await?;
+    // A trigger sets the bucket after the update, so its own RETURNING shows the old one.
+    let row = client
+        .query_one(
+            "SELECT state_bucket FROM tasks WHERE id = $1::text::uuid",
+            &[&TASK],
         )
         .await?;
     assert_eq!(
