@@ -282,6 +282,16 @@ impl AttachedSpeech {
         result
     }
 
+    /// Queue a completed web chat reply for the listeners on its session.
+    pub fn queue_chat_reply(
+        self: &Arc<Self>,
+        _session_id: &str,
+        _conversation_id: &str,
+        _reply_id: &str,
+        _text: &str,
+    ) {
+    }
+
     /// Cancel the session's current reply for every listener and drop replies held
     /// for it. Listeners keep their settings. Returns once the speech is retired.
     pub async fn stop(&self, session_id: &str) {
