@@ -95,10 +95,16 @@ fn install_hook(
     let next = if let Some(original) = &original {
         let content = original.content();
         let extent = section_extent(content.as_ref());
-        if !force && extent.is_some_and(|(start, end)| content[start..end].trim() == section.trim())
+        if (!force || cfg!(windows))
+            && extent.is_some_and(|(start, end)| content[start..end].trim() == section.trim())
         {
             report.skipped.push(format!("{name} (already installed)"));
             return Ok(());
+        }
+        #[cfg(windows)]
+        require_windows_new_hook(&hooks.path.join(name))?;
+        if let Some(backup) = backup_hook(repository, hooks, name, original)? {
+            report.backups.push(backup);
         }
         if let Some((start, end)) = extent {
             let after_line = content[end..]
@@ -120,22 +126,6 @@ fn install_hook(
     } else {
         fresh_hook(&section)
     };
-    #[cfg(windows)]
-    if let Some(original) = &original {
-        hooks.publish_windows(repository, name, original, next.as_bytes(), || {
-            if let Some(backup) = backup_hook(repository, hooks, name, original)? {
-                report.backups.push(backup);
-            }
-            Ok(())
-        })?;
-        report.installed.push(name.into());
-        return Ok(());
-    }
-    if let Some(original) = &original
-        && let Some(backup) = backup_hook(repository, hooks, name, original)?
-    {
-        report.backups.push(backup);
-    }
     replace_hook(repository, hooks, name, original.as_ref(), &next, true)?;
     report.installed.push(name.into());
     Ok(())
@@ -179,8 +169,13 @@ fn uninstall_hook(repository: &Repository, hooks: &Directory, name: &str) -> io:
     if remaining.is_empty() {
         repository.check()?;
         hooks.check_owned()?;
-        original.require_current(hooks, name.as_ref())?;
-        hooks.remove(name.as_ref(), &original.file)?;
+        #[cfg(windows)]
+        hooks.remove_verified_hook(repository, name.as_ref(), &original)?;
+        #[cfg(unix)]
+        {
+            original.require_current(hooks, name.as_ref())?;
+            hooks.remove(name.as_ref(), &original.file)?;
+        }
     } else {
         replace_hook(repository, hooks, name, Some(&original), &remaining, false)?;
     }
@@ -381,8 +376,8 @@ fn replace_hook(
     repository.check()?;
     hooks.check_owned()?;
     #[cfg(windows)]
-    if let Some(original) = original {
-        return hooks.publish_windows(repository, name, original, content.as_bytes(), || Ok(()));
+    if original.is_some() {
+        require_windows_new_hook(&hooks.path.join(name))?;
     }
     let name = OsStr::new(name);
     let stage_name = format!(".gobby-hook-{}.tmp", uuid::Uuid::new_v4());
@@ -409,6 +404,17 @@ fn replace_hook(
         return cleanup_failed_write(hooks, stage_name, &staged, error);
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn require_windows_new_hook(path: &Path) -> io::Result<()> {
+    at(
+        path,
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "replacing an existing Windows hook requires a verified conditional rename",
+        )),
+    )
 }
 
 fn cleanup_failed_write<T>(

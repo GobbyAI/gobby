@@ -166,60 +166,23 @@ impl Directory {
     }
 
     #[cfg(windows)]
-    pub(super) fn publish_windows(
+    pub(super) fn remove_verified_hook(
         &self,
         repository: &Repository,
-        name: &str,
+        name: &OsStr,
         original: &super::HookFile,
-        after: &[u8],
-        before_write: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        use std::io::{Seek, SeekFrom, Write};
-
         let path = self.path.join(name);
-        let name = OsStr::new(name);
-        repository.check()?;
-        self.check_owned()?;
         let mut source = at(
             &path,
-            platform::lock_for_update(&self.file, name, &original.file),
+            platform::lock_for_removal(&self.file, name, &original.file),
         )?;
-        let before = original.raw.as_bytes();
-        read_expected(&mut source, &path, before)?;
-        let stage_name = format!(".gobby-hook-{}.tmp", uuid::Uuid::new_v4());
-        let staged_path = self.path.join(&stage_name);
-        let mut staged = at(
-            &staged_path,
-            platform::stage_for_update(&self.file, stage_name.as_ref()),
-        )?;
-        let result = (|| {
-            platform::verify_replacement(&source, &staged)?;
-            before_write()?;
-            staged.write_all(after)?;
-            super::metadata::prepare_replacement(Some(&source), &staged, false)?;
-            staged.sync_all()?;
-            repository.check()?;
-            self.check_owned()?;
-            self.require_entry(name, Some(&source))?;
-            source.seek(SeekFrom::Start(0))?;
-            read_expected(&mut source, &path, before)?;
-            platform::verify_replacement(&source, &staged)?;
-            platform::publish_replacement(&self.file, &staged, name)
-        })();
-        if let Err(error) = result {
-            let error = match crate::files_home::windows::nt::delete(&staged) {
-                Ok(()) => error,
-                Err(cleanup) => io::Error::new(
-                    error.kind(),
-                    format!(
-                        "{error}. Could not remove {}: {cleanup}",
-                        staged_path.display()
-                    ),
-                ),
-            };
-            return Err(path_error(&path, error));
-        }
-        Ok(())
+        read_expected(&mut source, &path, original.raw.as_bytes())?;
+        at(&path, platform::require_unnamed_stream(&source))?;
+        repository.check()?;
+        self.check_owned()?;
+        self.require_entry(name, Some(&source))?;
+        at(&path, crate::files_home::windows::nt::delete(&source))
     }
 }
 

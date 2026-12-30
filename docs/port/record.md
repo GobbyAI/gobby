@@ -859,6 +859,14 @@ Before enabling external native routing, enforce the configured origin for every
 
 **Rationale:** On a host with no python3 the guard refuses every update of the checked-out protected branch outside land_commit, with python3 is not on PATH, and a reference-transaction hook cannot be skipped with --no-verify, so a Python-free 1.0 install could make no permitted direct commit. The alternative keeps a Python dependency at 1.0, against V1A's dropped runtime row and S4-PROOF.
 
+**Open under Q26 (Windows, #27627).** The native writer skips unchanged hooks
+and creates fresh hooks atomically. It refuses a rewrite of an existing hook
+and names the file, leaving the original intact. Full removal requires proof
+of a single unnamed data stream on the held delete handle. The Windows
+promotion remains open until a conditional rename or equivalent namespace
+exclusion is verified on Windows. The POSIX writer has a separate review and
+validation path.
+
 **Resolved by:** none recorded
 
 ### D121: From CP-WAVE4-CUT native PIPE-2 runs pipeline steps, and a step's tool can stay Python's until CP-WAVE5-CUT. Python's operator gate reads daemon-owned execution and the pipeline execution id from context variables that a GW-2 compatibility call does not set (src/gobby/mcp_proxy/tools/communications.py:134-151; src/gobby/mcp_proxy/tools/communications_reports.py:67). How do the archivist digest's send_operator_attachment and the status report pipeline's two steps, compose_status_report and send_operator_attachment (src/gobby/install/shared/workflows/pipelines/status-report-delivery.yaml:31-48), keep working in that window?
