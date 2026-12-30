@@ -12119,3 +12119,11 @@ Differences from Python:
 Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
 
 Follow-up: #27597.
+
+### `gobby stop` signals an unavailable daemon (#27452)
+
+- When the daemon answers a stop request with 503, `gobby stop` runs `gdaemon stop-signal`. It opens its own connection, proves that the recorded process owns the server side of that connection, and only then sends its request. If the answer on the same connection is 503 again, it sends SIGTERM to the recorded PID. `--force` skips only the handoff guard, never the proof.
+- The handoff guard is held from its check through the signal. A staged handoff holds the signal, and `gobby stop` waits for it as it does for a handoff that holds the route.
+- **Accepted limit:** macOS has no signal call bound to a process birth. PID, birth and singleton are read immediately before SIGTERM. If the process exits and its PID is reused between that read and the call, the signal reaches the new process.
+- SIGKILL follows only after 75 seconds. It checks PID and birth again and leaves out the singleton, because a stopping daemon may already have released it.
+- Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
