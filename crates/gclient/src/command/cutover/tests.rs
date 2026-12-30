@@ -13,6 +13,9 @@ use serde_json::json;
 
 use super::promote::{promotion_error, workspace, AdmittedMember, WorkspacePromotion};
 
+#[path = "tests/verb.rs"]
+mod verb;
+
 const VERSION: &str = "1.2.3";
 const SOURCE: &str = "workspace:fixture-source";
 

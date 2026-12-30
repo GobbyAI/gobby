@@ -21,9 +21,10 @@ use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::{
     event::HookEvent,
-    normalize::{applies_rewritten_input, normalize_tool_fields},
+    normalize::{ShellError, applies_rewritten_input, normalize_tool_fields},
     seams::{CheckoutReads, LocalCheckout},
 };
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{AttributionBundle, LaneHandles, ToolAttribution, WorkerHandoff};
@@ -250,6 +251,12 @@ impl ToolAttribution for LaneAttribution {
             let mut data = event.data.clone();
             let cwd = event.cwd.clone().unwrap_or_default();
             let can_rewrite = applies_rewritten_input(Some(event.source));
+            // The daemon's own stamp, for the log alone.
+            let session = event
+                .metadata
+                .get("_platform_session_id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok());
             // Shell metadata can read the disk and run Git.
             event.data = tokio::task::spawn_blocking(move || {
                 let local = LocalCheckout::default();
@@ -258,8 +265,14 @@ impl ToolAttribution for LaneAttribution {
                 normalize_tool_fields(&mut reads, &mut data, can_rewrite).map(|()| data)
             })
             .await
-            .map_err(|_| normalization_failed())?
-            .map_err(|_| normalization_failed())?;
+            .map_err(|_| normalization_failed(session, "blocking task lost"))?
+            .map_err(|error| {
+                let reason = match error {
+                    ShellError::Read(_) => "checkout read failed",
+                    ShellError::Parse(_) => "shell parse failed",
+                };
+                normalization_failed(session, reason)
+            })?;
             Ok(())
         })
     }
@@ -276,8 +289,13 @@ impl ToolAttribution for LaneAttribution {
     }
 }
 
-/// The cause can quote the tool's input, so it is not repeated.
-fn normalization_failed() -> HandlerError {
+/// The cause can quote the tool's input, so only its fixed `reason` is logged.
+fn normalization_failed(session: Option<Uuid>, reason: &'static str) -> HandlerError {
+    tracing::warn!(
+        session_id = session.map(tracing::field::display),
+        %reason,
+        "Tool event normalization failed"
+    );
     HandlerError::Handler {
         message: "tool event normalization failed".into(),
     }

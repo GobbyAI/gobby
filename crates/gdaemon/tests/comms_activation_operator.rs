@@ -983,10 +983,9 @@ async fn drain_uses_channel_start_and_session_transition() -> Result<()> {
         *rig.actions.feedback.lock().unwrap(),
         [OperatorQuestionFeedback::AlreadyResolved]
     );
-    assert_eq!(
-        *rig.actions.forwards.lock().unwrap(),
-        [(selected.id, startup)]
-    );
+    // One session's change drains every channel, other projects' included.
+    let drained = [(selected.id, startup), (other.id, unrelated)];
+    assert_eq!(*rig.actions.forwards.lock().unwrap(), drained);
     let forwarded: i64 = rig
         .pool
         .get()
@@ -998,7 +997,7 @@ async fn drain_uses_channel_start_and_session_transition() -> Result<()> {
         .await?
         .get(0);
     assert_eq!(forwarded, 0);
-    assert_eq!(rig.pending(&other).await?, [unrelated]);
+    assert!(rig.pending(&other).await?.is_empty());
 
     operator
         .session_status_changed(session)
@@ -1012,12 +1011,9 @@ async fn drain_uses_channel_start_and_session_transition() -> Result<()> {
         *rig.actions.feedback.lock().unwrap(),
         [OperatorQuestionFeedback::AlreadyResolved]
     );
-    assert_eq!(
-        *rig.actions.forwards.lock().unwrap(),
-        [(selected.id, startup)]
-    );
+    assert_eq!(*rig.actions.forwards.lock().unwrap(), drained);
     assert!(rig.pending(&selected).await?.is_empty());
-    assert_eq!(rig.pending(&other).await?, [unrelated]);
+    assert!(rig.pending(&other).await?.is_empty());
     rig.activation.runtime().stop().await;
     Ok(())
 }
@@ -1405,6 +1401,19 @@ async fn agent_menu_press(
     source_action: Option<&str>,
     payload: Value,
 ) -> Result<Value> {
+    let chat = json!({"id": 4200, "type": "private"});
+    agent_menu_press_in(rig, channel, loopback, &chat, source_action, payload).await
+}
+
+async fn agent_menu_press_in(
+    rig: &Rig,
+    channel: &ChannelConfig,
+    loopback: &TelegramLoopback,
+    chat: &Value,
+    source_action: Option<&str>,
+    payload: Value,
+) -> Result<Value> {
+    let destination = chat["id"].to_string();
     let active = rig
         .activation
         .runtime()
@@ -1412,6 +1421,7 @@ async fn agent_menu_press(
         .context("active Telegram")?;
     let source = Uuid::new_v4();
     let mut message = outbound("Fixture agent menu");
+    message.platform_destination.clone_from(&destination);
     message.id = Some(source.to_string());
     message.metadata = Map::from_iter([
         ("callback_action".into(), json!("agent_target")),
@@ -1432,8 +1442,8 @@ async fn agent_menu_press(
         .context("menu delivered")?;
     if let Some(action) = source_action {
         let metadata = json!({
-            "platform_destination": CHAT,
-            "chat_id": CHAT,
+            "platform_destination": destination,
+            "chat_id": destination,
             "callback_action": action,
             "agent_channel_id": channel.id,
         });
@@ -1459,7 +1469,7 @@ async fn agent_menu_press(
         "callback_query": {
             "id": format!("agent-menu-{menu_id}"),
             "from": {"id": 4200},
-            "message": {"message_id": menu_id, "chat": {"id": 4200, "type": "private"}},
+            "message": {"message_id": menu_id, "chat": chat},
             "data": token,
         },
     }))
@@ -1953,8 +1963,10 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
     Ok(())
 }
 
+/// The wildcard capability passes restriction checks, but Python attaches a seat by itself only
+/// when its definition names the switch.
 #[tokio::test]
-async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Result<()> {
+async fn fallback_skips_ineligible_definitions_and_preserves_store_failure() -> Result<()> {
     let rig = Rig::new(memory_adapters::<1>(), None, Map::new()).await?;
     let operator = rig
         .activation
@@ -1963,17 +1975,20 @@ async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Resu
     let project = rig.project().await?;
     let holder = rig.session(project, "active", "codex", None).await?;
     let invalid = rig.session(project, "active", "codex", None).await?;
+    let wildcard = rig.session(project, "active", "codex", None).await?;
     let successor = rig.session(project, "active", "codex", None).await?;
     let channel = operator_channel("a3-fallback-invalid-definition", project);
     rig.seed_channel(&channel).await?;
     let client = rig.pool.get().await?;
-    for (session, name, description) in [
-        (invalid, "invalid-definition-fixture", json!({})),
-        (successor, "eligible-definition-fixture", Value::Null),
+    let named = "auto_attach_operator_conversations";
+    for (session, name, description, capability) in [
+        (invalid, "invalid-definition-fixture", json!({}), named),
+        (wildcard, "wildcard-definition-fixture", Value::Null, "*"),
+        (successor, "eligible-definition-fixture", Value::Null, named),
     ] {
         let body = json!({
             "description": description,
-            "capabilities": ["auto_attach_operator_conversations"],
+            "capabilities": [capability],
             "surfaces": [],
             "workflows": {"rule_selectors": {}}
         });
@@ -1992,8 +2007,8 @@ async fn fallback_skips_invalid_definition_and_preserves_store_failure() -> Resu
     client
         .execute(
             "UPDATE sessions SET updated_at = CASE WHEN id = $1 THEN CURRENT_TIMESTAMP
-         ELSE CURRENT_TIMESTAMP - INTERVAL '1 hour' END WHERE id IN ($1, $2)",
-            &[&invalid, &successor],
+         - INTERVAL '1 hour' ELSE CURRENT_TIMESTAMP END WHERE id IN ($1, $2, $3)",
+            &[&successor, &invalid, &wildcard],
         )
         .await?;
     drop(client);

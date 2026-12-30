@@ -46,6 +46,10 @@ fn is_feature_key(key: &str) -> bool {
     })
 }
 
+pub(super) fn reads_key(key: &str) -> bool {
+    ROOTS.iter().any(|root| key.starts_with(root)) || is_feature_key(key)
+}
+
 #[cfg(test)]
 #[test]
 fn external_feature_keys_are_exact_non_secret_contract_keys() {
@@ -100,7 +104,7 @@ pub(super) fn parts(active: ActiveState) -> Result<Parts, ConfigError> {
     let mut references = BTreeMap::new();
     let mut literals = BTreeMap::new();
     for (key, value) in &document.active_values {
-        if !ROOTS.iter().any(|root| key.starts_with(root)) && !is_feature_key(key) {
+        if !reads_key(key) {
             continue;
         }
         let value = Json::from(value);

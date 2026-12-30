@@ -13,6 +13,11 @@
 //! `spawn_grandchild` (starts a lingering process in the server's group) and `stderr` (writes its
 //! `text` argument to stderr). Resource: `fixture://hello`.
 //!
+//! With `GDAEMON_MCP_FIXTURE_META` set, `echo` also names that server, version 1.0.0, in its
+//! result's `_meta`, as the recorder's scripted server does. With `GDAEMON_MCP_FIXTURE_LEGACY`
+//! set, the server does not know `server/discover`. `handshake` in the record directory gains
+//! `discover` and `initialized` as they arrive.
+//!
 //! Two other command lines serve the supervision tests. `--linger [<dir>]` is the grandchild: it
 //! lives until it is signalled, `<dir>` is removed or [`LINGER_CAP`] passes, so a test that fails
 //! leaves no process behind without signalling one it cannot prove it owns. `--own-pool <dir> <mode> [<text>]` is the owner harness: it holds a
@@ -37,12 +42,12 @@ use gobby_daemon::mcp_client::{
 };
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
+    ErrorCode, Implementation, InitializeResult, ListResourcesResult, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::io::stdio;
 use rmcp::{ErrorData, RoleServer, ServerHandler, serve_server};
@@ -274,6 +279,28 @@ impl ServerHandler for Fixture {
             .with_server_info(Implementation::new("gdaemon-mcp-fixture", "0.0.0"))
     }
 
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        self.record("handshake", "discover");
+        if std::env::var_os("GDAEMON_MCP_FIXTURE_LEGACY").is_some() {
+            return Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "Method not found",
+                None,
+            ));
+        }
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        ))
+    }
+
+    async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {
+        self.record("handshake", "initialized");
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -336,7 +363,17 @@ impl ServerHandler for Fixture {
         self.record("calls", &name);
         let arguments = request.arguments.unwrap_or_default();
         match name.as_str() {
-            "echo" => Ok(text_result(string_argument(&arguments, "text"))),
+            "echo" => {
+                let text = ContentBlock::text(string_argument(&arguments, "text"));
+                let meta = std::env::var("GDAEMON_MCP_FIXTURE_META").ok().map(|name| {
+                    let info = json!({"name": name, "version": "1.0.0"});
+                    MetaObject(Map::from_iter([(
+                        "io.modelcontextprotocol/serverInfo".to_owned(),
+                        info,
+                    )]))
+                });
+                Ok(CallToolResult::success(vec![text]).with_meta(meta).into())
+            }
             "whoami" => {
                 let identity = json!({
                     "pid": std::process::id(),

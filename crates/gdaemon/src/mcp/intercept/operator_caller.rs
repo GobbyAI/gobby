@@ -1,11 +1,13 @@
 use gobby_core::admission::{self, Admission, Caller};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 use super::Call;
 use crate::mcp::authority::EffectAuthority;
 use crate::mcp::call_tool::{self, WrapperRead};
 use crate::mcp::caller_sessions::OperatorResolutionError;
-use crate::mcp::dispatch::CallContext;
+use crate::mcp::dispatch::{CallContext, OperatorAfterCaller};
+use crate::mcp::session::OwnerKey;
 
 const SELECTORS: [&str; 2] = ["session_id", "project_id"];
 
@@ -74,11 +76,28 @@ impl Call<'_> {
             .resolve_mcp_operator(self.parts, session, project)
             .await;
         Some(match result {
-            Ok(scope) => Ok(CallContext::new(
-                scope.session.unwrap_or_default(),
-                scope.dispatch_project.or(scope.project),
-            )
-            .with_authority(authority)),
+            Ok(scope) => {
+                let mut context = CallContext::new(
+                    scope.session.unwrap_or_default(),
+                    scope.dispatch_project.or_else(|| scope.project.clone()),
+                )
+                .with_authority(authority);
+                if self.native_ticket.is_some()
+                    && let Some(owner) = OwnerKey::of(&self.parts.extensions)
+                    && let Ok(session) = Uuid::parse_str(&context.session_id)
+                    && let Some(project) = scope
+                        .project
+                        .as_deref()
+                        .and_then(|id| Uuid::parse_str(id).ok())
+                {
+                    context.operator_after = Some(OperatorAfterCaller {
+                        owner,
+                        session,
+                        project,
+                    });
+                }
+                Ok(context)
+            }
             Err(OperatorResolutionError::SelectorForbidden) => {
                 Err("Session selection requires a credential bound to that session".to_owned())
             }

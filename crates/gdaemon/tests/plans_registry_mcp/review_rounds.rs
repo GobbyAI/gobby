@@ -312,6 +312,61 @@ fn recorded_start(hub: &Hub, fixture: &ReviewFixture, case: &Value, args: &Value
 mod review_manifests;
 
 #[test]
+fn review_rounds_list_recent_own_project_evidence() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let own = ReviewFixture::create(&hub)?;
+    let other = ReviewFixture::create(&hub)?;
+    let initial = own.prepare(&hub, &registry)?;
+    let expired = initial["evidence_id"]
+        .as_str()
+        .context("initial evidence")?;
+    let expiry = own.call(
+        &hub,
+        &registry,
+        0,
+        "expire_plan_review_evidence",
+        json!({"evidence_id": expired, "spawn_failed": true}),
+    )?;
+    assert_eq!(expiry["ok"], true, "{expiry}");
+    let current = own.call(
+        &hub,
+        &registry,
+        0,
+        "prepare_plan_review_round",
+        json!({"plan_path": FILE, "round_number": 3}),
+    )?;
+    let current = current["evidence_id"]
+        .as_str()
+        .context("current evidence")?;
+    let foreign = other.prepare(&hub, &registry)?;
+    assert_eq!(foreign["ok"], true, "{foreign}");
+    let list = |args| own.call(&hub, &registry, 0, "list_plan_review_evidence", args);
+
+    let recent = list(json!({}))?;
+    let rows = recent["evidence"]
+        .as_array()
+        .context("recent evidence rows")?;
+    assert_eq!(rows.len(), 2, "{recent}");
+    assert_eq!(rows[0]["evidence_id"], current);
+    assert_eq!(rows[1]["evidence_id"], expired);
+    assert!(rows[0].get("snapshot").is_none());
+    assert_eq!(list(json!({"limit": 1}))?["evidence"], json!([rows[0]]));
+    assert_eq!(
+        list(json!({"plan_path": own.plan(), "live": true}))?["evidence"],
+        json!([rows[0]])
+    );
+    let unmatched = own.plan().with_file_name("unmatched.md");
+    fs::copy(own.plan(), &unmatched)?;
+    assert_eq!(
+        list(json!({"plan_path": unmatched}))?["evidence"],
+        json!([])
+    );
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn review_rounds_replay_python_replies_and_row_effects() -> Result<()> {
     let hub = Hub::open()?;
     let registry = hub.registry(2, false)?;

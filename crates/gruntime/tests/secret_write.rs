@@ -202,6 +202,71 @@ fn name_normalization_matches_python() -> Result<()> {
 }
 
 #[tokio::test]
+async fn names_reserved_for_gobby_cannot_be_saved() -> Result<()> {
+    database_case(async |db| {
+        let secrets = Secrets::new(db).await?;
+        for name in ["GOBBY_KEY", " gobby_key ", "Gobby_", "gObBy_key"] {
+            let refused = secrets.set(name, "lost", "general", None).await;
+            let Err(SecretWriteError::Invalid(message)) = &refused else {
+                bail!("{name:?} is not refused as invalid: {refused:?}");
+            };
+            assert_eq!(
+                message,
+                "Invalid secret name: names that start with GOBBY_ are reserved for Gobby"
+            );
+        }
+        assert_eq!(secrets.store.secret("gobby_key").await?, None);
+
+        for name in [
+            "gobbykey",
+            "gobby",
+            "my_gobby_key",
+            "_gobby_key",
+            "database_url",
+        ] {
+            secrets.set(name, "kept", "general", None).await?;
+            assert_eq!(
+                secrets.store.secret(name).await?.as_deref(),
+                Some("kept"),
+                "{name}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_reserved_name_saved_earlier_can_be_read_and_deleted() -> Result<()> {
+    database_case(async |db| {
+        let secrets = Secrets::new(db).await?;
+        secrets.set("old", "kept", "general", None).await?;
+        secrets
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE secrets SET name = 'gobby_old' WHERE name = 'old'",
+                &[],
+            )
+            .await?;
+        assert!(
+            secrets
+                .set("gobby_old", "new", "general", None)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            secrets.store.secret("gobby_old").await?.as_deref(),
+            Some("kept")
+        );
+        assert!(secrets.delete("gobby_old").await?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
 async fn invalid_category_refused() -> Result<()> {
     database_case(async |db| {
         let secrets = Secrets::new(db).await?;

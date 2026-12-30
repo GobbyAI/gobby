@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 use super::common::{Hub, terminal};
 
+#[path = "local_spawn/composer.rs"]
+mod composer;
 #[cfg(unix)]
 #[path = "local_spawn/real_host.rs"]
 mod real_host;

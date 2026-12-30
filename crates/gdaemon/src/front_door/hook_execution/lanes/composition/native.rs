@@ -19,7 +19,6 @@ use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_ingress::seams::{HandlerError, HookHandlers};
 use gobby_ingress::sessions::cli_claim::{StartupPin, same_process};
 use gobby_ingress::sessions::seat_search::Seat;
-use gobby_projects::user_document::read_user_profile;
 use gobby_sessions::hook_rows::{
     HookMutationScope, HookRegistration, HookRows, RegistrationParent,
 };
@@ -55,10 +54,10 @@ use crate::hook_handlers::continuation_delivery::NativePromptPublisher;
 use crate::hook_handlers::observation;
 use crate::hook_handlers::session_start::NativeSessionStart;
 use crate::hook_handlers::session_start::materialize::native::NativeStartInputs;
-use crate::hook_handlers::session_start::response::context_variables::UserProfileReader;
+use crate::hook_handlers::session_start::response::StartupClaim;
+use crate::hook_handlers::session_start::response::context_variables::HubProfile;
 use crate::hook_handlers::session_start::response::native::NativeSessionStartResponse;
 use crate::hook_handlers::session_start::response::startup_claim::ClaimOwner;
-use crate::hook_handlers::session_start::response::{StartEffect, StartupClaim};
 use crate::hook_handlers::stop;
 use crate::hook_handlers::worktree::native::Owner;
 use crate::hook_handlers::worktree::{worktree_create_recovering, worktree_remove};
@@ -151,19 +150,6 @@ impl Lanes {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             now: Utc::now(),
-        })
-    }
-}
-
-/// The user profile a session start seeds, read from the hub's files owner (profile.py:66-77).
-struct HubProfile<'a>(&'a Path);
-
-impl UserProfileReader for HubProfile<'_> {
-    fn read(&self) -> StartEffect<'_, String> {
-        Box::pin(async move {
-            read_user_profile(self.0)
-                .await
-                .map_err(|message| HandlerError::SeamUnavailable { message })
         })
     }
 }

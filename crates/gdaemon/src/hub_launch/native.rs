@@ -2,22 +2,92 @@
 //! of the worker operation. The attempt's terminal row already exists and is pending.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gobby_core::route_family::BoxFut;
-use gobby_terminals::local_spawn::{LocalSpawn, SpawnOutcome, ThemeSource};
+use gobby_terminals::local_spawn::{
+    Dial, Launching, LocalSpawn, LocalSpawner, SpawnOutcome, ThemeSource,
+};
 use serde_json::{Map, Value};
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::HubLaunchReply;
 use super::composition::{
-    AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
+    AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute, dispatch_launch,
 };
+use crate::lifecycle::worker_handshake::WorkerChannel;
+use crate::lifecycle::worker_ops::WorkerOpClient;
 use crate::nodes::agents::provider_env::native_env_policy;
+use crate::nodes::registry::Registry;
 
 /// Runs one launch to its end on the native terminal host.
 pub trait NativeRuntime: Send + Sync {
     fn launch(&self, spawn: LocalSpawn) -> BoxFut<'_, SpawnOutcome>;
+}
+
+impl<D: Dial> NativeRuntime for LocalSpawner<D> {
+    fn launch(&self, spawn: LocalSpawn) -> BoxFut<'_, SpawnOutcome> {
+        Box::pin(LocalSpawner::launch(self, spawn))
+    }
+}
+
+/// Selects native launches on this machine. A daemon without this extension uses the worker.
+#[derive(Default)]
+pub struct NativeLaunches {
+    launching: Launching,
+    runtime: Mutex<Option<Arc<dyn NativeRuntime>>>,
+}
+
+impl NativeLaunches {
+    /// The running launches, shared by the spawner and the settler.
+    pub fn launching(&self) -> Launching {
+        self.launching.clone()
+    }
+
+    /// Set by the owner of the terminal host while it runs.
+    pub fn bind(&self, runtime: Option<Arc<dyn NativeRuntime>>) {
+        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = runtime;
+    }
+
+    pub fn runtime(&self) -> Option<Arc<dyn NativeRuntime>> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Launches once on the admitted machine: here through `native` if it is selected, else
+/// through the worker. A selected but unbound host never falls back to the worker.
+pub async fn route_launch<C: WorkerChannel + Send + 'static>(
+    native: Option<(&NativeLaunches, Surroundings<'_>)>,
+    worker: Option<&WorkerOpClient<C>>,
+    nodes: &Registry,
+    hub_machine: Uuid,
+    launch: AdmittedLaunch<'_>,
+    deadline: Instant,
+) -> LaunchReceipt {
+    if let Some((native, surroundings)) = native
+        && matches!(launch.route, LaunchRoute::Hub(_))
+    {
+        return match native.runtime() {
+            Some(runtime) => {
+                launch_natively(&*runtime, hub_machine, launch, surroundings, deadline).await
+            }
+            None => LaunchReceipt {
+                identity: launch.identity,
+                outcome: LaunchOutcome::NotDispatched,
+            },
+        };
+    }
+    match worker {
+        Some(worker) => dispatch_launch(worker, nodes, hub_machine, launch, deadline).await,
+        None => LaunchReceipt {
+            identity: launch.identity,
+            outcome: LaunchOutcome::NotDispatched,
+        },
+    }
 }
 
 /// What the worker reads for itself and a native launch is given.

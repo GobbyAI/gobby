@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::channel_fixtures::{
-    CHANNELS, ChannelRig, PRIVATE, Seen, answered, ask, path, same_channel,
+    CHANNELS, ChannelRig, FAILURE_SECRET, PRIVATE, RAW_FAILURE, REDACTED_FAILURE, Seen, answered,
+    ask, path, same_channel,
 };
 use super::fixtures::WAIT;
 use super::report;
@@ -488,26 +489,26 @@ async fn a_failed_delete_keeps_the_adapter_and_a_successful_one_retires_only_it(
     Ok(())
 }
 
-/// The same fixed classes as in the tools' answers.
+/// The same redacted reason as in the tools' answers.
 #[tokio::test]
-async fn a_failed_connect_answers_a_fixed_class_on_every_route() -> Result<()> {
+async fn a_failed_connect_answers_the_redacted_reason_on_every_route() -> Result<()> {
     let rig = ChannelRig::open().await?;
     let name = "http-unconnected";
     rig.platform
-        .fail(name, AdapterError::Config(PRIVATE.into()));
+        .fail(name, AdapterError::Config(RAW_FAILURE.into()));
     let body = json!({"channel_type": "slack", "name": name, "config": {}});
     let (status, created) = rig.ask(Method::POST, CHANNELS, body).await?;
     assert_eq!(status, StatusCode::OK, "{created}");
     let row = rig.named(name).await?;
-    same_channel(&created, &answered(&row, false, json!("configuration")))?;
+    same_channel(&created, &answered(&row, false, json!(REDACTED_FAILURE)))?;
     let (_, listed) = rig.ask(Method::GET, CHANNELS, Value::Null).await?;
     let id = row["id"].as_str().context("the stored id")?;
     let status_path = format!("{CHANNELS}/{id}/status");
     let (_, health) = rig.ask(Method::GET, &status_path, Value::Null).await?;
-    assert_eq!(listed[0]["init_error"], "configuration");
-    assert_eq!(health["init_error"], "configuration");
+    assert_eq!(listed[0]["init_error"], REDACTED_FAILURE);
+    assert_eq!(health["init_error"], REDACTED_FAILURE);
     assert_eq!(health["status"], "inactive");
-    assert!(!format!("{created}{listed}{health}").contains(PRIVATE));
+    assert!(!format!("{created}{listed}{health}").contains(FAILURE_SECRET));
     Ok(())
 }
 

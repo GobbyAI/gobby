@@ -29,9 +29,9 @@ use crate::store::{self, StoreError};
 mod failure;
 mod retire;
 
+pub use failure::InitFailure;
 pub(crate) use failure::python_repr;
-pub use failure::{FailureKind, InitFailure};
-use failure::{activation_detail, activation_kind, activation_transient, store_outage};
+use failure::{activation_detail, activation_transient, store_outage};
 pub use retire::{Admission, Gate, gateway_scope};
 use retire::{Outcome, Retirement, retire, retire_all, settled};
 
@@ -658,8 +658,7 @@ impl ChannelRuntime {
         {
             return false;
         }
-        let (detail, kind) = (activation_detail(&error), activation_kind(&error));
-        let failure = InitFailure::new(channel.id, &detail, kind);
+        let failure = InitFailure::new(channel.id, &activation_detail(&error));
         state.record_init_failure(&channel.name, failure);
         if !(activation_transient(&error) && channel.enabled) {
             return false;
@@ -732,27 +731,19 @@ impl ChannelRuntime {
                         .await
                     {
                         Ok(()) | Err(ActivationError::Superseded) => break,
-                        Err(error) => (
-                            activation_detail(&error),
-                            activation_kind(&error),
-                            activation_transient(&error),
-                        ),
+                        Err(error) => (activation_detail(&error), activation_transient(&error)),
                     }
                 }
                 Ok(_) => break,
-                Err(error) => (
-                    error.to_string(),
-                    FailureKind::Unreachable,
-                    store_outage(&error),
-                ),
+                Err(error) => (error.to_string(), store_outage(&error)),
             };
-            let (detail, kind, transient) = outcome;
+            let (detail, transient) = outcome;
             let mut state = self.state();
             // A deactivation or stop that cleared the state while this attempt ran wins.
             if !live(&state) {
                 break;
             }
-            state.record_init_failure(&name, InitFailure::new(channel.id, &detail, kind));
+            state.record_init_failure(&name, InitFailure::new(channel.id, &detail));
             if !transient {
                 break;
             }

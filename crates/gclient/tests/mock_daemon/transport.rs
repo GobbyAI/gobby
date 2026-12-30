@@ -69,6 +69,7 @@ impl std::fmt::Debug for WsHold {
 #[derive(Debug)]
 struct MockState {
     token: String,
+    anonymous_health: bool,
     responses: VecDeque<QueuedResponse>,
     requests: Vec<RequestRecord>,
     rejected_http_requests: usize,
@@ -131,6 +132,11 @@ impl MockDaemon {
         Self::start_at(token, "127.0.0.1:0").await
     }
 
+    #[cfg(unix)]
+    pub fn allow_anonymous_health(&self) {
+        self.state.lock().expect("mock state").anonymous_health = true;
+    }
+
     /// `start` on a chosen address: the daemon coming back on the port a
     /// client already holds the URL of.
     pub async fn start_at(token: &str, address: &str) -> Self {
@@ -138,6 +144,7 @@ impl MockDaemon {
         let address = listener.local_addr().expect("mock address");
         let state = Arc::new(Mutex::new(MockState {
             token: token.to_string(),
+            anonymous_health: false,
             responses: VecDeque::new(),
             requests: Vec::new(),
             rejected_http_requests: 0,
@@ -819,8 +826,16 @@ async fn serve_connection(
     } else {
         serde_json::from_slice(&bytes[body_start..body_start + content_length]).ok()
     };
-    let expected = format!("Bearer {}", state.lock().expect("mock state").token);
-    if authorization.as_deref() != Some(expected.as_str()) {
+    let authorized = {
+        let state = state.lock().expect("mock state");
+        let expected = format!("Bearer {}", state.token);
+        authorization.as_deref() == Some(expected.as_str())
+            || (state.anonymous_health
+                && method == "GET"
+                && target == "/api/health"
+                && authorization.is_none())
+    };
+    if !authorized {
         state.lock().expect("mock state").rejected_http_requests += 1;
         write_response(&mut stream, 401, json!({"detail": "unauthorized"}), None).await?;
         return Ok(());

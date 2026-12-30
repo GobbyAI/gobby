@@ -4,17 +4,21 @@
 
 use std::error::Error;
 use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use flate2::{Compression, write::GzEncoder};
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
+use gobby_core::durable_file::try_exclusive_file_lock;
+use gobby_core::files_home::FilesHomeError;
 use gobby_core::pid_file::{Role, claim_pid_file};
 use gobby_maintenance::files_archive::maintenance_claim;
 use gobby_maintenance::hub_backup::integrity::file_digest;
-use gobby_maintenance::pack::{Locations, PackArchive, UnpackPlan};
+use gobby_maintenance::pack::{ArchiveError, Locations, PackArchive, UnpackPlan};
 use gobby_maintenance::postgres_backup::{
     DUMP_NAME, Database, Inspection, METADATA_NAME, PostgresBackup, RestoreOptions, SUMS_NAME,
 };
@@ -39,8 +43,12 @@ impl Installation {
         let files = root.path().join("files");
         let project = root.path().join("project");
         let project_gobby = project.join(".gobby");
-        for path in [&home, &files, &project, &project_gobby] {
+        for path in [&home, &files] {
             fs::DirBuilder::new().mode(0o700).create(path)?;
+        }
+        for path in [&project, &project_gobby] {
+            fs::create_dir(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         }
         Ok(Self {
             root,
@@ -143,6 +151,32 @@ if len(argv) > 2:
 else:
     assert result.exit_code == 0, (result.output, result.exception)
 "#;
+
+const PYTHON_MERGE_BOOTSTRAP: &str = r#"
+import os
+import sys
+import tarfile
+from pathlib import Path
+from gobby.cli.hub_backup.files_home import merge_bootstrap_preserving_files_home
+
+with tarfile.open(sys.argv[1], "r:gz") as archive:
+    archived = archive.extractfile("gobby/bootstrap.yaml").read()
+merge_bootstrap_preserving_files_home(
+    Path(os.environ["GOBBY_HOME"]) / "expected-bootstrap.yaml",
+    archived,
+    Path(os.environ["GOBBY_TEST_PACK_FILES"]),
+    restore_identity=sys.argv[2] == "1",
+)
+"#;
+
+const DESTINATION_BOOTSTRAP: &[u8] = b"database_url: postgresql://gobby_test:fixture@127.0.0.1:60892/gobby_test\n\
+    credential_rotation: {role: gobby_test, pending_password: pending-fixture, previous_password: previous-fixture}\n\
+    files_home: /fixture/destination\napi_key: destination-fixture-key\n";
+const ARCHIVED_BOOTSTRAP: &[u8] = b"database_url: archive-fixture\n\
+    credential_rotation: {state: archive}\nfiles_home: /fixture/archive\n\
+    api_key: archive-fixture-key\napi_key_id: archive-fixture-id\nhttp_port: 12345\n";
+const ARCHIVED_MACHINE_ID: &[u8] = b"00000000-0000-4000-8000-000000000001\n";
+const REMOTE_BOOTSTRAP: &[u8] = b"datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:60891\n";
 
 fn append(
     tar: &mut Builder<GzEncoder<File>>,
@@ -363,6 +397,51 @@ fn unpack_writes_through_held_directories() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn unpack_preserves_project_paths_and_checks_the_prepared_identity() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let locations = target.locations();
+    let claim = maintenance_claim(&target.home)?;
+    archive(
+        &output,
+        &[(
+            EntryType::Regular,
+            "project-gobby/report",
+            0o644,
+            b"project",
+        )],
+    )?;
+
+    for permissions in [0o755, 0o775] {
+        for folder in [&target.project, &target.project_gobby] {
+            fs::set_permissions(folder, Permissions::from_mode(permissions))?;
+        }
+        UnpackPlan::prepare(&locations, &output, false)?.apply(&claim)?;
+        assert_eq!(fs::read(target.project_gobby.join("report"))?, b"project");
+        fs::remove_file(target.project_gobby.join("report"))?;
+    }
+
+    let linked_folder = target.project.join("settings");
+    fs::rename(&target.project_gobby, &linked_folder)?;
+    symlink(&linked_folder, &target.project_gobby)?;
+    UnpackPlan::prepare(&locations, &output, false)?.apply(&claim)?;
+    assert_eq!(fs::read(linked_folder.join("report"))?, b"project");
+
+    let plan = UnpackPlan::prepare(&locations, &output, false)?;
+    fs::remove_file(&target.project_gobby)?;
+    fs::create_dir(&target.project_gobby)?;
+    let error = plan
+        .apply(&claim)
+        .expect_err("the prepared project changed");
+    assert!(matches!(
+        error,
+        ArchiveError::FilesHome(FilesHomeError::IdentityChanged)
+    ));
+    assert!(!target.project_gobby.join("report").exists());
+    Ok(())
+}
+
 struct DatabaseProbe<'a> {
     pid: &'a Path,
     last_file: &'a Path,
@@ -483,6 +562,341 @@ async fn no_daemon_starts_during_an_unpack() -> TestResult {
     assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
     drop(claim);
     assert!(claim_pid_file(&pid, Role::Daemon)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn unpack_refuses_maintenance_control_members_during_preparation() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let claim = maintenance_claim(&target.home)?;
+    let pid = target.home.join("gobby.pid");
+    let ordinary = target.home.join("ordinary");
+    fs::write(&ordinary, b"original")?;
+
+    for name in [
+        "gobby/gobby.pid",
+        "gobby/gobby.pid.lock",
+        "gobby/managed-services.lock",
+        "gobby/GOBBY.PID",
+        "gobby/./gobby.pid",
+        "gobby/gobby.pid/x",
+    ] {
+        archive(
+            &output,
+            &[
+                (EntryType::Regular, "gobby/ordinary", 0o600, b"replacement"),
+                (EntryType::Regular, name, 0o600, b""),
+            ],
+        )?;
+        let error = UnpackPlan::prepare(&target.locations(), &output, false)
+            .expect_err("maintenance control members must be refused during preparation");
+        assert!(
+            error.to_string().contains("maintenance control path"),
+            "unexpected rejection for {name}: {error}"
+        );
+        assert_eq!(fs::read(&ordinary)?, b"original");
+        assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
+    }
+
+    drop(claim);
+    assert!(claim_pid_file(&pid, Role::Daemon)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn unpack_refuses_control_members_mapped_into_the_gobby_home() -> TestResult {
+    let target = Installation::new()?;
+    fs::set_permissions(target.root.path(), fs::Permissions::from_mode(0o755))?;
+    let output = target.output();
+    let _claim = maintenance_claim(&target.home)?;
+    let pid = target.home.join("gobby.pid");
+    let ordinary = target.home.join("ordinary");
+    fs::write(&ordinary, b"original")?;
+    let same_directory = target.home.join(".");
+    let cases = [
+        (
+            Locations {
+                files_home: &same_directory,
+                ..target.locations()
+            },
+            "gobby/files/gobby.pid",
+        ),
+        (
+            Locations {
+                project_gobby: &same_directory,
+                ..target.locations()
+            },
+            "project-gobby/bootstrap.yaml",
+        ),
+        (
+            Locations {
+                project_gobby: target.root.path(),
+                ..target.locations()
+            },
+            "project-gobby/home/machine_id",
+        ),
+    ];
+
+    for (locations, name) in cases {
+        archive(
+            &output,
+            &[
+                (EntryType::Regular, "gobby/ordinary", 0o600, b"replacement"),
+                (EntryType::Regular, name, 0o600, b""),
+            ],
+        )?;
+        let error = UnpackPlan::prepare(&locations, &output, false)
+            .expect_err("a member targeting the Gobby home control namespace must be refused");
+        assert!(
+            error.to_string().contains("maintenance control path"),
+            "unexpected member rejection: {error}"
+        );
+        assert_eq!(fs::read(&ordinary)?, b"original");
+        assert!(claim_pid_file(&pid, Role::Daemon)?.is_none());
+    }
+    let harmless = Locations {
+        project_gobby: &same_directory,
+        ..target.locations()
+    };
+    archive(
+        &output,
+        &[(EntryType::Regular, "project-gobby/report", 0o600, b"")],
+    )?;
+    UnpackPlan::prepare(&harmless, &output, false)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_bootstrap_is_published_atomically() -> TestResult {
+    for restore_identity in [false, true] {
+        let target = Installation::new()?;
+        let output = target.output();
+        let path = target.home.join("bootstrap.yaml");
+        let expected = target.home.join("expected-bootstrap.yaml");
+        let mut original = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        fs::write(&path, DESTINATION_BOOTSTRAP)?;
+        fs::copy(&path, &expected)?;
+        archive(
+            &output,
+            &[
+                (
+                    EntryType::Regular,
+                    "gobby/bootstrap.yaml",
+                    0o644,
+                    ARCHIVED_BOOTSTRAP,
+                ),
+                (
+                    EntryType::Regular,
+                    "gobby/machine_id",
+                    0o600,
+                    ARCHIVED_MACHINE_ID,
+                ),
+            ],
+        )?;
+        target.python(
+            PYTHON_MERGE_BOOTSTRAP,
+            &output,
+            &[if restore_identity { "1" } else { "0" }],
+        )?;
+        let plan = UnpackPlan::prepare(&target.locations(), &output, restore_identity)?;
+        let claim = maintenance_claim(&target.home)?;
+        let needs_enrollment = plan
+            .restore_bootstrap(&claim, Duration::from_secs(1), &CancelSignal::new())
+            .await?;
+        assert!(!needs_enrollment);
+
+        let actual: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path)?)?;
+        let python: serde_yaml::Value = serde_yaml::from_slice(&fs::read(expected)?)?;
+        assert!(actual == python, "bootstrap differs from Python merge");
+        assert_eq!(mode(&path)?, 0o600);
+        let mut old_bytes = Vec::new();
+        original.read_to_end(&mut old_bytes)?;
+        assert!(
+            old_bytes == DESTINATION_BOOTSTRAP,
+            "bootstrap was overwritten in place"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_lock_contention_preserves_old_bytes() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let path = target.home.join("bootstrap.yaml");
+    fs::write(&path, DESTINATION_BOOTSTRAP)?;
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    archive(
+        &output,
+        &[(
+            EntryType::Regular,
+            "gobby/bootstrap.yaml",
+            0o644,
+            ARCHIVED_BOOTSTRAP,
+        )],
+    )?;
+    let claim = maintenance_claim(&target.home)?;
+    let lock = try_exclusive_file_lock(&path)?.ok_or("fixture bootstrap lock was busy")?;
+    let cancel = CancelSignal::new();
+    let plan = UnpackPlan::prepare(&target.locations(), &output, false)?;
+    let error = plan
+        .restore_bootstrap(&claim, Duration::ZERO, &cancel)
+        .await
+        .expect_err("bootstrap restore must wait for the Python-compatible lock");
+    assert!(error.to_string().contains("bootstrap.yaml lock"));
+    assert!(fs::read(&path)? == DESTINATION_BOOTSTRAP);
+    cancel.cancel();
+    let interrupted = plan
+        .restore_bootstrap(&claim, Duration::from_secs(1), &cancel)
+        .await
+        .expect_err("cancelled bootstrap restore must stop waiting")
+        .to_string();
+    assert!(interrupted.to_ascii_lowercase().contains("interrupt"));
+    assert!(fs::read(&path)? == DESTINATION_BOOTSTRAP);
+    drop(lock);
+    Ok(())
+}
+
+#[test]
+fn invalid_archived_bootstrap_refuses_before_any_write() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let path = target.home.join("bootstrap.yaml");
+    fs::write(&path, DESTINATION_BOOTSTRAP)?;
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let invalid_yaml = b"api_key: [fixture-parser-marker";
+    for (restore_identity, contents, reason) in [
+        (false, invalid_yaml.as_slice(), "bootstrap"),
+        (true, ARCHIVED_BOOTSTRAP, "machine"),
+    ] {
+        archive(
+            &output,
+            &[(EntryType::Regular, "gobby/bootstrap.yaml", 0o600, contents)],
+        )?;
+        let error = UnpackPlan::prepare(&target.locations(), &output, restore_identity)
+            .expect_err("invalid bootstrap restore must fail at preparation")
+            .to_string();
+        assert!(error.to_ascii_lowercase().contains(reason));
+        assert!(!error.contains("fixture-parser-marker"));
+        assert!(!error.contains("archive-fixture-key"));
+        assert!(fs::read(&path)? == DESTINATION_BOOTSTRAP);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_restore_can_publish_on_a_new_installation() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let path = target.home.join("bootstrap.yaml");
+    assert!(!path.exists());
+    archive(
+        &output,
+        &[(
+            EntryType::Regular,
+            "gobby/bootstrap.yaml",
+            0o644,
+            REMOTE_BOOTSTRAP,
+        )],
+    )?;
+    let claim = maintenance_claim(&target.home)?;
+    let plan = UnpackPlan::prepare(&target.locations(), &output, true)?;
+    assert!(
+        plan.restore_bootstrap(&claim, Duration::from_secs(1), &CancelSignal::new())
+            .await?,
+        "a restored remote node without a key needs enrollment"
+    );
+    let actual: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&path)?)?;
+    assert_eq!(actual["datastore_mode"].as_str(), Some("remote"));
+    assert_eq!(mode(&path)?, 0o600);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_restore_refuses_remote_mode_during_pending_rotation() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let path = target.home.join("bootstrap.yaml");
+    archive(
+        &output,
+        &[(
+            EntryType::Regular,
+            "gobby/bootstrap.yaml",
+            0o600,
+            REMOTE_BOOTSTRAP,
+        )],
+    )?;
+    let claim = maintenance_claim(&target.home)?;
+    let plan = UnpackPlan::prepare(&target.locations(), &output, false)?;
+    fs::write(&path, DESTINATION_BOOTSTRAP)?;
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    let error = plan
+        .restore_bootstrap(&claim, Duration::from_secs(1), &CancelSignal::new())
+        .await
+        .expect_err("a rotation staged after preparation still blocks remote publication")
+        .to_string();
+    assert!(error.contains("rotation"));
+    assert!(!error.contains("pending-fixture"));
+    assert!(!error.contains("previous-fixture"));
+    assert!(fs::read(&path)? == DESTINATION_BOOTSTRAP);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_publication_refusal_preserves_the_previous_file() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    let path = target.home.join("bootstrap.yaml");
+    let previous = target.home.join("bootstrap-before.yaml");
+    fs::write(&path, DESTINATION_BOOTSTRAP)?;
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    archive(
+        &output,
+        &[(
+            EntryType::Regular,
+            "gobby/bootstrap.yaml",
+            0o600,
+            ARCHIVED_BOOTSTRAP,
+        )],
+    )?;
+    let claim = maintenance_claim(&target.home)?;
+    let plan = UnpackPlan::prepare(&target.locations(), &output, false)?;
+    fs::rename(&path, &previous)?;
+    symlink(&previous, &path)?;
+    let error = plan
+        .restore_bootstrap(&claim, Duration::from_secs(1), &CancelSignal::new())
+        .await
+        .expect_err("bootstrap publication must refuse a changed destination")
+        .to_string();
+    assert!(error.contains("bootstrap"));
+    assert!(!error.contains("destination-fixture-key"));
+    assert_eq!(fs::read_link(&path)?, previous);
+    assert!(fs::read(&previous)? == DESTINATION_BOOTSTRAP);
+    Ok(())
+}
+
+#[test]
+fn unpack_refuses_misspelled_or_misplaced_bootstrap_control_members() -> TestResult {
+    let target = Installation::new()?;
+    let output = target.output();
+    for (kind, name) in [
+        (EntryType::Regular, "gobby/BOOTSTRAP.YAML"),
+        (EntryType::Regular, "gobby/MACHINE_ID"),
+        (EntryType::Regular, "gobby/.bootstrap.yaml.lock"),
+        (EntryType::Directory, "gobby/bootstrap.yaml"),
+        (EntryType::Regular, "gobby/bootstrap.yaml/extra"),
+    ] {
+        archive(&output, &[(kind, name, 0o600, b"")])?;
+        let error = UnpackPlan::prepare(&target.locations(), &output, false)
+            .expect_err("a malformed bootstrap control member must be refused");
+        assert!(error.to_string().contains("control path"));
+    }
     Ok(())
 }
 

@@ -30,6 +30,7 @@ fn machine(code: i32) -> (TempDir, OperatorContext) {
         search_path: None,
         session: None,
         daemon_url: None,
+        cargo_target_dir: None,
     };
     (root, context)
 }

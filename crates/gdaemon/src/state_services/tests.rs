@@ -1,4 +1,6 @@
 mod exit_budget;
+#[cfg(unix)]
+mod restart;
 
 use super::*;
 use gobby_core::bootstrap::RouteBackend;
@@ -263,6 +265,51 @@ pub(crate) fn launching_settler(
     ))
 }
 
+/// Launches reach the native host only while its owner runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_owner_of_the_host_binds_selected_launches_until_it_stops() -> Result<()> {
+    use crate::hub_launch::native::NativeLaunches;
+    let mut extensions = gobby_core::family::Extensions::new();
+    extensions.insert(NativeLaunches::default());
+    let families = terminal_process_with(RouteBackend::Native, extensions)?;
+    let launches = families
+        .ctx
+        .extension::<NativeLaunches>()
+        .context("native launches are selected")?;
+    assert!(launches.runtime().is_none(), "nothing owns the host yet");
+    let pool = families
+        .ctx
+        .serve_pool()
+        .context("the process has a serve pool")?;
+    let options = HostOptions {
+        machine_id: Uuid::from_u128(5).to_string(),
+        ..HostOptions::default()
+    };
+    let supervisor = Arc::new(gobby_terminals::host::HostSupervisor::new(
+        options.clone(),
+        Arc::new(EmptyAuthority),
+    ));
+    let (_streams, received) = tokio::sync::mpsc::unbounded_channel();
+    let fence = gobby_core::write_fence::WriteFence::new("fixture", 1);
+
+    let owner = host_owner::HostOwner::start(
+        &families.ctx,
+        &pool,
+        supervisor,
+        &options,
+        Some((fence, received)),
+    )?;
+    assert!(launches.runtime().is_some(), "the owner binds its spawner");
+
+    drop(owner);
+    assert!(
+        launches.runtime().is_none(),
+        "a stopped owner launches nothing"
+    );
+    Ok(())
+}
+
 /// Services that own only `terminals` and `retention`.
 pub(crate) fn services(
     terminals: Option<gobby_terminals::family::TerminalFamily>,
@@ -273,6 +320,7 @@ pub(crate) fn services(
         retention,
         liveness: None,
         bm25_repair: None,
+        config_publication: None,
         terminals,
         #[cfg(unix)]
         composer: None,

@@ -53,6 +53,9 @@ struct StartConfigChannel(Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch
 
 /// Give the tool registry a receiver before family preparation publishes its first epoch.
 pub(crate) fn install_config_channel(extensions: &mut Extensions) -> watch::Receiver<ConfigEpoch> {
+    if let Some(channel) = extensions.get::<StartConfigChannel>() {
+        return channel.1.clone();
+    }
     let (publisher, config) = config_channel(ConfigEpoch::unpublished());
     extensions.insert(StartConfigChannel(publisher, config.clone()));
     config

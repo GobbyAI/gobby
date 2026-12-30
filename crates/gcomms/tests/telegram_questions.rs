@@ -1020,11 +1020,12 @@ async fn typed_question_classification_has_no_feedback_and_tracks_terminal_outco
     assert_eq!(harness.comms.sent().len(), sends_after_other);
     assert!(harness.pending.resolves().is_empty());
 
+    // The chat has moved to another session: a reply to the question still answers it.
     harness.comms.state().binding = Some((OTHER_SESSION_ID, "dm:42".into()));
-    assert_eq!(
+    assert!(matches!(
         harness.controller.classify(&channel, &reply).await.unwrap(),
-        QuestionRoute::Terminal(OperatorQuestionFeedback::AlreadyResolved)
-    );
+        QuestionRoute::Answer(_)
+    ));
     harness.terminal_answer("native-tool-id", &input).await;
     assert_eq!(finished(task).await, None);
     assert_eq!(
@@ -1235,11 +1236,11 @@ async fn operator_drain_classifies_terminal_replies_with_the_registered_controll
             }
             "stale explicit reply" => {
                 source.id = Uuid::new_v4();
-                OperatorQuestionFeedback::AlreadyResolved
+                OperatorQuestionFeedback::ChooseOther
             }
             "no longer attached" => {
                 harness.comms.state().binding = None;
-                OperatorQuestionFeedback::AlreadyResolved
+                OperatorQuestionFeedback::ChooseOther
             }
             "no Other" => OperatorQuestionFeedback::ChooseOther,
             "empty Other" => {
@@ -1516,6 +1517,41 @@ async fn test_wrong_session_cannot_answer() {
         .await;
     assert_eq!(harness.pending.resolves(), vec![harness.terminal_resolve()]);
     assert_eq!(finished(task).await, None);
+}
+
+/// Of the place an answer comes from, only the channel's id counts, as Josh decided for #27264.
+#[tokio::test(start_paused = true)]
+async fn an_answer_counts_after_the_chat_moved_on() {
+    let harness = Harness::new();
+    let task = harness.start(two_question_input()).await;
+    let prompt = harness.prompt();
+    harness.comms.state().binding = None;
+
+    let elsewhere = [
+        ("chat_id", json!("43")),
+        ("message_thread_id", json!("9")),
+        ("callback_source_id", json!(Uuid::new_v4())),
+        ("callback_session_id", json!(OTHER_SESSION_ID)),
+    ];
+    let mut press = callback(json!(0), 0);
+    let mut other = callback(json!("other"), 1);
+    for (key, value) in elsewhere {
+        press.metadata_json[key] = value.clone();
+        other.metadata_json[key] = value;
+    }
+    for (message, answer) in [(&press, "answer_remaining"), (&other, "reply_with_answer")] {
+        assert!(harness.handle(message).await);
+        assert_eq!(harness.comms.last_sent().content, feedback(answer));
+    }
+
+    harness.comms.state().stored_reply_source = Some(prompt);
+    let reply = json!({"chat_id": "42", "reply_to_message_id": "prompt"});
+    assert!(harness.handle(&typed("Svelte", reply)).await);
+    let output = answered(task).await;
+    assert_eq!(
+        answers(&output),
+        &json!({"Which framework?": "React", "Which second framework?": "Svelte"})
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -2011,7 +2047,7 @@ async fn test_witness_cancel_during_cleanup_still_retires() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn test_witness_refresh_after_detach_retires_without_content() {
+async fn test_witness_every_copy_shows_the_answers_after_a_detach() {
     let inner = Arc::new(FakeComms::new());
     inner.state().channels.push(ChannelConfig {
         id: CHANNEL_B_ID,
@@ -2052,33 +2088,19 @@ async fn test_witness_refresh_after_detach_retires_without_content() {
     );
 
     let edits = harness.comms.edits();
-    let retired: Vec<&Edit> = edits
-        .iter()
-        .filter(|e| e.message_id == detached_id)
-        .collect();
-    assert!(
-        !retired.is_empty(),
-        "the detached message was never retired"
-    );
-    let retirements = [resolution("window_closed"), resolution("telegram")];
-    for edit in &retired {
-        assert_eq!(edit.inline_keyboard, None, "a detached message got buttons");
-        assert!(
-            retirements.contains(&edit.content),
-            "a detached message got prompt or answer text: {:?}",
-            edit.content
-        );
-    }
-    assert_eq!(
-        retired.last().map(|e| e.content.clone()),
-        Some(resolution("telegram"))
-    );
-    let last_attached = edits
-        .iter()
-        .rev()
-        .find(|e| e.message_id == attached_id)
-        .expect("the attached message was refreshed");
-    assert!(last_attached.content.contains("Answer: Svelte"));
+    let copy = |message_id: Uuid| -> Vec<(String, bool)> {
+        let of_copy = edits.iter().filter(|e| e.message_id == message_id);
+        of_copy
+            .map(|e| (e.content.clone(), e.inline_keyboard.is_some()))
+            .collect()
+    };
+    let detached = copy(detached_id);
+    assert_eq!(detached, copy(attached_id), "the copies differ");
+    assert!(detached[0].1, "a partial answer keeps the buttons");
+    let (last, buttons) = detached.last().expect("the copies were refreshed");
+    assert!(last.contains("Answer: React") && last.contains("Answer: Svelte"));
+    assert!(last.ends_with(&resolution("telegram")), "{last}");
+    assert!(!buttons, "the resolved question kept its buttons");
 }
 
 #[tokio::test(start_paused = true)]

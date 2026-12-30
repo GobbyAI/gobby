@@ -38,6 +38,8 @@ mod operations;
 mod remote;
 #[path = "mcp_external_dispatch/resource.rs"]
 mod resource;
+#[path = "mcp_external_dispatch/socket.rs"]
+mod socket;
 
 const PROJECT: Uuid = Uuid::from_u128(901);
 const FOREIGN: Uuid = Uuid::from_u128(902);
@@ -253,7 +255,7 @@ async fn a_policy_rewrite_resolves_the_final_server_in_the_authorized_project() 
     let entry = world.entry(true);
     let refused = call(&entry, PROJECT, SERVER, "rewrite", json!({}), None, BUDGET).await;
     assert!(!matches!(refused.form, RestForm::ToolResult));
-    assert_eq!(refused.result["error_code"], "SERVER_UNAVAILABLE");
+    assert_eq!(refused.result["error_code"], "SERVER_NOT_FOUND");
     assert!(!world.home.path().join("launches").exists());
     world
         .db

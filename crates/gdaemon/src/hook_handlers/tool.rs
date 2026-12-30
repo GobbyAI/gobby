@@ -187,18 +187,19 @@ pub async fn before_tool(
         return Ok(shell_cwd_refusal(admission.node_origin, detail.as_deref()));
     }
 
+    let session = admission.session_id;
     let fallback_project;
     let project = match admission.project_id.as_deref().filter(|id| !id.is_empty()) {
         Some(id) => Some(id),
         None => {
-            fallback_project = required(ports.resolve_project(event.cwd.as_deref())).await?;
+            fallback_project =
+                required(session, ports.resolve_project(event.cwd.as_deref())).await?;
             fallback_project.as_deref()
         }
     };
-    let session = admission.session_id;
     if let Some(session) = session {
         if event.source == SessionSource::Grok && admission.grok_subagent_bound {
-            required(ports.bind_grok_subagent(event, session)).await?;
+            required(Some(session), ports.bind_grok_subagent(event, session)).await?;
         }
         let transition = event
             .lifecycle
@@ -234,15 +235,19 @@ pub async fn before_tool(
         let empty = Map::new();
         let input = match input {
             None => &empty,
-            Some(value) => value.as_object().ok_or_else(|| HandlerError::Handler {
-                message: "Skill tool input must be an object".into(),
+            Some(value) => value.as_object().ok_or_else(|| {
+                warn_failure(session, "skill input not an object");
+                HandlerError::Handler {
+                    message: "Skill tool input must be an object".into(),
+                }
             })?,
         };
         let resolved = FenceCapture::cut(ports.resolve_skill(input, project, session));
-        match resolved
-            .await
-            .unwrap_or(Err(BeforeToolSkillError::Unreadable))
-        {
+        let (resolved, unreadable) = match resolved.await {
+            Ok(resolved) => (resolved, "installed skills unreadable"),
+            Err(_) => (Err(BeforeToolSkillError::Unreadable), "cutoff passed"),
+        };
+        match resolved {
             Ok(Some(response)) => {
                 if response.decision == HookDecision::Block {
                     finish_tool(event, ports, session).await;
@@ -255,6 +260,7 @@ pub async fn before_tool(
                 return Ok(HookResponse::default());
             }
             Err(error @ BeforeToolSkillError::Unreadable) => {
+                warn_failure(session, unreadable);
                 finish_tool(event, ports, session).await;
                 return Err(HandlerError::SeamUnavailable {
                     message: error.to_string(),
@@ -307,6 +313,7 @@ async fn prepare_tool_ownership(
         .as_deref()
         .filter(|id| !id.is_empty());
     let mut binding_started = false;
+    let started = Instant::now();
     let result = FenceCapture::cut(async {
         if roots.is_some() && execution.is_none() {
             return Err(Refused("Git operation blocked: a durable tool execution ID is required. Retry through a tool call that provides its execution ID.".into()));
@@ -326,9 +333,18 @@ async fn prepare_tool_ownership(
     let error = match result {
         Ok(Ok(())) => return Ok(None),
         Ok(Err(error)) => error,
-        Err(passed) => Handler(HandlerError::SeamUnavailable {
-            message: passed.to_string(),
-        }),
+        Err(passed) => {
+            tracing::warn!(
+                target: "gobby.hooks",
+                session_id = %session,
+                reason = %"ownership preparation cutoff passed",
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "BeforeTool handler failed"
+            );
+            Handler(HandlerError::SeamUnavailable {
+                message: passed.to_string(),
+            })
+        }
     };
 
     let refusal = match (roots.is_some(), error) {
@@ -383,13 +399,29 @@ async fn best_effort(step: &'static str, effect: BoxFut<'_, Result<(), HandlerEr
 }
 
 /// A step the decision depends on, ended at the hook's cutoff.
-async fn required<T>(step: BoxFut<'_, Result<T, HandlerError>>) -> Result<T, HandlerError> {
+async fn required<T>(
+    session: Option<Uuid>,
+    step: BoxFut<'_, Result<T, HandlerError>>,
+) -> Result<T, HandlerError> {
     match FenceCapture::cut(step).await {
         Ok(done) => done.map_err(unanswered),
-        Err(passed) => Err(HandlerError::SeamUnavailable {
-            message: passed.to_string(),
-        }),
+        Err(passed) => {
+            warn_failure(session, "cutoff passed");
+            Err(HandlerError::SeamUnavailable {
+                message: passed.to_string(),
+            })
+        }
     }
+}
+
+/// Logs the fixed reason of a failure that no port logs; never the tool's input.
+fn warn_failure(session: Option<Uuid>, reason: &'static str) {
+    tracing::warn!(
+        target: "gobby.hooks",
+        session_id = session.map(tracing::field::display),
+        %reason,
+        "BeforeTool handler failed"
+    );
 }
 
 /// `error` as the hook answers it: a step that failed at the cutoff refuses the tool, where

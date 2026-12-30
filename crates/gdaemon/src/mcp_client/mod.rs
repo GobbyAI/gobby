@@ -8,6 +8,7 @@ mod http;
 pub mod launch_env;
 #[cfg(unix)]
 mod launch_files;
+mod probe;
 mod sse;
 mod stdio;
 pub mod wire;
@@ -24,7 +25,7 @@ use rmcp::model::{
     CallToolRequest, CallToolRequestParams, ClientRequest, ListToolsRequest, ReadResourceRequest,
     ReadResourceRequestParams, ServerResult,
 };
-use rmcp::service::{PeerRequestOptions, RequestHandle, RunningService};
+use rmcp::service::{PeerRequestOptions, RequestHandle};
 use rmcp::{Peer, RoleClient, ServiceError};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -148,7 +149,7 @@ enum Circuit {
 
 /// A connected server: its MCP session and, for stdio, the process tree that serves it.
 struct Launched {
-    service: RunningService<RoleClient, ()>,
+    service: probe::Session,
     child: Option<gobby_core::child::OwnedChild>,
 }
 
@@ -186,7 +187,7 @@ const SESSION_CLOSE: Duration = Duration::from_secs(6);
 struct Connection {
     fingerprint: [u8; 32],
     peer: Peer<RoleClient>,
-    service: Mutex<Option<RunningService<RoleClient, ()>>>,
+    service: Mutex<Option<probe::Session>>,
     child: tokio::sync::Mutex<Option<gobby_core::child::OwnedChild>>,
     /// Set when a message could not be delivered: the connection takes no further request.
     failed: AtomicBool,

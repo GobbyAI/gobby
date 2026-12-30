@@ -36,6 +36,7 @@ pub(crate) struct QaRequest<'a> {
     /// The caller's verified project. `None` only for a daemon-owned call.
     pub caller_project: Option<&'a str>,
     pub machine: Option<&'a str>,
+    pub max_plan_bytes: u64,
 }
 
 /// The artifact columns of the root task that this pass reads.
@@ -308,8 +309,11 @@ async fn coverage_in(
     };
     let (folder, path, bytes) = blocking({
         let (project, plan_path) = (project.clone(), plan_path.clone());
+        let max_plan_bytes = request.max_plan_bytes;
         move || {
-            let folder = PlanFolder::open(PathBuf::from(checkout), &project).map_err(invalid)?;
+            let folder =
+                PlanFolder::open_with_limit(PathBuf::from(checkout), &project, max_plan_bytes)
+                    .map_err(invalid)?;
             let path = folder.relative(Path::new(&plan_path)).map_err(invalid)?;
             let bytes = folder.read(&path).map_err(invalid)?;
             Ok((Arc::new(folder), path, bytes))

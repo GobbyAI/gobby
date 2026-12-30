@@ -28,28 +28,30 @@ pub(super) struct Caller {
     pub session: Uuid,
     pub project: Uuid,
     pub machine: Uuid,
+    max_plan_bytes: u64,
 }
 
 impl Caller {
     pub(super) async fn admit(
         tx: &Transaction<'_>,
-        context: &ToolContext,
+        request: &super::ReviewRequest<'_>,
     ) -> Result<Self, EvidenceError> {
-        Self::admit_inner(tx, context, false).await
+        Self::admit_inner(tx, request, false).await
     }
 
     pub(super) async fn admit_for_publication(
         tx: &Transaction<'_>,
-        context: &ToolContext,
+        request: &super::ReviewRequest<'_>,
     ) -> Result<Self, EvidenceError> {
-        Self::admit_inner(tx, context, true).await
+        Self::admit_inner(tx, request, true).await
     }
 
     async fn admit_inner(
         tx: &Transaction<'_>,
-        context: &ToolContext,
+        request: &super::ReviewRequest<'_>,
         publishing: bool,
     ) -> Result<Self, EvidenceError> {
+        let context = request.context;
         let unauthorized =
             || EvidenceError::refusal("unauthorized_seat", "live project session required");
         let (session, project, user) = match &context.caller {
@@ -97,6 +99,7 @@ impl Caller {
             session,
             project,
             machine,
+            max_plan_bytes: request.max_plan_bytes,
         })
     }
 }
@@ -192,6 +195,7 @@ impl ReviewFile {
             .collect::<Result<Vec<_>, _>>()?;
         let path = path.to_path_buf();
         let project = caller.project.to_string();
+        let max_plan_bytes = caller.max_plan_bytes;
         block(move || {
             let overlays = overlays.iter().map(Path::new).collect::<Vec<_>>();
             let root = gobby_plans::checkout::select_plan_root(
@@ -201,7 +205,9 @@ impl ReviewFile {
                 primary.as_ref().ok().map(PathBuf::as_path),
             )
             .map_err(|_| invalid_path())?;
-            let folder = Arc::new(PlanFolder::open(root, &project).map_err(file_error)?);
+            let folder = Arc::new(
+                PlanFolder::open_with_limit(root, &project, max_plan_bytes).map_err(file_error)?,
+            );
             let relative = folder.relative(&path).map_err(file_error)?;
             Ok((folder, relative))
         })

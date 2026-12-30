@@ -34,6 +34,7 @@ mod tests;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const PROJECT_HEADER: &str = "x-gobby-project-id";
+const CLI_INTERNAL_HEADER: &str = "x-gobby-cli-internal";
 /// An error body longer than this is dropped.
 const MAX_ERROR_BODY: usize = 16 * 1024;
 
@@ -351,6 +352,9 @@ impl OperatorClient {
         if let Some(authorization) = &self.authorization {
             request = request.header(AUTHORIZATION, authorization.clone());
         }
+        if path.starts_with(&["api", "mcp"]) {
+            request = request.header(CLI_INTERNAL_HEADER, "1");
+        }
         if !query.is_empty() {
             request = request.query(query);
         }
@@ -507,5 +511,67 @@ impl OperatorOutput {
             stderr: format!("{}\n", error.message),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_internal_tests {
+    use super::{Method, OperatorClient, CLI_INTERNAL_HEADER};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn operator_marks_only_mcp_requests_on_the_wire() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("loopback");
+        let address = listener.local_addr().expect("local address");
+        let routes: [(Method, &[&str]); 4] = [
+            (Method::POST, &["api", "mcp", "fixture", "tools", "read"]),
+            (Method::POST, &["api", "mcp", "tools", "call"]),
+            (Method::GET, &["api", "mcp", "tools"]),
+            (Method::POST, &["api", "mcp-settings"]),
+        ];
+        let request_count = routes.len();
+        let wire = tokio::spawn(async move {
+            let mut markers = Vec::with_capacity(request_count);
+            for _ in 0..request_count {
+                let (stream, _) = listener.accept().await.expect("fake request");
+                let mut stream = BufReader::new(stream);
+                let mut marker = None;
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.expect("read header") > 0 && line != "\r\n"
+                {
+                    if let Some((_, value)) = line
+                        .split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case(CLI_INTERNAL_HEADER))
+                    {
+                        marker = Some(value.trim().to_owned());
+                    }
+                    line.clear();
+                }
+                stream
+                    .into_inner()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .expect("fake reply");
+                markers.push(marker);
+            }
+            markers
+        });
+        let client =
+            OperatorClient::new(&format!("http://{address}"), None).expect("operator client");
+        for (method, path) in routes {
+            client
+                .request(method, path, &[], None, None)
+                .await
+                .expect("loopback response");
+        }
+        assert_eq!(
+            wire.await.expect("captured headers"),
+            [Some("1".into()), Some("1".into()), Some("1".into()), None]
+        );
     }
 }

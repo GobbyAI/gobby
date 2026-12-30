@@ -36,9 +36,7 @@ MAX_WAITING_FUTURES = 65_536
 # still goes alone.
 MAX_BATCH_BYTES = 1024 * 1024
 # A publish call splits into ops of at most this many encoded bytes, so no request body grows
-# with the call. The cap sits above MAX_BATCH_BYTES because each subscriber queues 16 batches
-# (gdaemon broker.rs MAX_QUEUED_BATCHES); finer ops could retire a slow subscriber on a burst
-# that one op accepts today. A frame above the cap goes alone in its own op.
+# with the call. A frame above the cap goes alone in its own op.
 PUBLISH_CHUNK = 4 * 1024 * 1024
 
 # A publish or bind that outlives this deadline is ambiguous, so its generation retires and the

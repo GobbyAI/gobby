@@ -6,6 +6,8 @@
 
 use std::sync::atomic::Ordering;
 
+#[cfg(unix)]
+use gobby_agents::hourly_isolation::{Step as Isolation, run as run_isolation};
 use gobby_agents::runs::{relaunch as transitions, restart};
 use gobby_agents::spawn_resume_metadata::record_provider_native_session;
 use gobby_daemon::agent_spawn::Relaunch;
@@ -23,6 +25,9 @@ use gobby_terminals::write::{
 };
 use tokio::task::JoinHandle;
 
+#[cfg(unix)]
+use super::checkout_admission::{ExpiryFixture, git};
+use super::endpoints::{OWN_BASE, OWN_KEY, SELECTOR, answering, arguments, define, served, uses};
 use super::*;
 
 const RECORDED: &str =
@@ -474,10 +479,6 @@ fn a_refusal_before_the_successor_writes_nothing() -> Result<()> {
                 "resume_unsupported_provider:synthetic-provider",
             ),
             (
-                json!({"model": "endpoint:synthetic/model"}),
-                "resume_endpoint_unavailable",
-            ),
-            (
                 json!({"cwd": null, "workspace_path": null}),
                 "resume_metadata_incomplete",
             ),
@@ -497,6 +498,215 @@ fn a_refusal_before_the_successor_writes_nothing() -> Result<()> {
             patch(pool, original.run, &metadata).await?;
         }
         assert!(effects(&io).is_empty());
+        Ok(())
+    })
+}
+
+/// A daemon that parks one run on a generation endpoint.
+fn endpoint_fixture(test: impl AsyncFnOnce(&Arc<Pool>, &Parked) -> Result<()>) -> Result<()> {
+    let mut first = served();
+    first.launch.sandbox_host = Some("first.example.test".into());
+    fixture_with_binding(answering(first), async |pool, registry, _, _, _| {
+        let original = park(pool, registry, arguments(SELECTOR)).await?;
+        test(pool, &original).await
+    })
+}
+
+#[test]
+fn a_relaunch_prepares_its_endpoint_again() -> Result<()> {
+    const BASE: &str = "https://moved.example.test/v1";
+    const KEY: &str = "synthetic-replaced-key";
+    endpoint_fixture(async |pool, original| {
+        let mut moved = served();
+        moved.launch.model = "reloaded".into();
+        moved.launch.api_base = Some(BASE.into());
+        moved.launch.api_token = Some(KEY.into());
+        moved.launch.sandbox_host = Some("moved.example.test".into());
+        moved.launch.is_local = false;
+        moved.local_context = None;
+        let (host, io) = next_host(pool, answering(moved))?;
+        let run = started(host.relaunch(original.run).await);
+
+        assert_eq!(
+            *io.endpoint_requests.lock().unwrap(),
+            [(MACHINE.parse()?, "droid".to_owned(), SELECTOR.to_owned())]
+        );
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        let payload = payload.expect("a launch payload");
+        assert_eq!(payload.model.as_deref(), Some("reloaded"));
+        uses(&payload, Some(BASE), Some(KEY));
+        let allowed = &payload.sandbox.allowed_domains;
+        assert!(allowed.contains(&"moved.example.test".to_owned()));
+        assert!(!allowed.contains(&"first.example.test".to_owned()));
+
+        let row = run_row(pool, run).await?;
+        assert_eq!(row["model"], "reloaded");
+        assert_eq!(row["is_local"], false);
+        let metadata = &row["resume_metadata_json"];
+        assert_eq!(metadata["model"], SELECTOR);
+        // The first launch's observation is not inherited.
+        for key in ["_local_context_route", "_local_context_observation"] {
+            assert_eq!(
+                metadata["initial_variables"].get(key),
+                Some(&Value::Null),
+                "{key}"
+            );
+        }
+        assert!(!stored(pool).await?.to_string().contains(KEY));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refused_endpoint_leaves_the_run_parked() -> Result<()> {
+    endpoint_fixture(async |pool, original| {
+        let (host, io) = next_host(
+            pool,
+            FakeIo {
+                endpoint: Mutex::new(Some(Err("The endpoint is refused"))),
+                ..FakeIo::default()
+            },
+        )?;
+        let before = stored(pool).await?;
+        assert_eq!(
+            host.relaunch(original.run).await?,
+            Relaunch::Refused {
+                run: None,
+                error: "The endpoint is refused".into()
+            }
+        );
+        assert_eq!(stored(pool).await?, before);
+        assert!(effects(&io).is_empty());
+        Ok(())
+    })
+}
+
+/// Relaunch, change something while the endpoint is prepared, and let the relaunch go on.
+async fn relaunch_during(
+    pool: &Arc<Pool>,
+    original: &Parked,
+    change: impl AsyncFnOnce() -> Result<()>,
+) -> Result<(Outcome, Arc<FakeIo>)> {
+    let pause = Arc::new(Pause::default());
+    let mut io = answering(served());
+    io.endpoint_pause = Some(Arc::clone(&pause));
+    let (host, io) = next_host(pool, io)?;
+    let mut task = spawn_relaunch(&host, original.run);
+    tokio::select! {
+        () = pause.entered.notified() => {}
+        ended = &mut task => panic!("the endpoint was never prepared: {ended:?}"),
+    }
+    change().await?;
+    pause.release.notify_one();
+    Ok((task.await?, io))
+}
+
+#[test]
+fn a_daemon_replaced_while_the_endpoint_loads_changes_nothing() -> Result<()> {
+    endpoint_fixture(async |pool, original| {
+        let before = stored(pool).await?;
+        let (outcome, io) =
+            relaunch_during(pool, original, async || store_epoch(pool, 2).await).await?;
+        assert!(
+            matches!(
+                outcome,
+                Err(gobby_daemon::agent_spawn::SpawnError::Unavailable)
+            ),
+            "{outcome:?}"
+        );
+        assert!(effects(&io).is_empty());
+        assert_eq!(stored(pool).await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_definition_disabled_while_the_endpoint_loads_refuses_the_relaunch() -> Result<()> {
+    endpoint_fixture(async |pool, original| {
+        let (outcome, io) = relaunch_during(pool, original, async || {
+            let changed = pool
+                .get()
+                .await?
+                .execute(
+                    "UPDATE agent_definitions SET enabled = false
+                     WHERE name = 'synthetic-open-recipient'",
+                    &[],
+                )
+                .await?;
+            anyhow::ensure!(changed == 1, "the fixture definition is missing");
+            Ok(())
+        })
+        .await?;
+        assert_eq!(
+            outcome?,
+            Relaunch::Refused {
+                run: None,
+                error: "resume_agent_definition_unavailable:synthetic-open-recipient".into()
+            }
+        );
+        assert_restored(pool, original).await?;
+        assert!(effects(&io).is_empty());
+        Ok(())
+    })
+}
+
+/// A daemon that parks one run whose definition names its own address and key.
+fn own_address_fixture(test: impl AsyncFnOnce(&Arc<Pool>, &Parked) -> Result<()>) -> Result<()> {
+    fixture_with_binding(FakeIo::default(), async |pool, registry, _, _, _| {
+        define(pool, json!({"api_base": OWN_BASE, "api_token": OWN_KEY})).await?;
+        let original = park(pool, registry, arguments("plain-model")).await?;
+        test(pool, &original).await
+    })
+}
+
+#[test]
+fn a_relaunch_uses_the_address_and_key_its_definition_names_now() -> Result<()> {
+    const MOVED: &str = "https://moved.example.test/v1";
+    const KEY: &str = "synthetic-replaced-key";
+    own_address_fixture(async |pool, original| {
+        let own = json!({"api_base": MOVED, "api_token": "$secret:fixture_key"});
+        define(pool, own).await?;
+        let (host, io) = next_host(
+            pool,
+            FakeIo {
+                secret: Some(("fixture_key", KEY)),
+                ..FakeIo::default()
+            },
+        )?;
+        started(host.relaunch(original.run).await);
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        uses(&payload.expect("a launch payload"), Some(MOVED), Some(KEY));
+        assert!(!stored(pool).await?.to_string().contains(KEY));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_relaunch_refuses_a_definition_whose_key_it_may_not_or_cannot_read() -> Result<()> {
+    own_address_fixture(async |pool, original| {
+        for (token, error) in [
+            (
+                "${DATABASE_URL}",
+                "An agent definition cannot use the daemon's own credentials",
+            ),
+            (
+                "$secret:absent",
+                "The secret that the agent definition's api_token names is unavailable",
+            ),
+        ] {
+            define(pool, json!({"api_token": token})).await?;
+            let (host, io) = next_host(pool, FakeIo::default())?;
+            let before = stored(pool).await?;
+            assert_eq!(
+                host.relaunch(original.run).await?,
+                Relaunch::Refused {
+                    run: None,
+                    error: error.into()
+                }
+            );
+            assert_eq!(stored(pool).await?, before);
+            assert!(effects(&io).is_empty());
+        }
         Ok(())
     })
 }
@@ -666,10 +876,12 @@ async fn relaunch_behind(
             let task = spawn_relaunch(host, original);
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
+                    // pg_stat_activity would stay as first read in this transaction, without a
+                    // connection the relaunch opens later.
                     let blocked: bool = tx
                         .query_one(
-                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                             WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted
+                             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
                             &[],
                         )
                         .await?
@@ -828,13 +1040,23 @@ async fn stopped_launch(pool: &Arc<Pool>, original: Uuid) -> Result<Uuid> {
 
 #[test]
 fn a_stop_after_a_live_launch_finishes_the_hand_off_once() -> Result<()> {
-    for phase in ["launch_requested", "runtime_persisted"] {
+    for phase in ["launch_requested", "runtime_persisted", "finalized"] {
         relaunch_fixture(async |pool, registry, _| {
             let original = park(pool, registry, spawn_arguments()).await?;
             let run = stopped_launch(pool, original.run).await?;
             promote_terminal(pool, run).await?;
-            // The second phase is the stop between the start's writes.
-            patch(pool, run, &json!({"daemon_stop_resume_phase": phase})).await?;
+            if phase == "finalized" {
+                // The write of the first hook.
+                let relaunch = transitions::Relaunch {
+                    original: original.run,
+                    successor: run,
+                    child_session: original.child,
+                };
+                transitions::finalize(pool, relaunch).await?;
+            } else {
+                // The second phase is the stop between the start's writes.
+                patch(pool, run, &json!({"daemon_stop_resume_phase": phase})).await?;
+            }
 
             let (next, io) = next_host(pool, FakeIo::default())?;
             assert_eq!(next.settle_relaunches().await?, 1, "{phase}");
@@ -955,15 +1177,16 @@ fn an_unconfirmed_prompt_is_stopped_by_the_relaunch_alone() -> Result<()> {
             pool.get()
                 .await?
                 .execute(
-                    "UPDATE agent_runs r SET resume_metadata_json = r.resume_metadata_json
+                    "UPDATE agent_runs r SET status = 'running',
+                         resume_metadata_json = r.resume_metadata_json
                          || jsonb_build_object('native_spawn_phase', 'prompt',
                              'native_spawn_prompt_terminal_generation', t.attempt_generation)
                      FROM terminals t WHERE r.id = $1 AND t.agent_run_id = r.id",
                     &[&prompted],
                 )
                 .await?;
+            paste_launch_prompt(pool, prompted).await?;
         }
-        paste_launch_prompt(pool, ordinary).await?;
 
         let (recovery, recovery_io) = next_host(pool, FakeIo::default())?;
         binding.send_replace(Some(recovery));
@@ -992,7 +1215,7 @@ fn an_unconfirmed_prompt_is_stopped_by_the_relaunch_alone() -> Result<()> {
         // The process still runs and its stop is not confirmed: nothing is parked.
         assert_eq!(next.settle_relaunches().await?, 0);
         assert!(effects(&io).is_empty());
-        assert_eq!(run_row(pool, run).await?["status"], "pending");
+        assert_eq!(run_row(pool, run).await?["status"], "running");
 
         assert_eq!(next.settle_relaunches().await?, 1);
         let runs = successors(pool, run).await?;
@@ -1186,4 +1409,261 @@ fn the_retry_relaunches_a_parked_run_without_a_task() -> Result<()> {
         assert_eq!(launches(&io), 1);
         Ok(())
     })
+}
+
+/// A relaunch starts in the checkout of its own run and keeps it from expiry. The checkout and
+/// the run of another agent stay as they were.
+#[cfg(unix)]
+#[test]
+fn a_relaunch_touches_only_the_checkout_of_its_run() -> Result<()> {
+    const CLONE: &str = "SELECT to_jsonb(c) FROM clones c WHERE id = $1";
+    relaunch_fixture(async |pool, registry, _| {
+        let own = ExpiryFixture::new(pool, "active").await?;
+        let family = own.family(pool, None);
+        let other = tempfile::tempdir()?;
+        let other_path = other.path().canonicalize()?;
+        git(&other_path, &["init", "--quiet", "--initial-branch=main"])?;
+        let clone = Uuid::new_v4();
+        pool.get()
+            .await?
+            .execute(
+                "INSERT INTO clones (id, project_id, machine_id, clone_path, branch_name, status)
+                 VALUES ($1, $2::text::uuid, $3::text::uuid, $4, 'main', 'active')",
+                &[&clone, &PROJECT, &MACHINE, &other_path.to_str()],
+            )
+            .await?;
+        let mut args = spawn_arguments();
+        args["clone_id"] = json!(clone);
+        let bystander = read_id(&call(registry, PARENT, args).await?, "run_id");
+        wait_for_status(pool, bystander, "running").await?;
+        let mut args = spawn_arguments();
+        args["worktree_id"] = json!(own.id);
+        let original = park(pool, registry, args).await?;
+        let before = (
+            json_of(pool, CLONE, clone).await?,
+            run_row(pool, bystander).await?,
+        );
+
+        let launch = Arc::new(Pause::default());
+        let (host, io) = next_host(
+            pool,
+            FakeIo {
+                launch_pause: Some(Arc::clone(&launch)),
+                ..FakeIo::default()
+            },
+        )?;
+        let task = spawn_relaunch(&host, original.run);
+        tokio::time::timeout(Duration::from_secs(5), launch.entered.notified()).await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE worktrees SET status = 'merged', cleanup_after = '2020-01-01T00:00:00Z'
+                 WHERE id = $1",
+                &[&own.id],
+            )
+            .await?;
+        assert_eq!(
+            run_isolation(&family, Isolation::ExpiredWorktrees, || false).await?,
+            0,
+            "expiry took the checkout of a launching successor"
+        );
+        launch.release.notify_one();
+        let run = started(task.await?);
+
+        let new = run_row(pool, run).await?;
+        assert_eq!(new["worktree_id"], json!(own.id));
+        assert_eq!(new["clone_id"], Value::Null);
+        assert_eq!(
+            session_row(pool, original.child).await?["workspace_path"],
+            json!(own.path)
+        );
+        assert_eq!(
+            run_isolation(&family, Isolation::ExpiredWorktrees, || false).await?,
+            0,
+            "expiry took the checkout of a live successor"
+        );
+        assert!(own.path.is_dir());
+        assert_eq!(io.cleanup_count.load(Ordering::SeqCst), 0);
+        assert!(other_path.is_dir());
+        assert_eq!(
+            (
+                json_of(pool, CLONE, clone).await?,
+                run_row(pool, bystander).await?,
+            ),
+            before,
+            "the other agent's checkout or run changed"
+        );
+        Ok(())
+    })
+}
+
+/// The first hook of a successor finalizes its hand-off while the launch reply is still open. It
+/// settles its own relaunch only, and the launch that comes back finds it settled.
+#[test]
+fn a_first_hook_during_the_launch_settles_only_its_own_relaunch() -> Result<()> {
+    relaunch_fixture(async |pool, registry, _| {
+        let first = park(pool, registry, spawn_arguments()).await?;
+        let second = park(pool, registry, spawn_arguments()).await?;
+        let (host, _) = next_host(
+            pool,
+            FakeIo {
+                lost_hub_replies: 1,
+                ..FakeIo::default()
+            },
+        )?;
+        let waiting = in_doubt(host.relaunch(second.run).await);
+        let second_state = async || -> Result<Value> {
+            Ok(json!([
+                run_row(pool, second.run).await?,
+                run_row(pool, waiting).await?,
+                session_row(pool, second.child).await?,
+                waiters(pool, second.run).await?,
+                waiters(pool, waiting).await?,
+                recoveries(pool, second.child).await?,
+            ]))
+        };
+        let before = second_state().await?;
+
+        let launch = Arc::new(Pause::default());
+        let (host, io) = next_host(
+            pool,
+            FakeIo {
+                launch_pause: Some(Arc::clone(&launch)),
+                ..FakeIo::default()
+            },
+        )?;
+        let task = spawn_relaunch(&host, first.run);
+        tokio::time::timeout(Duration::from_secs(5), launch.entered.notified()).await?;
+        let [run] = successors(pool, first.run).await?[..] else {
+            anyhow::bail!("the relaunch has no single successor");
+        };
+        // The write of the first hook.
+        transitions::finalize(
+            pool,
+            transitions::Relaunch {
+                original: first.run,
+                successor: run,
+                child_session: first.child,
+            },
+        )
+        .await?;
+        launch.release.notify_one();
+
+        assert_eq!(started(task.await?), run);
+        assert_eq!(launches(&io), 1);
+        let new = run_row(pool, run).await?;
+        assert_eq!(new["status"], "running");
+        assert_eq!(new["pid"], 12345);
+        assert_eq!(
+            new["resume_metadata_json"]["daemon_stop_resume_phase"],
+            "finalized"
+        );
+        assert_eq!(waiters(pool, run).await?, json!([PARENT]));
+        assert_eq!(
+            recoveries(pool, first.child)
+                .await?
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "the parent is told once"
+        );
+        assert_eq!(second_state().await?, before, "the other relaunch changed");
+        Ok(())
+    })
+}
+
+/// The successor is written only while its project and definition still allow it. The change
+/// lands after the relaunch checked both and before it writes.
+#[test]
+fn authority_that_ends_before_the_successor_is_refused() -> Result<()> {
+    for (change, expected) in [
+        (
+            "DELETE FROM agent_definitions WHERE name = 'synthetic-open-recipient'",
+            "resume_agent_definition_unavailable:synthetic-open-recipient",
+        ),
+        (
+            "UPDATE agent_definitions SET enabled = false WHERE name = 'synthetic-open-recipient'",
+            "resume_agent_definition_unavailable:synthetic-open-recipient",
+        ),
+        (
+            "WITH elsewhere AS (INSERT INTO projects (id, name)
+                 VALUES ('91000000-0000-4000-8000-0000000000ff', 'elsewhere') RETURNING id)
+             UPDATE sessions SET project_id = elsewhere.id FROM elsewhere
+             WHERE sessions.agent_run_id IN (SELECT id FROM agent_runs
+                 WHERE terminal_reason = 'daemon_stop')",
+            "resume_preflight_failed:",
+        ),
+    ] {
+        relaunch_fixture(async |pool, registry, _| {
+            let original = park(pool, registry, spawn_arguments()).await?;
+            let (host, io) = next_host(pool, FakeIo::default())?;
+            let outcome = relaunch_behind(pool, &host, original.run, async |tx| {
+                let changed = tx.execute(change, &[]).await?;
+                anyhow::ensure!(changed == 1, "{change} changed {changed} rows");
+                Ok(())
+            })
+            .await?;
+            match outcome {
+                Ok(Relaunch::Refused { run: None, error }) => {
+                    assert!(error.starts_with(expected), "{change}: {error}");
+                }
+                other => panic!("{change}: not refused: {other:?}"),
+            }
+            assert_eq!(launches(&io), 0, "{change}");
+            assert_eq!(
+                successors(pool, original.run).await?,
+                Vec::<Uuid>::new(),
+                "{change}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// A definition change that is not committed yet cannot land between the relaunch's check and
+/// its successor: nothing is written, and the committed change then refuses the run.
+#[test]
+fn a_definition_change_in_progress_holds_back_the_successor() -> Result<()> {
+    for change in [
+        "DELETE FROM agent_definitions WHERE name = 'synthetic-open-recipient'".to_owned(),
+        "UPDATE agent_definitions SET enabled = false WHERE name = 'synthetic-open-recipient'"
+            .to_owned(),
+        // A disabled row of the project goes ahead of the enabled global one.
+        format!(
+            "INSERT INTO agent_definitions
+             SELECT (jsonb_populate_record(d, jsonb_build_object(
+                 'id', gen_random_uuid(), 'project_id', '{PROJECT}', 'enabled', false))).*
+             FROM agent_definitions d WHERE d.name = 'synthetic-open-recipient'"
+        ),
+    ] {
+        relaunch_fixture(async |pool, registry, _| {
+            let original = park(pool, registry, spawn_arguments()).await?;
+            let (host, io) = next_host(pool, FakeIo::default())?;
+            let outcome = pool
+                .transaction(None, async |tx| {
+                    let changed = tx.execute(&change, &[]).await?;
+                    anyhow::ensure!(changed == 1, "{change} changed {changed} rows");
+                    Ok(spawn_relaunch(&host, original.run).await?)
+                })
+                .await?;
+            assert!(
+                matches!(outcome, Err(gobby_daemon::agent_spawn::SpawnError::Failed)),
+                "{change}: {outcome:?}"
+            );
+            assert_eq!(launches(&io), 0, "{change}");
+            assert_restored(pool, &original).await?;
+
+            match spawn_relaunch(&host, original.run).await? {
+                Ok(Relaunch::Refused { error, .. }) => assert_eq!(
+                    error, "resume_agent_definition_unavailable:synthetic-open-recipient",
+                    "{change}"
+                ),
+                other => panic!("{change}: not refused: {other:?}"),
+            }
+            assert_eq!(launches(&io), 0, "{change}");
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
