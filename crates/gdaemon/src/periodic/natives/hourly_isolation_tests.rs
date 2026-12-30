@@ -483,7 +483,7 @@ async fn unproven_checkout_results(
     git(&ignored, &["check-ignore", "private-notes.txt"])?;
     fs::write(unmerged.join("tracked.txt"), "only in this checkout")?;
     git(&unmerged, &["commit", "-am", "unmerged fixture commit"])?;
-    let safe_id = fixture.register_expired(kind, "safe", &safe).await?;
+    fixture.register_expired(kind, "safe", &safe).await?;
     let mut keep = BTreeSet::from([
         fixture.register_expired(kind, "dirty", &dirty).await?,
         fixture
@@ -585,14 +585,11 @@ async fn unproven_checkout_results(
     let (_stop, receiver) = watch::channel(false);
     let outcome = native.run(NativeStop(receiver)).await;
     ensure!(outcome.ok, "{step} failed: {:?}", outcome.error);
-    match kind {
-        Kind::Worktree => assert!(!safe.exists()),
-        Kind::Clone => {
-            keep.insert(safe_id);
-            assert_eq!(outcome.count, Some(u64::try_from(keep.len())?));
-            assert!(safe.join("tracked.txt").is_file());
-        }
-    }
+    assert!(
+        !safe.exists(),
+        "{step} must remove the checkout whose work is retained"
+    );
+    assert_eq!(outcome.count, Some(1));
     assert_eq!(
         fs::read_to_string(&notes).context("ignored checkout notes must survive expiry")?,
         "private checkout notes"
@@ -677,7 +674,25 @@ async fn expired_worktrees_keep_unproven_work_and_remove_the_safe_checkout() -> 
 }
 
 #[tokio::test]
-async fn expired_clones_remove_only_local_clean_work_retained_in_the_parent() -> Result<()> {
+async fn expired_clones_keep_unproven_work_and_remove_the_safe_checkout() -> Result<()> {
+    let (removed, refusals) = unproven_checkout_results(Kind::Clone, EXPIRED_CLONES).await?;
+    assert!(
+        removed.is_empty(),
+        "unproven clones were deleted: {removed:?}"
+    );
+    for (path, outcome) in refusals {
+        assert!(
+            matches!(&outcome, LocalRemoveOutcome::Refused { error_code: Some(code), .. }
+                if code == "checkout_expiry_unproven"),
+            "{}: {outcome:?}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_clones_need_a_local_base_and_this_machine() -> Result<()> {
     let fixture = Fixture::new().await?;
     fixture.source_checkout().await?;
     let kind = Kind::Clone;
@@ -686,30 +701,26 @@ async fn expired_clones_remove_only_local_clean_work_retained_in_the_parent() ->
     fixture
         .register_expired(kind, "retained-in-parent", &safe)
         .await?;
-    let dirty = fixture.checkout(kind, "dirty")?;
-    fs::write(dirty.join("tracked.txt"), "uncommitted fixture work")?;
-    let dirty_id = fixture.register_expired(kind, "dirty", &dirty).await?;
-
-    let unpushed = fixture.checkout(kind, "unpushed")?;
-    fs::write(unpushed.join("tracked.txt"), "work only in this clone")?;
-    git(&unpushed, &["commit", "-am", "Keep this clone-only commit"])?;
-    let unpushed_id = fixture
-        .register_expired(kind, "unpushed", &unpushed)
-        .await?;
-
-    let missing_base = fixture.checkout(kind, "missing-base")?;
-    let missing_id = fixture
-        .register_expired(kind, "missing-base", &missing_base)
-        .await?;
-    fixture
-        .pool
-        .get()
-        .await?
-        .execute(
-            "UPDATE clones SET base_branch='branch-that-does-not-exist' WHERE id=$1",
-            &[&missing_id],
-        )
-        .await?;
+    let mut keep = BTreeSet::new();
+    let mut kept = Vec::new();
+    for (branch, base) in [
+        ("missing-base", "branch-that-does-not-exist"),
+        ("remote-base", "origin/main"),
+    ] {
+        let checkout = fixture.checkout(kind, branch)?;
+        let id = fixture.register_expired(kind, branch, &checkout).await?;
+        fixture
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE clones SET base_branch=$2 WHERE id=$1",
+                &[&id, &base],
+            )
+            .await?;
+        keep.insert(id);
+        kept.push(checkout);
+    }
 
     let remote = fixture.checkout(kind, "other-machine")?;
     let remote_id = fixture
@@ -718,32 +729,18 @@ async fn expired_clones_remove_only_local_clean_work_retained_in_the_parent() ->
     fixture
         .move_to_machine(kind, remote_id, fixture.remote_machine().await?)
         .await?;
+    keep.insert(remote_id);
+    kept.push(remote);
 
     fixture.run(EXPIRED_CLONES).await?;
     assert!(
         !safe.exists(),
         "remove the clean clone with HEAD retained in the parent"
     );
-    assert_eq!(
-        fixture.rows(kind).await?,
-        BTreeSet::from([dirty_id, unpushed_id, missing_id, remote_id])
-    );
-    assert_eq!(
-        fs::read_to_string(dirty.join("tracked.txt"))?,
-        "uncommitted fixture work"
-    );
-    assert_eq!(
-        fs::read_to_string(unpushed.join("tracked.txt"))?,
-        "work only in this clone"
-    );
-    assert!(
-        missing_base.is_dir(),
-        "keep the clone when its base cannot be proven"
-    );
-    assert!(
-        remote.is_dir(),
-        "keep a clone registered to another machine"
-    );
+    assert_eq!(fixture.rows(kind).await?, keep);
+    for checkout in kept {
+        assert!(checkout.is_dir(), "{} was deleted", checkout.display());
+    }
     Ok(())
 }
 
@@ -1118,11 +1115,71 @@ async fn hourly_expiry_keeps_a_clone_with_a_live_process_in_its_descendant() -> 
         .family
         .extension::<Arc<dyn MachineEffects>>()
         .context("fixture checkout effects")?;
-    let request = LocalWorkspaceRemove {
+    fixture.run(EXPIRED_CLONES).await?;
+    // The periodic step hides the reason, so ask the deletion effect for it.
+    let outcome = effects
+        .local_workspace_remove(clone_expiry_request(&fixture, "busy-due", &checkout))
+        .await;
+    assert!(
+        matches!(&outcome,
+        LocalRemoveOutcome::Refused { error_code: Some(code), .. } if code == "worktree_in_use"),
+        "{outcome:?}"
+    );
+    assert!(descendant.is_dir());
+    assert_eq!(fixture.rows(Kind::Clone).await?, BTreeSet::from([id]));
+
+    child.kill().await?;
+    fixture.run(EXPIRED_CLONES).await?;
+    assert!(!checkout.exists());
+    assert!(fixture.rows(Kind::Clone).await?.is_empty());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hourly_expiry_keeps_a_clone_that_left_its_recorded_branch() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    fixture.source_checkout().await?;
+    let switched = fixture.checkout(Kind::Clone, "switched")?;
+    git(&switched, &["switch", "-c", "another-branch"])?;
+    let detached = fixture.checkout(Kind::Clone, "detached")?;
+    git(&detached, &["switch", "--detach"])?;
+    let keep = BTreeSet::from([
+        fixture
+            .register_expired(Kind::Clone, "switched", &switched)
+            .await?,
+        fixture
+            .register_expired(Kind::Clone, "detached", &detached)
+            .await?,
+    ]);
+    let effects = fixture
+        .family
+        .extension::<Arc<dyn MachineEffects>>()
+        .context("fixture checkout effects")?;
+
+    fixture.run(EXPIRED_CLONES).await?;
+    assert_eq!(fixture.rows(Kind::Clone).await?, keep);
+    for (branch, checkout) in [("switched", &switched), ("detached", &detached)] {
+        let outcome = effects
+            .local_workspace_remove(clone_expiry_request(&fixture, branch, checkout))
+            .await;
+        assert!(
+            matches!(&outcome, LocalRemoveOutcome::Refused { error_code: Some(code), .. }
+                if code == "checkout_expiry_unproven"),
+            "{branch}: {outcome:?}"
+        );
+        assert!(checkout.is_dir());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clone_expiry_request(fixture: &Fixture, branch: &str, checkout: &Path) -> LocalWorkspaceRemove {
+    LocalWorkspaceRemove {
         project_id: fixture.project,
         mode: WorkspaceMode::Clone,
-        path: checkout.clone(),
-        branch_name: Some("busy-due".into()),
+        path: checkout.to_owned(),
+        branch_name: Some(branch.into()),
         source_root: fixture.source.clone(),
         base_branch: Some("main".into()),
         force: false,
@@ -1130,24 +1187,8 @@ async fn hourly_expiry_keeps_a_clone_with_a_live_process_in_its_descendant() -> 
         merged_into: None,
         surface: LocalRemovalSurface::HourlyExpiry,
         leaving_session: None,
-        #[cfg(unix)]
         admission: None,
-    };
-    // The periodic slot only counts clones today. Exercise the deletion effect directly.
-    fixture.run(EXPIRED_CLONES).await?;
-    assert!(
-        matches!(effects.local_workspace_remove(request.clone()).await,
-        LocalRemoveOutcome::Refused { error_code: Some(code), .. } if code == "worktree_in_use")
-    );
-    assert!(descendant.is_dir());
-    assert_eq!(fixture.rows(Kind::Clone).await?, BTreeSet::from([id]));
-    child.kill().await?;
-    assert!(matches!(
-        effects.local_workspace_remove(request).await,
-        LocalRemoveOutcome::Removed
-    ));
-    assert!(!checkout.exists());
-    Ok(())
+    }
 }
 
 #[cfg(unix)]
