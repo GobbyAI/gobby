@@ -91,3 +91,16 @@ fn refuses_protected_gobby_state_its_child_and_a_link_to_it() {
         assert!(error.contains("protected root"), "{root:?}: {error}");
     }
 }
+
+#[test]
+fn refuses_a_user_credential_root_and_its_child() {
+    let home = TempDir::new().unwrap();
+    let gobby = home.path().join(".gobby");
+    let credentials = home.path().join(".ssh");
+    let child = credentials.join("nested");
+    fs::create_dir_all(&child).unwrap();
+    for root in [&credentials, &child] {
+        let error = check(&[text(root)], &gobby, home.path()).unwrap_err();
+        assert!(error.contains("protected root"), "{root:?}: {error}");
+    }
+}

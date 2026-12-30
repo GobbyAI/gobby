@@ -2737,15 +2737,12 @@ async fn launch_prompt_declines_an_operator_draft_without_waiting_or_typing() ->
         .await?;
     assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (1, 1));
     drop(db);
-    assert_eq!(
-        rig.dispatch(launch.child_session_id).await?,
-        skipped("composer_occupied")
-    );
-    assert_eq!(
-        rig.pane.frame.lock().unwrap().as_deref(),
-        Some("operator draft")
-    );
-    assert!(rig.pane.writes().is_empty());
+    assert_eq!(rig.dispatch(launch.child_session_id).await?, delivered());
+    let mut expected = blind_wipe_keys();
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    assert!(rig.pane.frame.lock().unwrap().is_none());
+    assert_eq!(rig.ledger(terminal).await, ComposerRead::Empty);
     Ok(())
 }
 

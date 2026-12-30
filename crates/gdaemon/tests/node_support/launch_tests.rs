@@ -1016,6 +1016,32 @@ fn codex_prunes_stale_projects_only_when_trust_is_pending() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn spawn_refuses_a_root_inside_the_hubs_credentials_before_accepting() -> Result<()> {
+    let mut case = LaunchFixture::build(false).await?;
+    let credentials = case.tree.path("home").join("synthetic-authority");
+    let child = credentials.join("nested");
+    fs::create_dir_all(&child)?;
+    case.payload.run_id = "run-hub-credentials".into();
+    case.payload.credential_authority_roots = vec![credentials.display().to_string()];
+    case.payload.sandbox.extra_write_paths = vec![child.display().to_string()];
+    let frame = json!({
+        "type": "command",
+        "v": CONTRACT_VERSION,
+        "request_id": "spawn-hub-credentials",
+        "command": "agent.spawn",
+        "payload": case.payload,
+    });
+    let reply = commands::dispatch(case.agents.clone(), Arc::new(case.context), frame).await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_write_grant", "{reply}");
+    assert_eq!(reply["error"]["stage"], "none", "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("protected root"), "{reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Result<()> {
     let mut case = LaunchFixture::build(false).await?;
     let missing = case.tree.path("home").join("absent-root");

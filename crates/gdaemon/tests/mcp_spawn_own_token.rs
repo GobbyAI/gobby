@@ -81,6 +81,28 @@ fn answer(project: &Path, name: &str) -> (u16, Value) {
     )
 }
 
+const MASK: &str = "[masked]";
+
+/// The answer without the value of any field that names a token, key or secret.
+fn masked(answer: &Value) -> Value {
+    match answer {
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| {
+                let lower = name.to_ascii_lowercase();
+                let secret = ["token", "key", "secret"]
+                    .iter()
+                    .any(|word| lower.contains(word));
+                let shown = if secret { MASK.into() } else { masked(value) };
+                (name.clone(), shown)
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Value::Array(items) => items.iter().map(masked).collect(),
+        other => other.clone(),
+    }
+}
+
 #[test]
 fn a_spawned_session_calls_a_tool_with_its_own_token() {
     let programs = programs();
@@ -142,9 +164,10 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
             },
         }),
     );
-    assert_eq!(status, 200, "the spawn answered {spawned}");
+    let shown = masked(&spawned).to_string().replace(&parent.token, MASK);
+    assert_eq!(status, 200, "the spawn answered {shown}");
     let spawned = &spawned["result"];
-    assert_eq!(spawned["success"], true, "the spawn answered {spawned}");
+    assert_eq!(spawned["success"], true, "the spawn answered {shown}");
     let id = |name: &str| spawned[name].as_str().expect("an id").to_owned();
     let (run, child) = (id("run_id"), id("child_session_id"));
 
