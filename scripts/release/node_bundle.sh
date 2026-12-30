@@ -38,7 +38,7 @@ verify_archive() {
 schema_identity() {
     local program=$1
     shift
-    probe "$program" "$@" | jq -cesS '
+    run_probe "$program" "$@" | jq -cesS '
         def integer: type == "number" and floor == .;
         select(length == 1) | .[0]
         | select(keys == ["assets_root_hash", "baseline_checksum", "baseline_version",
@@ -48,7 +48,7 @@ schema_identity() {
     '
 }
 
-probe() (
+run_probe() (
     cd -- "$stage/probe-home"
     # The signed binaries only need to report their build identity. Keep the
     # release job environment and credentials out of those processes.
@@ -56,8 +56,6 @@ probe() (
 )
 
 prepare() {
-    mkdir -- "$stage/probe-home"
-
     local -a triples=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
     local -a tags=(gclient gdaemon gcode ghook gmcp gterm)
     local -a packages=(gobby-client gobby-daemon gobby-code gobby-hooks gobby-mcp gobby-terminal)
@@ -122,35 +120,49 @@ prepare() {
         done
     done
 
-    local linux=$stage/node-inputs/Linux-x86_64/gobby-node
+    jq -n --arg release "$daemon_version" --argjson versions "$versions" \
+        --argjson members "$members" '{release: $release, versions: $versions, members: $members}' \
+        > "$stage/node-inputs/node-release.json"
+    mv -T -- "$stage/node-inputs" "$workspace/node-inputs"
+}
+
+probe() {
+    mkdir -- "$stage/probe-home"
+    local linux=$workspace/node-inputs/Linux-x86_64/gobby-node
+    chmod 0755 "$linux/gdaemon" "$linux/gcode" "$linux/ghook"
+    local binary
     local identity actual info contract
     identity=$(schema_identity "$linux/gdaemon" schema version --json) || fail 'Invalid gdaemon schema identity'
     for binary in gcode ghook; do
         actual=$(schema_identity "$linux/$binary" schema-identity --json) || fail "Invalid $binary schema identity"
         [[ $actual == "$identity" ]] || fail "$binary schema identity differs from gdaemon"
     done
-    info=$(probe "$linux/gdaemon" node release-info --json) || fail 'Cannot read gdaemon release-info'
-    contract=$(jq -er --arg version "$daemon_version" '
-        select(.release == $version) | .contract
+    info=$(run_probe "$linux/gdaemon" node release-info --json) || fail 'Cannot read gdaemon release-info'
+    contract=$(jq -esr --arg tag "$tag" '
+        select(length == 1) | .[0] | select(("gdaemon-v" + .release) == $tag) | .contract
         | select(type == "number" and . >= 0 and floor == .)
     ' <<< "$info") || fail "Invalid gdaemon release-info for $tag"
-
-    jq -n --arg release "$daemon_version" --argjson contract "$contract" \
-        --argjson versions "$versions" --argjson members "$members" \
-        '{release: $release, contract: $contract, versions: $versions, members: $members}' \
-        > "$stage/node-inputs/node-release.json"
-    mv -T -- "$stage/node-inputs" "$workspace/node-inputs"
+    printf '%s\n' "$contract"
 }
 
 seal() {
     [[ -n $signing_key ]] || fail 'GOBBY_RELEASE_SIGNING_KEY is required'
     local inputs=$workspace/node-inputs
+    local prepared=$stage/prepared.json
     local manifest=$stage/node-release.json
-    cp -- "$inputs/node-release.json" "$manifest"
-    jq -es --arg tag "$tag" 'length == 1 and (.[0] | "gdaemon-v" + .release == $tag)' \
-        "$manifest" > /dev/null || fail "Bundle manifest does not match $tag"
+    local contract=${NODE_BUNDLE_CONTRACT:-}
+    [[ $contract =~ ^(0|[1-9][0-9]*)$ ]] || fail "Invalid probed node contract for $tag"
+    cp -- "$inputs/node-release.json" "$prepared"
+    local digest
+    digest=$(sha256sum < "$prepared")
+    [[ ${digest%% *} == "${NODE_BUNDLE_MANIFEST_SHA256:-}" ]] \
+        || fail "Prepared node manifest checksum mismatch for $tag"
+    jq -es --arg tag "$tag" --argjson contract "$contract" '
+        select(length == 1) | .[0] | select(("gdaemon-v" + .release) == $tag)
+        | .contract = $contract
+    ' "$prepared" > "$manifest" || fail "Bundle manifest does not match $tag"
 
-    local label binary payload expected digest archive
+    local label binary payload expected archive
     for label in "${labels[@]}"; do
         payload=$stage/$label/gobby-node
         mkdir -p -- "$payload"
@@ -181,8 +193,8 @@ seal() {
 }
 
 main() {
-    [[ $# -eq 3 && $2 == --tag && ($1 == prepare || $1 == seal) ]] \
-        || fail 'Usage: node_bundle.sh <prepare|seal> --tag gdaemon-v<version>'
+    [[ $# -eq 3 && $2 == --tag && ($1 == prepare || $1 == probe || $1 == seal) ]] \
+        || fail 'Usage: node_bundle.sh <prepare|probe|seal> --tag gdaemon-v<version>'
     local mode=$1 tag=$3
     local signing_key=${GOBBY_RELEASE_SIGNING_KEY:-}
     unset GOBBY_RELEASE_SIGNING_KEY
