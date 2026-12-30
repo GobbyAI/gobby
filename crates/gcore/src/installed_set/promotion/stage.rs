@@ -110,12 +110,12 @@ impl fmt::Debug for StagedCandidate {
 /// A kept exec stage is swept once older than this. macOS Gatekeeper scans an exec'd path
 /// after the process starts; a path gone before that scan crashed syspolicyd (ENOENT in
 /// `staticValidate`). The longest observed lag was seconds, so an hour is a wide margin.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) const STAGE_SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Stage directory prefixes this module creates under the bin directory, before the
 /// 32-digit lowercase hex suffix.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn stage_prefixes() -> impl Iterator<Item = String> {
     SET_MEMBERS
         .into_iter()
@@ -124,7 +124,7 @@ fn stage_prefixes() -> impl Iterator<Item = String> {
         .chain([".gobby-restore-".to_owned()])
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_stage_name(name: &str) -> bool {
     stage_prefixes().any(|prefix| {
         name.strip_prefix(&prefix).is_some_and(|suffix| {
@@ -181,7 +181,82 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             stale.push(bin_dir.join(name));
         }
     }
-    // Removed after the listing: removing entries mid-listing can make it skip others.
+    Ok(remove_stages(stale))
+}
+
+/// Remove kept exec stages under `bin_dir` older than [`STAGE_SWEEP_AGE`]: only real
+/// directories with a stage name, owned by this user, inspected through the held directory
+/// without following links. An entry whose owner this user may not read is kept. Returns how
+/// many were removed.
+#[cfg(windows)]
+pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<usize> {
+    use std::fs::{File, Metadata};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+    };
+
+    use crate::files_home::windows::nt::{self, SHARE_ALL};
+    use crate::windows_security::require_user_owner;
+
+    let real_directory = |metadata: &Metadata| {
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    };
+    let directory = match OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(bin_dir)
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if !real_directory(&directory.metadata()?) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(bin_dir)? {
+        let name = entry?.file_name();
+        if !name.to_str().is_some_and(is_stage_name) {
+            continue;
+        }
+        let owned = nt::open_at(
+            &directory,
+            &nt::entry_name(&name)?,
+            READ_CONTROL,
+            SHARE_ALL,
+            FILE_OPEN,
+            0,
+        )
+        .and_then(|stage| require_user_owner(&stage).map(|()| File::from(stage)));
+        let stage = match owned {
+            Ok(stage) => stage,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(error) => return Err(error),
+        };
+        let metadata = stage.metadata()?;
+        let old = now
+            .duration_since(metadata.modified()?)
+            .is_ok_and(|age| age > STAGE_SWEEP_AGE);
+        if real_directory(&metadata) && old {
+            stale.push(bin_dir.join(name));
+        }
+    }
+    Ok(remove_stages(stale))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Result<usize> {
+    Ok(0)
+}
+
+/// Remove the listed stages and return how many went. Runs after the listing: removing
+/// entries mid-listing can make it skip others.
+#[cfg(any(unix, windows))]
+fn remove_stages(stale: Vec<PathBuf>) -> usize {
     let mut removed = 0;
     for path in stale {
         // std's remove_dir_all removes a symbolic link itself and never follows one inside.
@@ -193,12 +268,7 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             ),
         }
     }
-    Ok(removed)
-}
-
-#[cfg(not(unix))]
-pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Result<usize> {
-    Ok(0)
+    removed
 }
 
 /// Sweep before staging; a sweep failure never blocks the promotion.
