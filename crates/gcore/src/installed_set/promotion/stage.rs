@@ -88,7 +88,7 @@ fn missing_component() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "provide a staged companion")
 }
 
-fn verify_signed_digest(path: &Path, expected: &str) -> io::Result<()> {
+pub(super) fn verify_signed_digest(path: &Path, expected: &str) -> io::Result<()> {
     if signed_stage_digest(path)? != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -484,4 +484,26 @@ fn validate_stamp(
         ));
     }
     Ok(Some(payload))
+}
+
+pub(super) fn stage_bundle_member(
+    member: &'static str,
+    source: &Path,
+    bin_dir: &Path,
+    version: &str,
+    digest: &str,
+) -> Result<(StagedCandidate, String), String> {
+    let mut staged = copy_candidate(member, source, bin_dir, version)?;
+    if staged.artifact_sha256 != digest {
+        return Err(format!(
+            "{member}: staged executable differs from the signed SHA-256 digest"
+        ));
+    }
+    sign(staged.path(), None)?;
+    let signed_digest = signed_stage_digest(staged.path())
+        .map_err(|error| format!("{member}: cannot hash signed executable: {error}"))?;
+    if SET_MEMBERS.contains(&member) {
+        staged.directory.keep_for_exec_scan();
+    }
+    Ok((staged, signed_digest))
 }

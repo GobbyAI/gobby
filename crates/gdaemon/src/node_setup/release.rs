@@ -26,8 +26,7 @@ const MANIFEST_NAME: &str = "node-release.json";
 const SIGNATURE_NAME: &str = "node-release.json.sig";
 const SIGNATURE_BYTES: u64 = 64;
 
-/// Members in node promotion order.
-pub const BUNDLE_MEMBERS: [&str; 6] = ["gdaemon", "gcode", "ghook", "gmcp", "gterm", "gobby"];
+pub use gobby_core::installed_set::promotion::bundle::NODE_BUNDLE_MEMBERS as BUNDLE_MEMBERS;
 
 /// Metadata signed by the node release publisher.
 #[derive(Debug, Deserialize)]

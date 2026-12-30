@@ -1,17 +1,19 @@
 //! Dormant swap and settlement for staged workspace binaries.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use super::bundle::NODE_BUNDLE_MEMBERS;
 use super::generations::{GenerationLock, promotion_refusal};
 use super::release::native::probe_native_version;
 use super::release::{
     ReleaseIdentity, open_regular, recheck_component_release, write_release_identity,
 };
-use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory};
+use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory, verify_signed_digest};
 use super::stamps::write_stamp;
 use super::trust::trusted_bin_dir;
 use crate::installed_set::{SET_MEMBERS, native_bin_name};
@@ -364,9 +366,17 @@ fn swap_prepared_with(
         bin_dir,
         ordered,
         hold_token,
+        bundle_digests,
     } = prepared;
     let mut report = SwapReport::default();
-    let mut progress = match PromotionProgress::retain(&bin_dir, ordered.len()) {
+    let retained = if bundle_digests.is_some() {
+        GenerationLock::acquire(&bin_dir).and_then(|lock| {
+            PromotionProgress::retain_with_lock(lock, &NODE_BUNDLE_MEMBERS, ordered.len())
+        })
+    } else {
+        PromotionProgress::retain(&bin_dir, ordered.len())
+    };
+    let mut progress = match retained {
         Ok(progress) => progress,
         Err(cause) => return SwapReport::preparation_failed(cause),
     };
@@ -389,8 +399,20 @@ fn swap_prepared_with(
     let mut earlier_swap = None;
     for ((entry, source), checked_receipt) in ordered.iter().zip(&checked_receipts) {
         let name = entry.staged.member;
-        let result = admit(&bin_dir, entry.staged, hold_token)
-            .and_then(|()| replace_binary(&bin_dir, name, source, &mut rename));
+        let result = admit(&bin_dir, entry.staged, hold_token).and_then(|()| {
+            let _member_lock = bundle_digests
+                .map(|_| GenerationLock::try_member_lock(&bin_dir, name))
+                .transpose()?;
+            replace_binary(&bin_dir, name, source, |from, to| {
+                if let Some(digests) = bundle_digests {
+                    let digest = digests.get(name).ok_or_else(|| {
+                        io::Error::other(format!("missing signed stage digest for {name}"))
+                    })?;
+                    verify_signed_digest(from, digest)?;
+                }
+                rename(from, to)
+            })
+        });
         if let Err(cause) = result {
             earlier_swap = Some((name, cause));
             break;
@@ -462,13 +484,29 @@ pub(super) struct PreparedSwap<'a> {
     bin_dir: PathBuf,
     ordered: OrderedMembers<'a>,
     hold_token: Option<&'a str>,
+    bundle_digests: Option<&'a BTreeMap<&'static str, String>>,
 }
 
 impl<'a> PreparedSwap<'a> {
     pub(super) fn new(request: SwapRequest<'a>) -> io::Result<Self> {
+        Self::with_order(request, &SET_MEMBERS, None)
+    }
+
+    pub(super) fn for_bundle(
+        request: SwapRequest<'a>,
+        signed_digests: &'a BTreeMap<&'static str, String>,
+    ) -> io::Result<Self> {
+        Self::with_order(request, &NODE_BUNDLE_MEMBERS, Some(signed_digests))
+    }
+
+    fn with_order(
+        request: SwapRequest<'a>,
+        member_order: &[&'static str],
+        bundle_digests: Option<&'a BTreeMap<&'static str, String>>,
+    ) -> io::Result<Self> {
         let bin_dir = trusted_bin_dir(request.bin_dir)?;
-        let mut ordered = Vec::with_capacity(SET_MEMBERS.len());
-        for name in SET_MEMBERS {
+        let mut ordered = Vec::with_capacity(member_order.len());
+        for &name in member_order {
             let mut entries = request
                 .members
                 .iter()
@@ -515,6 +553,7 @@ impl<'a> PreparedSwap<'a> {
             bin_dir,
             ordered,
             hold_token: request.hold_token,
+            bundle_digests,
         })
     }
 

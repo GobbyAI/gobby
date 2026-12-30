@@ -19,9 +19,13 @@ fn identity(schema_version: u64) -> Value {
 
 fn executable_fixture(ghook_version: u64) -> Fixture {
     let mut fixture = Fixture::new();
-    for member in ["gdaemon", "gcode", "ghook"] {
+    for member in MEMBERS {
         let version = if member == "ghook" { ghook_version } else { 2 };
-        let script = format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", identity(version));
+        let script = if ["gdaemon", "gcode", "ghook"].contains(&member) {
+            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", identity(version))
+        } else {
+            "#!/bin/sh\nexit 0\n".to_owned()
+        };
         fs::write(fixture.directory.path().join(member), &script).unwrap();
         let digest = Sha256::digest(script.as_bytes());
         fixture.manifest["members"][TARGET][member] = json!(format!("{digest:x}"));
@@ -83,4 +87,29 @@ fn refuses_a_signed_mixed_identity_before_swapping_any_member() {
     assert!(!bin.join("gobby").exists());
     assert!(!bin.join(".node-release.json").exists());
     assert!(!bin.join(".gdaemon-schema-identity.json").exists());
+}
+
+#[test]
+fn reports_partial_promotion_when_a_member_lock_is_busy() {
+    let fixture = executable_fixture(2);
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    let locks = bin.join(".locks");
+    fs::create_dir_all(&locks).unwrap();
+    let busy = fs::File::create(locks.join("gcode.lock")).unwrap();
+    busy.try_lock().unwrap();
+
+    let result = install_bundle(&fixture.verifier, fixture.directory.path(), TARGET, &bin);
+    let Err(BundleInstallError::Promotion(failure)) = result else {
+        panic!("expected promotion to stop at the busy member lock: {result:?}");
+    };
+    assert_eq!(failure.promoted, ["gdaemon"]);
+    assert_eq!(
+        failure.unpromoted,
+        ["gcode", "ghook", "gmcp", "gterm", "gobby"]
+    );
+    assert!(bin.join("gdaemon").is_file());
+    assert!(!bin.join("gcode").exists());
+    assert!(!bin.join(".gdaemon-schema-identity.json").exists());
+    assert!(!bin.join(".node-release.json").exists());
 }
