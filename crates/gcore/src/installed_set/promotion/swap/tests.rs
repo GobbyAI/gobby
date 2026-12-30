@@ -557,7 +557,9 @@ fn client_swap_rejects_a_symlink_at_the_activation_stamp() {
 #[test]
 #[cfg(unix)]
 fn client_swap_rejects_a_malformed_activation_digest_before_swapping() {
-    for malformed in [String::new(), "a".repeat(63), "z".repeat(64)] {
+    // Only a bounded read refuses this one: its digest is valid once trimmed.
+    let oversized = format!("{}{}", "a".repeat(64), "\n".repeat(4096));
+    for malformed in [String::new(), "a".repeat(63), "z".repeat(64), oversized] {
         let install = Install::new();
         let (staged, _) = stage_companion(&install, "gclient");
         let alias = install.binary("gobby");
