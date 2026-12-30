@@ -193,7 +193,7 @@ impl CreateEffects for Recorder {
 
                         project_metadata::lock(&source, std::time::Duration::ZERO)
                             .map(drop)
-                            .map_err(|error| format!("source metadata lock: {error}"))
+                            .map_err(|error| format!("source metadata lock: {error:?}"))
                     })
                     .await
                     .expect("source metadata lock probe")?;
