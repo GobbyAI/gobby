@@ -14,6 +14,7 @@
 //! the run's terminal row is gone. The terminal foreign key keeps a run from naming a missing
 //! row, so a missing row under the lock answers as a storage failure.
 
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
@@ -45,16 +46,15 @@ const STATEMENT_BUDGET: &str = "5000ms";
 const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// What ending the caller's run needs from the daemon.
-#[derive(Clone, Copy)]
-pub struct SelfEnd<'a> {
-    pub pool: &'a Pool,
-    pub terminal: &'a dyn RunTerminal,
-    pub delivery: &'a dyn CompletionDelivery,
-    pub claims: &'a dyn ClaimRelease,
-    pub sessions: &'a StatusSink,
+pub struct SelfEnd {
+    pub pool: Pool,
+    pub terminal: Arc<dyn RunTerminal>,
+    pub delivery: Arc<dyn CompletionDelivery>,
+    pub claims: Arc<dyn ClaimRelease>,
+    pub sessions: StatusSink,
     pub machine_id: Uuid,
     /// Terminals whose spawn is still in doubt, which keep their state.
-    pub held_terminals: &'a [Uuid],
+    pub held_terminals: Vec<Uuid>,
 }
 
 /// Who is calling, as the request context names it.
@@ -79,7 +79,7 @@ pub struct EndFacts<'a> {
 
 /// Ends the caller's own run with the handoff in `arguments` and answers as the tool does.
 pub async fn end_agent_run(
-    execution: SelfEnd<'_>,
+    execution: SelfEnd,
     caller: Caller,
     arguments: &Map<String, Value>,
     facts: &EndFacts<'_>,
@@ -116,7 +116,7 @@ pub async fn end_agent_run(
     let locked = execution
         .pool
         .fenced_transaction(None, async |tx| {
-            lock(tx, execution, &run, &payload, &intent).await
+            lock(tx, execution.machine_id, &run, &payload, &intent).await
         })
         .await;
     let recorded = match locked {
@@ -127,7 +127,7 @@ pub async fn end_agent_run(
         }
         Err(Aborted::Read(error)) => return stop_failure(run.id, &StopFailure::Storage(error)),
     };
-    match finish(execution, &intent, facts, recorded).await {
+    match finish(&execution, &intent, facts, recorded).await {
         Ok(answer) => answer,
         Err(failed) => stop_failure(run.id, &failed),
     }
@@ -218,7 +218,7 @@ impl From<RunReadError> for Aborted {
 /// handoff and stores the intent. A run that changed since it was looked up writes nothing.
 async fn lock(
     tx: &Transaction<'_>,
-    execution: SelfEnd<'_>,
+    machine_id: Uuid,
     run: &AgentRunRow,
     payload: &AgentEndPayload,
     intent: &TerminationIntent<'_>,
@@ -286,7 +286,7 @@ async fn lock(
             &StopFailure::NotActive { status },
         )));
     }
-    if terminal.machine_id != execution.machine_id || terminal.agent_run_id != Some(run.id) {
+    if terminal.machine_id != machine_id || terminal.agent_run_id != Some(run.id) {
         return Ok(Locked::Answered(failure(
             run.id,
             CHANGED,
@@ -331,7 +331,7 @@ async fn lock(
 /// Stops the locked incarnation, stores the run's ending while it is still the one admitted,
 /// then releases its claim and hands its completion off.
 async fn finish(
-    execution: SelfEnd<'_>,
+    execution: &SelfEnd,
     intent: &TerminationIntent<'_>,
     facts: &EndFacts<'_>,
     recorded: Recorded,
@@ -345,8 +345,8 @@ async fn finish(
         }
     } else {
         stop_recorded(
-            execution.pool,
-            execution.terminal,
+            &execution.pool,
+            execution.terminal.as_ref(),
             intent,
             recorded.state,
             Some(&recorded.admitted),
@@ -362,10 +362,10 @@ async fn finish(
         close_details: facts.close_details,
         counters: facts.counters,
         sandbox_violations: facts.sandbox_violations,
-        held_terminals: execution.held_terminals,
+        held_terminals: &execution.held_terminals,
     };
     let (ended, stored) = end_bound_run(
-        execution.pool,
+        &execution.pool,
         execution.sessions.clone(),
         &termination,
         &stopped,
@@ -386,8 +386,8 @@ async fn finish(
         });
     }
     settle(
-        execution.claims,
-        execution.delivery,
+        execution.claims.as_ref(),
+        execution.delivery.as_ref(),
         run_id,
         ended,
         stored,
