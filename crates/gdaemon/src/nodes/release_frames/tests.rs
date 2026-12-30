@@ -26,7 +26,11 @@ fn describes_skew_in_both_directions_with_the_target() {
     assert_eq!(old_node.reason, RefusalReason::NodeTooOld);
     assert!(old_node.message.contains("node gdaemon 1.3.0"));
     assert!(old_node.message.contains("hub gdaemon 1.2.3"));
-    assert!(old_node.message.contains("moves to gdaemon 1.2.2 automatically"));
+    assert!(
+        old_node
+            .message
+            .contains("moves to gdaemon 1.2.2 automatically")
+    );
 
     let old_hub = admit(HUB, node(Some(5)), Some("1.2.2")).unwrap_err();
     assert_eq!(old_hub.reason, RefusalReason::HubTooOld);
@@ -47,7 +51,11 @@ fn legacy_hello_suggests_reinstall_and_an_unpublished_contract_suggests_publicat
     for contract in [3, 5] {
         let refusal = admit(HUB, node(Some(contract)), None).unwrap_err();
         assert_eq!(refusal.target_release, None);
-        assert!(refusal.message.contains("No published gdaemon release speaks contract 4"));
+        assert!(
+            refusal
+                .message
+                .contains("No published gdaemon release speaks contract 4")
+        );
     }
 }
 
@@ -56,13 +64,19 @@ fn refusal_encodes_the_flat_channel_frame() {
     let refusal = admit(HUB, node(Some(5)), Some("1.2.2")).unwrap_err();
     let frame = HubReleaseFrame::Refuse(refusal.clone());
     let encoded = serde_json::to_value(&frame).unwrap();
-    assert_eq!(encoded, json!({
-        "type": "refuse",
-        "reason": "hub_too_old",
-        "hub_contract": 4,
-        "node_contract": 5,
-        "target_release": "1.2.2",
-        "message": refusal.message,
-    }));
-    assert_eq!(serde_json::from_value::<HubReleaseFrame>(encoded).unwrap(), frame);
+    assert_eq!(
+        encoded,
+        json!({
+            "type": "refuse",
+            "reason": "hub_too_old",
+            "hub_contract": 4,
+            "node_contract": 5,
+            "target_release": "1.2.2",
+            "message": refusal.message,
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<HubReleaseFrame>(encoded).unwrap(),
+        frame
+    );
 }
