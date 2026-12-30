@@ -5,6 +5,7 @@
 //! grace (see [`grace`]); each reap removes kept roots past it.
 
 mod grace;
+mod startup;
 
 use std::{
     collections::BTreeMap,
