@@ -153,12 +153,17 @@ impl Tools {
     }
 
     /// Resumes a run that has its outcome. Its worker may still be delivering that outcome,
-    /// and until it ends the tool answers that the run is active.
+    /// and until it ends the tool answers that the run is active. Any other answer is returned.
     fn resume_ended(&self, fixture: &Fixture, context: &ToolContext, id: Uuid) -> Value {
+        let busy = json!({
+            "run_id": id,
+            "status": "failed",
+            "message": format!("Expansion run {id} is already active."),
+        });
         let deadline = Instant::now() + LIMIT;
         loop {
             let answer = self.call(fixture, RESUME, context.clone(), json!({"run_id": id}));
-            if answer.get("message").is_none() || Instant::now() >= deadline {
+            if answer != busy || Instant::now() >= deadline {
                 return answer;
             }
         }
