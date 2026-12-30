@@ -4,10 +4,11 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use reqwest::{Client, StatusCode, Url};
+use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use semver::Version;
-use serde::Deserialize;
 use thiserror::Error;
+
+use crate::nodes::release_target::ReleaseIndex;
 
 use super::{
     BundleStageError, MANIFEST_NAME, NodeRelease, ReleaseError, ReleaseVerifier, SIGNATURE_BYTES,
@@ -16,6 +17,8 @@ use super::{
 
 const RELEASE_LIST: &str = "https://api.github.com/repos/GobbyAI/gobby/releases?per_page=100";
 const RELEASE_ASSETS: &str = "https://github.com/GobbyAI/gobby/releases/download/";
+const RELEASE_ASSET_PATH: &str = "/GobbyAI/gobby/releases/download/";
+const RELEASE_ASSET_CDN: &str = "release-assets.githubusercontent.com";
 
 /// Limits supplied by the caller's active configuration.
 pub struct DownloadPolicy {
@@ -31,7 +34,7 @@ pub enum DownloadError {
     #[error("invalid release download timeouts")]
     InvalidTimeout,
     #[error("release request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    Request(#[source] reqwest::Error),
     #[error("release request returned HTTP {status}")]
     HttpStatus { status: StatusCode },
     #[error("release response exceeds the {limit}-byte limit")]
@@ -44,6 +47,13 @@ pub enum DownloadError {
     UnsupportedTarget,
     #[error(transparent)]
     Verification(#[from] ReleaseError),
+}
+
+impl From<reqwest::Error> for DownloadError {
+    fn from(error: reqwest::Error) -> Self {
+        // GitHub's asset URLs can contain a signed download grant in the query.
+        Self::Request(error.without_url())
+    }
 }
 
 /// Downloader for the official publisher. Callers still verify and stage before promotion.
@@ -62,13 +72,6 @@ pub struct DownloadedBundle {
     decoded_bytes: NonZeroU64,
 }
 
-#[derive(Deserialize)]
-struct PublishedRelease {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-}
-
 impl ReleaseClient {
     pub fn new(policy: DownloadPolicy) -> Result<Self, DownloadError> {
         let now = Instant::now();
@@ -81,6 +84,7 @@ impl ReleaseClient {
         }
         let client = Client::builder()
             .https_only(true)
+            .redirect(publisher_redirect_policy())
             .user_agent(concat!("gdaemon/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(policy.connect_timeout)
             .timeout(policy.request_timeout)
@@ -89,23 +93,14 @@ impl ReleaseClient {
     }
 
     /// Return published stable daemon tags in descending version order.
-    pub async fn published_releases(&self) -> Result<Vec<Version>, DownloadError> {
+    pub async fn published_releases(&self) -> Result<ReleaseIndex, DownloadError> {
         let listing = self
             .fetch(
                 Url::parse(RELEASE_LIST).expect("valid GitHub release list URL"),
                 self.policy.metadata_bytes,
             )
             .await?;
-        let releases: Vec<PublishedRelease> = serde_json::from_slice(&listing)?;
-        let mut versions: Vec<_> = releases
-            .iter()
-            .filter(|release| !release.draft && !release.prerelease)
-            .filter_map(|release| Version::parse(release.tag_name.strip_prefix("gdaemon-v")?).ok())
-            .filter(|version| version.pre.is_empty())
-            .collect();
-        versions.sort_unstable_by(|left, right| right.cmp(left));
-        versions.dedup();
-        Ok(versions)
+        Ok(ReleaseIndex::from_json(&listing)?)
     }
 
     /// Verify the standalone signed manifest and match it to the requested release.
@@ -114,11 +109,11 @@ impl ReleaseClient {
         verifier: &ReleaseVerifier,
         version: &Version,
     ) -> Result<NodeRelease, DownloadError> {
+        let verifier_limit = NonZeroU64::new(verifier.manifest_max_bytes)
+            .expect("the verifier requires a nonzero manifest limit");
+        let manifest_limit = self.policy.metadata_bytes.min(verifier_limit);
         let manifest = self
-            .fetch(
-                asset_url(version, MANIFEST_NAME),
-                self.policy.metadata_bytes,
-            )
+            .fetch(asset_url(version, MANIFEST_NAME), manifest_limit)
             .await?;
         let signature = self
             .fetch(asset_url(version, SIGNATURE_NAME), signature_limit())
@@ -200,6 +195,31 @@ fn asset_url(version: &Version, asset: &str) -> Url {
 
 fn signature_limit() -> NonZeroU64 {
     NonZeroU64::new(SIGNATURE_BYTES).expect("Ed25519 signatures have nonzero length")
+}
+
+pub(super) fn publisher_redirect_policy() -> Policy {
+    Policy::custom(|attempt| {
+        if publisher_redirect_allowed(attempt.previous(), attempt.url()) {
+            attempt.follow()
+        } else {
+            attempt.error("redirect outside the GitHub release asset CDN")
+        }
+    })
+}
+
+pub(super) fn publisher_redirect_allowed(previous: &[Url], destination: &Url) -> bool {
+    let [origin] = previous else {
+        return false;
+    };
+    // Metadata is served directly. Only a published asset may take one CDN hop.
+    origin.scheme() == "https"
+        && origin.host_str() == Some("github.com")
+        && origin.path().starts_with(RELEASE_ASSET_PATH)
+        && destination.scheme() == "https"
+        && destination.host_str() == Some(RELEASE_ASSET_CDN)
+        && destination.port().is_none()
+        && destination.username().is_empty()
+        && destination.password().is_none()
 }
 
 pub(super) async fn fetch_limited(
