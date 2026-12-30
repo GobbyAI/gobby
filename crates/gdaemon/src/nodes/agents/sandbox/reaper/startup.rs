@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod tests;
+
 impl SandboxReaper {
     /// Reap old root directories left by runs absent from the recovered node ledger.
     /// The node caller must hold startup ownership and finish scanning before it admits launches.

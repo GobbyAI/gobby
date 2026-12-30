@@ -384,5 +384,10 @@ fn node_startup_reaps_only_stale_unowned_roots_and_retains_diagnostics() -> Test
         fs::read_to_string(home.retention().join(format!("{RUN}.settings.json")))?,
         "{}"
     );
+    let retention: serde_json::Value = serde_json::from_slice(&fs::read(
+        home.retention().join(format!("{RUN}.retention.json")),
+    )?)?;
+    assert_eq!(retention["violation_log"], format!("{RUN}.jsonl"));
+    assert_eq!(retention["settings"], format!("{RUN}.settings.json"));
     Ok(())
 }
