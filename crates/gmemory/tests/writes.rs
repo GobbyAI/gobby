@@ -18,7 +18,7 @@ use gobby_core::embedding_generation::{
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::project_fence::ProjectWriteFence;
 use gobby_memory::RestoreFixtureError;
-use std::{path::Path, process::Command, sync::Mutex, time::Duration};
+use std::{collections::HashMap, path::Path, process::Command, sync::Mutex, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -784,25 +784,7 @@ async fn projection_transport_with_collection(
     let base = format!("http://{}", listener.local_addr().unwrap());
     let writes = Arc::new(Mutex::new(Vec::new()));
     let on_embed = Arc::new(Mutex::new(None::<EmbeddingEffect>));
-    let app = Router::new()
-        .route(
-            "/v1/embeddings",
-            post({
-                let on_embed = Arc::clone(&on_embed);
-                move || {
-                    let db = Arc::clone(&db);
-                    let effect = on_embed.lock().unwrap().take();
-                    async move {
-                        match effect {
-                            Some(EmbeddingEffect::WriteSql(sql)) => execute(&db, sql).await,
-                            Some(EmbeddingEffect::Fence(lease)) => lease.fence(),
-                            None => {}
-                        }
-                        Json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
-                    }
-                }
-            }),
-        )
+    let vectors = Router::new()
         .route(
             "/collections/{collection}",
             route_get(|| async {
@@ -865,23 +847,38 @@ async fn projection_transport_with_collection(
                 }
             }),
         );
-    let app = if let Some(collection) = collection_only {
-        app.route_layer(from_fn(
-            move |request: axum::extract::Request, next: Next| async move {
-                if request
-                    .uri()
-                    .path()
-                    .strip_prefix("/collections/")
-                    .is_some_and(|path| path.split('/').next() != Some(collection))
-                {
+    let vectors = if let Some(collection) = collection_only {
+        vectors.route_layer(from_fn(
+            move |RoutePath(params): RoutePath<HashMap<String, String>>,
+                  request: axum::extract::Request,
+                  next: Next| async move {
+                if params.get("collection").map(String::as_str) != Some(collection) {
                     return StatusCode::NOT_FOUND.into_response();
                 }
                 next.run(request).await
             },
         ))
     } else {
-        app
+        vectors
     };
+    let app = vectors.route(
+        "/v1/embeddings",
+        post({
+            let on_embed = Arc::clone(&on_embed);
+            move || {
+                let db = Arc::clone(&db);
+                let effect = on_embed.lock().unwrap().take();
+                async move {
+                    match effect {
+                        Some(EmbeddingEffect::WriteSql(sql)) => execute(&db, sql).await,
+                        Some(EmbeddingEffect::Fence(lease)) => lease.fence(),
+                        None => {}
+                    }
+                    Json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
+                }
+            }
+        }),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     ProjectionTransport {
         base,
