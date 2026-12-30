@@ -312,6 +312,54 @@ async fn plans_validate_readme_reports_errors_and_warnings() {
 }
 
 #[tokio::test]
+async fn plans_validate_explicit_checkout_keeps_plan_relative_and_omits_project_header() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let directory = TempDir::new().expect("isolated cwd");
+    let context = checkout_context(directory.path(), &daemon);
+    let selected = directory.path().join("other-checkout");
+    std::fs::create_dir(&selected).expect("selected checkout");
+    let path = selected.join("plan.md");
+    daemon.enqueue(
+        "POST",
+        VALIDATE,
+        200,
+        json!({"success": true, "result": {
+            "valid": true, "path": path, "phase_count": 0, "phases": {}, "warnings": []
+        }}),
+    );
+    let arguments = [
+        "validate",
+        "--project",
+        "other-checkout",
+        "--mode",
+        "expansion",
+        "plan.md",
+    ]
+    .map(str::to_owned);
+    let output = run_with_client("plans", &arguments, &context, &client).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        format!("Plan: {}\nPhases: 0\n", path.display())
+    );
+    assert!(output.stderr.is_empty());
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].target, VALIDATE);
+    assert_eq!(
+        requests[0].authorization.as_deref(),
+        Some("Bearer operator")
+    );
+    assert_eq!(requests[0].project_id, None);
+    assert_eq!(
+        requests[0].body,
+        Some(json!({"plan_file": "plan.md", "mode": "expansion", "project": selected}))
+    );
+}
+
+#[tokio::test]
 async fn plans_review_evidence_empty_matches_recorded_cli() {
     let requests = replay(
         "cli_v2_plans_review_evidence_empty",
