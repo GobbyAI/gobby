@@ -11,6 +11,7 @@ use super::{
     record_value, suffixed, try_lock,
 };
 use crate::process_identity::process_birth_identity;
+use crate::process_identity::table::{ProcessState, process_ids, process_state};
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,28 @@ pub enum ProcessPresence {
     Gone,
     /// The platform reported too little to decide.
     Unknown,
+}
+
+impl CheckedDaemonIdentity {
+    /// Observes the process itself. Its singleton can be released while it still runs.
+    pub fn presence(&self) -> ProcessPresence {
+        match process_state(self.pid) {
+            ProcessState::Absent | ProcessState::Zombie => ProcessPresence::Gone,
+            // Use the same birth reader as the singleton. The timestamps
+            // returned by the generic process table can round differently.
+            ProcessState::Running(_) => match process_birth_identity(self.pid) {
+                Some(current) if current.created_at.to_bits() == self.birth_time_bits => {
+                    ProcessPresence::Same
+                }
+                Some(_) => ProcessPresence::Gone,
+                None => ProcessPresence::Unknown,
+            },
+            ProcessState::Unreadable => match process_ids() {
+                Some(pids) if !pids.contains(&self.pid) => ProcessPresence::Gone,
+                _ => ProcessPresence::Unknown,
+            },
+        }
+    }
 }
 
 /// Reads a live daemon identity from an unchanged, held singleton record.

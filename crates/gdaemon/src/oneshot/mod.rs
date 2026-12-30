@@ -62,6 +62,9 @@ pub enum Oneshot {
     /// Report whether a pending handoff blocks a daemon stop.
     #[command(hide = true)]
     HandoffGuard(handoff_guard::Options),
+    /// Stop a daemon whose shutdown route is unavailable.
+    #[command(hide = true)]
+    StopSignal(stop_signal::Options),
     /// Prove that a daemon start would succeed.
     #[command(hide = true)]
     StartProof(start_proof::Options),
@@ -96,6 +99,7 @@ impl Oneshot {
     pub fn run(self, caller: Caller) -> i32 {
         match self {
             Self::HandoffGuard(options) => handoff_guard::run(options, caller),
+            Self::StopSignal(options) => stop_signal::run(options, caller),
             Self::StartProof(options) => start_proof::run(options, caller),
             Self::StatusRead(options) => status_read::run(options, caller),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),

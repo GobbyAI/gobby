@@ -2,16 +2,176 @@
 //!
 //! One fixed connection carries the whole attempt. The process that is signalled is the one
 //! that owns the server side of that connection and holds the singleton.
+//!
+//! One JSON line on stdout reports the [`Outcome`]. Exit 0 means that the daemon stopped or
+//! took the stop.
 
-use std::net::SocketAddr;
+use std::cell::Cell;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
 
-use gobby_core::pid_file::{CheckedDaemonIdentity, ProcessPresence};
+use axum::http::header::{AUTHORIZATION, HOST};
+use axum::http::{HeaderValue, Request as HttpRequest, Uri};
+use bytes::Bytes;
+use futures_util::future::BoxFuture;
+use gobby_core::activation;
+use gobby_core::pid_file::{CheckedDaemonIdentity, ProcessPresence, read_checked_daemon};
+use http_body_util::Full;
 use serde::Serialize;
+use serde_json::Value;
+use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::admin_lifecycle::ports::HandoffGuardPort;
-use crate::front_door::peer_identity::ProcessTable;
+use super::Caller;
+use super::handoff_guard::hub_guard;
+use crate::admin_lifecycle::handoff_guard::PgHandoffGuard;
+use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuard, HandoffGuardPort};
+use crate::ai_transport::http1;
+use crate::front_door::peer_identity::{ProcessTable, SystemTable, local_tuple, prove_server};
+use crate::logging;
+
+const CONNECT_LIMIT: Duration = Duration::from_secs(5);
+const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+const ANSWER_BYTES: usize = 64 * 1024;
+const TERM_LIMIT: Duration = Duration::from_secs(75);
+const KILL_LIMIT: Duration = Duration::from_secs(5);
+const EXIT_POLL: Duration = Duration::from_millis(100);
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
+
+const IDENTITY_CHANGED: &str = "identity_changed";
+const NOT_LOOPBACK: &str = "not_loopback";
+
+#[derive(Debug, clap::Args)]
+pub struct Options {
+    /// The identity that the caller read from the singleton, as JSON.
+    #[arg(long, value_parser = parse_identity)]
+    identity: CheckedDaemonIdentity,
+    /// Interrupt a pending handoff. The daemon's identity is proven all the same.
+    #[arg(long)]
+    force: bool,
+}
+
+fn parse_identity(value: &str) -> Result<CheckedDaemonIdentity, String> {
+    serde_json::from_str(value).map_err(|_| "expected a daemon identity as JSON".into())
+}
+
+pub fn run(options: Options, caller: Caller) -> i32 {
+    run_admitted(options, |operation| {
+        activation::refusal(operation, caller.agent_token_present())
+    })
+}
+
+/// Stops the daemon when `refusal` admits its caller. [`run`] gives the production check.
+pub fn run_admitted(options: Options, refusal: impl FnOnce(&str) -> Option<&'static str>) -> i32 {
+    if let Some(refusal) = refusal("stop") {
+        logging::raw_stderr(refusal);
+        return 1;
+    }
+    // A database or HTTP error stays unlogged: its text can hold the hub's address.
+    let outcome =
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            perform(&options)
+        });
+    let Ok(line) = serde_json::to_string(&outcome) else {
+        return 1;
+    };
+    println!("{line}");
+    match outcome {
+        Outcome::ShuttingDown | Outcome::Signalled | Outcome::Killed => 0,
+        _ => 1,
+    }
+}
+
+fn perform(options: &Options) -> Outcome {
+    let refused = |reason| Outcome::Refused { reason };
+    let Ok(home) = gobby_core::gobby_home() else {
+        return refused("home_unavailable");
+    };
+    let Ok(credential) = gobby_core::local_token::read_api_key_at(&home) else {
+        return refused("credential_unavailable");
+    };
+    let Some(address) = gobby_core::daemon_url::daemon_url()
+        .ok()
+        .and_then(|url| loopback_address(&url))
+    else {
+        return refused(NOT_LOOPBACK);
+    };
+    let (machine, guard) = if options.force {
+        None
+    } else {
+        hub_guard(&home)
+    }
+    .unzip();
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return refused("runtime_unavailable");
+    };
+    runtime.block_on(stop(
+        &Request {
+            address,
+            credential: credential.trim(),
+            pid_file: &home.join("gobby.pid"),
+            machine: machine.as_deref().unwrap_or_default(),
+            identity: &options.identity,
+            force: options.force,
+        },
+        &Ports {
+            table: &SystemTable,
+            guard: &HubGuard(guard),
+            process: &SystemTarget,
+            exit_limit: TERM_LIMIT,
+        },
+    ))
+}
+
+/// The address that `url` names, unless it is anything but plain HTTP on loopback.
+fn loopback_address(url: &str) -> Option<SocketAddr> {
+    let uri: Uri = url.parse().ok()?;
+    if uri.scheme_str() != Some("http") {
+        return None;
+    }
+    let host = uri.host()?.trim_matches(['[', ']']);
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        Ipv4Addr::LOCALHOST.into()
+    } else {
+        host.parse::<IpAddr>().ok()?
+    };
+    ip.is_loopback()
+        .then(|| SocketAddr::new(ip, uri.port_u16().unwrap_or(80)))
+}
+
+/// The hub's handoff lock, or none when the hub is not configured.
+struct HubGuard(Option<PgHandoffGuard>);
+
+impl HandoffGuardPort for HubGuard {
+    fn try_guard(&self, machine_id: &str) -> BoxFuture<'_, Result<HandoffGuard, GuardRefusal>> {
+        match &self.0 {
+            Some(guard) => guard.try_guard(machine_id),
+            None => Box::pin(async { Err(GuardRefusal::Unavailable) }),
+        }
+    }
+}
+
+struct SystemTarget;
+
+impl TargetProcess for SystemTarget {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn signal(&self, pid: u32, kill: bool, verify: &dyn Fn() -> bool) -> bool {
+        gobby_core::process_identity::signal_verified_unix_process(pid, kill, verify)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn signal(&self, _pid: u32, _kill: bool, _verify: &dyn Fn() -> bool) -> bool {
+        false
+    }
+
+    fn presence(&self, identity: &CheckedDaemonIdentity) -> ProcessPresence {
+        identity.presence()
+    }
+}
 
 /// The daemon to stop, and what its shutdown route is asked.
 pub(crate) struct Request<'a> {
@@ -59,9 +219,163 @@ pub(crate) enum Outcome {
     },
 }
 
-pub(crate) async fn stop(_request: &Request<'_>, _ports: &Ports<'_>) -> Outcome {
-    Outcome::Refused {
-        reason: "not_ported",
+pub(crate) async fn stop(request: &Request<'_>, ports: &Ports<'_>) -> Outcome {
+    match attempt(request, ports).await {
+        Ok(outcome) => outcome,
+        Err(IDENTITY_CHANGED) => Outcome::IdentityChanged,
+        Err(reason) => Outcome::Refused { reason },
+    }
+}
+
+/// The error is the reason why nothing was signalled.
+async fn attempt(request: &Request<'_>, ports: &Ports<'_>) -> Result<Outcome, &'static str> {
+    if !request.address.ip().is_loopback() {
+        return Err(NOT_LOOPBACK);
+    }
+    let stream = TcpStream::connect_timeout(&request.address, CONNECT_LIMIT)
+        .map_err(|_| "connection_failed")?;
+    let endpoints = stream.local_addr().and_then(|client| {
+        let server = stream.peer_addr()?;
+        stream.set_nonblocking(true)?;
+        Ok((client, server))
+    });
+    let (client, server) = endpoints.map_err(|_| "connection_failed")?;
+    let connection = local_tuple(client, server).ok_or(NOT_LOOPBACK)?;
+    // This handle keeps the connection open until the attempt ends.
+    let watched = stream.try_clone().map_err(|_| "connection_failed")?;
+
+    let proven = || {
+        let holds_record = || holds_record(request);
+        prove_server(ports.table, connection, request.identity.pid, holds_record)?;
+        // A peek finds nothing to read only while the server's end is open.
+        if !watched
+            .peek(&mut [0])
+            .is_err_and(|error| error.kind() == ErrorKind::WouldBlock)
+        {
+            return Err("connection_closed");
+        }
+        if holds_record() {
+            Ok(())
+        } else {
+            Err(IDENTITY_CHANGED)
+        }
+    };
+
+    let message = message(request)?;
+    proven()?;
+    if let Some(outcome) = ask(stream, message).await? {
+        return Ok(outcome);
+    }
+
+    let mut held = None;
+    if !request.force {
+        held = match ports.guard.try_guard(request.machine).await {
+            Ok(held) => Some(held),
+            Err(GuardRefusal::Blocked(_)) => return Ok(Outcome::HandoffPending),
+            Err(GuardRefusal::Unavailable) => return Err("guard_unavailable"),
+        };
+    }
+    let outcome = signal(request, ports, &proven, held.as_mut()).await;
+    if let Some(held) = held {
+        // Without a confirmed release, the end of the session ends the lock.
+        let _ = held.release(Instant::now() + RELEASE_LIMIT).await;
+    }
+    outcome
+}
+
+fn holds_record(request: &Request<'_>) -> bool {
+    matches!(
+        read_checked_daemon(request.pid_file),
+        Ok(Some(current)) if current == *request.identity
+    )
+}
+
+fn message(request: &Request<'_>) -> Result<HttpRequest<Full<Bytes>>, &'static str> {
+    let mut credential = HeaderValue::try_from(format!("Bearer {}", request.credential))
+        .map_err(|_| "credential_unavailable")?;
+    credential.set_sensitive(true);
+    let identity = serde_json::to_string(request.identity).map_err(|_| "invalid_request")?;
+    HttpRequest::post(format!(
+        "/api/admin/shutdown/checked?force={}&terminals=false",
+        request.force
+    ))
+    .header(HOST, request.address.to_string())
+    .header(AUTHORIZATION, credential)
+    .header("x-gobby-stop-identity", identity)
+    .body(Full::default())
+    .map_err(|_| "invalid_request")
+}
+
+/// Asks the shutdown route once. `None` means that the daemon cannot stop itself.
+async fn ask(
+    stream: TcpStream,
+    message: HttpRequest<Full<Bytes>>,
+) -> Result<Option<Outcome>, &'static str> {
+    let stream = tokio::net::TcpStream::from_std(stream).map_err(|_| "connection_failed")?;
+    let answer = timeout(ANSWER_LIMIT, http1(stream, message, ANSWER_BYTES))
+        .await
+        .map_err(|_| "no_answer")?
+        .map_err(|_| "no_answer")?;
+    let body: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+    match (answer.status.as_u16(), body["status"].as_str()) {
+        (200, Some("shutting_down")) => Ok(Some(Outcome::ShuttingDown)),
+        (409, Some("handoff_pending")) => Ok(Some(Outcome::HandoffPending)),
+        (409, Some("stop_identity_mismatch")) => Ok(Some(Outcome::IdentityChanged)),
+        (503, _) if body["code"] == "shutdown_in_progress" => Ok(Some(Outcome::StopInProgress)),
+        (503, _) => Ok(None),
+        _ => Err("unexpected_answer"),
+    }
+}
+
+async fn signal(
+    request: &Request<'_>,
+    ports: &Ports<'_>,
+    proven: &dyn Fn() -> Result<(), &'static str>,
+    held: Option<&mut HandoffGuard>,
+) -> Result<Outcome, &'static str> {
+    let identity = request.identity;
+    let doubt = Cell::new("signal_failed");
+    let verify = || proven().map_err(|reason| doubt.set(reason)).is_ok();
+    if !ports.process.signal(identity.pid, false, &verify) {
+        return Err(doubt.get());
+    }
+    if exits_within(ports, identity, ports.exit_limit).await {
+        return Ok(Outcome::Signalled);
+    }
+
+    if let Some(held) = held
+        && !held.still_held().await
+    {
+        return Ok(Outcome::Incomplete);
+    }
+    // A stopping daemon can already have closed the connection and released its singleton, so
+    // its PID and birth time decide.
+    let same = || ports.process.presence(identity) == ProcessPresence::Same;
+    if ports.process.signal(identity.pid, true, &same) {
+        if exits_within(ports, identity, KILL_LIMIT).await {
+            return Ok(Outcome::Killed);
+        }
+    } else if ports.process.presence(identity) == ProcessPresence::Gone {
+        return Ok(Outcome::Signalled);
+    }
+    Ok(Outcome::Incomplete)
+}
+
+async fn exits_within(
+    ports: &Ports<'_>,
+    identity: &CheckedDaemonIdentity,
+    limit: Duration,
+) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if ports.process.presence(identity) == ProcessPresence::Gone {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        sleep_until((now + EXIT_POLL).min(deadline)).await;
     }
 }
 
