@@ -1,15 +1,17 @@
 //! Git checkpoint before a run is ended for repeated loop prompts.
 
-use std::ffi::OsString;
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
-use gobby_core::git_child::{GitExit, run_git};
+use anyhow::{Context, Result, bail, ensure};
+use gobby_core::daemon_git::{DaemonGit, GitOutcome, GitRequest};
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
-use super::{RemoteCheckpoint, record_checkpoint};
+use super::{RemoteCheckpoint, insert_checkpoint};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -28,7 +30,7 @@ struct CheckpointCommit {
     message: String,
 }
 
-/// Checkpoint the machine-qualified run checkout, if the run has a task and Git reports changes.
+/// Checkpoint a run with a task and dirty files in its authorized checkout root.
 /// The caller logs any error and proceeds with termination.
 pub async fn checkpoint_agent_work(
     pool: &Pool,
@@ -41,17 +43,31 @@ pub async fn checkpoint_agent_work(
     else {
         return Ok(None);
     };
-    let checkout = cwd.to_owned();
-    let Some(checkpoint) =
-        tokio::task::spawn_blocking(move || create_git_commit(&checkout, task_id, run_id))
-            .await
-            .context("join checkpoint Git worker")??
-    else {
+    let Some(checkpoint) = create_git_commit(cwd, task_id, run_id).await? else {
         return Ok(None);
     };
+    persist_checkpoint(pool, cwd, task_id, session_id, run_id, &checkpoint)
+        .await
+        .map(Some)
+}
 
-    let checkout = cwd.to_owned();
-    pool.fenced_transaction(None, async move |tx| {
+async fn persist_checkpoint(
+    pool: &Pool,
+    cwd: &Path,
+    task_id: Uuid,
+    session_id: Option<Uuid>,
+    run_id: Uuid,
+    checkpoint: &CheckpointCommit,
+) -> Result<LoopCheckpoint> {
+    let git = checkpoint_git();
+    pool.fenced_transaction(None, async |tx| {
+        let lock_key = format!("loop_checkpoint:{task_id}");
+        tx.query_one(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            &[&lock_key],
+        )
+        .await
+        .context("lock task checkpoint numbering")?;
         let count: i64 = tx
             .query_one(
                 "SELECT COUNT(*) FROM checkpoints WHERE task_id = $1",
@@ -61,14 +77,28 @@ pub async fn checkpoint_agent_work(
             .context("count task checkpoints")?
             .try_get(0)
             .context("decode task checkpoint count")?;
-        let (ref_name, checkpoint) = tokio::task::spawn_blocking(move || {
-            let ref_name = publish_git_ref(&checkout, task_id, count + 1, &checkpoint.commit_sha)?;
-            Ok::<_, CheckpointError>((ref_name, checkpoint))
-        })
-        .await
-        .context("join checkpoint ref worker")??;
-        record_checkpoint(
+        let ref_prefix = format!("refs/gobby/ckpt/{task_id}");
+        let refs = git_output(
+            &git,
+            cwd,
+            &["for-each-ref", "--format=%(refname:lstrip=4)", &ref_prefix],
+        )
+        .await?;
+        // A ref can survive a lost transaction after publication. Keep it recoverable
+        // and allocate above it on retry, as the database may have missed that number.
+        let highest_ref = String::from_utf8_lossy(&refs)
+            .lines()
+            .filter_map(|name| name.parse::<i64>().ok())
+            .max()
+            .unwrap_or(0);
+        let sequence = count
+            .max(highest_ref)
+            .checked_add(1)
+            .context("checkpoint sequence exhausted")?;
+        let ref_name = format!("{ref_prefix}/{sequence}");
+        let inserted = insert_checkpoint(
             tx,
+            Uuid::new_v4(),
             run_id,
             task_id,
             session_id,
@@ -82,59 +112,98 @@ pub async fn checkpoint_agent_work(
         )
         .await
         .context("record loop checkpoint")?;
-        Ok(Some(LoopCheckpoint {
+        ensure!(inserted == 1, "loop checkpoint row already exists");
+        publish_git_ref(&git, cwd, &ref_name, &checkpoint.commit_sha).await?;
+        Ok(LoopCheckpoint {
             ref_name,
             files_changed: checkpoint.files_changed,
-        }))
+        })
     })
     .await
 }
 
-fn create_git_commit(cwd: &Path, task_id: Uuid, run_id: Uuid) -> Result<Option<CheckpointCommit>> {
-    let status = git(cwd, &["status", "--porcelain"])?;
-    let files_changed = u64::try_from(status.trim().lines().count())?;
+async fn create_git_commit(
+    cwd: &Path,
+    task_id: Uuid,
+    run_id: Uuid,
+) -> Result<Option<CheckpointCommit>> {
+    let runner = checkpoint_git();
+    let index = git_output(
+        &runner,
+        cwd,
+        &[
+            "rev-parse",
+            "--show-prefix",
+            "--path-format=absolute",
+            "--git-path",
+            "index",
+        ],
+    )
+    .await?;
+    let index = index
+        .strip_prefix(b"\n")
+        .context("checkpoint path is outside the Git checkout root")?;
+    let index = index
+        .strip_suffix(b"\n")
+        .context("Git did not return an index path")?;
+    #[cfg(unix)]
+    let index = Path::new(std::ffi::OsStr::from_bytes(index));
+    #[cfg(not(unix))]
+    let index = Path::new(std::str::from_utf8(index).context("decode Git index path")?);
+    ensure!(index.is_absolute(), "Git returned a relative index path");
+    let index = index.to_owned();
+    let temp = tokio::task::spawn_blocking(move || {
+        let temp = tempfile::tempdir().context("create private checkpoint directory")?;
+        match fs::copy(index, temp.path().join("index")) {
+            Ok(_) => Ok(temp),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(temp),
+            Err(error) => Err(error).context("copy checkpoint index"),
+        }
+    })
+    .await
+    .context("join index snapshot worker")??;
+    let git = runner.with_index_file(&temp.path().join("index"));
+    let status = git_output(&git, cwd, &["status", "--porcelain"]).await?;
+    let files_changed = u64::try_from(String::from_utf8_lossy(&status).trim().lines().count())?;
     if files_changed == 0 {
         return Ok(None);
     }
 
-    let original_index_tree = git_oid(cwd, &["write-tree"])?;
-    let checkpoint = (|| {
-        git(cwd, &["add", "-u"])?;
-        let tree = git_oid(cwd, &["write-tree"])?;
-        let parent_sha = git_oid(cwd, &["rev-parse", "HEAD"])?;
-        let run = run_id.simple().to_string();
-        let message = format!(
-            "gobby: auto-checkpoint for task {task_id} (run {})",
-            &run[..8]
-        );
-        let commit_sha = git_oid(
-            cwd,
-            &["commit-tree", &tree, "-p", &parent_sha, "-m", &message],
-        )?;
-        Ok(CheckpointCommit {
-            commit_sha,
-            parent_sha,
-            files_changed,
-            message,
-        })
-    })();
-
-    // Restore divergent staged blobs even when a Git command fails after staging.
-    if let Err(error) = git(cwd, &["read-tree", &original_index_tree]) {
-        tracing::warn!(target: "gobby.agents", %run_id, %error, "failed to restore index after checkpoint");
-    }
-    checkpoint.map(Some)
+    // As in Python, an index that cannot be written must fail before staging.
+    git_oid(&git, cwd, &["write-tree"]).await?;
+    git_output(&git, cwd, &["add", "-u"]).await?;
+    let tree = git_oid(&git, cwd, &["write-tree"]).await?;
+    let parent_sha = git_oid(&git, cwd, &["rev-parse", "HEAD"]).await?;
+    let run = run_id.simple().to_string();
+    let message = format!(
+        "gobby: auto-checkpoint for task {task_id} (run {})",
+        &run[..8]
+    );
+    let commit_sha = git_oid(
+        &git,
+        cwd,
+        &["commit-tree", &tree, "-p", &parent_sha, "-m", &message],
+    )
+    .await?;
+    Ok(Some(CheckpointCommit {
+        commit_sha,
+        parent_sha,
+        files_changed,
+        message,
+    }))
 }
 
-fn publish_git_ref(cwd: &Path, task_id: Uuid, sequence: i64, commit_sha: &str) -> Result<String> {
-    let ref_name = format!("refs/gobby/ckpt/{task_id}/{sequence}");
-    git(cwd, &["update-ref", &ref_name, commit_sha])?;
-    Ok(ref_name)
+async fn publish_git_ref(git: &DaemonGit, cwd: &Path, reference: &str, sha: &str) -> Result<()> {
+    // An empty expected old value makes this a create-only Git ref update.
+    git_output(git, cwd, &["update-ref", reference, sha, ""]).await?;
+    Ok(())
 }
 
-fn git_oid(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = git(cwd, args)?;
-    let oid = output.trim();
+async fn git_oid(git: &DaemonGit, cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = git_output(git, cwd, args).await?;
+    let oid = std::str::from_utf8(&output)
+        .context("decode Git object ID")?
+        .trim();
     ensure!(
         !oid.is_empty(),
         "Git {} returned an empty object ID",
@@ -143,17 +212,30 @@ fn git_oid(cwd: &Path, args: &[&str]) -> Result<String> {
     Ok(oid.to_owned())
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+fn checkpoint_git() -> DaemonGit {
+    let environment = std::env::vars_os().filter(|(name, _)| {
+        !name
+            .as_encoded_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_"))
+    });
+    DaemonGit::with_environment(environment)
+        .with_variables([("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")])
+}
+
+async fn git_output(git: &DaemonGit, cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let operation = args[0];
-    let args: Vec<OsString> = args.iter().copied().map(OsString::from).collect();
-    let output = run_git(cwd, &args, None, GIT_TIMEOUT)
-        .with_context(|| format!("run Git {operation} for checkpoint"))?;
-    ensure!(
-        output.status == GitExit::Code(0),
-        "Git {operation} failed ({:?})",
-        output.status
-    );
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    match git
+        .run(GitRequest::new(cwd, args.iter().copied(), GIT_TIMEOUT))
+        .await
+    {
+        GitOutcome::Exited {
+            code: 0, stdout, ..
+        } => Ok(stdout),
+        GitOutcome::Exited { code, .. } => bail!("Git {operation} failed (exit {code})"),
+        GitOutcome::SpawnFailed(_) => bail!("Git {operation} could not start"),
+        GitOutcome::TimedOut { .. } => bail!("Git {operation} timed out"),
+    }
 }
 
 #[cfg(test)]

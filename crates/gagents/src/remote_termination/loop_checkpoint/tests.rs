@@ -31,8 +31,8 @@ fn commit_file(cwd: &Path) -> String {
     git(cwd, &["rev-parse", "HEAD"]).trim_end().to_owned()
 }
 
-#[test]
-fn checkpoints_tracked_work_under_sequenced_ref_and_restores_staging() {
+#[tokio::test]
+async fn checkpoints_tracked_work_under_sequenced_ref_and_preserves_staging() {
     let repo = tempfile::tempdir().unwrap();
     let cwd = repo.path();
     init_repo(cwd);
@@ -42,12 +42,24 @@ fn checkpoints_tracked_work_under_sequenced_ref_and_restores_staging() {
     git(cwd, &["add", "tracked"]);
     fs::write(cwd.join("tracked"), "unstaged\n").unwrap();
     fs::write(cwd.join("untracked"), "leave alone\n").unwrap();
+    let index = cwd.join(".git/index");
+    let original_index = fs::read(&index).unwrap();
 
     let checkpoint = create_git_commit(cwd, TASK, RUN)
+        .await
         .unwrap()
         .expect("dirty repo");
-    let reference = publish_git_ref(cwd, TASK, 2, &checkpoint.commit_sha).unwrap();
-    assert_eq!(reference, format!("refs/gobby/ckpt/{TASK}/2"));
+    let reference = format!("refs/gobby/ckpt/{TASK}/2");
+    let runner = checkpoint_git();
+    publish_git_ref(&runner, cwd, &reference, &checkpoint.commit_sha)
+        .await
+        .unwrap();
+    assert!(
+        publish_git_ref(&runner, cwd, &reference, &head)
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read(index).unwrap(), original_index);
     assert_eq!(
         git(cwd, &["rev-parse", &reference]).trim_end(),
         checkpoint.commit_sha
@@ -87,16 +99,17 @@ fn checkpoints_tracked_work_under_sequenced_ref_and_restores_staging() {
     );
 }
 
-#[test]
-fn clean_checkout_skips_but_untracked_only_still_counts_as_dirty() {
+#[tokio::test]
+async fn clean_checkout_skips_but_untracked_only_still_counts_as_dirty() {
     let repo = tempfile::tempdir().unwrap();
     let cwd = repo.path();
     init_repo(cwd);
     let head = commit_file(cwd);
 
-    assert!(create_git_commit(cwd, TASK, RUN).unwrap().is_none());
+    assert!(create_git_commit(cwd, TASK, RUN).await.unwrap().is_none());
     fs::write(cwd.join("untracked"), "leave alone\n").unwrap();
     let checkpoint = create_git_commit(cwd, TASK, RUN)
+        .await
         .unwrap()
         .expect("porcelain has an untracked entry");
     assert_eq!(checkpoint.files_changed, 1);
@@ -106,8 +119,8 @@ fn clean_checkout_skips_but_untracked_only_still_counts_as_dirty() {
     );
 }
 
-#[test]
-fn git_failure_after_staging_restores_the_original_index() {
+#[tokio::test]
+async fn git_failure_after_staging_preserves_the_real_index() {
     let repo = tempfile::tempdir().unwrap();
     let cwd = repo.path();
     init_repo(cwd);
@@ -115,7 +128,13 @@ fn git_failure_after_staging_restores_the_original_index() {
     git(cwd, &["add", "tracked"]);
     fs::write(cwd.join("tracked"), "unstaged\n").unwrap();
 
-    assert!(create_git_commit(cwd, TASK, RUN).is_err(), "HEAD is unborn");
+    let index = cwd.join(".git/index");
+    let original_index = fs::read(&index).unwrap();
+    assert!(
+        create_git_commit(cwd, TASK, RUN).await.is_err(),
+        "HEAD is unborn"
+    );
+    assert_eq!(fs::read(index).unwrap(), original_index);
     assert_eq!(git(cwd, &["show", ":tracked"]), "staged\n");
     assert_eq!(git(cwd, &["for-each-ref", "refs/gobby/ckpt"]), "");
 }
@@ -151,7 +170,7 @@ fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs()
     let pool = Pool::build(
         database.url(),
         PoolSettings {
-            max_size: 2,
+            max_size: 3,
             application_name: DEPLOYMENT.into(),
             acquire_timeout: Duration::from_secs(5),
         },
@@ -192,24 +211,45 @@ fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs()
             assert!(checkpoint_agent_work(&pool, Some(cwd), None, Some(SESSION), RUN).await?.is_none());
             assert!(checkpoint_agent_work(&pool, None, Some(TASK), Some(SESSION), RUN).await?.is_none());
             assert_eq!(git(cwd, &["for-each-ref", "refs/gobby/ckpt"]), "");
+            // A retained Git ref with no row must survive the next allocation.
+            let retained = format!("refs/gobby/ckpt/{TASK}/2");
+            git(cwd, &["update-ref", &retained, &parent]);
             let checkpoint = checkpoint_agent_work(&pool, Some(cwd), Some(TASK), Some(SESSION), RUN)
                 .await?
                 .expect("dirty checkout yields a stored checkpoint");
+            let commit_sha = git(cwd, &["rev-parse", &checkpoint.ref_name]).trim_end().to_owned();
+            let same_commit = CheckpointCommit {
+                commit_sha: commit_sha.clone(), parent_sha: parent.clone(),
+                files_changed: 1, message: MESSAGE.to_owned(),
+            };
+            let (repeat, parallel) = tokio::join!(
+                persist_checkpoint(&pool, cwd, TASK, Some(SESSION), RUN, &same_commit),
+                persist_checkpoint(&pool, cwd, TASK, Some(SESSION), RUN, &same_commit),
+            );
+            let mut repeated_refs = [repeat?.ref_name, parallel?.ref_name];
+            repeated_refs.sort();
+            assert_eq!(repeated_refs, [format!("refs/gobby/ckpt/{TASK}/4"), format!("refs/gobby/ckpt/{TASK}/5")]);
+            let missing_session = Some(Uuid::from_u128(8));
+            assert!(persist_checkpoint(&pool, cwd, TASK, missing_session, RUN, &same_commit).await.is_err());
+            assert_eq!(git(cwd, &["for-each-ref", "--format=%(refname)", &format!("refs/gobby/ckpt/{TASK}/6")]), "");
             let rows = client.query(
                 "SELECT session_id, ref_name, commit_sha, parent_sha, files_changed, message FROM checkpoints
                  WHERE task_id = $1 AND run_id = $2 ORDER BY ref_name",
                 &[&TASK, &RUN],
             ).await?;
-            assert_eq!(rows.len(), 2, "one historical row and one new row");
-            assert_eq!(checkpoint.ref_name, format!("refs/gobby/ckpt/{TASK}/2"));
+            assert_eq!(rows.len(), 4, "one historical row and three new rows for the same commit");
+            assert_eq!(checkpoint.ref_name, format!("refs/gobby/ckpt/{TASK}/3"));
             assert_eq!(checkpoint.files_changed, 1);
-            let row = &rows[1];
-            assert_eq!(row.get::<_, Option<Uuid>>(0), Some(SESSION));
-            assert_eq!(row.get::<_, &str>(1), checkpoint.ref_name);
-            assert_eq!(row.get::<_, &str>(2), git(cwd, &["rev-parse", &checkpoint.ref_name]).trim_end());
-            assert_eq!(row.get::<_, &str>(3), parent);
-            assert_eq!(row.get::<_, i32>(4), 1);
-            assert_eq!(row.get::<_, &str>(5), MESSAGE);
+            assert_eq!(git(cwd, &["rev-parse", &retained]).trim_end(), parent);
+            for (row, expected_ref) in rows[1..].iter().zip([checkpoint.ref_name].into_iter().chain(repeated_refs)) {
+                assert_eq!(row.get::<_, Option<Uuid>>(0), Some(SESSION));
+                assert_eq!(row.get::<_, &str>(1), expected_ref);
+                assert_eq!(row.get::<_, &str>(2), commit_sha);
+                assert_eq!(git(cwd, &["rev-parse", &expected_ref]).trim_end(), commit_sha);
+                assert_eq!(row.get::<_, &str>(3), parent);
+                assert_eq!(row.get::<_, i32>(4), 1);
+                assert_eq!(row.get::<_, &str>(5), MESSAGE);
+            }
             Ok(())
         });
     drop(pool);
