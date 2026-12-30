@@ -246,13 +246,14 @@ fn cwd_cannot_switch_projects_below_the_registered_root() -> Result<()> {
 }
 
 #[test]
-fn file_operands_cannot_cross_into_a_nested_project() -> Result<()> {
+fn the_registered_root_grants_direct_and_alias_reads_into_a_nested_project() -> Result<()> {
     let fixture = Fixture::new()?;
     let nested = fixture.root.join("src/nested");
+    let nested_id = "22000000-0000-4000-8000-000000000003";
     fs::create_dir_all(nested.join(".gobby"))?;
     fs::write(
         nested.join(".gobby/project.json"),
-        serde_json::json!({"id": "22000000-0000-4000-8000-000000000003"}).to_string(),
+        serde_json::json!({"id": nested_id}).to_string(),
     )?;
     let file = nested.join("file");
     fs::write(&file, b"nested project content")?;
@@ -267,12 +268,24 @@ fn file_operands_cannot_cross_into_a_nested_project() -> Result<()> {
     for (entry, requested) in entries.iter().zip([&file, &alias]) {
         assert_eq!(Path::new(&entry.path), requested);
         assert_eq!(Path::new(&entry.resolved), file);
-        assert_eq!(entry.kind, EntryKind::Outside);
-        assert_eq!(entry.checkout_root, None);
-        assert_eq!(entry.git_common_dir, None);
-        assert_eq!(entry.project_root, None);
-        assert_eq!(entry.project_id, None);
-        assert_eq!(entry.data, None);
+        assert_eq!(entry.kind, EntryKind::File);
+        assert_eq!(
+            entry.checkout_root.as_deref().map(Path::new),
+            Some(fixture.root.as_path())
+        );
+        assert_eq!(
+            entry.git_common_dir.as_deref().map(Path::new),
+            Some(fixture.root.join(".git").as_path())
+        );
+        assert_eq!(
+            entry.project_root.as_deref().map(Path::new),
+            Some(nested.as_path())
+        );
+        assert_eq!(entry.project_id.as_deref(), Some(nested_id));
+        assert_eq!(
+            entry.data.as_deref(),
+            Some("bmVzdGVkIHByb2plY3QgY29udGVudA==")
+        );
         assert!(!entry.truncated);
     }
     Ok(())

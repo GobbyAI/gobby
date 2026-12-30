@@ -11631,6 +11631,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### S4-NODE
 
 <!-- gport:kept found:S4-NODE -->
+- For `checkout.read` (#26062), the R0 grant covers its subtree, including nested checkouts. The node classifies the resolved operand. The local Python read admits both a direct path and a symlink resolving inside that subtree (coordinator ruling b6390cd3, confirmed by parity review adf7d3a2).
 - From R0, optional: store the node key in the OS keystore (a port reading of the operator's 2026-11-18 22:40 CT message).
 - From R0: the local-hop credential stays separate from the hub credential. This is a port-session decision, not an operator ruling; S4-NODE owns it.
 - S16 platform legs (#26174, ruling 31; coordinator ruling a00dea38, option a): the shared Windows FilesHome carrier that S4-NODE re-pins on Windows (`crates/gcore/src/files_home/windows.rs`, `windows/nt.rs`, `windows/tree.rs`, `windows_grammar.rs`, at 57d3d51585c2) is desk-checked only and not compiled for either MSVC target. `cargo check -p gobby-core --target x86_64-pc-windows-msvc` stops in ring 0.17.14's C build script ('assert.h' file not found) before any gobby-core code, the same failure recorded under R2 (Unproven platform legs, the personal marker line), and aarch64-pc-windows-msvc stops the same way. macOS is the only leg run. The Windows compile and `files_home/windows_tests.rs` wait for the final-validation Windows list under R2.

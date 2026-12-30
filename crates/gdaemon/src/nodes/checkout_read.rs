@@ -102,14 +102,6 @@ fn read_files(
         if let Ok(relative) = resolved.strip_prefix(root)
             && !private_gobby_path(&resolved, &gobby_home)
         {
-            // Resolve the operand's project before disclosing any scoped facts or bytes.
-            let admitted = project_marker(&checkout, relative)?.is_some_and(|(marker_root, id)| {
-                marker_root.as_os_str().is_empty() && id == project_id
-            });
-            if !admitted {
-                files.push(entry);
-                continue;
-            }
             entry.kind = entry_kind(checkout.directory, relative)?;
             if entry.kind == EntryKind::Outside {
                 files.push(entry);
@@ -120,8 +112,10 @@ fn read_files(
                 entry.checkout_root = Some(scoped_path_string(root, checkout_root)?);
                 entry.git_common_dir = Some(path_string(&root.join(git_dir))?);
             }
-            entry.project_root = Some(path_string(root)?);
-            entry.project_id = Some(project_id.clone());
+            if let Some((marker_root, id)) = project_marker(&checkout, relative)? {
+                entry.project_root = Some(scoped_path_string(root, marker_root)?);
+                entry.project_id = Some(id);
+            }
             if let Some(limit) = query.read_limit
                 && entry.kind == EntryKind::File
             {
