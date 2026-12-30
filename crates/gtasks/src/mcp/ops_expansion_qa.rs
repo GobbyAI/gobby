@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
+use gobby_core::mcp::{ToolContext, ToolError};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 
@@ -12,16 +12,32 @@ const SCHEMA: &str = r#"{"type":"object","properties":{"run_id":{"type":"string"
 
 recorded!(RunExpansionQaCoverage, SCHEMA);
 
-pub(super) fn tools(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
-    vec![tool::<RunExpansionQaCoverage, _, _>(
-        pool,
-        "run_expansion_qa_coverage",
-        "Run plan coverage for expansion QA with task-tree=db, persist the manifest, \
+pub(super) struct QaFamily {
+    pub pool: Arc<Pool>,
+    pub config: tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
+}
+
+impl gobby_core::mcp::ToolFamily for QaFamily {
+    fn server(&self) -> gobby_core::mcp::ToolServer {
+        let config = self.config.clone();
+        let tools = vec![tool::<RunExpansionQaCoverage, _, _>(
+            &self.pool,
+            "run_expansion_qa_coverage",
+            "Run plan coverage for expansion QA with task-tree=db, persist the manifest, \
          store task artifact pointers, and return the mechanical review action.",
-        "Run plan coverage for expansion QA with task-tree=db, persist the manifest, \
+            "Run plan coverage for expansion QA with task-tree=db, persist the manifest, \
          store task artifact poin",
-        |pool, context, arguments| async move { run(&pool, &context, &arguments).await },
-    )]
+            move |pool, context, arguments| {
+                use gobby_core::config::plan_file_limit;
+
+                let limit = plan_file_limit::effective(
+                    config.borrow().active_values.get(plan_file_limit::KEY),
+                );
+                async move { run(&pool, &context, &arguments, limit).await }
+            },
+        )];
+        gobby_core::mcp::ToolServer::new(super::OPS_SERVER, super::OPS_DESCRIPTION, tools)
+    }
 }
 
 #[cfg(unix)]
@@ -29,6 +45,7 @@ async fn run(
     pool: &Pool,
     context: &ToolContext,
     arguments: &Arguments<RunExpansionQaCoverage>,
+    max_plan_bytes: u64,
 ) -> Result<Value, ToolError> {
     use super::ops_expansion::parse_run_id;
     use gobby_core::mcp::ToolCaller;
@@ -65,6 +82,7 @@ async fn run(
         regenerate: arguments.bool("regenerate").unwrap_or(false),
         caller_project,
         machine: context.machine_id.as_deref(),
+        max_plan_bytes,
     };
     match qa_coverage(pool, &request).await {
         Ok(Some(answer)) => Ok(answer),
@@ -87,6 +105,7 @@ async fn run(
     _pool: &Pool,
     _context: &ToolContext,
     _arguments: &Arguments<RunExpansionQaCoverage>,
+    _max_plan_bytes: u64,
 ) -> Result<Value, ToolError> {
     Ok(json!({
         "ok": false,

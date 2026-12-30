@@ -1126,6 +1126,7 @@ async fn a_failed_pass_logs_fixed_text() {
     assert_eq!(
         *CAPTURE.0.lock().expect("captured lines"),
         [
+            "Memory graph scope repair failed error_class=\"Projection\"",
             "Vector reconciliation failed",
             "Memory graph reconciliation failed",
             "Graph entity vector repair failed",

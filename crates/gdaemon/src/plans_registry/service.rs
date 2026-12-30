@@ -102,14 +102,15 @@ pub(super) async fn dispatch(
     verb: Verb,
     context: ToolContext,
     args: Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, ToolError> {
     if matches!(verb, Verb::Validate) {
-        return Ok(validate(pool, context, &args).await);
+        return Ok(validate(pool, context, &args, max_plan_bytes).await);
     }
     let result = if verb.is_write() {
         // An admitted write must settle an archive move and any compensation even if its
         // caller stops waiting for the answer.
-        tokio::spawn(async move { write(&pool, verb, &context, &args).await })
+        tokio::spawn(async move { write(&pool, verb, &context, &args, max_plan_bytes).await })
             .await
             .unwrap_or(Err(Refusal::Worker))
     } else {
@@ -334,10 +335,11 @@ async fn guarded_folder(
     project: Uuid,
     overlay: Option<&str>,
     create: bool,
+    max_plan_bytes: u64,
 ) -> Result<Arc<PlanFolder>, Refusal> {
     let root = checkout(tx, context, project, overlay).await?;
     blocking(move || {
-        let source = PlanCheckout::open(root, &project.to_string())?;
+        let source = PlanCheckout::open_with_limit(root, &project.to_string(), max_plan_bytes)?;
         Ok(Arc::new(source.into_plan_folder(create)?))
     })
     .await
@@ -361,7 +363,7 @@ impl PlanInput {
     async fn load(folder: Arc<PlanFolder>, path: &str) -> Result<Self, Refusal> {
         let path = folder.checkout_relative(Path::new(path))?;
         blocking(move || {
-            let bytes = folder.read_review_source(&path)?.into();
+            let bytes = folder.read_plan_source(&path)?.into();
             Ok(Self {
                 folder,
                 path,
@@ -453,13 +455,14 @@ async fn write(
     verb: Verb,
     context: &ToolContext,
     args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, Refusal> {
     let mut pending_archive = None;
     let result = pool
         .fenced_transaction(None, async |tx| {
             require_owned_machine(tx, context).await?;
             if matches!(verb, Verb::Create) {
-                return create(tx, context, args).await;
+                return create(tx, context, args, max_plan_bytes).await;
             }
             let project = resolve_project(tx, text(args, "project"), context).await?;
             let selector = text(args, "plan_id").unwrap_or_default();
@@ -467,7 +470,9 @@ async fn write(
                 .await?
                 .ok_or_else(|| Refusal::Missing(selector.to_owned()))?;
             if matches!(verb, Verb::Archive) && record.state == "archived" {
-                let folder = guarded_folder(tx, context, record.project_id, None, false).await?;
+                let folder =
+                    guarded_folder(tx, context, record.project_id, None, false, max_plan_bytes)
+                        .await?;
                 lock_current(tx, &record).await?;
                 let path = folder.relative(Path::new(&record.plan_path))?;
                 let row = record.clone();
@@ -499,8 +504,13 @@ async fn write(
                 .flatten();
             if matches!(verb, Verb::UpdateHash) && record.plan_kind == "strategy" {
                 let root = checkout(tx, context, record.project_id, overlay).await?;
-                let (source, path, bytes) =
-                    load_checkout_source(root, record.project_id, &record.plan_path).await?;
+                let (source, path, bytes) = load_checkout_source(
+                    root,
+                    record.project_id,
+                    &record.plan_path,
+                    max_plan_bytes,
+                )
+                .await?;
                 lock_current(tx, &record).await?;
                 let hash =
                     draft_hash(source.root().join(&path), Arc::clone(&bytes), "strategy").await?;
@@ -514,6 +524,7 @@ async fn write(
                 record.project_id,
                 overlay,
                 matches!(verb, Verb::Archive),
+                max_plan_bytes,
             )
             .await?;
             lock_current(tx, &record).await?;
@@ -643,6 +654,7 @@ async fn create(
     tx: &Transaction<'_>,
     context: &ToolContext,
     args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<(Value, Effect), Refusal> {
     let path = text(args, "plan_path").unwrap_or_default();
     let inferred = Path::new(path)
@@ -655,7 +667,7 @@ async fn create(
         .await?
         .ok_or(Refusal::ProjectRequired)?;
     let root = checkout(tx, context, project, None).await?;
-    let (source, stored, bytes) = load_checkout_source(root, project, path).await?;
+    let (source, stored, bytes) = load_checkout_source(root, project, path, max_plan_bytes).await?;
     let Some(reference) = text(args, "root_task_ref")
         .filter(|root| !root.is_empty())
         .or(inferred)
@@ -717,10 +729,11 @@ async fn load_checkout_source(
     root: PathBuf,
     project: Uuid,
     path: &str,
+    max_plan_bytes: u64,
 ) -> Result<(PlanCheckout, PathBuf, Arc<[u8]>), Refusal> {
     let input = PathBuf::from(path);
     blocking(move || {
-        let source = PlanCheckout::open(root, &project.to_string())?;
+        let source = PlanCheckout::open_with_limit(root, &project.to_string(), max_plan_bytes)?;
         let relative = source.relative(&input)?;
         let bytes = Arc::from(source.read(&relative)?);
         Ok((source, relative, bytes))
@@ -830,8 +843,13 @@ async fn generate(
     .await
 }
 
-async fn validate(pool: Arc<Pool>, context: ToolContext, args: &Value) -> Value {
-    match validate_inner(pool, context, args).await {
+async fn validate(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    args: &Value,
+    max_plan_bytes: u64,
+) -> Value {
+    match validate_inner(pool, context, args, max_plan_bytes).await {
         Ok(value) => value,
         Err(refusal) => json!({
             "valid": false, "errors": [refusal.message()], "warnings": [],
@@ -844,6 +862,7 @@ async fn validate_inner(
     pool: Arc<Pool>,
     context: ToolContext,
     args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, Refusal> {
     let plan_file = text(args, "plan_file").unwrap_or_default();
     let selector = text(args, "project");
@@ -907,7 +926,8 @@ async fn validate_inner(
     let relative = PathBuf::from(plan_file);
     let runtime = tokio::runtime::Handle::current();
     blocking(move || {
-        let source = PlanCheckout::open(root.clone(), &project.to_string())?;
+        let source =
+            PlanCheckout::open_with_limit(root.clone(), &project.to_string(), max_plan_bytes)?;
         let relative = match source.relative(&relative) {
             Ok(relative) => relative,
             Err(_) => return Ok(plan_answer(&plan_path, &PlanFileOutcome::OutsideCheckout)),

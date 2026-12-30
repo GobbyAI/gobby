@@ -5,6 +5,8 @@ use axum::http::Method;
 use axum::{
     Json, Router,
     extract::Path as RoutePath,
+    middleware::{Next, from_fn},
+    response::IntoResponse,
     routing::{get as route_get, post, put},
 };
 use gobby_core::admission::{ADMISSION_UNAVAILABLE, Refusal};
@@ -13,9 +15,10 @@ use gobby_core::embedding_generation::{
     CapturedEmbeddingConfig, EmbeddingGenerationSnapshot, EmbeddingGenerationState,
     EmbeddingServingLease, EmbeddingServingSlot, serving_binding,
 };
+use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::project_fence::ProjectWriteFence;
 use gobby_memory::RestoreFixtureError;
-use std::{path::Path, process::Command, sync::Mutex, time::Duration};
+use std::{collections::HashMap, path::Path, process::Command, sync::Mutex, time::Duration};
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -773,29 +776,18 @@ impl Drop for ProjectionTransport {
 }
 
 async fn projection_transport(db: Arc<RunDatabase>) -> ProjectionTransport {
+    projection_transport_with_collection(db, None).await
+}
+
+async fn projection_transport_with_collection(
+    db: Arc<RunDatabase>,
+    collection_only: Option<&'static str>,
+) -> ProjectionTransport {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let writes = Arc::new(Mutex::new(Vec::new()));
     let on_embed = Arc::new(Mutex::new(None::<EmbeddingEffect>));
-    let app = Router::new()
-        .route(
-            "/v1/embeddings",
-            post({
-                let on_embed = Arc::clone(&on_embed);
-                move || {
-                    let db = Arc::clone(&db);
-                    let effect = on_embed.lock().unwrap().take();
-                    async move {
-                        match effect {
-                            Some(EmbeddingEffect::WriteSql(sql)) => execute(&db, sql).await,
-                            Some(EmbeddingEffect::Fence(lease)) => lease.fence(),
-                            None => {}
-                        }
-                        Json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
-                    }
-                }
-            }),
-        )
+    let vectors = Router::new()
         .route(
             "/collections/{collection}",
             route_get(|| async {
@@ -841,12 +833,55 @@ async fn projection_transport(db: Arc<RunDatabase>) -> ProjectionTransport {
                     let writes = Arc::clone(&writes);
                     async move {
                         assert!(matches!(action.as_str(), "payload" | "delete"));
-                        writes.lock().unwrap().push(VectorWrite { collection, action, body });
-                        Json(json!({"result": {"status": "completed"}}))
+                        let mut writes = writes.lock().unwrap();
+                        if collection_only.is_some()
+                            && action == "payload"
+                            && !writes.iter().any(|write| {
+                                write.collection == collection
+                                    && write.action == "upsert"
+                                    && write.body["points"][0]["id"] == body["points"][0]
+                            })
+                        {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        writes.push(VectorWrite { collection, action, body });
+                        Json(json!({"result": {"status": "completed"}})).into_response()
                     }
                 }
             }),
         );
+    let vectors = if let Some(collection) = collection_only {
+        vectors.route_layer(from_fn(
+            move |RoutePath(params): RoutePath<HashMap<String, String>>,
+                  request: axum::extract::Request,
+                  next: Next| async move {
+                if params.get("collection").map(String::as_str) != Some(collection) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                next.run(request).await
+            },
+        ))
+    } else {
+        vectors
+    };
+    let app = vectors.route(
+        "/v1/embeddings",
+        post({
+            let on_embed = Arc::clone(&on_embed);
+            move || {
+                let db = Arc::clone(&db);
+                let effect = on_embed.lock().unwrap().take();
+                async move {
+                    match effect {
+                        Some(EmbeddingEffect::WriteSql(sql)) => execute(&db, sql).await,
+                        Some(EmbeddingEffect::Fence(lease)) => lease.fence(),
+                        None => {}
+                    }
+                    Json(json!({"data": [{"index": 0, "embedding": [1.0, 0.0, 0.0]}]}))
+                }
+            }
+        }),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     ProjectionTransport {
         base,
@@ -1020,6 +1055,124 @@ fn assert_removed_projections(transport: &ProjectionTransport, graph: &GraphTran
 }
 
 #[tokio::test]
+async fn managed_memory_writes_use_physical_collection_without_legacy_alias() {
+    let db = Arc::new(write_database().await);
+    let collection = super::search::SERVING_COLLECTION;
+    let transport = projection_transport_with_collection(Arc::clone(&db), Some(collection)).await;
+    assert_eq!(
+        reqwest::get(format!("{}/collections/memories", transport.base))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    execute(
+        &db,
+        include_str!("../../../tests/contracts/v3/seeds/memory_restore_ok.sql").to_owned(),
+    )
+    .await;
+    let epoch = write_epoch(&db, &transport, None).await;
+    let (context, _lease) =
+        projection_context(pool(db.url()), epoch, transport.embedding_base()).await;
+    let family = MemoryFamily::record_fixture();
+    let http: &dyn RouteFamily<()> = &family;
+    http.start(&context).await.unwrap();
+
+    let mut failures = Vec::new();
+    let mut cursor = 0;
+    let create: Value = serde_json::from_str(CREATE).unwrap();
+    let (status, created) = write_on(http, &create["request"], Caller::BreakGlass).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    failures.extend(managed_write_failure(&db, &transport, &mut cursor, "create", &created).await);
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/api/memories/{id}");
+    let restore: Value = serde_json::from_str(RESTORE).unwrap();
+    let promote = json!({"method": "POST", "path": format!("{path}/promote")});
+    for (name, request) in [
+        (
+            "update",
+            json!({"method": "PUT", "path": path, "body": {"content": "Updated managed memory."}}),
+        ),
+        ("restore", restore["request"].clone()),
+        (
+            "move",
+            json!({"method": "POST", "path": format!("{path}/move"), "body": {"new_project_id": OTHER_PROJECT}}),
+        ),
+        ("promote", promote.clone()),
+        (
+            "demote",
+            json!({"method": "POST", "path": format!("{path}/demote")}),
+        ),
+    ] {
+        let (status, body) = write_on(http, &request, Caller::BreakGlass).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        failures.extend(managed_write_failure(&db, &transport, &mut cursor, name, &body).await);
+    }
+
+    // Prepare the same point for a second demotion through MCP.
+    let (status, body) = write_on(http, &promote, Caller::BreakGlass).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cursor = transport.writes.lock().unwrap().len();
+    let caller = ToolContext {
+        project_id: Some(OTHER_PROJECT.into()),
+        caller: Some(ToolCaller::ApiKey {
+            user_id: AGENT_SESSION.into(),
+        }),
+        ..ToolContext::default()
+    };
+    let reply = family
+        .write_tool_fixture(
+            "demote_memory_from_global",
+            &caller,
+            json!({"memory_id": id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["success"], true, "{reply}");
+    failures.extend(
+        managed_write_failure(&db, &transport, &mut cursor, "MCP demote", &reply["memory"]).await,
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+async fn managed_write_failure(
+    db: &RunDatabase,
+    transport: &ProjectionTransport,
+    cursor: &mut usize,
+    operation: &str,
+    reply: &Value,
+) -> Option<String> {
+    let id = reply["id"].as_str().unwrap();
+    let rows = memory_rows(db).await;
+    let stored = rows.iter().find(|row| row["id"] == id).unwrap();
+    let writes = transport.writes.lock().unwrap();
+    let points: Vec<_> = writes[*cursor..]
+        .iter()
+        .map(|write| {
+            let point = &write.body["points"][0];
+            let point_id = match write.action.as_str() {
+                "upsert" => point["id"].as_str(),
+                "payload" => point.as_str(),
+                _ => None,
+            };
+            (write.collection.as_str(), point_id)
+        })
+        .collect();
+    *cursor = writes.len();
+    let returned = &reply["vector_needs_reindex"];
+    let persisted = &stored["vector_needs_reindex"];
+    if returned.as_bool() == Some(false)
+        && persisted.as_bool() == Some(false)
+        && points == [(super::search::SERVING_COLLECTION, Some(id))]
+    {
+        return None;
+    }
+    Some(format!(
+        "{operation}: returned reindex={returned}, persisted reindex={persisted}, writes={points:?}"
+    ))
+}
+
+#[tokio::test]
 async fn fence_lease_and_dual_write() {
     let db = Arc::new(write_database().await);
     let transport = projection_transport(Arc::clone(&db)).await;
@@ -1045,13 +1198,9 @@ async fn fence_lease_and_dual_write() {
         .collect();
     assert_eq!(
         collections,
-        [
-            "memories",
-            super::search::SERVING_COLLECTION,
-            STAGED_COLLECTION
-        ]
-        .map(str::to_owned)
-        .into()
+        [super::search::SERVING_COLLECTION, STAGED_COLLECTION]
+            .map(str::to_owned)
+            .into()
     );
 
     transport.writes.lock().unwrap().clear();

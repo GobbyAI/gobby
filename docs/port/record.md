@@ -4217,6 +4217,10 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:SES-3B -->
+- #27298 measured startup transcript registration for 1,001 rows at 48.755 s,
+  46.931 s, 34.055 s, and 55.902 s across four isolated Mac runs. These timings
+  cover registration and exclude fixture setup and transcript seeding. Review
+  the startup cost before enabling the native processor. The cut remains off.
 <!-- gport:end debt:SES-3B -->
 
 ### AG-4: Worktrees and clones
@@ -10812,6 +10816,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **C6 L4b turn composer skips closes with no work owed (#26902, landing 1295).** Candidate `c85acad5e5576832285942830d17de7c7fa3edd6` landed at `54c894fe0e4858602d884911e327c4db215eaf92`. GREEN 5032 keeps the composer worker and skips those closes. Coordinator receipt `926c31f0`.
 - **C6 L10 seat 2 dormant hold-open interactions binding (#26936, landing 1296).** Candidate `a6c4899bb8e55ec9ac5bab5091ab4405789239b0` landed at `a78be2f9c32f87800e275718d19799e8f31aca9f`. GREEN 5044 (`3fbfbdea8c`) adds the binding, and GREEN 5056 (`0d3a6dbdbe`) keeps database error text out of the timeout warning. The coordinator recorded 5056 MATCH 25/25 and receipt `996b594e`; activation work remained open.
 - **C6 L1b claim fence for recorded edits (#26906, landing 1301).** Candidate `2153ff8475aa10194c688d429868f6457808b416` landed at `f88e28e478c9e6faec24f08e95cf67ee0538bd4c`. The lane merge carries GREEN 5046 (`48345ac7bb`) and its claim-fence witnesses. Coordinator receipt `81d5b641` leaves RED-2b open.
+- **C6 L1b structured edit contention (#27477).** Rust retries the ledger transaction once within the hook delivery budget when a claimed task row stays locked. `hooks.edit_claim_wait_ms` sets the wait per attempt and defaults to 250 ms. The retry checks the original tool binding and unchanged file content, then holds the task row before crediting a current claim. Persistent contention or expiry at the delivery cutoff leaves the edit unsettled and reports the refusal in AfterTool context. Python uses the tool-start binding and the session-variable mutation lock without taking a task row lock.
 - **C6 L1a tool turns through the turn composer (#26890, landing 1303).** Lane merge `026ac508312fa9a95cf5d09eff86912aff1c12a1` fast-forwarded on `0.9.0`. The lane merge contains GREEN 5036 (`8552931ac7`) and RED coverage for the tool-wait token (`6916b7b256`).
 - **Shared edit-call key for denial and ownership paths (#26948, landing 1304).** Candidate `8b10bd83c6643778385d0153bcb406894ea37fd2` landed at `77075bde79faaec2b7183240b2f502e716c8c606`. Order 5091 shares the edit-call key after the settlement changes at 1287 and 1294.
 - **C6 S-b2a door rule driver, delivery facts and unlocked compaction (#26897, landing 1309).** Candidate `f2a6fe63d9b26e268a6771164e01763d3bbff838` landed at `aec571019e1f3c6791eb1d8193108e1cea06b71b`. The lane merge contains GREEN 5012 (`13a6406e88`) and the overlapping-scan ordering fix (`63834916ed`). The coordinator recorded rerun MATCH 712/712 before the lane merge and landing receipt `34dfb761`.
@@ -11896,6 +11901,13 @@ Native related-memory lookup uses the verified session or agent project for conf
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
 
+### #27500 Wire native transcript processing into startup, status lines and wakes
+
+- Startup uses #27298's registration barrier. It revalidates local transcripts under the captured generation fence before starting the first poll, then publishes a weak reference to the successful processor for both callers.
+- A nonblank status line flushes through that processor before the store write. An unregistered session can still write its line. An unavailable processor leaves the previous line intact, and a blank line can still clear it.
+- An active wake requests a transcript flush before retrying through the normal live dispatcher. A flush error skips the immediate retry. The same per-session scheduler backs off on a retryable decision, with live defaults of 15 to 240 seconds under `session_lifecycle.wake_replay_delay`. Pause and shutdown cancel the scheduler's outstanding work. Every retry checks the generation fence and uses unread mailbox admission and the native dispatcher, including its guarded idle reconciliation for supported transcript sources.
+- The processor and wake replay bindings remain dormant until their native owners are selected. The processor cut also requires #27502's liveness-driven session unregistration.
+
 ### #27367 Native start readiness
 
 - A readiness timeout after the daemon adopts its singleton returns exit 1 and leaves the daemon running. The diagnostic prints its PID and directs the operator to `gobby status`.
@@ -12189,3 +12201,25 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #26047 Worktree reads
 
 - `worktrees show` reports a worktree on another owner's machine as not found. For a worktree on another machine owned by the caller, it keeps Python's machine-mismatch diagnostic.
+
+### #27576 Native Memory and its graph
+
+- Memory keeps serving while the graph or its credential is unavailable, as in Python. A PostgreSQL, write-fence or lease failure still keeps admission closed. The repair that a graph outage skipped is started by the retry in the reconcile job (gobby#23479's part of #27576), so this change does not go live without that retry.
+- Difference from Python: graph search checks every entity against PostgreSQL. It drops an entity whose links lead to no current memory the caller may see; an entity of the caller's project without a memory link stays.
+- Difference from Python: graph search returns a global entity once PostgreSQL confirms a current global memory for it. Python asks the graph for global entities and then loses them, because its filter expects a null project.
+
+### Native `gobby cutover` (#27375)
+
+- The verb is dormant: Python's `gobby cutover` stays the live path until the coordinator switches it. It builds, proves, stops, promotes and starts in the order of `src/gobby/cli/cutover.py`.
+- Every refusal prints `Error: <message>` with exit 1. Python 0.9.0 at the recorded head let `CutoverError` escape as a traceback.
+- The candidate `gdaemon` runs its own `start-proof` and `handoff-guard`. A failed gmcp, gterm or gclient promotion after the start exits 0 and names `gobby install <name>`.
+- Cargo gets the resolved target directory explicitly: `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, relative to the working directory, else `target` in the workspace. Python's sandbox route is left out, because a spawned agent may not cut over.
+- An invalid `bootstrap.yaml` refuses before the build. Python goes on and is refused later.
+- The caller's authority is checked before the build, right before the stop and after it.
+- A gmcp, gterm or gclient that already came from the built artifact is left alone. Python also writes its hash and version stamps again.
+
+### #27587 Open panes across a daemon restart
+
+- `open_panes_outlive_the_daemon_that_started_them` stops the daemon's services and starts them again over one real gterm host, with the next lease epoch. The new services adopt the same host. The open pane keeps its process and its terminal row, and the new services read it, write to it and settle its end. A pane that exited in between is settled as exited after the start.
+- The test does not cover a pane that Python started. That is proven once in the isolated activation run.
+- Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
