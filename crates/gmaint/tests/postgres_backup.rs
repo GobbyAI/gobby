@@ -567,6 +567,61 @@ async fn dumps_are_created_private() {
 }
 
 #[tokio::test]
+async fn pg_dump_diagnostic_redacts_database_credentials() {
+    let machine = Machine::with_dump(&redaction_failure(), "", "");
+    configure_redaction_fixture(&machine);
+    let database = Recorder::new(&machine);
+    let refusal = machine
+        .backup
+        .backup(&database, Some(&machine.path("out")), &CancelSignal::new())
+        .await
+        .expect_err("pg_dump fixture must fail");
+    assert_sanitized_diagnostic(&refusal, "Docker pg_dump");
+}
+
+#[tokio::test]
+async fn pg_restore_list_diagnostic_redacts_database_credentials() {
+    let machine = Machine::with_steps(&redaction_failure(), "");
+    configure_redaction_fixture(&machine);
+    let database = Recorder::new(&machine);
+    let refusal = machine
+        .restore(&database, &machine.sound_backup())
+        .await
+        .expect_err("pg_restore list fixture must fail");
+    assert_sanitized_diagnostic(&refusal, "Docker pg_restore --list");
+    assert!(database.events().is_empty());
+    assert_eq!(machine.calls(), [LIST]);
+}
+
+const REDACTION_DSN: &str =
+    "postgresql://gobby_test:pg-pass-51c2%40fixture@127.0.0.1:60892/gobby_test";
+
+fn redaction_failure() -> String {
+    format!(
+        "echo 'could not read {REDACTION_DSN} with \
+         pg-pass-51c2%40fixture or pg-pass-51c2@fixture: permission denied' >&2; exit 1"
+    )
+}
+
+fn configure_redaction_fixture(machine: &Machine) {
+    fs::write(
+        machine.path("home/bootstrap.yaml"),
+        format!("files_home: /srv/files\ndatabase_url: {REDACTION_DSN}\n"),
+    )
+    .expect("redaction fixture bootstrap");
+}
+
+fn assert_sanitized_diagnostic(refusal: &str, action: &str) {
+    assert_eq!(
+        refusal,
+        format!(
+            "{action} failed: could not read <redacted database url> with \
+             <redacted credential> or <redacted credential>: permission denied"
+        )
+    );
+}
+
+#[tokio::test]
 async fn an_unfinished_backup_is_no_backup() {
     let reads = "cat > /dev/null";
     for (dump, list, cancelled) in [

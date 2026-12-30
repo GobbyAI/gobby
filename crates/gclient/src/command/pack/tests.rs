@@ -412,10 +412,19 @@ esac
 
     #[tokio::test]
     async fn a_failed_partial_restore_leaves_the_daemon_stopped() -> Result<()> {
+        assert_unpack_stays_stopped(4).await
+    }
+
+    #[tokio::test]
+    async fn an_unpack_panic_leaves_the_daemon_stopped() -> Result<()> {
+        assert_unpack_stays_stopped(101).await
+    }
+
+    async fn assert_unpack_stays_stopped(code: i32) -> Result<()> {
         let root = tempfile::tempdir()?;
         let context = recovery_fixture(
             root.path(),
-            "printf 'fixture partial restore failure\\n' >&2\nexit 4\n",
+            &format!("printf 'fixture partial restore failure\\n' >&2\nexit {code}\n"),
         )?;
         let claim = claim_pid_file(&context.gobby_home.join("gobby.pid"), Role::Daemon)?
             .context("fixture daemon lock")?;
@@ -433,7 +442,7 @@ esac
             },
         )
         .await;
-        assert_eq!(output.exit, 4, "{output:?}");
+        assert_eq!(output.exit, code, "{output:?}");
         assert!(
             output.stderr.contains("fixture partial restore failure"),
             "{output:?}"
@@ -458,7 +467,7 @@ esac
         let context = recovery_fixture(
             root,
             r#"
-trap 'printf "child cleaned up\n" > "${0%/*}/terminated"; exit 17' TERM
+trap 'printf "child cleaned up\n" > "${0%/*}/terminated"; case "$1" in unpack) exit 1 ;; *) exit 17 ;; esac' TERM
 printf '%s\n' "$$" > "${0%/*}/child-pid"
 count=0
 while [ "$count" -lt 200 ]; do
@@ -505,7 +514,11 @@ exit 98
             },
         )
         .await;
-        assert_eq!(output.exit, 17, "{output:?}");
+        assert_eq!(
+            output.exit,
+            if verb == Verb::Unpack { 1 } else { 17 },
+            "{output:?}"
+        );
         Ok(())
     }
 
