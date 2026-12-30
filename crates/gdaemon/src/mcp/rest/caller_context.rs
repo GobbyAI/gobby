@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Response, StatusCode, request::Parts};
-use gobby_core::admission::{AgentClaims, Refusal};
+use gobby_core::admission::{AgentClaims, Refusal, py_strip};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
@@ -19,6 +19,7 @@ use crate::mcp::caller_sessions::{
     validate_rest_terminal_header,
 };
 use crate::mcp::compat_client::{CompatClient, CompatError, ContextReply, ContextReq};
+use crate::mcp::registry::template_list::existing_project;
 use crate::mcp::{rest_shapes, surface};
 
 pub(super) enum NoContext {
@@ -121,6 +122,71 @@ pub(super) async fn resolve_operator_context(
             state.backend_unavailable(),
         ))),
     }
+}
+
+/// Settles the request scope of an operator's call as Python's `resolve_request_scope` does:
+/// an explicit global scope, the session's or header's project, an existing `project_id`, then
+/// the global project. The body's selectors come before the query's.
+///
+/// A call of an external server runs in that project. A Native tool keeps its ambient
+/// project, which only a `project_id` in the body fills: the global fallback never does.
+pub(super) async fn settle_operator_project(
+    pool: &Pool,
+    parts: &Parts,
+    body: &Value,
+    external: bool,
+    reply: &mut ContextReply,
+) -> Result<String, NoContext> {
+    let selector = |name: &str| {
+        let value = match body.get(name) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(py_strip(text).to_owned()),
+            Some(other) => Some(other.to_string()),
+        };
+        value
+            .filter(|value| !value.is_empty())
+            .or_else(|| super::query_param(parts, name).map(|value| py_strip(&value).to_owned()))
+            .filter(|value| !value.is_empty())
+    };
+    let unresolved = || {
+        NoContext::Refused(Box::new(rest_shapes::answer(
+            StatusCode::BAD_REQUEST,
+            &json!({"detail": {
+                "success": false,
+                "error": "project_scope_unresolved",
+                "error_code": "project_scope_unresolved",
+            }}),
+        )))
+    };
+    let known = reply
+        .project_id
+        .clone()
+        .or_else(|| reply.dispatch_project_id.clone());
+    let in_body = body
+        .get("project_id")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !py_strip(value).is_empty());
+    let fills_ambient = known.is_none() && in_body;
+    let scope = selector("scope");
+    let project = if scope.as_deref() == Some("global") {
+        GLOBAL_PROJECT_ID.to_owned()
+    } else if let Some(known) = known {
+        known
+    } else if let Some(named) = selector("project_id") {
+        existing_project(pool, &named)
+            .await
+            .ok_or_else(unresolved)?
+            .to_string()
+    } else if scope.as_deref() == Some("project") {
+        return Err(unresolved());
+    } else {
+        GLOBAL_PROJECT_ID.to_owned()
+    };
+    if external || fills_ambient {
+        reply.project_id = Some(project.clone());
+        reply.dispatch_project_id = Some(project.clone());
+    }
+    Ok(project)
 }
 
 pub(super) async fn resolve_agent_context(

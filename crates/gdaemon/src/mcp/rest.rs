@@ -59,7 +59,10 @@ mod call_payload;
 mod caller_context;
 use call_payload::{RestCall, read_call, truthy};
 pub use caller_context::ContextBarrier;
-use caller_context::{NoContext, resolve_agent_context, resolve_context, resolve_operator_context};
+use caller_context::{
+    NoContext, resolve_agent_context, resolve_context, resolve_operator_context,
+    settle_operator_project,
+};
 
 /// `GET /api/mcp/tools`.
 pub const TOOLS_PATH: &str = "/api/mcp/tools";
@@ -690,18 +693,24 @@ async fn dispatch_call(
                 AuthorityClass::Browser | AuthorityClass::ApiKey
             )
         });
+    let mut request_project = None;
     let resolved = if let Some(store) = operator_store {
-        Some(
-            resolve_operator_context(
-                state,
-                store,
-                authority.class(),
-                parts,
-                wrapper,
-                ready.tools.machine(),
-            )
-            .await,
+        let mut context = resolve_operator_context(
+            state,
+            store,
+            authority.class(),
+            parts,
+            wrapper,
+            ready.tools.machine(),
         )
+        .await;
+        if let Ok(reply) = &mut context {
+            match settle_operator_project(ready.pool, parts, &body, external, reply).await {
+                Ok(project) => request_project = Some(project),
+                Err(refused) => context = Err(refused),
+            }
+        }
+        Some(context)
     } else if native_context
         && let Admission::Admitted(Caller::Agent(claims)) = admission::of(parts)
         && claims.managed_execution_id.is_none()
@@ -795,7 +804,7 @@ async fn dispatch_call(
             let scope = AuthorizedScope::new(
                 authority,
                 reply.session_id,
-                reply.project_id,
+                request_project.or(reply.project_id),
                 reply.dispatch_project_id,
             );
             // A context built here has no scope before this one write.
