@@ -9,7 +9,6 @@ use gobby_agents::effects::{
     CheckoutQuery, CheckoutRead, CheckoutReadReply, EntryKind, FileEntry, MachineEffects,
 };
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_ingress::project_checkouts::{CheckoutRow, checkouts_for_machine};
 use gobby_tasks::git::lexical_normal;
 use gobby_workflows::seams::{
     CheckoutFacts, CheckoutReadCode as Code, NodeCheckoutBackend, NodeGitResult, NodeReadError,
@@ -35,12 +34,14 @@ pub(crate) struct NodeCheckout {
 struct Delivery {
     machine: Uuid,
     checkout: Result<RegisteredCheckout, Code>,
+    pool: Pool,
     effects: Arc<dyn MachineEffects>,
     runtime: Handle,
     deadline: Instant,
     failure: Mutex<Option<Code>>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct RegisteredCheckout {
     root: PathBuf,
     project: Uuid,
@@ -60,18 +61,21 @@ impl NodeCheckout {
         cwd: &str,
         deadline: Instant,
     ) -> Self {
-        let checkout =
-            match tokio::time::timeout_at(deadline.into(), checkouts_for_machine(pool, machine))
-                .await
-            {
-                Ok(Ok(rows)) => registered_checkout(cwd, rows),
-                Ok(Err(_)) => Err(Code::Other("checkout_registry_unavailable".into())),
-                Err(_) => Err(Code::NodeTimeout),
-            };
+        let checkout = match tokio::time::timeout_at(
+            deadline.into(),
+            roots_for_machine(pool, machine),
+        )
+        .await
+        {
+            Ok(Ok(roots)) => registered_checkout(Path::new(cwd), &roots).cloned(),
+            Ok(Err(code)) => Err(code),
+            Err(_) => Err(Code::NodeTimeout),
+        };
         Self {
             delivery: Some(Arc::new(Delivery {
                 machine,
                 checkout,
+                pool: pool.clone(),
                 effects,
                 runtime: Handle::current(),
                 deadline,
@@ -92,29 +96,64 @@ impl NodeCheckout {
     }
 }
 
-fn registered_checkout(cwd: &str, rows: Vec<CheckoutRow>) -> Result<RegisteredCheckout, Code> {
-    let cwd = Path::new(cwd);
+async fn roots_for_machine(pool: &Pool, machine: Uuid) -> Result<Vec<RegisteredCheckout>, Code> {
+    let registry_unavailable = || Code::Other("checkout_registry_unavailable".into());
+    let client = pool.get().await.map_err(|_| registry_unavailable())?;
+    let rows = client
+        .query(
+            "SELECT project_id, root_path FROM project_checkouts WHERE machine_id = $1
+             UNION ALL
+             SELECT project_id, worktree_path FROM worktrees
+                 WHERE machine_id = $1 AND status = 'active'
+             UNION ALL
+             SELECT project_id, clone_path FROM clones
+                 WHERE machine_id = $1 AND status = 'active'",
+            &[&machine],
+        )
+        .await
+        .map_err(|_| registry_unavailable())?;
+    let mut roots = Vec::with_capacity(rows.len());
+    for row in rows {
+        let path: &str = row.try_get(1).map_err(|_| invalid_reply())?;
+        let path = Path::new(path);
+        if path.is_absolute() {
+            roots.push(RegisteredCheckout {
+                root: lexical_normal(path),
+                project: row.try_get(0).map_err(|_| invalid_reply())?,
+            });
+        }
+    }
+    Ok(roots)
+}
+
+fn registered_checkout<'a>(
+    cwd: &Path,
+    roots: &'a [RegisteredCheckout],
+) -> Result<&'a RegisteredCheckout, Code> {
     if !cwd.is_absolute() {
         return Err(Code::NoProjectRoot);
     }
     let cwd = lexical_normal(cwd);
     let mut selected = None;
     let mut depth = 0;
-    for row in rows {
-        let spelling = Path::new(&row.root_path);
-        if !spelling.is_absolute() {
-            continue;
-        }
-        let root = lexical_normal(spelling);
-        let components = root.components().count();
-        if cwd.starts_with(&root) && components > depth {
+    let mut conflict = false;
+    for checkout in roots
+        .iter()
+        .filter(|checkout| cwd.starts_with(&checkout.root))
+    {
+        let components = checkout.root.components().count();
+        if components > depth {
             depth = components;
-            selected = Some((root, row.project_id));
+            selected = Some(checkout);
+            conflict = false;
+        } else if components == depth && selected != Some(checkout) {
+            conflict = true;
         }
     }
-    let (root, project) = selected.ok_or(Code::NoProjectRoot)?;
-    let project = project.parse().map_err(|_| Code::InvalidPayload)?;
-    Ok(RegisteredCheckout { root, project })
+    if conflict {
+        return Err(Code::Other("checkout_project_mismatch".into()));
+    }
+    selected.ok_or(Code::NoProjectRoot)
 }
 
 impl NodeCheckoutBackend for NodeCheckout {
@@ -185,20 +224,32 @@ impl Delivery {
             return Err(Code::NodeTimeout);
         }
         let effects = Arc::clone(&self.effects);
+        let pool = self.pool.clone();
+        let checkout = checkout.clone();
         let (send, receive) = mpsc::sync_channel(1);
         let call = self.runtime.spawn(async move {
-            let reply = effects.checkout_read(machine, request).await;
+            let reply = async {
+                let roots = roots_for_machine(&pool, machine).await?;
+                if registered_checkout(Path::new(&request.cwd), &roots)? != &checkout {
+                    return Err(Code::Other("checkout_registration_changed".into()));
+                }
+                let reply = effects
+                    .checkout_read(machine, request)
+                    .await
+                    .map_err(|failure| effect_code(failure.code))?;
+                parse_reply(&checkout, &roots, files, reply)
+            }
+            .await;
             let _ = send.send(reply);
         });
-        let reply = match receive.recv_timeout(wait) {
-            Ok(reply) => reply.map_err(|failure| effect_code(failure.code))?,
+        match receive.recv_timeout(wait) {
+            Ok(reply) => reply,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 call.abort();
-                return Err(Code::NodeTimeout);
+                Err(Code::NodeTimeout)
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Code::NodeReplyLost),
-        };
-        parse_reply(checkout, files, reply)
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Code::NodeReplyLost),
+        }
     }
 }
 
@@ -254,6 +305,7 @@ fn wire_request(request: NodeRequest) -> Result<(CheckoutRead, u64), Code> {
 
 fn parse_reply(
     checkout: &RegisteredCheckout,
+    roots: &[RegisteredCheckout],
     files: bool,
     reply: CheckoutReadReply,
 ) -> Result<NodeReply, Code> {
@@ -273,7 +325,7 @@ fn parse_reply(
             temp_dir: reply.temp_dir,
             files: files
                 .into_iter()
-                .map(|entry| path_fact(checkout, entry))
+                .map(|entry| path_fact(checkout, roots, entry))
                 .collect::<Result<_, _>>()?,
         })),
         (false, None, Some(git)) => Ok(NodeReply::Git(NodeGitResult {
@@ -291,7 +343,11 @@ fn parse_reply(
     }
 }
 
-fn path_fact(checkout: &RegisteredCheckout, entry: FileEntry) -> Result<PathFact, Code> {
+fn path_fact(
+    checkout: &RegisteredCheckout,
+    roots: &[RegisteredCheckout],
+    entry: FileEntry,
+) -> Result<PathFact, Code> {
     let kind = match entry.kind {
         EntryKind::File => PathKind::File,
         EntryKind::Dir => PathKind::Dir,
@@ -301,9 +357,7 @@ fn path_fact(checkout: &RegisteredCheckout, entry: FileEntry) -> Result<PathFact
     };
     let resolved = Path::new(&entry.resolved);
     let normalized = lexical_normal(resolved);
-    if kind != PathKind::Outside
-        && (!resolved.is_absolute() || !normalized.starts_with(&checkout.root))
-    {
+    if kind != PathKind::Outside && !resolved.is_absolute() {
         return Err(invalid_reply());
     }
     if kind == PathKind::Outside
@@ -315,10 +369,31 @@ fn path_fact(checkout: &RegisteredCheckout, entry: FileEntry) -> Result<PathFact
     {
         return Err(invalid_reply());
     }
+    let mut fact_root = &checkout.root;
+    if kind != PathKind::Outside {
+        let registered = registered_checkout(resolved, roots).ok();
+        let same_project = registered.filter(|root| root.project == checkout.project);
+        if !normalized.starts_with(&checkout.root) {
+            let Some(linked) = same_project.filter(|root| {
+                entry
+                    .checkout_root
+                    .as_deref()
+                    .map(Path::new)
+                    .is_some_and(|reported| {
+                        reported.is_absolute() && lexical_normal(reported) == root.root
+                    })
+            }) else {
+                return Ok(outside_fact(entry.path));
+            };
+            fact_root = &linked.root;
+        } else if same_project.is_none() {
+            return Ok(outside_fact(entry.path));
+        }
+    }
     if let Some(root) = entry.checkout_root.as_deref().map(Path::new) {
         let normalized_root = lexical_normal(root);
         if !root.is_absolute()
-            || !normalized_root.starts_with(&checkout.root)
+            || !normalized_root.starts_with(fact_root)
             || !normalized.starts_with(normalized_root)
         {
             return Err(invalid_reply());
@@ -328,12 +403,12 @@ fn path_fact(checkout: &RegisteredCheckout, entry: FileEntry) -> Result<PathFact
     if let Some(root) = entry.project_root.as_deref().map(Path::new) {
         let normalized_root = lexical_normal(root);
         if !root.is_absolute()
-            || !normalized_root.starts_with(&checkout.root)
+            || !normalized_root.starts_with(fact_root)
             || !normalized.starts_with(&normalized_root)
         {
             return Err(invalid_reply());
         }
-        nested_project = normalized_root != checkout.root;
+        nested_project = &normalized_root != fact_root;
     }
     // Linked worktrees can share a common dir outside the admitted root. Hooks compare
     // this path as a repository fact; every read still goes through the registered checkout.
@@ -365,6 +440,63 @@ fn path_fact(checkout: &RegisteredCheckout, entry: FileEntry) -> Result<PathFact
     })
 }
 
+fn outside_fact(path: String) -> PathFact {
+    PathFact {
+        resolved: path.clone(),
+        path,
+        kind: PathKind::Outside,
+        checkout_root: None,
+        git_common_dir: None,
+        project_root: None,
+        project_id: None,
+        data: None,
+        truncated: false,
+    }
+}
+
 fn invalid_reply() -> Code {
     Code::Other("invalid_reply".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_path_facts_expose_content_only_for_a_registered_checkout() {
+        let project = Uuid::from_u128(1);
+        let checkout = RegisteredCheckout {
+            root: "/repo/main".into(),
+            project,
+        };
+        let linked = RegisteredCheckout {
+            root: "/repo/linked".into(),
+            project,
+        };
+        let entry = || FileEntry {
+            path: "../linked/fixture.sh".into(),
+            resolved: "/repo/linked/fixture.sh".into(),
+            kind: EntryKind::File,
+            checkout_root: Some("/repo/linked".into()),
+            git_common_dir: Some("/repo/main/.git".into()),
+            project_root: Some("/repo/linked".into()),
+            project_id: Some(project.to_string()),
+            data: Some(STANDARD.encode(b"fixture")),
+            truncated: true,
+        };
+        let fact = path_fact(&checkout, &[checkout.clone(), linked], entry()).unwrap();
+        assert_eq!(fact.kind, PathKind::File);
+        assert_eq!(fact.data.as_deref(), Some(b"fixture".as_slice()));
+        assert_eq!(fact.checkout_root.as_deref(), Some("/repo/linked"));
+
+        let fact = path_fact(&checkout, std::slice::from_ref(&checkout), entry()).unwrap();
+        assert_eq!(fact.kind, PathKind::Outside);
+        assert_eq!(fact.resolved, fact.path);
+        assert!(fact.data.is_none());
+        assert!(fact.checkout_root.is_none());
+        assert!(fact.git_common_dir.is_none());
+        assert!(fact.project_root.is_none());
+        assert!(fact.project_id.is_none());
+        assert!(!fact.truncated);
+    }
 }
