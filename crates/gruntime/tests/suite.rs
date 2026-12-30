@@ -86,6 +86,9 @@ mod prompts;
 #[cfg(unix)]
 mod renewal;
 
+#[path = "reserved_names.rs"]
+mod reserved_names;
+
 #[path = "secret_routes.rs"]
 mod secret_routes;
 

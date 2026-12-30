@@ -233,6 +233,12 @@ fn hub_unavailable() -> Response<Body> {
     )
 }
 
+/// The project a request names as `value`, when it exists.
+pub(in crate::mcp) async fn existing_project(pool: &Pool, value: &str) -> Option<Uuid> {
+    let project = postgres_uuid(value)?;
+    exists(pool, project).await.then_some(project)
+}
+
 /// Whether `project` exists. Like Python's check, a failed lookup counts as absent.
 async fn exists(pool: &Pool, project: Uuid) -> bool {
     if project == GLOBAL {

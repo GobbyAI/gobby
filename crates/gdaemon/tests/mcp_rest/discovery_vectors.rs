@@ -8,6 +8,7 @@ use gobby_core::embedding_generation::{
 use gobby_core::family::{ConfigEpoch, Extensions};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use std::sync::Mutex;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::mcp_runtime::{ContextHandles, no_node_name};
@@ -53,6 +54,13 @@ pub(crate) struct Vectors {
 
 impl Vectors {
     pub(crate) async fn new(hits: Vec<Value>) -> anyhow::Result<Self> {
+        Self::with_search_delay(hits, Duration::ZERO).await
+    }
+
+    pub(crate) async fn with_search_delay(
+        hits: Vec<Value>,
+        delay: Duration,
+    ) -> anyhow::Result<Self> {
         let embeddings = Arc::new(Mutex::new(Vec::new()));
         let observed_embeddings = Arc::clone(&embeddings);
         let searches = Arc::new(Mutex::new(Vec::new()));
@@ -73,9 +81,16 @@ impl Vectors {
             .route(
                 "/collections/tool_embeddings/points/search",
                 post(move |AxumJson(body): AxumJson<Value>| {
+                    let offset = body["offset"].as_u64().unwrap_or_default() as usize;
+                    let limit = body["limit"].as_u64().expect("requested page size") as usize;
                     observed.lock().expect("observed searches").push(body);
-                    let hits = hits.clone();
-                    async move { AxumJson(json!({"result": hits, "status": "ok"})) }
+                    let hits: Vec<_> = hits.iter().skip(offset).take(limit).cloned().collect();
+                    async move {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        AxumJson(json!({"result": hits, "status": "ok"}))
+                    }
                 }),
             );
         Self::serving(app, embeddings, searches).await
@@ -157,6 +172,75 @@ impl Vectors {
             .install(extensions, GatewayMount::Native, no_node_name())
             .await)
     }
+}
+
+#[test]
+fn discovery_pages_to_requested_count_on_search_and_semantic_recommend() -> anyhow::Result<()> {
+    const TOP_K: usize = 101;
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        let expected: Vec<_> = (0..TOP_K).map(|index| format!("inspect_{index}")).collect();
+        let mut hits = vec![hit(FOREIGN, FOREIGN, "private", "foreign_tool", 0.99)];
+        hits.extend(expected.iter().enumerate().map(|(index, tool)| {
+            hit(
+                Uuid::from_u128(0x2757_3100 + index as u128),
+                LOCAL,
+                "shared",
+                tool,
+                0.9 - index as f32 * 0.001,
+            )
+        }));
+        let vectors = Vectors::new(hits).await?;
+        let (epoch, extensions) = vectors.context_parts(&hub).await?;
+        let fixture = Fixture::new(&hub).await;
+        let home = tempfile::tempdir()?;
+
+        for (override_size, page_size, offsets) in [
+            (None, 100, &[0, 100][..]),
+            (Some(40), 40, &[0, 40, 80][..]),
+        ] {
+            let mut epoch = epoch.clone();
+            if let Some(size) = override_size {
+                Arc::make_mut(&mut epoch.active_values)
+                    .insert("mcp_discovery.vector_page_size".into(), json!(size));
+            }
+            let mut handles = ContextHandles::new(None, epoch);
+            handles.serve_pool = Some(Arc::clone(&hub.pool));
+            handles.home = home.path().to_owned();
+            let context = handles
+                .install(extensions.clone(), GatewayMount::Native, no_node_name())
+                .await;
+            let active = fixture.discovery_door_with_context(Some(context));
+            for (path, payload, rows, name) in [
+                (SEARCH, json!({"query": "inspect", "top_k": TOP_K}), "results", "tool_name"),
+                (RECOMMEND, json!({"task_description": "inspect", "search_mode": "semantic", "top_k": TOP_K}), "recommendations", "tool"),
+            ] {
+                let response = send(&active, &Req::post(path, &payload).agent()).await;
+                assert_eq!(response.status, 200);
+                let tools: Vec<_> = response.body[rows]
+                    .as_array()
+                    .expect("discovery response contains results")
+                    .iter()
+                    .map(|row| row[name].as_str().expect("visible tool name"))
+                    .collect();
+                assert_eq!(tools.len(), TOP_K, "{path} must fill the requested result count");
+                assert_eq!(tools, expected, "{path} must retain only visible hits in order");
+
+                let searches = std::mem::take(&mut *vectors.searches.lock().expect("observed searches"));
+                let pages: Vec<_> = searches.iter().map(|request| {
+                    (
+                        request["limit"].as_u64().expect("requested page limit"),
+                        request["offset"].as_u64().unwrap_or_default(),
+                    )
+                }).collect();
+                let expected_pages: Vec<_> = offsets.iter().map(|&offset| (page_size, offset)).collect();
+                assert_eq!(pages, expected_pages, "{path} requested vector pages");
+            }
+        }
+        assert!(fixture.log.relays().is_empty());
+        Ok(())
+    })
 }
 
 impl Drop for Vectors {
@@ -312,13 +396,15 @@ fn discovery_returns_an_empty_read_without_promising_a_fill() -> anyhow::Result<
 }
 
 #[test]
-fn discovery_refuses_unported_rerank_modes_before_searching() -> anyhow::Result<()> {
+fn discovery_searches_and_falls_back_without_a_classifier() -> anyhow::Result<()> {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         catalog(&hub).await?;
         let vectors = Vectors::new(vec![hit(POINT, LOCAL, "shared", "inspect", 0.8)]).await?;
         let (epoch, extensions) = vectors.context_parts(&hub).await?;
         let fixture = Fixture::new(&hub).await;
+        let home = tempfile::tempdir()?;
+        let search = Req::post(SEARCH, &json!({"query": "inspect"})).agent();
         let request = Req::post(
             RECOMMEND,
             &json!({"task_description": "inspect", "search_mode": "hybrid"}),
@@ -330,24 +416,31 @@ fn discovery_refuses_unported_rerank_modes_before_searching() -> anyhow::Result<
                 .insert("ai.decisions.tool_rerank.mode".into(), json!(mode));
             let mut handles = ContextHandles::new(None, epoch);
             handles.serve_pool = Some(Arc::clone(&hub.pool));
+            handles.home = home.path().to_owned();
             let context = handles
                 .install(extensions.clone(), GatewayMount::Native, no_node_name())
                 .await;
             let active = fixture.discovery_door_with_context(Some(context));
+            let matches = send(&active, &search).await;
+            assert_eq!(matches.status, 200);
+            assert_eq!(matches.body["results"][0]["tool_name"], "inspect", "{mode}");
+            let fallback = send(&active, &request).await;
+            assert_eq!(fallback.status, 200);
+            assert_eq!(fallback.body["search_mode"], "hybrid_fallback", "{mode}");
             assert_eq!(
-                send(&active, &request).await,
-                ok(json!({"success": false, "error": "Native tool reranking is unavailable", "task": "inspect"})),
-                "registered mode {mode}",
+                fallback.body["recommendations"][0]["tool"], "inspect",
+                "{mode}"
             );
         }
-        assert!(
+        assert_eq!(
             vectors
                 .embeddings
                 .lock()
                 .expect("observed embeddings")
-                .is_empty()
+                .len(),
+            4
         );
-        assert!(vectors.searches.lock().expect("observed searches").is_empty());
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 4);
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })

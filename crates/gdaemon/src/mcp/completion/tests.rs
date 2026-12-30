@@ -205,9 +205,10 @@ struct FailingNativeAfter(AtomicUsize);
 impl NativeAfter for FailingNativeAfter {
     fn authorize<'a>(
         &'a self,
+        _context: &'a CallContext,
         _scope: &'a AuthorizedScope,
         _deadline: Instant,
-    ) -> BoxFut<'a, Result<AfterOrigin, NativeAfterFailure>> {
+    ) -> BoxFut<'a, Result<Option<AfterOrigin>, NativeAfterFailure>> {
         unreachable!("the fixture dispatch is already armed")
     }
 
@@ -257,9 +258,10 @@ struct RefusingNativeAfter;
 impl NativeAfter for RefusingNativeAfter {
     fn authorize<'a>(
         &'a self,
+        _context: &'a CallContext,
         _scope: &'a AuthorizedScope,
         _deadline: Instant,
-    ) -> BoxFut<'a, Result<AfterOrigin, NativeAfterFailure>> {
+    ) -> BoxFut<'a, Result<Option<AfterOrigin>, NativeAfterFailure>> {
         Box::pin(async { Err(NativeAfterFailure::Authority) })
     }
 

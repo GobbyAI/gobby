@@ -52,9 +52,6 @@ pub(super) fn read_members(
         if !names.insert(name.trim_end_matches('/').to_owned()) {
             return Err(conflict(&name));
         }
-        if !restore_identity && name == "gobby/machine_id" {
-            continue;
-        }
         let Some((mut area, relative)) = classify(&name) else {
             continue;
         };
@@ -76,7 +73,17 @@ pub(super) fn read_members(
             };
             area = normalized_area;
             relative = normalized_path.to_owned();
-            if relative == "machine_id" && area == Area::Home && !restore_identity {
+        }
+        if area == Area::Home
+            && let Some(control) = relative.split('/').next().and_then(control_name)
+        {
+            if directory
+                || relative != control
+                || !matches!(control, "bootstrap.yaml" | "machine_id")
+            {
+                return Err(unsafe_member(&name, "maintenance control path"));
+            }
+            if control == "machine_id" && !restore_identity {
                 continue;
             }
         }
@@ -127,6 +134,26 @@ pub(super) fn read_members(
         }
     }
     Ok(members)
+}
+
+pub(super) const CONTROL_NAMES: [&str; 6] = [
+    "gobby.pid",
+    "gobby.pid.lock",
+    "managed-services.lock",
+    ".bootstrap.yaml.lock",
+    "bootstrap.yaml",
+    "machine_id",
+];
+
+pub(super) fn control_name(name: &str) -> Option<&'static str> {
+    if name.is_ascii() {
+        CONTROL_NAMES
+            .into_iter()
+            .find(|control| name.eq_ignore_ascii_case(control))
+    } else {
+        let folded = name.to_uppercase().to_lowercase();
+        CONTROL_NAMES.into_iter().find(|control| folded == *control)
+    }
 }
 
 fn classify(name: &str) -> Option<(Area, &str)> {

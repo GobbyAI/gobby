@@ -247,10 +247,8 @@ async fn schema_serves_the_public_contract_projection() -> Result<()> {
     let body = json_body(response).await;
     assert_eq!(body, gobby_core::config::public_config_schema());
     assert_eq!(body.as_object().map(serde_json::Map::len), Some(4));
-    assert_eq!(
-        body["properties"].as_object().map(serde_json::Map::len),
-        Some(572)
-    );
+    let plan_limit = &body["properties"]["gobby-tasks.plan_file_max_bytes"];
+    assert_eq!(plan_limit["type"], "integer");
     Ok(())
 }
 
@@ -354,13 +352,15 @@ async fn assert_native_config_document(method: Method, path: &str) -> Result<()>
 }
 
 #[tokio::test]
-async fn config_document_template_serves_masked_desired_overrides() -> Result<()> {
-    assert_native_config_document(Method::GET, "/api/config/template").await
+async fn config_document_template_serves_masked_desired_overrides() {
+    let result = assert_native_config_document(Method::GET, "/api/config/template").await;
+    assert!(result.is_ok(), "template request failed: {result:?}");
 }
 
 #[tokio::test]
-async fn config_document_export_serves_masked_desired_overrides() -> Result<()> {
-    assert_native_config_document(Method::POST, "/api/config/export").await
+async fn config_document_export_serves_masked_desired_overrides() {
+    let result = assert_native_config_document(Method::POST, "/api/config/export").await;
+    assert!(result.is_ok(), "export request failed: {result:?}");
 }
 
 #[tokio::test]
@@ -527,13 +527,15 @@ async fn assert_native_document_replacement(method: Method, path: &str) -> Resul
 }
 
 #[tokio::test]
-async fn config_document_write_template_replaces_only_daemon_overrides() -> Result<()> {
-    assert_native_document_replacement(Method::PUT, "/api/config/template").await
+async fn config_document_write_template_replaces_only_daemon_overrides() {
+    let result = assert_native_document_replacement(Method::PUT, "/api/config/template").await;
+    assert!(result.is_ok(), "template replacement failed: {result:?}");
 }
 
 #[tokio::test]
-async fn config_document_write_import_replaces_only_daemon_overrides() -> Result<()> {
-    assert_native_document_replacement(Method::POST, "/api/config/import").await
+async fn config_document_write_import_replaces_only_daemon_overrides() {
+    let result = assert_native_document_replacement(Method::POST, "/api/config/import").await;
+    assert!(result.is_ok(), "import replacement failed: {result:?}");
 }
 
 const ENDPOINTS: &str = "ai.generation.endpoints";

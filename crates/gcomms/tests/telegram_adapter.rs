@@ -648,6 +648,27 @@ async fn typing_is_shown_in_the_chat_or_its_topic() {
     assert_eq!(heard, [typing.clone(), in_topic, typing]);
 }
 
+/// Python's `send_typing` goes through its retrying request, like every other call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_typing_call_is_repeated_after_a_passing_failure() {
+    let (channel, mut answers) = connected_case(json!({}), None);
+    answers.extend([
+        (500, json!({"ok": false, "description": "down"})),
+        (200, json!({"ok": true, "result": true})),
+    ]);
+    let (root, heard) = serve(answers, Duration::ZERO);
+    let adapter = TelegramAdapter::with_api_root(&root, Arc::new(Writer::default()));
+    adapter
+        .connect(&channel, &Secrets(Map::new()))
+        .await
+        .expect("connect");
+    let before = heard.lock().expect("heard").len();
+    assert_eq!(adapter.send_typing("123", None).await, Ok(()));
+    let typing = json!(["sendChatAction", {"chat_id": "123", "action": "typing"}]);
+    let heard = heard.lock().expect("heard")[before..].to_vec();
+    assert_eq!(heard, [typing.clone(), typing]);
+}
+
 /// Every keyboard button shown gets a fresh callback token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyboard_buttons_carry_callback_tokens() {

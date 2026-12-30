@@ -8,7 +8,7 @@ mod output;
 mod recipients;
 
 pub(crate) use errors::STREAM_UNAVAILABLE;
-pub use errors::TurnStreamError;
+pub use errors::{TurnStreamError, provider_failure_text};
 pub use events::{AvailableCommand, SessionUsage, ToolCallEvent, ToolResultEvent, TurnEvent};
 pub(crate) use notifications::TurnNotifications;
 pub use output::TurnOutput;

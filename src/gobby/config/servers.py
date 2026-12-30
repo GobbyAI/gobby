@@ -36,6 +36,15 @@ class WebSocketSettings(BaseModel):
         default=10,
         description="Pong timeout in seconds before considering connection dead",
     )
+    broadcast_queue_max_bytes: int = Field(
+        default=64 * 1024 * 1024,
+        strict=True,
+        gt=0,
+        description=(
+            "Charged byte budget for each native WebSocket queue, including queue overhead. "
+            "An empty queue accepts one item within the ingress limit."
+        ),
+    )
 
     @field_validator("port")
     @classmethod

@@ -34,6 +34,7 @@ pub enum PlanFileOutcome<'a> {
     OutsideCheckout,
     /// The plan path passes through a symlink under the checkout root.
     SymlinkedPath,
+    MissingExpansionManifest,
     Structural(&'a [PlanStructureError<'a>]),
     ExemptionsUnavailable(&'a CompletedSectionsError),
     Validated(&'a PlanStructure<'a>, &'a PlanValidation),
@@ -91,6 +92,10 @@ fn raw_answer(plan_path: &Path, outcome: &PlanFileOutcome<'_>) -> Value {
         ),
         PlanFileOutcome::SymlinkedPath => failure(
             vec!["Plan file path contains a symlink".to_owned()],
+            Vec::new(),
+        ),
+        PlanFileOutcome::MissingExpansionManifest => failure(
+            vec!["missing manifest (expansion requires a Task Manifest section)".to_owned()],
             Vec::new(),
         ),
         PlanFileOutcome::Structural(errors) => {

@@ -41,6 +41,11 @@ use super::send_tools::{call, seat};
 pub(super) const CHANNELS: &str = "/api/comms/channels";
 /// Text that no answer may contain: every scripted failure and every plain secret carries it.
 pub(super) const PRIVATE: &str = "synthetic-private-marker";
+/// A failure text with a synthetic secret in it, and what an answer shows of it.
+pub(super) const FAILURE_SECRET: &str = "SECRET-token";
+pub(super) const RAW_FAILURE: &str =
+    "401 from https://api.telegram.org/bot123456:SECRET-token/getMe";
+pub(super) const REDACTED_FAILURE: &str = "401 from https://api.telegram.org/bot<redacted>/getMe";
 
 type Hold = (Arc<Notify>, Arc<Notify>);
 

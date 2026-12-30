@@ -13,6 +13,7 @@ use crate::mcp_intercept::{Probe, send};
 
 const SESSION: &str = "x-gobby-session-id";
 const PROJECT: &str = "x-gobby-caller-project-id";
+const TARGET: &str = "x-gobby-project-id";
 const TERMINAL: &str = "x-gobby-terminal-context";
 const TERMINAL_IDENTITY: &str = r#"{"parent_pid":4242,"tty":"fixture-operator-tty"}"#;
 const TERMINAL_BACKFILL: &str =
@@ -413,6 +414,78 @@ fn request_without_a_selector_stays_unbound() {
         );
         assert_eq!(fixture.log.handed().len(), 1);
         assert!(fixture.log.handed()[0].0.is_none());
+        assert!(fixture.log.contexts().is_empty());
+    });
+}
+
+/// Only the body's project or a header gives a Native handler a project. The global scope and
+/// a query's project settle the request alone.
+#[test]
+fn a_native_call_runs_without_a_project_unless_its_body_or_a_header_names_one() {
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        let fixture = Fixture::operator_caller(&hub).await;
+        worker_context_unavailable(&fixture);
+        let call = |target: &str, extra: Value| {
+            let mut body =
+                json!({"server_name": NATIVE, "tool_name": "native_tool", "arguments": {}});
+            for (key, value) in extra.as_object().expect("selectors") {
+                body[key.as_str()] = value.clone();
+            }
+            Req::post(target, &body)
+        };
+        let path = "/api/mcp/tools/call";
+        let unknown = Uuid::new_v4().to_string();
+        for (request, project) in [
+            (call(path, json!({})), None),
+            (call(path, json!({"scope": "global"})), None),
+            (call(path, json!({"scope": "elsewhere"})), None),
+            (
+                call(&format!("{path}?project_id={OTHER_PROJECT}"), json!({})),
+                None,
+            ),
+            (
+                call(path, json!({"project_id": OTHER_PROJECT})),
+                Some(OTHER_PROJECT),
+            ),
+            (
+                call(path, json!({"project_id": unknown})).set(TARGET, CALLER_PROJECT),
+                Some(CALLER_PROJECT),
+            ),
+        ] {
+            let ran = fixture.log.handed().len();
+            assert_eq!(
+                fixture.send(&request).await,
+                ok(json!({"success": true, "result": {"echo": {}}}))
+            );
+            assert_eq!(
+                fixture.log.handed()[ran..],
+                [(None, project.map(str::to_owned), json!({}))]
+            );
+        }
+        let ran = fixture.log.handed().len();
+        for request in [
+            call(path, json!({"project_id": unknown})),
+            call(path, json!({"project_id": "fixture-other"})),
+            call(&format!("{path}?project_id={unknown}"), json!({})),
+            call(path, json!({"scope": "project"})),
+        ] {
+            let reply = fixture.send(&request).await;
+            assert_eq!(reply.status, 400);
+            assert_eq!(
+                reply.body,
+                json!({"detail": {
+                    "success": false,
+                    "error": "project_scope_unresolved",
+                    "error_code": "project_scope_unresolved",
+                }})
+            );
+        }
+        assert_eq!(
+            fixture.log.handed().len(),
+            ran,
+            "a refused call runs nothing"
+        );
         assert!(fixture.log.contexts().is_empty());
     });
 }

@@ -114,7 +114,7 @@ fn task_binding_start_freezes_selection_checkouts_and_outer_call_id() {
         call,
         &json!({
             "started_at": 0.0, "task_id": "leaf", "tool_name": "Bash", "pending": true,
-            "background": false, "fences_switch": true, "anonymous": false, "source": "codex",
+            "fences_switch": true,
             "checkout_tasks": {"/parent": "leaf", "/owned": "owned", "/outside": null, "/unowned": null},
             "native_outer_call_id": "outer"
         })
@@ -124,6 +124,28 @@ fn task_binding_start_freezes_selection_checkouts_and_outer_call_id() {
         (BindingStart::Accepted, false)
     );
     assert_eq!(variables["unrelated"], true);
+
+    let mut legacy = variables.clone();
+    let legacy_call = &mut legacy.get_mut(BINDINGS).unwrap()["codex:call"];
+    legacy_call["background"] = json!(false);
+    legacy_call["anonymous"] = json!(false);
+    legacy_call["source"] = json!("codex");
+    let legacy_bytes = serde_json::to_vec(legacy_call).unwrap().len();
+    let current_bytes = serde_json::to_vec(&variables[BINDINGS]["codex:call"])
+        .unwrap()
+        .len();
+    assert_eq!(legacy_bytes, current_bytes + 54);
+    let mut after = before;
+    after.event_type = HookEventType::AfterTool;
+    for bindings in [&mut variables, &mut legacy] {
+        assert!(complete_in(bindings, &after));
+        let settled = bindings[BINDINGS]["codex:call"].clone();
+        assert_eq!(settled["pending"], false);
+        assert_eq!(settled["background"], false);
+        assert_eq!(settled["aliases"], json!([]));
+        assert!(complete_in(bindings, &after));
+        assert_eq!(bindings[BINDINGS]["codex:call"], settled);
+    }
 }
 
 #[test]
@@ -209,6 +231,7 @@ fn task_binding_anonymous_completion_respects_selection_epoch_and_abandonment() 
     );
     let key = "codex:anonymous:1970-01-01T00:00:00+00:00";
     assert_eq!(variables[BINDINGS][key]["anonymous"], true);
+    assert_eq!(variables[BINDINGS][key]["source"], "codex");
     assert_eq!(variables[BINDINGS][key]["selection_count"], 0);
     variables.insert(
         SELECTIONS.into(),

@@ -23,6 +23,18 @@ class CommunicationsConfig(BaseModel):
     channel_defaults: ChannelDefaults = Field(default_factory=ChannelDefaults)
     auto_create_sessions: bool = True
     operator_alert_channel: str = ""
+    retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=3650,
+        description="Days the native retention pass keeps communications messages and attachments",
+    )
+    retention_batch_limit: int = Field(
+        default=500,
+        ge=1,
+        le=500,
+        description="Maximum messages and maximum orphan attachments removed per native retention pass",
+    )
     attachment_max_bytes: int = Field(
         default=65536,
         ge=1,

@@ -14,6 +14,7 @@ use gobby_core::bootstrap::is_loopback_host;
 use gobby_core::route_family::BoxFut;
 use gobby_runtime::probe::ProbeEndpoint;
 use gobby_runtime::probe::codex::{KEY_VARIABLE, config_overrides};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use url::Url;
@@ -51,6 +52,24 @@ pub const NOT_ONE_SERVED: &str = "model: auto requires exactly one served vLLM m
 pub const NOT_SERVED: &str = "The generation endpoint does not serve the requested model";
 pub const BUSY: &str = "Cannot swap the local model while local agents are still active";
 pub const CODEX_PROTOCOL: &str = "Codex cannot use this generation endpoint's protocol";
+
+/// The reason of another machine's failed lookup. A text that `loaded_model` does not give is
+/// replaced.
+pub fn lookup_reason(text: &str) -> &'static str {
+    [
+        NOTHING_LOADED,
+        NOT_ONE_SERVED,
+        GENERIC_AUTO,
+        MODEL_NAME,
+        CREDENTIAL,
+        UNREACHABLE,
+        REJECTED,
+        CATALOGUE,
+    ]
+    .into_iter()
+    .find(|known| *known == text)
+    .unwrap_or("model: auto was not answered")
+}
 
 /// Tells one configuration of an endpoint from another in this process. It covers the name, the
 /// base URL, the protocols and the key's binding, and is never written anywhere.
@@ -173,20 +192,59 @@ impl fmt::Debug for PreparedEndpoint {
 /// (mcp_proxy/tools/spawn_agent/_generation_endpoint.py).
 #[derive(Clone, Default)]
 pub struct LaunchEndpoint {
-    /// The model the server knows, never a selector and never `auto`.
+    /// The model the server knows, never a selector. It is `auto` only with a `lookup`.
     pub model: String,
     /// The address the provider's own variable gets. Codex gets none; it reads its overrides.
     pub api_base: Option<String>,
     pub api_token: Option<String>,
-    /// The local server Codex knows by name.
-    pub codex_oss_provider: Option<String>,
     /// They name the key's variable and never hold the key.
     pub codex_config_overrides: Vec<String>,
+    /// The server's host, when the overrides alone name its address.
+    pub sandbox_host: Option<String>,
     /// The key's variable for the child alone.
     pub child_env: BTreeMap<String, String>,
-    /// Whether the server runs on this machine.
+    /// Whether the server runs on the agent's machine.
     pub is_local: bool,
     pub route: Option<LocalContextRoute>,
+    /// What the agent's machine asks its own server, when only that server can name the model.
+    pub lookup: Option<ModelLookup>,
+}
+
+/// A model server on the agent's own machine that is to name its loaded model.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelLookup {
+    pub protocol: String,
+    pub api_base: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub api_key: Option<String>,
+}
+
+impl fmt::Debug for ModelLookup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ModelLookup")
+            .field("protocol", &self.protocol)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The model that the server of `lookup` has loaded. This loads and unloads nothing. An error is
+/// a fixed text that names no address, key or server answer.
+pub async fn loaded_model(host: &dyn AiHost, lookup: &ModelLookup) -> Result<String, &'static str> {
+    let server = Server {
+        host,
+        grant: None,
+        base: vllm_origin(&lookup.api_base),
+        auth: lookup.api_key.as_deref().map(bearer).transpose()?,
+    };
+    let wanted = AUTO.to_owned();
+    named(match lookup.protocol.as_str() {
+        "vllm" => server.vllm(wanted).await?,
+        "lmstudio" => server.lm_studio(wanted, None).await?,
+        "ollama" => server.ollama(wanted, None).await?,
+        _ => return Err(GENERIC_AUTO),
+    })
 }
 
 impl LaunchEndpoint {
@@ -208,15 +266,16 @@ impl fmt::Debug for LaunchEndpoint {
 /// Prepare what `model` selects for a launch of `provider`. `None` when it is a plain model. An
 /// error is a fixed text that names no address, key or provider answer. `busy` tells whether
 /// agents still run on this machine's local models. It is asked only before a loaded model would
-/// be unloaded. This stores nothing.
+/// be unloaded. `elsewhere` tells that the agent runs on another machine. This stores nothing.
 pub async fn prepare_launch(
     state: &AiState,
     provider: &str,
     model: &str,
+    elsewhere: bool,
     busy: BoxFut<'_, bool>,
 ) -> Result<Option<LaunchEndpoint>, &'static str> {
     let codex = provider == "codex";
-    let Some(ready) = ready(state, model, codex, Some(busy)).await? else {
+    let Some(ready) = ready(state, model, codex, elsewhere, Some(busy)).await? else {
         return Ok(None);
     };
     let Ready {
@@ -229,14 +288,17 @@ pub async fn prepare_launch(
     let mut launch = LaunchEndpoint {
         is_local: ready.is_local,
         route: ready.route,
+        lookup: ready.lookup,
         ..LaunchEndpoint::default()
     };
     if !codex {
         launch.api_base = Some(endpoint.api_base);
         launch.api_token = key;
-    } else if endpoint.wire_api != "responses" && endpoint.protocol != "vllm" {
-        launch.codex_oss_provider = Some(endpoint.protocol);
     } else {
+        let address = Url::parse(&endpoint.api_base).map_err(|_| ADDRESS)?;
+        launch.sandbox_host = address
+            .host_str()
+            .map(|host| host.trim_matches(['[', ']']).to_owned());
         launch.codex_config_overrides = if endpoint.wire_api == "responses" {
             config_overrides(&ProbeEndpoint {
                 name,
@@ -248,7 +310,9 @@ pub async fn prepare_launch(
                 tool_chat: endpoint.tool_chat,
             })
         } else {
-            vllm_overrides(&name, &endpoint.api_base, &model, key.is_some())
+            // The machine that looks the model up adds its name.
+            let found = launch.lookup.is_none().then_some(model.as_str());
+            server_overrides(&name, &endpoint, found, key.is_some())
         };
         launch
             .child_env
@@ -258,20 +322,35 @@ pub async fn prepare_launch(
     Ok(Some(launch))
 }
 
-/// `codex_endpoint_config_overrides` (ai/codex_endpoint.py) for a vLLM server.
-fn vllm_overrides(name: &str, api_base: &str, model: &str, keyed: bool) -> Vec<String> {
+/// `codex_endpoint_config_overrides` (ai/codex_endpoint.py) for a vLLM, LM Studio or Ollama server.
+/// Codex's own entries for the last two know only the address on its own machine.
+fn server_overrides(
+    name: &str,
+    endpoint: &GenerationEndpoint,
+    model: Option<&str>,
+    keyed: bool,
+) -> Vec<String> {
     let quoted = |text: &str| json!(text).to_string();
-    let provider = format!("gobby-vllm-{name}");
+    let protocol = endpoint.protocol.as_str();
+    let title = match protocol {
+        "lmstudio" => "LM Studio",
+        "ollama" => "Ollama",
+        _ => "vLLM",
+    };
+    let provider = format!("gobby-{protocol}-{name}");
     let setting = |name: &str, value: &str| {
         let value = quoted(value);
         format!("model_providers.{provider}.{name}={value}")
     };
-    let mut overrides = vec![
-        format!("model_provider={}", quoted(&provider)),
-        format!("model={}", quoted(model)),
-        setting("name", &format!("vLLM ({name})")),
-        setting("base_url", &format!("{}/v1", vllm_origin(api_base))),
-    ];
+    let mut overrides = vec![format!("model_provider={}", quoted(&provider))];
+    overrides.extend(model.map(|model| format!("model={}", quoted(model))));
+    overrides.extend([
+        setting("name", &format!("{title} ({name})")),
+        setting(
+            "base_url",
+            &format!("{}/v1", vllm_origin(&endpoint.api_base)),
+        ),
+    ]);
     if keyed {
         overrides.push(setting("env_key", KEY_VARIABLE));
     }
@@ -292,7 +371,7 @@ pub async fn prepare(
     state: &AiState,
     model: &str,
 ) -> Result<Option<PreparedEndpoint>, &'static str> {
-    let ready = ready(state, model, false, None).await?;
+    let ready = ready(state, model, false, false, None).await?;
     Ok(ready.map(|ready| PreparedEndpoint {
         model: ready.model,
         api_base: ready.endpoint.api_base,
@@ -311,15 +390,17 @@ struct Ready {
     key: Option<String>,
     route: Option<LocalContextRoute>,
     is_local: bool,
+    lookup: Option<ModelLookup>,
     identity: EndpointIdentity,
 }
 
-/// `codex` tells whether Codex itself talks to the endpoint. Without `busy` a loaded model is
-/// replaced unasked.
+/// `codex` tells whether Codex itself talks to the endpoint, `elsewhere` whether another machine
+/// does. Without `busy` a loaded model is replaced unasked.
 async fn ready(
     state: &AiState,
     model: &str,
     codex: bool,
+    elsewhere: bool,
     busy: Option<BoxFut<'_, bool>>,
 ) -> Result<Option<Ready>, &'static str> {
     // The caller passes a plain model on as it is.
@@ -368,14 +449,15 @@ async fn ready(
     let is_local = address.host_str().is_some_and(is_loopback_host);
     let mut server = Server {
         host: state.host(),
-        config: &config,
-        name: &name,
+        grant: Some((&config, &name)),
         base: vllm_origin(&endpoint.api_base),
         auth,
     };
+    // There the address is another server than the one this machine reaches.
+    let unseen = elsewhere && is_local;
     let model = match endpoint.protocol.as_str() {
         // Python asks a Responses endpoint nothing beforehand.
-        _ if responses => requested,
+        _ if responses || unseen => requested,
         "vllm" => server.vllm(requested).await?,
         "lmstudio" => server.lm_studio(requested, busy).await?,
         "ollama" => {
@@ -387,6 +469,11 @@ async fn ready(
     };
     // With `auto` the server chose it.
     let model = named(model)?;
+    let lookup = (unseen && !responses && model == AUTO).then(|| ModelLookup {
+        protocol: endpoint.protocol.clone(),
+        api_base: endpoint.api_base.clone(),
+        api_key: key.clone().filter(|_| endpoint.protocol != "ollama"),
+    });
     let credential = key.as_deref().and_then(LocalContextCredential::from_key);
     let route = state.local_store().and_then(|store| {
         let machine = &store.machine_id;
@@ -404,8 +491,9 @@ async fn ready(
         endpoint,
         model,
         key,
-        route: route.filter(|route| route.is_local && !responses),
+        route: route.filter(|route| route.is_local && !responses && !unseen),
         is_local,
+        lookup,
         identity,
     }))
 }
@@ -437,7 +525,7 @@ fn identity(
 }
 
 /// The model's name, if a CLI cannot take it for an option.
-fn named(model: String) -> Result<String, &'static str> {
+pub fn named(model: String) -> Result<String, &'static str> {
     if model.starts_with('-') || model.contains(char::is_control) {
         return Err(MODEL_NAME);
     }
@@ -494,8 +582,8 @@ fn keep(model: &str, seconds: i32) -> Value {
 /// The model server behind one endpoint. A configuration change ends its next request.
 struct Server<'a> {
     host: &'a dyn AiHost,
-    config: &'a AiConfigSnapshot,
-    name: &'a str,
+    /// The configured endpoint. A lookup on the agent's machine has none.
+    grant: Option<(&'a AiConfigSnapshot, &'a str)>,
     base: String,
     auth: Option<HeaderValue>,
 }
@@ -529,11 +617,17 @@ impl Server<'_> {
             },
         };
         let has_key = self.auth.is_some();
-        let sent = self
-            .host
-            .send_generation(self.config, self.name, has_key, request);
+        let sent = async {
+            match self.grant {
+                Some((config, name)) => {
+                    let sent = self.host.send_generation(config, name, has_key, request);
+                    sent.await.ok()
+                }
+                None => self.host.send(request).await.ok(),
+            }
+        };
         match timeout(limit, sent).await {
-            Ok(Ok(response)) => Ok(response.status.is_success().then_some(response.body)),
+            Ok(Some(response)) => Ok(response.status.is_success().then_some(response.body)),
             _ => Err(UNREACHABLE),
         }
     }

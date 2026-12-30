@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Savepoint, Transaction, TransactionError};
+use gobby_runtime::reserved_names::mcp_refusal;
 use gobby_runtime::secret_write::{self, SecretWriteError};
 use gobby_runtime::secrets::SecretStore;
 use serde_json::Value;
@@ -389,6 +390,13 @@ async fn refresh_one(
     }
     if !instance.needs_update(&config) {
         return Ok(true);
+    }
+    let named = config
+        .env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()));
+    if let Some(refusal) = mcp_refusal(config.args.iter().map(String::as_str), named) {
+        return Err(refusal.into());
     }
 
     let env = protected(

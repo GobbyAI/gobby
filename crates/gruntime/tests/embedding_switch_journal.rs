@@ -12,6 +12,8 @@ use gobby_core::{
     schema::SchemaRunner,
 };
 use gobby_runtime::{
+    config::active_state,
+    config_publication,
     embedding_switch::{EmbeddingSwitchError as Error, EmbeddingSwitchJournal},
     secrets::SecretStore,
 };
@@ -665,6 +667,30 @@ fn completion_commits_five_keys_proof_and_gc_obligation_together() {
         let binding = serving_binding(&after, captured, 0).expect("the committed proof verifies");
         assert_eq!(binding.generation, RUN_ID);
         assert_eq!(binding.caught_up_watermark, 15);
+        let home = tempfile::tempdir().unwrap();
+        let secrets = SecretStore::new(Arc::clone(pool), home.path().to_owned());
+        let token = gobby_core::grant::deployment_token(home.path());
+        runtime.block_on(async {
+            let active = config_publication::prepare(pool, &secrets, &token, None)
+                .await
+                .expect("prepare publication from the verified completion")
+                .expect("boot prepares an active document");
+            assert!(
+                config_publication::publish(pool, &token, &active)
+                    .await
+                    .unwrap()
+            );
+            let published = active_state(pool, &token).await.unwrap().unwrap();
+            assert_eq!(published.revision, proof.committed_revision);
+            assert_eq!(
+                published.document.active_values[PROOF_KEY]["run_id"],
+                RUN_ID
+            );
+            assert_eq!(
+                published.document.active_values["ai.embeddings.model"],
+                proof.target_model
+            );
+        });
         assert_eq!(
             runtime
                 .block_on(state.projection_targets(ProjectionSourceKind::Memory, "memories"))

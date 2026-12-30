@@ -46,6 +46,7 @@ pub(crate) use recovery_steps::{
 };
 pub(crate) use subscription::{ComposerFeed, NativeComposerLedger};
 use terminal::PaneIdentity;
+pub(crate) use terminal::retire_wake_submission_in;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
 pub use web_chat::NativeWebChatWake;
 

@@ -5,7 +5,7 @@ mod generation;
 mod snapshot;
 
 pub use generation::{GenerationBudgets, GenerationCandidate, GenerationEndpoint};
-pub(crate) use snapshot::{DecisionEndpoint, DecisionWire};
+pub(crate) use snapshot::{DecisionEndpoint, DecisionIdentity, DecisionWire};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -184,6 +184,11 @@ impl fmt::Debug for AiConfigSnapshot {
 }
 
 impl AiConfigSnapshot {
+    /// Whether a key feeds this subscriber's configuration snapshot.
+    pub fn reads_key(key: &str) -> bool {
+        snapshot::reads_key(key)
+    }
+
     pub fn from_active(active: ActiveState, deployment_token: &str) -> Result<Self, ConfigError> {
         let revision = active.revision;
         let parts = snapshot::parts(active)?;

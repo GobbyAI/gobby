@@ -24,7 +24,7 @@ mod qa;
 mod reconcile;
 
 pub use output::ResetOutput;
-pub(crate) use output::{reset_in, wire_files};
+pub(crate) use output::{reset_in, reset_tx, wire_files};
 #[cfg(unix)]
 pub(crate) use qa::{QaRequest, qa_coverage};
 use reconcile::{Adopted, Reconciliation, holders, reusable_phase};

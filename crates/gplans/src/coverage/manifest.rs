@@ -156,6 +156,25 @@ pub fn publish_coverage(
     plan: &Path,
     plan_bytes: &[u8],
     record: &PlanRecord,
+    payload: Value,
+    regenerate: bool,
+) -> Result<PathBuf, ManifestError> {
+    publish_coverage_from_checkout(
+        folder,
+        &PlanFolder::stored_path(plan),
+        plan_bytes,
+        record,
+        payload,
+        regenerate,
+    )
+}
+
+/// Publish a managed manifest for a checkout-relative source.
+pub fn publish_coverage_from_checkout(
+    folder: &PlanFolder,
+    plan: &Path,
+    plan_bytes: &[u8],
+    record: &PlanRecord,
     mut payload: Value,
     regenerate: bool,
 ) -> Result<PathBuf, ManifestError> {

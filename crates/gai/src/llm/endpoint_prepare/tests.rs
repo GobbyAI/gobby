@@ -23,6 +23,8 @@ mod launch;
 
 const ORIGIN: &str = "http://127.0.0.1:9123";
 const MOVED: &str = "http://127.0.0.1:9124";
+/// A server that every machine reaches at the same address.
+const SHARED: &str = "https://models.example.test";
 const KEY: &str = "synthetic-endpoint-key";
 const OTHER_KEY: &str = "another-synthetic-key";
 /// A key whose stored secret does not open, and one that has no stored secret.
@@ -73,6 +75,7 @@ impl Fixture {
         let path = request
             .url
             .strip_prefix(ORIGIN)
+            .or_else(|| request.url.strip_prefix(SHARED))
             .unwrap_or(&request.url)
             .to_owned();
         let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();

@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gobby_comms::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
@@ -20,13 +20,16 @@ use gobby_comms::polling::{InboundSink, SinkError};
 use gobby_comms::runtime::{AdapterFactory, Gate, gateway_scope};
 use gobby_comms::slack::SlackAdapter;
 use gobby_comms::sms::SmsAdapter;
-use gobby_comms::teams::TeamsAdapter;
+use gobby_comms::teams::{TeamsAdapter, TeamsRouteStore};
 use gobby_comms::teams_webhook::{TEAMS_KEYS_COOLDOWN, TEAMS_KEYS_URL, TeamsKeySource};
 use gobby_comms::webhook_ingress::VerifiedTeamsDelivery;
 use gobby_core::family::ConfigEpoch;
+use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_runtime::secrets::SecretStore;
 use reqwest::{Method, Url};
 use serde_json::Value;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -78,6 +81,7 @@ type KeysWindow = Option<(Instant, watch::Receiver<Option<Option<Value>>>)>;
 pub struct ProviderAdapters {
     loopback: Option<LoopbackEndpoints>,
     config: watch::Receiver<ConfigEpoch>,
+    teams_storage: Option<TeamsStorage>,
     serial: AtomicU64,
     /// Each live `Instance` by address; a `Weak` keeps the address from reuse while recorded.
     instances: Mutex<HashMap<usize, Weak<Instance>>>,
@@ -90,10 +94,19 @@ pub struct ProviderAdapters {
 
 impl ProviderAdapters {
     /// Adapters at their production origins, reading live settings from `config`.
-    pub fn new(config: watch::Receiver<ConfigEpoch>) -> Self {
+    pub fn new(
+        config: watch::Receiver<ConfigEpoch>,
+        pool: Arc<Pool>,
+        secrets: Arc<SecretStore>,
+    ) -> Self {
+        Self::unbound(config).with_teams_storage(pool, secrets)
+    }
+
+    fn unbound(config: watch::Receiver<ConfigEpoch>) -> Self {
         Self {
             loopback: None,
             config,
+            teams_storage: None,
             serial: AtomicU64::default(),
             instances: Mutex::default(),
             serials: Mutex::default(),
@@ -102,13 +115,19 @@ impl ProviderAdapters {
         }
     }
 
+    /// Attaches the native route owner to a loopback provider fixture.
+    pub fn with_teams_storage(mut self, pool: Arc<Pool>, secrets: Arc<SecretStore>) -> Self {
+        self.teams_storage = Some(TeamsStorage { pool, secrets });
+        self
+    }
+
     /// Adapters whose every fixed origin is a loopback fake, over default settings. Email's
     /// hosts are the channel's own, except a token exchange sent to `email_token`.
     pub fn for_loopback(endpoints: LoopbackEndpoints) -> Result<Self, AdapterError> {
         let (_, config) = watch::channel(ConfigEpoch::unpublished());
         let adapters = Self {
             loopback: Some(endpoints),
-            ..Self::new(config)
+            ..Self::unbound(config)
         };
         for kind in ["slack", "teams", "sms", "discord", "email"] {
             adapters.provider(kind)?;
@@ -192,6 +211,7 @@ impl AdapterFactory for ProviderAdapters {
             provider,
             admitted: Mutex::default(),
             reservations: Arc::clone(&self.reservations),
+            teams_observations: AsyncMutex::default(),
         });
         let mut instances = lock(&self.instances);
         instances.retain(|_, recorded| recorded.strong_count() > 0);
@@ -235,6 +255,12 @@ impl AdapterFactory for ProviderAdapters {
                 "sms" => Some(admitted_url(channel)?),
                 _ => None,
             };
+            let routes = match (&instance.provider, &self.teams_storage) {
+                (Provider::Teams(_), Some(storage)) => {
+                    Some(storage.routes(channel, secrets).await?)
+                }
+                _ => None,
+            };
             let teams_app = if channel.channel_type == "teams" {
                 let app = values
                     .get("app_id")
@@ -250,7 +276,12 @@ impl AdapterFactory for ProviderAdapters {
                 sms_url,
                 teams_app,
             };
-            let connected = instance.inner().connect(channel, secrets).await;
+            let connected = match (&instance.provider, routes) {
+                (Provider::Teams(adapter), Some(routes)) => {
+                    adapter.connect_with_routes(channel, secrets, routes).await
+                }
+                _ => instance.inner().connect(channel, secrets).await,
+            };
             if connected.is_err() {
                 instance.release();
             }
@@ -385,6 +416,49 @@ enum Provider {
     Email(EmailAdapter),
 }
 
+struct TeamsStorage {
+    pool: Arc<Pool>,
+    secrets: Arc<SecretStore>,
+}
+
+impl TeamsStorage {
+    async fn routes(
+        &self,
+        channel: &ChannelConfig,
+        admitted: &dyn SecretLookup,
+    ) -> Result<TeamsRouteStore, AdapterError> {
+        let app = self.revision(channel, "app_id", admitted).await?;
+        let password = self.revision(channel, "app_password", admitted).await?;
+        TeamsRouteStore::new(Arc::clone(&self.pool), channel, app, password).await
+    }
+
+    async fn revision(
+        &self,
+        channel: &ChannelConfig,
+        key: &str,
+        admitted: &dyn SecretLookup,
+    ) -> Result<(Uuid, SystemTime), AdapterError> {
+        let name = channel
+            .config_json
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|reference| reference.strip_prefix(SECRET))
+            .ok_or_else(|| AdapterError::Config("Teams credential reference is missing".into()))?;
+        let current = self
+            .secrets
+            .versioned_global_secret(name)
+            .await
+            .map_err(|_| AdapterError::Transient("Teams credential storage unavailable".into()))?
+            .ok_or_else(|| AdapterError::Config(UNRESOLVED.into()))?;
+        if admitted.resolve(name).as_deref() != Some(current.value.as_str()) {
+            return Err(AdapterError::Config(
+                "Teams credentials have changed".into(),
+            ));
+        }
+        Ok((current.id, current.updated_at))
+    }
+}
+
 #[derive(Default)]
 struct Admitted {
     values: HashMap<String, String>,
@@ -398,6 +472,7 @@ pub(crate) struct Instance {
     provider: Provider,
     admitted: Mutex<Admitted>,
     reservations: Arc<Reservations>,
+    pub(super) teams_observations: AsyncMutex<()>,
 }
 
 impl Instance {
