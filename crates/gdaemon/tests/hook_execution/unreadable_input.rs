@@ -6,13 +6,14 @@ use anyhow::{Context, Result};
 use gobby_core::hook_ledger::EpochScope;
 use gobby_ingress::adapter_execution::AdapterOutcome;
 use gobby_ingress::encodes_denial;
+use gobby_sessions::register::{Registration, register_local_session_in};
 use gobby_workflows::engine::driver::{DriverError, DriverOutcome};
 use gobby_workflows::event::{HookDecision, HookResponse};
 use serde_json::{Value, json};
 
 use super::{
     Built, Delivery, EXTERNAL, HUB, Hub, Logs, PROJECT, Parts, Recorder, Reply, SESSION, allow,
-    binding, codex_port, decided, run,
+    binding, codex_port, connect_readwrite_without_grant, decided, run,
 };
 
 const PROVIDERS: [&str; 5] = ["claude", "codex", "droid", "grok", "agy"];
@@ -207,6 +208,70 @@ fn an_unparsable_command_is_denied_on_every_provider() -> Result<()> {
             &["cat <", "<(("],
         )?;
     }
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_input_denial_is_audited_once_on_redelivery() -> Result<()> {
+    const DELIVERY_ID: &str = "n-1767225600000-input-audit-fixture";
+    let hub = Hub::new(Some(HUB))?;
+    let registration = Registration {
+        external_id: EXTERNAL,
+        source: "claude",
+        machine_id: HUB.parse()?,
+        project_id: PROJECT.parse()?,
+        transcript_path: None,
+        git_branch: None,
+        parent_session_id: None,
+        agent_run_id: None,
+        agent_depth: 0,
+        sandbox_enabled: None,
+        sandbox_policy_hash: None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let session = runtime
+        .block_on(hub.pool.transaction(None, async |tx| -> Result<_> {
+            Ok(register_local_session_in(tx, &registration).await?)
+        }))?
+        .context("register the audit fixture's session")?;
+    let recorder = Recorder::new(allow);
+    let door = binding(&hub, Parts::with(&recorder));
+    for _ in 0..2 {
+        let delivery = before_tool(&hub, "claude", UNPARSABLE)
+            .header(&session.id.to_string())
+            .envelope(DELIVERY_ID);
+        let outcome = run(&door, &delivery)?
+            .map_err(|_| anyhow::anyhow!("the fixture must render a denial response"))?;
+        assert!(encodes_denial(&outcome.response));
+        assert!(
+            !Value::Object(outcome.response)
+                .to_string()
+                .contains(UNPARSABLE)
+        );
+    }
+    assert!(recorder.seen().is_none(), "denial precedes rule evaluation");
+
+    let mut reader = connect_readwrite_without_grant(hub.database.url())?;
+    let rows = reader.query(
+        "SELECT result, tool_name, reason, context::text FROM workflow_audit_log
+         WHERE session_id = $1 AND event_type = 'unreadable_tool_input'",
+        &[&session.id],
+    )?;
+    assert_eq!(rows.len(), 1, "one audit row for the redelivered denial");
+    let row = &rows[0];
+    assert!(row.get::<_, &str>(0) == "block", "fixed audit result");
+    assert!(row.get::<_, &str>(1) == "shell", "fixed audit tool label");
+    assert!(
+        row.get::<_, &str>(2) == "parse",
+        "fixed audit failure class"
+    );
+    let context: Value = serde_json::from_str(row.get(3))?;
+    assert!(
+        context == json!({"delivery_id": DELIVERY_ID}),
+        "audit context contains only the deduplication identity"
+    );
     Ok(())
 }
 
