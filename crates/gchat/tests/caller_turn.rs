@@ -195,7 +195,7 @@ impl ChatSpeech for SpeechLog {
 
     fn final_reply<'a>(
         &'a self,
-        _session_id: &'a str,
+        _target: &'a TurnIdentity,
         _reply_id: &'a str,
         _text: &'a str,
     ) -> BoxFut<'a, ()> {

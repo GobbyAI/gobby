@@ -6,6 +6,7 @@ use gobby_core::family::websocket::WsConnectionId;
 use gobby_core::route_family::BoxFut;
 
 use crate::ws_heartbeat::ChatRuntime;
+use crate::ws_turn::TurnIdentity;
 
 /// Best-effort speech for web chat sessions. Every call receives an identity the
 /// caller is already admitted to. `final_reply` runs inside the cancellable turn
@@ -20,10 +21,10 @@ pub trait ChatSpeech: Send + Sync {
         enabled: bool,
     ) -> BoxFut<'a, ()>;
 
-    /// Hands over the whole non-blank reply of a completed turn, once.
+    /// Hands over the whole non-blank reply and its admitted turn identity, once.
     fn final_reply<'a>(
         &'a self,
-        session_id: &'a str,
+        target: &'a TurnIdentity,
         reply_id: &'a str,
         text: &'a str,
     ) -> BoxFut<'a, ()>;

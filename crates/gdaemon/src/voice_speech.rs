@@ -1,8 +1,11 @@
-//! Attached-session speech delivered over the daemon's own WebSocket connections.
+//! Session speech delivered over the daemon's own WebSocket connections.
 
 use std::sync::{Arc, Weak};
 
+use gobby_chat::speech::ChatSpeech;
+use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused};
+use gobby_core::route_family::BoxFut;
 use gobby_voice::attached::{AttachedSpeech, ReplySpeech};
 use gobby_voice::engine::SpeechEngine;
 use gobby_voice::reply_speech::EngineSpeech;
@@ -13,6 +16,42 @@ use crate::websocket::broker::{BroadcastBroker, ConnectionId};
 
 /// The `voice.tts_clause_max_chars` default.
 pub const DEFAULT_CHUNK_CHARS: usize = 180;
+
+/// Adapts admitted web turns to the shared session listener and speech worker.
+pub struct WebChatSpeech(Arc<AttachedSpeech>);
+
+impl WebChatSpeech {
+    pub fn new(speech: Arc<AttachedSpeech>) -> Self {
+        Self(speech)
+    }
+}
+
+impl ChatSpeech for WebChatSpeech {
+    fn set_speech<'a>(
+        &'a self,
+        connection: WsConnectionId,
+        session_id: &'a str,
+        enabled: bool,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(self.0.set_speech(connection, session_id, enabled))
+    }
+
+    fn final_reply<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        reply_id: &'a str,
+        text: &'a str,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .queue_chat_reply(&target.session_id, &target.conversation_id, reply_id, text);
+        })
+    }
+
+    fn stop<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(self.0.stop(session_id))
+    }
+}
 
 /// What synthesizes one reply.
 pub struct ReplyEngine {

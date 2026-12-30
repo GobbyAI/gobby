@@ -46,6 +46,7 @@ struct Listeners {
 struct TurnReply {
     id: String,
     text: String,
+    conversation_id: Option<String>,
 }
 
 /// The transport of an observer built without one: it takes nothing.
@@ -246,7 +247,8 @@ impl AttachedSpeech {
             return Ok(());
         }
         let session = self.session(session_id);
-        self.speak_reply(&session, session_id, reply_id, text).await
+        self.speak_reply(&session, session_id, session_id, reply_id, text)
+            .await
     }
 
     /// Speak a reply under the session entry its caller took, so a release since
@@ -255,6 +257,7 @@ impl AttachedSpeech {
         &self,
         session: &SessionSpeech,
         session_id: &str,
+        conversation_id: &str,
         reply_id: &str,
         text: &str,
     ) -> Result<(), VoiceError> {
@@ -272,7 +275,7 @@ impl AttachedSpeech {
             } else {
                 let reply = lock(&self.listeners)
                     .streams
-                    .begin_reply(session_id, session_id, reply_id, text)
+                    .begin_reply(session_id, conversation_id, reply_id, text)
                     .with_origin(origin);
                 self.speak(factory, session, self.audio(reply), text).await
             }
@@ -285,11 +288,26 @@ impl AttachedSpeech {
     /// Queue a completed web chat reply for the listeners on its session.
     pub fn queue_chat_reply(
         self: &Arc<Self>,
-        _session_id: &str,
-        _conversation_id: &str,
-        _reply_id: &str,
-        _text: &str,
+        session_id: &str,
+        conversation_id: &str,
+        reply_id: &str,
+        text: &str,
     ) {
+        {
+            let mut listeners = lock(&self.listeners);
+            if self.speech.is_none() || !listeners.streams.is_spoken(session_id) {
+                return;
+            }
+            listeners.replies.insert(
+                session_id.to_owned(),
+                TurnReply {
+                    id: reply_id.to_owned(),
+                    text: text.to_owned(),
+                    conversation_id: Some(conversation_id.to_owned()),
+                },
+            );
+        }
+        self.finish_turn(session_id, true);
     }
 
     /// Cancel the session's current reply for every listener and drop replies held
@@ -338,8 +356,15 @@ impl AttachedSpeech {
         while turns.try_join_next().is_some() {}
         turns.spawn(async move {
             // Best effort: the turn has ended, whatever happens to its speech.
+            let conversation_id = reply.conversation_id.as_deref().unwrap_or(&session_id);
             let _ = voice
-                .speak_reply(&session, &session_id, &reply.id, &reply.text)
+                .speak_reply(
+                    &session,
+                    &session_id,
+                    conversation_id,
+                    &reply.id,
+                    &reply.text,
+                )
                 .await;
         });
     }
@@ -509,6 +534,7 @@ fn turn_reply(message: &Map<String, Value>) -> Option<TurnReply> {
     Some(TurnReply {
         id: message.get("id")?.as_str()?.to_owned(),
         text: text.to_owned(),
+        conversation_id: None,
     })
 }
 
