@@ -183,10 +183,10 @@ fn an_unfinished_step_workflow_fails_the_run_unless_its_task_is_closed() -> anyh
     })
 }
 
-/// The run names a task closed in another project: it neither completes the run nor lends its
-/// text.
+/// The run's task is read by its id alone, as in Python: closed in another project, it still
+/// completes the run and lends its text.
 #[test]
-fn a_closed_task_in_another_project_does_not_finish_the_run() -> anyhow::Result<()> {
+fn a_closed_task_in_another_project_finishes_the_run() -> anyhow::Result<()> {
     run(async |fixture| {
         fixture.seed_run().await?;
         seed_activity(&fixture).await?;
@@ -212,11 +212,8 @@ fn a_closed_task_in_another_project_does_not_finish_the_run() -> anyhow::Result<
             ))
             .await?;
         let foreign = decided(&fixture, None).await?;
-        assert!(
-            failure(&foreign).contains("current_step=polish; exit_condition=vars.finished"),
-            "{foreign:?}"
-        );
-        assert!(!foreign.result.contains("Task completion"), "{foreign:?}");
+        assert_eq!(foreign.action, SessionEndAction::Complete, "{foreign:?}");
+        assert!(foreign.result.contains("Task completion"), "{foreign:?}");
         Ok(())
     })
 }
