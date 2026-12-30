@@ -263,6 +263,86 @@ fn overlay_selector_removal_preserves_cleanup_until_finalization() -> anyhow::Re
     ignore = "requires the PostgreSQL test database"
 )]
 #[serial_test::serial(serial_db)]
+fn overlay_final_batch_accepts_a_present_file_that_declined_parsing() -> anyhow::Result<()> {
+    let (mut h, _parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
+    let path = "src/lib.rs";
+    overlay.write(path, "pub fn previously_indexed() {}\n");
+    let batch = send_overlay_partial(&hub, &scope, &overlay, path)?;
+
+    let response = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope,
+            full: true,
+            path_filter: None,
+            files: vec![crate::node::ParsedFileFacts {
+                path: path.to_owned(),
+                facts: crate::node::FileFacts::Removed,
+            }],
+            final_batch: Some(batch),
+        },
+    )
+    .map_err(route_error)?;
+
+    assert!(overlay.root.path().join(path).is_file());
+    assert!(response.reparse.is_empty());
+    let outcome = response.outcome.expect("completed overlay");
+    assert_eq!(outcome.deselected_paths, [path]);
+    assert_eq!(outcome.tombstones_indexed, 1);
+    assert!(outcome.indexed_file_paths.is_empty());
+    let tombstone = format!("{path}|{TOMBSTONE_LANGUAGE}|");
+    assert!(
+        h.rows(&overlay)?
+            .files
+            .iter()
+            .any(|row| row.starts_with(&tombstone))
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires the PostgreSQL test database"
+)]
+#[serial_test::serial(serial_db)]
+fn overlay_refuses_a_following_batch_after_its_parent_registration_is_removed() -> anyhow::Result<()>
+{
+    let (mut h, parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
+    overlay.write("src/lib.rs", "pub fn already_written() {}\n");
+    send_overlay_partial(&hub, &scope, &overlay, "src/lib.rs")?;
+    let original = h.rows(&overlay)?;
+
+    h.conn.execute(
+        "DELETE FROM project_checkouts WHERE machine_id = $1 AND project_id = $2",
+        &[&db::id_param(&h.machine_id)?, &db::id_param(&parent.id)?],
+    )?;
+    overlay.write("src/util.rs", "pub fn must_not_be_written() {}\n");
+    let paths = ["src/util.rs".to_owned()];
+    let ctx = hub.context(&scope).map_err(route_error)?;
+    let files = parse_facts(&ctx, &overlay.request(true), &paths)?;
+    let error = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope,
+            full: true,
+            path_filter: None,
+            files,
+            final_batch: Some(final_batch(&overlay.hashes(), &paths)),
+        },
+    )
+    .expect_err("a revoked checkout must refuse the next batch");
+    assert_eq!(error.code, "claims_mismatch");
+    assert_eq!(h.rows(&overlay)?, original);
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires the PostgreSQL test database"
+)]
+#[serial_test::serial(serial_db)]
 fn overlay_filtered_final_batch_tombstones_only_in_scope() -> anyhow::Result<()> {
     let (mut h, _parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
     for path in FIXTURE_PATHS {
