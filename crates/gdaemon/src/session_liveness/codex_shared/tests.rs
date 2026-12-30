@@ -38,10 +38,10 @@ fn observe(
         CodexWorkerEvidence::ProvenDead { .. } | CodexWorkerEvidence::Unknown => None,
     };
     lookup(
-        BindingEvidence::Bound(CodexThreadSeatSnapshot {
+        BindingEvidence::Bound(Box::new(CodexThreadSeatSnapshot {
             state: CodexThreadState::Unknown,
             ..snapshot.clone()
-        }),
+        })),
         provider_read,
         purpose,
     )
@@ -67,10 +67,10 @@ fn stored_thread_binding_ignores_an_ephemeral_helper_during_new() {
     };
     let read = |binding: &CodexThreadSeatSnapshot, thread: &str, ephemeral| {
         lookup(
-            BindingEvidence::Bound(CodexThreadSeatSnapshot {
+            BindingEvidence::Bound(Box::new(CodexThreadSeatSnapshot {
                 state: CodexThreadState::Unknown,
                 ..binding.clone()
-            }),
+            })),
             Some(metadata(thread, ephemeral)),
             CodexThreadSeatRead::Observe,
         )
@@ -78,7 +78,7 @@ fn stored_thread_binding_ignores_an_ephemeral_helper_during_new() {
 
     assert_eq!(
         read(&first, &first.thread_id, Some(false)),
-        CodexThreadSeatLookup::Bound(first.clone()),
+        CodexThreadSeatLookup::Bound(Box::new(first.clone())),
         "the stored start establishes the first bound observation"
     );
     assert_eq!(
@@ -98,7 +98,7 @@ fn stored_thread_binding_ignores_an_ephemeral_helper_during_new() {
     );
     assert_eq!(
         read(&second, &second.thread_id, Some(false)),
-        CodexThreadSeatLookup::Bound(second),
+        CodexThreadSeatLookup::Bound(Box::new(second)),
         "the separately proven /new binding exposes the stored thread"
     );
 }
@@ -125,9 +125,9 @@ fn stored_fork_metadata_cannot_prove_a_binding() {
 #[test]
 fn shared_actions_require_fresh_bound_thread_state() {
     let old = bound("first-thread", 4);
-    let stale_generation = CodexThreadSeatLookup::Bound(bound("first-thread", 5));
-    let new_thread = CodexThreadSeatLookup::Bound(bound("second-thread", 4));
-    let current = CodexThreadSeatLookup::Bound(old.clone());
+    let stale_generation = CodexThreadSeatLookup::Bound(Box::new(bound("first-thread", 5)));
+    let new_thread = CodexThreadSeatLookup::Bound(Box::new(bound("second-thread", 4)));
+    let current = CodexThreadSeatLookup::Bound(Box::new(old.clone()));
     let ready = observe(&old, CodexThreadSeatRead::Observe);
     assert_eq!(
         ready, current,
@@ -158,7 +158,7 @@ fn shared_actions_require_fresh_bound_thread_state() {
         },
         ..old
     };
-    let active_read = CodexThreadSeatLookup::Bound(active.clone());
+    let active_read = CodexThreadSeatLookup::Bound(Box::new(active.clone()));
     let interrupt = observe(&active, CodexThreadSeatRead::Interrupt);
     assert_eq!(
         interrupt, active_read,
@@ -191,7 +191,7 @@ fn worker_loss_holds_live_tui_until_reproved() {
     let observed = observe(&loss, CodexThreadSeatRead::Observe);
     assert_eq!(
         observed,
-        CodexThreadSeatLookup::Bound(loss),
+        CodexThreadSeatLookup::Bound(Box::new(loss)),
         "worker exit preserves the live TUI binding"
     );
     assert!(!permits_action(

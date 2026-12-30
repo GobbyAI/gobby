@@ -23,7 +23,7 @@ pub(crate) enum CodexThreadSeatRead {
 pub(crate) enum CodexThreadSeatLookup {
     ProvenUnbound,
     Unknown,
-    Bound(CodexThreadSeatSnapshot),
+    Bound(Box<CodexThreadSeatSnapshot>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub(crate) enum CodexThreadAction {
 enum BindingEvidence {
     ProvenUnbound,
     Unknown,
-    Bound(CodexThreadSeatSnapshot),
+    Bound(Box<CodexThreadSeatSnapshot>),
 }
 
 struct ProviderRead {
@@ -122,7 +122,7 @@ fn permits_action(
     let CodexThreadSeatLookup::Bound(current) = current else {
         return false;
     };
-    if captured != current || !matches!(current.worker, CodexWorkerEvidence::Live { .. }) {
+    if captured != current.as_ref() || !matches!(current.worker, CodexWorkerEvidence::Live { .. }) {
         return false;
     }
     match (action, &current.state) {
