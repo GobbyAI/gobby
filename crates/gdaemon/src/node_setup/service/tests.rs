@@ -150,6 +150,7 @@ async fn installs_the_systemd_user_unit_and_only_advises_about_linger() {
             systemctl: &systemctl,
             loginctl: &loginctl,
             user: "operator",
+            runtime_dir: None,
         },
         Duration::from_secs(3),
     )

@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+#[cfg(unix)]
+mod control;
+#[cfg(unix)]
+pub use control::{LingerStatus, ServiceInstallError};
+
 /// Service manager controlling a node's user service.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServiceBackend {
@@ -15,8 +20,12 @@ pub enum ServiceBackend {
 /// A rendered user service and its destination in the operator's home.
 #[derive(Debug)]
 pub struct NodeService {
-    pub unit_path: PathBuf,
-    pub contents: String,
+    unit_path: PathBuf,
+    contents: String,
+    #[cfg(unix)]
+    backend: ServiceBackend,
+    #[cfg(unix)]
+    log_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -28,6 +37,14 @@ pub enum ServiceDefinitionError {
 }
 
 impl NodeService {
+    pub fn unit_path(&self) -> &Path {
+        &self.unit_path
+    }
+
+    pub fn contents(&self) -> &str {
+        &self.contents
+    }
+
     /// Render a service using the operator's install-time environment.
     pub fn render(
         backend: ServiceBackend,
@@ -64,6 +81,10 @@ impl NodeService {
         Ok(Self {
             unit_path: user_home.join(relative_unit),
             contents,
+            #[cfg(unix)]
+            backend,
+            #[cfg(unix)]
+            log_dir: (backend == ServiceBackend::Launchd).then(|| gobby_home.join("logs")),
         })
     }
 }
