@@ -282,6 +282,32 @@ fn no_worker_operator_memory_review_learning_requires_a_project() -> Result<()> 
     }
     let after = fixture.memories()?;
     assert_eq!((failures, after), (Vec::new(), before));
+
+    let cookie = Uuid::new_v4().to_string();
+    fixture.db.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3, now() + interval '1 hour')",
+        &[&Uuid::new_v4(), &id(USER), &token_hash(&cookie)],
+    )?;
+    let browser = format!("Cookie: gobby_session={cookie}\r\n");
+    let before = fixture.memories()?;
+    let mut failures = Vec::new();
+    for tool in [
+        "recall_review_context",
+        "retire_review_lesson",
+        "record_review_lesson",
+    ] {
+        let arguments = recorded_arguments(tool)?;
+        let (status, reply) = fixture.call(REVIEW, tool, &browser, &arguments)?;
+        if status != 200 || reply != refusal {
+            failures.push(format!("browser {tool}: HTTP {status} {reply}"));
+        }
+    }
+    assert_eq!(
+        (failures, fixture.memories()?),
+        (Vec::new(), before),
+        "unbound browser calls must be refused without changing any memory rows, including Personal"
+    );
     Ok(())
 }
 

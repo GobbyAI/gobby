@@ -331,6 +331,39 @@ async fn surface_memories_turn_floor_and_session_project() {
 }
 
 #[tokio::test]
+async fn surface_memories_confines_a_managed_agent_to_its_verified_session() {
+    let db = database(true).await;
+    seed(&db).await;
+    let family = started(&db, None).await;
+    let mut context = gobby_core::mcp::ToolContext {
+        session_id: Some(SESSION.into()),
+        project_id: Some(PROJECT.into()),
+        ..gobby_core::mcp::ToolContext::default()
+    };
+    assert_eq!(
+        surface(&family, &context, SIX_WORDS, "turn", SESSION).await,
+        Some(empty("turn")),
+        "unverified dispatch hints do not authorize surfacing"
+    );
+    context.caller = Some(gobby_core::mcp::ToolCaller::Agent {
+        session_id: SESSION.into(),
+        user_id: Some(USER.into()),
+        project_id: PROJECT.into(),
+        agent_run_id: Some(uuid::Uuid::new_v4().to_string()),
+    });
+    assert_eq!(
+        surface(&family, &context, SIX_WORDS, "turn", OTHER_SESSION).await,
+        Some(empty("turn"))
+    );
+    let own = surface(&family, &context, SIX_WORDS, "turn", SESSION).await;
+    assert_eq!(ids(own.as_ref()), vec![LIGHTHOUSE]);
+    assert_eq!(
+        own.as_ref().map(|reply| &reply["reshow_after_injections"]),
+        Some(&json!(5))
+    );
+}
+
+#[tokio::test]
 async fn surface_memories_falls_back_to_the_last_assistant_tail() {
     let db = database(true).await;
     seed(&db).await;
