@@ -475,9 +475,6 @@ mod node_command_parity;
 #[path = "node_detection_manifests.rs"]
 mod node_detection_manifests;
 
-#[path = "node_checkout_status.rs"]
-mod node_checkout_status;
-
 #[path = "node_hooks.rs"]
 mod node_hooks;
 
