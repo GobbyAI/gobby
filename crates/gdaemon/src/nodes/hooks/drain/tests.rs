@@ -286,3 +286,23 @@ fn dropping_the_drain_lock_frees_it_while_a_child_holds_a_copy() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn node_quarantine_policy_uses_machine_settings_and_historical_defaults() {
+    use std::collections::BTreeMap;
+
+    let defaults = QuarantinePolicy::from_settings(&BTreeMap::new());
+    assert_eq!(defaults.interval, Duration::from_secs(3600));
+    assert_eq!(defaults.retention, Duration::from_secs(86400));
+    assert_eq!(defaults.scan_limit, 100_000);
+
+    let settings = BTreeMap::from([
+        ("hooks.quarantine_interval_seconds".into(), "30".into()),
+        ("hooks.quarantine_retention_seconds".into(), "120".into()),
+        ("hooks.quarantine_scan_limit".into(), "45".into()),
+    ]);
+    let policy = QuarantinePolicy::from_settings(&settings);
+    assert_eq!(policy.interval, Duration::from_secs(30));
+    assert_eq!(policy.retention, Duration::from_secs(120));
+    assert_eq!(policy.scan_limit, 45);
+}

@@ -385,3 +385,51 @@ fn workflow_audit_retention_beyond_timestamp_range_deletes_nothing() -> Result<(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn quarantine_prune_stays_with_the_open_directory() -> Result<()> {
+    use gobby_ingress::inbox::retention::QuarantineDirectory;
+
+    let home = tempfile::tempdir()?;
+    let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
+    let path = home.path().join("quarantine");
+    let previous = home.path().join("previous");
+    let name = "n-1-old.json";
+    fs::create_dir(&path)?;
+    touch(&path.join(name), now - DAY - SECOND)?;
+    let opened = QuarantineDirectory::open(&path)?;
+    fs::rename(&path, &previous)?;
+    fs::create_dir(&path)?;
+    touch(&path.join(name), now - DAY - SECOND)?;
+
+    let result = opened.prune(now, DAY, 10, || false)?;
+
+    assert_eq!(result.deleted, 1);
+    assert!(!previous.join(name).try_exists()?);
+    assert!(path.join(name).try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantine_prune_ignores_oversize_sidecars_and_preserves_orphan_expiry() -> Result<()> {
+    use gobby_ingress::inbox::retention::QuarantineDirectory;
+
+    let dir = tempfile::tempdir()?;
+    let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
+    let payload = dir.path().join("n-1-fresh.json");
+    let meta = dir.path().join("n-1-fresh.json.meta.json");
+    let orphan = dir.path().join("n-2-orphan.json");
+    touch(&payload, now)?;
+    let old_metadata = r#"{"quarantined_at":"2026-01-30T23:59:59Z"}"#;
+    fs::write(&meta, format!("{old_metadata}{:65536}", ""))?;
+    touch(&orphan, now - DAY - SECOND)?;
+
+    let result = QuarantineDirectory::open(dir.path())?.prune(now, DAY, 10, || false)?;
+
+    assert_eq!(result.deleted, 1);
+    assert!(payload.try_exists()? && meta.try_exists()?);
+    assert!(!orphan.try_exists()?);
+    Ok(())
+}
