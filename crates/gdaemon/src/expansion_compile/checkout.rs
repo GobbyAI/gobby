@@ -98,10 +98,14 @@ impl CheckoutPin {
         let root = folder
             .verify_checkout_root(registered)
             .map_err(|_| anyhow::anyhow!("prepared checkout root is unavailable"))?;
-        Ok(Self {
+        Ok(Self::capture_path(id, &root))
+    }
+
+    pub(super) fn capture_path(id: CheckoutId, root: &Path) -> Self {
+        Self {
             id,
             root_digest: format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes())),
-        })
+        }
     }
 
     pub(super) fn verify(&self, folder: &PlanFolder, registered: &Path) -> Result<()> {

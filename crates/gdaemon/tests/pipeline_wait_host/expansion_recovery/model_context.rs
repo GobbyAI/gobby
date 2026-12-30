@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::os::unix::fs::symlink;
 use std::process::Command;
 use std::sync::Mutex;
@@ -11,6 +12,19 @@ use super::*;
 
 const OMITTED: &str = "tests/test_widget_hidden.py";
 const PRIVATE_CONTENT: &str = "omitted_fixture_payload";
+
+#[derive(Clone, Default)]
+struct TraceBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl Write for TraceBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("trace capture").write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 struct Provider(Mutex<Vec<Value>>);
@@ -109,6 +123,8 @@ fn model_expansion_collects_guarded_context_before_provider_access() -> Result<(
         "gobby-tasks.expansion.prompt_path": "fixture/expansion-user",
         "gobby-tasks.expansion.system_prompt_path": "fixture/expansion-system",
         "gobby-tasks.expansion.candidates": ["endpoint:context-fixture/fixture-model"],
+        "gobby-tasks.expansion.repository_context_file_max_bytes": 1024,
+        "gobby-tasks.expansion.repository_context_total_max_bytes": 8192,
         "verification_defaults.unit_tests": "touch default-verification-ran",
     });
     let document = serde_json::from_value(json!({
@@ -151,6 +167,14 @@ fn model_expansion_collects_guarded_context_before_provider_access() -> Result<(
         Arc::new(mailbox),
     );
     let reads = CompletionReads::native(pool);
+    let trace = TraceBuffer::default();
+    let writer = trace.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     let live = fixture.run(async {
         config
             .reload(|| async {
@@ -176,9 +200,14 @@ fn model_expansion_collects_guarded_context_before_provider_access() -> Result<(
     assert!(messages.contains("1 unreadable"));
     assert!(messages.contains("touch verification-ran"));
     assert!(!messages.contains("default-verification-ran"));
+    let captured = trace.0.lock().expect("trace capture");
+    let log = std::str::from_utf8(&captured)?;
+    assert!(log.contains("Guarded repository context collected"));
+    assert!(log.contains("omitted_files=1"));
     for forbidden in [OMITTED, PRIVATE_CONTENT] {
         assert!(!messages.contains(forbidden));
         assert!(!live.to_string().contains(forbidden));
+        assert!(!log.contains(forbidden));
     }
     assert!(!dir.path().join("verification-ran").exists());
     assert!(!dir.path().join("default-verification-ran").exists());

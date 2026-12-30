@@ -4,7 +4,6 @@ mod inputs;
 mod model;
 mod prompt;
 mod publication;
-#[cfg(test)]
 mod repository_context;
 
 use std::sync::Arc;
@@ -32,6 +31,7 @@ use self::publication::{
     PreparedCheckpoint, PreparedPlan, Recovery, WRITE_TIMEOUT, checkpoint, lock_registration,
     lock_run, read_run,
 };
+pub(crate) use self::repository_context::REPOSITORY_CHECKOUT_OPTION;
 
 pub type CompileError = anyhow::Error;
 
@@ -91,6 +91,13 @@ impl ExpansionCompiler {
         requested: &str,
     ) -> Result<AdmittedPlan, CompileError> {
         contract::preflight_plan(&self.pool, self.machine_id, project, session, requested).await
+    }
+
+    pub(crate) async fn preflight_repository(&self, project: Uuid, caller: Uuid) -> Option<Value> {
+        // A missing pin remains a durable model refusal after the run is admitted.
+        repository_context::preflight(&self.pool, self.machine_id, project, caller)
+            .await
+            .ok()
     }
 
     /// Compile a running expansion or resume its pending publication after the runtime admits
@@ -167,10 +174,25 @@ impl ExpansionCompiler {
         } else {
             ensure_running(&cancelled)?;
             fence.with_current_binding(&self.pool, || ())?;
+            let epoch = self.config.current();
+            model::check_enabled(&epoch)?;
+            let repository = repository_context::build_prompt_context(
+                &self.pool,
+                self.machine_id,
+                &run,
+                &parent,
+                &epoch,
+            )
+            .await?;
+            ensure_running(&cancelled)?;
+            fence.with_current_binding(&self.pool, || ())?;
             model::compile_model(
                 &self.pool,
                 &self.generation,
-                &self.config.current(),
+                model::ModelContext {
+                    epoch: &epoch,
+                    repository: &repository,
+                },
                 &run,
                 &parent,
                 &agents,

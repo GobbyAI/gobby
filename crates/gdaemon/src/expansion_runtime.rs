@@ -193,6 +193,11 @@ impl ExpansionRuntime {
             ),
             None => None,
         };
+        let repository = if admitted.is_none() {
+            self.compiler.preflight_repository(project, caller).await
+        } else {
+            None
+        };
 
         // Apply and prepared recovery can lock the run and parent. The stale sweep is
         // a separate transaction so admission never holds both locks.
@@ -217,7 +222,17 @@ impl ExpansionRuntime {
                 let reused = existing.is_some();
                 let run = match existing {
                     Some(run) => run,
-                    None => store::create(tx, project, caller, &request, admitted.as_ref()).await?,
+                    None => {
+                        store::create(
+                            tx,
+                            project,
+                            caller,
+                            &request,
+                            admitted.as_ref(),
+                            repository.as_ref(),
+                        )
+                        .await?
+                    }
                 };
                 let subscribers = if request.subscribe_caller && run.completion().is_none() {
                     store::subscribe(tx, &run, caller).await?
