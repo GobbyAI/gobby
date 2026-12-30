@@ -7,7 +7,7 @@ use std::time::Instant;
 use gobby_core::hook_ledger::EpochScope;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::engine::observers::task_bindings::complete_archived;
-use gobby_workflows::event::HookEvent;
+use gobby_workflows::event::{HookEvent, HookEventType};
 use serde_json::Map;
 use uuid::Uuid;
 
@@ -48,9 +48,31 @@ pub(super) fn log_unparsable(session: Option<Uuid>) {
 pub(super) async fn close(
     handles: &LaneHandles,
     (session, scope): (Uuid, HookMutationScope),
+    epoch: EpochScope,
     event: &HookEvent,
     deadline: Instant,
 ) -> anyhow::Result<()> {
+    let operation_scope = GitOperationScope {
+        session_id: session,
+        machine_id: scope.machine_id,
+    };
+    if let EpochScope::Remote(machine) = epoch {
+        anyhow::ensure!(machine == scope.machine_id, "archive admission mismatch");
+        if event.event_type == HookEventType::AfterTool {
+            // A node's archived result can end its stored call without touching local
+            // shell receipts, worktree attribution or verification credit.
+            settle_hub_archived_call(
+                &handles.pool,
+                operation_scope,
+                scope.project_id,
+                deadline,
+                event,
+                None,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
     let receipts = ShellReceiptOwner::new(
         Arc::clone(&handles.pool),
         LaneShellLedger,
@@ -97,13 +119,11 @@ pub(super) async fn close(
         .await?;
     settle_hub_archived_call(
         &handles.pool,
-        GitOperationScope {
-            session_id: session,
-            machine_id: scope.machine_id,
-        },
+        operation_scope,
+        scope.project_id,
         deadline,
         event,
-        &call_id,
+        Some(&call_id),
     )
     .await?;
     Ok(())

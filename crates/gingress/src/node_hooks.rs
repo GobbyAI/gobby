@@ -6,6 +6,7 @@
 //! key the front door verified, never a header or the body. Both identity refusals come
 //! before the body is read, and the body is validated before any read.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
@@ -14,6 +15,7 @@ use gobby_core::admission::{self, Admission, Caller};
 use gobby_core::family::FamilyContext;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -24,7 +26,20 @@ use crate::receipt_settlement::{acknowledge_node_receipt, release_node_receipt};
 pub const REPLAY_PATH: &str = "/api/nodes/hooks/replay";
 /// The receipts route's path.
 pub const RECEIPTS_PATH: &str = "/api/nodes/receipts";
-use crate::replay_decision::{ReplayRequest, decide_replay};
+use crate::replay_decision::{ArchiveTarget, ReplayRequest, decide_replay};
+
+/// Settles the call ended by an authenticated envelope the hub has archived.
+pub trait ArchiveCall: Send + Sync {
+    fn close<'a>(
+        &'a self,
+        envelope: &'a Value,
+        target: ArchiveTarget,
+    ) -> BoxFut<'a, anyhow::Result<()>>;
+}
+
+/// The native hook door's archive settlement capability.
+#[derive(Clone)]
+pub struct ArchiveCallPort(pub Arc<dyn ArchiveCall>);
 
 /// The largest request a node sends. Its drain (`nodes/hooks/drain.rs`) admits a spool file of
 /// at most 16 MiB, parses it, re-serializes it and wraps it with the request fields.
@@ -70,7 +85,8 @@ pub async fn serve(context: &FamilyContext, request: Request<Body>) -> Response<
     };
     let pool = context.serve_pool();
     let (status, value) = if parts.uri.path() == REPLAY_PATH {
-        replay(pool.as_deref(), hub, caller, body).await
+        let archive = context.extension::<ArchiveCallPort>();
+        replay_with_archive(pool.as_deref(), hub, caller, body, archive.as_deref()).await
     } else {
         receipts(pool.as_deref(), hub, caller, body).await
     };
@@ -85,6 +101,16 @@ pub async fn replay(
     hub_machine: Uuid,
     caller_machine: Option<Uuid>,
     body: Body,
+) -> (StatusCode, Value) {
+    replay_with_archive(pool, hub_machine, caller_machine, body, None).await
+}
+
+async fn replay_with_archive(
+    pool: Option<&Pool>,
+    hub_machine: Uuid,
+    caller_machine: Option<Uuid>,
+    body: Body,
+    archive: Option<&ArchiveCallPort>,
 ) -> (StatusCode, Value) {
     let Some(machine) = caller_machine else {
         return refusal(StatusCode::FORBIDDEN, "node_identity_required");
@@ -109,6 +135,18 @@ pub async fn replay(
         return storage_unavailable();
     };
     let decided = decide_replay(pool, hub_machine, machine, request).await;
+    if let Some(target) = decided.archive_target {
+        let closed = match (archive, body.get("envelope")) {
+            (Some(port), Some(envelope)) => port.0.close(envelope, target).await.is_ok(),
+            _ => false,
+        };
+        if !closed {
+            return (
+                StatusCode::OK,
+                json!({"disposition": "retain", "detail": "archive_settlement_unavailable"}),
+            );
+        }
+    }
     (
         StatusCode::OK,
         json!({"disposition": decided.disposition, "detail": decided.detail}),
