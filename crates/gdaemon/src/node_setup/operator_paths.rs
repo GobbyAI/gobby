@@ -31,6 +31,38 @@ pub fn resolve_home(home: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Resolve an explicit absolute home and privately create its missing suffix.
+/// Resolve aliases in the existing prefix before walking the suffix without links.
+pub fn resolve_or_create_home(home: &Path) -> io::Result<PathBuf> {
+    if !home.is_absolute()
+        || home.file_name().is_none()
+        || home
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(refused(home));
+    }
+
+    let mut existing = home;
+    let mut suffix = Vec::new();
+    let mut resolved = loop {
+        match fs::canonicalize(existing) {
+            Ok(resolved) => break resolved,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some((parent, name)) = existing.parent().zip(existing.file_name()) else {
+                    return Err(error);
+                };
+                suffix.push(name);
+                existing = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    resolved.extend(suffix.into_iter().rev());
+    OperatorDirectory::create(&resolved)?;
+    Ok(resolved)
+}
+
 /// An operator-owned directory held across a read or atomic publication.
 #[derive(Debug)]
 pub struct OperatorDirectory {
