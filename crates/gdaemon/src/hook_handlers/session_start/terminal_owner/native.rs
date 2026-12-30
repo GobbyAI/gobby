@@ -325,7 +325,10 @@ impl NativeTerminalStore {
                     false
                 };
                 let stored = stored.and_then(parse_context);
-                let verification = if bindable(&terminal, row) {
+                let bindable = bindable(&terminal, row);
+                // An orphaned pane's shell and CLI may still run. It takes no new binding, and
+                // only a disproved terminal releases the one it has.
+                let verification = if bindable || matches!(terminal.state, State::Orphaned) {
                     verify_terminal(proof, &terminal).await
                 } else if verify_live_cli(proof).await.is_some() {
                     Verification::Refused
@@ -337,6 +340,9 @@ impl NativeTerminalStore {
                     Verification::Refused => {
                         clear_evaluated_refusal(tx, row, &terminal, stored, proof, &self.status)
                             .await?;
+                        return Ok(TerminalBindOutcome::NoCandidate);
+                    }
+                    Verification::Verified if !bindable => {
                         return Ok(TerminalBindOutcome::NoCandidate);
                     }
                     Verification::Verified => {}

@@ -31,6 +31,29 @@ fn config_harness(backend: &'static str) -> GatewayHarness {
     GatewayHarness::start(config_options(backend))
 }
 
+#[test]
+fn operator_can_set_the_serve_pool_acquisition_timeout_through_gobby_config() {
+    const KEY: &str = "database_concurrency.serve_pool_acquire_timeout_ms";
+    let daemon = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            native_mount: true,
+            ..config_options("native")
+        },
+        &[MCP_TOOL],
+    );
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let (revision, _) = stored_config(&daemon);
+    let (status, body) = daemon.request(
+        "POST",
+        MCP_PATH,
+        operator,
+        json!({"expected_revision": revision, "values": {KEY: 250}}),
+    );
+    assert_eq!(status, 200);
+    assert!(body.get("error").is_none(), "configuration patch: {body}");
+    assert_eq!(stored_config(&daemon).1[KEY]["value"], "250");
+}
+
 fn config_options(backend: &'static str) -> HarnessOptions {
     HarnessOptions {
         configure: Some(Box::new(move |context| {

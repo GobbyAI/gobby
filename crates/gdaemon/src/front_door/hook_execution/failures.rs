@@ -4,19 +4,23 @@
 use std::error::Error;
 use std::time::Instant;
 
-use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::admission::AgentClaims;
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
-use gobby_ingress::adapters::shell_error;
+use gobby_ingress::adapters::{AdapterKind, acp, agy, droid, shell_error};
 use gobby_ingress::cwd_marker_checkout::CheckoutRegistrationError;
 use gobby_ingress::encodes_denial;
 use gobby_ingress::project::ProjectError;
+use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
-use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::normalize::ShellError;
+use serde_json::json;
 use uuid::Uuid;
 
+use super::binding_reads::bound_session;
 use super::steps::Translator;
 
 /// The door's answer for a project the hook could not resolve: a refused request for a
@@ -197,25 +201,115 @@ impl UnreadableInput {
         }
     }
 
+    fn class(self) -> &'static str {
+        match self {
+            Self::Parse => "parse",
+            Self::Read => "read",
+            Self::Other => "other",
+        }
+    }
+
+    /// A denied delivery can leave an audit only under a bound session and an admitted ID.
+    pub(super) async fn audit(
+        self,
+        pool: &Pool,
+        rows: &HookRows<'_>,
+        adapter: &Translator,
+        machine: Uuid,
+        agent: Option<&AgentClaims>,
+        deadline: Instant,
+    ) {
+        // With a zero response reserve, even a bounded audit could consume the denial's time.
+        let Some(cutoff) = FenceCapture::cutoff().filter(|cutoff| cutoff.into_std() < deadline)
+        else {
+            return;
+        };
+        let delivery = adapter.delivery();
+        let Some(delivery_id) = delivery.input_data["source_event_id"].as_str() else {
+            return;
+        };
+        let input = &delivery.input_data;
+        let external = match adapter.kind {
+            AdapterKind::Agy => agy::session_external_id(input),
+            AdapterKind::Droid => input.as_object().and_then(droid::session_external_id),
+            AdapterKind::Grok => input.as_object().and_then(acp::session_external_id),
+            _ => input["session_id"].as_str().map(str::to_owned),
+        };
+        let (Some(external), Some(source)) = (
+            external.filter(|id| !id.is_empty()),
+            SessionSource::from_wire(&adapter.envelope.source),
+        ) else {
+            return;
+        };
+        let row = match bound_session(
+            rows,
+            adapter.platform_session_id.as_deref(),
+            machine,
+            &external,
+            source,
+        )
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(_) => {
+                tracing::warn!(target: "gobby.hooks", "could not bind unreadable input audit");
+                return;
+            }
+        };
+        if agent.is_some_and(|agent| {
+            agent.session_id.parse::<Uuid>().ok() != Some(row.id)
+                || agent.machine_id.parse::<Uuid>().ok() != Some(row.machine_id)
+                || agent.project_id.parse::<Uuid>().ok() != Some(row.project_id)
+        }) {
+            return;
+        }
+
+        let context = json!({"delivery_id": delivery_id});
+        let tool = if self == Self::Other { "tool" } else { "shell" };
+        let write = pool
+            .transaction_until(cutoff, None, async |tx| -> Result<(), TransactionError> {
+                // Serialize audit check and insert for this session, and recheck its binding.
+                if tx.query_opt(
+                    "SELECT 1 FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+                     AND source = $4 AND external_id = $5 FOR UPDATE",
+                    &[&row.id, &row.machine_id, &row.project_id, &row.source, &row.external_id],
+                ).await?.is_none() {
+                    return Ok(());
+                }
+                tx.execute(
+                    "INSERT INTO workflow_audit_log (session_id, step, event_type, tool_name, result, reason, context)
+                     SELECT $1, '-', 'unreadable_tool_input', $2, 'block', $3, $4
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM workflow_audit_log WHERE session_id = $1
+                         AND event_type = 'unreadable_tool_input' AND context = $4
+                     )",
+                    &[&row.id, &tool, &self.class(), &context],
+                ).await?;
+                Ok(())
+            });
+        // Keep the response reserve even if the database stalls during transaction settlement.
+        if !matches!(FenceCapture::cut(write).await, Ok(Ok(()))) {
+            tracing::warn!(target: "gobby.hooks", "could not persist unreadable input audit");
+        }
+    }
+
     /// Denies the call, because no rule can judge it. A failed hook would let the tool run.
     pub(super) fn denial(self) -> HookResponse {
-        let (class, reason) = match self {
-            Self::Parse => (
-                "parse",
+        let reason = match self {
+            Self::Parse => {
                 "Gobby cannot read this shell command, so the call was blocked. \
-                 Use a simpler form or split it into separate commands.",
-            ),
-            Self::Read => (
-                "read",
+                 Use a simpler form or split it into separate commands."
+            }
+            Self::Read => {
                 "Gobby could not read the checkout of this shell command, so the call \
-                 was blocked. Trying again may help.",
-            ),
-            Self::Other => (
-                "other",
-                "Gobby could not read this tool call, so it was blocked. Trying again may help.",
-            ),
+                 was blocked. Trying again may help."
+            }
+            Self::Other => {
+                "Gobby could not read this tool call, so it was blocked. Trying again may help."
+            }
         };
-        tracing::warn!(target: "gobby.hooks", class, "unreadable tool input denied");
+        tracing::warn!(target: "gobby.hooks", class = self.class(), "unreadable tool input denied");
         HookResponse {
             decision: HookDecision::Deny,
             reason: Some(reason.to_owned()),

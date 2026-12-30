@@ -23,7 +23,7 @@ fn golden(name: &str) -> CliGolden {
     CliGolden::load(&format!("cli_v3_worktrees_{name}")).expect("worktree corpus case")
 }
 
-fn context(home: &Path, daemon: &MockDaemon) -> OperatorContext {
+fn context(home: &Path, url: &str) -> OperatorContext {
     std::fs::write(home.join("bootstrap.yaml"), "api_key: fixture-token\n")
         .expect("fake bootstrap token");
     OperatorContext {
@@ -33,8 +33,16 @@ fn context(home: &Path, daemon: &MockDaemon) -> OperatorContext {
         search_path: None,
         cargo_target_dir: None,
         session: None,
-        daemon_url: Some(daemon.url().to_owned()),
+        daemon_url: Some(url.to_owned()),
     }
+}
+
+fn claim_daemon(home: &Path) -> gobby_core::pid_file::PidFileClaim {
+    use gobby_core::pid_file::{claim_pid_file, Role};
+
+    claim_pid_file(&home.join("gobby.pid"), Role::Daemon)
+        .expect("claim fixture daemon")
+        .expect("fixture daemon claim is free")
 }
 
 fn row(home: &Path) -> Value {
@@ -58,21 +66,116 @@ async fn run(context: &OperatorContext, args: &[&str]) -> OperatorOutput {
     operator_dispatch::run(&args, context).await
 }
 
+async fn assert_unverified_listener_refusal(context: &OperatorContext) {
+    for args in [
+        &["worktrees", "list"][..],
+        &["worktrees", "show", WORKTREE],
+        &["worktrees", "stale"],
+        &["worktrees", "stats"],
+    ] {
+        let output = run(context, args).await;
+        assert_eq!(output.exit, 1, "{} should refuse", args[1]);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            "Error: Cannot verify the local Gobby daemon listener\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn worktree_reads_refuse_without_a_checked_daemon() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    daemon.enqueue("GET", LIST, 200, json!({"worktrees": []}));
+    let context = context(home.path(), daemon.url());
+
+    assert_unverified_listener_refusal(&context).await;
+    assert_eq!(daemon.http_request_count(), 0);
+}
+
+#[tokio::test]
+async fn worktree_reads_keep_the_connection_error_when_no_listener_exists() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("allocate fixture port");
+    let address = listener.local_addr().expect("fixture address");
+    drop(listener);
+    let context = context(home.path(), &format!("http://{address}"));
+
+    let output = run(&context, &["worktrees", "list"]).await;
+    assert_eq!(output.exit, 3);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "daemon request failed\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worktree_reads_refuse_a_listener_owned_by_another_process() {
+    use gobby_core::pid_file::read_checked_daemon;
+    use gobby_core::process_identity::table::listening_on;
+    use std::time::Duration;
+
+    const FIXTURE_URL: &str = "GOBBY_TEST_WORKTREE_FOREIGN_LISTENER";
+    if let Ok(url) = std::env::var(FIXTURE_URL) {
+        let endpoint = reqwest::Url::parse(&url).expect("valid fixture URL");
+        assert_eq!(endpoint.scheme(), "http");
+        assert_eq!(endpoint.host_str(), Some("127.0.0.1"));
+        let home = std::env::current_dir().expect("temporary home");
+        let _claim = claim_daemon(&home);
+        let identity = read_checked_daemon(&home.join("gobby.pid"))
+            .expect("read fixture daemon claim")
+            .expect("fixture daemon identity is checked");
+        assert_eq!(identity.pid, std::process::id());
+        assert_unverified_listener_refusal(&context(&home, &url)).await;
+        return;
+    }
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let foreign = MockDaemon::start("fixture-token").await;
+    let port = reqwest::Url::parse(foreign.url())
+        .expect("valid fixture URL")
+        .port()
+        .expect("fixture URL has a port");
+    assert_eq!(listening_on(port), [std::process::id()]);
+    foreign.enqueue("GET", LIST, 200, json!({"worktrees": []}));
+    let mut command = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args([
+            "--exact",
+            "worktrees_verbs::worktree_reads_refuse_a_listener_owned_by_another_process",
+        ])
+        .env_clear()
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env(FIXTURE_URL, foreign.url())
+        .current_dir(home.path())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .expect("worktree refusal fixture timed out")
+        .expect("run worktree refusal fixture");
+    assert_eq!(foreign.http_request_count(), 0);
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed")
+    );
+}
+
 #[tokio::test]
 async fn help_and_usage_match_recorded_cli_without_requests() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), &daemon);
-    for name in [
-        "help",
-        "unknown_subcommand",
-        "list_unknown_option",
-        "stale_unknown_option",
-        "stats_unknown_option",
-    ] {
-        let case = golden(name);
-        let output = operator_dispatch::run(&case.invocation.argv, &context).await;
-        case.assert_output(output.exit, &output.stdout, &output.stderr);
+    for url in [daemon.url(), "invalid daemon address"] {
+        let context = context(home.path(), url);
+        for name in [
+            "help",
+            "unknown_subcommand",
+            "list_unknown_option",
+            "stale_unknown_option",
+            "stats_unknown_option",
+        ] {
+            let case = golden(name);
+            let output = operator_dispatch::run(&case.invocation.argv, &context).await;
+            case.assert_output(output.exit, &output.stdout, &output.stderr);
+        }
     }
     assert!(daemon.requests().is_empty());
 }
@@ -81,7 +184,8 @@ async fn help_and_usage_match_recorded_cli_without_requests() {
 async fn list_and_show_match_the_recorded_worktree_projection() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), &daemon);
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
     let path = serde_json::to_string(&home.path().join("synthetic-worktree"))
         .expect("encode worktree path");
     daemon.enqueue("GET", LIST, 200, json!({"worktrees": [row(home.path())]}));
@@ -123,7 +227,8 @@ async fn list_and_show_match_the_recorded_worktree_projection() {
 async fn exact_show_preserves_foreign_machine_diagnostic() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), &daemon);
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
     let error = format!(
         "Worktree {REMOTE} belongs to machine {REMOTE_MACHINE}, not current machine {MACHINE}"
     );
@@ -158,7 +263,8 @@ async fn exact_show_preserves_foreign_machine_diagnostic() {
 async fn list_and_prefix_use_the_first_fifty_but_exact_show_reaches_older_rows() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), &daemon);
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
     let older = row(home.path());
     let mut rows: Vec<_> = (1..=50)
         .map(|index| {
@@ -191,7 +297,8 @@ async fn list_and_prefix_use_the_first_fifty_but_exact_show_reaches_older_rows()
 async fn list_resolves_project_and_sends_status_filter() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), &daemon);
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
     daemon.enqueue(
         "GET",
         "/api/projects",
@@ -220,10 +327,47 @@ async fn list_resolves_project_and_sends_status_filter() {
 }
 
 #[tokio::test]
+async fn worktree_list_checks_again_after_project_resolution() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    let projects_reply = daemon.enqueue_held(
+        "GET",
+        "/api/projects",
+        200,
+        json!([{"id": PROJECT, "name": "fixture"}]),
+    );
+    daemon.enqueue("GET", LIST, 200, json!({"worktrees": []}));
+    let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            run(&context, &["worktrees", "list", "-p", "fixture"]),
+            async {
+                daemon
+                    .wait_for_request(|request| request.target == "/api/projects")
+                    .await;
+                drop(claim);
+                projects_reply.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("worktree list finished after the daemon claim was released");
+    assert_eq!(daemon.http_request_count(), 1);
+    assert_eq!(output.exit, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        "Error: Cannot verify the local Gobby daemon listener\n"
+    );
+}
+
+#[tokio::test]
 async fn show_distinguishes_a_short_ref_from_an_ambiguous_ref() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), &daemon);
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
     let first = row(home.path());
     let mut other = first.clone();
     other["id"] = json!(UNKNOWN);
@@ -253,7 +397,8 @@ async fn show_distinguishes_a_short_ref_from_an_ambiguous_ref() {
 async fn stale_and_stats_use_the_recorded_tool_contracts() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
-    let context = context(home.path(), &daemon);
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
     daemon.enqueue(
         "POST",
         STALE,

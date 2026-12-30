@@ -243,6 +243,32 @@ fn prove(
     Ok(VerifiedSocketPeer::new(pid, start, claimant))
 }
 
+/// Proves that `pid` alone holds the server's end of `connection`, before and after
+/// `holds_record` confirmed that it is still the recorded process. `connection` is this
+/// process's own, oriented from the client. The error is the class of the doubt.
+pub(crate) fn prove_server(
+    table: &dyn ProcessTable,
+    connection: AcceptedTuple,
+    pid: u32,
+    holds_record: impl Fn() -> bool,
+) -> Result<(), &'static str> {
+    // The table finds the holder of a tuple's `client` end, so the ends trade places.
+    let tuple = AcceptedTuple {
+        client: connection.server,
+        server: connection.client,
+    };
+    let mut repeats = Repeats::new();
+    let mut owned = || match sole_owner(table, tuple, &mut repeats)? {
+        owner if owner == pid => Ok(()),
+        _ => Err("owner_mismatch"),
+    };
+    owned()?;
+    if !holds_record() {
+        return Err("identity_changed");
+    }
+    owned()
+}
+
 /// The only pid holding the socket; a socket two processes share has no one owner.
 fn sole_owner(
     table: &dyn ProcessTable,

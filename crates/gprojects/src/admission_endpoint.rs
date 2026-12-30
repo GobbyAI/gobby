@@ -99,7 +99,10 @@ async fn checkout_binding(
     project: &str,
     machine: &str,
 ) -> Result<Option<gobby_core::admission::NodeCheckoutBinding>, Refusal> {
-    let Some(pool) = services.and_then(ProjectServices::serve_pool) else {
+    let Some(services) = services else {
+        return Ok(None);
+    };
+    let Some(pool) = services.serve_pool() else {
         return Ok(None);
     };
     let (project, machine) = (
@@ -113,9 +116,18 @@ async fn checkout_binding(
         .await
         .map_err(|_| unavailable())?
         .flatten();
+    let config = services.config_epoch();
+    let key = gobby_core::admission::CHECKOUT_MARKER_LIMIT_KEY;
+    let marker_max_bytes = config
+        .active_values
+        .get(key)
+        .filter(|value| Some(*value) != gobby_core::config::exact_key_default(key))
+        .map(|value| gobby_core::admission::checkout_marker_limit(value).ok_or_else(unavailable))
+        .transpose()?;
     Ok(
         root.map(|root_path| gobby_core::admission::NodeCheckoutBinding {
             root_path: root_path.into(),
+            marker_max_bytes,
         }),
     )
 }

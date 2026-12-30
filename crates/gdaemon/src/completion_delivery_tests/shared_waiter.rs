@@ -162,10 +162,8 @@ async fn one_shared_waiter_releases_a_waiter_of_each_kind() -> Result<()> {
         )
         .await?;
     drop(client);
-    let (released, cancelled) = tokio::join!(
-        wait(&waiter, expansion, 10),
-        expansions.cancel(FIRST, expansion),
-    );
+    let (released, cancelled) =
+        tokio::join!(wait(&waiter, expansion, 10), expansions.cancel(expansion),);
     cancelled?;
     assert_eq!(released.expect("expansion")["status"], "cancelled");
     Ok(())
