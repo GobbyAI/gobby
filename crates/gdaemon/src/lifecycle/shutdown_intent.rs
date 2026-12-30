@@ -486,6 +486,32 @@ pub fn publish_intent(
     Ok(Published::Renamed)
 }
 
+/// Removes the two marker files that this process published, each only while it still holds
+/// this process's record. Every step is one rename or link, so a record that another writer
+/// puts in place meanwhile is never overwritten. Best effort. Blocking.
+pub(crate) fn withdraw_own_intent(home: &Path) {
+    // Hooks and the supervisor act on the active marker, so it goes first.
+    for name in [ACTIVE_MARKER, SOURCE_MARKER] {
+        let path = home.join(name);
+        if !is_own_record(&path) {
+            continue;
+        }
+        // The file taken aside is the one that is judged; its name is free for other writers.
+        let aside = Staged(home.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple())));
+        if std::fs::rename(&path, &aside.0).is_ok() && !is_own_record(&aside.0) {
+            // Another writer's record came in between. A link never replaces a newer one.
+            let _ = std::fs::hard_link(&aside.0, &path);
+        }
+    }
+}
+
+fn is_own_record(path: &Path) -> bool {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|record| record["sender_pid"] == std::process::id())
+}
+
 /// Flushes the home after both renames with plain fsync, as Python's `_fsync_parent_directory`
 /// does (src/gobby/shutdown_intent.py:194-218). An errno it counts as unsupported, from the open
 /// or from the flush, skips the flush: both markers are already in place.

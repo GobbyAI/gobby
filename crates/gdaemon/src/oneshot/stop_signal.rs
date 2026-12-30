@@ -29,6 +29,9 @@ use crate::admin_lifecycle::handoff_guard::PgHandoffGuard;
 use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuard, HandoffGuardPort};
 use crate::ai_transport::http1;
 use crate::front_door::peer_identity::{ProcessTable, SystemTable, local_tuple, prove_server};
+use crate::lifecycle::shutdown_intent::{
+    MarkerIntent, MarkerSlot, Published, open_slot, publish_intent, withdraw_own_intent,
+};
 use crate::logging;
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
@@ -218,11 +221,26 @@ pub(crate) trait StopMarker {
 pub(crate) struct HomeMarker<'a>(pub &'a Path);
 
 impl StopMarker for HomeMarker<'_> {
-    fn publish(&self, _restart: bool) -> bool {
-        false
+    fn publish(&self, restart: bool) -> bool {
+        let (source, intent, details) = if restart {
+            let scope = ("restart_scope".into(), "supervisor".into());
+            let details = serde_json::Map::from_iter([scope]);
+            ("cli_restart", MarkerIntent::Restart, Some(details))
+        } else {
+            ("cli_stop", MarkerIntent::Stop, None)
+        };
+        // This process makes one stop, so its slot has no other writer.
+        let slot = MarkerSlot::new();
+        open_slot(&slot, 1);
+        matches!(
+            publish_intent(self.0, &slot, 1, source, intent, details),
+            Ok(Published::Renamed)
+        )
     }
 
-    fn withdraw(&self) {}
+    fn withdraw(&self) {
+        withdraw_own_intent(self.0);
+    }
 }
 
 /// The one line that the caller reads.
@@ -323,8 +341,13 @@ fn message(request: &Request<'_>) -> Result<HttpRequest<Full<Bytes>>, &'static s
     credential.set_sensitive(true);
     let identity = serde_json::to_string(request.identity).map_err(|_| "invalid_request")?;
     HttpRequest::post(format!(
-        "/api/admin/shutdown/checked?force={}&terminals=false",
-        request.force
+        "/api/admin/shutdown/checked?force={}&terminals=false{}",
+        request.force,
+        if request.restart {
+            "&restart_supervisor=true"
+        } else {
+            ""
+        }
     ))
     .header(HOST, request.address.to_string())
     .header(AUTHORIZATION, credential)
@@ -363,7 +386,12 @@ async fn signal(
     let identity = request.identity;
     let doubt = Cell::new("signal_failed");
     let verify = || proven().map_err(|reason| doubt.set(reason)).is_ok();
+    // The record must be there when the signal arrives. The signal proves the daemon again.
+    proven()?;
+    // Hooks lose their grace without a record, but the stop goes on.
+    ports.marker.publish(request.restart);
     if !ports.process.signal(identity.pid, false, &verify) {
+        ports.marker.withdraw();
         return Err(doubt.get());
     }
     if exits_within(ports, identity, ports.exit_limit).await {

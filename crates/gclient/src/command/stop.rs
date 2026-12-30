@@ -284,7 +284,7 @@ async fn request_stop(
                 );
             }
             (StatusCode::SERVICE_UNAVAILABLE, _) => {
-                if signal_stop(context, identity, options.force, output).await? {
+                if signal_stop(context, identity, options, output).await? {
                     return Ok(());
                 }
             }
@@ -315,7 +315,7 @@ async fn request_stop(
 async fn signal_stop(
     context: &OperatorContext,
     identity: &CheckedDaemonIdentity,
-    force: bool,
+    options: &Options,
     output: &mut OperatorOutput,
 ) -> Result<bool, String> {
     let gdaemon = context.gdaemon().map_err(|error| error.message)?;
@@ -325,8 +325,11 @@ async fn signal_stop(
         .ok_or("invalid Gobby home path")?;
     let identity = serde_json::to_string(identity).map_err(|error| error.to_string())?;
     let mut arguments = vec!["stop-signal", "--identity", &identity];
-    if force {
+    if options.force {
         arguments.push("--force");
+    }
+    if options.restart {
+        arguments.push("--restart");
     }
     let reply = gdaemon
         .read(arguments, &[("GOBBY_HOME", home)])
