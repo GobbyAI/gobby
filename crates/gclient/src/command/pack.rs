@@ -9,7 +9,8 @@ use gobby_core::{activation, local_token::AGENT_API_TOKEN_ENV};
 use gobby_core::{
     bootstrap::HubDatabaseBootstrap,
     child::{
-        self, Capture, Captured, ChildSpec, Cleanup, EnvPolicy, LeaderExit, RunOutcome, RunSpec,
+        self, Capture, Captured, ChildError, ChildSpec, Cleanup, EnvPolicy, LeaderExit, RunOutcome,
+        RunSpec,
     },
     pid_file::{probe_daemon_lock, CheckedDaemonIdentity, ProbeState},
 };
@@ -196,7 +197,7 @@ async fn unpack_with_lifecycle(
         Verb::Unpack,
         arguments,
         context,
-        async move |_, _, interrupt| {
+        async move |_, _, interrupt: &Interrupt| {
             if let Err(reason) = interrupt.arm() {
                 return error(&reason);
             }
@@ -216,9 +217,13 @@ async fn transact(
     start: impl AsyncFnOnce() -> OperatorOutput,
 ) -> OperatorOutput {
     let pid_file = context.gobby_home.join("gobby.pid");
-    let original = match probe_daemon_lock(&pid_file) {
+    let mut output = OperatorOutput::default();
+    let running = match probe_daemon_lock(&pid_file) {
         Ok(ProbeState::Daemon) => match stop::checked_identity(pid_file.clone()).await {
-            Ok(Some(original)) => Some(original),
+            Ok(Some(original)) => match prove_start(context, false, &mut output).await {
+                Ok(bootstrap) => Some((original, bootstrap)),
+                Err(reason) => return error(&reason),
+            },
             Ok(None) => {
                 return error("Cannot prove the daemon identity before archive maintenance.")
             }
@@ -228,15 +233,6 @@ async fn transact(
         Ok(_) | Err(_) => {
             return error("Cannot prove the daemon state before archive maintenance.")
         }
-    };
-    let mut output = OperatorOutput::default();
-    let bootstrap = if original.is_some() {
-        match prove_start(context, false, &mut output).await {
-            Ok(bootstrap) => Some(bootstrap),
-            Err(reason) => return error(&reason),
-        }
-    } else {
-        None
     };
     let mut arguments = arguments.to_vec();
     let mut preview = launch(verb, &arguments, context, true).await;
@@ -256,7 +252,7 @@ async fn transact(
         return preview;
     }
     let interrupt = Interrupt::default();
-    let daemon_was_stopped = if let (Some(original), Some(bootstrap)) = (original, bootstrap) {
+    let daemon_was_stopped = if let Some((original, bootstrap)) = running {
         let stopped = stop(&original, &bootstrap, &interrupt).await;
         let stop_failed = stopped.exit != 0;
         append(&mut output, stopped);
@@ -306,9 +302,9 @@ async fn stop_for_archive(
     let pid_file = context.gobby_home.join("gobby.pid");
     let prove_original = async || match serving_daemon(&pid_file, port).await? {
         Some(current) if current == *original => Ok(()),
-        _ => {
-            Err("Cannot prove the original daemon and its listener before archive shutdown".into())
-        }
+        _ => Err(String::from(
+            "Cannot prove the original daemon and its listener before archive shutdown",
+        )),
     };
     if let Err(reason) = prove_original().await {
         return error(&reason);
@@ -409,7 +405,12 @@ async fn launch_offline(
             RunOutcome::SpawnFailed(failure) => {
                 return (
                     error(&format!("Could not run gdaemon {}: {failure}", verb.name())),
-                    false,
+                    matches!(
+                        failure,
+                        ChildError::CleanupFailed
+                            | ChildError::ContainmentFailed
+                            | ChildError::IoFailed
+                    ),
                 );
             }
             RunOutcome::TimedOut { .. } | RunOutcome::StageUnmet { .. } => {

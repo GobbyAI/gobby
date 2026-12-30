@@ -490,7 +490,7 @@ exit 98
             verb,
             &arguments,
             &context,
-            async |_, _, interrupt| {
+            async |_, _, interrupt: &super::super::Interrupt| {
                 interrupt.arm().expect("fixture shutdown signal handlers");
                 drop(claim);
                 OperatorOutput::default()
