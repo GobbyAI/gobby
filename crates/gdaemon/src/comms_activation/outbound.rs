@@ -29,6 +29,14 @@ use uuid::Uuid;
 
 use super::telegram;
 
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+fn check_attachment_size(_: &ConfigEpoch, _: &str, _: u64) -> Result<(), Unsent> {
+    Ok(())
+}
+
 /// The answer to a text send whose pending row could not be stored. Nothing was sent.
 pub const NOT_RECORDED: &str = "The message could not be recorded, so it was not sent";
 
