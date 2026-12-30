@@ -1,0 +1,65 @@
+{
+  "schema_version": 3,
+  "name": "tasks_http_dependencies_foreign_browser_root",
+  "kind": "http",
+  "family": "tasks_http",
+  "backend": "up",
+  "credential": "browser:caller",
+  "tags": [
+    "head:5f4d18b8ab8e3ac274c0177fdb0b6c9695afc3e9",
+    "scope:source tasks_http_get_browser_cross_project; tests/contracts/fixtures/b0_read/confinement.json (tasks.http-dependencies.foreign-root)",
+    "scope:tests/contracts/test_b0_read_differential.py prior differential; attestation 86048dbe-4b5d-4c4f-9cc4-4299d64fa130; direct v3 replay due"
+  ],
+  "ledger_key": "HTTP GET /api/tasks/{task_id}/dependencies",
+  "request": {
+    "method": "GET",
+    "path": "/api/tasks/c0c0e512-4a1b-4c2d-8e3f-000000003201/dependencies",
+    "query": {},
+    "headers": {
+      "X-Gobby-Project-Id": "27a9ecc6-0790-5318-bd3f-c0f528490f25"
+    },
+    "body": null
+  },
+  "seed": [
+    {
+      "project": {}
+    },
+    {
+      "project": {
+        "as": "peer"
+      }
+    },
+    {
+      "principal": {
+        "kind": "session",
+        "label": "caller"
+      }
+    },
+    {
+      "sql": "tasks_http_get_browser_cross_project.sql"
+    }
+  ],
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "id": "c0c0e512-4a1b-4c2d-8e3f-000000003201",
+      "ref": "#1",
+      "title": "Synthetic peer browser read task",
+      "task_type": "task"
+    }
+  },
+  "mask": [],
+  "waiver": "tasks.http-dependencies.foreign-root",
+  "native_response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "Not Found"
+    }
+  }
+}

@@ -762,7 +762,7 @@ impl GatewayHarness {
 
     /// Seeds one active session in `project_id` on the seed's machine and answers its
     /// session-bound credential.
-    fn session_credential(&self, project_id: &str) -> SessionCredential {
+    pub(crate) fn session_credential(&self, project_id: &str) -> SessionCredential {
         let session_id = self.active_session(project_id);
         SessionCredential {
             token: mint_session_token(

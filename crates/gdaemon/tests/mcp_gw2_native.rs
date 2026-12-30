@@ -37,6 +37,8 @@ const OTHER_TASK: &str = "7e000000-0000-4000-8000-000000000b02";
 const TASK_REF: &str = "#1";
 const NATIVE_HITS: &str = "fixture_native_gateway_hits";
 const NATIVE_PROJECT: &str = "fixture_native_gateway_project";
+const MEMORY: &str = "gobby-memory";
+const RELATED: &str = "get_related_memories";
 
 #[test]
 fn serve_owns_the_external_mcp_dispatch_only_on_explicit_admission() {
@@ -245,6 +247,8 @@ fn wait_for_connected(harness: &GatewayHarness, prefix: &str, connected: bool) {
 
 #[path = "mcp_gw2_native_deadline.rs"]
 mod native_deadline;
+#[path = "mcp_gw2_native_successor.rs"]
+mod native_successor;
 #[path = "mcp_gw2_native_task_reads.rs"]
 mod native_task_reads;
 
@@ -413,9 +417,9 @@ fn assert_did(
     );
 }
 
-/// An admitted Native call is decided as a blocked one is, and sends Python nothing after it.
-fn admitted() -> Counts {
-    Counts::blocked(true)
+/// One before-tool pass for a Native REST agent call whose caller is resolved in Rust.
+fn native_rest_policy_pass() -> Counts {
+    NOTHING.with_policy_passes(1)
 }
 
 /// The body that calls `server`'s `tool` for `task` through the call route.
@@ -500,7 +504,7 @@ fn a_full_task_read_offloads_the_complete_native_reply() {
     assert_did(
         &harness,
         &start,
-        &admitted(),
+        &native_rest_policy_pass(),
         &[run(GET_TASK, &agent.session_id)],
         "the full task read",
     );
@@ -707,7 +711,7 @@ fn an_agents_cancel_before_its_native_call_answers_cancelled_and_dispatches_noth
     assert_did(
         &harness,
         &start,
-        &admitted(),
+        &native_rest_policy_pass(),
         &[run(GET_TASK, &agent.session_id)],
         "a fresh id",
     );
@@ -729,7 +733,7 @@ fn an_agents_cancel_of_its_running_native_call_answers_false_and_the_call_comple
     assert_did(
         &harness,
         &start,
-        &admitted(),
+        &native_rest_policy_pass(),
         &[run(GET_FILES, &agent.session_id)],
         "the running call",
     );
@@ -756,7 +760,13 @@ fn another_agents_cancel_never_reaches_the_callers_own_native_ids() {
         (OPS, GET_FILES),
     ));
     let runs = [run(GET_FILES, &agent.session_id)];
-    assert_did(&harness, &start, &admitted(), &runs, "before the call");
+    assert_did(
+        &harness,
+        &start,
+        &native_rest_policy_pass(),
+        &runs,
+        "before the call",
+    );
 
     // While the call runs, with an id no one has cancelled.
     let start = before(&harness);
@@ -765,7 +775,13 @@ fn another_agents_cancel_never_reaches_the_callers_own_native_ids() {
     });
     assert_eq!(cancelled, (200, json!({"cancelled": true})));
     assert_files(&called);
-    assert_did(&harness, &start, &admitted(), &runs, "during the call");
+    assert_did(
+        &harness,
+        &start,
+        &native_rest_policy_pass(),
+        &runs,
+        "during the call",
+    );
     harness.teardown();
 }
 
@@ -785,7 +801,7 @@ fn a_cleared_panes_native_call_runs_as_its_runs_successor_session() {
     assert_did(
         &harness,
         &start,
-        &admitted(),
+        &native_rest_policy_pass(),
         &[run(GET_TASK, &successor)],
         "the call after the clear",
     );
@@ -801,12 +817,6 @@ fn a_cleared_panes_native_call_runs_as_its_runs_successor_session() {
         "no other session has a row"
     );
     harness.teardown();
-}
-
-/// The answer a caller authority the gateway refuses gets, as Python's refusal reaches the
-/// caller (mcp_policy.py:56, :204, :213): its reason code stays inside the policy op.
-fn authority_refused() -> Value {
-    json!({"success": false, "error": "policy evaluation refused"})
 }
 
 /// How many results the Native handler stored; a [`GET_TASK`] that ran leaves one.
@@ -926,8 +936,7 @@ fn a_cleared_panes_native_call_without_a_live_mutual_link_runs_no_tool() {
     }
 }
 
-/// The refusal is made before the handler, so it never says the call ran, and it carries no
-/// session, project or token.
+/// A foreign-machine successor fails caller identity validation before policy or dispatch.
 #[test]
 fn a_refused_successor_gets_the_fixed_pre_dispatch_refusal() {
     let harness = native_harness();
@@ -935,8 +944,14 @@ fn a_refused_successor_gets_the_fixed_pre_dispatch_refusal() {
     let agent = harness.agent_session(SEED_PROJECT_ID);
     clear_onto_another_machine(&harness, &agent);
 
+    let start = before(&harness);
     let called = call(&harness, &agent, "fixed-refusal", (TASKS, GET_TASK));
-    assert_eq!(called, (200, authority_refused()));
+    assert_eq!(
+        called,
+        (403, json!({"detail": "Invalid agent run identity"}))
+    );
+    assert_did(&harness, &start, &NOTHING, &[], "foreign successor");
+    assert_eq!(stored_results(&harness), 0, "no stored result");
     harness.teardown();
 }
 
@@ -957,7 +972,7 @@ fn a_foreign_project_in_a_native_call_leaves_the_handler_in_the_agents_project()
     assert_did(
         &harness,
         &start,
-        &admitted(),
+        &native_rest_policy_pass(),
         &[run(GET_TASK, &agent.session_id)],
         "the call naming another project",
     );
@@ -992,6 +1007,96 @@ fn a_foreign_project_in_a_native_call_leaves_the_handler_in_the_agents_project()
     harness.teardown();
 }
 
+fn related_memory_harness() -> GatewayHarness {
+    GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                seed_project(context, OTHER_PROJECT, "fixture-other")
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &[&format!("{MEMORY}:{RELATED}")],
+    )
+}
+
+fn assert_related_memory_dispatch_project(
+    harness: &GatewayHarness,
+    session: &str,
+    headers: &[(&'static str, String)],
+) {
+    let (status, seeded) = harness.get(&format!("/api/sessions/{session}"));
+    assert_eq!(status, 200, "seeded caller: {seeded}");
+    let verified_project = seeded["session"]["project_id"]
+        .as_str()
+        .expect("the seeded caller's project");
+    assert_eq!(verified_project, SEED_PROJECT_ID);
+
+    // The dispatch metric observes the context before the memory handler's own project check.
+    let missing = uuid::Uuid::new_v4().to_string();
+    let (status, answer) = post(
+        harness,
+        CALL_PATH,
+        headers,
+        &json!({
+            "server_name": MEMORY,
+            "tool_name": RELATED,
+            "project_id": OTHER_PROJECT,
+            "arguments": {"memory_id": missing},
+        }),
+    );
+    let observed: Vec<(Option<String>, Option<String>)> = harness
+        .query(
+            "SELECT project_id::text, session_id::text FROM metrics_events
+             WHERE event_type = 'tool_call' AND server_name = $1 AND name = $2 ORDER BY id",
+            &[&MEMORY, &RELATED],
+        )
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        observed,
+        [(Some(verified_project.to_owned()), Some(session.to_owned()))],
+        "native handler context, HTTP {status}: {answer}"
+    );
+    assert!(
+        !harness
+            .backend_log()
+            .iter()
+            .any(|record| { record["event"] == "internal_call" && record["tool_name"] == RELATED }),
+        "the native witness must dispatch in Rust"
+    );
+    assert_eq!(status, 200, "related memory lookup: {answer}");
+    assert!(
+        answer
+            .to_string()
+            .contains(&format!("Memory {missing} not found")),
+        "the scoped read reached the nonexistent reference: {answer}"
+    );
+}
+
+#[test]
+fn related_memory_dispatch_keeps_a_session_bearers_project() {
+    let harness = related_memory_harness();
+    let caller = harness.session_credential(SEED_PROJECT_ID);
+    let headers = [
+        ("authorization", format!("Bearer {}", caller.token)),
+        ("x-gobby-caller-project-id", caller.project_id.clone()),
+        ("x-gobby-session-id", caller.session_id.clone()),
+    ];
+    assert_related_memory_dispatch_project(&harness, &caller.session_id, &headers);
+    harness.teardown();
+}
+
+#[test]
+fn related_memory_dispatch_keeps_an_agent_bearers_project() {
+    let harness = related_memory_harness();
+    let caller = harness.agent_session(SEED_PROJECT_ID);
+    assert_related_memory_dispatch_project(&harness, &caller.session_id, &caller.headers());
+    harness.teardown();
+}
+
 /// A break-glass caller has no credential the gateway could act under, so Python runs even a
 /// tool compiled Native. Such a call may carry no project, and then neither side writes a
 /// metrics event, so the evidence is the one run by Python behind the one answer.
@@ -1020,7 +1125,7 @@ fn a_break_glass_call_of_a_native_tool_is_run_by_python_once() {
     assert_did(
         &harness,
         &start,
-        &admitted(),
+        &native_rest_policy_pass(),
         &[run(GET_FILES, &agent.session_id)],
         "an agent's call of the same tool",
     );
@@ -1150,7 +1255,7 @@ fn an_agents_cli_internal_native_call_exempts_only_the_guarded_schema_gate() {
         assert_did(
             &harness,
             &start,
-            &admitted(),
+            &native_rest_policy_pass(),
             &[run(GET_FILES, &agent.session_id)],
             &format!("from the CLI: {path}"),
         );
@@ -1181,7 +1286,7 @@ fn an_agents_cli_internal_native_call_exempts_only_the_guarded_schema_gate() {
             assert_did(
                 &harness,
                 &start,
-                &Counts::blocked(true),
+                &native_rest_policy_pass(),
                 &[],
                 &format!("{case}: {path}"),
             );
@@ -1330,7 +1435,8 @@ fn a_proxy_hooks_pass_held_past_the_deadline_records_one_failure_without_native_
         waited >= PREFLIGHT_TIMEOUT,
         "the call answered after {waited:?}, before the deadline"
     );
-    let held = Counts::blocked(true);
+    // The native REST caller is resolved in the hub. Only its before-tool op visits Python.
+    let held = NOTHING.with_policy_passes(1);
     assert_did(&harness, &start, &held, &[], "at the deadline");
     assert!(
         events(&harness, &start.policy, "op_reply").is_empty(),
@@ -1447,7 +1553,7 @@ fn the_recorded_calls_of_a_native_tool_replay_with_one_native_dispatch_each() {
             (case["response"]["status"].clone(), &expected),
             "{path}"
         );
-        assert_did(&harness, &start, &admitted(), &runs, path);
+        assert_did(&harness, &start, &native_rest_policy_pass(), &runs, path);
     }
 
     let case = recording(RECORDED_MCP);

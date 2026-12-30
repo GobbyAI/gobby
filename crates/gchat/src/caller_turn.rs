@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsHandlerError, WsSender};
 
 use crate::ws_config::{ChatMode, ConfigTarget};
 use crate::ws_heartbeat::{ChatRuntime, caller_permits};
+use crate::ws_retirement::INTAKE_CLOSED;
 use crate::ws_turn::{
     PROVIDERS, TurnDelivery, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error,
 };
@@ -54,6 +56,9 @@ impl ChatRuntime {
                 .await
                 .map(|()| CallerTurnEnd::Finished)
         };
+        if self.intake_is_closed() {
+            return refuse(INTAKE_CLOSED).await;
+        }
         let Some(host) = self.turn_host.clone() else {
             return refuse(UNAVAILABLE).await;
         };
@@ -218,6 +223,7 @@ impl ChatRuntime {
         pending.reset_plan_target = None;
         pending.agent_name = Some(agent_name.into());
         pending.project_id = Some(project_id.into());
+        pending.updated_at = Some(Utc::now());
         Ok(())
     }
 
@@ -268,7 +274,7 @@ impl ChatRuntime {
         )
     }
 
-    async fn end_live_session(
+    pub(crate) async fn end_live_session(
         &self,
         host: &dyn TurnHost,
         conversation_id: &str,
@@ -278,9 +284,25 @@ impl ChatRuntime {
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
         self.interrupt(target).await?;
-        host.end(target, TurnEnd::Reset).await?;
+        self.finish_live_session(host, conversation_id, target, None)
+            .await
+    }
+
+    pub(crate) async fn finish_live_session(
+        &self,
+        host: &dyn TurnHost,
+        conversation_id: &str,
+        target: &TurnIdentity,
+        serving_deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool, String> {
+        if let Some(deadline) = serving_deadline {
+            host.end_serving(target, deadline).await?;
+        } else {
+            host.end(target, TurnEnd::Reset).await?;
+        }
         let mut state = self.state();
         state.conversations.remove(conversation_id);
+        state.retirement_events.remove(conversation_id);
         let unsaved_plan = state.unsettled_modes.remove(conversation_id);
         if unsaved_plan {
             let pending = state
@@ -289,6 +311,7 @@ impl ChatRuntime {
                 .or_default();
             pending.mode = Some(ChatMode::Plan.as_str().into());
             pending.reset_plan_target = Some(target.clone());
+            pending.updated_at = Some(Utc::now());
         }
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);

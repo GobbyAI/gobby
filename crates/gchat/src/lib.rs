@@ -31,6 +31,7 @@ pub mod ws_heartbeat;
 mod ws_lifecycle;
 pub mod ws_observe;
 pub mod ws_reconnect;
+mod ws_retirement;
 pub mod ws_turn;
 
 pub use admission::NodeHistoryDelete;

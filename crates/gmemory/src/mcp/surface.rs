@@ -1,10 +1,10 @@
 //! Rule-driven memory surfacing: Python's `surface_memories` (memory_surface.py:107-176).
 //!
-//! Only a session bearer surfaces, for its own session: an explicit `session_id` must name the
-//! caller's session (`review_record::calling_session`), where Python searches as any session it
-//! resolves. Every refusal, unresolvable session and fault answers the empty index before any
-//! search runs or any surfaced statistic moves; a fault is logged by its class alone. Only a
-//! known trigger is ever logged or echoed: arguments outside the descriptor's types are refused.
+//! A session bearer surfaces for its own session. An API key surfaces for an explicitly named
+//! session, using that session's stored project. Every refusal, unresolvable session and fault
+//! answers the empty index before any search runs or any surfaced statistic moves. A fault is
+//! logged by its class alone. Only a known trigger is logged or echoed. Arguments outside the
+//! descriptor's types are refused.
 
 use std::{
     sync::LazyLock,
@@ -117,18 +117,28 @@ async fn surface(
     if !fall_back && py_strip(&query).is_empty() {
         return Ok(None);
     }
-    if !matches!(context.caller, Some(ToolCaller::Session { .. })) {
-        return Ok(None);
-    }
     let Ok(scope) = ToolScope::of(context) else {
         return Ok(None);
     };
 
     let resolving = Instant::now();
-    let session = match calling_session(store, &scope, Some(session)).await {
-        Ok(Some(session)) => session,
-        Ok(None) | Err(Failure::Message(_)) => return Ok(None),
-        Err(Failure::Store(fault)) => return Err(class(&fault)),
+    let session = match context.caller {
+        Some(ToolCaller::Session { .. }) => {
+            match calling_session(store, &scope, Some(session)).await {
+                Ok(session) => session,
+                Err(Failure::Message(_)) => None,
+                Err(Failure::Store(fault)) => return Err(class(&fault)),
+            }
+        }
+        Some(ToolCaller::ApiKey { .. }) => {
+            resolve_operator_session(store, session, context.project_id.as_deref())
+                .await
+                .map_err(|fault| class(&fault))?
+        }
+        _ => None,
+    };
+    let Some(session) = session else {
+        return Ok(None);
     };
     let row = session_row(store, session)
         .await
@@ -192,6 +202,19 @@ async fn surface(
         // The delivery formatter owns the re-show horizon but has no config access.
         "reshow_after_injections": store.settings().index_reshow_after_injections(),
     })))
+}
+
+async fn resolve_operator_session(
+    store: &MemoryStore,
+    reference: &str,
+    project: Option<&str>,
+) -> Result<Option<Uuid>, StoreError> {
+    let connection = store.pool().get().await?;
+    Ok(
+        gobby_core::session_ref::resolve(&connection, reference, project)
+            .await?
+            .and_then(|id| Uuid::parse_str(&id).ok()),
+    )
 }
 
 /// The session row's non-empty project and its last assistant message.

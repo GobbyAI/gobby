@@ -45,6 +45,7 @@ use crate::hooks_ingress::{
 };
 
 pub(crate) mod admission;
+mod unfinished;
 
 const DEFERRED: &str = "_help_deferred_activation";
 /// The prompt's own deadline: far enough that the blocking budget of 20 seconds, extended
@@ -833,22 +834,25 @@ fn receipt_names(receipts: &Receipts) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A live tool decision whose start runs out of budget is refused without a receipt.
-fn refused_by_its_start(door: &Door, delivery: &Delivery) -> Result<()> {
+/// A live tool decision whose start runs out of budget is refused without a receipt. Its budget
+/// starts here, so the caller's setup takes nothing from it.
+fn refused_by_its_start(door: &Door, delivery: Delivery) -> Result<Delivery> {
     let passes = Passes::new(marking, OnStart::Expires);
     let receipts = Receipts::new(prepared);
-    let outcome = door.deliver(&passes, &receipts, delivery)?;
+    let delivery = delivery.deadline(Instant::now() + EXTENSION);
+    let outcome = door.deliver(&passes, &receipts, &delivery)?;
     assert_eq!(
         passes.events(),
         [HookEventType::SessionStart],
-        "a real start ran and ended the delivery; no tool pass ran"
+        "a real start ran and ended the delivery; no tool pass ran: {:?}",
+        outcome.as_ref().map(|answer| answer.evaluated)
     );
     assert!(
         matches!(outcome, Err(AdapterExecutionError::Unavailable { .. })),
         "{outcome:?}"
     );
     assert_eq!(receipt_names(&receipts), []);
-    Ok(())
+    Ok(delivery)
 }
 
 /// The tool call's answer without its receipt.
@@ -924,14 +928,13 @@ fn posted(door: &Door, passes: &Arc<Passes>, delivery: Delivery) -> Result<(bool
 /// to the CLI that owns the session.
 ///
 /// Documented difference: Python answers an allow with a receipt (hook_manager.py:484-506). The
-/// next call does not repeat the start, as in Python: only the call that registers the session
-/// or a deferred prompt runs one.
+/// next calls run while the first call may still run its start, so they leave it alone.
 #[test]
 fn deferred_start_gives_no_verdict_and_keeps_the_receipt_session() -> Result<()> {
     const MAIL: &str = "synthetic mail after a refused start";
     let door = fresh_door()?;
     let owned = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
-    refused_by_its_start(&door, &owned)?;
+    let owned = refused_by_its_start(&door, owned)?;
     let session = registered(&door.hub)?;
 
     door.hub
@@ -950,10 +953,33 @@ fn deferred_start_gives_no_verdict_and_keeps_the_receipt_session() -> Result<()>
         &[&SESSION, &session, &MAIL],
     )?;
 
+    // The first call's budget ends only the blocking reserve ahead of its deadline, too little time
+    // for the calls below. An hour more keeps the start with the first call.
+    let left: f64 = admin
+        .query_one(
+            "SELECT extract(epoch FROM (variables ->> '_session_start_unfinished')::timestamptz
+                 - clock_timestamp())::float8
+             FROM session_variables WHERE session_id = $1::text::uuid",
+            &[&session],
+        )?
+        .get(0);
+    let read = Instant::now();
+    let later = (chrono::Utc::now() + Duration::from_secs(3600)).to_rfc3339();
+    admin.execute(
+        "UPDATE session_variables
+         SET variables = jsonb_set(variables, '{_session_start_unfinished}', to_jsonb($2::text))
+         WHERE session_id = $1::text::uuid",
+        &[&session, &later],
+    )?;
+
     // A caller that proves nothing is served, and the mail stays owed.
     let passes = Passes::new(marking, OnStart::Answers);
     let unproven = fresh_tool(&door.hub, Instant::now() + HOOK);
     let (evaluated, text) = posted(&door, &passes, unproven)?;
+    eprintln!(
+        "seconds left of the first call's own deadline: {left:.3} before the next call, {:.3} after",
+        left - read.elapsed().as_secs_f64()
+    );
     assert!(evaluated, "the unproven call got no verdict: {text}");
     assert!(
         !text.contains(MAIL),
@@ -1128,7 +1154,7 @@ fn a_claimed_tool_verdict_mints_its_credential() -> Result<()> {
 fn a_start_ended_tool_decision_settles_no_claim() -> Result<()> {
     let door = fresh_door()?;
     let delivery = claimed(&door.hub, fresh_tool(&door.hub, Instant::now() + EXTENSION))?;
-    refused_by_its_start(&door, &delivery)?;
+    refused_by_its_start(&door, delivery)?;
     registered(&door.hub)?;
     Ok(())
 }

@@ -40,6 +40,7 @@ pub mod start;
 pub mod status;
 pub mod stop;
 mod tokens;
+mod ui;
 mod variables;
 mod verbs;
 
@@ -142,7 +143,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--to-tab",
     "--beside",
 ];
-const SWITCH_FLAGS: &[&str] = &["--json", "--right", "--down", "--enter", "--help", "-h"];
+const SWITCH_FLAGS: &[&str] = &[
+    "--json", "--right", "--down", "--enter", "--help", "-h", "--direct",
+];
 
 fn parse(args: Vec<String>) -> Result<Parsed, CommandError> {
     let mut args = args.into_iter();
@@ -230,28 +233,32 @@ fn dispatch_inner(args: Vec<String>, env: CommandEnv) -> Result<i32, CommandErro
         return Ok(0);
     }
     let json = parsed.switch("--json");
-    let url = match parsed.take("--daemon-url") {
-        Some(url) => url,
-        None => gobby_core::daemon_url::daemon_url()
-            .map_err(|error| CommandError::connection(error.to_string()))?,
+    let output = if parsed.switch("--direct") {
+        if !matches!(parsed.verb.as_str(), "send-keys" | "capture-pane") {
+            return Err(CommandError::usage(
+                "--direct requires send-keys or capture-pane",
+            ));
+        }
+        if ["--daemon-url", "--token-file", "--workspace"]
+            .iter()
+            .any(|flag| parsed.values.contains_key(*flag))
+        {
+            return Err(CommandError::usage(
+                "--direct uses the local terminal host and a pane reference",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let action = verbs::Action::parse(parsed, &CommandEnv::default())?;
+            command_runtime()?.block_on(direct_pane::run(action))?
+        }
+        #[cfg(not(unix))]
+        return Err(CommandError::usage(
+            "--direct requires a local Unix terminal host",
+        ));
+    } else {
+        run_daemon_action(&env, parsed)?
     };
-    let token_file = parsed.take("--token-file").map(PathBuf::from);
-    let action = verbs::Action::parse(parsed, &env)?;
-    let token = match token_file {
-        Some(path) => std::fs::read_to_string(&path)
-            .map(|s| s.trim().to_owned())
-            .map_err(|e| CommandError::connection(format!("token file {}: {e}", path.display())))?,
-        None => gobby_core::local_token::read_api_key()
-            .map_err(|e| CommandError::connection(e.to_string()))?,
-    };
-    if token.is_empty() {
-        return Err(CommandError::connection("daemon credential is empty"));
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CommandError::connection(e.to_string()))?;
-    let output = runtime.block_on(action.run(&url, &token))?;
     if json {
         println!(
             "{}",
@@ -263,6 +270,41 @@ fn dispatch_inner(args: Vec<String>, env: CommandEnv) -> Result<i32, CommandErro
     }
     Ok(output.status)
 }
+
+fn run_daemon_action(
+    env: &CommandEnv,
+    mut parsed: Parsed,
+) -> Result<verbs::CommandOutput, CommandError> {
+    let url = match parsed.take("--daemon-url") {
+        Some(url) => url,
+        None => gobby_core::daemon_url::daemon_url()
+            .map_err(|error| CommandError::connection(error.to_string()))?,
+    };
+    let token_file = parsed.take("--token-file").map(PathBuf::from);
+    let action = verbs::Action::parse(parsed, env)?;
+    let token = match token_file {
+        Some(path) => std::fs::read_to_string(&path)
+            .map(|s| s.trim().to_owned())
+            .map_err(|e| CommandError::connection(format!("token file {}: {e}", path.display())))?,
+        None => gobby_core::local_token::read_api_key()
+            .map_err(|e| CommandError::connection(e.to_string()))?,
+    };
+    if token.is_empty() {
+        return Err(CommandError::connection("daemon credential is empty"));
+    }
+    command_runtime()?.block_on(action.run(&url, &token))
+}
+
+fn command_runtime() -> Result<tokio::runtime::Runtime, CommandError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CommandError::connection(e.to_string()))
+}
+
+#[cfg(unix)]
+#[path = "command/direct_pane.rs"]
+mod direct_pane;
 
 #[cfg(test)]
 #[path = "command/tests.rs"]

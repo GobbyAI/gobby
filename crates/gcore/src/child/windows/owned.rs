@@ -146,6 +146,28 @@ impl Watched {
         self.stop_inner(ladder, false).await
     }
 
+    pub(in crate::child) async fn finish_stop(
+        &mut self,
+        ladder: StopLadder,
+    ) -> Result<(), ChildError> {
+        if !matches!(self.stop, StopState::Unconfirmed(_))
+            && self.stop_checked(ladder).await.is_ok()
+        {
+            return Ok(());
+        }
+        // The stop exchange owns the pipe on its blocking thread. Await its final receipt.
+        if let StopState::Unconfirmed(Some(pending)) = &mut self.stop
+            && matches!(
+                pending.await,
+                Ok(Some(LaunchReply::Stopped { confirmed: true }))
+            )
+        {
+            self.stop = StopState::Confirmed;
+            return Ok(());
+        }
+        Err(ChildError::CleanupFailed)
+    }
+
     pub(in crate::child) async fn stop_checked(
         &mut self,
         ladder: StopLadder,

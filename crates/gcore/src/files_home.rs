@@ -539,7 +539,7 @@ impl FilesHome {
     ) -> Result<Published, FilesHomeError> {
         #[cfg(unix)]
         {
-            self.write_stream_impl(rel, src, limit, cancel, Some(before_publish))
+            self.write_stream_impl(rel, src, limit, cancel, Some(before_publish), None)
         }
         #[cfg(windows)]
         {

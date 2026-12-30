@@ -675,6 +675,19 @@ async fn node_registers_report_job() -> Result<()> {
     }
     drop((agents, first, second));
     let log = home.path().join("serve.log");
+    // Measured on macOS: a freshly built gdaemon takes about 4.5 s to launch the first time and
+    // 0.03 s after that, presumably because the system checks the new file. One launch before the
+    // clock starts keeps that out of the limit for serve.
+    let warmed = tokio::process::Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+        .arg("--version")
+        .env("GOBBY_HOME", home.path())
+        .output()
+        .await?;
+    assert!(
+        warmed.status.success(),
+        "gdaemon --version: {}",
+        warmed.status
+    );
     let started = std::time::Instant::now();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_gdaemon"))
         .arg("serve")

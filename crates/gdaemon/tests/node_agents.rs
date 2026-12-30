@@ -1988,6 +1988,7 @@ fn srt_policy_inputs(tree: &SrtTree, inputs: &Value) -> Result<PolicyInputs> {
                 .cloned()
                 .unwrap_or(json!([])),
         )?,
+        endpoint_host: None,
     })
 }
 

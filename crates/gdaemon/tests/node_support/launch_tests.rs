@@ -2,6 +2,8 @@
 #[cfg(unix)]
 use super::*;
 #[cfg(unix)]
+use gobby_daemon::chat_hosts::claude::NO_ENDPOINT_KEY;
+#[cfg(unix)]
 use gobby_daemon::node_commands::{CONTRACT_VERSION, DroidMode, PromptTransport, SpawnPayload};
 #[cfg(unix)]
 use gobby_daemon::nodes::agents::{
@@ -363,19 +365,28 @@ fn provider_env_layers() -> Result<()> {
         let name = entry["name"].as_str().context("case name")?;
         let case = CommandCase::new(name)?;
         let actual = case.environment()?;
-        let mut expected: BTreeMap<String, String> =
+        let mut env: BTreeMap<String, String> =
             serde_json::from_value(case.expected["env"].clone())?;
         // The frozen corpus predates the host-owned terminal values in the launch map.
-        expected.extend(
+        env.extend(
             ["TERM", "COLORTERM", "GTERM_ENV"]
                 .into_iter()
                 .zip(TERMINAL_ENVIRONMENT)
                 .map(|(key, value)| (key.to_owned(), value.to_owned())),
         );
-        assert_eq!(actual.env, expected, "{name}: environment");
+        let mut argv_prefix: Vec<String> =
+            serde_json::from_value(case.expected["argv_prefix"].clone())?;
+        if case.payload.api_base.is_some() {
+            // Python leaves the daemon's other credentials with a run on another server.
+            for key in other_credentials(&case.payload.provider) {
+                env.remove(*key);
+                let end = argv_prefix.len() - 1;
+                argv_prefix.splice(end..end, ["-u".to_owned(), (*key).to_owned()]);
+            }
+        }
+        assert_eq!(actual.env, env, "{name}: environment");
         assert_eq!(
-            actual.argv_prefix,
-            serde_json::from_value::<Vec<String>>(case.expected["argv_prefix"].clone())?,
+            actual.argv_prefix, argv_prefix,
             "{name}: denied ambient unsets"
         );
         assert!(!actual.env.contains_key("GOBBY_AGENT_API_TOKEN"), "{name}");
@@ -383,6 +394,64 @@ fn provider_env_layers() -> Result<()> {
             actual.env.get("GOBBY_SESSION_ID").map(String::as_str),
             Some("reserved-session")
         );
+    }
+    Ok(())
+}
+
+/// What a provider reads a key or a sign-in from besides the variable of its server's key.
+#[cfg(unix)]
+fn other_credentials(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        "codex" => &["CODEX_API_KEY"],
+        "grok" => &["GROK_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// The daemon's own key goes only to the provider's own server.
+#[cfg(unix)]
+#[test]
+fn a_run_on_another_server_gets_only_that_servers_key() -> Result<()> {
+    const OWN: &str = "synthetic-server-key";
+    const DAEMON: &str = "synthetic-daemon-key";
+    for (name, variable) in [
+        ("claude-fresh", "ANTHROPIC_AUTH_TOKEN"),
+        ("codex-fresh", "OPENAI_API_KEY"),
+        ("grok-agent", "XAI_API_KEY"),
+        ("droid-exec", "FACTORY_API_KEY"),
+    ] {
+        for (token, expected) in [
+            (Some(OWN), OWN),
+            (Some(""), NO_ENDPOINT_KEY),
+            (None, NO_ENDPOINT_KEY),
+        ] {
+            let mut case = CommandCase::new(name)?;
+            case.payload.api_token = token.map(str::to_owned);
+            let others = other_credentials(&case.payload.provider);
+            let names: Vec<&str> = others.iter().copied().chain([variable]).collect();
+            for key in &names {
+                case.sandbox.env.insert((*key).into(), DAEMON.into());
+                case.fixture["ambient"][*key] = json!(DAEMON);
+            }
+            let actual = case.environment()?;
+            let report = r#"for k in "$@"; do /usr/bin/printenv "$k" || echo absent; done"#;
+            // The host's child inherits the daemon's environment below the launch's own.
+            let output = std::process::Command::new(&actual.argv_prefix[0])
+                .args(&actual.argv_prefix[1..])
+                .args(["/bin/sh", "-c", report, "report"])
+                .args(&names)
+                .env_clear()
+                .envs(names.iter().map(|key| (*key, DAEMON)))
+                .envs(&actual.env)
+                .output()?;
+            assert!(output.status.success(), "{name}: the report failed");
+            assert_eq!(
+                String::from_utf8(output.stdout)?,
+                "absent\n".repeat(others.len()) + expected + "\n",
+                "{name}: {names:?}"
+            );
+        }
     }
     Ok(())
 }
@@ -1348,6 +1417,91 @@ async fn launch_spawns_and_commits() -> Result<()> {
     ] {
         assert!(!fs::read_to_string(path)?.contains(token));
     }
+    Ok(())
+}
+
+/// The run may reach its endpoint. The sandbox sends the endpoint's key only there and the
+/// daemon's own key only to the provider. Python sends each key to both.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_opens_and_masks_the_endpoint_it_runs_on() -> Result<()> {
+    const HOST: &str = "models.example.test";
+    let mut fixture = LaunchFixture::new().await?;
+    for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+        fixture
+            .context
+            .ambient
+            .insert(key.into(), "synthetic-provider-key".into());
+    }
+    let base = format!("https://{}:8443/v1", HOST.to_uppercase());
+    let key = "synthetic-endpoint-key";
+    // The daemon's own address does not replace the endpoint's.
+    let other = "https://ambient.example.test".to_owned();
+    fixture
+        .context
+        .ambient
+        .insert("ANTHROPIC_BASE_URL".into(), other);
+    fixture.payload.api_base = Some(base.clone());
+    fixture.payload.api_token = Some(key.into());
+    fixture.launch().await?;
+    let requests = fixture.host.requests();
+    let spawn = requests
+        .iter()
+        .find(|request| request["method"] == "spawn")
+        .context("a spawn request")?;
+    assert_eq!(spawn["env"]["ANTHROPIC_BASE_URL"], base);
+    assert!(
+        spawn["env"]["ANTHROPIC_AUTH_TOKEN"] == key,
+        "the provider gets another key"
+    );
+    let settings = fixture.tree.path("run_root").join("assets/settings.json");
+    let settings: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let domains = settings["network"]["allowedDomains"]
+        .as_array()
+        .context("allowed domains")?;
+    assert!(domains.contains(&json!(HOST)), "the endpoint is blocked");
+    assert_eq!(
+        settings["credentials"]["envVars"],
+        json!([
+            {
+                "name": "ANTHROPIC_API_KEY",
+                "mode": "mask",
+                "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
+            },
+            {
+                "name": "ANTHROPIC_AUTH_TOKEN",
+                "mode": "mask",
+                "injectHosts": [HOST],
+            },
+        ])
+    );
+    assert!(spawn["env"].get("ANTHROPIC_API_KEY").is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_without_an_endpoint_masks_its_keys_for_the_provider() -> Result<()> {
+    let mut fixture = LaunchFixture::new().await?;
+    // The fixture's payload names an endpoint.
+    fixture.payload.api_base = None;
+    fixture.payload.api_token = None;
+    fixture.context.ambient.remove("ANTHROPIC_API_KEY");
+    fixture.context.ambient.insert(
+        "ANTHROPIC_AUTH_TOKEN".into(),
+        "synthetic-provider-key".into(),
+    );
+    fixture.launch().await?;
+    let settings = fixture.tree.path("run_root").join("assets/settings.json");
+    let settings: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    assert_eq!(
+        settings["credentials"]["envVars"],
+        json!([{
+            "name": "ANTHROPIC_AUTH_TOKEN",
+            "mode": "mask",
+            "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
+        }])
+    );
     Ok(())
 }
 

@@ -45,17 +45,25 @@ pub(in crate::child) struct OneShot {
 pub(in crate::child) struct ExitWaiter(i32);
 
 impl ExitWaiter {
-    /// Whether the leader was observed to exit (false if it is no longer this process's child).
+    /// Whether the leader was observed to exit.
     pub(in crate::child) fn wait(self) -> bool {
-        loop {
-            match exit_observed(self.0, 0) {
-                Ok(true) => return true,
-                // Darwin reports a stop or a continue even under WEXITED alone, and WNOWAIT keeps
-                // reporting it, so poll until the leader really exits.
-                Ok(false) => std::thread::sleep(CLEANUP_POLL),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return false,
-            }
+        wait_child_exit_unreaped(self.0).unwrap_or(false)
+    }
+}
+
+/// Blocks until this process's child exits, leaving it waitable. Returns `Ok(false)` if `pid`
+/// no longer names a waitable child. The caller must keep the child unreaped while relying on
+/// the observed exit to reserve its PID.
+pub fn wait_child_exit_unreaped(pid: i32) -> io::Result<bool> {
+    loop {
+        match exit_observed(pid, 0) {
+            Ok(true) => return Ok(true),
+            // Darwin reports a stop or a continue even under WEXITED alone, and WNOWAIT keeps
+            // reporting it, so poll until the child really exits.
+            Ok(false) => std::thread::sleep(CLEANUP_POLL),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Ok(false),
+            Err(error) => return Err(error),
         }
     }
 }

@@ -393,7 +393,7 @@ impl ReplayNative<'_> {
             start: NativeSessionStart {
                 admission: &admission,
                 rows: &start_rows,
-                terminal: &terminal,
+                terminal: Some(&terminal),
                 response: &response,
                 verified_resume: resume.as_ref(),
             },

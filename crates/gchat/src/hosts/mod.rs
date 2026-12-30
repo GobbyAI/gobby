@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::approval_policy::global_approval_rules;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::turn_hooks::TurnPolicy;
@@ -100,6 +101,14 @@ pub trait ProviderHost: Send + Sync {
     fn stop<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
+
+    fn stop_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
+        self.stop(target)
+    }
 }
 
 pub struct ChatHosts {
@@ -162,6 +171,32 @@ impl Registry {
             .await
             .map_err(|_| UNAVAILABLE)?
             .map_err(|_| UNAVAILABLE)?;
+        Ok(())
+    }
+
+    async fn end_serving(&self, target: &TurnIdentity, deadline: Instant) -> Result<(), String> {
+        let live = self.sessions().get(target).cloned();
+        if let Some(live) = live {
+            live.revoke(true, None);
+            live.state().must_stop = true;
+        }
+        // A retained serving retirement stays queued behind any in-flight target operation.
+        let _gate = self.lock(target).await;
+        self.storage_generations().remove(target);
+        let session = self.sessions().get(target).cloned();
+        if let Some(session) = session {
+            session.revoke(true, None);
+            session.state().must_stop = true;
+            let now = Instant::now();
+            let settle = now + deadline.saturating_duration_since(now) / 3;
+            let _ = timeout_at(settle, async {
+                session.join_interrupt().await;
+                session.wait_for_writes().await;
+            })
+            .await;
+            session.provider.stop_serving(target, deadline).await?;
+            self.sessions().remove(target);
+        }
         Ok(())
     }
 
@@ -925,6 +960,14 @@ impl TurnHost for ChatHosts {
                 .await
                 .map_err(|_| UNAVAILABLE.to_owned())?
         })
+    }
+
+    fn end_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.registry.end_serving(target, deadline))
     }
 }
 

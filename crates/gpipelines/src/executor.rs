@@ -60,7 +60,9 @@ pub use host::{
     ApprovalGate, ApprovalRequired, BoxFuture, CompletionDelivery, ExecError, PipelineEvents,
     PipelineLoader, PipelineSessions, ProjectContext, RegisterSession, SessionRecord,
 };
-pub use mcp::{MemoryWrite, SdkReply, ToolCall, ToolCallFailure, ToolHost, ToolReply};
+pub use mcp::{
+    MemoryStepAudit, MemoryWrite, SdkReply, ToolCall, ToolCallFailure, ToolHost, ToolReply,
+};
 pub use prompt::{PROMPT_STEP_CALLER, PromptFailure, PromptRunner, run_prompt_step};
 pub use wait::{WaitFailure, WaitHost, WaitRequest};
 

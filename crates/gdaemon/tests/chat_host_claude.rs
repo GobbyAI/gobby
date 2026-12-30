@@ -189,18 +189,21 @@ impl Hub {
     }
 }
 
+/// A stored web chat. Its conversation is its session.
 async fn chat(pool: &Pool, machine: Uuid) -> Result<TurnIdentity> {
-    let [project, session, conversation] = std::array::from_fn(|_| Uuid::new_v4());
+    let [project, session] = std::array::from_fn(|_| Uuid::new_v4());
     pool.get()
         .await?
         .batch_execute(&format!(
             "INSERT INTO projects (id, name) VALUES ('{project}', 'chat-{project}'); \
-             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
-             VALUES ('{session}', '{session}', '{machine}', 'claude', '{project}', 'active');"
+             INSERT INTO sessions \
+             (id, external_id, machine_id, source, project_id, status, session_type) \
+             VALUES ('{session}', '{session}', '{machine}', 'claude', '{project}', 'active', \
+             'web_chat');"
         ))
         .await?;
     Ok(TurnIdentity {
-        conversation_id: conversation.to_string(),
+        conversation_id: session.to_string(),
         project_id: project.to_string(),
         session_id: session.to_string(),
     })

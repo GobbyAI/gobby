@@ -86,8 +86,8 @@ async fn the_terminal_lease_is_bound_at_start_and_settled_at_stop() -> Result<()
     for (route, backend, bound) in [
         (RouteBackend::Proxy, RouteBackend::Native, true),
         (RouteBackend::Proxy, RouteBackend::Proxy, false),
-        // Python no longer owns the host, so the write route owns its registry.
-        (RouteBackend::Native, RouteBackend::Native, false),
+        // The owner of the host always serves its viewers, because Python cannot reach it.
+        (RouteBackend::Native, RouteBackend::Native, true),
     ] {
         let families = terminal_process(backend)?;
         let handle = families
@@ -232,6 +232,35 @@ pub(crate) async fn lose_terminal_host(
     };
     settler.recover(&epochs, inventory, &[]).await?;
     settler.host_died().await
+}
+
+/// The settler of a daemon that launches on the native host itself, with the effects that the
+/// daemon uses.
+pub(crate) fn launching_settler(
+    pool: &Arc<gobby_core::postgres_pool::Pool>,
+    fence: gobby_core::write_fence::WriteFence,
+    spawn_in_doubt: Duration,
+    supervisor: Arc<gobby_terminals::host::HostSupervisor>,
+    options: HostOptions,
+    occupancy: Arc<gobby_agents::spawn_occupancy::SpawnOccupancy>,
+    launching: gobby_terminals::local_spawn::Launching,
+) -> Result<gobby_terminals::settler::Settler<impl gobby_terminals::settler::HostEffects>> {
+    let machine = Uuid::parse_str(&options.machine_id)?;
+    let effects = host_owner::OwnerEffects::fixture(
+        machine,
+        Arc::clone(pool),
+        supervisor,
+        Arc::new(|_| {}),
+        Arc::new(NoFrames),
+    )
+    .with_launches(options, occupancy, launching);
+    Ok(gobby_terminals::settler::Settler::new(
+        Arc::clone(pool),
+        machine,
+        fence,
+        spawn_in_doubt,
+        effects,
+    ))
 }
 
 /// Services that own only `terminals` and `retention`.

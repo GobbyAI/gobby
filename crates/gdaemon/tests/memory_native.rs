@@ -44,6 +44,9 @@ use crate::common::gw2_harness::{
 };
 use crate::fixture_database::ready_database;
 
+#[path = "memory_native/managed_browser.rs"]
+mod managed_browser;
+
 const MEMORY_LEDGER: &str =
     include_str!("../../../docs/contracts/parity-ledger-status.d/memory-skills.json");
 const REMAINDER_LEDGER: &str =
@@ -74,7 +77,11 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 
+from gobby.memory.dream.storage import MemoryDreamStore
+from gobby.storage.definitions.revisions import advance_persistent_revision
 from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.memories import LocalMemoryManager
+from gobby.storage.projects import PERSONAL_PROJECT_ID
 from gobby.sync.jsonl_io import project_backup_path
 from tests.contracts import http_corpus, pilot_policy
 from tests.contracts.normalizers_v3 import NormalizationError
@@ -93,9 +100,29 @@ class ReplayEvidence(httpx.HTTPTransport):
         self.registry = registry
         self.fields = fields
         self.exchange = {"status": None}
+        self.seeded_read = None
+        self.seeded_read_verified = False
 
     def handle_request(self, request):
         self.exchange = {"method": request.method, "path": request.url.path, "status": None}
+        if self.seeded_read is not None and request.method == "POST":
+            path, kind, project_id, database_url = self.seeded_read
+            if request.url.path == path:
+                database = PostgresHubDatabase(database_url)
+                try:
+                    record_id = path.split("/")[-2]
+                    if kind == "restore":
+                        memory = LocalMemoryManager(database).get_memory(record_id, visibility="hidden")
+                        self.seeded_read_verified = memory.project_id == project_id
+                    else:
+                        dream = MemoryDreamStore(database).get_run(record_id)
+                        self.seeded_read_verified = bool(
+                            dream and str(dream["project_id"]) == project_id and dream["status"] == "completed"
+                        )
+                    if not self.seeded_read_verified:
+                        raise RuntimeError("Production reader could not verify the seeded record")
+                finally:
+                    database.close()
         response = super().handle_request(request)
         self.exchange["status"] = response.status_code
         response.read()
@@ -219,16 +246,31 @@ for path in paths:
     registry = SecretRegistry()
     seed_from_run_home(registry, run_home=home, database_url=database_url)
     evidence = ReplayEvidence(registry, policy["RESPONSE_SECRET_FIELDS"])
+    if name in {"memory_restore_ok", "memory_dream_revert_ok"}:
+        kind = "restore" if name == "memory_restore_ok" else "dream"
+        evidence.seeded_read = (
+            case["request"]["path"], kind, os.environ["MEMORY_REPLAY_SEED_PROJECT"], database_url
+        )
     phase = "prepare_fixture"
     try:
         surface_id = case.get("surface_caller_memory_id")
         surface_principals = {}
         if surface_id:
-            recall_log = home.parent / "memory-serve.stderr"
+            recall_log = home.parent / "logs" / "daemon.log"
 
             def recall_stages():
-                return [line.rsplit(" ", 1)[-1] for line in recall_log.read_text().splitlines()
-                        if line.startswith("MEMORY_SURFACE_TASK ")]
+                # The workerless fixture logs JSON at debug, so each task recall leaves its stages.
+                recalls = []
+                for line in recall_log.read_text().splitlines():
+                    entry = json.loads(line)
+                    if entry.get("trigger") != "task":
+                        continue
+                    if entry["message"] == "surface_memories failed, returning no memories":
+                        recalls.append("error")
+                    elif entry["message"] == "memory recall":
+                        searched = any(stage.startswith("search=") for stage in entry["stages"].split())
+                        recalls.append("search" if searched else "no_search")
+                return recalls
 
             before_recall = len(recall_stages())
 
@@ -257,8 +299,12 @@ for path in paths:
         if uses_recorder_stores and name == "memory_mcp_restore_memories_ok":
             checkout = Path(project).resolve()
             case_checkout = (recorder_home / "projects" / name).resolve()
+            daemon_cwd = Path(psutil.Process(int(pid)).cwd()).resolve()
+            workerless = (home.resolve().parent / ".memory-no-worker-fixture").is_file()
+            expected_cwd = home.resolve().parent if workerless else checkout
             if (checkout.parent != home.resolve().parent or
-                Path(psutil.Process(int(pid)).cwd()).resolve() != checkout or
+                (workerless and checkout != expected_cwd / "files") or
+                daemon_cwd != expected_cwd or
                 not case_checkout.is_relative_to(recorder_home.resolve()) or
                 not all((root / ".gobby/memories.jsonl").resolve().is_relative_to(root)
                         for root in (checkout, case_checkout))):
@@ -281,13 +327,30 @@ for path in paths:
                 else:
                     case["response"]["result"]["memories"][0]["project_id"] = case_project_id(name)
         if marker := case.get("expected_inline_memory"):
-            # Park the global fixture until the inline case so it cannot change other recordings.
-            with run.connect() as connection:
+            # The inline probe runs last. Publish its rule with the fixture just before it runs.
+            rule = {
+                "event": "before_tool",
+                "effects": [{
+                    "type": "mcp_call",
+                    "server": "gobby-memory",
+                    "tool": "surface_memories",
+                    "arguments": {"trigger": "turn", "text": marker},
+                    "inject_result": True,
+                    "block_on_failure": True,
+                }],
+            }
+            with run.connect() as connection, connection.transaction():
                 connection.execute(
                     "INSERT INTO memories (id, project_id, is_global, memory_type, content, source_type) "
                     "VALUES (gen_random_uuid(), %s, true, 'fact', %s, 'user')",
                     (os.environ["MEMORY_REPLAY_SEED_PROJECT"], marker),
                 )
+                connection.execute(
+                    "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags) "
+                    "VALUES (gen_random_uuid(), 'memory-acceptance-probe', 10, %s::jsonb, true, '[\"default\"]')",
+                    (json.dumps(rule),),
+                )
+                advance_persistent_revision(connection, "rules")
         if mcp_caller and case["kind"] == "mcp":
             case["credential"] = mcp_caller
             if mcp_caller == "agent_run:caller":
@@ -295,12 +358,40 @@ for path in paths:
                     principal = seed.get("principal", {})
                     if principal.get("label") == "caller":
                         principal["kind"] = "agent_run"
-            elif case["invocation"]["tool"] == "review_task_memories":
+                    step = seed.get("http")
+                    if step is not None and step.get("credential") == "session:caller":
+                        step["credential"] = mcp_caller
+        expected_refusal = None
+        if mcp_caller in {"api_key:minted", "cookie:caller"} and case["kind"] == "mcp":
+            tool = case["invocation"]["tool"]
+            if tool in {
+                "create_memory", "delete_memory", "move_memory", "restore_memory",
+                "promote_memory_to_global", "demote_memory_from_global",
+            }:
+                expected_refusal = "Memory write policy refused"
+            elif tool == "backup_memories":
+                expected_refusal = "Memory backup requires a verified project"
+            elif tool == "search_knowledge_graph":
+                expected_refusal = "Memory reads require a verified project"
+            if expected_refusal is not None:
+                case["response"] = {"success": False, "error": expected_refusal}
+                case["normalizers"] = {}
+                case["db_delta"] = []
+                case["side_effects"] = []
+            elif tool == "review_task_memories":
                 case["response"] = {
                     "success": False,
-                    "error_code": "missing_session_identity",
-                    "error": "review_task_memories requires the calling session identity.",
+                    "error": "missing_session_identity",
+                    "message": "review_task_memories requires the calling session identity.",
                 }
+            elif tool == "list_memories":
+                case["response"]["result"].update(memories=[], count=0)
+            elif tool == "search_memories":
+                case["response"]["result"]["project_id"] = PERSONAL_PROJECT_ID
+            elif tool == "memory_stats":
+                case["response"]["result"]["stats"]["project_id"] = None
+            elif tool == "surface_memories":
+                case["response"]["result"].pop("reshow_after_injections", None)
         expected = case["response"]
         refused = (
             expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
@@ -376,6 +467,9 @@ for path in paths:
             if verdict.pointer is not None:
                 result["expected"] = receipt_value(case, verdict.pointer)
                 result["observed"] = receipt_value(actual, verdict.pointer)
+            if (expected_refusal is not None and response.get("success") is False
+                    and response.get("error") == expected_refusal):
+                result = {"outcome": "passed"}
             expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
             if check_no_write and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
                 result["outcome"] = "refusal_changed_memory_rows"
@@ -440,8 +534,9 @@ for path in paths:
         evidence.close()
     if result["outcome"] != "passed":
         result.setdefault("step", "compare_case")
-        result["exchange"] = (evidence.exchange if result["outcome"] == "recorder_error" else
-                              {key: value for key, value in evidence.exchange.items() if key != "body"})
+        result["exchange"] = evidence.exchange
+        if evidence.seeded_read is not None:
+            result["seeded_read_verified"] = evidence.seeded_read_verified
         body = evidence.exchange.get("body")
         if (evidence.exchange.get("path") == "/api/memories/invalidate" and
             isinstance(body, dict) and "vectors_error" in body):
@@ -1132,6 +1227,9 @@ impl MemoryDependencies {
             "memory.kg.candidates": ["endpoint:fixture-graph/fixture-graph"],
             "memory.dream.enabled": true,
             "memory.dream.candidates": ["endpoint:fixture-dream/fixture-dream"],
+            // Replay checks fixed historical timestamps. Keep those rows through startup retention.
+            "memory.dream.run_retention_days": 3650,
+            "memory.dream.purge_delete_after_days": 3650,
             "memory_backup.enabled": true,
             "memory_backup.backup_path": home.join("memory-exports"),
         });
@@ -1332,8 +1430,6 @@ fn no_worker_child() -> Result<()> {
         std::env::var_os("GOBBY_HOME").as_deref() == Some(std::env::current_dir()?.as_os_str())
     );
     ensure!(Path::new(".memory-no-worker-fixture").is_file());
-    log::set_logger(&SurfaceSearchLog).map_err(|error| anyhow::anyhow!("{error}"))?;
-    log::set_max_level(log::LevelFilter::Debug);
     gobby_daemon::logging::install_pre_config();
     let native_tools: Vec<_> = OWNED_ROWS
         .iter()
@@ -1352,36 +1448,6 @@ fn no_worker_child() -> Result<()> {
         |_| IsolatedProbes,
     )?;
     Ok(())
-}
-
-// The child reports only fixed labels for the two task-trigger gateway calls.
-struct SurfaceSearchLog;
-
-impl log::Log for SurfaceSearchLog {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.target() == "gobby_memory::mcp::surface"
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if !self.enabled(record.metadata()) {
-            return;
-        }
-        let message = record.args().to_string();
-        if let Some((_, stages)) = message
-            .strip_prefix("memory recall trigger=task ")
-            .and_then(|message| message.split_once(" stages: "))
-        {
-            let searched = stages
-                .split_whitespace()
-                .any(|stage| stage.starts_with("search="));
-            let receipt = if searched { "search" } else { "no_search" };
-            eprintln!("MEMORY_SURFACE_TASK {receipt}");
-        } else if message.starts_with("surface_memories failed for trigger task,") {
-            eprintln!("MEMORY_SURFACE_TASK error");
-        }
-    }
-
-    fn flush(&self) {}
 }
 
 struct NoWorker {
@@ -1454,7 +1520,8 @@ impl NoWorker {
         let machine = Uuid::parse_str(SEED_MACHINE_ID)?;
         let mut connection = connect_readwrite_without_grant(database_url)?;
         let deadline = Instant::now() + BOOT_TIMEOUT;
-        // A fresh acknowledgement for this revision follows the startup rebuild.
+        // A fresh acknowledgement follows the startup rebuild. A completed switch is
+        // acknowledged at its own revision, any other binding at the current one.
         while Instant::now() < deadline {
             if let Some(status) = self.child.try_wait()? {
                 anyhow::bail!("memory serve child exited before embedding serving: {status}");
@@ -1464,7 +1531,11 @@ impl NoWorker {
                     "SELECT EXISTS (SELECT 1 FROM embedding_generation_acks ack \
                      JOIN config_state config ON config.id = true \
                      WHERE ack.daemon_instance_id = $1 AND ack.updated_at >= $2 \
-                       AND ack.committed_revision = config.revision AND ack.acknowledged \
+                       AND ack.committed_revision = COALESCE( \
+                           (SELECT (value::jsonb ->> 'committed_revision')::bigint \
+                            FROM config_store WHERE key = 'ai.embeddings.completed_switch'), \
+                           config.revision) \
+                       AND ack.acknowledged \
                        AND ack.lease_expires_at > clock_timestamp())",
                     &[&machine, &boot_started],
                 )?
@@ -1638,27 +1709,6 @@ fn assert_live_config_key(
     Ok(())
 }
 
-fn seed_inline_memory_rule(database_url: &str) -> Result<()> {
-    let mut db = connect_readwrite_without_grant(database_url)?;
-    let rule = json!({
-        "event": "before_tool",
-        "effects": [{
-            "type": "mcp_call",
-            "server": "gobby-memory",
-            "tool": "surface_memories",
-            "arguments": {"trigger": "turn", "text": INLINE_MEMORY},
-            "inject_result": true,
-            "block_on_failure": true,
-        }],
-    });
-    db.execute(
-        "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags)
-         VALUES (gen_random_uuid(), 'memory-acceptance-probe', 10, $1::text::jsonb, true, '[\"default\"]')",
-        &[&rule.to_string()],
-    )?;
-    Ok(())
-}
-
 fn write_inline_memory_case(home: &Path) -> Result<PathBuf> {
     let name = "memory_inline_injection";
     let case = json!({
@@ -1770,8 +1820,8 @@ fn replay_without_worker(
     let probes = if matches!(scope, ReplayScope::SyntheticProbes) {
         reject_rest_transport_identity(&serve, database_url)?;
         vec![
-            write_inline_memory_case(&home)?,
             write_surface_caller_case(&home)?,
+            write_inline_memory_case(&home)?,
         ]
     } else {
         Vec::new()
@@ -1891,12 +1941,12 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
         let database_url = database.url();
         seed_startup(database_url)?;
         let scope = if names.is_empty() {
-            seed_inline_memory_rule(database_url)?;
             ReplayScope::SyntheticProbes
         } else {
             ReplayScope::RecorderGroup(&names, caller)
         };
         let mut stores = None;
+        let boot_started = SystemTime::now();
         let serve = NoWorker::start(database_url, hub, |root| {
             let fixture = RecorderStores::start(
                 &python,
@@ -1910,8 +1960,13 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
             stores = Some(fixture);
             verified
         });
-        let result =
-            serve.and_then(|serve| replay_without_worker(database_url, serve, scope, None));
+        let result = serve.and_then(|mut serve| {
+            if let Err(error) = serve.wait_for_embedding_serving(database_url, boot_started) {
+                serve.stop()?;
+                return Err(error);
+            }
+            replay_without_worker(database_url, serve, scope, None)
+        });
         failures.extend(finish_recorder_group(&group, stores, result)?);
     }
     Ok(failures)

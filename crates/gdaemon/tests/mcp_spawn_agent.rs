@@ -8,7 +8,7 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::agent_spawn::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth};
+use gobby_daemon::agent_spawn::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth};
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
@@ -28,10 +28,14 @@ use crate::fixture_database::migrated_database;
 #[cfg(unix)]
 #[path = "mcp_spawn_checkout_admission.rs"]
 mod checkout_admission;
+#[path = "mcp_spawn_endpoints.rs"]
+mod endpoints;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
 #[path = "mcp_spawn_model_refresh.rs"]
 mod model_refresh;
+#[path = "mcp_spawn_relaunch.rs"]
+mod relaunch;
 #[path = "mcp_spawn_task_state.rs"]
 mod task_state;
 
@@ -96,6 +100,23 @@ pub(crate) struct FakeIo {
     /// The definition's model after a recollection.
     model_switch: OnceLock<(Arc<Pool>, &'static str)>,
     preflight_modes: Mutex<Vec<Option<String>>>,
+    /// The answer for every `endpoint:` model. A plain model has none.
+    endpoint: Mutex<Option<Result<SpawnEndpoint, &'static str>>>,
+    endpoint_requests: Mutex<Vec<(String, String)>>,
+    endpoint_pause: Option<Arc<Pause>>,
+    /// One stored secret, its name and its value.
+    secret: Option<(&'static str, &'static str)>,
+    secret_pause: Option<Arc<Pause>>,
+    /// What each launch was to start, on the hub or on a node.
+    payloads: Mutex<Vec<SpawnPayload>>,
+    prepare_refuses: bool,
+    prepare_pause: Option<Arc<Pause>>,
+    /// The only run whose credential can be revoked. `None` limits nothing.
+    revoke_only: Mutex<Option<Uuid>>,
+    /// Every preparation, launch, stop and completed revoke, in order.
+    effects: Mutex<Vec<(&'static str, Uuid)>>,
+    /// The provider session and prompt of the last hub preparation.
+    prepared_resume: Mutex<Option<(Option<String>, String)>>,
 }
 
 #[cfg(unix)]
@@ -143,6 +164,18 @@ impl SpawnIo for FakeIo {
                 .lock()
                 .unwrap()
                 .push(payload.code_index_preflight.clone());
+            self.payloads.lock().unwrap().push(payload.clone());
+            let run = payload.run_id.parse().expect("fixture run id");
+            self.effects.lock().unwrap().push(("prepare", run));
+            *self.prepared_resume.lock().unwrap() =
+                Some((payload.resume_session_id.clone(), payload.prompt.clone()));
+            if let Some(pause) = &self.prepare_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            if self.prepare_refuses {
+                return None;
+            }
             Some(LaunchPlan::new(
                 Vec::new(),
                 Default::default(),
@@ -190,6 +223,39 @@ impl SpawnIo for FakeIo {
         })
     }
 
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        Box::pin(async move {
+            if !model.starts_with("endpoint:") {
+                return Ok(None);
+            }
+            self.endpoint_requests
+                .lock()
+                .unwrap()
+                .push((provider.to_owned(), model.to_owned()));
+            if let Some(pause) = &self.endpoint_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            self.endpoint.lock().unwrap().clone().transpose()
+        })
+    }
+
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            if let Some(pause) = &self.secret_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            self.secret
+                .filter(|(stored, _)| *stored == name)
+                .map(|(_, value)| value.to_owned())
+        })
+    }
+
     fn launch<'a>(
         &'a self,
         launch: AdmittedLaunch<'a>,
@@ -198,6 +264,10 @@ impl SpawnIo for FakeIo {
         Box::pin(async move {
             let identity = launch.identity;
             *self.last_launch.lock().expect("launch log") = Some(identity.clone());
+            self.effects
+                .lock()
+                .unwrap()
+                .push(("launch", identity.run_id));
             *self.launch_budget.lock().unwrap() =
                 Some(deadline.saturating_duration_since(Instant::now()));
             if let Some(pause) = &self.launch_pause {
@@ -257,6 +327,7 @@ impl SpawnIo for FakeIo {
                     *self.received_credential_roots.lock().unwrap() =
                         payload.credential_authority_roots.clone();
                     *self.received_sandbox.lock().unwrap() = Some(payload.sandbox.clone());
+                    self.payloads.lock().unwrap().push((*payload).clone());
                     self.node.fetch_add(1, Ordering::SeqCst);
                     if self.lose_node_reply {
                         LaunchOutcome::InDoubt
@@ -275,7 +346,8 @@ impl SpawnIo for FakeIo {
     fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
         Box::pin(async move {
             *self.stop_seen_at_compensation.lock().unwrap() = *self.confirmed_stop.lock().unwrap();
-            if self.revoke_unavailable {
+            let only = *self.revoke_only.lock().unwrap();
+            if self.revoke_unavailable || only.is_some_and(|only| only != run) {
                 self.revoke_needs_retry.store(true, Ordering::SeqCst);
                 self.compensation_finished.notify_one();
                 return false;
@@ -291,6 +363,7 @@ impl SpawnIo for FakeIo {
                     return false;
                 }
             }
+            self.effects.lock().unwrap().push(("revoke", run));
             *self.compensated_run.lock().unwrap() = Some((run, clean_isolation));
             if clean_isolation {
                 self.cleanup_count.fetch_add(1, Ordering::SeqCst);
@@ -300,12 +373,13 @@ impl SpawnIo for FakeIo {
         })
     }
 
-    fn stop_unsettled_launch(&self, _: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
         Box::pin(async move {
             *self.stopped_terminal.lock().unwrap() = Some(terminal.terminal_id);
             if self.stop_unconfirmed || self.refuse_next_stop.swap(false, Ordering::SeqCst) {
                 return false;
             }
+            self.effects.lock().unwrap().push(("stop", run));
             *self.confirmed_stop.lock().unwrap() = Some(terminal.terminal_id);
             true
         })
@@ -415,6 +489,14 @@ impl SpawnIo for PausedPreparation {
 
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
         self.effects.sandbox_settings()
+    }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        self.effects.local_endpoint(provider, model)
     }
 }
 

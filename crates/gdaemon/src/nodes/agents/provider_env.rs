@@ -1,5 +1,6 @@
 //! Provider environment for a node launch: the port of the Python spawn environment layers
 //! (`prepare_*_spawn`, `_apply_extra_env`, `merge_spawn_path`) and `apply_native_env_policy`.
+use super::launch::LaunchContext;
 use super::sandbox::runtime::SandboxLaunch;
 use crate::node_commands::SpawnPayload;
 use anyhow::Result;
@@ -7,6 +8,13 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+
+/// Given to a CLI as the key of a model server without one, so that it does not use the user's
+/// own sign-in there. It is no secret.
+pub const NO_ENDPOINT_KEY: &str = "gobby-endpoint-without-key";
+
+#[cfg(test)]
+mod tests;
 
 /// What the native host spawns with: the argv prefix that unsets denied ambient keys and
 /// the Cargo wrapper, incremental and sccache keys, and the environment.
@@ -76,18 +84,25 @@ const UNIVERSAL_ALLOWLIST: &[&str] = &[
 const MCP_TIMEOUT_VALUE: &str = "120000";
 const MCP_CONNECT_TIMEOUT_MS_VALUE: &str = "60000";
 
-/// Layers the identity, front door, prompt file, cache, `extra_env`, provider endpoint and
-/// sandbox variables, then applies the native env policy over `ambient`.
+/// Layers the identity, front door, prompt file, cache, `extra_env`, provider, sandbox and
+/// provider endpoint variables, then applies the native env policy over `ambient`.
 pub fn build_env(payload: &SpawnPayload, inputs: &EnvInputs<'_>) -> Result<ProviderEnv> {
     let cli = payload.provider.as_str();
     let mut env = inputs.cache_env.clone();
     insert_identity(&mut env, payload, inputs.front_door_url, inputs.prompt_file);
     apply_extra_env(&mut env, payload, inputs.gobby_home, inputs.ambient);
-    apply_provider_env(&mut env, payload, inputs.cwd);
+    if cli == "claude" {
+        apply_claude_env(&mut env, inputs.cwd);
+    }
     // The sandbox supplies run-owned additions such as the copied prompt and private caches.
     env.extend(inputs.sandbox_launch.env.clone());
+    // The payload's endpoint wins over every layer above and over the daemon's own variables.
+    apply_endpoint(&mut env, payload);
     apply_ambient(&mut env, cli, inputs.ambient);
-    let denied = exec_removed_keys(cli, &env, inputs.ambient);
+    let mut denied = exec_removed_keys(cli, &env, inputs.ambient);
+    if non_empty(&payload.api_base).is_some() {
+        denied.extend(other_credentials(cli).iter().map(|key| (*key).to_string()));
+    }
     let mut argv_prefix = vec!["/usr/bin/env".to_string()];
     for key in denied {
         env.remove(&key);
@@ -108,7 +123,65 @@ pub fn build_env(payload: &SpawnPayload, inputs: &EnvInputs<'_>) -> Result<Provi
     Ok(ProviderEnv { argv_prefix, env })
 }
 
-pub(super) fn insert_identity(
+/// The environment the sandbox policy is resolved from. It keeps the ambient values, so that the
+/// policy can protect the paths they configure.
+pub(super) fn policy_env(
+    payload: &SpawnPayload,
+    context: &LaunchContext,
+    gobby_home: &Path,
+    prompt_file: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let mut env = context.ambient.clone();
+    env.extend(context.cache_env.clone());
+    insert_identity(&mut env, payload, &context.front_door_url, prompt_file);
+    let extra_path = payload.extra_env.get("PATH");
+    anyhow::ensure!(
+        extra_path
+            .into_iter()
+            .chain(env.get("PATH"))
+            .any(|path| path.split(':').any(|entry| !entry.is_empty())),
+        "sandboxed spawn requires PATH"
+    );
+    if let Some(path) = extra_path {
+        merge_spawn_path(&mut env, path, gobby_home, &context.ambient);
+    }
+    // The policy masks the key by its name and never sees its value.
+    if non_empty(&payload.api_token).is_some()
+        && let Some((_, key)) = endpoint_variables(&payload.provider)
+    {
+        env.entry(key.to_owned()).or_default();
+    }
+    Ok(env)
+}
+
+/// Python's `apply_native_env_policy` for a launch whose own variables are complete.
+pub fn native_env_policy(
+    cli: &str,
+    mut env: BTreeMap<String, String>,
+    ambient: &BTreeMap<String, String>,
+) -> ProviderEnv {
+    apply_ambient(&mut env, cli, ambient);
+    let mut denied = exec_removed_keys(cli, &env, ambient);
+    // A managed launch gets its token from its bootstrap, never from an older launch.
+    if env
+        .get("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
+        .is_some_and(|bootstrap| !bootstrap.is_empty())
+    {
+        denied.push("GOBBY_AGENT_API_TOKEN".to_string());
+    }
+    let mut argv_prefix = vec!["/usr/bin/env".to_string()];
+    for key in denied {
+        env.remove(&key);
+        argv_prefix.extend(["-u".to_string(), key]);
+    }
+    argv_prefix.push("--".to_string());
+    for key in ["VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"] {
+        env.insert(key.to_string(), String::new());
+    }
+    ProviderEnv { argv_prefix, env }
+}
+
+fn insert_identity(
     env: &mut BTreeMap<String, String>,
     payload: &SpawnPayload,
     front_door_url: &str,
@@ -154,34 +227,55 @@ fn apply_extra_env(
     }
 }
 
-/// The provider-specific layer: Claude's managed env and endpoint, and the other providers'
-/// endpoint pairs. Each endpoint variable is set only when the payload supplies it.
-fn apply_provider_env(env: &mut BTreeMap<String, String>, payload: &SpawnPayload, cwd: &Path) {
-    let (base_key, key_key) = match payload.provider.as_str() {
-        "claude" => {
-            env.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into());
-            env.insert(
-                "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION".into(),
-                "false".into(),
-            );
-            env.insert("MCP_TIMEOUT".into(), MCP_TIMEOUT_VALUE.into());
-            if cwd.join(".mcp.json").exists() {
-                env.insert(
-                    "MCP_CONNECT_TIMEOUT_MS".into(),
-                    MCP_CONNECT_TIMEOUT_MS_VALUE.into(),
-                );
-            }
-            ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN")
-        }
+/// The variables a provider reads its server's address and key from.
+pub(super) fn endpoint_variables(provider: &str) -> Option<(&'static str, &'static str)> {
+    Some(match provider {
+        "claude" => ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"),
         "codex" => ("OPENAI_BASE_URL", "OPENAI_API_KEY"),
         "grok" => ("GROK_API_BASE", "XAI_API_KEY"),
         "droid" => ("FACTORY_API_BASE_URL", "FACTORY_API_KEY"),
-        _ => return,
+        _ => return None,
+    })
+}
+
+/// Claude's managed env.
+fn apply_claude_env(env: &mut BTreeMap<String, String>, cwd: &Path) {
+    env.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into());
+    env.insert(
+        "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION".into(),
+        "false".into(),
+    );
+    env.insert("MCP_TIMEOUT".into(), MCP_TIMEOUT_VALUE.into());
+    if cwd.join(".mcp.json").exists() {
+        env.insert(
+            "MCP_CONNECT_TIMEOUT_MS".into(),
+            MCP_CONNECT_TIMEOUT_MS_VALUE.into(),
+        );
+    }
+}
+
+/// What a provider reads a key or a sign-in from besides the variable of its server's key.
+fn other_credentials(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        "codex" => &["CODEX_API_KEY"],
+        "grok" => &["GROK_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// The provider's endpoint pair. Each variable is set only when the payload supplies it, but a
+/// server without a key gets a placeholder, so that the daemon's own key is not used there.
+fn apply_endpoint(env: &mut BTreeMap<String, String>, payload: &SpawnPayload) {
+    let Some((base_key, key_key)) = endpoint_variables(&payload.provider) else {
+        return;
     };
+    let mut token = non_empty(&payload.api_token);
     if let Some(base) = non_empty(&payload.api_base) {
         env.insert(base_key.into(), base.into());
+        token = token.or(Some(NO_ENDPOINT_KEY));
     }
-    if let Some(token) = non_empty(&payload.api_token) {
+    if let Some(token) = token {
         env.insert(key_key.into(), token.into());
     }
 }
@@ -207,7 +301,7 @@ pub(super) fn apply_ambient(
 
 /// Port of `merge_spawn_path`: the preferred entries, then the base entries, deduplicated,
 /// with the managed tool bin placed ahead of them.
-pub(super) fn merge_spawn_path(
+fn merge_spawn_path(
     env: &mut BTreeMap<String, String>,
     preferred: &str,
     gobby_home: &Path,

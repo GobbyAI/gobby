@@ -261,6 +261,107 @@ const SET_HANDOFF: &str = r#"{"session_id":"test-session","tool_name":"mcp__gobb
 const RENEW_WAIT_BATCH: &str = r#"{"session_id":"test-session","tool_calls":[{"tool_name":"mcp__gobby__call_tool","tool_input":{"server_name":"gobby-agents","tool_name":"wait_for_coordination"}}]}"#;
 const TASK_WORK: &str = r#"{"session_id":"test-session","tool_name":"mcp__gobby__call_tool","tool_input":{"server_name":"gobby-tasks","tool_name":"claim_task"}}"#;
 
+#[cfg(unix)]
+#[test]
+fn direct_pane_commands_require_the_scoped_outage_policy() -> TestResult {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let home = tempfile::tempdir()?;
+    let gobby_home = tempfile::tempdir()?;
+    let bin = gobby_home.path().join("bin");
+    fs::create_dir(&bin)?;
+    let binary = bin.join("gclient");
+    let mut fixture = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&binary)?;
+    writeln!(fixture, "#!/bin/sh\nexit 99")?;
+    drop(fixture);
+
+    let run = |hook, payload: serde_json::Value| {
+        run_ghook_with_dirs(
+            home.path(),
+            gobby_home.path(),
+            Some("claude"),
+            Some(hook),
+            &closed_local_url()?,
+            &payload.to_string(),
+            &[("GOBBY_IS_SPAWNED_AGENT", "1")],
+        )
+    };
+    let shell = |command: &str| {
+        serde_json::json!({
+            "session_id": "test-session",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+        })
+    };
+    let capture = format!("{} capture-pane 3:11:7:1 --direct", binary.display());
+    let send = format!(
+        "{} send-keys 3:11:7:1 'draft text' --direct",
+        binary.display()
+    );
+    let capture_lines = format!("{capture} --lines 20");
+    let submit = format!("{send} --enter");
+    for command in [&capture, &send, &capture_lines, &submit] {
+        let output = run("pre-tool-use", shell(command))?;
+        if !output.stdout.is_empty() {
+            let verdict: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_ne!(verdict["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+        assert_continues(output, command)?;
+    }
+
+    let wrong_program = String::from("/tmp/gclient capture-pane 3:11:7:1 --direct");
+    let wrong_verb = format!("{} list-workspaces --direct", binary.display());
+    let missing_flag = format!("{} capture-pane 3:11:7:1", binary.display());
+    let redirect = format!("{capture} > captured.txt");
+    let pipeline = format!("{capture} | cat");
+    let extra_command = format!("{capture}; true");
+    let environment = format!("TERM=dumb {capture}");
+    let substitution = format!("{capture} $(printf unused)");
+    for command in [
+        wrong_program,
+        wrong_verb,
+        missing_flag,
+        redirect,
+        pipeline,
+        extra_command,
+        environment,
+        substitution,
+    ] {
+        assert_native_denial(&run("pre-tool-use", shell(&command))?, "claude")?;
+    }
+    let batch = |calls| serde_json::json!({ "session_id": "test-session", "tool_calls": calls });
+    assert_continues(
+        run("post-tool-batch", batch([shell(&capture), shell(&send)]))?,
+        "every batched request is direct pane I/O",
+    )?;
+    assert_daemon_down(
+        run("post-tool-batch", batch([shell(&capture), shell("true")]))?,
+        "mixed batch remains paused",
+    )?;
+
+    let mut settings = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(gobby_home.path().join("hook-outage.json"))?;
+    writeln!(settings, "{{\"direct_pane_io\":false}}")?;
+    assert_native_denial(&run("pre-tool-use", shell(&capture))?, "claude")?;
+    settings.set_len(0)?;
+    let damaged = run("pre-tool-use", shell(&capture))?;
+    let verdict: serde_json::Value = serde_json::from_slice(&damaged.stdout)?;
+    assert_eq!(verdict["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        String::from_utf8(damaged.stderr)?.contains("outage setting"),
+        "damaged policy has a clear diagnostic"
+    );
+    Ok(())
+}
+
 fn assert_continues(output: Output, context: &str) -> TestResult {
     assert_eq!(output.status.code(), Some(0), "{context}");
     assert!(

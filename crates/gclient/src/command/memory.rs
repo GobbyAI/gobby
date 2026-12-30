@@ -11,6 +11,7 @@ use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 mod graph_counts;
+mod records;
 
 const GROUP_USAGE: &str = "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...";
 const STATS_USAGE: &str = "Usage: gobby memory stats [OPTIONS]";
@@ -90,6 +91,10 @@ async fn execute(
 
     match args.next() {
         Some("graph-counts") => graph_counts::run(args, cwd, client).await,
+        Some(command @ ("list" | "show")) => {
+            let tail = &arguments[arguments.len() - args.len()..];
+            Ok(records::run(command, tail, cwd, client).await)
+        }
         Some("stats") => match parse_read(args, STATS_USAGE, "gobby memory stats", false)? {
             ReadCommand::Help => Ok(stdout(STATS_HELP.into())),
             ReadCommand::Read { project, .. } => stats(client, cwd, project).await,

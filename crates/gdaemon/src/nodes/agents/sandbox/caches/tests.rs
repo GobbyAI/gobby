@@ -210,6 +210,7 @@ fn inputs_with_build_root(gobby_home: &Path, build_root: &Path, workspace: &Path
         persistent_workspace: false,
         read_all_agent_workspaces: false,
         predecessor_workspace_folders: Vec::new(),
+        endpoint_host: None,
     }
 }
 

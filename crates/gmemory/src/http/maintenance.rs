@@ -1,4 +1,4 @@
-use std::{convert::Infallible, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Extension, Json, Router,
@@ -8,11 +8,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use gobby_core::admission::{self as caller_admission, Admission, Caller};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{InvalidateError, Maintenance, MaintenanceBinding, graph_jobs, jobs::idle_snapshot};
+use super::{InvalidateError, Maintenance, MaintenanceBinding, absent_project, graph_jobs};
 use crate::{
     graph::prompts::PromptError,
     http::{ReadyState, admission, admit_ready, not_ready},
@@ -97,27 +96,7 @@ async fn reconcile(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ReconcileQuery>,
 ) -> Reply {
-    let dry_run = match query
-        .dry_run
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("0" | "false" | "f" | "no" | "n" | "off") => false,
-        Some("1" | "true" | "t" | "yes" | "y" | "on") => true,
-        _ => {
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(json!({
-                    "detail": [{
-                        "type": "bool_parsing", "loc": ["query", "dry_run"],
-                        "msg": "Input should be a valid boolean, unable to interpret input",
-                        "input": query.dry_run,
-                    }],
-                })),
-            ));
-        }
-    };
+    let dry_run = query_flag("dry_run", query.dry_run.as_deref())?;
     service
         .reconcile(dry_run)
         .await
@@ -129,6 +108,9 @@ async fn reindex(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
+    if !service.store.settings().reindex_configured() {
+        return Ok(Json(super::reindex::unconfigured()));
+    }
     let project = if let Some(project) = query.project_id.as_deref() {
         Some(
             service
@@ -147,10 +129,8 @@ async fn rebuild_crossrefs(
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
     if let Some(project) = query.project_id.as_deref() {
-        service
-            .project(project)
-            .await
-            .map_err(|error| failure("Cross-reference rebuild failed", error))?;
+        uuid::Uuid::parse_str(project)
+            .map_err(|_| failure("Cross-reference rebuild failed", absent_project(project)))?;
     }
     service
         .rebuild_crossrefs(query.project_id.as_deref(), None)
@@ -163,15 +143,13 @@ async fn invalidate(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ProjectQuery>,
 ) -> Reply {
-    let project = if let Some(project) = query.project_id.as_deref() {
-        Some(
-            service
-                .project(project)
-                .await
-                .map_err(|error| failure("Memory index clear failed", error))?,
-        )
-    } else {
-        None
+    let project = match query.project_id.as_deref() {
+        Some(reference) => match service.existing_project(reference).await {
+            Ok(Some(project)) => Some(project),
+            Ok(None) => return Ok(Json(service.absent_invalidation())),
+            Err(error) => return Err(failure("Memory index clear failed", error)),
+        },
+        None => None,
     };
     service
         .invalidate(project)
@@ -193,24 +171,8 @@ async fn invalidate(
 async fn status(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<StatusQuery>,
-    request: Request,
 ) -> Response {
-    let (parts, _) = request.into_parts();
-    let confined = matches!(
-        caller_admission::of(&parts),
-        Admission::Admitted(Caller::BrowserConfined(_))
-    );
-    let found = caller_admission::scoped_get(&parts, || async {
-        let snapshot = service.jobs.snapshot();
-        let project = snapshot["project_id"].as_str().map(str::to_owned);
-        Ok::<_, Infallible>((!confined || project.is_some()).then_some((snapshot, project)))
-    })
-    .await;
-    let snapshot = match found {
-        Ok(snapshot) => snapshot.into_inner(),
-        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => idle_snapshot(),
-        Err(refusal) => return refusal.into_response(),
-    };
+    let snapshot = service.jobs.snapshot();
     if let Some(id) = query.job_id.filter(|id| !id.is_empty())
         && snapshot["job_id"].as_str() != Some(&id)
     {
@@ -221,6 +183,27 @@ async fn status(
             .into_response();
     }
     Json(snapshot).into_response()
+}
+
+/// A boolean query parameter as Python reads it, false when absent.
+pub(super) fn query_flag(
+    name: &str,
+    input: Option<&str>,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    match input.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("0" | "false" | "f" | "no" | "n" | "off") => Ok(false),
+        Some("1" | "true" | "t" | "yes" | "y" | "on") => Ok(true),
+        _ => Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "detail": [{
+                    "type": "bool_parsing", "loc": ["query", name],
+                    "msg": "Input should be a valid boolean, unable to interpret input",
+                    "input": input,
+                }],
+            })),
+        )),
+    }
 }
 
 fn failure(public: &'static str, error: StoreError) -> (StatusCode, Json<Value>) {

@@ -34,6 +34,7 @@ mod provider_mode;
 mod recipients;
 #[path = "tests/relaunch.rs"]
 mod relaunch;
+mod retirement;
 pub(super) mod storage;
 #[cfg(unix)]
 pub(super) mod watchdog_fixture;

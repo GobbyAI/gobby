@@ -20,17 +20,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gobby_core::capability_signing_key::CapabilitySigningKey;
 use gobby_core::capability_token::{AGENT_TOKEN_VERSION, TokenClaims, classify_agent_token};
-use gobby_core::json::{COMPACT, Json, dumps};
+pub use gobby_core::signed_request::{
+    MAC_HEADER, MacFields, NONCE_HEADER, PAYLOAD_HEADER, request_key, request_mac,
+};
 use openssl::error::ErrorStack;
 use openssl::sha::sha256;
-use url::form_urlencoded;
 
 use crate::challenge::hmac_sha256;
-
-const LABEL: &str = "gobby-managed-signed-request-v1";
-pub const PAYLOAD_HEADER: &str = "x-gobby-signed-payload";
-pub const NONCE_HEADER: &str = "x-gobby-signed-nonce";
-pub const MAC_HEADER: &str = "x-gobby-signed-mac";
 
 /// Python's `NONCE_TTL_SECONDS` and `NONCE_CAPACITY`.
 const NONCE_TTL: Duration = Duration::from_secs(30);
@@ -179,7 +175,7 @@ impl SignedRequests {
             &request_key(&signature),
             &MacFields {
                 operation,
-                method,
+                method: method.as_str(),
                 path,
                 query: request.query.unwrap_or_default(),
                 body: request.body,
@@ -205,57 +201,6 @@ fn header(headers: &HeaderMap, name: &str) -> String {
     headers.get(name).map_or_else(String::new, |value| {
         value.as_bytes().iter().copied().map(char::from).collect()
     })
-}
-
-/// Every field a relay could change.
-pub struct MacFields<'a> {
-    pub operation: &'a str,
-    pub method: &'a Method,
-    pub path: &'a str,
-    /// The raw query string.
-    pub query: &'a str,
-    pub body: &'a [u8],
-    pub nonce: &'a str,
-    pub payload: &'a str,
-}
-
-/// Python's `derive_signed_request_key`. A digest, because the public challenge answers
-/// HMAC(signature, nonce) for any nonce a caller picks.
-pub fn request_key(signature: &[u8]) -> [u8; 32] {
-    sha256(&[LABEL.as_bytes(), signature].concat())
-}
-
-/// Python's `signed_request_mac`, as lowercase hex.
-pub fn request_mac(key: &[u8], fields: &MacFields<'_>) -> Result<String, ErrorStack> {
-    let mut query: Vec<(String, String)> = form_urlencoded::parse(fields.query.as_bytes())
-        .into_owned()
-        .collect();
-    query.sort();
-    let text = |value: &str| Json::Str(value.to_owned());
-    let message = dumps(
-        &Json::Array(vec![
-            text(LABEL),
-            text(fields.operation),
-            text(fields.method.as_str()),
-            text(fields.path),
-            Json::Array(
-                query
-                    .iter()
-                    .map(|(name, value)| Json::Array(vec![text(name), text(value)]))
-                    .collect(),
-            ),
-            text(&hex(&sha256(fields.body))),
-            text(fields.nonce),
-            text(fields.payload),
-        ]),
-        COMPACT,
-    )
-    .expect("an array of strings always encodes");
-    Ok(hex(&hmac_sha256(key, message.as_bytes())?))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// The process's one store, Python's `signed_request_nonces`.

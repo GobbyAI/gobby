@@ -312,27 +312,51 @@ impl Maintenance {
             }
             offset += PAGE;
         }
-        Ok(json!({
-            "memories_processed": processed, "crossrefs_created": created, "crossrefs_failed": failed,
-        }))
+        let mut report = json!({"memories_processed": processed, "crossrefs_created": created});
+        // Python only logs failures; without one the report equals Python's.
+        if failed > 0 {
+            report["crossrefs_failed"] = json!(failed);
+        }
+        Ok(report)
     }
 
     async fn project(&self, reference: &str) -> Result<Uuid> {
-        let absent = || StoreError::Rejected(format!("Project {reference} is absent or deleted"));
-        let id = Uuid::parse_str(reference).map_err(|_| absent())?;
+        self.existing_project(reference)
+            .await?
+            .ok_or_else(|| absent_project(reference))
+    }
+
+    /// `None` when no project row has this id. A malformed id and a deleted project,
+    /// which can still own memories, are refused.
+    async fn existing_project(&self, reference: &str) -> Result<Option<Uuid>> {
+        let id = Uuid::parse_str(reference).map_err(|_| absent_project(reference))?;
         let connection = self.store.pool().get().await?;
-        if connection
+        let row = connection
             .query_opt(
-                "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL",
+                "SELECT deleted_at IS NULL FROM projects WHERE id = $1",
                 &[&id],
             )
-            .await?
-            .is_some()
-        {
-            Ok(id)
-        } else {
-            Err(absent())
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) if row.try_get(0)? => Ok(Some(id)),
+            Some(_) => Err(absent_project(reference)),
         }
+    }
+
+    /// Python's report for a project that does not exist. It names the configured stores;
+    /// nothing is cleared and no rebuild starts.
+    fn absent_invalidation(&self) -> Value {
+        let mut report = json!({"crossrefs_cleared": 0, "rebuild_status": "started"});
+        if self.store.settings().graph_store().is_some() {
+            report["graph_cleared"] = json!({"memories_deleted": 0, "entities_deleted": 0});
+        }
+        match Vectors::capture(&self.store) {
+            Ok(Some(_)) => report["vectors_cleared"] = json!(true),
+            Ok(None) => {}
+            Err(_) => vector_error_into_clear(&mut report),
+        }
+        report
     }
 
     async fn invalidate(
@@ -348,7 +372,7 @@ impl Maintenance {
             None => Ok(None),
         };
         let graph_run = match &graph {
-            Ok(Some(graph)) if self.has_graph_memories(project).await? => Some(
+            Ok(Some(graph)) if self.has_graph_memories(project, true).await? => Some(
                 self.prepare_graph_run(graph.clone(), epoch.active_values)
                     .await?,
             ),
@@ -440,6 +464,10 @@ impl Maintenance {
         }));
         Ok(report)
     }
+}
+
+fn absent_project(reference: &str) -> StoreError {
+    StoreError::Rejected(format!("Project {reference} is absent or deleted"))
 }
 
 fn row_ids(rows: &[Value]) -> BTreeSet<String> {

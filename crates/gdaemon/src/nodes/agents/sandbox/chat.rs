@@ -177,6 +177,8 @@ impl ChatSandbox {
             persistent_workspace: false,
             read_all_agent_workspaces: false,
             predecessor_workspace_folders: Vec::new(),
+            // A chat's endpoint host replaces the provider's own hosts in `wrap`.
+            endpoint_host: None,
         };
         Ok((inputs, run))
     }

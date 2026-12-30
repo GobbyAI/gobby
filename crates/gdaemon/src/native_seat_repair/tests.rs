@@ -469,6 +469,82 @@ fn repair_fast_path_verifies_saved_seat() -> anyhow::Result<()> {
 }
 
 #[test]
+fn local_claude_prompt_repairs_missing_native_terminal_binding() -> anyhow::Result<()> {
+    use gobby_core::hook_ledger::EpochScope;
+    use gobby_ingress::sessions::{
+        coordinator::SessionCoordinator,
+        lookup::{BindingOrigin, BindingRow, bind_lookup_row},
+    };
+    use gobby_sessions::hook_rows::HookRows;
+    use gobby_workflows::{
+        engine::driver::PassProject,
+        event::{HookEvent, HookEventType, SessionSource},
+    };
+
+    use crate::hook_preparation::HookPreparationOwner;
+
+    with_fixture("UPDATE sessions SET source = 'claude'", async |fixture| {
+        fixture.probe.edit(CLI, |cli| cli.name = "claude".into());
+        let row = fixture.session().await?;
+        let (original_holder, _, original_context) = fixture.binding().await?;
+        assert_eq!(original_holder, None);
+        assert!(!original_context.contains_key("gobby_terminal_id"));
+
+        let machine = MACHINE.to_string();
+        let mut event = HookEvent {
+            event_type: HookEventType::BeforeAgent,
+            session_id: row.external_id.clone(),
+            source: SessionSource::Claude,
+            timestamp: time::OffsetDateTime::UNIX_EPOCH,
+            data: Default::default(),
+            machine_id: Some(machine.clone()),
+            cwd: None,
+            user_id: None,
+            project_id: Some(PROJECT.to_string()),
+            task_id: None,
+            workflow_id: None,
+            metadata: Default::default(),
+            lifecycle: Default::default(),
+        };
+        let binding = bind_lookup_row(
+            &mut event,
+            EpochScope::Local,
+            &machine,
+            Some(BindingRow {
+                id: row.id.to_string(),
+                machine_id: Some(machine.clone()),
+                project_id: row.project_id.to_string(),
+                source: row.source,
+                external_id: row.external_id,
+                session_type: row.session_type,
+                terminal_context: row.terminal_context,
+            }),
+            BindingOrigin::Ordinary,
+        )
+        .expect("fixture is a local terminal session");
+        let status: StatusSink = Arc::new(|_| {});
+        let rows = HookRows::new(&fixture.pool, &status, None, MACHINE);
+        let coordinator = SessionCoordinator::default();
+        let preparation = HookPreparationOwner::new(
+            &fixture.pool,
+            &rows,
+            &coordinator,
+            MACHINE,
+            PassProject::Project(PROJECT),
+        );
+        preparation
+            .repair_terminal_seat(event.event_type, &binding, Some(&fixture.repair()), None)
+            .await?;
+
+        let (holder, last_bound, context) = fixture.binding().await?;
+        assert_eq!((holder, last_bound), (Some(SESSION), Some(SESSION)));
+        assert_eq!(context["gobby_terminal_id"], json!(TERMINAL));
+        assert_eq!(context["parent_name"], json!("claude"));
+        Ok(())
+    })
+}
+
+#[test]
 fn repair_binds_unique_candidate() -> anyhow::Result<()> {
     with_fixture("", async |fixture| {
         let session = fixture.session().await?;

@@ -3273,6 +3273,30 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_initial_delay_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_stop_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
@@ -3581,6 +3605,14 @@
       "export": "plain",
       "identityField": null,
       "key": "session_lifecycle.grok_transcript_dir",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.liveness_poll_interval_seconds",
       "public": "plain",
       "removed": false
     },

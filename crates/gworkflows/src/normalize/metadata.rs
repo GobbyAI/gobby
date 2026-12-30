@@ -688,6 +688,17 @@ fn finish(
         .find(|kind| active.iter().any(|item| item.kind == *kind))
         .unwrap_or(SegmentKind::Execute);
     let mut extra = merge_code_navigation_extra(active);
+    let formatter = "canonical_formatter_mutation";
+    if active.iter().any(|item| item.extra_flag(formatter))
+        && active
+            .iter()
+            .any(|item| !item.extra_flag(formatter) && !item.proven_read_only())
+    {
+        extra.insert(
+            "canonical_mixed_formatter_mutation".into(),
+            Value::Bool(true),
+        );
+    }
     if !merge.unresolved_execution_paths.is_empty() {
         extra.insert(
             "canonical_unresolved_execution_paths".into(),
