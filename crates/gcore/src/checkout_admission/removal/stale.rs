@@ -2,7 +2,6 @@
 
 mod metadata;
 
-use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 

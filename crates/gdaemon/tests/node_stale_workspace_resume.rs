@@ -59,6 +59,7 @@ impl Fixture {
 
     fn git(&self, args: &[&str]) -> Result<String> {
         let output = clean_git()
+            .into_std()
             .current_dir(&self.source)
             .args([
                 "-c",

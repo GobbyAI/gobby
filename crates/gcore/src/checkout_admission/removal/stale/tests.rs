@@ -38,6 +38,7 @@ impl Fixture {
 
     fn git_at(cwd: &Path, args: &[&str]) -> Result<String> {
         let result = clean_git()
+            .into_std()
             .current_dir(cwd)
             .args([
                 "-c",
