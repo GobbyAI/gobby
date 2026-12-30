@@ -256,6 +256,10 @@ for arg do
     previous=$arg
 done
 [ -n "$destination" ] && [ -n "$archive" ] || exit 61
+if [ -f "$FIXTURE_ROOT/tar-error" ]; then
+    /bin/cat "$FIXTURE_ROOT/tar-error" >&2
+    exit 17
+fi
 case "$archive" in
 *.tar.gz)
     if [ -f "$FIXTURE_ROOT/hold" ]; then
@@ -995,6 +999,21 @@ async fn store_records_match_python() {
     assert_eq!(argv.matches("<--pull>\n<never>").count(), 2);
     assert_eq!(argv.matches("<--network>\n<none>").count(), 2);
     assert_eq!(argv.matches("<--cap-drop>\n<ALL>").count(), 2);
+    let tar_calls = argv.split("<run>\n").skip(1).collect::<Vec<_>>();
+    assert_eq!(tar_calls.len(), 2);
+    for (call, mode, target) in [
+        (tar_calls[0], "cf", "/backup/inventory.tar"),
+        (tar_calls[1], "czf", "/backup/archive.tar.gz"),
+    ] {
+        assert!(call.contains(&format!("<{mode}>\n<{target}>")), "{call}");
+        assert!(
+            call.contains("<--cap-drop>\n<ALL>\n<--cap-add>\n<DAC_READ_SEARCH>"),
+            "{call}"
+        );
+        assert_eq!(call.matches("<--cap-add>\n").count(), 1, "{call}");
+        assert!(call.contains("<--security-opt>\n<no-new-privileges>"));
+        assert!(call.contains("<--read-only>"));
+    }
     assert!(!argv.contains("docker.sock"));
     assert_eq!(argv.matches(&format!("<{IMAGE}>")).count(), 2);
     assert_eq!(
@@ -1009,6 +1028,43 @@ async fn store_records_match_python() {
         fs::read_dir(root.path().join("volumes")).unwrap().count(),
         1
     );
+}
+
+#[tokio::test]
+async fn volume_archive_error_reports_exit_and_fixed_reason() {
+    for (stderr, reason) in [
+        ("Permission denied", "permission denied"),
+        ("No space left on device", "no space left on device"),
+        ("No such file or directory", "missing path"),
+        ("unexpected failure", "other error"),
+    ] {
+        let root = tempdir().unwrap();
+        let fake = volume_fixture(b"before");
+        fs::write(
+            fake.root.path().join("tar-error"),
+            format!("tar: ./private-witness-name: {stderr}\n"),
+        )
+        .unwrap();
+        let docker = Docker::find(&fake.environment).unwrap();
+        let error = tokio::time::timeout(
+            WAIT,
+            volumes::capture(
+                &docker,
+                &fake.environment,
+                root.path(),
+                &["fixture_data"],
+                IMAGE,
+                &CancelSignal::new(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Docker volume archive command failed (exit 17: {reason})")
+        );
+    }
 }
 
 #[tokio::test]
