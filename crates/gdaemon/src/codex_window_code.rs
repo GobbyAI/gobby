@@ -291,8 +291,9 @@ impl WindowLinker {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn settles_submits(&self) -> bool {
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "memory-recovery-fixture"))]
+    pub fn settles_submits(&self) -> bool {
         self.submit.is_some()
     }
 
