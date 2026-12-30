@@ -804,7 +804,7 @@ async fn before_tool_steps_past_the_cutoff_log_it_once_without_the_input() -> an
     let pool = Pool::build(
         "postgresql://nobody@127.0.0.1:1/none",
         PoolSettings {
-            max_size: 1,
+            max_size: 2,
             application_name: "gobby-gdaemon-tool-cutoff-test".into(),
             acquire_timeout: Duration::from_secs(5),
         },
