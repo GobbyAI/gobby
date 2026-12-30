@@ -17,6 +17,7 @@ pub mod managed_services;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
+mod provider_hook_settings;
 pub mod start_proof;
 pub mod status_read;
 
@@ -79,6 +80,9 @@ pub enum Oneshot {
     /// Expose the datastores, or rotate a datastore password.
     #[command(hide = true)]
     Datastores(datastores::Options),
+    /// Print the two effective settings used by the provider hook installer.
+    #[command(hide = true)]
+    ProviderHookSettings,
     /// Back up every hub datastore, or restore one backup.
     #[command(hide = true)]
     HubBackup(hub_backup::Options),
@@ -101,6 +105,7 @@ impl Oneshot {
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
             Self::Datastores(options) => datastores::run(options, caller),
+            Self::ProviderHookSettings => provider_hook_settings::run(caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),

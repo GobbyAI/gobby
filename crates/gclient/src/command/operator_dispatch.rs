@@ -149,6 +149,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
+        "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
@@ -176,6 +177,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "stop" => stop::run(rest, context).await,
         "tokens" => super::tokens::run(rest, context).await,
         "ui" => super::ui::run(rest, context).await,
+        "uninstall" => super::provider_hooks::uninstall(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
         "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "plans" | "projects" | "rules"
