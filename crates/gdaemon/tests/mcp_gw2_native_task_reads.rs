@@ -366,6 +366,42 @@ fn ordinary_browser_runs_native_task_reads_without_a_logical_session() -> anyhow
             .context("browser task read omitted the task text")?,
     )?;
     assert_eq!(task["id"], TASK);
+
+    // Python takes the project from either header, and `#1` resolves only inside a project.
+    let session = harness.agent_session(SEED_PROJECT_ID).session_id;
+    let numbered = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": TASKS, "tool_name": GET_TASK,
+            "arguments": {"task_id": TASK_REF, "brief": true},
+        }},
+    });
+    for (python_calls, header, value) in [
+        (1, "x-gobby-project-id", SEED_PROJECT_ID.to_owned()),
+        (2, "x-gobby-session-id", session),
+    ] {
+        let mut scoped = headers.clone();
+        scoped.push((header, value));
+        let (status, _, body) = harness
+            .mcp_exchange("POST", &scoped, Some(&numbered), wait)
+            .with_context(|| format!("browser task read with {header} timed out"))?;
+        let reply: Value = serde_json::from_str(
+            body.lines()
+                .find_map(|line| line.strip_prefix("data:").map(str::trim))
+                .unwrap_or(body.trim()),
+        )
+        .with_context(|| format!("browser task read with {header} must return JSON-RPC"))?;
+        assert_eq!(
+            (status, &reply["result"]["isError"]),
+            (200, &json!(false)),
+            "browser task read with {header} returned {reply}"
+        );
+        assert_eq!(
+            python_reads(&harness),
+            python_calls,
+            "Python must run a browser call that carries {header}"
+        );
+    }
     harness.teardown();
     Ok(())
 }
