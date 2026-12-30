@@ -53,14 +53,12 @@ pub struct StartRun {
 }
 
 /// An accepted start. `reused` says that an active run was answered instead of a new one.
-#[derive(Debug, Clone)]
 pub struct Started {
     pub run: ExpansionRun,
     pub reused: bool,
 }
 
 /// An accepted resume. `busy` says that a worker already had the run.
-#[derive(Debug, Clone)]
 pub struct Resumed {
     pub run: ExpansionRun,
     pub busy: bool,
