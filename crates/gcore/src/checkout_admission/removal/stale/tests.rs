@@ -86,14 +86,23 @@ impl Fixture {
         policy: BranchDeletion<'_>,
         before_write: impl Fn() -> bool,
     ) -> Result<Option<Witness>, StaleWorktreeError> {
-        prepare_missing_worktree(
+        let Some(plan) = self.plan(policy)? else {
+            return Ok(None);
+        };
+        plan.intent.remove_registration(
+            &plan.witness,
             &self.selected,
             &self.source,
-            "topic",
-            policy,
-            false,
             before_write,
-        )
+        )?;
+        Ok(Some(plan.witness))
+    }
+
+    fn plan(
+        &self,
+        policy: BranchDeletion<'_>,
+    ) -> Result<Option<PreparedMissingWorktree>, StaleWorktreeError> {
+        prepare_missing_worktree(&self.selected, &self.source, "topic", policy, false)
     }
 
     fn diverge(&self) -> Result<()> {
@@ -150,6 +159,12 @@ fn merged_branch_is_prepared_with_or_without_a_stale_registration() -> Result<()
         if registered {
             case.add("topic", &case.selected)?;
             fs::remove_dir_all(&case.selected)?;
+            assert!(matches!(
+                case.prepare(BranchDeletion::MergedInto("main"), || false),
+                Err(StaleWorktreeError::Changed)
+            ));
+            case.assert_registration(&case.selected, true)?;
+            case.assert_branch(true)?;
         } else {
             case.git(&["branch", "topic"])?;
         }
@@ -162,6 +177,35 @@ fn merged_branch_is_prepared_with_or_without_a_stale_registration() -> Result<()
         case.assert_branch(true)?;
         witness.delete_branch(&case.selected, &case.source, || true)?;
         case.assert_branch(false)?;
+        case.assert_registration(&case.unrelated, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn persisted_keep_intent_clears_only_the_stale_registration() -> Result<()> {
+    let case = Fixture::new()?;
+    case.add("topic", &case.selected)?;
+    Fixture::git_at(
+        &case.selected,
+        &["commit", "--allow-empty", "-m", "unmerged"],
+    )?;
+    fs::remove_dir_all(&case.selected)?;
+    let plan = case
+        .plan(BranchDeletion::Keep)
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?
+        .context("persisted worktree plan")?;
+    case.assert_registration(&case.selected, true)?;
+    case.assert_branch(true)?;
+
+    let (witness, intent): (Witness, StaleRemovalIntent) =
+        serde_json::from_slice(&serde_json::to_vec(&(plan.witness, plan.intent))?)?;
+    for _ in 0..2 {
+        intent
+            .finish(&witness, &case.selected, &case.source, || true)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        case.assert_registration(&case.selected, false)?;
+        case.assert_branch(true)?;
         case.assert_registration(&case.unrelated, true)?;
     }
     Ok(())
