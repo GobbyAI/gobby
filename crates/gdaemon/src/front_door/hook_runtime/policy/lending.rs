@@ -26,7 +26,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::front_door::hook_execution::UnboundCheckoutBackend;
+use crate::front_door::hook_execution::node_checkout::NodeCheckout;
 use crate::front_door::hook_runtime::observer_host::archive_dir;
 use crate::hook_fact_reads::{HookFactReads, StopConfirmationModel, StopConfirmationSettings};
 
@@ -72,10 +72,7 @@ impl LendingDriver {
         })
     }
 
-    fn stop_reads(
-        &self,
-        reads: HookFactReads<UnboundCheckoutBackend>,
-    ) -> HookFactReads<UnboundCheckoutBackend> {
+    fn stop_reads(&self, reads: HookFactReads<NodeCheckout>) -> HookFactReads<NodeCheckout> {
         let config = self.config.borrow().clone();
         let detection = Value::Object(config.section("validation_detection"));
         let settings = serde_json::from_value(detection).unwrap_or_else(|_| {
@@ -205,6 +202,8 @@ impl RuleDriver for LendingDriver {
             } else {
                 None
             };
+            let node_checkout = NodeCheckout::current();
+            node_checkout.require_project(row.project_id);
             let reads = HookFactReads::new(
                 Arc::clone(&self.pool),
                 input.checkout_origin,
@@ -212,7 +211,7 @@ impl RuleDriver for LendingDriver {
                 row.id,
                 Some(self.hub),
                 input.deadline,
-                || UnboundCheckoutBackend,
+                move || node_checkout.clone(),
             );
             let reads = if event_kind == HookEventType::Stop {
                 self.stop_reads(reads)

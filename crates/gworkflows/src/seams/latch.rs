@@ -30,7 +30,7 @@ pub enum CheckoutReadCode {
 
 impl CheckoutReadCode {
     /// `_PER_REQUEST_CODES`: failures of one request that leave the delivery usable.
-    fn is_per_request(&self) -> bool {
+    pub fn is_per_request(&self) -> bool {
         matches!(
             self,
             Self::InvalidPayload | Self::NoProjectRoot | Self::Outside
@@ -79,8 +79,10 @@ impl<'a, B: NodeCheckoutBackend> LatchedReads<'a, B> {
     }
 
     /// The code this delivery's reads latched on, if any.
-    pub(super) fn latched(&self) -> Option<&CheckoutReadCode> {
-        self.latched.as_ref()
+    pub(super) fn latched(&self) -> Option<CheckoutReadCode> {
+        self.backend
+            .delivery_failure()
+            .or_else(|| self.latched.clone())
     }
 
     /// `path_facts`: only paths the memo lacks are queried; the node fills one reply
@@ -132,7 +134,8 @@ impl<'a, B: NodeCheckoutBackend> LatchedReads<'a, B> {
         let NodeReply::Files(mut reply) = self.send(request)? else {
             return Err(self.unavailable(CheckoutReadCode::InvalidPayload));
         };
-        let answers_request = reply.files.len() == paths.len()
+        let answers_request = reply.files.len() <= paths.len()
+            && (paths.is_empty() || !reply.files.is_empty())
             && reply
                 .files
                 .iter()
@@ -198,9 +201,9 @@ impl<'a, B: NodeCheckoutBackend> LatchedReads<'a, B> {
 
     /// `_send`: refuse on a latched delivery, then map every transport failure.
     fn send(&mut self, request: NodeRequest) -> Result<NodeReply, CheckoutReadError> {
-        if let Some(code) = &self.latched {
+        if let Some(code) = self.latched() {
             return Err(CheckoutReadError::Unavailable(CheckoutReadUnavailable {
-                code: code.clone(),
+                code,
                 machine_id: self.machine_id,
             }));
         }
@@ -220,7 +223,8 @@ impl<'a, B: NodeCheckoutBackend> LatchedReads<'a, B> {
     /// `_unavailable`: latch every code that is not per-request.
     pub(super) fn unavailable(&mut self, code: CheckoutReadCode) -> CheckoutReadError {
         if !code.is_per_request() {
-            self.latched = Some(code.clone());
+            self.backend.latch_delivery_failure(&code);
+            self.latched.get_or_insert_with(|| code.clone());
         }
         CheckoutReadError::Unavailable(CheckoutReadUnavailable {
             code,

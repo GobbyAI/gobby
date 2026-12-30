@@ -54,6 +54,7 @@ mod failures;
 pub mod lanes;
 mod lifecycle_route;
 mod mail_effects;
+pub(crate) mod node_checkout;
 mod origin;
 mod pending_messages;
 mod ports;
@@ -84,10 +85,11 @@ use steps::{CodexReads, Translator, bare, forces_continue};
 use transcript_reads::refused_read;
 
 /// The adapter execution binding over the daemon's handles.
+#[derive(Clone)]
 pub struct HookExecution {
     context: FamilyContext,
-    door: OnceLock<DoorLanes>,
-    mailbox_reservations: PendingMessageReservations,
+    door: Arc<OnceLock<DoorLanes>>,
+    mailbox_reservations: Arc<PendingMessageReservations>,
 }
 
 /// What every delivery of one door shares: the lanes, and the manager that remembers a held
@@ -176,8 +178,8 @@ impl HookExecution {
     pub fn new(context: FamilyContext) -> Self {
         Self {
             context,
-            door: OnceLock::new(),
-            mailbox_reservations: PendingMessageReservations::default(),
+            door: Arc::default(),
+            mailbox_reservations: Arc::default(),
         }
     }
 
@@ -487,6 +489,15 @@ impl HookExecution {
         } else {
             None
         };
+        if let Some(row) = &codex_row {
+            node_checkout::NodeCheckout::current().require_project(row.project_id);
+        }
+        if let Some(project) = verified_agent
+            .as_ref()
+            .and_then(|agent| agent.project_id.parse().ok())
+        {
+            node_checkout::NodeCheckout::current().require_project(project);
+        }
         let saved_result = match kind {
             AdapterKind::ClaudeCode if is_post_tool(&envelope.hook_type) => {
                 let agent = verified_agent.as_ref();

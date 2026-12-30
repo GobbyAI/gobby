@@ -89,6 +89,14 @@ pub enum NodeReadError {
 
 pub trait NodeCheckoutBackend {
     fn read(&mut self, machine_id: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError>;
+
+    /// The first failure shared with other readers of the same delivery, if supported.
+    fn delivery_failure(&self) -> Option<CheckoutReadCode> {
+        None
+    }
+
+    /// Publish a latchable failure for other readers of the same delivery.
+    fn latch_delivery_failure(&mut self, _code: &CheckoutReadCode) {}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,7 +144,7 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     pub(crate) fn latched(&self) -> Option<CheckoutReadCode> {
         match &self.checkout {
             Checkout::Local(_) => None,
-            Checkout::Remote(node) => node.latched().cloned(),
+            Checkout::Remote(node) => node.latched(),
         }
     }
 

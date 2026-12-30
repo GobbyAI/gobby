@@ -1,5 +1,6 @@
 //! Checkout reads through the composed hook door, with an in-process node effects fixture.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
@@ -21,18 +22,22 @@ use uuid::Uuid;
 
 use super::{
     AdapterExecutionPort, AdapterOutcome, ConfigEpoch, ContextParts, FamilyContext, FramePublisher,
-    Frames, NativeToolsSlot, config_channel, lane_handles, seams_with_config, tool,
+    Frames, NativeToolsSlot, config_channel, lane_handles, seams_with_config, seed_project_rule,
+    tool,
 };
 use crate::hook_execution::{
     Delivery, EXTERNAL, HUB, Hub, NODE, NODE_PROJECT, PROJECT, SESSION, uuid,
 };
 
 const ROOT: &str = "/srv/node-app";
+const HOME: &str = "/srv/node-home";
+const TEMP: &str = "/srv/node-temp";
 
 #[derive(Default)]
 struct Node {
     requests: Mutex<Vec<(Uuid, CheckoutRead)>>,
     refuse: Option<&'static str>,
+    refuse_git_only: bool,
 }
 
 impl MachineEffects for Node {
@@ -70,7 +75,9 @@ impl MachineEffects for Node {
                 .lock()
                 .unwrap()
                 .push((machine, request.clone()));
-            if let Some(code) = self.refuse {
+            if let Some(code) = self.refuse
+                && (!self.refuse_git_only || matches!(&request.query, CheckoutQuery::Git { .. }))
+            {
                 return Err(EffectFailure {
                     code: code.to_owned(),
                     stage: Some(DeliveryStage::None),
@@ -94,8 +101,8 @@ impl MachineEffects for Node {
             Ok(CheckoutReadReply {
                 root: ROOT.to_owned(),
                 project_id: NODE_PROJECT.to_owned(),
-                home: "/srv/node-home".to_owned(),
-                temp_dir: "/srv/node-temp".to_owned(),
+                home: HOME.to_owned(),
+                temp_dir: TEMP.to_owned(),
                 files,
                 git,
             })
@@ -113,14 +120,19 @@ fn file_fact(path: String) -> FileEntry {
     } else {
         format!("{ROOT}/{}", path.trim_start_matches("./"))
     };
+    let inside = Path::new(&resolved).starts_with(ROOT);
     FileEntry {
         path,
         resolved,
-        kind: EntryKind::File,
-        checkout_root: Some(ROOT.to_owned()),
-        git_common_dir: Some(format!("{ROOT}/.git")),
-        project_root: Some(ROOT.to_owned()),
-        project_id: Some(NODE_PROJECT.to_owned()),
+        kind: if inside {
+            EntryKind::File
+        } else {
+            EntryKind::Outside
+        },
+        checkout_root: inside.then(|| ROOT.to_owned()),
+        git_common_dir: inside.then(|| format!("{ROOT}/.git")),
+        project_root: inside.then(|| ROOT.to_owned()),
+        project_id: inside.then(|| NODE_PROJECT.to_owned()),
         data: None,
         truncated: false,
     }
@@ -182,15 +194,20 @@ async fn deliver_async(hub: &Hub, node: Arc<Node>, delivery: Delivery) -> Result
 }
 
 fn remote_shell(command: &str) -> Result<Delivery> {
+    remote_tool("Bash", json!({"command": command}))
+}
+
+fn remote_tool(tool_name: &str, tool_input: serde_json::Value) -> Result<Delivery> {
     Ok(Delivery::claude(
         "pre-tool-use",
         EpochScope::Remote(uuid(NODE)?),
         json!({
             "cwd": ROOT,
+            "session_id": EXTERNAL,
             "machine_id": NODE,
             "hook_event_name": "PreToolUse",
-            "tool_name": "Bash",
-            "tool_input": {"command": command},
+            "tool_name": tool_name,
+            "tool_input": tool_input,
         }),
     )
     .header(SESSION))
@@ -221,6 +238,35 @@ fn remote_shell_path_facts_reach_the_admitted_checkout() -> Result<()> {
         outcome.evaluated,
         "path facts must let the composed pass evaluate"
     );
+    drop(requests);
+
+    for (name, condition, path) in [
+        (
+            "fixture-node-home",
+            "write_paths_match(event.data, tool_input, '~/fixture.rs')",
+            format!("{HOME}/fixture.rs"),
+        ),
+        (
+            "fixture-node-temp",
+            "temp_scratchpad_write(event.data, tool_input)",
+            format!("{TEMP}/fixture.rs"),
+        ),
+    ] {
+        let rule = json!({"event": "before_tool", "when": condition,
+            "effects": [{"type": "block", "tools": ["Write"], "reason": name}]});
+        seed_project_rule(&hub, NODE_PROJECT, name, 10, rule)?;
+        let delivery = remote_tool("Write", json!({"file_path": path, "content": "fixture"}))?;
+        let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+        assert!(
+            outcome.evaluated,
+            "node path condition {condition} must be evaluated"
+        );
+        assert_eq!(
+            outcome.response["hookSpecificOutput"]["permissionDecision"],
+            json!("deny")
+        );
+        assert!(outcome.response.to_string().contains(name));
+    }
     Ok(())
 }
 
@@ -270,6 +316,29 @@ fn one_refused_read_blocks_the_hook_without_another_node_attempt() -> Result<()>
     assert_eq!(
         outcome.response["hookSpecificOutput"]["permissionDecision"],
         json!("deny")
+    );
+    Ok(())
+}
+
+#[test]
+fn refused_git_probe_latches_across_checkout_consumers() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let node = Arc::new(Node {
+        refuse: Some("node_offline"),
+        refuse_git_only: true,
+        ..Node::default()
+    });
+    let delivery = remote_shell("git checkout fixture-branch")?;
+    deliver(&hub, Arc::clone(&node), delivery)?;
+    let requests = node.requests.lock().unwrap();
+    let refused = requests
+        .iter()
+        .position(|(_, read)| matches!(read.query, CheckoutQuery::Git { .. }))
+        .context("the Git probe should have reached the node before failing")?;
+    assert!(
+        requests[refused + 1..].is_empty(),
+        "a later checkout consumer retried the failed node: {requests:?}"
     );
     Ok(())
 }

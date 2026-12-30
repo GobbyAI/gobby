@@ -286,6 +286,9 @@ pub(super) fn rule_pass_with_commands(
         definitions,
         Arc::new(lifecycle),
     )
+    .with_node_checkout(|| {
+        Box::new(crate::front_door::hook_execution::node_checkout::NodeCheckout::current())
+    })
     // Each event reads the epoch published now (core.py:321-330); unpublished, the engine's
     // defaults apply.
     .with_rule_config({
