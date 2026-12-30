@@ -131,7 +131,7 @@ fn build(ctx: &FamilyContext, extensions: &Extensions) -> io::Result<BuiltChat> 
         (Some(attached), Some(speech)) => {
             let stt = extensions
                 .get::<Arc<dyn SttEngine>>()
-                .map(|engine| Arc::clone(&engine));
+                .map(|engine| Arc::clone(engine.as_ref()));
             let models = Arc::new(VoiceModelRuntime::new(config.clone(), stt, move |epoch| {
                 speech.engine(epoch)
             }));
