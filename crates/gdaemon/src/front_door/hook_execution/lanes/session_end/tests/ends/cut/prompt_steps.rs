@@ -59,6 +59,8 @@ const APPROVALS: &str = "terminals.auto_enter_approval_prompts";
 struct Pane {
     /// A pane without a screen fails its read.
     screens: Mutex<BTreeMap<String, String>>,
+    /// The host's refusals of the next reads.
+    refusals: Mutex<VecDeque<&'static str>>,
     /// Host terminal id, mode and line limit of each read.
     reads: Mutex<Vec<(String, String, usize)>>,
     typed: Mutex<Vec<(Uuid, Step)>>,
@@ -97,6 +99,13 @@ impl RunHostControl for Host {
                 .lock()
                 .unwrap()
                 .push((host_terminal_id.into(), mode.into(), max_lines));
+            if let Some(error) = self.0.refusals.lock().unwrap().pop_front() {
+                return Err(ControlError::Host {
+                    error: error.into(),
+                    code: None,
+                    detail: None,
+                });
+            }
             let screens = self.0.screens.lock().unwrap();
             let text = screens
                 .get(host_terminal_id)
@@ -170,6 +179,7 @@ impl Rig {
             .await?;
         let pane = Arc::new(Pane {
             screens: Mutex::default(),
+            refusals: Mutex::default(),
             reads: Mutex::default(),
             typed: Mutex::default(),
             deliveries: Mutex::default(),
@@ -584,10 +594,11 @@ fn the_periodic_enter_can_be_switched_off() -> anyhow::Result<()> {
     })
 }
 
-/// E8a, E8b: a pane without text and one whose composer no rule knows take the Enter. A read
-/// that fails gives none, as in Python, where it raises before the key is sent.
+/// E8a, E8b: a pane without text, one whose composer no rule knows and one the host no longer
+/// has take the Enter; Python reads the last as empty text (`native_runtime.py:514-515`). Any
+/// other failed read gives none: it raises before the key is sent.
 #[test]
-fn only_a_failed_read_holds_the_enter_from_an_unknown_composer() -> anyhow::Result<()> {
+fn an_unknown_composer_takes_the_enter_unless_its_read_fails() -> anyhow::Result<()> {
     run(async |fixture| {
         let rig = Rig::new(&fixture, ORDINARY).await?;
         for screen in [ORDINARY, ""] {
@@ -600,6 +611,11 @@ fn only_a_failed_read_holds_the_enter_from_an_unknown_composer() -> anyhow::Resu
             assert_eq!(rig.typed(), keys(PANE, &["enter"]), "{screen:?}");
             rig.later(30);
         }
+
+        rig.pane.refusals.lock().unwrap().push_back("not_found");
+        assert_eq!(rig.pass(&fixture, periodic_enters).await?, Some(1));
+        assert_eq!(rig.typed(), keys(PANE, &["enter"]));
+        rig.later(30);
 
         rig.pane.screens.lock().unwrap().clear();
         assert_eq!(rig.pass(&fixture, periodic_enters).await?, Some(0));
