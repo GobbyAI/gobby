@@ -496,6 +496,51 @@ fn client_swap_refreshes_the_activated_alias() {
 
 #[test]
 #[cfg(unix)]
+fn client_alias_freshness_checks_bytes_and_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let install = Install::new();
+    let artifact_sha256 = "a".repeat(64);
+    let alias = install.binary("gobby");
+    let stamp = install.bin.join(".gobby-source-sha256");
+    fs::write(install.binary("gclient"), b"signed client").unwrap();
+    fs::write(&alias, b"replacement").unwrap();
+    fs::write(&stamp, format!("{artifact_sha256}\n")).unwrap();
+
+    assert!(!client_alias_matches_source(&install.bin, &artifact_sha256));
+
+    fs::write(&alias, b"signed client").unwrap();
+    assert!(client_alias_matches_source(&install.bin, &artifact_sha256));
+
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(!client_alias_matches_source(&install.bin, &artifact_sha256));
+
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&stamp, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(!client_alias_matches_source(&install.bin, &artifact_sha256));
+}
+
+#[test]
+#[cfg(unix)]
+fn client_swap_rejects_a_symlink_at_the_activation_stamp() {
+    use std::os::unix::fs::symlink;
+
+    let install = Install::new();
+    let (staged, _) = stage_companion(&install, "gclient");
+    let stamp = install.bin.join(".gobby-source-sha256");
+    symlink("missing-source-stamp", &stamp).unwrap();
+
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert!(report.failure.is_some(), "{report:?}");
+    assert!(report.promoted.is_empty(), "{report:?}");
+    assert_eq!(fs::read(install.binary("gclient")).unwrap(), b"outgoing");
+}
+
+#[test]
+#[cfg(unix)]
 fn companion_swap_refuses_coherent_member_before_probing() {
     let install = Install::new();
     let staged = install.stage("gcode");
