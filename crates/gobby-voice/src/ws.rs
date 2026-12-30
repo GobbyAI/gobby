@@ -166,7 +166,7 @@ pub trait VoiceWsHost: Send + Sync {
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>>;
 
-    /// Hand the capture back to its owner for admission to chat or session ingress.
+    /// Hand the capture back to its owner. `false` acknowledges a reported refusal.
     fn submit_audio<'a>(
         &'a self,
         connection: &'a WsConnection,
@@ -582,8 +582,8 @@ impl VoiceWs {
         let destination = destination(target, frame);
         let enable_speech = admission.defers_speech()
             && matches!(destination, VoiceDestination::Conversation { .. })
-            && self.pending_speech().remove(&connection.id);
-        if self
+            && self.pending_speech().contains(&connection.id);
+        match self
             .host
             .submit_audio(
                 connection,
@@ -594,13 +594,18 @@ impl VoiceWs {
                 enable_speech,
             )
             .await
-            .is_err()
         {
-            return send(
-                connection,
-                audio_status(target, request_id, "error", Some(STT_FAILED)),
-            )
-            .await;
+            Ok(true) if enable_speech => {
+                self.pending_speech().remove(&connection.id);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return send(
+                    connection,
+                    audio_status(target, request_id, "error", Some(STT_FAILED)),
+                )
+                .await;
+            }
         }
         Ok(())
     }

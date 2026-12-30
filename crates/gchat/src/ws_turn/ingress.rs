@@ -20,26 +20,23 @@ impl ChatRuntime {
         host: &Arc<dyn TurnHost>,
         frame: &Value,
         voice_admission: Option<&VoiceChatAdmission>,
-    ) -> Result<(), WsHandlerError> {
+    ) -> Result<bool, WsHandlerError> {
         let sender = connection.sender.as_ref();
         let request_id = field(frame, "request_id").unwrap_or_default();
+        let refuse = async |message: &str| error(sender, request_id, message).await.map(|()| false);
         if self.intake_is_closed() {
             return closed_web_turn_error(sender, request_id, field(frame, "conversation_id"))
-                .await;
+                .await
+                .map(|()| false);
         }
         let provider = field(frame, "provider");
         if provider.is_none() && frame.get("provider").is_some_and(|value| !value.is_null()) {
-            return error(sender, request_id, "Invalid provider").await;
+            return refuse("Invalid provider").await;
         }
         if let Some(provider) = provider
             && !PROVIDERS.contains(&provider)
         {
-            return error(
-                sender,
-                request_id,
-                &format!("Invalid provider '{provider}'"),
-            )
-            .await;
+            return refuse(&format!("Invalid provider '{provider}'")).await;
         }
         let effort = frame
             .get("reasoning_effort")
@@ -51,7 +48,7 @@ impl ChatRuntime {
                     && effort.bytes().all(|byte| byte.is_ascii_lowercase())
             }) {
                 Some(effort) => Some(effort),
-                None => return error(sender, request_id, "Invalid reasoning effort").await,
+                None => return refuse("Invalid reasoning effort").await,
             },
             None => None,
         };
@@ -62,7 +59,7 @@ impl ChatRuntime {
                 !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
             })
         {
-            return error(sender, request_id, "Invalid chat content or attachments").await;
+            return refuse("Invalid chat content or attachments").await;
         }
         let id = field(frame, "conversation_id")
             .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
@@ -72,7 +69,7 @@ impl ChatRuntime {
             if admission.target().conversation_id != id
                 || !self.state().voice_admission_matches(connection, admission)
             {
-                return error(sender, request_id, "Chat target is unavailable").await;
+                return refuse("Chat target is unavailable").await;
             }
             if self.live_target(&id).is_none()
                 && host
@@ -83,7 +80,7 @@ impl ChatRuntime {
                     .as_ref()
                     != Some(admission.target())
             {
-                return error(sender, request_id, "Chat target is unavailable").await;
+                return refuse("Chat target is unavailable").await;
             }
             Some(admission.target().clone())
         } else {
@@ -91,17 +88,17 @@ impl ChatRuntime {
                 Some(target) => Some(target),
                 None => match host.resolve(&id, None).await {
                     Ok(target) => target,
-                    Err(_) => return error(sender, request_id, "Chat target is unavailable").await,
+                    Err(_) => return refuse("Chat target is unavailable").await,
                 },
             }
         };
         let Some(target) = target.filter(|target| {
             permits(connection, frame, &id, target) && self.active_target_matches(target)
         }) else {
-            return error(sender, request_id, "Chat target is unavailable").await;
+            return refuse("Chat target is unavailable").await;
         };
         if !self.pending_target_matches(&id, Some(&target)) {
-            return error(sender, request_id, "Chat target is unavailable").await;
+            return refuse("Chat target is unavailable").await;
         }
         let speech_preference = frame.get("tts_enabled").and_then(Value::as_bool);
         if voice_admission.is_none()
@@ -128,9 +125,10 @@ impl ChatRuntime {
         if voice_admission.is_some() {
             delivery.voice_speech = speech_preference;
         }
-        self.admit_preparation(host, request, delivery, &connection.caller, effort, lock)
+        let (admitted, _) = self
+            .admit_preparation(host, request, delivery, &connection.caller, effort, lock)
             .await;
         drop(guard);
-        Ok(())
+        Ok(admitted)
     }
 }

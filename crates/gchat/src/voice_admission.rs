@@ -131,7 +131,7 @@ impl ChatRuntime {
         connection: &WsConnection,
         admission: &VoiceChatAdmission,
         mut frame: Value,
-    ) -> Result<(), WsHandlerError> {
+    ) -> Result<bool, WsHandlerError> {
         let host = self.turn_host.as_ref().ok_or(WsHandlerError)?;
         let fields = frame.as_object_mut().ok_or(WsHandlerError)?;
         let target = admission.target();

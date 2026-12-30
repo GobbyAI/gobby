@@ -117,7 +117,7 @@ impl ChatRuntime {
         caller: &Caller,
         effort: Option<&str>,
         lock: Arc<Mutex<()>>,
-    ) -> oneshot::Receiver<Result<(), WsHandlerError>> {
+    ) -> (bool, oneshot::Receiver<Result<(), WsHandlerError>>) {
         let owner = delivery.owner();
         let (mut ended, receiver) = oneshot::channel();
         let target = &request.target;
@@ -132,13 +132,13 @@ impl ChatRuntime {
         };
         if self.intake_is_closed() {
             let _ = ended.send(refuse_closed().await);
-            return receiver;
+            return (false, receiver);
         }
         if let Err(message) = self.supersede_running(host.as_ref(), target, owner).await {
             let result =
                 preparation_error(delivery.sender.as_ref(), &request, owner, &message).await;
             let _ = ended.send(result);
-            return receiver;
+            return (false, receiver);
         }
         let launched = self.is_launch(target);
         let host = host.clone();
@@ -178,7 +178,7 @@ impl ChatRuntime {
                     error(delivery.sender.as_ref(), &request.request_id, message).await
                 };
                 let _ = ended.send(result);
-                return receiver;
+                return (false, receiver);
             }
         };
         let voice_speech = delivery.voice_speech.and_then(|enabled| {
@@ -411,7 +411,7 @@ impl ChatRuntime {
             }
             completion.send_replace(Some(cleanup));
         });
-        receiver
+        (true, receiver)
     }
 
     fn is_pending_generation(&self, target: &TurnIdentity, token: &Arc<()>) -> bool {

@@ -221,8 +221,7 @@ impl VoiceWsHost for NativeVoiceWsHost {
                 return self
                     .chat
                     .submit_voice_transcript(connection, admission, frame)
-                    .await
-                    .map(|()| true);
+                    .await;
             }
             if recording.defers_speech() {
                 return Err(WsHandlerError);

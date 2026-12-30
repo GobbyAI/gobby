@@ -275,7 +275,10 @@ impl ChatRuntime {
         }
         let host = self.turn_host.as_ref()?;
         let result = match kind {
-            "chat_message" => self.start_turn(connection, host, frame, None).await,
+            "chat_message" => self
+                .start_turn(connection, host, frame, None)
+                .await
+                .map(|_| ()),
             "stop_chat" => self.stop_turn(connection, host.as_ref(), frame).await,
             "clear_chat" => {
                 self.clean_turn(connection, host, frame, TurnEnd::Clear)

@@ -106,7 +106,7 @@ impl ChatRuntime {
             live_config: self.live_configuration(&id),
             injected_context: None,
         };
-        let finished = self
+        let (_, finished) = self
             .admit_preparation(
                 &host,
                 request,
