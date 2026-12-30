@@ -558,15 +558,15 @@ fn serve_daemon_port(hub: &Hub) -> anyhow::Result<Receiver<String>> {
     Ok(requests)
 }
 
-/// Syncs a home that holds one server file and returns the output and the server's stored ID.
-fn sync_a_server_file(hub: &mut Hub) -> anyhow::Result<(Output, String)> {
+/// Syncs a home that holds one server file whose template sets `env`.
+fn sync_a_server_file_with(hub: &Hub, env: &str) -> anyhow::Result<Output> {
     let mcp = hub.home.path().join("mcp");
+    let template = format!(
+        "name: fixture-template\ndescription: Fixture\nversion: 1\nenabled: true\n\
+         transport: stdio\ncommand: fixture-command\nenv: {env}\n"
+    );
     for (folder, text) in [
-        (
-            "templates",
-            "name: fixture-template\ndescription: Fixture\nversion: 1\nenabled: true\n\
-             transport: stdio\ncommand: fixture-command\n",
-        ),
+        ("templates", template.as_str()),
         (
             "servers",
             "name: fixture-server\ntemplate: fixture-template\n",
@@ -581,6 +581,12 @@ fn sync_a_server_file(hub: &mut Hub) -> anyhow::Result<(Output, String)> {
         .env_remove("GOBBY_PROJECT_ID")
         .output()?;
     assert_succeeded(&output);
+    Ok(output)
+}
+
+/// Syncs a home that holds one server file and returns the output and the server's stored ID.
+fn sync_a_server_file(hub: &mut Hub) -> anyhow::Result<(Output, String)> {
+    let output = sync_a_server_file_with(hub, "{}")?;
     let id = hub
         .client
         .query_one(
@@ -589,6 +595,29 @@ fn sync_a_server_file(hub: &mut Hub) -> anyhow::Result<(Output, String)> {
         )?
         .get(0);
     Ok((output, id))
+}
+
+#[test]
+fn a_server_file_with_a_reserved_name_is_not_stored() -> anyhow::Result<()> {
+    let mut hub = Hub::new(ready_database().expect("test hub"))?;
+
+    let output = sync_a_server_file_with(&hub, "{GOBBY_FIXTURE: fixture-value}")?;
+
+    let stored: i64 = hub
+        .client
+        .query_one(
+            "SELECT count(*) FROM mcp_servers WHERE name = 'fixture-server'",
+            &[],
+        )?
+        .get(0);
+    assert_eq!(stored, 0, "the reserved name was stored");
+    let warnings = stderr(&output);
+    assert!(
+        warnings.contains("Instance 'fixture-server': MCP env \"GOBBY_FIXTURE\""),
+        "{warnings}"
+    );
+    assert!(!warnings.contains("fixture-value"), "{warnings}");
+    Ok(())
 }
 
 #[test]
