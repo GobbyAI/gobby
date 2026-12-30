@@ -149,10 +149,10 @@ impl NoulBatch<'_> {
         let probabilities = outcomes
             .into_iter()
             .map(|(index, outcome)| {
-                let probability = outcome["answer"]["probability"]
+                outcome["answer"]["probability"]
                     .as_f64()
-                    .ok_or("parse_error")?;
-                Ok((index, probability))
+                    .map(|probability| (index, probability))
+                    .ok_or("parse_error")
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(NoulBatchResult {
