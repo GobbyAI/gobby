@@ -22,6 +22,7 @@ use super::full_daemon::python_seed;
 mod auth;
 mod census;
 mod cron_gate;
+mod cron_mcp;
 mod cron_output;
 mod listener;
 mod native_drain;
