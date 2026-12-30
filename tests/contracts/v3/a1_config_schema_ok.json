@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:78d89a53890bca988a4f1bc28e7f1f775e0fd0d7"
+    "head:3d9f620eceabb705bb5e767d56e69f670c344383"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -2295,6 +2295,16 @@
           "default": 1000,
           "description": "Milliseconds a returned pool connection may spend resetting before discard."
         },
+        "database_concurrency.serve_pool_acquire_timeout_ms": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Milliseconds the native serve pool may spend acquiring a connection."
+        },
         "databases.falkordb.graph_min_score": {
           "type": "number",
           "namespace": "databases",
@@ -2500,6 +2510,26 @@
           "machineExport": false,
           "default": null,
           "description": "Path to custom user prompt template (e.g., 'expansion/user')"
+        },
+        "gobby-tasks.expansion.repository_context_file_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16384,
+          "description": "Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt"
+        },
+        "gobby-tasks.expansion.repository_context_total_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 65536,
+          "description": "Maximum combined source bytes contributed by repository files to an expansion prompt"
         },
         "gobby-tasks.expansion.system_prompt_path": {
           "type": [
@@ -3090,7 +3120,7 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 2.0,
+          "default": 8.0,
           "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it."
         },
         "hooks.compact_ghost_wait_seconds": {
@@ -3652,6 +3682,26 @@
           "machineExport": false,
           "default": 10,
           "description": "Default number of results to return for semantic search"
+        },
+        "mcp_discovery.failure_suggestion_timeout_ms": {
+          "type": "integer",
+          "namespace": "mcp_discovery",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Maximum time in milliseconds to produce a failure suggestion in native MCP discovery."
+        },
+        "mcp_discovery.vector_page_size": {
+          "type": "integer",
+          "namespace": "mcp_discovery",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 100,
+          "description": "Number of upstream vector results requested per page in native MCP discovery."
         },
         "mcp_exposure.mode": {
           "type": "string",
@@ -4298,6 +4348,16 @@
           "machineExport": false,
           "default": 10000,
           "description": "Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list)."
+        },
+        "node_checkouts.marker_max_bytes": {
+          "type": "integer",
+          "namespace": "node_checkouts",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum project marker bytes read when admitting a node checkout."
         },
         "node_reports.max_pending_bytes_per_machine": {
           "type": "integer",

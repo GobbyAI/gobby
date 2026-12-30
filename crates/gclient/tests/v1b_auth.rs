@@ -48,6 +48,7 @@ impl KeyFixture {
             cwd: home.path().to_path_buf(),
             gobby_home: home.path().to_path_buf(),
             bin_dir: home.path().join("bin"),
+            cargo_target_dir: None,
             search_path: None,
             session: None,
             daemon_url: Some(daemon.url().to_owned()),

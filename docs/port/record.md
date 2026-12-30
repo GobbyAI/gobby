@@ -12022,6 +12022,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 ### Native MCP transport (#27504)
 
 - Failed opens retain the Python SDK's status and body. Native MCP issues a session ID only after it accepts initialization and creates an owned entry. A failed open omits the provisional session header the SDK can issue.
+- An unbound operator or browser call that carries `X-Gobby-Session-Id` or `X-Gobby-Project-Id` goes to Python, which takes the call's project from `X-Gobby-Project-Id` alone. Its lookup by `X-Gobby-Session-Id` (`src/gobby/servers/middleware/project_context.py`) never runs, because nothing sets `app.state.session_manager`, so a call with only that header has no project. Without either header Rust answers the call.
 - Memory activation requires #26026 and #27504 to close. On the named integrated tip with #27503 and #26966, verify untracked operator Memory over an initialized native transport makes zero native before-tool, Python policy and Python tool calls, and verify the bound control runs its expected hook.
 
 ### #27521 Native external MCP servers in serve (dormant)
@@ -12271,3 +12272,18 @@ Differences from Python:
 Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
 
 Follow-up: #27597.
+
+### #27603 Terminal binding after a refused session start
+
+- A pane can be orphaned while its shell and CLI still run, for example after its terminal host was lost. A session start from that CLI kept no binding: native released it without comparing the terminals. Now native compares them. The binding stays when the pane is still the CLI's own, or when its shell cannot be read. It is released when the CLI runs on another terminal or the shell's process ID was reused.
+- An orphaned pane never takes a new binding. An exited pane releases as before.
+- A CLI on a different terminal than its pane's shell, such as one nested in another terminal program, stays refused as in Python. It gets no binding and no typed delivery, and its start still releases an earlier one.
+- This does not cover the binding that session gobby#23464 lost. That session ran in the nested layout.
+- Source only. It takes effect with the native session start.
+
+### #27610 Project settings at a Stop
+
+- A Stop reads the project settings of the session's own folder: the main checkout, or a worktree or clone registered for the same project and machine, in any status.
+- **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
+- **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
+- The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
