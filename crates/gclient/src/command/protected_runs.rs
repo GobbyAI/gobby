@@ -90,7 +90,7 @@ async fn clear_with_probe(
     wait: bool,
     mut step: impl FnMut(&str, bool),
 ) -> bool {
-    let Some(mut runs) = checked_runs(probe(FETCH_TIMEOUT).await, &mut step) else {
+    let Some(mut runs) = checked_runs(probe(FETCH_TIMEOUT).await, force, &mut step) else {
         return false;
     };
     if runs.is_empty() {
@@ -159,8 +159,8 @@ async fn clear_with_probe(
             );
             return false;
         }
-        let Some(current) = checked_runs(probe(FETCH_TIMEOUT.min(remaining)).await, &mut step)
-        else {
+        let probed = probe(FETCH_TIMEOUT.min(remaining)).await;
+        let Some(current) = checked_runs(probed, force, &mut step) else {
             return false;
         };
         if current.is_empty() {
@@ -171,7 +171,13 @@ async fn clear_with_probe(
     }
 }
 
-fn checked_runs(probe: Probe, step: &mut impl FnMut(&str, bool)) -> Option<Vec<ProtectedRun>> {
+/// Returns the active runs, or `None` when the caller must refuse.
+/// Only `force` passes an unknown answer, after saying so.
+fn checked_runs(
+    probe: Probe,
+    force: bool,
+    step: &mut impl FnMut(&str, bool),
+) -> Option<Vec<ProtectedRun>> {
     let reason = match probe {
         Probe::Refused => return Some(Vec::new()),
         Probe::Unanswered(_) => "the protected-run probe did not receive a complete answer".into(),
@@ -208,6 +214,16 @@ fn checked_runs(probe: Probe, step: &mut impl FnMut(&str, bool)) -> Option<Vec<P
             status.as_u16()
         ),
     };
+    if force {
+        step(
+            &format!(
+                "The daemon's protected-run answer is unknown ({reason}); \
+                 proceeding without knowing whether a cron run is active"
+            ),
+            false,
+        );
+        return Some(Vec::new());
+    }
     step(
         &format!("The daemon was not stopped because {reason}."),
         true,
