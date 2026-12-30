@@ -4,6 +4,7 @@ use std::fs;
 
 use axum::http::Method;
 use gobby_core::grant::GRANT_HEADER;
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_daemon::front_door::admission::matrix::capability_allows;
 use gobby_test_support::http_sender::agent;
 use serde_json::{Value, json};
@@ -56,8 +57,8 @@ fn operator_can_write_preserve_and_unset_a_config_secret() {
     assert_eq!(written.1[SECRET_KEY]["is_secret"], true);
     let ciphertext = || {
         let rows = daemon.query(
-            "SELECT encrypted_value FROM secrets WHERE name = 'embeddings_api_key' AND project_id IS NULL",
-            &[],
+            "SELECT encrypted_value FROM secrets WHERE name = 'embeddings_api_key' AND project_id = $1::text::uuid",
+            &[&GLOBAL_PROJECT_ID],
         );
         assert_eq!(rows.len(), 1);
         rows[0].get::<_, String>(0)
@@ -108,8 +109,8 @@ fn operator_can_write_preserve_and_unset_a_config_secret() {
     assert!(unset.1.get(SECRET_KEY).is_none());
     assert_eq!(unset.1[PUBLIC_KEY], written.1[PUBLIC_KEY]);
     let rows = daemon.query(
-        "SELECT count(*) FROM secrets WHERE name = 'embeddings_api_key' AND project_id IS NULL",
-        &[],
+        "SELECT count(*) FROM secrets WHERE name = 'embeddings_api_key' AND project_id = $1::text::uuid",
+        &[&GLOBAL_PROJECT_ID],
     );
     assert_eq!(rows[0].get::<_, i64>(0), 0);
     daemon.teardown();
