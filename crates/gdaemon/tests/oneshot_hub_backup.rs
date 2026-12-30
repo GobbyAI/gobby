@@ -37,7 +37,7 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
     if let Some(action) = std::env::var_os(COPY) {
         let arguments = match action.to_str() {
             Some("run") => vec!["hub-backup", "run"],
-            Some("preflight") => vec!["hub-backup", "preflight"],
+            Some("preflight") => vec!["hub-backup", "preflight", "--output", "unused"],
             Some("restore") => vec!["hub-backup", "restore", "unused"],
             Some("missing-action") => vec!["hub-backup"],
             _ => anyhow::bail!("unexpected admission fixture"),
