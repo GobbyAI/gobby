@@ -350,7 +350,8 @@ fn expands_named_node_account_home() -> Result<()> {
         .expect("node test user has an account record");
     let requested = format!("~{}/gobby-checkout-read-notes", account.name);
     let expected =
-        gobby_core::deployment::resolve_links(&account.dir.join("gobby-checkout-read-notes"))?;
+        gobby_core::deployment::resolve_links(&account.dir.join("gobby-checkout-read-notes"))
+            .map_err(|_| anyhow::anyhow!("could not resolve the node test account home"))?;
 
     let reply = fixture
         .read(&fixture.root, &[Path::new(&requested)], Some(32))
