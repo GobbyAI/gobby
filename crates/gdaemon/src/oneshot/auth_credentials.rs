@@ -45,7 +45,7 @@ pub(super) fn run(caller: Caller) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("Error: {error}");
+            let _ = writeln!(io::stderr().lock(), "Error: {error}");
             1
         }
     }
