@@ -17,6 +17,7 @@ const GDAEMON: &str = r#"#!/bin/sh
 echo "gdaemon $*" >> "$GOBBY_HOME/calls"
 case "$2" in
 settings) cat "$GOBBY_HOME/settings.json" ;;
+previous-web-dir) cat "$GOBBY_HOME/previous-web-dir.json" ;;
 exposure-status) printf 'Web UI exposure: off\nMCP exposure: off\n' ;;
 *) echo "answer of $2"; echo "complaint of $2" >&2; exit 3 ;;
 esac
@@ -111,6 +112,13 @@ impl Machine {
             settings[name] = value.clone();
         }
         fs::write(self.home.join("settings.json"), settings.to_string()).expect("settings");
+        let folder = settings["previous_web_dir"].to_string();
+        fs::write(self.home.join("previous-web-dir.json"), folder).expect("web folder");
+    }
+
+    /// Without its hub, `gdaemon` cannot answer `ui settings`.
+    fn lose_hub(&self) {
+        fs::remove_file(self.home.join("settings.json")).expect("remove the settings");
     }
 
     fn web(&self) -> PathBuf {
@@ -366,7 +374,7 @@ fn a_server_is_started_shown_and_stopped() {
     };
     let web = machine.web();
     let settings = json!({"port": port, "web_dir": web, "previous_web_dir": web});
-    machine.set(settings);
+    machine.set(settings.clone());
     fs::write(machine.home.join("serve"), "").expect("serve");
 
     let started = machine.run(&["start"]);
@@ -412,8 +420,10 @@ fn a_server_is_started_shown_and_stopped() {
         format!("UI dev server started (PID: {next}) at {url}\n")
     );
 
+    machine.lose_hub();
     machine.run(&["stop"]).is(0, "UI server stopped\n", "");
     assert!(!machine.pid_file().exists());
+    machine.set(settings);
     machine.run(&["status"]).is(
         0,
         &format!("Web UI: Enabled (mode: auto -> dev)\n  Status: Stopped\n{exposure}"),
@@ -447,6 +457,7 @@ fn a_start_that_cannot_serve_says_so() {
 #[test]
 fn stop_leaves_other_processes_alone() {
     let machine = Machine::with_web(json!({}));
+    machine.lose_hub();
     let mut stranger = Stranger::start(&machine.web());
     let pid = stranger.0.id();
 

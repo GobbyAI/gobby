@@ -1,4 +1,4 @@
-//! `gdaemon ui`: the parts of the `gobby ui` verbs that need the hub.
+//! `gdaemon ui`: what the `gobby ui` verbs need from the hub and from the daemon's own code.
 //!
 //! A port of `src/gobby/cli/exposure_config.py` and of the exposure verbs in
 //! `src/gobby/cli/ui.py`. Agents may run these verbs, as in Python.
@@ -32,9 +32,19 @@ const FUNNEL_PORTS: [u16; 3] = [443, 8443, 10000];
 #[derive(Debug, clap::Args)]
 pub struct Options {
     #[command(subcommand)]
-    action: Action,
+    request: Request,
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum Request {
+    /// Print the folder that a running server was started in, as JSON. Needs no hub, so that a
+    /// server can be stopped while the hub is down.
+    PreviousWebDir,
+    #[command(flatten)]
+    Hub(Action),
+}
+
+/// What needs the hub.
 #[derive(Debug, clap::Subcommand)]
 enum Action {
     /// Serve the web UI on this node's tailnet, and record the choice.
@@ -69,7 +79,11 @@ enum Action {
 }
 
 pub fn run(options: Options, _caller: Caller) -> i32 {
-    match perform(options.action) {
+    let answer = match options.request {
+        Request::PreviousWebDir => Ok(json!(find_web_dir(None)).to_string()),
+        Request::Hub(action) => perform(action),
+    };
+    match answer {
         Ok(text) => {
             println!("{text}");
             0
@@ -260,32 +274,30 @@ fn describe(label: &str, mode: &str, status: Option<RouteStatus>) -> String {
     format!("{label} exposure: {mode} ({state}; Funnel {funnel})")
 }
 
-/// What the client needs to start, stop and build the web UI.
-fn settings(home: &Path, bootstrap: &HubDatabaseBootstrap, values: &Map<String, Value>) -> String {
-    let ui = UiSettings::from_values(values);
+/// The web source folder. Without `configured`, only the working folder and the environment
+/// decide.
+fn find_web_dir(configured: Option<&str>) -> Option<String> {
     let environment: Environment = std::env::vars_os().collect();
-    let cwd = std::env::current_dir().ok();
-    let package = package_from_env(&environment);
-    let search = WebDirSearch {
-        configured: ui.web_dir.as_deref(),
+    let found = WebDirSearch {
+        configured,
         source_required: true,
-        cwd: cwd.as_deref(),
-        package: package.as_deref(),
+        cwd: std::env::current_dir().ok().as_deref(),
+        package: package_from_env(&environment).as_deref(),
         environment: &environment,
-    };
-    let web_dir = search.find();
-    let previous_web_dir = WebDirSearch {
-        configured: None,
-        ..search
     }
     .find();
+    found.map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// What the client needs to start, restart and build the web UI.
+fn settings(home: &Path, bootstrap: &HubDatabaseBootstrap, values: &Map<String, Value>) -> String {
+    let ui = UiSettings::from_values(values);
     let configured_logs = values
         .get("logging.dir")
         .and_then(Value::as_str)
         .filter(|dir| !dir.is_empty())
         .map(Path::new);
     let logs = logging::resolve_dir(&|name| std::env::var(name).ok(), configured_logs, home);
-    let text = |path: PathBuf| path.to_string_lossy().into_owned();
     json!({
         "enabled": ui.enabled,
         "mode": match ui.mode {
@@ -295,9 +307,9 @@ fn settings(home: &Path, bootstrap: &HubDatabaseBootstrap, values: &Map<String, 
         },
         "host": ui.host,
         "port": bootstrap.ui_port,
-        "web_dir": web_dir.map(text),
-        "previous_web_dir": previous_web_dir.map(text),
-        "log_file": text(logs.join("ui.log")),
+        "web_dir": find_web_dir(ui.web_dir.as_deref()),
+        "previous_web_dir": find_web_dir(None),
+        "log_file": logs.join("ui.log").to_string_lossy(),
         "daemon_port": bootstrap.daemon_port,
         "ws_port": bootstrap.websocket_port,
     })

@@ -1,13 +1,13 @@
 //! The `gobby ui` verbs that expose, start, stop and build the web UI: `src/gobby/cli/ui.py`.
 //!
-//! `gdaemon ui` does what needs the hub: the exposure changes, and reading the settings.
+//! `gdaemon ui` changes the exposure, reads the settings and finds the web folder.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gobby_core::vite_process::{
     running_pid, spawn, stop, Environment, SpawnRequest, StopRequest, SystemProcesses,
 };
-use serde::Deserialize;
+use serde::{de::DeserializeOwned, Deserialize};
 use tracing::instrument::WithSubscriber as _;
 use tracing::Subscriber;
 
@@ -160,7 +160,7 @@ async fn perform(
         "stop" => stop_server(context).await,
         "restart" => {
             let settings = Settings::read(context).await?;
-            settings.stop(context, true);
+            stop_recorded(context, settings.previous_web_dir.as_deref(), true);
             start(&settings, context).await
         }
         "status" => status(context).await,
@@ -228,16 +228,7 @@ struct Settings {
 
 impl Settings {
     async fn read(context: &OperatorContext) -> Result<Self, OperatorOutput> {
-        let answer = ask(context, "settings").await?;
-        if answer.exit != 0 {
-            // `gdaemon` has said why.
-            return Err(OperatorOutput {
-                exit: answer.exit,
-                ..OperatorOutput::default()
-            });
-        }
-        serde_json::from_str(&answer.stdout)
-            .map_err(|_| failed("Error: the answer of 'gdaemon ui settings' cannot be read\n"))
+        ask_json(context, "settings").await
     }
 
     /// Whether the UI runs on its development server, and how the mode is shown.
@@ -253,17 +244,38 @@ impl Settings {
     fn url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
     }
+}
 
-    /// Blocks for up to 5.5 s. Nothing else runs meanwhile.
-    fn stop(&self, context: &OperatorContext, quiet: bool) -> bool {
-        let request = StopRequest {
-            home: &context.gobby_home,
-            web_dir: self.previous_web_dir.as_deref(),
-            environment: &environment(),
-            quiet,
-        };
-        tracing::subscriber::with_default(messages(), || stop(&request))
+/// Stops the server that `ui.pid` records, which must have been started in `web_dir`. Blocks for
+/// up to 5.5 s. Nothing else runs meanwhile.
+fn stop_recorded(context: &OperatorContext, web_dir: Option<&Path>, quiet: bool) -> bool {
+    let request = StopRequest {
+        home: &context.gobby_home,
+        web_dir,
+        environment: &environment(),
+        quiet,
+    };
+    tracing::subscriber::with_default(messages(), || stop(&request))
+}
+
+/// The JSON answer to `gdaemon ui <question>`.
+async fn ask_json<T: DeserializeOwned>(
+    context: &OperatorContext,
+    question: &str,
+) -> Result<T, OperatorOutput> {
+    let answer = ask(context, question).await?;
+    if answer.exit != 0 {
+        // `gdaemon` has said why.
+        return Err(OperatorOutput {
+            exit: answer.exit,
+            ..OperatorOutput::default()
+        });
     }
+    serde_json::from_str(&answer.stdout).map_err(|_| {
+        failed(&format!(
+            "Error: the answer of 'gdaemon ui {question}' cannot be read\n"
+        ))
+    })
 }
 
 /// Runs `gdaemon ui <question>` and returns what it printed.
@@ -328,7 +340,9 @@ async fn stop_server(context: &OperatorContext) -> Result<OperatorOutput, Operat
     if running_pid(&context.gobby_home, &SystemProcesses).is_none() {
         return Ok(printed("UI server is not running\n"));
     }
-    if Settings::read(context).await?.stop(context, false) {
+    // The settings need the hub, which can be down.
+    let web_dir: Option<PathBuf> = ask_json(context, "previous-web-dir").await?;
+    if stop_recorded(context, web_dir.as_deref(), false) {
         Ok(printed("UI server stopped\n"))
     } else {
         Err(failed("Failed to stop UI server\n"))

@@ -511,6 +511,12 @@ fn the_settings_name_the_folders_ports_and_log() {
     expected["web_dir"] = json!(world.path("configured"));
     expected["log_file"] = json!(world.path("logs/ui.log"));
     assert_eq!(settings(), expected);
+
+    // `gobby ui stop` works without the hub.
+    fs::remove_file(world.path("home/bootstrap.yaml")).expect("remove bootstrap.yaml");
+    world.fails(&["settings"], "bootstrap.yaml cannot be read");
+    let folder = json!(world.path("cwd/web"));
+    world.succeeds(&["previous-web-dir"], &format!("{folder}\n"));
     assert_eq!(world.calls(), "");
     world.finish();
 }
