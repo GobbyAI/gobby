@@ -205,6 +205,9 @@ async fn store_row(
             file.name
         )));
     }
+    if let Some(refusal) = write::reserved_refusal(&row) {
+        return Ok(Err(format!("Instance '{}': {refusal}", file.name)));
+    }
     let written = if created {
         write::create(transaction, &row).await?
     } else {
