@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:8cf2ec75bc8d0d7a1546d9fa48b4c5a16dd19319"
+    "head:78d89a53890bca988a4f1bc28e7f1f775e0fd0d7"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -301,6 +301,8 @@
           "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
+          "retention_batch_limit": 500,
+          "retention_days": 30,
           "webhook_base_url": "",
           "webhook_max_body_bytes": 1048576,
           "webhook_max_verifications": 16,
@@ -367,6 +369,7 @@
         },
         "gobby-tasks": {
           "enabled": true,
+          "plan_file_max_bytes": 8388608,
           "show_result_on_create": false,
           "expansion": {
             "candidates": [
@@ -661,6 +664,7 @@
           "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
           "composer_submit_wait_seconds": 120.0,
+          "edit_claim_wait_ms": 250,
           "grok_pending_message_selection": 16,
           "hold_answer_margin_seconds": 30.0,
           "inline_mcp_credential_ttl_seconds": 30,
@@ -835,7 +839,10 @@
         },
         "node_reports": {
           "max_pending_bytes_per_machine": 16777216,
-          "max_request_bytes": 8388608
+          "max_request_bytes": 8388608,
+          "reconcile_initial_delay_seconds": 5,
+          "reconcile_interval_seconds": 30,
+          "reconcile_stop_timeout_seconds": 5
         },
         "pipelines": {
           "nesting_depth_limit": 10,
@@ -936,7 +943,11 @@
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
           "transcript_processing_interval_minutes": 5,
-          "workflow_audit_retention_days": 7
+          "workflow_audit_retention_days": 7,
+          "wake_replay_delay": {
+            "max_seconds": 240,
+            "min_seconds": 15
+          }
         },
         "session_summary": {
           "candidates": [
@@ -1193,6 +1204,7 @@
           "mode": "permissive"
         },
         "websocket": {
+          "broadcast_queue_max_bytes": 67108864,
           "enabled": true,
           "ping_interval": 30,
           "ping_timeout": 10
@@ -1510,6 +1522,8 @@
           "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
+          "retention_batch_limit": 500,
+          "retention_days": 30,
           "webhook_base_url": "",
           "webhook_max_body_bytes": 1048576,
           "webhook_max_verifications": 16,
@@ -1576,6 +1590,7 @@
         },
         "gobby-tasks": {
           "enabled": true,
+          "plan_file_max_bytes": 8388608,
           "show_result_on_create": false,
           "expansion": {
             "candidates": [
@@ -1870,6 +1885,7 @@
           "codex_window_search_seconds": 2.0,
           "compact_ghost_wait_seconds": 5.0,
           "composer_submit_wait_seconds": 120.0,
+          "edit_claim_wait_ms": 250,
           "grok_pending_message_selection": 16,
           "hold_answer_margin_seconds": 30.0,
           "inline_mcp_credential_ttl_seconds": 30,
@@ -2044,7 +2060,10 @@
         },
         "node_reports": {
           "max_pending_bytes_per_machine": 16777216,
-          "max_request_bytes": 8388608
+          "max_request_bytes": 8388608,
+          "reconcile_initial_delay_seconds": 5,
+          "reconcile_interval_seconds": 30,
+          "reconcile_stop_timeout_seconds": 5
         },
         "pipelines": {
           "nesting_depth_limit": 10,
@@ -2145,7 +2164,11 @@
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
           "transcript_processing_interval_minutes": 5,
-          "workflow_audit_retention_days": 7
+          "workflow_audit_retention_days": 7,
+          "wake_replay_delay": {
+            "max_seconds": 240,
+            "min_seconds": 15
+          }
         },
         "session_summary": {
           "candidates": [
@@ -2402,6 +2425,7 @@
           "mode": "permissive"
         },
         "websocket": {
+          "broadcast_queue_max_bytes": 67108864,
           "enabled": true,
           "ping_interval": 30,
           "ping_timeout": 10

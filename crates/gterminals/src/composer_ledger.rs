@@ -138,6 +138,8 @@ struct Entry {
     #[serde(default)]
     human_seq: u64,
     #[serde(default)]
+    input_revision: u64,
+    #[serde(default)]
     typed_seq: u64,
     #[serde(rename = "unsafe")]
     blocked: Option<BlockReason>,
@@ -235,6 +237,15 @@ impl ComposerLedger {
             return false;
         }
         !self.unreadable_snapshot && matches!(self.subscription, Subscription::Live)
+    }
+
+    /// Comparable only within the same host epoch and continuously tracked pane.
+    pub fn input_revision(&self, terminal_id: &str, epoch: &str) -> Option<u64> {
+        if !self.delivery_ready() || self.host_cursor()?.0 != epoch {
+            return None;
+        }
+        let revision = self.terminals.get(terminal_id)?.input_revision;
+        (revision != 0).then_some(revision)
     }
 
     /// Compare this before each clear step and settlement. Daemon erase steps
@@ -527,6 +538,30 @@ impl ComposerLedger {
         self.terminals.get(terminal_id)?.unconsumed_submit_at()
     }
 
+    /// A human Enter later than any gap, observed on a currently tracked host feed.
+    pub fn human_enter_for_delivery(&self, terminal_id: &str, submitted_at: f64) -> Option<f64> {
+        if !self.delivery_ready() {
+            return None;
+        }
+        let entry = self.terminals.get(terminal_id)?;
+        (entry.flagged_seq > entry.clean_seq.max(entry.unsafe_seq)
+            && entry.daemon_enter_at.is_none())
+        .then_some(entry.flagged_at?)
+        .filter(|at| *at <= submitted_at)
+    }
+
+    /// Settle this proved Enter without clearing any draft entered after it.
+    pub fn settle_human_enter_for_delivery(&mut self, terminal_id: &str, submitted_at: f64) {
+        if self
+            .human_enter_for_delivery(terminal_id, submitted_at)
+            .is_some()
+            && let Some(entry) = self.terminals.get_mut(terminal_id)
+        {
+            entry.clean_seq = entry.flagged_seq;
+            next(&mut self.seq);
+        }
+    }
+
     /// Capture a pending human submit's identity before reading its transcript.
     pub fn pending_human_submits(&self) -> Vec<(String, u64, f64)> {
         if !self.delivery_ready() {
@@ -578,10 +613,12 @@ impl ComposerLedger {
     }
 
     fn reset_entry(&mut self, terminal_id: &str) {
+        let seq = next(&mut self.seq);
         self.terminals.insert(
             terminal_id.into(),
             Entry {
-                clean_seq: next(&mut self.seq),
+                clean_seq: seq,
+                input_revision: seq,
                 ..Entry::default()
             },
         );
@@ -637,11 +674,13 @@ impl ComposerLedger {
         if let Some(ids) = changed {
             for id in ids {
                 if let Some(entry) = self.terminals.get_mut(*id) {
+                    entry.input_revision = seq;
                     entry.block(BlockReason::Gap, seq);
                 }
             }
         } else {
             for entry in self.terminals.values_mut() {
+                entry.input_revision = seq;
                 entry.block(BlockReason::Gap, seq);
             }
         }
@@ -830,6 +869,7 @@ impl Entry {
     }
 
     fn activity(&mut self, seq: u64, event: HumanInput<'_>) {
+        self.input_revision = seq;
         if event.effect == InputEffect::Edit {
             self.typed_seq = seq;
         }

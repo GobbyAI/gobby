@@ -50,7 +50,7 @@ const UNREACHABLE_HUB: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:9/go
 /// Bounds only a hang: no outcome depends on it.
 const HANG_LIMIT: Duration = Duration::from_secs(60);
 
-type Verification = Pin<Box<dyn Future<Output = anyhow::Result<Option<String>>> + Send>>;
+type Verification = Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send>>;
 
 #[derive(Default)]
 struct Gate {
@@ -119,7 +119,7 @@ impl Drop for OpenOnDrop {
 }
 
 /// Polls every call once, so each one either starts its derivation or waits for a permit.
-async fn poll_each_once(calls: &mut [Verification]) -> Vec<Poll<anyhow::Result<Option<String>>>> {
+async fn poll_each_once(calls: &mut [Verification]) -> Vec<Poll<anyhow::Result<bool>>> {
     poll_fn(|context| {
         Poll::Ready(
             calls
@@ -134,8 +134,8 @@ async fn poll_each_once(calls: &mut [Verification]) -> Vec<Poll<anyhow::Result<O
 /// Each call's result, rendered so a refusal shows its message.
 async fn finish(
     calls: Vec<Verification>,
-    first_polls: Vec<Poll<anyhow::Result<Option<String>>>>,
-) -> Vec<Result<Option<String>, String>> {
+    first_polls: Vec<Poll<anyhow::Result<bool>>>,
+) -> Vec<Result<bool, String>> {
     let mut results = Vec::new();
     for (call, first_poll) in calls.into_iter().zip(first_polls) {
         let result = match first_poll {
@@ -198,7 +198,9 @@ async fn verifications_beyond_the_executor_size_queue_and_never_exceed_it() {
             Box::pin(async move {
                 let email = PyStr::from_text(MALFORMED_EMAIL.to_owned());
                 let password = PyStr::from_text("a password".to_owned());
-                verify_password(Some(&pool), &permits, &kdf, &email, &password).await
+                verify_password(Some(&pool), &permits, &kdf, &email, &password)
+                    .await
+                    .map(|verified| verified.is_some())
             }) as Verification
         })
         .collect();
@@ -217,7 +219,7 @@ async fn verifications_beyond_the_executor_size_queue_and_never_exceed_it() {
     );
     assert_eq!(
         results,
-        vec![Ok(None); calls_made],
+        vec![Ok(false); calls_made],
         "every call completes, none refused"
     );
 }

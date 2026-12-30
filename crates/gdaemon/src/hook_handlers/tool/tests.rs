@@ -1,7 +1,8 @@
-use std::{future::ready, sync::Mutex};
+use std::{future::ready, sync::Mutex, time::Duration};
 
 use super::*;
-use crate::hook_handlers::test_support::event;
+use crate::hook_handlers::test_support::{event, logged};
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_workflows::event::{HookDecision, HookEventType, SessionSource};
 use serde_json::json;
 
@@ -751,6 +752,94 @@ async fn before_tool_shell_receipt_requires_a_proven_mutating_shell() {
         &trace,
     )
     .await;
+}
+
+const SECRET: &str = "private-fixture-text";
+
+/// The failure left one line with its session and `reason`. Best-effort steps keep their own.
+fn assert_logged_once(lines: &[String], reason: &str) {
+    let failures: Vec<_> = lines
+        .iter()
+        .filter(|line| !line.contains("BeforeTool effect failed"))
+        .collect();
+    assert_eq!(failures.len(), 1, "{reason}: {lines:?}");
+    for part in [
+        "WARN",
+        &format!("session_id={SESSION}"),
+        &format!("reason={reason}"),
+    ] {
+        assert!(failures[0].contains(part), "{part}: {lines:?}");
+    }
+    assert!(
+        !lines.iter().any(|line| line.contains(SECRET)),
+        "{reason}: {lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn before_tool_skill_failures_log_their_reason_once_without_the_input() {
+    let mut listed = tool("Skill");
+    listed.data.insert("tool_input".into(), json!([SECRET]));
+    let mut unreadable = tool("Skill");
+    unreadable
+        .data
+        .insert("tool_input".into(), json!({"skill": SECRET}));
+    for (mut event, ports, reason) in [
+        (listed, Ports::bound(), "skill input not an object"),
+        (
+            unreadable,
+            Ports::bound().fault(Fault::SkillUnreadable),
+            "installed skills unreadable",
+        ),
+    ] {
+        let (answer, lines) = logged(before_tool(&mut event, &ports)).await;
+        assert!(answer.is_err(), "{reason}: {answer:?}");
+        assert_logged_once(&lines, reason);
+    }
+}
+
+#[tokio::test]
+async fn before_tool_steps_past_the_cutoff_log_it_once_without_the_input() -> anyhow::Result<()> {
+    // Nothing listens there: the capture only carries the cutoff.
+    let pool = Pool::build(
+        "postgresql://nobody@127.0.0.1:1/none",
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-tool-cutoff-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?;
+    let mut without_project = Ports::bound();
+    without_project.admission.project_id = None;
+    let ownership = "ownership preparation cutoff passed";
+    for (name, ports, reason) in [
+        ("Read", without_project, "cutoff passed"),
+        ("Skill", Ports::bound(), "cutoff passed"),
+        ("Edit", Ports::bound(), ownership),
+    ] {
+        let mut event = tool(name);
+        event
+            .data
+            .insert("tool_input".into(), json!({"file_path": SECRET}));
+        let (answer, lines) = logged(
+            pool.capture_fence()
+                .with_cutoff(tokio::time::Instant::now(), Duration::from_secs(1))
+                .scope(before_tool(&mut event, &ports)),
+        )
+        .await;
+        assert!(
+            matches!(answer, Err(HandlerError::SeamUnavailable { .. })),
+            "{name}: {answer:?}"
+        );
+        assert_logged_once(&lines, reason);
+        // Only the ownership preparation reports how long it ran.
+        assert_eq!(
+            lines.iter().any(|line| line.contains("elapsed_ms=")),
+            reason == ownership,
+            "{name}: {lines:?}"
+        );
+    }
+    Ok(())
 }
 
 const HANDLER_CASES: &str = include_str!(concat!(

@@ -11,9 +11,14 @@
 //! the repair slot as succeeded and the lease is active. Dream runs also wait for the dream
 //! reconcile of the same spawn, because they write memories and read the repaired vectors.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use gobby_core::{
+    embedding_generation::ServingGeneration,
     falkor::GraphClient,
     family::{FamilyContext, LeaseState, lifecycle::HookError},
     postgres_pool::{FenceCapture, Pool, TransactionError},
@@ -26,15 +31,17 @@ use gobby_core::{
     route_family::BoxFut,
 };
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 use crate::{
     config::GraphRead,
     dream::{recovery as dream_recovery, service::DreamBinding},
+    graph::MaintenanceCoordination,
     mcp::surface::class,
     search::{open_graph, run_cypher},
     store::{MemoryStore, RECORD, Result, StoreError, decode},
-    write::projection::reconcile_vector,
+    write::projection::reconcile_vector_for,
 };
 
 /// The recovery slot this repair serves.
@@ -43,7 +50,8 @@ pub(crate) const SLOT: RecoverySlot = RecoverySlot::MemoryProjectionRepair;
 /// The graph repair reads authoritative rows in pages of this size.
 const PAGE: i64 = 500;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const GRAPH_ERROR: StoreError = StoreError::Projection("Memory graph scope repair failed");
+const GRAPH_FAILED: &str = "Memory graph scope repair failed";
+const GRAPH_ERROR: StoreError = StoreError::Projection(GRAPH_FAILED);
 
 const REPAIR_MEMORIES: &str = "UNWIND $memories AS memory
     WITH memory[0] AS memory_id, memory[1] AS project_id, memory[2] AS is_global
@@ -177,13 +185,16 @@ impl NativeRecoveryStep for Repair {
     }
 }
 
-/// One retry-safe pass. Fails when PostgreSQL, the configured graph or the lease is unavailable.
-async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
+async fn repair_pending_vectors(
+    store: &MemoryStore,
+    generation: Option<&ServingGeneration>,
+    check: impl Fn() -> Result<()>,
+) -> Result<(usize, usize)> {
     let mut vectors_repaired = 0;
     let mut failures = 0;
     for row in pending_vectors(store).await? {
-        ensure_lease(ctx)?;
-        match reconcile_vector(store, &row).await {
+        check()?;
+        match reconcile_vector_for(store, &row, generation).await {
             Ok(true) => vectors_repaired += 1,
             Ok(false) => {}
             Err(error) => {
@@ -195,16 +206,39 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
             }
         }
     }
-    let graph = match store.settings().graph_store() {
-        Some(graph) => match graph.resolve(ctx).await {
-            Ok(graph) => repair_graph(store, ctx, graph).await,
-            Err(error) => Err(error),
-        },
-        None => Ok((0, 0)),
-    };
-    let (memories, entities) = *graph.as_ref().unwrap_or(&(0, 0));
+    Ok((vectors_repaired, failures))
+}
+
+/// Refill flagged memory vectors after the managed generation is serving.
+pub async fn refill_pending_vectors(
+    pool: Arc<Pool>,
+    ctx: FamilyContext,
+    generation: &ServingGeneration,
+) {
+    let store = MemoryStore::new(pool, ctx);
+    if let Err(error) = repair_pending_vectors(&store, Some(generation), || {
+        generation
+            .lease
+            .assert_serving()
+            .map_err(|_| StoreError::Projection("memory serving lease is not active"))
+    })
+    .await
+    {
+        tracing::warn!(
+            error_class = class(&error),
+            "Managed memory vector refill stopped"
+        );
+    }
+}
+
+/// One retry-safe pass. Fails when PostgreSQL or the lease is unavailable. An unavailable graph
+/// is logged and left for a later pass.
+async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
+    let (vectors_repaired, mut failures) =
+        repair_pending_vectors(store, None, || ensure_lease(ctx)).await?;
+    let graph = repair_graph_scopes(store, ctx, true).await;
+    let (memories, entities) = graph.as_ref().ok().copied().flatten().unwrap_or_default();
     if let Err(error) = &graph {
-        // Python logs the graph failure and reports it; here it also keeps admission closed.
         tracing::warn!(
             error_class = class(error),
             "Memory graph scope repair failed"
@@ -216,9 +250,64 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
         "Memory projection scope repair: {vectors_repaired} vectors repaired, {pending} pending, \
          {memories} graph memories and {entities} graph entities repaired, {failures} failures"
     );
-    graph?;
+    match graph {
+        // Memory serves without its graph, as in Python.
+        Ok(_) | Err(StoreError::Projection(GRAPH_FAILED)) => {}
+        // PostgreSQL, the write fence or the lease failed.
+        Err(error) => return Err(error),
+    }
     // A takeover during the last graph operation must keep admission closed.
     check_authority(store.pool(), ctx).await
+}
+
+/// Runs the pending scope repair before the scheduled graph sweep.
+pub(crate) async fn retry_graph_scopes(store: &MemoryStore, ctx: &FamilyContext) -> Result<bool> {
+    match repair_graph_scopes(store, ctx, false).await {
+        Ok(Some((memories, entities))) => tracing::info!(
+            "Memory graph scope repair: {memories} memories and {entities} entities repaired"
+        ),
+        Ok(None) => {}
+        Err(error @ StoreError::Projection(GRAPH_FAILED)) => {
+            tracing::warn!(
+                error_class = class(&error),
+                "Memory graph scope repair failed"
+            );
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(false)
+}
+
+async fn repair_graph_scopes(
+    store: &MemoryStore,
+    ctx: &FamilyContext,
+    startup: bool,
+) -> Result<Option<(u64, u64)>> {
+    let Some(coordination) = ctx.extension::<MaintenanceCoordination>() else {
+        return match store.settings().graph_store() {
+            Some(_) => Err(StoreError::Projection(
+                "Memory maintenance coordination is unavailable",
+            )),
+            None => Ok(None),
+        };
+    };
+    let guard = Arc::new(Arc::clone(&coordination.graph_exclusion).lock_owned().await);
+    let repaired = &coordination.graph_scopes_repaired;
+    if startup {
+        // The current attempt owns a fresh repair, even without graph settings yet.
+        repaired.store(false, Ordering::Relaxed);
+    } else if repaired.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let Some(graph) = store.settings().graph_store() else {
+        return Ok(None);
+    };
+    let graph = graph.resolve(ctx).await.map_err(|_| GRAPH_ERROR)?;
+    let counts = repair_graph(store, ctx, graph, &guard).await?;
+    check_authority(store.pool(), ctx).await?;
+    repaired.store(true, Ordering::Relaxed);
+    Ok(Some(counts))
 }
 
 async fn check_authority(pool: &Pool, ctx: &FamilyContext) -> Result<()> {
@@ -259,13 +348,14 @@ async fn repair_graph(
     store: &MemoryStore,
     ctx: &FamilyContext,
     graph: GraphRead,
+    guard: &Arc<OwnedMutexGuard<()>>,
 ) -> Result<(u64, u64)> {
     let mut memories = 0;
     let mut after = None;
     loop {
         let pool = store.shared_pool();
         let (ctx, graph) = (ctx.clone(), graph.clone());
-        let page = fenced(store, async move {
+        let page = fenced(store, Arc::clone(guard), async move {
             let mut db = pool.get().await?;
             let tx = db
                 .build_transaction()
@@ -319,7 +409,7 @@ async fn repair_graph(
     for cypher in [REPAIR_UNSCOPED_ENTITIES, REPAIR_UNFLAGGED_ENTITIES] {
         let pool = store.shared_pool();
         let (ctx, graph) = (ctx.clone(), graph.clone());
-        entities += fenced(store, async move {
+        entities += fenced(store, Arc::clone(guard), async move {
             let params = json!({"global_project_id": GLOBAL_PROJECT_ID});
             let mut client = open_graph(&graph, CONNECT_TIMEOUT).map_err(|_| GRAPH_ERROR)?;
             check_authority(&pool, &ctx).await?;
@@ -335,6 +425,7 @@ async fn repair_graph(
 /// caller stops waiting.
 async fn fenced<T: Send + 'static>(
     store: &MemoryStore,
+    guard: Arc<OwnedMutexGuard<()>>,
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> Result<T> {
     let fence = ProjectWriteFence::new(store.shared_pool());
@@ -343,10 +434,13 @@ async fn fenced<T: Send + 'static>(
     // Own both the row transaction and the synchronous graph client on this worker.
     // Its writer guard survives caller cancellation and there is no dispatch queue
     // between the final authority check and the graph submission.
-    tokio::task::spawn_blocking(move || runtime.block_on(work))
-        .await
-        .map_err(|_| StoreError::Projection("memory scope repair task failed"))?
-        .map_err(|_| StoreError::Projection("memory scope repair was not admitted"))?
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        runtime.block_on(work)
+    })
+    .await
+    .map_err(|_| StoreError::Projection("memory scope repair task failed"))?
+    .map_err(|_| StoreError::Projection("memory scope repair was not admitted"))?
 }
 
 fn write_graph(client: &mut GraphClient, cypher: &'static str, params: &Value) -> Result<u64> {

@@ -98,29 +98,20 @@ pub fn build_env(payload: &SpawnPayload, inputs: &EnvInputs<'_>) -> Result<Provi
     env.extend(inputs.sandbox_launch.env.clone());
     // The payload's endpoint wins over every layer above and over the daemon's own variables.
     apply_endpoint(&mut env, payload);
-    apply_ambient(&mut env, cli, inputs.ambient);
-    let mut denied = exec_removed_keys(cli, &env, inputs.ambient);
-    if non_empty(&payload.api_base).is_some() {
-        denied.extend(other_credentials(cli).iter().map(|key| (*key).to_string()));
-    }
-    let mut argv_prefix = vec!["/usr/bin/env".to_string()];
-    for key in denied {
-        env.remove(&key);
-        argv_prefix.extend(["-u".to_string(), key]);
-    }
-    argv_prefix.push("--".to_string());
-    for key in ["VIRTUAL_ENV", "VIRTUAL_ENV_PROMPT"] {
-        env.insert(key.to_string(), String::new());
-    }
+    let unwanted = match non_empty(&payload.api_base) {
+        Some(_) => other_credentials(cli),
+        None => &[],
+    };
+    let mut launch = env_policy(cli, env, inputs.ambient, unwanted);
     // Preserve the terminal host's legacy precedence, including the marker in gterminal/src/lib.rs.
     for (key, value) in [
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
         ("GTERM_ENV", "1"),
     ] {
-        env.insert(key.into(), value.into());
+        launch.env.insert(key.into(), value.into());
     }
-    Ok(ProviderEnv { argv_prefix, env })
+    Ok(launch)
 }
 
 /// The environment the sandbox policy is resolved from. It keeps the ambient values, so that the
@@ -157,11 +148,23 @@ pub(super) fn policy_env(
 /// Python's `apply_native_env_policy` for a launch whose own variables are complete.
 pub fn native_env_policy(
     cli: &str,
+    env: BTreeMap<String, String>,
+    ambient: &BTreeMap<String, String>,
+) -> ProviderEnv {
+    env_policy(cli, env, ambient, &[])
+}
+
+/// The policy of every launch. `unwanted` are further keys the child must not get, from the
+/// launch or from the daemon.
+fn env_policy(
+    cli: &str,
     mut env: BTreeMap<String, String>,
     ambient: &BTreeMap<String, String>,
+    unwanted: &[&str],
 ) -> ProviderEnv {
     apply_ambient(&mut env, cli, ambient);
     let mut denied = exec_removed_keys(cli, &env, ambient);
+    denied.extend(unwanted.iter().map(|key| (*key).to_string()));
     // A managed launch gets its token from its bootstrap, never from an older launch.
     if env
         .get("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")

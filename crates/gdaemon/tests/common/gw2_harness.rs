@@ -1530,10 +1530,25 @@ pub fn seed_recorded_fixtures(context: &SeedContext<'_>, family: &str) -> Result
             "the v3 manifest's {family} startup has no MCP fixtures"
         ));
     }
+    run_recorded_seed(context, RECORDED_FIXTURES_SCRIPT, &block.to_string())
+}
+
+/// Adds the recorder's stdio server `name` as a global row that launches: the checkout's
+/// interpreter running the recorder's scripted server on its script. For a `configure` step.
+#[cfg(feature = "mcp-fixture")]
+pub fn seed_recorded_stdio_server(context: &SeedContext<'_>, name: &str) -> Result<(), String> {
+    run_recorded_seed(context, RECORDED_STDIO_SCRIPT, name)
+}
+
+fn run_recorded_seed(
+    context: &SeedContext<'_>,
+    script: &str,
+    argument: &str,
+) -> Result<(), String> {
     let output = Command::new(context.python)
         .arg("-c")
-        .arg(RECORDED_FIXTURES_SCRIPT)
-        .arg(block.to_string())
+        .arg(script)
+        .arg(argument)
         .current_dir(context.repo_root)
         .env_clear()
         .env("SEED_DATABASE_URL", context.database_url)
@@ -1572,6 +1587,31 @@ templates = fixtures._register_templates(db, entries)
 for entry in entries:
     url = None if entry.transport == "stdio" else "http://127.0.0.1:9/mcp"
     fixtures._register(db, entry, url, templates)
+"#;
+
+/// The launching seed: the server named in `argv[1]`, whose script carries its name with
+/// underscores, through the product's own insert.
+#[cfg(feature = "mcp-fixture")]
+const RECORDED_STDIO_SCRIPT: &str = r#"
+import os
+import sys
+
+from gobby.storage.hub.postgres import PostgresHubDatabase
+from gobby.storage.mcp import LocalMCPManager
+from gobby.storage.projects import GLOBAL_PROJECT_ID
+from tests.contracts import recorder_v3_mcp_fixtures as fixtures
+
+name = sys.argv[1]
+script = fixtures.SCRIPTS_DIR / (name.replace("-", "_") + ".json")
+row = LocalMCPManager(PostgresHubDatabase(os.environ["SEED_DATABASE_URL"])).insert_server(
+    name=name,
+    transport="stdio",
+    project_id=GLOBAL_PROJECT_ID,
+    command=sys.executable,
+    args=["-I", str(fixtures.STDIO_SERVER), str(script)],
+)
+if row is None:
+    sys.exit(f"the server {name} exists")
 "#;
 
 /// The echo fixture's stdio command and arguments: the checkout's interpreter running the

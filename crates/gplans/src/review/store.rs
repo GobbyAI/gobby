@@ -1,12 +1,66 @@
 //! PostgreSQL persistence shared with the Python review evidence store.
 
-use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::Transaction;
+use chrono::{DateTime, SecondsFormat, Utc};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::{Value, json};
 use tokio_postgres::Row;
 use uuid::Uuid;
 
 use super::{EvidenceError, SectionHash};
+
+pub const MAX_LIST_LIMIT: i64 = 500;
+
+/// Bounded summary rows. Snapshot bytes and review results are excluded at the query boundary.
+pub async fn list_recent(
+    tx: &Transaction<'_>,
+    project: Uuid,
+    path: Option<&str>,
+    live: bool,
+    limit: i64,
+) -> Result<Vec<Value>, TransactionError> {
+    tx.query(
+        "SELECT evidence_id, plan_path, round_number, session_id, task_id, stage,
+                CASE WHEN expired_at IS NOT NULL THEN 'expired'
+                     WHEN finalized_at IS NOT NULL THEN 'finalized' ELSE 'live' END AS state,
+                lease_expires_at, manifest_state, lesson_mint_status, created_at
+         FROM plan_review_evidence
+         WHERE project_id = $1 AND ($2::text IS NULL OR plan_path = $2)
+           AND (NOT $3 OR (expired_at IS NULL AND finalized_at IS NULL))
+         ORDER BY created_at DESC, evidence_id LIMIT $4",
+        &[&project, &path, &live, &limit.clamp(1, MAX_LIST_LIMIT)],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        let session: Option<Uuid> = row.try_get("session_id")?;
+        let lease: Option<DateTime<Utc>> = row.try_get("lease_expires_at")?;
+        let created: DateTime<Utc> = row.try_get("created_at")?;
+        Ok(json!({
+            "evidence_id": row.try_get::<_, Uuid>("evidence_id")?,
+            "plan_path": row.try_get::<_, &str>("plan_path")?,
+            "round": row.try_get::<_, i32>("round_number")?,
+            "binding_kind": if session.is_some() { "session" } else { "task+stage" },
+            "session_id": session,
+            "task_id": row.try_get::<_, Option<Uuid>>("task_id")?,
+            "stage": row.try_get::<_, Option<&str>>("stage")?,
+            "state": row.try_get::<_, &str>("state")?,
+            "lease_expires_at": lease.map(evidence_timestamp),
+            "manifest_state": row.try_get::<_, Option<&str>>("manifest_state")?,
+            "lesson_mint_status": row.try_get::<_, Option<&str>>("lesson_mint_status")?,
+            "created_at": evidence_timestamp(created),
+        }))
+    })
+    .collect()
+}
+
+fn evidence_timestamp(value: DateTime<Utc>) -> String {
+    let precision = if value.timestamp_subsec_nanos() == 0 {
+        SecondsFormat::Secs
+    } else {
+        SecondsFormat::Micros
+    };
+    value.to_rfc3339_opts(precision, false)
+}
 
 #[derive(Debug)]
 pub struct ReviewEvidence {

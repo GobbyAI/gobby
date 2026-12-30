@@ -227,6 +227,58 @@ fn python_reads(harness: &GatewayHarness) -> usize {
 }
 
 #[test]
+fn unbound_operator_runs_native_task_reads_and_writes_without_python() {
+    const UPDATE_TASK: &str = "update_task";
+    const TITLE: &str = "Updated by the unbound operator through native MCP";
+    let harness = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                seed_project(context, OTHER_PROJECT, "fixture-other")
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &["gobby-tasks:get_task", "gobby-tasks:update_task"],
+    );
+    seed_tasks(&harness);
+    let transport = harness.mcp_session();
+    let read = harness.mcp_tool(
+        &transport,
+        "call_tool",
+        json!({"server_name": TASKS, "tool_name": GET_TASK,
+               "arguments": {"task_id": TASK, "brief": true}}),
+    );
+    let write = harness.mcp_tool(
+        &transport,
+        "call_tool",
+        json!({"server_name": TASKS, "tool_name": UPDATE_TASK,
+               "arguments": {"task_id": TASK, "title": TITLE}}),
+    );
+    let backend_log = harness.backend_log();
+    let python_tools: Vec<_> = backend_log
+        .iter()
+        .filter(|entry| entry["event"] == "internal_call" && entry["server_name"] == TASKS)
+        .filter_map(|entry| entry["tool_name"].as_str())
+        .filter(|tool| [GET_TASK, UPDATE_TASK].contains(tool))
+        .collect();
+    assert!(python_tools.is_empty(), "Python handled {python_tools:?}");
+    assert_eq!(read["isError"], false, "{read}");
+    let text = read["content"][0]["text"]
+        .as_str()
+        .expect("the task reply contains tool text");
+    let task: Value = serde_json::from_str(text).expect("the task reply is JSON");
+    assert_eq!(task["id"], TASK);
+    assert_eq!(write["isError"], false, "{write}");
+    let rows = harness.query(
+        "SELECT title FROM tasks WHERE id = $1::text::uuid",
+        &[&TASK],
+    );
+    assert_eq!(rows[0].get::<_, String>(0), TITLE);
+    harness.teardown();
+}
+
+#[test]
 fn native_get_task_returns_a_large_record_inline_and_offloaded() {
     let harness = harness(true);
     let agent = harness.agent_session(SEED_PROJECT_ID);

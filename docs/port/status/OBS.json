@@ -3,208 +3,208 @@
   "rows": [
     {
       "row": "HTTP GET /api/admin/config",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
-      "evidence": "Pair 19–20 owns native admin config projection and fixed public failure reason; route remains proxied."
+      "status": "done",
+      "evidence": "red f6dce055c443a644964f9fc66e359fb810a6a640 green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::admin_projections_match_python and project_keyed_surfaces_filter_before_projection. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP GET /api/admin/metrics",
-      "status": "blocked(waits AI-1C endpoint snapshot and R4 Registry::statuses: pair 7-8)",
-      "evidence": "Pair 7–8 owns Prometheus exposition and bridge merge; route remains proxied."
+      "status": "done",
+      "evidence": "red 86ec1b307e7f96a3494a72fd16030e76dffe1dcf green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::prometheus and obs_family::prometheus_retains_documented_native_dimensions_with_the_backend_down. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27. Each telemetry key off prevents a scrape. With both on, replay checks series, content type, dimensions, privacy filtering and fallback when Python is slow, invalid or unavailable. CP-WAVE5-CUT owns production scrape selection."
     },
     {
       "row": "HTTP GET /api/admin/stats",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
-      "evidence": "Pair 19–20 owns native admin stats projection and project filtering; route remains proxied."
+      "status": "done",
+      "evidence": "red f6dce055c443a644964f9fc66e359fb810a6a640 green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::admin_projections_match_python, admin_stats_project_matches_python and admin_rule_stats_count_a_block_once_across_ingress_replay. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP GET /api/admin/status",
       "status": "partial",
-      "evidence": "CP-WAVE1-CUT takes ownership of the isolated tool metrics cleanup, metrics archive, span cleanup, unmodeled-observation cleanup, and per-machine resource monitor. S2 owns registration and single-owner proof. The resource iteration reports the runtime-output degradation effect. The binding supplies real RSS and fd sampling and Windows file identity through a safe gobby-core wrapper; Windows log growth is explicitly unsupported until then. Isolated proof: obs_periodic::obs_periodic_iterations_preserve_effects, red 25f250d5a10f73f8c52ca845d0a40b6250f65a27."
+      "evidence": "Dormant #26837 red 8381e26d223f80965525e4a28631baeaba307466, green 51802ae060c3bcf7783ea1b0364f7943b682ae17, landed 205c9c0b4a4819dceeb81bbe01c3a9bfdbcc1dad. Order 4834-M replay 14/14, session-23398/ord-4834M-3.log SHA256 43642bcc07ee190fe8be0a77976e569c5d691392b3b7215244c35ed80c17c38e. status_replays_python_cases and status_computes_its_own_blocks_over_the_python_reply include the stub mcp_servers reply. status_answers_python_defaults_when_the_backend_fails checks the stored server rows and Python defaults. #27537 status_reports_the_bound_mcp_connections checks the stub internal gobby-fixture alongside native external rows, then external rows alone with Python down, counts 16 then 5 and marker redaction. It passed on 9ac3d403637e6a951b64e2df01eaaebf90b95684, session-23398/27537-green-run.log SHA256 db309051f9dba6445138896b7fe88c7dce116703ffbe86bf6f7034642cd1a16c (134/138 aggregate). The final #27537 successor 287a4629c0b810ecdb5e64d301b5acefaae3e73f landed in 89d839f97519fe66f1fe31f7584455e863abd616. #26041 and CP-WAVE5-CUT own the production MCP binding and worker-off proof. #25993 owns the Wave 1 registry activation. #27421 red 5587f93113f275504fdac7876c14424f0ee5a7fa, green e83e8d94f567f5ebf302dcf73e01215a9575a084, session-23493/27421-green.log 47/47 SHA256 f379c3607b70110b512a78f8c0a21cd31419ebd1269a4324526604d84b5e66ef covers tool cleanup, archive, span and observation cleanup, and the per-machine resource iteration, including lost lease and failed-save/no-trim. The tests-only successor 403eecc4536e379ec26df7f6e07bf4065596d789 passed 10/10, session-23493/27421-audit-delta-green.log SHA256 ea3ddd9123596bdd85f35c2231ec9f96c04857ce7150d5367358e1eb9ace0fa3."
     },
     {
       "row": "HTTP GET /api/admin/tokens/timeseries",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
-      "evidence": "Pair 19–20 owns native token timeseries bounds and project projection; route remains proxied."
+      "status": "done",
+      "evidence": "red f6dce055c443a644964f9fc66e359fb810a6a640 green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::admin_projections_match_python and project_keyed_surfaces_filter_before_projection. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP GET /api/admin/usage",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 19-20)",
-      "evidence": "Pair 19–20 owns native admin usage projection and project filtering; route remains proxied."
+      "status": "done",
+      "evidence": "red f6dce055c443a644964f9fc66e359fb810a6a640 green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::admin_projections_match_python and project_keyed_surfaces_filter_before_projection. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP GET /api/admin/usage/ledger",
-      "status": "blocked(waits AI-1C usage get and S1 split: pair 5-6)",
-      "evidence": "Pair 5–6 owns native scoped ledger, pagination and subject admission; route remains proxied."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::usage_ledger. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. browser_foreign_session and browser_foreign_task assert 403, with browser_own_session and malformed_cursor as controls. The #27419 rerun passes the same confined HTTP rows. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP GET /api/feedback/entries",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native feedback entry views, pagination and pending-waiver behavior; route remains proxied."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_matches_recorded_python. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b."
     },
     {
       "row": "HTTP GET /api/feedback/review/latest",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native latest review projection and pending-waiver behavior; route remains proxied."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_matches_recorded_python and feedback_tab_shows_only_whole_project_runs_and_backlog. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b."
     },
     {
       "row": "HTTP GET /api/feedback/review/{run_id}",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native review detail projection and pending-waiver behavior; route remains proxied."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_matches_recorded_python and feedback_project_reads_hide_cumulative_digest. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b."
     },
     {
       "row": "HTTP GET /api/feedback/review/{run_id}/observations",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native review observations projection and pending-waiver behavior; route remains proxied."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_matches_recorded_python. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b."
     },
     {
       "row": "HTTP GET /api/feedback/review/{run_id}/results",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native review result projection and pending-waiver behavior; route remains proxied."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_matches_recorded_python. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b."
     },
     {
       "row": "HTTP GET /api/feedback/runs",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native review run views and pending-waiver behavior; route remains proxied."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_matches_recorded_python and feedback_tab_shows_only_whole_project_runs_and_backlog. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b."
     },
     {
       "row": "HTTP GET /api/feedback/status",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native feedback status and pending-waiver behavior; route remains proxied."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_matches_recorded_python and feedback_tab_shows_only_whole_project_runs_and_backlog. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b."
     },
     {
       "row": "HTTP GET /api/health",
-      "status": "blocked(waits TERM-HOST health source: pair 9-10)",
-      "evidence": "Pair 9–10 owns native health body in existing HealthFamily after TERM-HOST; forwarding remains unchanged."
+      "status": "partial",
+      "evidence": "Oracle fixtures tests/contracts/http/health_ok.json (200 with degraded_services, hook_runtime, install_dir and gterm_host) and tests/contracts/http/health_backend_down.json (typed 503). #27420 red 5e40004febcf67ed29ba5370a404cebe527bd28e, green 7c4f7b22bddac65efe3ae369c7bddaebd7854949, landed 5562e1a497c82f80f94ef40d751f3850552149ca. Session-23468/27420-green-hub.log 499/499 SHA256 68ddadf4a959922fd44a332a3f18d9ac7f3ff0835702b1ef2413e11c4fff4822. Native rows prove Proxy default, startup without a worker, recovery without contacting the worker, ready/degraded caller fields, standby and typed 503. #27419 at 7e930a6a73bad0c44502b6cae48280f119ef0ab9 passed 11/11, session-23468/27419-stamp-fixtures-green.log SHA256 b6f3339c240ef6709d6cabbd519e6535813821843b694f6e68608858a87a3f6b, including Python-compatible hook_runtime stamp classification and bounded bad-stamp handling. #26036 owns the gterm_host provider proof. CP-WAVE5-CUT owes flipped, worker-on replay of both fixtures with zero worker requests and worker-off 200 without install_dir using a fixture copy of the waiver. The worker-off producer witness allows null install_dir. The pinned waiver registry has no active install_dir omission entry. The default-off Proxy comparison and typed 503 are separate controls."
     },
     {
       "row": "HTTP GET /api/metrics/current",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 21-22)",
-      "evidence": "Pair 21–22 owns native current metrics read; pair 7–8 supplies the counter overlay. Route remains proxied."
+      "status": "done",
+      "evidence": "red 86ec1b307e7f96a3494a72fd16030e76dffe1dcf green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::current_metrics_overlays_the_newest_python_snapshot_with_the_backend_down and obs_family::prometheus::native_metrics_owner_ignores_the_python_snapshot_and_scrape. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27. CP-WAVE5-CUT owns the stop/drain and snapshot-owner switch."
     },
     {
       "row": "HTTP GET /api/metrics/snapshots",
       "status": "partial",
-      "evidence": "CP-WAVE5-CUT takes ownership of the isolated snapshot save and bounded trim iteration. S2 owns registration and single-owner proof. Isolated proof: obs_periodic::obs_periodic_iterations_preserve_effects, red 25f250d5a10f73f8c52ca845d0a40b6250f65a27."
+      "evidence": "red 687ff21485369edd5585baede86c72b49eed6481 green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::metric_trace_projections_match_python and metric_trace_reads_serve_confined_callers. The earlier metrics and traces leaf #26279 landed at 636054c9dc847b00636a2b8fa9fe9db724e8199b. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27. #27421 proves snapshot takeover between save and trim, takeover without caller capture and failed-save/no-trim. Tested e83e8d94f567f5ebf302dcf73e01215a9575a084, session-23493/27421-green.log SHA256 f379c3607b70110b512a78f8c0a21cd31419ebd1269a4324526604d84b5e66ef. CP-WAVE5-CUT owns the combined Python writer stop/drain and native snapshot ownership proof."
     },
     {
       "row": "HTTP GET /api/observations/unmodeled",
-      "status": "partial",
-      "evidence": "Pair 11–12 implements isolated observation storage, list and redaction: red 925f66ea7345, green 8dfc1190c2b7 through 2cb24dfa35b5. HTTP route remains proxied; producer binding awaits pair 13–14."
+      "status": "done",
+      "evidence": "red 63add902b8d11cda82dd8f7e13cb9a1f22a6a04e green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::unmodeled_observations_match_python. #26623 landed at 0158c90264883857cea0a07152cbdc62d028f0a8. The record documents confined HTTP 403. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP GET /api/traces",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 21-22)",
-      "evidence": "Pair 21–22 owns native retained trace list and project filters; route remains proxied."
+      "status": "done",
+      "evidence": "red 687ff21485369edd5585baede86c72b49eed6481 green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::metric_trace_projections_match_python and metric_trace_reads_serve_confined_callers. The earlier metrics and traces leaf #26279 landed at 636054c9dc847b00636a2b8fa9fe9db724e8199b. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP GET /api/traces/{trace_id}",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 21-22)",
-      "evidence": "Pair 21–22 owns native retained trace detail and project filters; route remains proxied."
+      "status": "done",
+      "evidence": "red 687ff21485369edd5585baede86c72b49eed6481 green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::metric_trace_projections_match_python and metric_trace_reads_serve_confined_callers. The earlier metrics and traces leaf #26279 landed at 636054c9dc847b00636a2b8fa9fe9db724e8199b. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27."
     },
     {
       "row": "HTTP POST /api/feedback/review",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns native review invocation, typed failures and worker effects; route remains proxied."
+      "status": "partial",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_routes::feedback_http_review_completes_via_a_fake_reviewer and feedback_http_review_fences_writes_before_and_after_review. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b. The #27417 service separately passed 18/18 at 185634633cec32bd4b28f444c20fb99613842f08, session-23493/27417-exact-green.log SHA256 78ce6ed5f474994ad11d74cb2e01c45de63fbbb13c8099718d5963ac568f57df, including completion, retry, timeout and concurrent admission. CP-WAVE5-CUT owes production reviewer admission and writer stop/drain."
     },
     {
       "row": "MCP HTTP gobby:status",
-      "status": "blocked(waits AI-1C endpoint snapshot and R4 Registry::statuses: pair 7-8)",
-      "evidence": "Pair 7–8 owns native daemon status bridge and merge; tool remains in Python."
+      "status": "done",
+      "evidence": "red 86ec1b307e7f96a3494a72fd16030e76dffe1dcf green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::operator_tools::mcp_status_operator_matches_the_recording and mcp_status_rejects_a_request_without_operator_credentials. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27. Native replay asserts zero worker calls. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-feedback:get_review_observations",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns review observations tool projection and caller admission; tool remains in Python."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_tools::feedback_tool_gateway_matches_recorded_reads. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-feedback:get_review_results",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns review results tool projection and caller admission; tool remains in Python."
+      "status": "done",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_tools::feedback_tool_gateway_matches_recorded_reads. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-feedback:submit_review",
-      "status": "blocked(waits CRON immediate op, B0-WRITE/B0-CLOSE and S1: pair 15-16)",
-      "evidence": "Pair 15–16 owns review submission effects and assigned-reviewer admission; tool remains in Python."
+      "status": "partial",
+      "evidence": "red 2f5a57ce17baa093405d3a46835d64b5226ff308 green de5603020b09bcde4910903dc38b312566302e78 test obs_feedback_tools::feedback_tool_gateway_matches_recorded_sessionless_submit, feedback_tool_gateway_matches_recorded_unknown_run_submit, feedback_tools_authorize_only_the_live_assigned_reviewer and feedback_concurrent_gateway_submits_return_one_durable_result. #27418 exact de5603020b09bcde4910903dc38b312566302e78 isolated replay 31/31, session-23493/27418-final-green.log SHA256 561d1dd16c701ae3f99e6216a318764e379483a946487fa886095ddc39a01863. Seventh train carrier f0ded1034f34864fff4949b71933136e4217c70b. #26041 owns MCP activation. Production reviewer admission and writer activation remain with CP-WAVE5-CUT."
     },
     {
       "row": "MCP gobby-hub:hub_stats",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native hub statistics; tool remains in Python."
+      "status": "done",
+      "evidence": "red 86ec1b307e7f96a3494a72fd16030e76dffe1dcf green ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 test obs_family::operator_tools::hub_stats_operator_matches_the_recording, hub_stats_unknown_argument_matches_the_recording and hub_stats_rejects_a_request_without_operator_credentials. #27419 exact ca8c5de7f9fb3cd7cbf9f233be88e3d2122ffe79 isolated replay 93/93, session-23468/27419-metrics-final-green.log SHA256 0ef8f21638522fa8953c98e5bf27081b8073d83d51b085d2bc727c99a7a7fa3d. Integrated via 5190e95881e5d585c714234f6b1cabe87d29cc27. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:cleanup_old_metrics",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native cleanup tool and single-owner effects; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::cleanup_old_metrics_zero_days and metrics_mutations_are_project_scoped_and_fenced. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_failing_tools",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native failing tools query and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::failing_tools_threshold. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_metrics_timeseries",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native metrics timeseries query and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::timeseries_tool_calls, timeseries_rule_blocks and timeseries_bad_argument. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_provider_capacity",
-      "status": "blocked(waits AI-1C usage get and S1 split: pair 5-6)",
-      "evidence": "Pair 5–6 owns native capacity through the trusted AI-1C machine service; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::provider_capacity_unknown. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation. #27515 serial_db_metrics_reads_quota_from_ai_installed_after_registry_creation passed at 40ef38166f010b677e335d70237bcf79cadd47cf, landed in 89d839f97519fe66f1fe31f7584455e863abd616. Session-23450/27515-40ef381-green.log 4/4 SHA256 1779b74ffbf1b4461d19129045dccc6d8afde45953e66a644b6fa6cfcaa95ef7."
     },
     {
       "row": "MCP gobby-metrics:get_retention_stats",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native retention statistics query; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::retention_stats_empty and retention_stats_seeded. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_rule_metrics",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native rule metrics query and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::rule_metrics_session. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_session_tools",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native session tool breakdown and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::session_tools_seeded. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_skill_metrics",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native skill metrics query and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::skill_metrics_session. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_tool_metrics",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native tool metrics query and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::tool_metrics_project. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_tool_success_rate",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native tool success-rate query and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::success_rate_hit, success_rate_miss and success_rate_without_project_is_null_even_for_a_bound_caller. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_top_tools",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native top tools query and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::top_tools_by_success. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_usage_ledger",
-      "status": "blocked(waits AI-1C usage get and S1 split: pair 5-6)",
-      "evidence": "Pair 5–6 owns native scoped usage ledger and cursor semantics; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::usage_ledger_session, usage_ledger_bad_cursor, usage_ledger_foreign_session and usage_ledger_refuses_foreign_task. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:get_usage_report",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native usage report and argument scope; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::usage_report_seeded. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:reset_metrics",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native metrics reset using the dispatch project and single-owner effects; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::reset_metrics_by_tool, reset_metrics_no_filter, reset_metrics_no_project and metrics_mutations_are_project_scoped_and_fenced. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     },
     {
       "row": "MCP gobby-metrics:reset_tool_metrics",
-      "status": "blocked(waits S1 caller facts and pairs 5-8 in the obs_family.rs lane: pair 23-24)",
-      "evidence": "Pair 23–24 owns native tool metrics reset using the dispatch project and single-owner effects; tool remains in Python."
+      "status": "done",
+      "evidence": "red 1e172cae40728151c4925f695f28829be24c7f69 green eaa1348199811c48983fcdebeaca24f45e6b151a test obs_family::metrics_tools::reset_tool_metrics_project_wide, reset_tool_metrics_no_project and metrics_mutations_are_project_scoped_and_fenced. #27416 exact eaa1348199811c48983fcdebeaca24f45e6b151a isolated replay 82/82, session-23496/27416-eaa1348-green.log SHA256 8650e20203a9ee5944ec9a0a6978201bdbd91da74ac89015c2a505bc1a40c70d. Integrated via b77d215e8b8cbb0f2358c8b79f5e89e8e46f831b. #26041 owns MCP activation."
     }
   ]
 }

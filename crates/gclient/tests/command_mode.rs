@@ -318,6 +318,7 @@ async fn invoke(daemon: &MockDaemon, args: &[&str]) -> Output {
             .arg(token_file)
             .args(&args[1..]);
         command
+            .env("GOBBY_HOME", directory.path())
             .env_remove("GOBBY_PANE_REF")
             .env_remove("GOBBY_WORKSPACE_ID")
             .env_remove("GOBBY_TAB_ID");

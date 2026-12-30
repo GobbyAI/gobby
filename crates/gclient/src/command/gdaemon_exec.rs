@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use super::CommandError;
@@ -85,8 +86,19 @@ impl Gdaemon {
         I: IntoIterator,
         I::Item: AsRef<OsStr>,
     {
-        let output = self
-            .command(arguments, environment)
+        self.read_command(self.command(arguments, environment))
+            .await
+    }
+
+    pub(super) async fn read_secret(
+        &self,
+        arguments: &[&str],
+    ) -> Result<GdaemonReply, CommandError> {
+        self.read_command(self.secret_command(arguments)).await
+    }
+
+    async fn read_command(&self, mut command: Command) -> Result<GdaemonReply, CommandError> {
+        let output = command
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
             .output()
@@ -98,7 +110,37 @@ impl Gdaemon {
         })
     }
 
-    fn command<I>(&self, arguments: I, environment: &[(&str, &str)]) -> Command
+    /// Remove passphrase variables and optionally replace inherited stdin with a private frame.
+    pub(super) async fn run_secret(
+        &self,
+        arguments: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<i32, CommandError> {
+        let mut command = self.secret_command(arguments);
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().map_err(|error| self.failed(&error))?;
+        let written = match (input, child.stdin.take()) {
+            (Some(input), Some(mut stdin)) => stdin.write_all(input).await,
+            _ => Ok(()),
+        };
+        let status = child.wait().await.map_err(|error| self.failed(&error))?;
+        if status.success() {
+            written.map_err(|error| self.failed(&error))?;
+        }
+        Ok(exit_code(status))
+    }
+
+    fn secret_command(&self, arguments: &[&str]) -> Command {
+        let mut command = self.command(arguments, &[]);
+        command
+            .env_remove("GOBBY_SECRET_KEK_PASSPHRASE")
+            .env_remove("GOBBY_NEW_SECRET_KEK_PASSPHRASE");
+        command
+    }
+
+    pub(super) fn command<I>(&self, arguments: I, environment: &[(&str, &str)]) -> Command
     where
         I: IntoIterator,
         I::Item: AsRef<OsStr>,

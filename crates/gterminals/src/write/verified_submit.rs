@@ -14,6 +14,9 @@ use super::{
 use crate::write_api::{ActionHold, MAX_PASTE_BYTES};
 
 mod launch_latch;
+mod spawned_wake;
+
+pub use spawned_wake::{SpawnWakeOutcome, retire_spawned_wake_in, spawned_wake_pending};
 
 pub use launch_latch::{
     LaunchPromptMarker, clear_launch_reservation_in, has_pending_launch_prompt,
@@ -81,6 +84,10 @@ pub trait VerifiedWriteGuard: Send + Sync {
     fn composer_ledger(
         &self,
     ) -> Option<Arc<tokio::sync::Mutex<crate::composer_ledger::ComposerLedger>>> {
+        None
+    }
+
+    fn expected_input_revision(&self) -> Option<u64> {
         None
     }
 
@@ -251,6 +258,10 @@ impl VerifiedSubmitLease<'_> {
         }
         let shared_receipt =
             matches!(self.coordinator, CoordinatorRef::Shared(_)) && composer.is_some();
+        let revision = guard.and_then(|(guard, _)| guard.expected_input_revision());
+        if revision.is_some() && !shared_receipt {
+            return None;
+        }
         if admitted.is_none() && !shared_receipt {
             if private_prompt {
                 return Some(runtime.write_with_composer(terminal, &step, None).await);
@@ -271,9 +282,18 @@ impl VerifiedSubmitLease<'_> {
         // mutex until the runtime returns, even if the submitter goes away.
         let write = async move {
             let _lock = lock;
-            let result = runtime
-                .write_with_composer(&terminal, &step, composer)
-                .await;
+            let result = match (composer, revision) {
+                (Some(ledger), Some(revision)) => {
+                    runtime
+                        .write_with_input_revision(&terminal, &step, ledger, revision)
+                        .await
+                }
+                (composer, _) => {
+                    runtime
+                        .write_with_composer(&terminal, &step, composer)
+                        .await
+                }
+            };
             if let Some(admitted) = admitted {
                 admitted.finish();
             }
@@ -494,11 +514,11 @@ impl VerifiedSubmitLease<'_> {
                 VerifiedSubmitOutcome::Unverified
             });
         }
-        if matches!(final_composer(probe, &terminal).await, ComposerState::Empty) {
-            coordinator.clear(id, key).await?;
-            return Ok(VerifiedSubmitOutcome::Verified);
+        if !matches!(final_composer(probe, &terminal).await, ComposerState::Empty) {
+            return Ok(VerifiedSubmitOutcome::Unverified);
         }
-        Ok(VerifiedSubmitOutcome::Unverified)
+        coordinator.clear(id, key).await?;
+        Ok(VerifiedSubmitOutcome::Verified)
     }
 }
 
@@ -774,6 +794,16 @@ impl VerifiedSubmitLease<'_> {
         proof_window: Duration,
         proof_poll: Duration,
     ) -> Result<bool, Refusal> {
+        self.wipe(request, (probe, proof_window, proof_poll), guard)
+            .await
+    }
+
+    async fn wipe(
+        &self,
+        request: &VerifiedSubmitRequest,
+        proof: (&dyn ComposerProbe, Duration, Duration),
+        guard: &dyn VerifiedWriteGuard,
+    ) -> Result<bool, Refusal> {
         if request.terminal_id != self.terminal_id {
             return Err(Refusal::IdempotencyConflict);
         }
@@ -795,11 +825,14 @@ impl VerifiedSubmitLease<'_> {
                 return Ok(false);
             }
         }
-        if !guard.allows(&terminal, VerifiedWrite::Drain).await
-            || !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
-                !matches!(state, ComposerState::Unreadable)
-            })
-            .await
+        if !guard.allows(&terminal, VerifiedWrite::Drain).await {
+            return Ok(false);
+        }
+        let (probe, window, poll) = proof;
+        if !wait_for_composer(probe, &terminal, window, poll, |state| {
+            !matches!(state, ComposerState::Unreadable)
+        })
+        .await
         {
             return Ok(false);
         }
@@ -819,14 +852,9 @@ impl VerifiedSubmitLease<'_> {
 
         // Keep the compact wipe's bound of 128 pairs in each direction. A
         // redraw may be unreadable, so only a readable empty frame ends rounds.
-        const ROUNDS: usize = 16;
-        for round in 0..ROUNDS {
-            let keys = (round == 0)
-                .then_some("insert")
-                .into_iter()
-                .chain((0..8).flat_map(|_| ["delete", "ctrl_k"]))
-                .chain((0..8).flat_map(|_| ["backspace", "ctrl_u"]));
-            for key in keys {
+        let rounds = 16;
+        for round in 0..rounds {
+            for key in wipe_keys(round == 0, 8) {
                 let step = Step {
                     kind: Kind::Key,
                     payload: key.into(),
@@ -857,14 +885,14 @@ impl VerifiedSubmitLease<'_> {
                     Some(Ok(_)) => return Ok(false),
                 }
             }
-            if round + 1 < ROUNDS
+            if round + 1 < rounds
                 && matches!(read_composer(probe, &terminal).await, ComposerState::Empty)
             {
                 break;
             }
         }
 
-        if !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
+        if !wait_for_composer(probe, &terminal, window, poll, |state| {
             matches!(state, ComposerState::Empty)
         })
         .await
@@ -879,6 +907,14 @@ impl VerifiedSubmitLease<'_> {
         coordinator.clear(id, &action).await?;
         Ok(true)
     }
+}
+
+fn wipe_keys(insert: bool, pairs: usize) -> impl Iterator<Item = &'static str> {
+    insert
+        .then_some("insert")
+        .into_iter()
+        .chain((0..pairs).flat_map(|_| ["delete", "ctrl_k"]))
+        .chain((0..pairs).flat_map(|_| ["backspace", "ctrl_u"]))
 }
 
 async fn wait_for_composer(

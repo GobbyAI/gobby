@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::tools::{ListTasks, priority, refused};
 use super::{Arguments, CompactRow, isoformat, pool_failure, raised, scope};
-use crate::detail::{candidate_sent_at, close_receipts, state_payload};
+use crate::detail::{candidate_sent_times, close_receipts, state_payload};
 use crate::diff::python_repr;
 use crate::query::{ListFilters, TaskSort, active_blockers, hydrate, list_tasks_snapshot};
 
@@ -219,6 +219,7 @@ pub(super) async fn compact_rows(
         .filter_map(|(full, _)| full["id"].as_str().map(str::to_owned))
         .collect();
     let blockers = active_blockers(client, &ids).await?;
+    let candidate_times = candidate_sent_times(client, &ids).await?;
     let mut compact = Vec::with_capacity(rows.len());
     for ((full, _), task_id) in rows.iter().zip(ids) {
         let pointer = json!({"_elided": format!("get_task(task_id='{task_id}', brief=false)")});
@@ -244,7 +245,10 @@ pub(super) async fn compact_rows(
             full["escalation_reason"].clone(),
             json!(blockers.get(&task_id).map_or(&[][..], Vec::as_slice)),
             discovery_payload(full)["state"].clone(),
-            candidate_sent_at(client, &task_id).await?,
+            candidate_times
+                .get(&task_id)
+                .cloned()
+                .unwrap_or(Value::Null),
             receipts,
             latest.cloned().unwrap_or(Value::Null),
         ];

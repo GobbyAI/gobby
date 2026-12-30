@@ -341,7 +341,7 @@ fn repr_list<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
     format!("[{}]", items.join(", "))
 }
 
-async fn locked_revision(tx: &Transaction<'_>) -> Result<i64, ConfigWriteError> {
+pub(crate) async fn locked_revision(tx: &Transaction<'_>) -> Result<i64, ConfigWriteError> {
     tx.acquire_lock(&ConfigMutation).await?;
     let row = tx
         .query_opt(
@@ -362,7 +362,7 @@ async fn locked_revision(tx: &Transaction<'_>) -> Result<i64, ConfigWriteError> 
 }
 
 /// `ConfigRepository.snapshot_from_rows`.
-async fn read_stored(
+pub(crate) async fn read_stored(
     tx: &Transaction<'_>,
     store: &SecretStore,
     revision: i64,

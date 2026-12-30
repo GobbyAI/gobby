@@ -14,6 +14,7 @@ use gobby_core::{
     mcp::{LauncherScope, ToolCaller, ToolContext, ToolError},
     postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
+    project::GLOBAL_PROJECT_ID,
     route_family::RouteFamily,
     schema::{SchemaRunner, schema_identity},
     write_fence::WriteFence,
@@ -348,6 +349,114 @@ async fn selectors_follow_python_dispatch_projects() {
             .expect("densify with an undeclared key");
         assert_eq!(undeclared["weighted"], false, "{caller:?}: {undeclared}");
     }
+}
+
+/// The scope an entity carries in the graph can be stale. PostgreSQL decides whether an entity
+/// with memories is visible, and deleted memories back nothing. The caller's own entity without a
+/// memory stays, as Python returns it. A global entity needs a memory that PostgreSQL confirms as
+/// global.
+#[tokio::test]
+async fn graph_search_lets_postgres_decide_the_scope() {
+    const OWN: &str = "ab300000-0000-4000-8000-00000000020a";
+    const MOVED: &str = "ab300000-0000-4000-8000-00000000020b";
+    const GLOBAL: &str = "ab300000-0000-4000-8000-00000000020c";
+    const WITHDRAWN: &str = "ab300000-0000-4000-8000-00000000020d";
+    const DELETED: &str = "ab300000-0000-4000-8000-00000000020e";
+    /// A memory whose row is gone.
+    const MISSING: &str = "ab300000-0000-4000-8000-00000000020f";
+    let mut graph = graph_fixture().await;
+    let pool = graph.context.serve_pool().expect("fixture pool");
+    let connection = pool.get().await.expect("fixture database connection");
+    for (id, project, global) in [
+        (OWN, DISPATCH, false),
+        (MOVED, EXPLICIT, false),
+        (GLOBAL, EXPLICIT, true),
+        (WITHDRAWN, EXPLICIT, false),
+        (DELETED, DISPATCH, false),
+    ] {
+        connection
+            .execute(
+                "INSERT INTO memories (id, project_id, is_global, content)
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $1)",
+                &[&id, &project, &global],
+            )
+            .await
+            .expect("seed scoped memory");
+    }
+    let hidden = connection
+        .execute(
+            "UPDATE memories SET last_dreamed_at = now(), deleted_at = now(),
+                 dream_action = 'delete' WHERE id = $1::text::uuid",
+            &[&DELETED],
+        )
+        .await
+        .expect("soft-delete a memory");
+    assert_eq!(hidden, 1);
+    // Seeded as the graph writers store them: a global entity carries the fixed global project,
+    // a memory node its own project. The claims of the two stale entities and of their memory
+    // nodes contradict the memory's row.
+    for (key, global, memory) in [
+        ("own", false, Some(OWN)),
+        ("stale-own", false, Some(MOVED)),
+        ("deleted-own", false, Some(DELETED)),
+        ("missing-own", false, Some(MISSING)),
+        ("shared", true, Some(GLOBAL)),
+        ("stale-shared", true, Some(WITHDRAWN)),
+        ("code-only", false, None),
+        ("unbacked-shared", true, None),
+    ] {
+        let (project, owner) = if global {
+            (GLOBAL_PROJECT_ID, EXPLICIT)
+        } else {
+            (DISPATCH, DISPATCH)
+        };
+        let mut cypher = format!(
+            "CREATE (e:_Entity {{entity_key: '{key}', name: 'Ledger {key}',
+                entity_type: 'concept', project_id: '{project}', is_global: {global}}})"
+        );
+        if let Some(memory) = memory {
+            cypher.push_str(&format!(
+                " CREATE (e)-[:MENTIONED_IN]->(:Memory {{memory_id: '{memory}',
+                    project_id: '{owner}', is_global: {global}}})"
+            ));
+        }
+        graph
+            .graph
+            .query(&cypher, None)
+            .expect("seed scoped entity");
+    }
+
+    let memory = Mem2Tools::new(graph.context.clone());
+    let owned = dispatched(Some(callers().remove(0)));
+    let unscoped = ToolContext {
+        project_id: None,
+        ..dispatched(Some(callers().remove(0)))
+    };
+    let mut found = Vec::new();
+    for context in [&owned, &unscoped] {
+        let reply = memory
+            .invoke(
+                "search_knowledge_graph",
+                context,
+                json!({"query": "Ledger"}),
+            )
+            .await
+            .expect("search the scoped graph");
+        assert_eq!(reply["success"], true, "{reply}");
+        let mut keys: Vec<String> = reply["results"]
+            .as_array()
+            .expect("graph results")
+            .iter()
+            .map(|row| row["entity_key"].as_str().expect("entity key").to_owned())
+            .collect();
+        keys.sort();
+        found.push(keys);
+    }
+    assert_eq!(
+        json!(found),
+        json!([["code-only", "own", "shared"], ["shared"]]),
+        "the caller's project, then no project"
+    );
 }
 
 /// The graph-only Python recordings replay natively on the private graph: each case project is

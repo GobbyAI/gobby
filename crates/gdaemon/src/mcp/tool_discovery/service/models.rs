@@ -7,7 +7,7 @@ use gobby_workflows::templates::{TemplateMode, Templates};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Match, Operation, failure, registry, round_score, semantic};
+use super::{Match, Operation, SemanticQuery, failure, ranking, registry, round_score, semantic};
 
 pub(super) async fn recommend(
     context: &FamilyContext,
@@ -26,13 +26,44 @@ pub(super) async fn recommend(
     } else {
         top_k
     };
-    let rows = semantic(context, epoch, project, query, limit, min_similarity, None).await;
+    let rows = semantic(
+        context,
+        epoch,
+        project,
+        SemanticQuery {
+            text: query,
+            top_k: limit,
+            min_similarity,
+            server: None,
+            deadline: None,
+        },
+    )
+    .await;
     if mode == "semantic" {
-        return semantic_answer(query, mode, rows);
+        return semantic_answer(query, mode, &rows);
     }
     if rows.is_empty() {
         return llm(context, epoch, project, query).await;
     }
+    ranking::recommend(
+        context,
+        epoch,
+        query,
+        top_k,
+        &rows,
+        incumbent(context, epoch, project, query, top_k, &rows),
+    )
+    .await
+}
+
+async fn incumbent(
+    context: &FamilyContext,
+    epoch: &ConfigEpoch,
+    project: Uuid,
+    query: &str,
+    top_k: usize,
+    rows: &[Match],
+) -> Value {
     let candidate_list = rows
         .iter()
         .map(|row| format!("- {}/{}: {}", row.server, row.tool, row.description))
@@ -72,24 +103,26 @@ pub(super) async fn recommend(
     semantic_answer(query, "hybrid_fallback", rows)
 }
 
-fn semantic_answer(query: &str, mode: &str, rows: Vec<Match>) -> Value {
-    let recommendations: Vec<_> = rows
-        .into_iter()
-        .map(|item| {
-            let reason = if item.description.is_empty() {
-                "Semantically similar to query"
-            } else {
-                &item.description
-            };
-            json!({"server": item.server, "tool": item.tool, "reason": reason,
-                   "similarity": round_score(item.similarity)})
-        })
-        .collect();
+fn semantic_answer(query: &str, mode: &str, rows: &[Match]) -> Value {
+    let recommendations: Vec<_> = rows.iter().map(semantic_row).collect();
     json!({
         "success": true, "task": query, "search_mode": mode,
         "recommendation": recommendations, "recommendations": recommendations,
         "total_results": recommendations.len(),
     })
+}
+
+pub(super) fn semantic_reason(item: &Match) -> &str {
+    if item.description.is_empty() {
+        "Semantically similar to query"
+    } else {
+        &item.description
+    }
+}
+
+pub(super) fn semantic_row(item: &Match) -> Value {
+    json!({"server": item.server, "tool": item.tool, "reason": semantic_reason(item),
+           "similarity": round_score(item.similarity)})
 }
 
 async fn llm(context: &FamilyContext, epoch: &ConfigEpoch, project: Uuid, query: &str) -> Value {
@@ -130,7 +163,6 @@ async fn llm(context: &FamilyContext, epoch: &ConfigEpoch, project: Uuid, query:
                     && emitted.insert((server.to_owned(), tool.to_owned()))
             })
         })
-        .take(super::MAX_RESULTS)
         .collect();
     json!({
         "success": true, "task": query, "search_mode": "llm",

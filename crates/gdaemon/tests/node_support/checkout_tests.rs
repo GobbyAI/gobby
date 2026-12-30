@@ -825,8 +825,36 @@ async fn node_checkout_reads_require_the_admitted_local_binding() -> Result<()> 
         wrong_statuses.is_empty(),
         "unexpected statuses: {wrong_statuses:?}"
     );
+
+    let marker_bytes = fs::metadata(root.join(".gobby/project.json"))?.len();
+    for (limit, expected) in [
+        (marker_bytes, StatusCode::OK),
+        (marker_bytes - 1, StatusCode::CONFLICT),
+    ] {
+        let mut reply = admitted(PROJECT, machine, Some(&root));
+        reply["checkout"]["marker_max_bytes"] = json!(limit);
+        hub.script(admission, vec![(StatusCode::OK, reply)]);
+        let request = file_request(format!(
+            "/api/files/read?project_id={PROJECT}&path=protected.txt"
+        ))?;
+        let (response, reads) = observed_read(&door, request).await?;
+        assert_eq!(
+            response.status(),
+            expected,
+            "configured marker limit {limit}"
+        );
+        let body = to_bytes(response.into_body(), 1024 * 1024).await?;
+        let body = std::str::from_utf8(&body)?;
+        if expected == StatusCode::OK {
+            assert!(body.contains("private content"));
+        } else {
+            assert_eq!(reads, 0);
+            assert!(!body.contains("private content"));
+        }
+    }
+
     let requests = hub.requests();
-    assert_eq!(requests.iter().filter(|r| r.path == admission).count(), 27);
+    assert_eq!(requests.iter().filter(|r| r.path == admission).count(), 29);
     assert!(requests.iter().all(|r| !r.path.starts_with("/api/files/")));
     hub.shutdown().await;
     Ok(())
