@@ -11,6 +11,7 @@ use gobby_core::family::websocket::{
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::turn_hooks::ContextQueue;
 use crate::ws_config::{
@@ -73,6 +74,22 @@ pub(crate) struct ChatState {
 }
 
 impl ChatState {
+    pub(crate) fn conversation_for_session(&self, session: Uuid) -> Option<TurnIdentity> {
+        let mut matches = self
+            .conversations
+            .iter()
+            .filter(|(_, (live, _))| Uuid::parse_str(&live.session_id).ok() == Some(session));
+        let (conversation_id, (live, _)) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(TurnIdentity {
+            conversation_id: conversation_id.clone(),
+            project_id: live.project_id.clone(),
+            session_id: live.session_id.clone(),
+        })
+    }
+
     pub(crate) fn revoke_turn_delivery(&mut self, conversation_id: &str) {
         for binding in self.connections.values_mut() {
             if binding.conversation_id == conversation_id {
@@ -187,8 +204,13 @@ impl ChatRuntime {
         self.register_configured_conversation(id, conversation, LiveConfig::default());
     }
 
-    pub fn wake_target(&self, _session: uuid::Uuid) -> Option<TurnIdentity> {
-        None
+    /// Resolve the live conversation that owns a durable session's pending wake.
+    pub fn wake_target(&self, session: Uuid) -> Option<TurnIdentity> {
+        let state = self.state();
+        if *state.intake_closed.borrow() {
+            return None;
+        }
+        state.conversation_for_session(session)
     }
 
     pub fn conversation(&self, id: &str) -> Option<LiveConversation> {
