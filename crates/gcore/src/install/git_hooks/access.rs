@@ -166,85 +166,61 @@ impl Directory {
     }
 
     #[cfg(windows)]
-    pub(super) fn require_no_recovery(&self, name: &str) -> io::Result<()> {
-        let recovery = recovery_name(name);
-        if self.read(recovery.as_ref())?.is_some() {
-            return Err(path_error(
-                &self.path.join(recovery),
-                io::Error::other("an interrupted hook update has a recovery copy"),
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    pub(super) fn update_with_recovery(
+    pub(super) fn publish_windows(
         &self,
         repository: &Repository,
         name: &str,
-        expected: &File,
-        before: &[u8],
+        original: &super::HookFile,
         after: &[u8],
+        before_write: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         use std::io::{Seek, SeekFrom, Write};
 
         let path = self.path.join(name);
-        let mut original = at(
+        let name = OsStr::new(name);
+        repository.check()?;
+        self.check_owned()?;
+        let mut source = at(
             &path,
-            platform::lock_for_update(&self.file, name.as_ref(), expected),
+            platform::lock_for_update(&self.file, name, &original.file),
         )?;
-        read_expected(&mut original, &path, before)?;
-
-        let recovery = recovery_name(name);
-        let recovery_name = OsStr::new(&recovery);
-        let recovery_path = self.path.join(recovery_name);
-        let mut snapshot = self.create(recovery_name, 0o600)?;
-        let copy = (|| {
-            snapshot.write_all(before)?;
-            super::metadata::preserve(&original, &snapshot)?;
-            snapshot.sync_all()?;
-            snapshot.seek(SeekFrom::Start(0))?;
-            read_expected(&mut snapshot, &recovery_path, before)
+        let before = original.raw.as_bytes();
+        read_expected(&mut source, &path, before)?;
+        let stage_name = format!(".gobby-hook-{}.tmp", uuid::Uuid::new_v4());
+        let staged_path = self.path.join(&stage_name);
+        let mut staged = at(
+            &staged_path,
+            platform::stage_for_update(&self.file, stage_name.as_ref()),
+        )?;
+        let result = (|| {
+            platform::verify_replacement(&source, &staged)?;
+            before_write()?;
+            staged.write_all(after)?;
+            super::metadata::prepare_replacement(Some(&source), &staged, false)?;
+            staged.sync_all()?;
+            repository.check()?;
+            self.check_owned()?;
+            self.require_entry(name, Some(&source))?;
+            source.seek(SeekFrom::Start(0))?;
+            read_expected(&mut source, &path, before)?;
+            platform::verify_replacement(&source, &staged)?;
+            platform::publish_replacement(&self.file, &staged, name)
         })();
-        if let Err(error) = copy {
-            return super::cleanup_failed_write(self, recovery_name, &snapshot, error);
+        if let Err(error) = result {
+            let error = match crate::files_home::windows::nt::delete(&staged) {
+                Ok(()) => error,
+                Err(cleanup) => io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{error}. Could not remove {}: {cleanup}",
+                        staged_path.display()
+                    ),
+                ),
+            };
+            return Err(path_error(&path, error));
         }
-        if let Err(error) = repository.check().and_then(|()| self.check_owned()) {
-            return super::cleanup_failed_write(self, recovery_name, &snapshot, error);
-        }
-
-        let write = |file: &mut File, contents: &[u8]| {
-            file.seek(SeekFrom::Start(0))?;
-            file.write_all(contents)?;
-            file.set_len(contents.len() as u64)?;
-            file.sync_all()?;
-            file.seek(SeekFrom::Start(0))?;
-            read_expected(file, &path, contents)
-        };
-        if let Err(error) = write(&mut original, after) {
-            if let Err(restore) = write(&mut original, before) {
-                return Err(path_error(
-                    &path,
-                    io::Error::other(format!(
-                        "update failed ({error}); recovery failed ({restore}); verified copy at {}",
-                        recovery_path.display(),
-                    )),
-                ));
-            }
-            return super::cleanup_failed_write(self, recovery_name, &snapshot, error);
-        }
-        self.remove(recovery_name, &snapshot).map_err(|error| {
-            io::Error::other(format!(
-                "{} was updated. The verified recovery copy could not be removed: {error}",
-                path.display(),
-            ))
-        })
+        Ok(())
     }
-}
-
-#[cfg(windows)]
-fn recovery_name(name: &str) -> String {
-    format!(".{name}.gobby-recovery")
 }
 
 struct Marker {

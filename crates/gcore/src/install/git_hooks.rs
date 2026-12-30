@@ -90,8 +90,6 @@ fn install_hook(
     force: bool,
     report: &mut GitHookInstallReport,
 ) -> io::Result<()> {
-    #[cfg(windows)]
-    hooks.require_no_recovery(name)?;
     let section = wrap_section(script);
     let original = HookFile::read(hooks, name.as_ref())?;
     let next = if let Some(original) = &original {
@@ -101,9 +99,6 @@ fn install_hook(
         {
             report.skipped.push(format!("{name} (already installed)"));
             return Ok(());
-        }
-        if let Some(backup) = backup_hook(repository, hooks, name, original)? {
-            report.backups.push(backup);
         }
         if let Some((start, end)) = extent {
             let after_line = content[end..]
@@ -125,6 +120,22 @@ fn install_hook(
     } else {
         fresh_hook(&section)
     };
+    #[cfg(windows)]
+    if let Some(original) = &original {
+        hooks.publish_windows(repository, name, original, next.as_bytes(), || {
+            if let Some(backup) = backup_hook(repository, hooks, name, original)? {
+                report.backups.push(backup);
+            }
+            Ok(())
+        })?;
+        report.installed.push(name.into());
+        return Ok(());
+    }
+    if let Some(original) = &original
+        && let Some(backup) = backup_hook(repository, hooks, name, original)?
+    {
+        report.backups.push(backup);
+    }
     replace_hook(repository, hooks, name, original.as_ref(), &next, true)?;
     report.installed.push(name.into());
     Ok(())
@@ -157,8 +168,6 @@ pub fn uninstall_git_hooks(project_path: &Path) -> GitHookUninstallReport {
 }
 
 fn uninstall_hook(repository: &Repository, hooks: &Directory, name: &str) -> io::Result<bool> {
-    #[cfg(windows)]
-    hooks.require_no_recovery(name)?;
     let Some(original) = HookFile::read(hooks, name.as_ref())? else {
         return Ok(false);
     };
@@ -373,13 +382,7 @@ fn replace_hook(
     hooks.check_owned()?;
     #[cfg(windows)]
     if let Some(original) = original {
-        return hooks.update_with_recovery(
-            repository,
-            name,
-            &original.file,
-            original.raw.as_bytes(),
-            content.as_bytes(),
-        );
+        return hooks.publish_windows(repository, name, original, content.as_bytes(), || Ok(()));
     }
     let name = OsStr::new(name);
     let stage_name = format!(".gobby-hook-{}.tmp", uuid::Uuid::new_v4());
