@@ -37,6 +37,7 @@ use crate::lifecycle::shutdown_intent::{
 };
 use crate::logging;
 
+/// The time for the daemon to answer the connection and to accept it.
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
 const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 const ANSWER_BYTES: usize = 64 * 1024;
@@ -46,6 +47,8 @@ const EXIT_POLL: Duration = Duration::from_millis(100);
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
 const IDENTITY_CHANGED: &str = "identity_changed";
+/// The reason of `prove_server` for a whole scan that finds no owner.
+const NO_OWNER: &str = "no_owner";
 const NOT_LOOPBACK: &str = "not_loopback";
 const CONNECTION_FAILED: &str = "connection_failed";
 
@@ -282,6 +285,7 @@ async fn attempt(request: &Request<'_>, ports: &Ports<'_>) -> Result<Outcome, &'
     if !request.address.ip().is_loopback() {
         return Err(NOT_LOOPBACK);
     }
+    let accept_by = Instant::now() + CONNECT_LIMIT;
     let Some(stream) = dial(request)? else {
         return if request.force {
             signal_without_listener(request, ports).await
@@ -317,7 +321,15 @@ async fn attempt(request: &Request<'_>, ports: &Ports<'_>) -> Result<Outcome, &'
     };
 
     let message = message(request)?;
-    proven()?;
+    // Until the daemon accepts the connection, no process owns its end. Nothing is sent before
+    // one whole proof holds, and any other doubt ends the attempt.
+    while let Err(doubt) = proven() {
+        let now = Instant::now();
+        if doubt != NO_OWNER || now >= accept_by {
+            return Err(doubt);
+        }
+        sleep_until((now + EXIT_POLL).min(accept_by)).await;
+    }
     if let Some(outcome) = ask(stream, message).await? {
         return Ok(outcome);
     }
