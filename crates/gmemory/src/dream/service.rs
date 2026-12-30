@@ -722,7 +722,7 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
         let capture = self.capture();
         let owned = self.can_reconcile();
         let mut background = self.background.lock().await;
-        let mut prepare = Ok(());
+        let mut prepare: Result<(), DreamStoreError> = Ok(());
         if owned && self.can_reconcile() {
             match background.state {
                 BackgroundState::Open => match capture {

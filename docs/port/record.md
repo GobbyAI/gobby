@@ -9578,6 +9578,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
   Landing word `dcf74f62` also requires #27224 to land, a planner bound for each scope, the production dream binding wired, and one live nightly run on the isolated hub before cutover. Lease retirement clears the `OncePerProcess` completion, so the new lease reruns dream reconciliation before it admits work.
   - **Direct dream calls belong to the service (#27576).** `run`, `run_all_due_projects`, `run_nightly`, `execute_run` and `revert` run as jobs of the dream service, under the fence captured at the call. A suspended or stopped service refuses them, and a suspend, a stop or a caller that goes away ends them. A revert that is refused or ended answers 503 over HTTP. Python lets all of them run on.
     - A stop ends a revert between two memories: the open transaction rolls back, the run stays `completed`, and the next revert finishes the rest. That next report counts the memories already restored as conflicts.
+    - A stop after a revert has committed skips the reconcile that follows it, as an exit of the Python daemon does. The background reconcile catches up after the next start.
     - Still open for the switch: a real lease handoff during a nightly run, and the nightly run through the native scheduler (#27577).
 
 - **Dormant review-learning check keys (#26624, landing 978).** Candidate `cfeff29684` landed at `dfe6b092263c6a24877dbb395cf8f8898763b98f`. The memory MCP review check-key owner and focused tests landed.
