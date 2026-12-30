@@ -3571,6 +3571,7 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

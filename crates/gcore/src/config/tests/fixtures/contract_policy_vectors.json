@@ -113,6 +113,22 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "agent_sandbox.startup_reap_artifact_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "agent_sandbox.startup_reap_entry_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
@@ -2381,6 +2397,38 @@
       "export": "plain",
       "identityField": null,
       "key": "hooks.provider_timeout",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_retention_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_scan_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_sidecar_bytes",
       "public": "plain",
       "removed": false
     },

@@ -41,9 +41,16 @@ const DIRECTORY: OFlags = OFlags::RDONLY
 /// outright, so a root is never partly retained.
 pub(super) fn prune_and_mark(root: &Path) -> io::Result<bool> {
     let root = open_owned_directory(CWD, root)?;
+    prune_and_mark_held(&root, prune)
+}
+
+pub(super) fn prune_and_mark_held(
+    root: &OwnedFd,
+    prune_held: impl FnOnce(&OwnedFd, &[&[&str]]) -> io::Result<()>,
+) -> io::Result<bool> {
     let mut present = Vec::new();
     for subtree in EXEC_SUBTREES {
-        if subtree_present(&root, subtree)? {
+        if subtree_present(root, subtree)? {
             present.push(subtree);
         }
     }
@@ -53,17 +60,17 @@ pub(super) fn prune_and_mark(root: &Path) -> io::Result<bool> {
     // An earlier mark is not pruned, so a repeated reap keeps the root's first age; a marker
     // that is not a regular file this user owns fails the check below.
     present.push(&[EXEC_GRACE_MARKER]);
-    prune(&root, &present)?;
-    fchmod(&root, Mode::from_raw_mode(0o700))?;
+    prune_held(root, &present)?;
+    fchmod(root, Mode::from_raw_mode(0o700))?;
     match openat(
-        &root,
+        root,
         EXEC_GRACE_MARKER,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     ) {
         Ok(_) => Ok(true),
         // A root marked by an earlier reap keeps its first mark, so its age stands.
-        Err(Errno::EXIST) if marker_age(&root, SystemTime::now()).is_some() => Ok(true),
+        Err(Errno::EXIST) if marker_age(root, SystemTime::now()).is_some() => Ok(true),
         Err(error) => Err(error.into()),
     }
 }
