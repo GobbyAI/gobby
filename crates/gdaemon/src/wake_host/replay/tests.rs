@@ -174,7 +174,7 @@ async fn web_chat_recheck_delivers_after_the_session_becomes_live() -> Result<()
         Some(true)
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(1100), attempts.recv())
+        tokio::time::timeout(Duration::from_millis(2300), attempts.recv())
             .await
             .is_err(),
         "a successful web-chat wake must retire the timed retry"
@@ -196,6 +196,47 @@ async fn notice(hub: &Hub, session: Uuid) -> Result<Message> {
         sent_at,
         delivered_at: None,
     })
+}
+
+#[tokio::test]
+async fn web_chat_recheck_stops_after_shutdown_or_fence_revocation() -> Result<()> {
+    for revoke in [false, true] {
+        let (hub, fence) = fixture().await?;
+        let session = id(41);
+        hub.session(session, "idle", 0, "web_chat", None).await?;
+        notice(&hub, session).await?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatch: Arc<Dispatch> = Arc::new({
+            let calls = Arc::clone(&calls);
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(LiveWake::Failed(
+                        Some(WakeMethod::WebChat),
+                        "no_live_web_chat_session",
+                    ))
+                })
+            }
+        });
+        let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
+            .with_web_chat_recheck(web_chat_recheck_config());
+        replay.open(fence).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let stamp = hub.stored_variables(session).await?;
+
+        if revoke {
+            hub.pool.revoke_fence();
+        } else {
+            replay.close().await?;
+        }
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.stored_variables(session).await?, stamp);
+        if revoke {
+            replay.close().await?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -430,7 +471,7 @@ async fn a_notice_offered_after_the_startup_scan_is_replayed_once() -> Result<()
     let (replay, sends) = recorder(&hub);
     let snapshot = fence
         .clone()
-        .scope(admission::recipients(&hub.pool, LOCAL))
+        .scope(admission::recipients(&hub.pool, LOCAL, false))
         .await?;
     assert!(snapshot.is_empty());
     let notice = notice(&hub, session).await?;
