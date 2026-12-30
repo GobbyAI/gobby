@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::termination_requests::KillSignal;
@@ -29,7 +29,8 @@ pub trait RunProcesses: ProcessTable {
     /// The pids whose arguments name `session`.
     fn naming(&self, session: Uuid) -> Vec<i32>;
 
-    /// The process group of `pid`, or `None` when it cannot be read.
+    /// The process group that a signal to `pid` reaches. `None` when it cannot be read or is
+    /// the daemon's own.
     fn group(&self, pid: i32) -> Option<i32>;
 
     /// Sends `signal` to the process's whole group, only while the pid is still the run's
@@ -63,6 +64,17 @@ pub enum FoundVia {
     SearchOfSeveral,
 }
 
+impl FoundVia {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Run => "db",
+            Self::TerminalContext => "terminal_context",
+            Self::Search => "pgrep",
+            Self::SearchOfSeveral => "pgrep_disambiguated",
+        }
+    }
+}
+
 /// What became of the process of a run that was stopped without its terminal host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessStop {
@@ -83,6 +95,36 @@ impl ProcessStop {
     /// What the tool answers about the process.
     #[must_use]
     pub fn answer(self) -> Value {
-        Value::Null
+        match self {
+            Self::Signalled {
+                pid,
+                signal,
+                found_via,
+            } => {
+                let signal = signal.name();
+                json!({
+                    "success": true,
+                    "message": format!("Sent SIG{signal} to PID {pid}"),
+                    "pid": pid,
+                    "signal": signal,
+                    "found_via": found_via.name(),
+                })
+            }
+            Self::AlreadyDead { pid } => json!({
+                "success": true,
+                "message": format!("Process {pid} already dead"),
+                "already_dead": true,
+            }),
+            Self::DiedDuringSignal => json!({
+                "success": true,
+                "message": "Process died during signal",
+                "already_dead": true,
+            }),
+            Self::NoTarget => json!({
+                "success": false,
+                "error": "No target PID found",
+                "error_code": "no_target_pid",
+            }),
+        }
     }
 }

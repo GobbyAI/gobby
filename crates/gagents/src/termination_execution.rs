@@ -30,6 +30,7 @@ use crate::termination_authority::{caller_may_terminate_in, not_owned_refusal};
 use crate::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use crate::watchdog_recovery::Failure as WatchdogFailure;
 
+mod process;
 mod remote;
 
 /// The reason a cancelled run stores, as Python's tools record it.
@@ -63,8 +64,6 @@ pub struct Execution<'a> {
 /// A case Python handles and this port does not yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotPorted {
-    /// Ending the run means signalling a process that Python looks up.
-    ProcessSignal,
     /// A daemon stop parked the run, so a kill asks for its processes to be reaped.
     ParkedRun,
     /// A run that ends itself as a success.
@@ -124,6 +123,14 @@ impl Refusal {
     pub fn answer(self, run_id: Uuid) -> Value {
         let coded =
             |error: &str, code: &str| json!({"success": false, "error": error, "error_code": code});
+        let of_process = |pid: i32, problem: &str, found_via: FoundVia| {
+            json!({
+                "success": false,
+                "error": format!("PID {pid} {problem}"),
+                "pid": pid,
+                "found_via": found_via.name(),
+            })
+        };
         let error = match self {
             Self::NotFound => format!("Agent run {run_id} not found"),
             Self::NotOwned => return not_owned_refusal(&run_id.to_string()),
@@ -151,9 +158,22 @@ impl Refusal {
                 );
             }
             Self::NodeFailed { code } => return coded(&code, &code),
-            Self::ProcessMismatch { .. }
-            | Self::ProcessAlive { .. }
-            | Self::ProcessDenied { .. } => String::new(),
+            Self::ProcessMismatch {
+                pid,
+                found_via,
+                after_term,
+            } => {
+                let problem = if after_term {
+                    "no longer matches agent identity"
+                } else {
+                    "does not match agent identity"
+                };
+                return of_process(pid, problem, found_via);
+            }
+            Self::ProcessAlive { pid, found_via } => {
+                return of_process(pid, "still alive after SIGKILL", found_via);
+            }
+            Self::ProcessDenied { pid } => format!("No permission to signal PID {pid}"),
             Self::NotPorted(case) => return coded(case.text(), "not_ported"),
         };
         json!({"success": false, "error": error})
@@ -163,7 +183,6 @@ impl Refusal {
 impl NotPorted {
     const fn text(self) -> &'static str {
         match self {
-            Self::ProcessSignal => "Stopping an agent by process signal is not ported yet",
             Self::ParkedRun => "Killing an agent parked by a daemon stop is not ported yet",
             Self::SelfCompletion => "Ending an agent's own run as a success is not ported yet",
         }
@@ -195,7 +214,7 @@ pub type Stopped = Result<Result<StoppedRun, Refusal>, StopFailure>;
 pub async fn stop_run(
     execution: Execution<'_>,
     reach: Option<Reach<'_>>,
-    _processes: Processes<'_>,
+    processes: Processes<'_>,
     caller: Option<Uuid>,
     run: &AgentRunRow,
 ) -> Stopped {
@@ -206,8 +225,7 @@ pub async fn stop_run(
         kill: false,
         idle_reason: None,
     };
-    let ended = execute(execution, reach, caller, run, request).await?;
-    Ok(ended.map(without_process))
+    execute(execution, reach, Some(processes), caller, run, request).await
 }
 
 fn without_process(ended: EndedRun) -> StoppedRun {
@@ -226,14 +244,11 @@ fn without_process(ended: EndedRun) -> StoppedRun {
 pub async fn kill_run(
     execution: Execution<'_>,
     reach: Option<Reach<'_>>,
-    _processes: Processes<'_>,
+    processes: Processes<'_>,
     caller: Option<Uuid>,
     kill: &AdmittedKill,
     debug: bool,
 ) -> Stopped {
-    if debug && kill.run.machine_id == execution.machine_id {
-        return Ok(Err(Refusal::NotPorted(NotPorted::ProcessSignal)));
-    }
     let action = match kill.status {
         KillStatus::Success => return Ok(Err(Refusal::NotPorted(NotPorted::SelfCompletion))),
         KillStatus::Cancelled => TerminalAction::Cancel,
@@ -246,8 +261,15 @@ pub async fn kill_run(
         kill: true,
         idle_reason: None,
     };
-    let ended = execute(execution, reach, caller, &kill.run, request).await?;
-    Ok(ended.map(without_process))
+    execute(
+        execution,
+        reach,
+        Some(processes),
+        caller,
+        &kill.run,
+        request,
+    )
+    .await
 }
 
 /// Finish an idle run through the same fenced capture, stop and settlement as
@@ -265,7 +287,8 @@ pub(crate) async fn finish_idle_run(
         kill: false,
         idle_reason: Some(failure.map_or("completed idle agent work", WatchdogFailure::reason)),
     };
-    execute(execution, None, None, run, request).await
+    let stopped = execute(execution, None, None, None, run, request).await?;
+    Ok(stopped.map(|stopped| stopped.ended))
 }
 
 #[derive(Clone, Copy)]
@@ -273,7 +296,7 @@ struct Request {
     action: TerminalAction,
     /// What a node sends the run. This machine's host decides its own stop.
     signal: KillSignal,
-    /// False keeps the terminal of a run a node stopped.
+    /// False keeps the terminal, and stops a run of this machine through its process alone.
     close_terminal: bool,
     /// `kill_agent`, which answers a finished run's stored ending.
     kill: bool,
@@ -291,6 +314,9 @@ enum Locked {
     Recorded(Box<Recorded>),
     /// A run on another machine. Nothing was stored.
     Remote(Remote),
+    /// A run that only its process can stop. Nothing was stored: a pending intent would turn
+    /// a later ordinary exit into a cancelled run if the stop failed.
+    Process(Box<process::Target>),
 }
 
 struct Remote {
@@ -311,10 +337,11 @@ struct Recorded {
 async fn execute(
     execution: Execution<'_>,
     reach: Option<Reach<'_>>,
+    processes: Option<Processes<'_>>,
     caller: Option<Uuid>,
     run: &AgentRunRow,
     request: Request,
-) -> Executed {
+) -> Stopped {
     if run.machine_id != execution.machine_id && reach.is_none() {
         return Ok(Err(Refusal::MachineNotOwned));
     }
@@ -349,11 +376,11 @@ async fn execute(
         Locked::Conflict => return Err(StopFailure::CaptureConflict),
         Locked::Finished(status) => {
             deliver(execution, run.id, request).await;
-            return Ok(Ok(EndedRun {
+            return Ok(Ok(without_process(EndedRun {
                 status,
                 ended_here: false,
                 effect: StopEffect::AlreadyAbsent,
-            }));
+            })));
         }
         Locked::Remote(locked) => {
             let Some(reach) = reach else {
@@ -379,7 +406,36 @@ async fn execute(
             if ended.is_ok() {
                 deliver(execution, run.id, request).await;
             }
-            return Ok(ended);
+            return Ok(ended.map(without_process));
+        }
+        Locked::Process(target) => {
+            // The watchdog leaves such a run to the health sweep.
+            let Some(processes) = processes else {
+                return Err(StopFailure::CaptureConflict);
+            };
+            let close_terminal = request.close_terminal;
+            let stop = process::stop(processes, &target, request.signal, close_terminal);
+            let process = match stop.await {
+                Ok(process) => process,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let stopped = StoppedTerminal {
+                effect: match process {
+                    ProcessStop::Signalled { .. } => StopEffect::Killed,
+                    _ => StopEffect::AlreadyAbsent,
+                },
+                captured: None,
+            };
+            let held = match &target.admitted.terminal_id {
+                Some(kept) if !close_terminal => std::slice::from_ref(kept),
+                _ => execution.held_terminals,
+            };
+            let ending = ending(target.counters, held);
+            let ended = end(execution, &ending, &stopped, &target.admitted, request).await?;
+            return Ok(Ok(StoppedRun {
+                ended,
+                process: Some(process),
+            }));
         }
         Locked::Recorded(recorded) => *recorded,
     };
@@ -401,26 +457,40 @@ async fn execute(
         },
     };
     let ending = ending(recorded.counters, execution.held_terminals);
+    let ended = end(execution, &ending, &stopped, &recorded.admitted, request).await?;
+    Ok(Ok(without_process(ended)))
+}
+
+/// Stores the ending of a stopped run and hands it out, unless the run is no longer the one
+/// `admitted` names. A run that another writer ended keeps its ending.
+async fn end(
+    execution: Execution<'_>,
+    ending: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+    admitted: &Admitted,
+    request: Request,
+) -> Result<EndedRun, StopFailure> {
     let (ended, _) = end_admitted_run(
         execution.pool,
         execution.sessions.clone(),
-        &ending,
-        &stopped,
+        ending,
+        stopped,
         None,
-        Some(&recorded.admitted),
+        Some(admitted),
     )
     .await?;
-    // A run still active was not ended because it changed since the intent was recorded.
+    // A run still active was not ended because it changed since it was admitted.
     if matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Err(StopFailure::CaptureConflict);
     }
-    deliver(execution, run.id, request).await;
-    Ok(Ok(ended))
+    deliver(execution, ending.intent.run_id, request).await;
+    Ok(ended)
 }
 
 /// Holds the run and its terminal, checks them against the admitted row, decides the
 /// caller's authority while they are held, and records the intent. Nothing is written
-/// before the intent. A run on another machine records none.
+/// before the intent. A run on another machine, or one only its process can stop, records
+/// none.
 async fn lock(
     tx: &Transaction<'_>,
     execution: Execution<'_>,
@@ -440,7 +510,10 @@ async fn lock(
     let Some(row) = tx
         .query_opt(
             "SELECT status, terminal_id, started_at, child_session_id, parent_session_id,
-                    machine_id, terminal_reason, resume_metadata_json, tool_calls_count, turns_used
+                    machine_id, terminal_reason, resume_metadata_json, tool_calls_count, turns_used,
+                    provider, pid, termination_requested_at,
+                    (SELECT terminal_context FROM sessions
+                     WHERE sessions.id = agent_runs.child_session_id) AS terminal_context
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&run.id],
         )
@@ -517,27 +590,42 @@ async fn lock(
             counters,
         }));
     }
-    let signal = Locked::Refused(Refusal::NotPorted(NotPorted::ProcessSignal));
+    if terminal.as_ref().is_some_and(|terminal| {
+        terminal.machine_id != execution.machine_id || terminal.agent_run_id != Some(run.id)
+    }) {
+        return Ok(Locked::Conflict);
+    }
+    let by_process = || {
+        let context: Option<Value> = row.get("terminal_context");
+        Locked::Process(Box::new(process::Target {
+            admitted: Admitted {
+                terminal_id,
+                started_at,
+                child_session: Some(child),
+                requested_at: Some(row.get("termination_requested_at")),
+            },
+            counters,
+            provider: row.get("provider"),
+            session: child,
+            pid: row.get("pid"),
+            session_pid: process::session_pid(context.as_ref()),
+        }))
+    };
     let host = match (terminal_id, terminal) {
-        (Some(_), Some(terminal)) => {
-            if terminal.machine_id != execution.machine_id || terminal.agent_run_id != Some(run.id)
-            {
-                return Ok(Locked::Conflict);
-            }
-            match terminal.state {
-                State::Exited => None,
-                State::Pending | State::Live => Some(TerminalIncarnation::from(&terminal)),
-                State::Orphaned => return Ok(signal),
-            }
-        }
+        _ if !request.close_terminal => return Ok(by_process()),
+        (Some(_), Some(terminal)) => match terminal.state {
+            State::Exited => None,
+            State::Pending | State::Live => Some(TerminalIncarnation::from(&terminal)),
+            State::Orphaned => return Ok(by_process()),
+        },
         (None, None) if request.idle_reason.is_some() => None,
-        _ => return Ok(signal),
+        _ => return Ok(by_process()),
     };
     if !active {
         return Ok(if host.is_none() {
             Locked::Finished(status)
         } else {
-            signal
+            by_process()
         });
     }
     let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
