@@ -12189,3 +12189,9 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #26047 Worktree reads
 
 - `worktrees show` reports a worktree on another owner's machine as not found. For a worktree on another machine owned by the caller, it keeps Python's machine-mismatch diagnostic.
+
+### #27576 Native Memory and its graph
+
+- Memory keeps serving while the graph or its credential is unavailable, as in Python. A PostgreSQL, write-fence or lease failure still keeps admission closed. The repair that a graph outage skipped is started by the retry in the reconcile job (gobby#23479's part of #27576), so this change does not go live without that retry.
+- Difference from Python: graph search checks every entity against PostgreSQL. It drops an entity whose links lead to no current memory the caller may see; an entity of the caller's project without a memory link stays.
+- Difference from Python: graph search returns a global entity once PostgreSQL confirms a current global memory for it. Python asks the graph for global entities and then loses them, because its filter expects a null project.
