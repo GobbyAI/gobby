@@ -201,7 +201,7 @@ fn a_third_refusal_ends_the_run_and_hands_it_off() {
     let outcome = runtime().block_on(binding.fail(RUN));
     let (asked, deliveries) = (binding.asked(), binding.deliveries());
     drop(binding);
-    let run = stored_run(&fixture, RUN);
+    let mut run = stored_run(&fixture, RUN);
     let states = [
         fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"].take(),
         fixture.stored(SESSION_ROW, session_for(RUN))["status"].take(),
@@ -214,6 +214,11 @@ fn a_third_refusal_ends_the_run_and_hands_it_off() {
     assert_eq!(run["tool_calls_count"], json!(3));
     assert_eq!(run["turns_used"], json!(4));
     let counted = json!({"violation_count": 5, "violation_count_truncated": true});
+    // The attempt the intent was for stays named beside it.
+    run["resume_metadata_json"]
+        .as_object_mut()
+        .expect("run metadata")
+        .remove("terminal_intent_attempt");
     assert_eq!(run["resume_metadata_json"], sandboxed(&counted));
     assert_eq!(states, [json!("exited"), json!("expired")]);
     assert_eq!(outcome, Ok(()));
@@ -634,5 +639,69 @@ fn another_writers_ending_is_left_to_it() {
         assert_eq!(outcome, Ok(()));
         assert!(deliveries.is_empty(), "{deliveries:?}");
         assert_eq!(run["status"], json!(status));
+    }
+}
+
+/// An ending that was cut short leaves its intent to the retry pass, which ends the attempt the
+/// run was refused on and withdraws the intent from a later one.
+#[test]
+fn a_retry_ends_only_the_attempt_the_intent_was_stored_for() {
+    let respawned = format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+        terminal_for(RUN)
+    );
+    let restarted =
+        format!("UPDATE agent_runs SET started_at = to_timestamp(99) WHERE id = '{RUN}'");
+    let cases = [
+        ("same attempt", None),
+        ("terminal respawned", Some(respawned)),
+        ("run restarted", Some(restarted)),
+    ]
+    .map(|(case, replacement)| {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        fixture.seed_terminal(RUN, "live");
+        let stuck = Arc::new(FakeTerminal {
+            stop: StopReply::Fails,
+            ..FakeTerminal::live()
+        });
+        let binding = Binding::new(&fixture, [on(&stuck)]);
+        let cut_short = runtime().block_on(binding.fail(RUN));
+        drop(binding);
+        if let Some(statement) = &replacement {
+            fixture.change_binding(statement);
+        }
+        let selected = candidates(&fixture, 10);
+        let terminal = FakeTerminal::live();
+        let (outcome, deliveries) = retry(&fixture, &terminal, &selected[0], [0, 0], false);
+        let run = stored_run(&fixture, RUN);
+        fixture.teardown();
+        assert_eq!(cut_short, UNAVAILABLE, "{case}");
+        assert_eq!(selected.len(), 1, "{case}");
+        assert_eq!(selected[0].action, Some(TerminalAction::Fail), "{case}");
+        let replaced = replacement.is_some();
+        (case, replaced, outcome, terminal.calls(), deliveries, run)
+    });
+    for (case, replaced, outcome, calls, deliveries, run) in cases {
+        for field in [
+            "pending_terminal_action",
+            "pending_terminal_reason",
+            "termination_requested_at",
+        ] {
+            assert!(!replaced || run[field].is_null(), "{case}: {field}");
+        }
+        if replaced {
+            assert_done(&outcome, &None);
+            assert_eq!(run["status"], json!("running"), "{case}");
+            assert!(calls.is_empty(), "{case}: {calls:?}");
+            assert!(deliveries.is_empty(), "{case}: {deliveries:?}");
+        } else {
+            assert!(
+                matches!(&outcome, Ok(Some(ended)) if ended.ended_here),
+                "{case}"
+            );
+            assert_eq!(run["status"], json!("error"), "{case}");
+            assert_eq!(deliveries, [failed_delivery()], "{case}");
+        }
     }
 }
