@@ -55,6 +55,10 @@ mod lease_loss;
 #[path = "full_daemon/memory_serve.rs"]
 mod memory_serve;
 
+#[cfg(unix)]
+#[path = "full_daemon/stop_signal.rs"]
+mod stop_signal;
+
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const MACHINE_ID: &str = "21000000-0000-4000-8000-000000000002";

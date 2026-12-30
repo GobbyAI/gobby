@@ -1273,7 +1273,7 @@ fn a_break_glass_call_of_a_native_tool_is_run_by_python_once() {
 }
 
 #[test]
-fn operator_mcp_scopes_a_numbered_caller_and_relays_an_unbound_call() {
+fn operator_mcp_scopes_a_numbered_caller_and_relays_a_call_with_a_project_header() {
     let harness = native_harness();
     seed_tasks(&harness);
     let caller = harness.agent_session(SEED_PROJECT_ID);
@@ -1337,9 +1337,38 @@ fn operator_mcp_scopes_a_numbered_caller_and_relays_an_unbound_call() {
     );
     assert_eq!(python_runs(&harness), start.python);
 
+    // Without a Gobby header the call names no caller and Rust answers it.
     let unbound = harness.mcp_tool(&session, "call_tool", arguments(None));
     assert_eq!(unbound["isError"], false, "{unbound}");
-    assert_eq!(python_runs(&harness), start.python + 1);
+    assert_eq!(python_runs(&harness), start.python);
+
+    // Python takes the project from the header, and `#1` resolves only inside a project.
+    // Admission refuses an API key that carries a session header, so it has no case here.
+    let numbered = json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": OPS, "tool_name": GET_FILES, "arguments": {"task_id": TASK_REF},
+        }},
+    });
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&numbered), Duration::from_secs(30))
+        .expect("a call with a project header receives a reply");
+    let reply: Value = serde_json::from_str(
+        body.lines()
+            .find_map(|line| line.strip_prefix("data:").map(str::trim))
+            .unwrap_or(body.trim()),
+    )
+    .unwrap_or_else(|error| panic!("status {status}, {error}: {body}"));
+    assert_eq!(
+        (status, &reply["result"]["isError"]),
+        (200, &json!(false)),
+        "{reply}"
+    );
+    assert_eq!(
+        python_runs(&harness),
+        start.python + 1,
+        "Python must run a call that carries a project header"
+    );
     harness.teardown();
 }
 

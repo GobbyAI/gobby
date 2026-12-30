@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::adapters::capabilities::is_tool_decision;
+use crate::adapters::capabilities::{is_tool_decision, logged_event_type};
 use crate::handlers::agent::grok_pending::inbox::{
     PendingInboxDecision, ScopedPendingInboxDecision, decide_pending_inbox_for_session_in_scope,
 };
@@ -41,12 +41,22 @@ const TERMINAL_SESSION_TYPE: &str = "terminal";
 pub struct ReplayDecision {
     pub disposition: &'static str,
     pub detail: &'static str,
+    pub(crate) archive_target: Option<ArchiveTarget>,
+}
+
+/// Session ownership proved by the node replay freshness read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveTarget {
+    pub session_id: Uuid,
+    pub project_id: Uuid,
+    pub machine_id: Uuid,
 }
 
 const fn decision(disposition: &'static str, detail: &'static str) -> ReplayDecision {
     ReplayDecision {
         disposition,
         detail,
+        archive_target: None,
     }
 }
 
@@ -130,9 +140,17 @@ async fn decide(
     if capable && request.live {
         return decision("retain", "live");
     }
-    match fence(pool, &rows, machine, envelope).await {
+    let may_close_archive = matches!(scope, Scope::Node)
+        && logged_event_type(source.unwrap_or_default(), hook_type.unwrap_or_default())
+            == "after_tool";
+    match fence(pool, &rows, machine, envelope, may_close_archive).await {
         Fence::Admissible => {}
-        Fence::Archived(detail) => return decision("archived", detail),
+        Fence::Archived(detail, archive_target) => {
+            return ReplayDecision {
+                archive_target,
+                ..decision("archived", detail)
+            };
+        }
         Fence::Unproven => return decision("retain", ""),
     }
     if !capable {
@@ -260,7 +278,7 @@ enum FencedSession {
 
 enum Fence {
     Admissible,
-    Archived(&'static str),
+    Archived(&'static str, Option<ArchiveTarget>),
     /// A failed read cannot prove admission; the node retains for its next pass.
     Unproven,
 }
@@ -272,11 +290,12 @@ async fn fence(
     rows: &HookRows<'_>,
     machine: Uuid,
     envelope: &Map<String, Value>,
+    may_close_archive: bool,
 ) -> Fence {
     let session = match fence_session(rows, machine, envelope).await {
         Ok(FencedSession::Row(session)) if session.machine_id == machine => session,
         Ok(FencedSession::RunEnded) => {
-            return Fence::Archived("the run of the delayed envelope has ended");
+            return Fence::Archived("the run of the delayed envelope has ended", None);
         }
         Ok(FencedSession::Row(_) | FencedSession::Unknown) => return Fence::Admissible,
         Err(_) => {
@@ -292,29 +311,48 @@ async fn fence(
         },
         _ => (None, false),
     };
+    let prove_archive = may_close_archive && enqueued_at.is_some();
     // The owner, status and turn start come from one snapshot, so the turn read is the
     // caller's session's.
     let owned = pool
         .read_snapshot::<_, TransactionError, _>(async |tx| {
             let Some(row) = tx
                 .query_opt(
-                    "SELECT status FROM sessions WHERE id = $1 AND machine_id = $2",
-                    &[&session.id, &machine],
+                    "SELECT s.status, s.project_id, s.source, s.external_id,
+                            CASE WHEN $3 THEN NOT EXISTS (
+                                SELECT 1 FROM sessions AS other
+                                WHERE other.machine_id = s.machine_id AND other.source = s.source
+                                  AND other.external_id = s.external_id AND other.id <> s.id
+                            ) ELSE FALSE END
+                     FROM sessions AS s WHERE s.id = $1 AND s.machine_id = $2",
+                    &[&session.id, &machine, &prove_archive],
                 )
                 .await?
             else {
                 return Ok(None);
             };
             let status: Option<String> = row.try_get(0)?;
+            let project_id: Uuid = row.try_get(1)?;
+            let source: String = row.try_get(2)?;
+            let external_id: String = row.try_get(3)?;
+            let unique_conversation: bool = row.try_get(4)?;
             let started_at: Option<DateTime<Utc>> = if malformed {
                 None
             } else {
                 turn_started_at_in(tx, session.id).await?
             };
-            Ok(Some((status, started_at)))
+            let archive_target = (unique_conversation
+                && text(envelope.get("source")) == Some(source.as_str())
+                && provider_session_id(envelope.get("input_data")) == Some(external_id.as_str()))
+            .then_some(ArchiveTarget {
+                session_id: session.id,
+                project_id,
+                machine_id: machine,
+            });
+            Ok(Some((status, started_at, archive_target)))
         })
         .await;
-    let (status, started_at) = match owned {
+    let (status, started_at, archive_target) = match owned {
         Ok(Some(owned)) => owned,
         // The session left the caller's machine since the lookup.
         Ok(None) => return Fence::Admissible,
@@ -327,17 +365,22 @@ async fn fence(
         .as_deref()
         .is_some_and(|status| TERMINAL_STATUSES.contains(&status))
     {
-        return Fence::Archived("session is terminal; delayed replay cannot revive it");
+        return Fence::Archived(
+            "session is terminal; delayed replay cannot revive it",
+            archive_target,
+        );
     }
     let Some(enqueued_at) = enqueued_at else {
         return Fence::Archived(
             "known session but no valid envelope event time to establish freshness",
+            None,
         );
     };
     match started_at {
-        Some(started_at) if started_at > enqueued_at => {
-            Fence::Archived("envelope predates the latest turn-start event")
-        }
+        Some(started_at) if started_at > enqueued_at => Fence::Archived(
+            "envelope predates the latest turn-start event",
+            archive_target,
+        ),
         _ => Fence::Admissible,
     }
 }

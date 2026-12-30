@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+use gobby_agents::attention::AttentionStore;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -28,6 +29,7 @@ pub(crate) struct NativeTargetGate {
     pool: Arc<Pool>,
     routes: TerminalRouteSlot,
     ledger: OnceLock<Arc<Mutex<ComposerLedger>>>,
+    attention: OnceLock<Arc<AttentionStore>>,
     #[cfg(unix)]
     home: OnceLock<std::path::PathBuf>,
     #[cfg(all(unix, test))]
@@ -42,6 +44,7 @@ impl NativeTargetGate {
             pool,
             routes,
             ledger: OnceLock::new(),
+            attention: OnceLock::new(),
             #[cfg(unix)]
             home: OnceLock::new(),
             #[cfg(all(unix, test))]
@@ -53,6 +56,10 @@ impl NativeTargetGate {
 
     pub(crate) fn attach_ledger(&self, ledger: Arc<Mutex<ComposerLedger>>) -> bool {
         self.ledger.set(ledger).is_ok()
+    }
+
+    pub(crate) fn attach_attention(&self, attention: Arc<AttentionStore>) -> bool {
+        self.attention.set(attention).is_ok()
     }
 
     #[cfg(test)]
@@ -197,13 +204,30 @@ impl NativeTargetGate {
                     return Ok::<_, repository::RepositoryError>(Err(refused));
                 }
                 let mut ledger = shared.lock().await;
-                let routes = self.routes.read().ok();
-                if !routes
-                    .as_ref()
-                    .and_then(|slot| slot.as_ref())
-                    .is_some_and(|live| Arc::ptr_eq(live, &route))
+                let same_route = || self.route().is_some_and(|live| Arc::ptr_eq(&live, &route));
+                if !same_route()
                     || ledger.host_cursor().map(|(epoch, _)| epoch) != bound.host_epoch.as_deref()
-                    || matches!(
+                {
+                    return Ok(Err(unavailable()));
+                }
+                let read = ledger.tracked_read_for_delivery(&terminal_id);
+                let retired = if read.is_some() {
+                    crate::wake_host::retire_wake_submission_in(
+                        tx,
+                        self.attention.get().map(Arc::as_ref),
+                        bound.id,
+                        target,
+                        None,
+                    )
+                    .await?
+                } else {
+                    false
+                };
+                if !same_route() {
+                    return Err(TransactionError::Aborted.into());
+                }
+                if !retired
+                    && matches!(
                         ledger.read_for_delivery(&terminal_id),
                         ComposerRead::Blocked(BlockReason::Gap)
                     )
