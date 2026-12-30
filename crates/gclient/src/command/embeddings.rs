@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use reqwest::{Method, StatusCode};
+use reqwest::Method;
 use serde_json::{json, Value};
 
 use super::click::{Click, ValueOption};
-use super::operator::{escape_terminal_multiline, status_error, OperatorReply};
+use super::operator::{escape_terminal_multiline, OperatorReply};
 use super::operator_dispatch::OperatorContext;
 use super::rollback::python_repr;
 use super::OperatorOutput;
@@ -190,11 +190,9 @@ async fn switch(
 
     let client = context.client().map_err(|error| failure(&error.message))?;
     let reply = client
-        .request_with_deadline(
+        .request_bounded(
             method,
             &["api", "embeddings", "switch", operation],
-            &[],
-            None,
             body.as_ref(),
             Duration::from_secs(30),
         )
@@ -204,12 +202,6 @@ async fn switch(
 }
 
 fn render_switch(reply: OperatorReply) -> Result<OperatorOutput, OperatorOutput> {
-    if reply.status == StatusCode::UNAUTHORIZED {
-        return Err(failure(concat!(
-            "Daemon authentication failed: API key missing or stale; ",
-            "run 'gobby auth login' to provision this machine's bootstrap key"
-        )));
-    }
     if reply.status.is_client_error() || reply.status.is_server_error() {
         return Err(failure(&switch_error_detail(&reply)));
     }
@@ -239,7 +231,6 @@ fn switch_error_detail(reply: &OperatorReply) -> String {
     match detail {
         Some(Value::String(text)) => text.clone(),
         Some(value) => python_value_repr(value),
-        None if reply.text.is_empty() => status_error(reply.status),
         None => reply.text.clone(),
     }
 }
