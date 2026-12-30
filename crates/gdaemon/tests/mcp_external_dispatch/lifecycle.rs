@@ -193,8 +193,32 @@ async fn direct_add_keeps_warmup_secret_names_in_list_health() -> Result<()> {
 
 #[tokio::test]
 async fn disabled_template_add_reports_only_required_missing_parameters() -> Result<()> {
+    template_add_reports_only_required_missing_parameters(false).await
+}
+
+#[tokio::test]
+async fn enabled_template_add_with_missing_required_parameters_does_not_warm() -> Result<()> {
+    template_add_reports_only_required_missing_parameters(true).await
+}
+
+async fn template_add_reports_only_required_missing_parameters(enabled: bool) -> Result<()> {
+    use gobby_daemon::mcp::registry::lifecycle::{LifecycleEffect, ServerHealth};
+
+    type LifecyclePort =
+        Arc<dyn Fn(Uuid, Uuid, LifecycleEffect) -> BoxFut<'static, ServerHealth> + Send + Sync>;
+
     let world = World::new().await?;
-    let mut router = management_router(&world)?;
+    let warmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = Arc::clone(&warmed);
+    let lifecycle: LifecyclePort = Arc::new(move |_, _, effect| {
+        if matches!(effect, LifecycleEffect::Warm { .. }) {
+            observed.store(true, Ordering::Relaxed);
+        }
+        Box::pin(async { ServerHealth::default() })
+    });
+    let mut extensions = Extensions::new();
+    extensions.insert(lifecycle);
+    let mut router = management_router_with(&world, extensions, ConfigEpoch::unpublished())?;
     let template = json!({
         "name": "registry-secret-fixture",
         "transport": "stdio",
@@ -220,10 +244,19 @@ async fn disabled_template_add_reports_only_required_missing_parameters() -> Res
         Caller::BreakGlass,
         Method::POST,
         COLLECTION,
-        json!({"name": SERVER, "template": "registry-secret-fixture", "enabled": false,
+        json!({"name": SERVER, "template": "registry-secret-fixture", "enabled": enabled,
             "values": {"required_token": "$secret:mux_fixture_required", "optional_token": "$secret:mux_fixture_optional"}}),
     )
     .await?;
+    let row = world
+        .db
+        .get()
+        .await?
+        .query_one(
+            "SELECT enabled FROM mcp_servers WHERE project_id = $1 AND name = $2",
+            &[&PROJECT, &SERVER],
+        )
+        .await?;
     world.backend.shutdown().await;
 
     assert_eq!(status, StatusCode::OK);
@@ -231,6 +264,8 @@ async fn disabled_template_add_reports_only_required_missing_parameters() -> Res
     assert_eq!(body["connected"], false);
     assert_eq!(body["needs_configuration"], true);
     assert_eq!(body["missing_secrets"], json!(["mux_fixture_required"]));
+    assert_eq!(row.get::<_, bool>(0), enabled);
+    assert!(!warmed.load(Ordering::Relaxed));
     assert_eq!(
         body["configure"],
         json!(["gobby secrets set mux_fixture_required"])
