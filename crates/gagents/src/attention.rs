@@ -268,6 +268,34 @@ struct StoreInner {
 }
 
 impl AttentionStore {
+    /// Clear only the named reason alongside the caller's durable settlement.
+    pub async fn clear_reason_in(
+        tx: &Transaction<'_>,
+        store: Option<&Self>,
+        entry_id: &str,
+        reason: &str,
+    ) -> Result<(), TransactionError> {
+        let Some(existing) = lock_attention_row(tx, entry_id).await? else {
+            return Ok(());
+        };
+        if existing.reason.as_deref() != Some(reason) {
+            return Ok(());
+        }
+        let request = PendingTransition::from(AttentionTransition {
+            entry_id,
+            ..AttentionTransition::default()
+        });
+        let current = update_existing(tx, &request, &existing, Map::new(), Utc::now()).await?;
+        if let (Some(store), Some(current)) = (store, current) {
+            let store = Arc::clone(&store.inner);
+            tx.after_commit(Box::new(move || {
+                tokio::spawn(async move { store.publish_if_current(current).await });
+                Ok(())
+            }));
+        }
+        Ok(())
+    }
+
     /// Build attention storage for a runtime that supplies a frame publisher.
     pub fn with_frame_publisher(
         pool: impl Into<Arc<Pool>>,
@@ -510,6 +538,24 @@ async fn load_snapshot_states(
 }
 
 impl StoreInner {
+    async fn publish_if_current(&self, expected: AttentionState) {
+        let mut cursor = self.cursor.lock().await;
+        let current = self
+            .pool
+            .read_snapshot(async |tx| {
+                tx.query_opt_as::<AttentionState>(
+                    "SELECT * FROM attention_states WHERE entry_id = $1",
+                    &[&expected.entry_id],
+                )
+                .await
+            })
+            .await;
+        if current.ok().flatten().as_ref() == Some(&expected) {
+            let (now, instant) = (self.clock)();
+            (self.publish)(expected.event(&mut cursor, now, instant)).await;
+        }
+    }
+
     /// Metadata is kept in memory, so an empty guarded transaction proves the daemon's lease
     /// before any of it changes.
     async fn require_lease(&self) -> Result<(), DomainError> {

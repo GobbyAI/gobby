@@ -51,6 +51,7 @@ fn wake_action(session: Uuid) -> String {
 
 pub(crate) async fn retire_wake_submission_in(
     tx: &Transaction<'_>,
+    attention: Option<&AttentionStore>,
     terminal: Uuid,
     session: Uuid,
     human_enter_at: Option<f64>,
@@ -59,11 +60,11 @@ pub(crate) async fn retire_wake_submission_in(
     if !retire_spawned_wake_in(tx, terminal, session, &action, human_enter_at).await? {
         return Ok(false);
     }
-    tx.execute(
-        "UPDATE attention_states SET state = NULL, reason = NULL, kind = NULL,
-             payload = '{}'::jsonb, since = NULL, seen_at = NULL, updated_at = now()
-         WHERE entry_id = $1 AND reason = $2",
-        &[&format!("session:{session}"), &WAKE_SUBMIT_UNCERTAIN],
+    AttentionStore::clear_reason_in(
+        tx,
+        attention,
+        &format!("session:{session}"),
+        WAKE_SUBMIT_UNCERTAIN,
     )
     .await?;
     Ok(true)

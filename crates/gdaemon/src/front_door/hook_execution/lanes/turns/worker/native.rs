@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, WaitOutcome};
 use gobby_terminals::repository::{self, State, session_binding};
@@ -15,11 +16,20 @@ use crate::wake_host::NativeComposerLedger;
 pub(in super::super) struct NativeLedger {
     machine: Uuid,
     ledger: Option<Arc<NativeComposerLedger>>,
+    attention: Arc<AttentionStore>,
 }
 
 impl NativeLedger {
-    pub(in super::super) fn new(machine: Uuid, ledger: Option<Arc<NativeComposerLedger>>) -> Self {
-        Self { machine, ledger }
+    pub(in super::super) fn new(
+        machine: Uuid,
+        ledger: Option<Arc<NativeComposerLedger>>,
+        attention: Arc<AttentionStore>,
+    ) -> Self {
+        Self {
+            machine,
+            ledger,
+            attention,
+        }
     }
 
     pub(super) async fn submitted(&self, pool: &Pool, binding: WakeBinding<'_>, at: DateTime<Utc>) {
@@ -127,6 +137,7 @@ impl NativeLedger {
                 && let Some(entered_at) = ledger.human_enter_for_delivery(&id, at)
                 && crate::wake_host::retire_wake_submission_in(
                     tx,
+                    Some(&self.attention),
                     terminal.id,
                     binding.session,
                     Some(entered_at),

@@ -27,6 +27,7 @@ struct Latch {
 #[serde(rename_all = "snake_case")]
 enum Phase {
     BeforePaste,
+    PastePending,
     Held,
     PossibleEnter { input_revision: Option<u64> },
     Quarantined,
@@ -159,6 +160,7 @@ impl VerifiedSubmitLease<'_> {
                 self.store_spawn_wake(&terminal, action, &mut prior, Some(&latch))
                     .await?;
             }
+            let started = Instant::now();
             for key in wipe_keys(true, 128) {
                 let Some(current) =
                     current_attempt(coordinator, id, &latch, action, &prior).await?
@@ -181,7 +183,12 @@ impl VerifiedSubmitLease<'_> {
                         .await;
                 }
             }
-            tracing::info!(terminal_id = %id, "wiped, emptiness not proven");
+            tracing::info!(terminal_id = %id, elapsed = ?started.elapsed(), "wiped, emptiness not proven");
+            if !latch.retry_used {
+                latch.phase = Phase::PastePending;
+                self.store_spawn_wake(&terminal, action, &mut prior, Some(&latch))
+                    .await?;
+            }
             let Some(current) = current_attempt(coordinator, id, &latch, action, &prior).await?
             else {
                 return Ok(SpawnWakeOutcome::Withheld);
@@ -212,7 +219,10 @@ impl VerifiedSubmitLease<'_> {
                     .await?;
             }
             sleep(ENTER_GAP).await;
-        } else if !matches!(latch.phase, Phase::Held | Phase::PossibleEnter { .. }) {
+        } else if !matches!(
+            latch.phase,
+            Phase::PastePending | Phase::Held | Phase::PossibleEnter { .. }
+        ) {
             return Ok(SpawnWakeOutcome::Withheld);
         }
 
@@ -258,11 +268,16 @@ impl VerifiedSubmitLease<'_> {
                     .await?;
                 Ok(SpawnWakeOutcome::Withheld)
             }
-            _ if input_revision.is_none() => {
-                self.quarantine_spawn_wake(&terminal, action, &mut prior, &mut latch)
-                    .await
+            _ => {
+                if input_revision.is_none()
+                    || read_revision(guard, &terminal).await != input_revision
+                {
+                    return self
+                        .quarantine_spawn_wake(&terminal, action, &mut prior, &mut latch)
+                        .await;
+                }
+                Ok(SpawnWakeOutcome::Withheld)
             }
-            _ => Ok(SpawnWakeOutcome::Withheld),
         }
     }
 
@@ -387,6 +402,15 @@ impl VerifiedWriteGuard for RetryGuard<'_> {
 
     fn before_dispatch(&self, write: VerifiedWrite) {
         self.inner.before_dispatch(write);
+    }
+
+    fn dispatch_guarded<'a>(
+        &'a self,
+        runtime: &'a dyn Runtime,
+        terminal: &'a Terminal,
+        step: &'a Step,
+    ) -> BoxFuture<'a, Option<Result<Delivery, WriteFailure>>> {
+        self.inner.dispatch_guarded(runtime, terminal, step)
     }
 
     fn allows<'a>(&'a self, terminal: &'a Terminal, write: VerifiedWrite) -> BoxFuture<'a, bool> {
