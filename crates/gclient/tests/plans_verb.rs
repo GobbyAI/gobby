@@ -13,6 +13,10 @@ const CREATED: &str = "2026-01-01T00:00:00+00:00";
 const LIST: &str = "/api/mcp/gobby-plans/tools/list_plans";
 const GET: &str = "/api/mcp/gobby-plans/tools/get_plan";
 const ARCHIVE: &str = "/api/mcp/gobby-plans/tools/archive_plan";
+const CREATE: &str = "/api/mcp/gobby-plans/tools/create_plan";
+const VALIDATE: &str = "/api/mcp/gobby-plans/tools/validate_plan";
+const REVIEW_EVIDENCE: &str = "/api/mcp/gobby-plans/tools/list_plan_review_evidence";
+const VALIDATION_ROOT: &str = "/fixture/checkout";
 
 fn strategy() -> Value {
     json!({
@@ -40,7 +44,7 @@ fn archived() -> Value {
     plan
 }
 
-async fn replay(name: &str, call: Option<(&str, Value, Value)>) {
+async fn replay(name: &str, call: Option<(&str, Value, Value)>) -> usize {
     let golden = CliGolden::load(name).expect("recorded Plans CLI case");
     let daemon = MockDaemon::start("operator").await;
     if let Some((path, _, response)) = &call {
@@ -55,6 +59,8 @@ async fn replay(name: &str, call: Option<(&str, Value, Value)>) {
         json!({"id": PROJECT, "name": "synthetic"}).to_string(),
     )
     .expect("synthetic project marker");
+    std::fs::write(directory.path().join("README.md"), "# Example checkout\n")
+        .expect("checkout README");
     let context = OperatorContext {
         cwd: directory.path().to_owned(),
         gobby_home: directory.path().join("home"),
@@ -80,24 +86,26 @@ async fn replay(name: &str, call: Option<(&str, Value, Value)>) {
         .replace(PLAN, "@uuid:1@")
         .replace(PROJECT, "@uuid:2@")
         .replace(CREATED, "@ts:1@");
-    golden.assert_output(output.exit, &stdout, &output.stderr);
+    let stdout = stdout.replace(VALIDATION_ROOT, "@root:cwd@");
+    let stderr = output
+        .stderr
+        .replace(VALIDATION_ROOT, "@root:cwd@")
+        .replace(PROJECT, "@uuid:1@");
+    golden.assert_output(output.exit, &stdout, &stderr);
     let requests = daemon.requests();
-    if let Some((path, arguments, _)) = call {
-        assert_eq!(requests.len(), 1, "{name}: request count");
-        let request = &requests[0];
+    if let (Some((path, arguments, _)), Some(request)) = (call, requests.first()) {
         assert_eq!(request.method, "POST");
         assert_eq!(request.target, path);
         assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
         assert_eq!(request.body.as_ref(), Some(&arguments));
-    } else {
-        assert!(requests.is_empty(), "{name}: unexpected daemon request");
     }
+    requests.len()
 }
 
 #[tokio::test]
 async fn plans_group_help_and_unknown_subcommand_match_recorded_cli() {
-    replay("cli_v2_plans_help", None).await;
-    replay("cli_v2_plans_unknown_subcommand", None).await;
+    assert_eq!(replay("cli_v2_plans_help", None).await, 0);
+    assert_eq!(replay("cli_v2_plans_unknown_subcommand", None).await, 0);
 }
 
 #[tokio::test]
@@ -114,7 +122,7 @@ async fn plans_list_seeded_and_archived_match_recorded_cli() {
             vec![archived()],
         ),
     ] {
-        replay(
+        let requests = replay(
             name,
             Some((
                 LIST,
@@ -123,17 +131,18 @@ async fn plans_list_seeded_and_archived_match_recorded_cli() {
             )),
         )
         .await;
+        assert_eq!(requests, 1, "{name}: request count");
     }
 }
 
 #[tokio::test]
 async fn plans_list_invalid_state_matches_recorded_cli() {
-    replay("cli_v2_plans_list_bad_state", None).await;
+    assert_eq!(replay("cli_v2_plans_list_bad_state", None).await, 0);
 }
 
 #[tokio::test]
 async fn plans_show_strategy_matches_recorded_cli() {
-    replay(
+    let requests = replay(
         "cli_v2_plans_show_strategy",
         Some((
             GET,
@@ -142,11 +151,12 @@ async fn plans_show_strategy_matches_recorded_cli() {
         )),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn plans_show_absent_matches_recorded_cli() {
-    replay(
+    let requests = replay(
         "cli_v2_plans_show_absent",
         Some((
             GET,
@@ -155,22 +165,26 @@ async fn plans_show_absent_matches_recorded_cli() {
         )),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn plans_review_runs_stays_local_and_matches_recorded_cli() {
-    replay("cli_v2_plans_review_runs_task_ref", None).await;
-    replay("cli_v2_plans_review_runs_missing_ref", None).await;
+    assert_eq!(replay("cli_v2_plans_review_runs_task_ref", None).await, 0);
+    assert_eq!(
+        replay("cli_v2_plans_review_runs_missing_ref", None).await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn plans_archive_help_matches_recorded_cli_without_requests() {
-    replay("cli_v2_plans_archive_help", None).await;
+    assert_eq!(replay("cli_v2_plans_archive_help", None).await, 0);
 }
 
 #[tokio::test]
 async fn plans_archive_absent_matches_recorded_cli() {
-    replay(
+    let requests = replay(
         "cli_v2_plans_archive_absent",
         Some((
             ARCHIVE,
@@ -179,6 +193,7 @@ async fn plans_archive_absent_matches_recorded_cli() {
         )),
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
@@ -186,7 +201,7 @@ async fn plans_archive_strategy_passes_reason_and_project() {
     let mut plan = archived();
     plan["plan_id"] = json!("cli-v2-archive");
     plan["plan_path"] = json!(".gobby/plans/completed/cli-v2-archive.md");
-    replay(
+    let requests = replay(
         "cli_v2_plans_archive_strategy",
         Some((
             ARCHIVE,
@@ -195,4 +210,126 @@ async fn plans_archive_strategy_passes_reason_and_project() {
         )),
     )
     .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn plans_register_help_matches_recorded_cli() {
+    assert_eq!(replay("cli_v2_plans_register_help", None).await, 0);
+}
+
+#[tokio::test]
+async fn plans_register_missing_file_stops_before_network() {
+    assert_eq!(replay("cli_v2_plans_register_missing_file", None).await, 0);
+}
+
+#[tokio::test]
+async fn plans_register_readme_passes_explicit_metadata_and_project() {
+    let requests = replay(
+        "cli_v2_plans_register_readme",
+        Some((
+            CREATE,
+            json!({"plan_id": "cli-v2-readme", "plan_path": "README.md", "plan_kind": "strategy",
+                "root_task_ref": "#1", "project": PROJECT}),
+            json!({"success": true, "result": {"ok": true,
+                "plan": {"plan_id": "cli-v2-readme", "state": "active"}}}),
+        )),
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn plans_validate_help_matches_recorded_cli() {
+    assert_eq!(replay("cli_v2_plans_validate_help", None).await, 0);
+}
+
+#[tokio::test]
+async fn plans_validate_success_renders_phases_and_symbol_warning() {
+    let warning = format!("No code index is available for project {PROJECT}");
+    let requests = replay(
+        "cli_v2_plans_validate_plan_fixture",
+        Some((
+            VALIDATE,
+            json!({"plan_file": "cli-fixture-plan.md", "mode": "standard"}),
+            json!({"success": true, "result": {
+                "valid": true, "path": format!("{VALIDATION_ROOT}/cli-fixture-plan.md"),
+                "phase_count": 1, "phases": {"1": "Setup"}, "warnings": [],
+                "symbol_validation": {"status": "skipped", "issues": [
+                    {"message": warning, "blocking": false}
+                ]}
+            }}),
+        )),
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn plans_validate_missing_file_renders_the_registry_error() {
+    let requests = replay(
+        "cli_v2_plans_validate_missing_file",
+        Some((
+            VALIDATE,
+            json!({"plan_file": "cli-v2-absent.md", "mode": "standard"}),
+            json!({"success": true, "result": {"valid": false,
+                "errors": [format!("Plan file not found: {VALIDATION_ROOT}/cli-v2-absent.md")],
+                "warnings": []}}),
+        )),
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn plans_validate_readme_reports_errors_and_warnings() {
+    let message = "implementation plans must declare a real **Plan ID:**; missing or literal 'unknown' Plan IDs would produce covers:unknown:* labels";
+    let requests = replay(
+        "cli_v2_plans_validate_readme",
+        Some((
+            VALIDATE,
+            json!({"plan_file": "README.md", "mode": "standard"}),
+            json!({"success": true, "result": {
+                "valid": false, "errors": [message], "warnings": [message]
+            }}),
+        )),
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn plans_review_evidence_empty_matches_recorded_cli() {
+    let requests = replay(
+        "cli_v2_plans_review_evidence_empty",
+        Some((
+            REVIEW_EVIDENCE,
+            json!({"live": false, "limit": 50}),
+            json!({"success": true, "result": {"evidence": []}}),
+        )),
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn plans_review_evidence_json_matches_recorded_cli() {
+    let requests = replay(
+        "cli_v2_plans_review_evidence_json",
+        Some((
+            REVIEW_EVIDENCE,
+            json!({"live": false, "limit": 50}),
+            json!({"success": true, "result": {"evidence": []}}),
+        )),
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn plans_review_evidence_rejects_bad_limit_before_network() {
+    assert_eq!(
+        replay("cli_v2_plans_review_evidence_bad_limit", None).await,
+        0
+    );
 }
