@@ -1,11 +1,16 @@
 //! Install and remove Gobby's marked sections in a checkout's Git hooks.
 
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod access;
+mod metadata;
 mod templates;
+use access::{Directory, Repository, at};
 use templates::HOOK_TEMPLATES;
 
 const HOOK_START: &str = "# >>> GOBBY HOOK START >>>";
@@ -57,13 +62,15 @@ pub fn install_git_hooks_with_options(
 ) -> GitHookInstallReport {
     let mut report = GitHookInstallReport::default();
     let result = (|| {
-        let hooks_dir = resolve_hooks_dir(project_path)
+        let repository = Repository::open(project_path)
             .map_err(|error| format!("Could not resolve .git: {error}"))?
             .ok_or("Not a git repository (no .git directory found)")?;
-        fs::create_dir_all(&hooks_dir)
-            .map_err(|error| format!("Could not create the Git hooks directory: {error}"))?;
+        let hooks = repository
+            .hooks(true)
+            .map_err(|error| format!("Could not open the Git hooks directory: {error}"))?
+            .ok_or("Could not create the Git hooks directory")?;
         for &(name, script) in HOOK_TEMPLATES {
-            install_hook(&hooks_dir, name, script, force, &mut report)
+            install_hook(&repository, &hooks, name, script, force, &mut report)
                 .map_err(|error| format!("Could not install {name}: {error}"))?;
         }
         report.precommit_installed = setup_precommit
@@ -76,22 +83,24 @@ pub fn install_git_hooks_with_options(
 }
 
 fn install_hook(
-    hooks_dir: &Path,
+    repository: &Repository,
+    hooks: &Directory,
     name: &str,
     script: &str,
     force: bool,
     report: &mut GitHookInstallReport,
 ) -> io::Result<()> {
-    let path = hooks_dir.join(name);
     let section = wrap_section(script);
-    let next = if let Some(content) = read_existing(&path)? {
-        let extent = section_extent(&content);
+    let original = HookFile::read(hooks, name.as_ref())?;
+    let next = if let Some(original) = &original {
+        let content = original.content();
+        let extent = section_extent(content.as_ref());
         if !force && extent.is_some_and(|(start, end)| content[start..end].trim() == section.trim())
         {
             report.skipped.push(format!("{name} (already installed)"));
             return Ok(());
         }
-        if let Some(backup) = backup_hook(&path, hooks_dir, name, &content) {
+        if let Some(backup) = backup_hook(repository, hooks, name, original)? {
             report.backups.push(backup);
         }
         if let Some((start, end)) = extent {
@@ -106,7 +115,7 @@ fn install_hook(
         {
             fresh_hook(&section)
         } else if content.starts_with("#!") {
-            let (shebang, rest) = content.split_once('\n').unwrap_or((&content, ""));
+            let (shebang, rest) = content.split_once('\n').unwrap_or((content.as_ref(), ""));
             format!("{shebang}\n\n{section}\n{}\n", rest.trim())
         } else {
             format!("{SHEBANG}\n\n{section}\n{content}")
@@ -114,8 +123,7 @@ fn install_hook(
     } else {
         fresh_hook(&section)
     };
-    fs::write(&path, next)?;
-    make_executable(&path)?;
+    replace_hook(repository, hooks, name, original.as_ref(), &next, true)?;
     report.installed.push(name.into());
     Ok(())
 }
@@ -124,14 +132,17 @@ fn install_hook(
 pub fn uninstall_git_hooks(project_path: &Path) -> GitHookUninstallReport {
     let mut report = GitHookUninstallReport::default();
     let result = (|| {
-        let hooks_dir = resolve_hooks_dir(project_path)
+        let repository = Repository::open(project_path)
             .map_err(|error| format!("Could not resolve .git: {error}"))?
             .ok_or("Not a git repository")?;
-        if !hooks_dir.exists() {
+        let Some(hooks) = repository
+            .hooks(false)
+            .map_err(|error| format!("Could not open the Git hooks directory: {error}"))?
+        else {
             return Ok(());
-        }
+        };
         for &(name, _) in HOOK_TEMPLATES {
-            match uninstall_hook(&hooks_dir.join(name)) {
+            match uninstall_hook(&repository, &hooks, name) {
                 Ok(true) => report.removed.push(name.into()),
                 Ok(false) => report.not_found.push(name.into()),
                 Err(error) => return Err(format!("Could not remove {name}: {error}")),
@@ -143,33 +154,40 @@ pub fn uninstall_git_hooks(project_path: &Path) -> GitHookUninstallReport {
     report
 }
 
-fn uninstall_hook(path: &Path) -> io::Result<bool> {
-    let Some(content) = read_existing(path)? else {
+fn uninstall_hook(repository: &Repository, hooks: &Directory, name: &str) -> io::Result<bool> {
+    let Some(original) = HookFile::read(hooks, name.as_ref())? else {
         return Ok(false);
     };
+    let content = original.content();
     if !content.contains(HOOK_START) {
         return Ok(false);
     }
     let remaining = remove_sections(&content);
     if remaining.is_empty() {
-        fs::remove_file(path)?;
+        repository.check()?;
+        hooks.check_owned()?;
+        hooks.remove(name.as_ref(), &original.file)?;
     } else {
-        fs::write(path, remaining)?;
+        replace_hook(repository, hooks, name, Some(&original), &remaining, false)?;
     }
     Ok(true)
 }
 
 /// Report template drift once at least one complete managed section is present.
 pub fn get_stale_git_hooks(project_path: &Path) -> Vec<String> {
-    let Ok(Some(hooks_dir)) = resolve_hooks_dir(project_path) else {
+    let Ok(Some(repository)) = Repository::open(project_path) else {
+        return Vec::new();
+    };
+    let Ok(Some(hooks)) = repository.hooks(false) else {
         return Vec::new();
     };
     let mut any_managed = false;
     let mut stale = Vec::new();
     for &(name, script) in HOOK_TEMPLATES {
-        let Ok(content) = read_existing(&hooks_dir.join(name)) else {
+        let Ok(original) = HookFile::read(&hooks, name.as_ref()) else {
             continue;
         };
+        let content = original.as_ref().map(HookFile::content);
         let managed = content
             .as_deref()
             .and_then(|text| section_extent(text).map(|(start, end)| text[start..end].trim()));
@@ -184,56 +202,31 @@ pub fn get_stale_git_hooks(project_path: &Path) -> Vec<String> {
     stale
 }
 
-fn resolve_hooks_dir(project_path: &Path) -> io::Result<Option<PathBuf>> {
-    let git_entry = project_path.join(".git");
-    if git_entry.is_dir() {
-        return Ok(Some(git_entry.join("hooks")));
-    }
-    if !git_entry.is_file() {
-        return Ok(None);
-    }
-    let git_file = match read_text(&git_entry) {
-        Ok(content) => content,
-        Err(error) if error.kind() == ErrorKind::InvalidData => return Err(error),
-        Err(_) => return Ok(None),
-    };
-    let Some(gitdir) = git_file.trim().strip_prefix("gitdir:") else {
-        return Ok(None);
-    };
-    let gitdir = resolve_relative(project_path, gitdir.trim());
-    let common_file = gitdir.join("commondir");
-    let common_dir = match read_text(&common_file) {
-        Ok(common_dir) => resolve_relative(&gitdir, common_dir.trim()),
-        Err(error) if error.kind() == ErrorKind::InvalidData => return Err(error),
-        Err(_) => gitdir,
-    };
-    Ok(Some(common_dir.join("hooks")))
+struct HookFile {
+    file: File,
+    raw: String,
 }
 
-fn resolve_relative(base: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        return path.to_owned();
+impl HookFile {
+    fn read(hooks: &Directory, name: &OsStr) -> io::Result<Option<Self>> {
+        let Some(mut file) = hooks.read(name)? else {
+            return Ok(None);
+        };
+        let mut raw = String::new();
+        at(&hooks.path.join(name), file.read_to_string(&mut raw))?;
+        Ok(Some(Self { file, raw }))
     }
-    let joined = base.join(path);
-    joined.canonicalize().unwrap_or(joined)
-}
 
-fn read_existing(path: &Path) -> io::Result<Option<String>> {
-    match read_text(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+    fn content(&self) -> Cow<'_, str> {
+        text_mode(&self.raw)
     }
 }
 
-fn read_text(path: &Path) -> io::Result<String> {
-    let text = fs::read_to_string(path)?;
-    // Match Python text mode for existing hooks and Git's pointer files.
+fn text_mode(text: &str) -> Cow<'_, str> {
     if text.contains('\r') {
-        Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
+        text.replace("\r\n", "\n").replace('\r', "\n").into()
     } else {
-        Ok(text)
+        text.into()
     }
 }
 
@@ -288,79 +281,126 @@ fn foreign_content(content: &str) -> String {
     }
 }
 
-fn latest_backup(hooks_dir: &Path, name: &str) -> Option<PathBuf> {
+fn latest_backup(hooks: &Directory, name: &str) -> io::Result<Option<OsString>> {
     let prefix = format!("{name}.");
-    fs::read_dir(hooks_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let filename = entry.file_name().into_string().ok()?;
-            let digits = filename.strip_prefix(&prefix)?.strip_suffix(".backup")?;
+    Ok(hooks
+        .names()?
+        .into_iter()
+        .filter_map(|filename| {
+            let text = filename.to_str()?;
+            let digits = text.strip_prefix(&prefix)?.strip_suffix(".backup")?;
             if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
             let stamp = digits.trim_start_matches('0');
-            Some((stamp.len(), stamp.to_owned(), entry.path()))
+            Some((stamp.len(), stamp.to_owned(), filename))
         })
         .max()
-        .map(|(_, _, path)| path)
+        .map(|(_, _, name)| name))
 }
 
-fn backup_hook(path: &Path, hooks_dir: &Path, name: &str, content: &str) -> Option<PathBuf> {
-    let foreign = foreign_content(content);
-    if foreign.is_empty()
-        || latest_backup(hooks_dir, name)
-            .and_then(|latest| read_text(&latest).ok())
-            .is_some_and(|latest| foreign_content(&latest) == foreign)
+fn backup_hook(
+    repository: &Repository,
+    hooks: &Directory,
+    name: &str,
+    original: &HookFile,
+) -> io::Result<Option<PathBuf>> {
+    let foreign = foreign_content(&original.content());
+    if foreign.is_empty() {
+        return Ok(None);
+    }
+    if let Some(latest) = latest_backup(hooks, name)?
+        && let Some(mut previous) = hooks.read(&latest)?
     {
-        return None;
-    }
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let backup = hooks_dir.join(format!("{name}.{stamp}.backup"));
-    if let Err(error) = copy_backup(path, &backup) {
-        tracing::warn!("Could not back up {name}: {error}");
-        return None;
-    }
-    Some(backup)
-}
-
-fn copy_backup(source: &Path, destination: &Path) -> io::Result<()> {
-    let metadata = fs::metadata(source)?;
-    #[cfg(unix)]
-    if let Ok(target) = fs::metadata(destination) {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.dev() == target.dev() && metadata.ino() == target.ino() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "same file"));
+        let mut content = String::new();
+        if previous.read_to_string(&mut content).is_ok()
+            && foreign_content(&text_mode(&content)) == foreign
+        {
+            return Ok(None);
         }
     }
-    fs::copy(source, destination)?;
-    let times = fs::FileTimes::new()
-        .set_accessed(metadata.accessed()?)
-        .set_modified(metadata.modified()?);
-    #[cfg(not(windows))]
-    let backup = fs::File::open(destination)?;
-    #[cfg(windows)]
-    let backup = {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
-        fs::OpenOptions::new()
-            .access_mode(FILE_WRITE_ATTRIBUTES)
-            .open(destination)?
-    };
-    backup.set_times(times)
+    let mut stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_secs();
+    loop {
+        repository.check()?;
+        hooks.check_owned()?;
+        hooks.require_entry(name.as_ref(), Some(&original.file))?;
+        let backup = format!("{name}.{stamp}.backup");
+        let backup_name = OsStr::new(&backup);
+        let mut file = match hooks.create(backup_name, 0o600) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                hooks.read(backup_name)?;
+                stamp = stamp
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other(error))?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let path = hooks.path.join(backup_name);
+        let result = file
+            .write_all(original.raw.as_bytes())
+            .and_then(|()| metadata::preserve(&original.file, &file))
+            .and_then(|()| file.sync_all());
+        if let Err(error) = result {
+            return cleanup_failed_write(hooks, backup_name, &file, error);
+        }
+        return Ok(Some(path));
+    }
 }
 
-#[cfg(unix)]
-fn make_executable(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut permissions = fs::metadata(path)?.permissions();
-    permissions.set_mode(permissions.mode() | 0o111);
-    fs::set_permissions(path, permissions)
-}
-
-#[cfg(not(unix))]
-fn make_executable(_path: &Path) -> io::Result<()> {
+fn replace_hook(
+    repository: &Repository,
+    hooks: &Directory,
+    name: &str,
+    original: Option<&HookFile>,
+    content: &str,
+    executable: bool,
+) -> io::Result<()> {
+    let name = OsStr::new(name);
+    let stage_name = format!(".gobby-hook-{}.tmp", uuid::Uuid::new_v4());
+    let stage_name = OsStr::new(&stage_name);
+    repository.check()?;
+    hooks.check_owned()?;
+    let source = original.map(|hook| &hook.file);
+    hooks.require_entry(name, source)?;
+    let mut staged = hooks.create(stage_name, if source.is_some() { 0o600 } else { 0o666 })?;
+    let result = (|| {
+        staged.write_all(content.as_bytes())?;
+        metadata::prepare_replacement(source, &staged, executable)?;
+        staged.sync_all()?;
+        repository.check()?;
+        hooks.check_owned()?;
+        hooks.publish(&staged, stage_name, name, source)
+    })();
+    if let Err(error) = result {
+        return cleanup_failed_write(hooks, stage_name, &staged, error);
+    }
+    if let Some(source) = source {
+        at(
+            &hooks.path.join(name),
+            metadata::copy_flags(source, &staged),
+        )?;
+    }
     Ok(())
+}
+
+fn cleanup_failed_write<T>(
+    hooks: &Directory,
+    name: &OsStr,
+    file: &File,
+    error: io::Error,
+) -> io::Result<T> {
+    let cleanup = hooks.remove(name, file);
+    let error = if let Err(cleanup) = cleanup {
+        io::Error::new(error.kind(), format!("{error}. Cleanup failed: {cleanup}"))
+    } else {
+        error
+    };
+    at(&hooks.path.join(name), Err(error))
 }
 
 fn precommit_on_path() -> bool {

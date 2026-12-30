@@ -1,0 +1,283 @@
+//! Hold the selected checkout and its Git directories throughout hook I/O.
+
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+#[cfg(unix)]
+#[path = "posix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod platform;
+
+pub(super) struct Directory {
+    pub(super) path: PathBuf,
+    file: File,
+}
+
+impl Directory {
+    fn open(path: &Path) -> io::Result<Self> {
+        let path: PathBuf = path.components().collect();
+        let file = at(&path, platform::directory(&path))?;
+        Ok(Self { path, file })
+    }
+
+    fn child(&self, name: &OsStr) -> io::Result<Self> {
+        let path = self.path.join(name);
+        let file = at(&path, platform::child_directory(&self.file, name))?;
+        Ok(Self { path, file })
+    }
+
+    fn require_owner(self) -> io::Result<Self> {
+        at(&self.path, platform::require_owner(&self.file))?;
+        Ok(self)
+    }
+
+    pub(super) fn check_owned(&self) -> io::Result<()> {
+        self.check()?;
+        at(&self.path, platform::require_owner(&self.file))
+    }
+
+    pub(super) fn check(&self) -> io::Result<()> {
+        let current = Self::open(&self.path)?;
+        if platform::id(&current.file)? != platform::id(&self.file)? {
+            return Err(changed(&self.path));
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(&self, name: &OsStr) -> io::Result<Option<File>> {
+        let path = self.path.join(name);
+        let Some(file) = present(at(&path, platform::read_file(&self.file, name)))? else {
+            return Ok(None);
+        };
+        at(&path, platform::require_owner(&file))?;
+        Ok(Some(file))
+    }
+
+    pub(super) fn require_entry(&self, name: &OsStr, expected: Option<&File>) -> io::Result<()> {
+        let current = self.read(name)?;
+        if current.as_ref().map(platform::id).transpose()?
+            != expected.map(platform::id).transpose()?
+        {
+            return Err(changed(&self.path.join(name)));
+        }
+        Ok(())
+    }
+
+    pub(super) fn create(&self, name: &OsStr, mode: u32) -> io::Result<File> {
+        at(
+            &self.path.join(name),
+            platform::create_file(&self.file, name, mode),
+        )
+    }
+
+    pub(super) fn publish(
+        &self,
+        staged: &File,
+        stage_name: &OsStr,
+        name: &OsStr,
+        original: Option<&File>,
+    ) -> io::Result<()> {
+        self.require_entry(stage_name, Some(staged))?;
+        self.require_entry(name, original)?;
+        at(
+            &self.path.join(name),
+            platform::rename(&self.file, staged, stage_name, name, original.is_some()),
+        )
+    }
+
+    pub(super) fn remove(&self, name: &OsStr, file: &File) -> io::Result<()> {
+        self.require_entry(name, Some(file))?;
+        at(
+            &self.path.join(name),
+            platform::remove(&self.file, name, file),
+        )
+    }
+
+    pub(super) fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        self.check()?;
+        // Enumeration supplies names only. Each name is opened relative to the held directory.
+        let names = at(&self.path, fs::read_dir(&self.path))?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect::<io::Result<_>>()?;
+        self.check()?;
+        Ok(names)
+    }
+}
+
+struct Marker {
+    file: File,
+    content: String,
+}
+
+impl Marker {
+    fn read(directory: &Directory, name: &str) -> io::Result<Option<Self>> {
+        let Some(mut file) = directory.read(OsStr::new(name))? else {
+            return Ok(None);
+        };
+        let mut content = String::new();
+        at(
+            &directory.path.join(name),
+            file.read_to_string(&mut content),
+        )?;
+        Ok(Some(Self { file, content }))
+    }
+
+    fn check(&self, directory: &Directory, name: &str) -> io::Result<()> {
+        let Some(current) = Self::read(directory, name)? else {
+            return Err(changed(&directory.path.join(name)));
+        };
+        if platform::id(&self.file)? != platform::id(&current.file)?
+            || self.content != current.content
+        {
+            return Err(changed(&directory.path.join(name)));
+        }
+        Ok(())
+    }
+}
+
+struct Linked {
+    common: Directory,
+    common_marker: Marker,
+    backlink: Marker,
+}
+
+pub(super) struct Repository {
+    root: Directory,
+    own: Directory,
+    pointer: Option<Marker>,
+    linked: Option<Linked>,
+}
+
+impl Repository {
+    pub(super) fn open(project_path: &Path) -> io::Result<Option<Self>> {
+        let root = Directory::open(&std::path::absolute(project_path)?)?;
+        let repository = if let Ok(own) = root.child(OsStr::new(".git")) {
+            Self {
+                root,
+                own: own.require_owner()?,
+                pointer: None,
+                linked: None,
+            }
+        } else {
+            let Some(pointer) = Marker::read(&root, ".git")? else {
+                return Ok(None);
+            };
+            let Some(target) = pointer.content.trim().strip_prefix("gitdir:") else {
+                return Ok(None);
+            };
+            let own = Directory::open(&root.path.join(target.trim()))?.require_owner()?;
+            let linked = if let Some(common_marker) = Marker::read(&own, "commondir")? {
+                let common = Directory::open(&own.path.join(common_marker.content.trim()))?
+                    .require_owner()?;
+                let backlink = Marker::read(&own, "gitdir")?
+                    .ok_or_else(|| changed(&own.path.join("gitdir")))?;
+                let link = own.path.join(backlink.content.trim());
+                let parent = link
+                    .parent()
+                    .ok_or_else(|| changed(&own.path.join("gitdir")))?;
+                if link.file_name() != Some(OsStr::new(".git"))
+                    || platform::id(&Directory::open(parent)?.file)? != platform::id(&root.file)?
+                {
+                    return Err(changed(&own.path.join("gitdir")));
+                }
+                Some(Linked {
+                    common,
+                    common_marker,
+                    backlink,
+                })
+            } else {
+                // Git's separate-directory format has no backlink. Its owned .git pointer
+                // and the owned directory it names are pinned for the entire operation.
+                None
+            };
+            Self {
+                root,
+                own,
+                pointer: Some(pointer),
+                linked,
+            }
+        };
+        repository.check()?;
+        Ok(Some(repository))
+    }
+
+    pub(super) fn check(&self) -> io::Result<()> {
+        self.root.check()?;
+        self.own.check_owned()?;
+        if let Some(pointer) = &self.pointer {
+            pointer.check(&self.root, ".git")?;
+            if self.linked.is_none() {
+                self.own.require_entry(OsStr::new("commondir"), None)?;
+            }
+        }
+        if let Some(linked) = &self.linked {
+            linked.common.check_owned()?;
+            linked.common_marker.check(&self.own, "commondir")?;
+            linked.backlink.check(&self.own, "gitdir")?;
+            let name = self
+                .own
+                .path
+                .file_name()
+                .ok_or_else(|| changed(&self.own.path.join("commondir")))?;
+            let registered = linked
+                .common
+                .child(OsStr::new("worktrees"))
+                .and_then(Directory::require_owner)
+                .and_then(|worktrees| worktrees.child(name));
+            let registered = at(&self.own.path.join("commondir"), registered)?;
+            if platform::id(&registered.file)? != platform::id(&self.own.file)? {
+                return Err(changed(&self.own.path.join("commondir")));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn hooks(&self, create: bool) -> io::Result<Option<Directory>> {
+        let git = self
+            .linked
+            .as_ref()
+            .map_or(&self.own, |linked| &linked.common);
+        let name = OsStr::new("hooks");
+        if let Some(existing) = present(git.child(name))? {
+            return existing.require_owner().map(Some);
+        }
+        if !create {
+            return Ok(None);
+        }
+        self.check()?;
+        match platform::make_child_directory(&git.file, name) {
+            Ok(()) => git.child(name)?.require_owner().map(Some),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                git.child(name)?.require_owner().map(Some)
+            }
+            Err(error) => Err(path_error(&git.path.join(name), error)),
+        }
+    }
+}
+
+fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn changed(path: &Path) -> io::Error {
+    path_error(
+        path,
+        io::Error::other("path changed or does not belong to the selected checkout"),
+    )
+}
+
+pub(super) fn at<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|error| path_error(path, error))
+}
+
+fn path_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
