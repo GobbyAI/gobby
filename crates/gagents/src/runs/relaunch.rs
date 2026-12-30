@@ -221,13 +221,14 @@ pub enum Preparation {
 /// Append the successor `spawn` to the session of a parked run.
 ///
 /// `seen` is the original's metadata the caller built the successor from. The original must
-/// still be parked with it and own the session, and `recheck` runs while both are locked.
+/// still be parked with it and own the session, and `recheck` runs in the same transaction
+/// while both are locked.
 pub async fn prepare(
     pool: &Pool,
     original: Uuid,
     seen: &Map<String, Value>,
     spawn: &FreshSpawn<'_>,
-    recheck: impl AsyncFnOnce() -> Result<(), String>,
+    recheck: impl AsyncFnOnce(&Transaction<'_>) -> Result<(), String>,
 ) -> Result<Preparation, RelaunchError> {
     pool.fenced_transaction(Some(&ResumeKey(original)), async |tx| {
         // The task before the runs, as in `finalize`.
@@ -251,7 +252,7 @@ pub async fn prepare(
         {
             return Ok(Preparation::Changed);
         }
-        if let Err(error) = recheck().await {
+        if let Err(error) = recheck(tx).await {
             return Ok(Preparation::Refused(error));
         }
         prepare_resume_spawn_in(tx, spawn, Some(original))
@@ -281,12 +282,13 @@ pub async fn prepare(
 /// Repeating a committed hand-off answers it again, whatever happened to the session since.
 pub async fn finalize(pool: &Pool, relaunch: Relaunch) -> Result<Finalized, RelaunchError> {
     let launched = ["launch_requested", "runtime_persisted", "finalized"];
-    finalize_from(pool, relaunch, &launched, async |_, _| Ok(())).await
+    finalize_from(pool, relaunch, &launched, false, async |_, _| Ok(())).await
 }
 
 /// Hand the session to a successor whose process never ran or is proved dead, and park the
 /// successor in its turn. It takes over the original's failure count plus this failure, and
-/// the original's place in the retry window. `false` when the successor was handed over before.
+/// the original's place in the retry window. A first hook may have finished the hand-off
+/// already. `false` when the successor has ended.
 ///
 /// Python starts the successor at zero failures with a window of its own, so a launch that
 /// always fails is repeated without end.
@@ -296,8 +298,13 @@ pub async fn park(pool: &Pool, relaunch: Relaunch) -> Result<bool, RelaunchError
         successor,
         child_session,
     } = relaunch;
-    let unfinished = ["prepared", "launch_requested", "runtime_persisted"];
-    let finalized = finalize_from(pool, relaunch, &unfinished, async |tx, parked| {
+    let any = [
+        "prepared",
+        "launch_requested",
+        "runtime_persisted",
+        "finalized",
+    ];
+    let finalized = finalize_from(pool, relaunch, &any, true, async |tx, parked| {
         let consumed = parked.metadata()?;
         let since = tx
             .query_one(
@@ -347,6 +354,9 @@ pub async fn park(pool: &Pool, relaunch: Relaunch) -> Result<bool, RelaunchError
 
 /// Move an unconsumed successor from phase `from` to `to` together with `write`. `None` when it
 /// is in another phase or no longer owns the session; nothing is written then.
+///
+/// The first hook of a launched successor may finish its hand-off before the launch is recorded.
+/// `write` runs then too, and the phase stays `finalized`.
 pub async fn advance<T, E>(
     pool: &Pool,
     relaunch: Relaunch,
@@ -371,10 +381,15 @@ where
         };
         let metadata = resumed.metadata().map_err(RelaunchError::from)?;
         let consumed = parked.metadata().map_err(RelaunchError::from)?;
-        if !parked.parked()
-            || consumed.get(CONSUMED_AT).is_some_and(truthy)
-            || !matches!(resumed.status.as_str(), "pending" | "running")
-            || metadata.get(PHASE).and_then(Value::as_str) != Some(from)
+        let phase = metadata.get(PHASE).and_then(Value::as_str);
+        let handed_over = from != "prepared"
+            && phase == Some("finalized")
+            && names(consumed, CONSUMED_BY, successor);
+        let in_phase = parked.parked()
+            && !consumed.get(CONSUMED_AT).is_some_and(truthy)
+            && phase == Some(from);
+        if !(handed_over || in_phase)
+            || !resumed.open()
             || !names(metadata, RESUMED_FROM, original)
             || session.run != Some(successor)
             || session.terminal()
@@ -382,18 +397,22 @@ where
             return Ok(None);
         }
         let written = write(tx).await?;
-        merge(tx, successor, &json!({PHASE: to})).await?;
+        if !handed_over {
+            merge(tx, successor, &json!({PHASE: to})).await?;
+        }
         Ok(Some(written))
     })
     .await
 }
 
 /// [`finalize`] for a successor in one of `phases`, with `then` in the same transaction. `then`
-/// receives the original as it was before the hand-off.
+/// receives the original as it was before the hand-off. With `reopen` a hand-off that is already
+/// committed is written again while the successor is open.
 async fn finalize_from(
     pool: &Pool,
     relaunch: Relaunch,
     phases: &[&str],
+    reopen: bool,
     then: impl AsyncFnOnce(&Transaction<'_>, &LockedRun) -> Result<(), RelaunchError>,
 ) -> Result<Finalized, RelaunchError> {
     let Relaunch {
@@ -422,7 +441,7 @@ async fn finalize_from(
         let launched = resumed.metadata()?;
         let by_successor = names(consumed, CONSUMED_BY, successor);
         let phase = launched.get(PHASE).and_then(Value::as_str);
-        if phase == Some("finalized") && by_successor {
+        if phase == Some("finalized") && by_successor && !(reopen && resumed.open()) {
             return Ok(Finalized {
                 subscribers: subscribers(tx, successor).await?,
                 already_finalized: true,
@@ -675,6 +694,10 @@ struct LockedRun {
 impl LockedRun {
     fn parked(&self) -> bool {
         self.status == "cancelled" && self.terminal_reason.as_deref() == Some("daemon_stop")
+    }
+
+    fn open(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "running")
     }
 
     /// Metadata that is no object may hide a remote stop, so no transition writes over it.

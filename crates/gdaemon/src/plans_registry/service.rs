@@ -7,18 +7,20 @@ use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolError};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_plans::completed_sections::LandingRoots;
 use gobby_plans::coverage::{
-    ManifestError, coverage_tasks, evaluate_coverage, publish_coverage, remove_coverage,
+    ManifestError, coverage_tasks, evaluate_coverage, publish_coverage_from_checkout,
+    remove_coverage,
 };
 use gobby_plans::document::{
     PlanKind, collect_draft_manifest, collect_section_details, collect_section_outline,
     compute_fence_mask, decode_plan, resolve_plan_identity,
 };
-use gobby_plans::guarded_files::{ArchiveMove, FileError, PlanFolder};
+use gobby_plans::guarded_files::{ArchiveMove, FileError, PlanCheckout, PlanFolder};
 use gobby_plans::plan_answer::{PlanFileOutcome, plan_answer};
 use gobby_plans::plan_validation::{
     PlanCompletionOutcome, PlanValidationOptions, validate_plan_through_completion,
 };
 use gobby_plans::registry::{self, PlanReadError, PlanRecord, Registration, RegistrationError};
+use gobby_plans::review::store::{MAX_LIST_LIMIT, list_recent};
 use gobby_plans::symbol_targets::{ContextValue, HubSymbolIndex, ProjectContext};
 use gobby_plans::validation::{PlanStructureError, validate_implementation_structure};
 use gobby_tasks::git::{registered_overlay_in, require_root_in};
@@ -100,14 +102,15 @@ pub(super) async fn dispatch(
     verb: Verb,
     context: ToolContext,
     args: Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, ToolError> {
     if matches!(verb, Verb::Validate) {
-        return Ok(validate(pool, context, text(&args, "plan_file").unwrap_or_default()).await);
+        return Ok(validate(pool, context, &args, max_plan_bytes).await);
     }
     let result = if verb.is_write() {
         // An admitted write must settle an archive move and any compensation even if its
         // caller stops waiting for the answer.
-        tokio::spawn(async move { write(&pool, verb, &context, &args).await })
+        tokio::spawn(async move { write(&pool, verb, &context, &args, max_plan_bytes).await })
             .await
             .unwrap_or(Err(Refusal::Worker))
     } else {
@@ -128,6 +131,9 @@ async fn read(
     args: &Value,
 ) -> Result<Value, Refusal> {
     require_owned_machine(tx, context).await?;
+    if matches!(verb, Verb::ListReviewEvidence) {
+        return review_evidence(tx, context, args).await;
+    }
     let project = resolve_project(tx, text(args, "project"), context).await?;
     if matches!(verb, Verb::List) {
         let plans: Vec<_> =
@@ -144,6 +150,60 @@ async fn read(
         return Err(Refusal::Missing(reference.to_owned()));
     }
     Ok(json!({"ok": true, "plan": record.as_ref().map(PlanRecord::answer)}))
+}
+
+fn bound_project(context: &ToolContext) -> Result<Option<Uuid>, Refusal> {
+    let project = match context.caller.as_ref() {
+        Some(ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. }) => {
+            project_id
+        }
+        _ => return Ok(None),
+    };
+    Uuid::parse_str(project)
+        .map(Some)
+        .map_err(|_| Refusal::ProjectRequired)
+}
+
+async fn review_evidence(
+    tx: &Transaction<'_>,
+    context: &ToolContext,
+    args: &Value,
+) -> Result<Value, Refusal> {
+    let project = bound_project(context)?
+        .or_else(|| {
+            context
+                .project_id
+                .as_deref()
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .ok_or(Refusal::ProjectRequired)?;
+    let limit = args["limit"].as_i64().unwrap_or(50);
+    if !(1..=MAX_LIST_LIMIT).contains(&limit) {
+        return Err(Refusal::Invalid(format!(
+            "limit must be between 1 and {MAX_LIST_LIMIT}"
+        )));
+    }
+    let path = if let Some(path) = text(args, "plan_path") {
+        let root = checkout(tx, context, project, None).await?;
+        let path = PathBuf::from(path);
+        Some(
+            blocking(move || {
+                let source = PlanCheckout::open(root, &project.to_string())?;
+                let relative = source.relative(&path)?;
+                gobby_plans::checkout::normalize_plan_path(source.root(), &relative)
+                    .map_err(|error| Refusal::Invalid(error.to_string()))?;
+                relative
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| FileError::Outside.into())
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
+    let evidence = list_recent(tx, project, path.as_deref(), args["live"] == true, limit).await?;
+    Ok(json!({"evidence": evidence}))
 }
 
 async fn require_owned_machine(tx: &Transaction<'_>, context: &ToolContext) -> Result<(), Refusal> {
@@ -274,9 +334,15 @@ async fn guarded_folder(
     context: &ToolContext,
     project: Uuid,
     overlay: Option<&str>,
+    create: bool,
+    max_plan_bytes: u64,
 ) -> Result<Arc<PlanFolder>, Refusal> {
     let root = checkout(tx, context, project, overlay).await?;
-    blocking(move || Ok(Arc::new(PlanFolder::open(root, &project.to_string())?))).await
+    blocking(move || {
+        let source = PlanCheckout::open_with_limit(root, &project.to_string(), max_plan_bytes)?;
+        Ok(Arc::new(source.into_plan_folder(create)?))
+    })
+    .await
 }
 
 async fn blocking<T: Send + 'static>(
@@ -295,9 +361,9 @@ struct PlanInput {
 
 impl PlanInput {
     async fn load(folder: Arc<PlanFolder>, path: &str) -> Result<Self, Refusal> {
-        let path = folder.relative(Path::new(path))?;
+        let path = folder.checkout_relative(Path::new(path))?;
         blocking(move || {
-            let bytes = folder.read(&path)?.into();
+            let bytes = folder.read_plan_source(&path)?.into();
             Ok(Self {
                 folder,
                 path,
@@ -308,38 +374,11 @@ impl PlanInput {
     }
 
     async fn draft_hash(&self, kind: &str) -> Result<String, Refusal> {
-        let kind = if kind == "strategy" {
-            PlanKind::Strategy
-        } else {
-            PlanKind::Implementation
-        };
-        let path = self.folder.absolute(&self.path);
-        let bytes = Arc::clone(&self.bytes);
-        blocking(move || {
-            let source = decode_plan(&bytes)
-                .map_err(|error| structure_refusal(&path, &[PlanStructureError::Decode(error)]))?;
-            let outline = collect_section_outline(&source.lines, kind);
-            let details = collect_section_details(&source.lines, kind);
-            let identity = resolve_plan_identity(&path, &source.lines, None, kind);
-            let manifest = collect_draft_manifest(&source.lines, kind);
-            let mut errors = Vec::new();
-            if let (_, Some(line)) = compute_fence_mask(&source.lines) {
-                errors.push(PlanStructureError::UnclosedFence { line });
-            }
-            errors.extend(identity.error.map(PlanStructureError::Identity));
-            errors.extend(outline.errors.into_iter().map(PlanStructureError::Outline));
-            errors.extend(details.errors.into_iter().map(PlanStructureError::Detail));
-            errors.extend(
-                manifest
-                    .errors
-                    .into_iter()
-                    .map(PlanStructureError::Manifest),
-            );
-            if !errors.is_empty() {
-                return Err(structure_refusal(&path, &errors));
-            }
-            Ok(source.source_hash)
-        })
+        draft_hash(
+            self.folder.checkout_root().join(&self.path),
+            Arc::clone(&self.bytes),
+            kind,
+        )
         .await
     }
 
@@ -347,8 +386,42 @@ impl PlanInput {
         let folder = Arc::clone(&self.folder);
         let path = self.path.clone();
         let bytes = Arc::clone(&self.bytes);
-        blocking(move || Ok(folder.verify_source(&path, &bytes)?)).await
+        blocking(move || Ok(folder.verify_checkout_source(&path, &bytes)?)).await
     }
+}
+
+async fn draft_hash(path: PathBuf, bytes: Arc<[u8]>, kind: &str) -> Result<String, Refusal> {
+    let kind = if kind == "strategy" {
+        PlanKind::Strategy
+    } else {
+        PlanKind::Implementation
+    };
+    blocking(move || {
+        let source = decode_plan(&bytes)
+            .map_err(|error| structure_refusal(&path, &[PlanStructureError::Decode(error)]))?;
+        let outline = collect_section_outline(&source.lines, kind);
+        let details = collect_section_details(&source.lines, kind);
+        let identity = resolve_plan_identity(&path, &source.lines, None, kind);
+        let manifest = collect_draft_manifest(&source.lines, kind);
+        let mut errors = Vec::new();
+        if let (_, Some(line)) = compute_fence_mask(&source.lines) {
+            errors.push(PlanStructureError::UnclosedFence { line });
+        }
+        errors.extend(identity.error.map(PlanStructureError::Identity));
+        errors.extend(outline.errors.into_iter().map(PlanStructureError::Outline));
+        errors.extend(details.errors.into_iter().map(PlanStructureError::Detail));
+        errors.extend(
+            manifest
+                .errors
+                .into_iter()
+                .map(PlanStructureError::Manifest),
+        );
+        if !errors.is_empty() {
+            return Err(structure_refusal(&path, &errors));
+        }
+        Ok(source.source_hash)
+    })
+    .await
 }
 
 fn structure_refusal(path: &Path, errors: &[PlanStructureError<'_>]) -> Refusal {
@@ -382,13 +455,14 @@ async fn write(
     verb: Verb,
     context: &ToolContext,
     args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, Refusal> {
     let mut pending_archive = None;
     let result = pool
         .fenced_transaction(None, async |tx| {
             require_owned_machine(tx, context).await?;
             if matches!(verb, Verb::Create) {
-                return create(tx, context, args).await;
+                return create(tx, context, args, max_plan_bytes).await;
             }
             let project = resolve_project(tx, text(args, "project"), context).await?;
             let selector = text(args, "plan_id").unwrap_or_default();
@@ -396,21 +470,29 @@ async fn write(
                 .await?
                 .ok_or_else(|| Refusal::Missing(selector.to_owned()))?;
             if matches!(verb, Verb::Archive) && record.state == "archived" {
-                let folder = guarded_folder(tx, context, record.project_id, None).await?;
+                let folder =
+                    guarded_folder(tx, context, record.project_id, None, false, max_plan_bytes)
+                        .await?;
                 lock_current(tx, &record).await?;
                 let path = folder.relative(Path::new(&record.plan_path))?;
                 let row = record.clone();
-                blocking(move || {
-                    if path.starts_with("completed") {
-                        folder.finish_archive(&path)?;
-                    }
+                let retained = blocking(move || {
+                    let retained = if path.starts_with("completed") {
+                        folder.retained_archive_links(&path)?
+                    } else {
+                        Vec::new()
+                    };
                     if row.plan_kind == "implementation" {
                         remove_coverage(&folder, &row)?;
                     }
-                    Ok(())
+                    Ok(retained)
                 })
                 .await?;
-                return Ok((json!({"ok": true, "plan": record.answer()}), Effect::None));
+                let mut answer = json!({"ok": true, "plan": record.answer()});
+                if !retained.is_empty() {
+                    answer["retained_source_links"] = json!(retained);
+                }
+                return Ok((answer, Effect::None));
             }
             if matches!(verb, Verb::Delete) && record.plan_kind == "strategy" {
                 lock_current(tx, &record).await?;
@@ -420,25 +502,59 @@ async fn write(
             let overlay = matches!(verb, Verb::Regenerate | Verb::UpdateHash)
                 .then(|| text(args, "project"))
                 .flatten();
-            let folder = guarded_folder(tx, context, record.project_id, overlay).await?;
+            if matches!(verb, Verb::UpdateHash) && record.plan_kind == "strategy" {
+                let root = checkout(tx, context, record.project_id, overlay).await?;
+                let (source, path, bytes) = load_checkout_source(
+                    root,
+                    record.project_id,
+                    &record.plan_path,
+                    max_plan_bytes,
+                )
+                .await?;
+                lock_current(tx, &record).await?;
+                let hash =
+                    draft_hash(source.root().join(&path), Arc::clone(&bytes), "strategy").await?;
+                let _source = verify_checkout_source(source, &path, &bytes).await?;
+                let (record, _) = registry::set_hash(tx, record, &hash).await?;
+                return Ok((json!({"ok": true, "plan": record.answer()}), Effect::None));
+            }
+            let folder = guarded_folder(
+                tx,
+                context,
+                record.project_id,
+                overlay,
+                matches!(verb, Verb::Archive),
+                max_plan_bytes,
+            )
+            .await?;
             lock_current(tx, &record).await?;
             match verb {
                 Verb::Archive => {
-                    let input = PlanInput::load(Arc::clone(&folder), &record.plan_path).await?;
-                    let destination = Path::new("completed").join(&input.path);
+                    let source = folder.checkout_relative(Path::new(&record.plan_path))?;
+                    let input = match PlanInput::load(Arc::clone(&folder), &record.plan_path).await
+                    {
+                        Ok(input) => Some(input),
+                        Err(Refusal::Files(FileError::Missing(_))) => None,
+                        Err(error) => return Err(error),
+                    };
+                    let destination = PlanFolder::archive_destination(&source);
                     let stored = PlanFolder::stored_path(&destination);
                     let archive_path = stored.to_str().ok_or(FileError::Outside)?;
                     let updated = registry::archive(tx, &record, archive_path).await?;
-                    let moved = blocking(move || {
-                        Ok(input
-                            .folder
-                            .stage_archive(&input.path, &destination, &input.bytes)?)
-                    })
-                    .await?;
-                    pending_archive = Some(PendingArchive {
-                        moved,
-                        _guard: Arc::clone(&folder),
-                    });
+                    if let Some(input) = input {
+                        let moved = blocking(move || {
+                            Ok(input.folder.stage_archive(
+                                &input.path,
+                                &destination,
+                                &input.bytes,
+                            )?)
+                        })
+                        .await?;
+                        pending_archive = Some(PendingArchive {
+                            moved,
+                            _guard: Arc::clone(&folder),
+                        });
+                    }
                     Ok((
                         json!({"ok": true, "plan": updated.answer()}),
                         Effect::RemoveCoverage(record, folder),
@@ -538,6 +654,7 @@ async fn create(
     tx: &Transaction<'_>,
     context: &ToolContext,
     args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<(Value, Effect), Refusal> {
     let path = text(args, "plan_path").unwrap_or_default();
     let inferred = Path::new(path)
@@ -546,22 +663,23 @@ async fn create(
         .and_then(|name| name.strip_prefix("task-"))
         .and_then(|name| name.split('-').next())
         .filter(|seq| !seq.is_empty() && seq.bytes().all(|byte| byte.is_ascii_digit()));
+    let project = resolve_project(tx, text(args, "project"), context)
+        .await?
+        .ok_or(Refusal::ProjectRequired)?;
+    let root = checkout(tx, context, project, None).await?;
+    let (source, stored, bytes) = load_checkout_source(root, project, path, max_plan_bytes).await?;
     let Some(reference) = text(args, "root_task_ref")
         .filter(|root| !root.is_empty())
         .or(inferred)
+        .or_else(|| root_from_metadata(&bytes))
     else {
         return Ok((
             json!({"ok": false, "error": "missing_root_task_ref"}),
             Effect::None,
         ));
     };
-    let project = resolve_project(tx, text(args, "project"), context)
-        .await?
-        .ok_or(Refusal::ProjectRequired)?;
-    let folder = guarded_folder(tx, context, project, None).await?;
-    let plan = PlanInput::load(folder, path).await?;
     let plan_kind = text(args, "plan_kind").unwrap_or("implementation");
-    let hash = plan.draft_hash(plan_kind).await?;
+    let hash = draft_hash(source.root().join(&stored), Arc::clone(&bytes), plan_kind).await?;
     let reference = reference.trim();
     if reference.is_empty() {
         return Err(Refusal::BlankRef);
@@ -576,8 +694,7 @@ async fn create(
     if !matches!(found, ScopedRefResolution::Found(_)) {
         return Err(Refusal::Invalid(format!("Task not found: {reference}")));
     }
-    let stored = PlanFolder::stored_path(&plan.path);
-    plan.verify().await?;
+    let source = verify_checkout_source(source, &stored, &bytes).await?;
     let record = registry::register(
         tx,
         Registration {
@@ -593,11 +710,85 @@ async fn create(
     .await?;
     let answer = json!({"ok": true, "plan": record.answer()});
     let effect = if plan_kind == "implementation" {
-        Effect::Coverage(record, plan)
+        let folder = blocking(move || Ok(Arc::new(source.into_plan_folder(true)?))).await?;
+        Effect::Coverage(
+            record,
+            PlanInput {
+                folder,
+                path: stored,
+                bytes,
+            },
+        )
     } else {
         Effect::None
     };
     Ok((answer, effect))
+}
+
+async fn load_checkout_source(
+    root: PathBuf,
+    project: Uuid,
+    path: &str,
+    max_plan_bytes: u64,
+) -> Result<(PlanCheckout, PathBuf, Arc<[u8]>), Refusal> {
+    let input = PathBuf::from(path);
+    blocking(move || {
+        let source = PlanCheckout::open_with_limit(root, &project.to_string(), max_plan_bytes)?;
+        let relative = source.relative(&input)?;
+        let bytes = Arc::from(source.read(&relative)?);
+        Ok((source, relative, bytes))
+    })
+    .await
+}
+
+async fn verify_checkout_source(
+    source: PlanCheckout,
+    path: &Path,
+    bytes: &Arc<[u8]>,
+) -> Result<PlanCheckout, Refusal> {
+    let path = path.to_path_buf();
+    let bytes = Arc::clone(bytes);
+    blocking(move || {
+        if source.read(&path)?.as_slice() != bytes.as_ref() {
+            return Err(FileError::Changed.into());
+        }
+        Ok(source)
+    })
+    .await
+}
+
+fn root_from_metadata(bytes: &[u8]) -> Option<&str> {
+    fn from_line(line: &str) -> Option<&str> {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() != "root_task_ref" {
+            return None;
+        }
+        let value = value.trim();
+        let unquoted = value
+            .strip_prefix('\'')
+            .and_then(|value| value.strip_suffix('\''))
+            .or_else(|| {
+                value
+                    .strip_prefix('"')
+                    .and_then(|value| value.strip_suffix('"'))
+            })
+            .unwrap_or(value)
+            .trim();
+        (!unquoted.is_empty()).then_some(unquoted)
+    }
+
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next().is_some_and(|line| line.trim() == "---")
+        && let Some(root) = lines
+            .take_while(|line| line.trim() != "---")
+            .find_map(from_line)
+    {
+        return Some(root);
+    }
+    text.lines()
+        .take_while(|line| !line.trim_start().starts_with('#'))
+        .find_map(from_line)
 }
 
 async fn lock_current(tx: &Transaction<'_>, record: &PlanRecord) -> Result<(), Refusal> {
@@ -627,7 +818,7 @@ async fn generate(
     let tasks = coverage_tasks(tx, record.project_id).await?;
     let record = record.clone();
     blocking(move || {
-        let path = input.folder.absolute(&input.path);
+        let path = input.folder.checkout_root().join(&input.path);
         let hash = decode_plan(&input.bytes)
             .map_err(|error| structure_refusal(&path, &[PlanStructureError::Decode(error)]))?
             .source_hash;
@@ -640,7 +831,7 @@ async fn generate(
         let structure = validate_implementation_structure(&path, &input.bytes, None)
             .map_err(|errors| structure_refusal(&path, &errors))?;
         let payload = evaluate_coverage(&structure, &record, &tasks);
-        Ok(publish_coverage(
+        Ok(publish_coverage_from_checkout(
             &input.folder,
             &input.path,
             &input.bytes,
@@ -652,8 +843,13 @@ async fn generate(
     .await
 }
 
-async fn validate(pool: Arc<Pool>, context: ToolContext, plan_file: &str) -> Value {
-    match validate_inner(pool, context, plan_file).await {
+async fn validate(
+    pool: Arc<Pool>,
+    context: ToolContext,
+    args: &Value,
+    max_plan_bytes: u64,
+) -> Value {
+    match validate_inner(pool, context, args, max_plan_bytes).await {
         Ok(value) => value,
         Err(refusal) => json!({
             "valid": false, "errors": [refusal.message()], "warnings": [],
@@ -665,20 +861,42 @@ async fn validate(pool: Arc<Pool>, context: ToolContext, plan_file: &str) -> Val
 async fn validate_inner(
     pool: Arc<Pool>,
     context: ToolContext,
-    plan_file: &str,
+    args: &Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, Refusal> {
+    let plan_file = text(args, "plan_file").unwrap_or_default();
+    let selector = text(args, "project");
+    let mode = text(args, "mode");
+    let expansion = mode == Some("expansion");
+    let require_symbols = mode.is_none() || expansion || selector.is_some();
     let machine = context
         .machine_id
         .as_deref()
         .and_then(|id| Uuid::parse_str(id).ok())
         .ok_or(Refusal::MachineRequired)?;
-    let project = context
-        .project_id
-        .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-        .ok_or(Refusal::ProjectRequired)?;
-    let root = pool.read_snapshot(async |tx| {
+    let (project, root) = pool.read_snapshot(async |tx| {
         require_owned_machine(tx, &context).await?;
+        let bound = bound_project(&context)?;
+        let project = if selector.is_none() && bound.is_some() {
+            bound
+        } else {
+            resolve_project(tx, selector, &context).await?
+        }.ok_or(Refusal::ProjectRequired)?;
+        if bound.is_some_and(|bound| bound != project) {
+            return Err(Refusal::Invalid("selected checkout belongs to a different project".to_owned()));
+        }
+        let selected = if selector.is_some() {
+            let selected = checkout(tx, &context, project, selector).await?;
+            if matches!(context.caller, Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. })) {
+                return Ok((project, selected));
+            }
+            Some(selected)
+        } else {
+            None
+        };
+        if selected.is_some() && bound.is_none() {
+            return Err(Refusal::ProjectRequired);
+        }
         let primary = checkout(tx, &context, project, None).await?;
         let session = context.session_id.as_deref();
         let workspace = tx.query_opt(
@@ -690,30 +908,31 @@ async fn validate_inner(
              UNION ALL SELECT clone_path FROM clones WHERE project_id = $1 AND machine_id = $2",
             &[&project, &machine],
         ).await?.into_iter().map(|row| row.get::<_, String>(0)).collect::<Vec<_>>();
-        let requested = PathBuf::from(plan_file);
+        let requested = if selected.is_some() { PathBuf::new() } else { PathBuf::from(plan_file) };
         blocking(move || {
             let overlays = overlays.iter().map(Path::new).collect::<Vec<_>>();
-            gobby_plans::checkout::select_plan_root(
+            let root = gobby_plans::checkout::select_plan_root(
                 &requested, workspace.as_deref().map(Path::new), &overlays, Some(&primary)
-            ).map_err(|error| Refusal::Invalid(error.to_string()))
+            ).map_err(|error| Refusal::Invalid(error.to_string()))?;
+            if let Some(selected) = selected
+                && selected.canonicalize().map_err(FileError::from)? != root
+            {
+                return Err(Refusal::Invalid("selected checkout differs from the caller's project checkout".to_owned()));
+            }
+            Ok((project, root))
         }).await
     }).await?;
     let plan_path = root.join(plan_file);
     let relative = PathBuf::from(plan_file);
     let runtime = tokio::runtime::Handle::current();
     blocking(move || {
-        let folder = match PlanFolder::open(root.clone(), &project.to_string()) {
-            Ok(folder) => folder,
-            Err(FileError::Missing(_)) => {
-                return Ok(plan_answer(&plan_path, &PlanFileOutcome::NotFound));
-            }
-            Err(refusal) => return Err(refusal.into()),
-        };
-        let relative = match folder.relative(&relative) {
+        let source =
+            PlanCheckout::open_with_limit(root.clone(), &project.to_string(), max_plan_bytes)?;
+        let relative = match source.relative(&relative) {
             Ok(relative) => relative,
             Err(_) => return Ok(plan_answer(&plan_path, &PlanFileOutcome::OutsideCheckout)),
         };
-        let bytes = match folder.read(&relative) {
+        let bytes = match source.read(&relative) {
             Ok(bytes) => bytes,
             Err(error) => {
                 let outcome = match error {
@@ -725,9 +944,18 @@ async fn validate_inner(
                 return Ok(plan_answer(&plan_path, &outcome));
             }
         };
-        let roots = folder
+        let roots = source
             .checkout_identity()
             .and_then(|identity| LandingRoots::verify(&root, identity));
+        if expansion
+            && let Ok(structure) = validate_implementation_structure(&plan_path, &bytes, None)
+            && !structure.has_manifest_entries
+        {
+            return Ok(plan_answer(
+                &plan_path,
+                &PlanFileOutcome::MissingExpansionManifest,
+            ));
+        }
         let ready = match runtime.block_on(validate_plan_through_completion(
             &pool, project, &plan_path, &bytes, None, roots,
         )) {
@@ -757,8 +985,8 @@ async fn validate_inner(
             Some(&index),
             &PlanValidationOptions {
                 expected_project_id: Some(&project_id),
-                require_symbol_validation: true,
-                consumer_coverage_blocking: false,
+                require_symbol_validation: require_symbols,
+                consumer_coverage_blocking: expansion,
             },
         );
         Ok(plan_answer(

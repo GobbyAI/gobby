@@ -25,6 +25,7 @@ async fn invoke(
         search_path: None,
         session: current_session.map(str::to_owned),
         daemon_url: Some(daemon.url().to_string()),
+        cargo_target_dir: None,
     };
     (run(arguments, &context).await, daemon.requests())
 }

@@ -75,7 +75,15 @@ impl ExpansionCompiler {
         if checkpoint(&run)?.is_none() {
             return Ok(None);
         }
-        match publication::recover_registered(&self.pool, self.machine_id, fence, run, None).await?
+        match publication::recover_registered(
+            &self.pool,
+            self.machine_id,
+            fence,
+            run,
+            None,
+            self.max_plan_bytes(),
+        )
+        .await?
         {
             Recovery::Recovered(recovered) => Ok(Some(recovered)),
             Recovery::Unprepared(_) => Ok(None),
@@ -88,7 +96,26 @@ impl ExpansionCompiler {
         session: Uuid,
         requested: &str,
     ) -> Result<AdmittedPlan, CompileError> {
-        contract::preflight_plan(&self.pool, self.machine_id, project, session, requested).await
+        contract::preflight_plan(
+            &self.pool,
+            self.machine_id,
+            project,
+            session,
+            requested,
+            self.max_plan_bytes(),
+        )
+        .await
+    }
+
+    fn max_plan_bytes(&self) -> u64 {
+        use gobby_core::config::plan_file_limit;
+
+        plan_file_limit::effective(
+            self.config
+                .current()
+                .active_values
+                .get(plan_file_limit::KEY),
+        )
     }
 
     /// Compile a running expansion or resume its pending publication after the runtime admits
@@ -100,6 +127,7 @@ impl ExpansionCompiler {
         cancelled: watch::Receiver<bool>,
     ) -> Result<ExpansionRun, CompileError> {
         let run = read_run(&self.pool, run_id).await?;
+        let max_plan_bytes = self.max_plan_bytes();
         if checkpoint(&run)?.is_some() {
             return Ok(recovered_run(
                 publication::recover_registered(
@@ -108,6 +136,7 @@ impl ExpansionCompiler {
                     fence,
                     run,
                     Some(&cancelled),
+                    max_plan_bytes,
                 )
                 .await?,
             ));
@@ -124,7 +153,7 @@ impl ExpansionCompiler {
         let parent = parent_task(&self.pool, run.project_id, run.parent_task_id).await?;
         let agents = Agents::load(&self.pool, run.project_id).await?;
         let mut source = if run.plan_file.is_some() {
-            Some(read_source(&self.pool, self.machine_id, &run, &parent).await?)
+            Some(read_source(&self.pool, self.machine_id, &run, &parent, max_plan_bytes).await?)
         } else {
             None
         };
@@ -217,6 +246,7 @@ impl ExpansionCompiler {
                     fence,
                     stored,
                     Some(&cancelled),
+                    max_plan_bytes,
                 )
                 .await?,
             ));
@@ -241,13 +271,16 @@ async fn store_compile(
         ensure_running(cancelled)?;
         let folder = if let Some(source) = source {
             Some(
-                tokio::time::timeout_at(deadline, open_folder(source.root.clone(), run.project_id))
-                    .await
-                    .map_err(|_| {
-                        previous_contention
-                            .take()
-                            .unwrap_or_else(|| TransactionError::DeadlinePassed.into())
-                    })??,
+                tokio::time::timeout_at(
+                    deadline,
+                    open_folder(source.root.clone(), run.project_id, source.max_plan_bytes),
+                )
+                .await
+                .map_err(|_| {
+                    previous_contention
+                        .take()
+                        .unwrap_or_else(|| TransactionError::DeadlinePassed.into())
+                })??,
             )
         } else {
             None

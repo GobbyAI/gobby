@@ -1,7 +1,7 @@
 //! Admission and cancellation for one replay lane per recipient.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -17,6 +17,7 @@ const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 pub(super) enum Intent {
     Startup,
+    Retry,
     Turn { status: String, at: DateTime<Utc> },
     Notice { id: Uuid, at: DateTime<Utc> },
 }
@@ -25,7 +26,7 @@ impl Intent {
     fn at(&self) -> Option<DateTime<Utc>> {
         match self {
             Self::Turn { at, .. } | Self::Notice { at, .. } => Some(*at),
-            Self::Startup => None,
+            Self::Startup | Self::Retry => None,
         }
     }
 }
@@ -39,6 +40,7 @@ enum Gate {
 struct Active {
     abort: AbortHandle,
     repeat: Option<Intent>,
+    ready: Arc<Notify>,
 }
 
 struct State {
@@ -74,10 +76,10 @@ impl Scheduler {
     }
 
     pub(super) fn admit(
-        &self,
+        self: &Arc<Self>,
         session: Uuid,
         intent: &Intent,
-    ) -> Option<(FenceCapture, AbortRegistration, Running<'_>)> {
+    ) -> Option<(FenceCapture, AbortRegistration, Running)> {
         let mut state = self.state();
         let fence = match &mut state.gate {
             Gate::Open(fence) => fence.clone(),
@@ -91,24 +93,28 @@ impl Scheduler {
             let previous = active.repeat.as_ref().and_then(Intent::at);
             if intent.at() >= previous {
                 active.repeat = Some(intent.clone());
+                active.ready.notify_one();
             }
             return None;
         }
         let (abort, cancellation) = AbortHandle::new_pair();
+        let ready = Arc::new(Notify::new());
         state.running.insert(
             session,
             Active {
                 abort,
                 repeat: None,
+                ready: Arc::clone(&ready),
             },
         );
         Some((
             fence,
             cancellation,
             Running {
-                scheduler: self,
+                scheduler: Arc::clone(self),
                 session,
                 active: true,
+                ready,
             },
         ))
     }
@@ -145,13 +151,26 @@ impl Scheduler {
     }
 }
 
-pub(super) struct Running<'a> {
-    scheduler: &'a Scheduler,
+pub(super) struct Running {
+    scheduler: Arc<Scheduler>,
     session: Uuid,
     active: bool,
+    ready: Arc<Notify>,
 }
 
-impl Running<'_> {
+impl Running {
+    pub(super) async fn follow_up_ready(&self) {
+        while !self
+            .scheduler
+            .state()
+            .running
+            .get(&self.session)
+            .is_some_and(|active| active.repeat.is_some())
+        {
+            self.ready.notified().await;
+        }
+    }
+
     pub(super) fn next(&mut self) -> Option<Intent> {
         let mut state = self.scheduler.state();
         if matches!(state.gate, Gate::Open(_))
@@ -169,7 +188,7 @@ impl Running<'_> {
     }
 }
 
-impl Drop for Running<'_> {
+impl Drop for Running {
     fn drop(&mut self) {
         if self.active {
             self.scheduler.state().running.remove(&self.session);

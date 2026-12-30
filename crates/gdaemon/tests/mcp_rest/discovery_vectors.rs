@@ -312,13 +312,15 @@ fn discovery_returns_an_empty_read_without_promising_a_fill() -> anyhow::Result<
 }
 
 #[test]
-fn discovery_refuses_unported_rerank_modes_before_searching() -> anyhow::Result<()> {
+fn discovery_searches_and_falls_back_without_a_classifier() -> anyhow::Result<()> {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         catalog(&hub).await?;
         let vectors = Vectors::new(vec![hit(POINT, LOCAL, "shared", "inspect", 0.8)]).await?;
         let (epoch, extensions) = vectors.context_parts(&hub).await?;
         let fixture = Fixture::new(&hub).await;
+        let home = tempfile::tempdir()?;
+        let search = Req::post(SEARCH, &json!({"query": "inspect"})).agent();
         let request = Req::post(
             RECOMMEND,
             &json!({"task_description": "inspect", "search_mode": "hybrid"}),
@@ -330,24 +332,31 @@ fn discovery_refuses_unported_rerank_modes_before_searching() -> anyhow::Result<
                 .insert("ai.decisions.tool_rerank.mode".into(), json!(mode));
             let mut handles = ContextHandles::new(None, epoch);
             handles.serve_pool = Some(Arc::clone(&hub.pool));
+            handles.home = home.path().to_owned();
             let context = handles
                 .install(extensions.clone(), GatewayMount::Native, no_node_name())
                 .await;
             let active = fixture.discovery_door_with_context(Some(context));
+            let matches = send(&active, &search).await;
+            assert_eq!(matches.status, 200);
+            assert_eq!(matches.body["results"][0]["tool_name"], "inspect", "{mode}");
+            let fallback = send(&active, &request).await;
+            assert_eq!(fallback.status, 200);
+            assert_eq!(fallback.body["search_mode"], "hybrid_fallback", "{mode}");
             assert_eq!(
-                send(&active, &request).await,
-                ok(json!({"success": false, "error": "Native tool reranking is unavailable", "task": "inspect"})),
-                "registered mode {mode}",
+                fallback.body["recommendations"][0]["tool"], "inspect",
+                "{mode}"
             );
         }
-        assert!(
+        assert_eq!(
             vectors
                 .embeddings
                 .lock()
                 .expect("observed embeddings")
-                .is_empty()
+                .len(),
+            4
         );
-        assert!(vectors.searches.lock().expect("observed searches").is_empty());
+        assert_eq!(vectors.searches.lock().expect("observed searches").len(), 4);
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })

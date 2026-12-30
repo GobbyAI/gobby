@@ -487,6 +487,11 @@ class GobbyTasksConfig(BaseModel):
         default=False,
         description="Show full task result on create_task (False = minimal output with just id)",
     )
+    plan_file_max_bytes: int = Field(
+        default=8_388_608,
+        ge=1,
+        description="Maximum bytes the native plan reader accepts for one plan file",
+    )
     file_extraction: FileExtractionConfig = Field(
         default_factory=FileExtractionConfig,
         description="Configuration for extracting file paths from task descriptions",

@@ -38,6 +38,7 @@ struct Services {
     in_flight: AtomicUsize,
     peak: AtomicUsize,
     vectors_down: AtomicBool,
+    allow_refused: AtomicBool,
     points: Mutex<BTreeMap<String, Value>>,
 }
 
@@ -51,6 +52,7 @@ impl Services {
             in_flight: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
             vectors_down: AtomicBool::new(false),
+            allow_refused: AtomicBool::new(false),
             points: Mutex::default(),
         }
     }
@@ -92,12 +94,11 @@ impl Services {
                     }}}}))
                 }),
             )
-            .route("/collections/{collection}/points", put(write_points))
-            .route("/collections/{collection}/points/delete", post(end_write))
             .route(
-                "/collections/{collection}/points/search",
-                post(search_points),
+                "/collections/{collection}/points",
+                put(write_points).post(retrieve_points),
             )
+            .route("/collections/{collection}/points/delete", post(end_write))
             .layer(from_fn_with_state(Arc::clone(self), vector_outage))
             .with_state(Arc::clone(self))
     }
@@ -127,7 +128,7 @@ async fn embeddings(State(services): State<Arc<Services>>, Json(body): Json<Valu
     } else {
         overlap().await;
     }
-    if text.contains(REFUSED) {
+    if text.contains(REFUSED) && !services.allow_refused.load(Ordering::Relaxed) {
         services.in_flight.fetch_sub(1, Ordering::Relaxed);
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -158,28 +159,16 @@ async fn write_points(
     qdrant_ok()
 }
 
-async fn search_points(
+async fn retrieve_points(
     State(services): State<Arc<Services>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let conditions = body["filter"]["must"]
+    let points = services.points.lock().unwrap();
+    let hits: Vec<_> = body["ids"]
         .as_array()
-        .expect("a presence check filters by project and server");
-    let hits: Vec<_> = services
-        .points
-        .lock()
-        .unwrap()
-        .values()
-        .filter(|point| {
-            conditions.iter().all(|condition| {
-                let found = &point["payload"][condition["key"].as_str().unwrap()];
-                match condition["match"]["any"].as_array() {
-                    Some(any) => any.contains(found),
-                    None => condition["match"]["value"] == *found,
-                }
-            })
-        })
-        .map(|point| json!({"id": point["id"], "score": 1.0, "payload": point["payload"]}))
+        .expect("a presence check uses exact point IDs")
+        .iter()
+        .filter_map(|id| points.get(id.as_str().unwrap()))
         .collect();
     Json(json!({"status": "ok", "result": hits}))
 }
@@ -471,7 +460,7 @@ fn search_starts_one_fill_and_finds_its_points_afterwards() {
         let fixture = FillFixture::start(pool, instance).await;
         let project = fixture.rows.project;
         fixture.add_global_tool().await;
-        // Points of the global server must not hide the project's own unfilled one.
+        // The global point stays searchable while the project's own tool fills.
         let neighbour = fixture.add_project().await;
         assert_eq!(
             fixture.fill.fill(neighbour).await,
@@ -480,25 +469,19 @@ fn search_starts_one_fill_and_finds_its_points_afterwards() {
         fixture.services.embedding_started().await;
 
         fixture.services.hold();
-        assert_eq!(
-            fixture.fill.for_search(project).await,
-            SearchState::Generating
-        );
+        assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
         fixture.services.embedding_started().await;
-        assert_eq!(
-            fixture.fill.for_search(project).await,
-            SearchState::Generating
-        );
+        assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
         let mut running = Box::pin(fixture.fill.fill(project));
         assert!(poll!(running.as_mut()).is_pending());
         fixture.services.release();
 
-        assert_eq!(
-            running.await,
-            Ok(embedded(&[(EXTERNAL_SERVER, 1), (GLOBAL_SERVER, 1)]))
-        );
+        let stats = running.await.unwrap();
+        assert_eq!((stats.embedded, stats.skipped, stats.failed), (1, 1, 0));
+        assert_eq!(stats.by_server[EXTERNAL_SERVER].embedded, 1);
+        assert_eq!(stats.by_server[GLOBAL_SERVER].skipped, 1);
         assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
-        assert_eq!(fixture.services.embedding_calls(), 3);
+        assert_eq!(fixture.services.embedding_calls(), 2);
     });
 }
 
@@ -572,6 +555,44 @@ fn refused_tool_is_counted_and_the_others_are_written() {
         };
         assert!(error.starts_with("fixture-external-cache/fixture_refused: "));
         assert!(!error.contains("http"), "no service address in {error}");
+    });
+}
+
+#[test]
+fn search_resumes_partial_fill_without_reembedding_the_existing_tool() {
+    with_hub(async |pool, instance| {
+        let fixture = FillFixture::start(pool, instance).await;
+        let project = fixture.rows.project;
+        let server = fixture.rows.server;
+        let missing = "fixture_missing_after_partial_fill";
+        fixture.add_tool(server, missing, REFUSED).await;
+
+        let partial = fixture.fill.fill(project).await.unwrap();
+        assert_eq!((partial.embedded, partial.failed), (1, 1));
+        assert!(fixture.services.stored(server, EXTERNAL_TOOL));
+        assert!(!fixture.services.stored(server, missing));
+        let first_id = point_id(&server.to_string(), EXTERNAL_TOOL);
+        let first_point = fixture.services.points.lock().unwrap()[&first_id].clone();
+        let calls_before = fixture.services.embedding_calls();
+        fixture
+            .services
+            .allow_refused
+            .store(true, Ordering::Relaxed);
+
+        assert_eq!(fixture.fill.for_search(project).await, SearchState::Present);
+        tokio::time::timeout(FAMILY_STOP_BUDGET, async {
+            while !fixture.services.stored(server, missing) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lazy fill should converge after the embedding provider recovers");
+
+        assert_eq!(fixture.services.embedding_calls(), calls_before + 1);
+        assert_eq!(
+            fixture.services.points.lock().unwrap()[&first_id],
+            first_point
+        );
     });
 }
 

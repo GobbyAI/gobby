@@ -314,6 +314,19 @@ impl Owner {
                 credentials::refuse_new_default(&before, &after)?;
                 self.store_secrets(tx, &after, &given, &names, SHARED_ON_UPDATE)
                     .await?;
+                if before.channel_type == "teams"
+                    && super::providers::credential_keys("teams")
+                        .iter()
+                        .any(|key| before.config_json.get(*key) != after.config_json.get(*key))
+                {
+                    // Changing a reference can leave both secret rows untouched. Clear proof
+                    // before releasing the channel lock so switching back cannot revive it.
+                    tx.execute(
+                        "DELETE FROM comms_teams_verified_routes WHERE channel_id = $1",
+                        &[&id],
+                    )
+                    .await?;
+                }
                 let row = tx
                     .query_one(
                         &format!(

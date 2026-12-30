@@ -2398,6 +2398,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 500,
+      "description": "Maximum messages and maximum orphan attachments removed per native retention pass",
+      "key": "communications.retention_batch_limit",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30,
+      "description": "Days the native retention pass keeps communications messages and attachments",
+      "key": "communications.retention_days",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": "",
       "key": "communications.webhook_base_url",
       "machineExport": false,
@@ -3298,6 +3322,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 8388608,
+      "description": "Maximum bytes the native plan reader accepts for one plan file",
+      "key": "gobby-tasks.plan_file_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": false,
       "description": "Show full task result on create_task (False = minimal output with just id)",
       "key": "gobby-tasks.show_result_on_create",
@@ -3646,6 +3682,18 @@
       "namespace": "hooks",
       "secrecy": "none",
       "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 250,
+      "description": "Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff.",
+      "key": "hooks.edit_claim_wait_ms",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {
@@ -5711,6 +5759,28 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 240,
+      "key": "session_lifecycle.wake_replay_delay.max_seconds",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 15,
+      "key": "session_lifecycle.wake_replay_delay.min_seconds",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 7,
       "description": "Days to retain workflow audit rows before maintenance prunes them",
       "key": "session_lifecycle.workflow_audit_retention_days",
@@ -7759,6 +7829,18 @@
       "namespace": "web_chat_sandbox",
       "secrecy": "none",
       "type": "string",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 67108864,
+      "description": "Charged byte budget for each native WebSocket queue, including queue overhead. An empty queue accepts one item within the ingress limit.",
+      "key": "websocket.broadcast_queue_max_bytes",
+      "machineExport": false,
+      "namespace": "websocket",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {

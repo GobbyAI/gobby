@@ -17,6 +17,7 @@ pub use agent_tools::coordination_wait;
 #[cfg(unix)]
 pub mod agy_activation;
 pub use agent_tools::install_assignment_notifier;
+mod active_config;
 pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
 pub mod ai_transport;
