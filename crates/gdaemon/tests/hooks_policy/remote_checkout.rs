@@ -12,6 +12,7 @@ use gobby_agents::effects::{
 };
 use gobby_core::family::Extensions;
 use gobby_core::hook_ledger::EpochScope;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::hook_runtime::hook_extensions::{
     HookExtensionInputs, hook_extensions_with_watchdog,
@@ -34,6 +35,10 @@ const HOME: &str = "/srv/node-home";
 const TEMP: &str = "/srv/node-temp";
 const NESTED_ROOT: &str = "/srv/node-app/nested";
 const NESTED_PROJECT: &str = "93000000-0000-0000-0000-000000000001";
+const WORKTREE: &str = "/srv/node-home/worktrees/app/run";
+const SHARED_SESSION: &str = "93000000-0000-0000-0000-000000000002";
+const SHARED_EXTERNAL: &str = "node-checkout-shared-session";
+const WORKTREE_BRANCH: &str = "fixture/node-worktree";
 
 #[derive(Default)]
 struct Node {
@@ -41,6 +46,8 @@ struct Node {
     refuse: Option<&'static str>,
     refuse_git_only: bool,
     reported_checkout: Option<&'static str>,
+    root: Option<&'static str>,
+    linked_worktree: bool,
 }
 
 impl MachineEffects for Node {
@@ -86,11 +93,14 @@ impl MachineEffects for Node {
                     stage: Some(DeliveryStage::None),
                 });
             }
+            let root = self.root.unwrap_or(ROOT);
             let (files, git) = match request.query {
                 CheckoutQuery::Files { paths, .. } => {
                     let files = paths
                         .into_iter()
-                        .map(|path| file_fact(path, self.reported_checkout.unwrap_or(ROOT)))
+                        .map(|path| {
+                            file_fact(path, root, self.reported_checkout, self.linked_worktree)
+                        })
                         .collect();
                     (Some(files), None)
                 }
@@ -106,7 +116,7 @@ impl MachineEffects for Node {
                 ),
             };
             Ok(CheckoutReadReply {
-                root: ROOT.to_owned(),
+                root: root.to_owned(),
                 project_id: NODE_PROJECT.to_owned(),
                 home: HOME.to_owned(),
                 temp_dir: TEMP.to_owned(),
@@ -121,13 +131,18 @@ impl MachineEffects for Node {
     }
 }
 
-fn file_fact(path: String, checkout: &str) -> FileEntry {
+fn file_fact(path: String, root: &str, reported_checkout: Option<&str>, linked: bool) -> FileEntry {
     let resolved = if path.starts_with('/') {
         path.clone()
     } else {
-        format!("{ROOT}/{}", path.trim_start_matches("./"))
+        format!("{root}/{}", path.trim_start_matches("./"))
     };
-    let inside = Path::new(&resolved).starts_with(ROOT);
+    let entry_root = if linked && Path::new(&resolved).starts_with(WORKTREE) {
+        WORKTREE
+    } else {
+        root
+    };
+    let inside = Path::new(&resolved).starts_with(entry_root);
     let nested = Path::new(&resolved).starts_with(NESTED_ROOT);
     FileEntry {
         path,
@@ -137,9 +152,9 @@ fn file_fact(path: String, checkout: &str) -> FileEntry {
         } else {
             EntryKind::Outside
         },
-        checkout_root: inside.then(|| checkout.to_owned()),
+        checkout_root: inside.then(|| reported_checkout.unwrap_or(entry_root).to_owned()),
         git_common_dir: inside.then(|| "/srv/main-app/.git".to_owned()),
-        project_root: inside.then(|| if nested { NESTED_ROOT } else { ROOT }.to_owned()),
+        project_root: inside.then(|| if nested { NESTED_ROOT } else { entry_root }.to_owned()),
         project_id: inside.then(|| if nested { NESTED_PROJECT } else { NODE_PROJECT }.to_owned()),
         data: None,
         truncated: false,
@@ -206,19 +221,188 @@ fn remote_shell(command: &str) -> Result<Delivery> {
 }
 
 fn remote_tool(tool_name: &str, tool_input: serde_json::Value) -> Result<Delivery> {
+    remote_tool_at(ROOT, SESSION, EXTERNAL, tool_name, tool_input)
+}
+
+fn remote_tool_at(
+    cwd: &str,
+    session: &str,
+    external: &str,
+    tool_name: &str,
+    tool_input: serde_json::Value,
+) -> Result<Delivery> {
     Ok(Delivery::claude(
         "pre-tool-use",
         EpochScope::Remote(uuid(NODE)?),
         json!({
-            "cwd": ROOT,
-            "session_id": EXTERNAL,
+            "cwd": cwd,
+            "session_id": external,
             "machine_id": NODE,
             "hook_event_name": "PreToolUse",
             "tool_name": tool_name,
             "tool_input": tool_input,
         }),
     )
-    .header(SESSION))
+    .header(session))
+}
+
+fn seed_worktree(hub: &Hub, machine: &str, project: &str, status: &str) -> Result<()> {
+    let machine = uuid(machine)?;
+    let project = uuid(project)?;
+    let owner = uuid(SESSION)?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "INSERT INTO worktrees (id, project_id, machine_id, worktree_path, branch_name, status,
+                                agent_session_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            &Uuid::new_v4(),
+            &project,
+            &machine,
+            &WORKTREE,
+            &WORKTREE_BRANCH,
+            &status,
+            &owner,
+        ],
+    )?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let client = hub.pool.get().await?;
+            let recorded = gobby_agents::checkout_reads::worktree_branch_owner(
+                &client,
+                project,
+                machine,
+                WORKTREE_BRANCH,
+            )
+            .await?;
+            assert_eq!(recorded, Some(Some(owner)));
+            Ok(())
+        })
+}
+
+#[test]
+fn remote_worktree_admits_its_session() -> Result<()> {
+    assert_worktree_admitted(SESSION, EXTERNAL)
+}
+
+#[test]
+fn remote_worktree_admits_a_session_sharing_the_checkout() -> Result<()> {
+    assert_worktree_admitted(SHARED_SESSION, SHARED_EXTERNAL)
+}
+
+fn assert_worktree_admitted(session: &str, external: &str) -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    if session != SESSION {
+        hub.session(session, external, NODE, "claude", NODE_PROJECT)?;
+    }
+    seed_worktree(&hub, NODE, NODE_PROJECT, "active")?;
+    let node = Arc::new(Node {
+        root: Some(WORKTREE),
+        ..Node::default()
+    });
+    let delivery = remote_tool_at(
+        WORKTREE,
+        session,
+        external,
+        "Bash",
+        json!({"command": "bash ./fixture.sh"}),
+    )?;
+    let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+    let requests = node.requests.lock().unwrap();
+    let machine = uuid(NODE)?;
+    assert!(
+        requests.iter().any(|(_, read)| matches!(
+            &read.query, CheckoutQuery::Files { paths, .. } if !paths.is_empty()
+        )),
+        "session {session} never fetched its worktree path facts"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|(owner, read)| *owner == machine && read.cwd == WORKTREE)
+    );
+    assert!(
+        outcome.evaluated,
+        "session {session} must reach the rule pass"
+    );
+    Ok(())
+}
+
+#[test]
+fn wrong_machine_wrong_project_and_ended_worktree_cwds_are_refused() -> Result<()> {
+    for (machine, project, status) in [
+        (HUB, NODE_PROJECT, "active"),
+        (NODE, PROJECT, "active"),
+        (NODE, NODE_PROJECT, "merged"),
+    ] {
+        let hub = Hub::new(Some(HUB))?;
+        hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+        seed_worktree(&hub, machine, project, status)?;
+        let node = Arc::new(Node {
+            root: Some(WORKTREE),
+            ..Node::default()
+        });
+        let delivery = remote_tool_at(
+            WORKTREE,
+            SESSION,
+            EXTERNAL,
+            "Bash",
+            json!({"command": "bash ./fixture.sh"}),
+        )?;
+        let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+        assert!(node.requests.lock().unwrap().is_empty());
+        assert!(
+            !outcome.evaluated,
+            "unexpected rule pass for {machine} {project} {status}"
+        );
+        assert_eq!(
+            outcome.response["hookSpecificOutput"]["permissionDecision"],
+            json!("deny")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_registered_linked_path_does_not_refuse_the_delivery() -> Result<()> {
+    assert_linked_path_evaluates(true)
+}
+
+#[test]
+fn remote_unknown_linked_path_does_not_refuse_the_delivery() -> Result<()> {
+    assert_linked_path_evaluates(false)
+}
+
+fn assert_linked_path_evaluates(registered: bool) -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    if registered {
+        seed_worktree(&hub, NODE, NODE_PROJECT, "active")?;
+    }
+    let node = Arc::new(Node {
+        linked_worktree: true,
+        ..Node::default()
+    });
+    let path = format!("{WORKTREE}/fixture.sh");
+    let delivery = remote_shell(&format!("bash {path}"))?;
+    let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+    assert!(
+        node.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, read)| matches!(
+                &read.query, CheckoutQuery::Files { paths, .. } if paths.contains(&path)
+            )),
+        "the linked operand never reached checkout.read"
+    );
+    assert!(
+        outcome.evaluated,
+        "linked path fact must permit evaluation (registered={registered})"
+    );
+    Ok(())
 }
 
 #[test]
