@@ -11538,6 +11538,18 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 
 - **A globals replay takes only a backup of trusted origin (#27376, for leaf 6.6 and the hub restore).** Advice of gobby#23418: the digest in a backup's manifest proves only that `globals.sql` is the file that the manifest lists. Whoever can write the backup can write both, and the replay runs the script with an administrator's rights. The caller of the replay therefore accepts only a backup directory that belongs to the operator and that nobody else can write.
 
+- **#27374, native `gobby rollback restore`.** A staged `gdaemon` must pass the
+  candidate proof and agree with the trusted checkout pin before the daemon
+  stops. Python's candidate proof uses the generation identity when present.
+  The native proof omits the explicit identity when the manifest lacks one so
+  the daemon uses its schema pin. A restore that excludes `gdaemon` proves
+  the installed set. Python checks the hub against the selected generation's
+  identity in that case. Restore resolves the trusted checkout from the
+  running `gclient` binary's build-source path and refuses if the checkout is
+  unavailable. Usage errors precede the operator admission check. The
+  command escapes stored control characters and prints swap warnings to
+  stderr. It also warns after a restored `gclient` because the installed
+  `gobby` alias may still point to the previous client.
 <!-- gport:end found:V1A -->
 
 ### V1B
