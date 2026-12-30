@@ -64,6 +64,46 @@ fn assert_replacement(path: &Path) {
 }
 
 #[tokio::test]
+async fn node_quarantine_retention_only_removes_expired_pairs() -> Result<()> {
+    let (_directory, path, identity, ledger) = fixture()?;
+    quarantine(&path, "superseded_hook", &identity).await?;
+    assert!(
+        !path.try_exists()?,
+        "the spool writer must move the envelope"
+    );
+
+    let quarantine_dir = ledger.inbox.join("quarantine");
+    let pair = fs::read_dir(&quarantine_dir)?.collect::<io::Result<Vec<_>>>()?;
+    assert_eq!(
+        pair.len(),
+        2,
+        "the spool writer must create a quarantine pair"
+    );
+
+    // A new envelope can occupy the original spool path while the pair ages.
+    fs::write(&path, br#"{"hook_type":"PreToolUse"}"#)?;
+    let (live, _, _) = read_envelope(&path)?;
+    let anchor = SystemTime::now();
+    prune_quarantined_hooks(&ledger, anchor + Duration::from_secs(23 * 3600)).await?;
+    for entry in &pair {
+        assert!(
+            entry.path().try_exists()?,
+            "fresh quarantine member was pruned"
+        );
+    }
+
+    prune_quarantined_hooks(&ledger, anchor + Duration::from_secs(25 * 3600)).await?;
+    for entry in &pair {
+        assert!(
+            !entry.path().try_exists()?,
+            "expired quarantine member was retained"
+        );
+    }
+    assert_eq!(read_envelope(&path)?.0, live);
+    Ok(())
+}
+
+#[tokio::test]
 async fn drain_boundary_unlink_preserves_producer_replacement() -> Result<()> {
     let (_directory, path, identity, _ledger) = fixture()?;
     replace_at(&path, "unlink", None);
