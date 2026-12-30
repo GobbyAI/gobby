@@ -2,6 +2,8 @@ use super::*;
 use futures_util::FutureExt;
 use std::{panic::AssertUnwindSafe, sync::atomic::AtomicBool, time::Duration};
 
+use gobby_core::mcp::ToolCaller;
+
 use crate::serve::embedding_generation::tool_fill::{SearchState, ToolEmbeddingFill};
 
 const VECTOR_URL: &str = "http://127.0.0.1:26333";
@@ -317,7 +319,13 @@ async fn exercise(pool: Arc<Pool>, daemon: Uuid, case: Case) {
             assert!(owner.current().is_some(), "a failed embed must leave serving available");
             assert!(flag(&pool, interrupted).await.0);
             assert!(collections.point(interrupted).await.is_none());
-            let caller = ToolContext { project_id: Some(project), ..Default::default() };
+            let caller = ToolContext {
+                project_id: Some(project),
+                caller: Some(ToolCaller::ApiKey {
+                    user_id: "managed-refill-fixture".to_owned(),
+                }),
+                ..Default::default()
+            };
             let deleted = memory.write_tool_fixture("delete_memory", &caller, json!({"memory_id": rows.memory})).await.unwrap();
             assert_eq!(deleted["success"], true, "{deleted}");
             assert!(collections.point(rows.memory).await.is_none());
