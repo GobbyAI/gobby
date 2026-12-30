@@ -633,6 +633,7 @@ where
             machine_id.as_deref().ok(),
             &bootstrap.front_door.routes,
         )?;
+        extensions.insert(Arc::clone(&epoch_source));
         if form == StartForm::NoWorker {
             extensions.insert(crate::active_config::Workerless::new(Arc::clone(&epoch_source)));
         }

@@ -358,11 +358,7 @@ fn lock_recovery_fixture(
     orphan: &str,
 ) -> Result<(postgres::Client, i32), postgres::Error> {
     let mut connection = postgres::Client::connect(database_url, postgres::NoTls)?;
-    connection.execute(
-        "INSERT INTO memory_dream_runs (id, project_id, status)
-         VALUES ($1::text::uuid, $2::text::uuid, 'running')",
-        &[&orphan, &SEED_PROJECT_ID],
-    )?;
+    seed_running_dream(&mut connection, orphan)?;
     connection.batch_execute("BEGIN")?;
     let locker = connection
         .query_one(
@@ -371,6 +367,18 @@ fn lock_recovery_fixture(
         )?
         .get(0);
     Ok((connection, locker))
+}
+
+fn seed_running_dream(
+    connection: &mut postgres::Client,
+    run_id: &str,
+) -> Result<(), postgres::Error> {
+    connection.execute(
+        "INSERT INTO memory_dream_runs (id, project_id, status)
+         VALUES ($1::text::uuid, $2::text::uuid, 'running')",
+        &[&run_id, &SEED_PROJECT_ID],
+    )?;
+    Ok(())
 }
 
 fn observe_recovery_owner(
@@ -508,6 +516,49 @@ fn worker_serve_connects_native_memory_dream_routes() {
     let (status, body) = daemon.get(&format!("/memory/dream/{run_id}"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["run"]["id"], run_id, "{body}");
+    daemon.teardown();
+}
+
+#[test]
+fn first_worker_start_admits_native_memory_and_dream() {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let orphan = run_id.clone();
+    let daemon = start_memory_serve(true, &[], move |context| {
+        let mut connection = postgres::Client::connect(context.database_url, postgres::NoTls)
+            .map_err(|error| error.to_string())?;
+        let token = gobby_core::grant::deployment_token(context.home);
+        let active: bool = connection
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM config_active_state WHERE deployment_token = $1)",
+                &[&token],
+            )
+            .map_err(|error| error.to_string())?
+            .get(0);
+        if active {
+            return Err("expected the Worker deployment to have no published active config".into());
+        }
+        seed_running_dream(&mut connection, &orphan).map_err(|error| error.to_string())
+    });
+
+    let (stats_status, stats) = daemon.get("/api/memories/stats");
+    let (dream_status, dream) = daemon.get(&format!("/memory/dream/{run_id}"));
+    let status: String = daemon.query(
+        "SELECT status FROM memory_dream_runs WHERE id = $1::text::uuid",
+        &[&run_id],
+    )[0]
+    .get(0);
+    assert_eq!(
+        (
+            stats_status,
+            dream_status,
+            dream["run"]["id"].as_str(),
+            status.as_str()
+        ),
+        (200, 200, Some(run_id.as_str()), "interrupted"),
+        "first Worker: stats HTTP {stats_status} code={}, Dream HTTP {dream_status} code={}, orphan={status}",
+        stats["code"],
+        dream["code"],
+    );
     daemon.teardown();
 }
 
