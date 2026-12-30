@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, Read as _, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gobby_core::checkout_paths::{PathError, Target};
@@ -40,7 +40,7 @@ fn read_files(
     temp_dir: &Path,
     query: FilesQuery,
 ) -> Result<CheckoutReadResult, &'static str> {
-    // Python node_commands.py validates the 1,000 paths and 8 MiB read limit.
+    // Fixed v5 bounds: src/gobby/hub/node_commands.py:31-32,282,288.
     if !cwd.is_absolute()
         || query.paths.len() > LIST_LIMIT
         || query.read_limit.is_some_and(|limit| limit > REPLY_BUDGET)
@@ -84,13 +84,7 @@ fn read_files(
     let mut remaining = REPLY_BUDGET;
     let mut files = Vec::with_capacity(query.paths.len());
     for path in query.paths {
-        let requested = match path.as_str() {
-            "~" => home.clone(),
-            raw => raw.strip_prefix("~/").map_or_else(
-                || cwd.join(raw),
-                |rest| home.join(rest.trim_start_matches('/')),
-            ),
-        };
+        let requested = expand_user(&path, &home, &cwd)?;
         let resolved = resolve_links(&requested).map_err(|_| INVALID_PAYLOAD)?;
         let mut entry = FileEntry {
             path,
@@ -106,6 +100,15 @@ fn read_files(
         if let Ok(relative) = resolved.strip_prefix(root)
             && !private_gobby_path(&resolved, &gobby_home)
         {
+            // Resolve the operand's project before disclosing any scoped facts or bytes.
+            let admitted =
+                project_marker(checkout.directory, relative)?.is_some_and(|(marker_root, id)| {
+                    marker_root.as_os_str().is_empty() && id == project_id
+                });
+            if !admitted {
+                files.push(entry);
+                continue;
+            }
             entry.kind = entry_kind(checkout.directory, relative)?;
             if entry.kind == EntryKind::Outside {
                 files.push(entry);
@@ -116,11 +119,8 @@ fn read_files(
                 entry.checkout_root = Some(scoped_path_string(root, checkout_root)?);
                 entry.git_common_dir = Some(path_string(&root.join(git_dir))?);
             }
-            if let Some((project_root, project_id)) = project_marker(checkout.directory, relative)?
-            {
-                entry.project_root = Some(scoped_path_string(root, project_root)?);
-                entry.project_id = Some(project_id);
-            }
+            entry.project_root = Some(path_string(root)?);
+            entry.project_id = Some(project_id.clone());
             if let Some(limit) = query.read_limit
                 && entry.kind == EntryKind::File
             {
@@ -139,6 +139,30 @@ fn read_files(
         temp_dir: path_string(&temp_dir)?,
         files: Some(files),
         git: None,
+    })
+}
+
+fn expand_user(raw: &str, home: &Path, cwd: &Path) -> Result<PathBuf, &'static str> {
+    let Some(tilde) = raw.strip_prefix('~') else {
+        return Ok(cwd.join(raw));
+    };
+    let (name, rest) = tilde.split_once('/').unwrap_or((tilde, ""));
+    let home = if name.is_empty() {
+        home.to_owned()
+    } else {
+        nix::unistd::User::from_name(name)
+            .map_err(|_| INVALID_PAYLOAD)?
+            .ok_or(INVALID_PAYLOAD)?
+            .dir
+    };
+    if !home.is_absolute() {
+        return Err(INVALID_PAYLOAD);
+    }
+    let rest = rest.trim_start_matches('/');
+    Ok(if rest.is_empty() {
+        home
+    } else {
+        home.join(rest)
     })
 }
 
