@@ -417,6 +417,92 @@ async fn a_peer_that_is_not_a_websocket_fails_to_start_naming_the_path() {
     assert!(error.contains(&socket.display().to_string()), "{error}");
 }
 
+impl CodexClient {
+    // Tests-first shape. Route through the existing attachment until the verified
+    // passive mode is implemented. This is only compiled into this test module.
+    async fn connect_passive(
+        options: CodexLaunchOptions,
+        _expected_peer_pid: u32,
+    ) -> Result<Self, ClientError> {
+        Self::connect(options, CodexCallbacks::default()).await
+    }
+}
+
+#[tokio::test]
+async fn passive_attachment_rejects_wrong_peer_before_websocket_upgrade() {
+    let mut daemon = Daemon::start();
+    let wrong_pid = std::process::id() + 1;
+    let attach = CodexClient::connect_passive(attach(&daemon.socket, daemon.dir.path()), wrong_pid);
+
+    timeout(WAIT, async {
+        tokio::select! {
+            result = attach => assert!(result.is_err(), "wrong peer PID is refused"),
+            _ = daemon.peer() => panic!("wrong peer PID reached WebSocket upgrade"),
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn passive_attachment_never_answers_provider_approval_or_input() {
+    let mut daemon = Daemon::start();
+    let connecting = tokio::spawn(CodexClient::connect_passive(
+        attach(&daemon.socket, daemon.dir.path()),
+        std::process::id(),
+    ));
+    let mut peer = daemon.peer().await;
+    let init = frame(&mut peer).await;
+    assert_eq!(init["method"], "initialize");
+    send(&mut peer, json!({"id": init["id"], "result": {}})).await;
+    assert_eq!(frame(&mut peer).await["method"], "initialized");
+    let client = timeout(WAIT, connecting).await.unwrap().unwrap().unwrap();
+
+    let (notes, mut received) = mpsc::unbounded_channel();
+    client.add_notification_handler(
+        "thread/status/changed",
+        Arc::new(move |note| {
+            let _ = notes.send(note.params);
+            Box::pin(async { Ok(()) })
+        }),
+    );
+    for (id, method) in [
+        (91, "item/commandExecution/requestApproval"),
+        (92, "item/tool/requestUserInput"),
+    ] {
+        send(
+            &mut peer,
+            json!({"id": id, "method": method, "params": {"threadId": "owned-thread"}}),
+        )
+        .await;
+    }
+    let status = json!({"threadId":"owned-thread", "status":{"type":"active", "activeFlags":["waitingOnApproval","waitingOnUserInput"]}});
+    send(
+        &mut peer,
+        json!({"method": "thread/status/changed", "params": status}),
+    )
+    .await;
+    assert_eq!(
+        timeout(WAIT, received.recv()).await.unwrap().unwrap(),
+        status
+    );
+
+    // Dispatch is ordered with the status notification. The existing writer's
+    // drain barrier completes all request responses that were scheduled before it.
+    timeout(WAIT, client.flush_request_replies()).await.unwrap();
+    let server = async {
+        let next = frame(&mut peer).await;
+        assert_eq!(
+            next["method"], "account/status",
+            "provider requests produced response bytes"
+        );
+        send(&mut peer, json!({"id": next["id"], "result": {"ok": true}})).await;
+    };
+    let (response, ()) = tokio::join!(client.account_status(), server);
+    assert_eq!(response.unwrap(), json!({"ok": true}));
+    client.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_daemon_that_closes_before_initialize_fails_to_start_naming_the_path() {
     let mut daemon = Daemon::start();
