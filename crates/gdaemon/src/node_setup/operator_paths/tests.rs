@@ -45,3 +45,38 @@ fn rejects_replaced_directory_before_publication() {
     assert_eq!(fs::read_dir(path).unwrap().count(), 0);
     assert_eq!(fs::read_dir(displaced).unwrap().count(), 0);
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn creates_a_pin_without_clobbering_and_removes_it_idempotently() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let directory = OperatorDirectory::open(&root).unwrap();
+    let name = OsStr::new("test-pin.pem");
+    directory.create_file(name, b"first pin", 0o600).unwrap();
+    let error = directory
+        .create_file(name, b"replacement", 0o600)
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(root.join(name)).unwrap(), b"first pin");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    directory.remove_file(name).unwrap();
+    directory.remove_file(name).unwrap();
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn serializes_access_with_the_named_private_file_lock() {
+    use gobby_core::durable_file::try_exclusive_lock;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let directory = OperatorDirectory::open(&root).unwrap();
+    let lockfile = OsStr::new(".bootstrap.yaml.lock");
+    let held = directory.lock(lockfile).unwrap();
+    let separate = directory.open_file(lockfile, true).unwrap().unwrap();
+    assert!(!try_exclusive_lock(&separate).unwrap());
+    drop(held);
+    assert!(try_exclusive_lock(&separate).unwrap());
+}
