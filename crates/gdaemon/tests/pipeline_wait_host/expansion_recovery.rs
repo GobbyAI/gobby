@@ -25,6 +25,8 @@ use super::*;
 
 #[path = "expansion_recovery/preflight.rs"]
 mod preflight;
+#[path = "expansion_recovery/tools.rs"]
+mod tools;
 
 const PLAN_ID: &str = "task-1-synthetic";
 const PLAN_PATH: &str = ".gobby/plans/task-1-synthetic.md";
@@ -328,8 +330,9 @@ fn startup_recovers_other_prepares_after_a_checkout_disappears() -> Result<()> {
     Ok(())
 }
 
+/// Ruling 50: the caller's project refuses nothing.
 #[test]
-fn foreign_session_cannot_resume_a_prepared_run() -> Result<()> {
+fn foreign_session_resumes_a_prepared_run() -> Result<()> {
     let fixture = fixture();
     let checkout = tempfile::tempdir()?;
     let id = run(&fixture, "running", 60, false);
@@ -341,20 +344,16 @@ fn foreign_session_cannot_resume_a_prepared_run() -> Result<()> {
     let pool = pool(&fixture);
     let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
 
-    assert!(matches!(
-        fixture.run(runtime.resume(SECOND, id)),
-        Err(ExpansionRuntimeError::RunNotFound)
-    ));
-    assert_eq!(row(&fixture, id).0, "running");
-    assert_eq!(
-        fs::read_to_string(checkout.path().join(PLAN_PATH))?,
-        ORIGINAL
-    );
+    let resumed = fixture
+        .run(runtime.resume(SECOND, id))
+        .expect("ruling 50 serves the session of another project");
+    assert_eq!(resumed.status, ExpansionStatus::Compiled);
+    assert_eq!(row(&fixture, id).0, "compiled");
     let rows = fixture.query(
         "SELECT checkpoints_json ? 'compile_prepare' FROM expansion_runs WHERE id = $1",
         &[&id],
     );
-    assert!(rows[0].get::<_, bool>(0));
+    assert!(!rows[0].get::<_, bool>(0));
     Ok(())
 }
 
@@ -370,8 +369,9 @@ fn start_request(plan_file: Option<&str>, auto_apply: bool) -> StartExpansion {
     }
 }
 
+/// Ruling 50: the run belongs to the task's project, and its session stays the real caller.
 #[test]
-fn foreign_session_cannot_start_an_expansion_on_another_projects_task() {
+fn foreign_session_starts_an_expansion_on_another_projects_task() {
     let fixture = fixture();
     fixture.query(
         "UPDATE sessions SET project_id = $1 WHERE id = $2",
@@ -380,23 +380,23 @@ fn foreign_session_cannot_start_an_expansion_on_another_projects_task() {
     let pool = pool(&fixture);
     let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
 
-    let result = fixture.run(runtime.start(SECOND, start_request(None, false)));
+    let started = fixture
+        .run(runtime.start(SECOND, start_request(None, false)))
+        .expect("ruling 50 serves the session of another project");
 
-    assert!(matches!(result, Err(ExpansionRuntimeError::TaskNotFound)));
-    assert!(
-        fixture
-            .query("SELECT id FROM expansion_runs", &[])
-            .is_empty()
+    assert_eq!(started.project_id, PROJECT);
+    assert_eq!(started.triggering_session_id, Some(SECOND));
+    let subscribed = fixture.query(
+        "SELECT session_id FROM completion_subscribers WHERE completion_id = $1",
+        &[&started.id],
     );
-    assert!(
-        fixture
-            .query("SELECT completion_id FROM completion_subscribers", &[])
-            .is_empty()
-    );
+    assert_eq!(subscribed.len(), 1);
+    assert_eq!(subscribed[0].get::<_, Uuid>(0), SECOND);
 }
 
+/// Ruling 50: the caller's project refuses nothing.
 #[test]
-fn foreign_session_cannot_cancel_a_prepared_run() -> Result<()> {
+fn foreign_session_cancels_a_prepared_run() -> Result<()> {
     let fixture = fixture();
     let checkout = tempfile::tempdir()?;
     let id = run(&fixture, "running", 60, false);
@@ -407,19 +407,13 @@ fn foreign_session_cannot_cancel_a_prepared_run() -> Result<()> {
     );
     let pool = pool(&fixture);
     let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
-    let state = || {
-        fixture.query(
-            "SELECT jsonb_build_array(status, checkpoints_json) FROM expansion_runs WHERE id = $1",
-            &[&id],
-        )[0]
-        .get::<_, Value>(0)
-    };
-    let before = state();
 
-    let result = fixture.run(runtime.cancel(SECOND, id));
+    let cancelled = fixture
+        .run(runtime.cancel(SECOND, id))
+        .expect("ruling 50 serves the session of another project");
 
-    assert!(matches!(result, Err(ExpansionRuntimeError::RunNotFound)));
-    assert_eq!(state(), before);
+    assert_eq!(cancelled.status, ExpansionStatus::Cancelled);
+    assert_eq!(row(&fixture, id).0, "cancelled");
     assert_eq!(
         fs::read_to_string(checkout.path().join(PLAN_PATH))?,
         ORIGINAL
