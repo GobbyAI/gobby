@@ -1,4 +1,6 @@
 use std::fs;
+use std::num::NonZeroU64;
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ring::{
@@ -8,11 +10,70 @@ use ring::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
 
+use super::download::{DownloadError, fetch_limited};
 use super::{ReleaseError, ReleaseVerifier, VerifiedBundle};
 
 const TARGET: &str = "Linux-x86_64";
 const MEMBERS: [&str; 6] = ["gobby", "gdaemon", "gcode", "ghook", "gmcp", "gterm"];
+
+#[tokio::test]
+async fn release_download_enforces_status_and_body_limit() -> anyhow::Result<()> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let limit = NonZeroU64::new(4).unwrap();
+    let exact =
+        serve_release_body(&client, b"200 OK\r\nContent-Length: 4\r\n\r\nnode", limit).await?;
+    assert_eq!(exact?, b"node");
+
+    let oversized = serve_release_body(
+        &client,
+        b"200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nnode\r\n1\r\nx\r\n0\r\n\r\n",
+        limit,
+    )
+    .await?;
+    assert!(matches!(oversized, Err(DownloadError::BodyTooLarge { .. })));
+
+    let unavailable = serve_release_body(
+        &client,
+        b"404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        limit,
+    )
+    .await?;
+    assert!(matches!(unavailable, Err(DownloadError::HttpStatus { .. })));
+    Ok(())
+}
+
+async fn serve_release_body(
+    client: &reqwest::Client,
+    response: &[u8],
+    limit: NonZeroU64,
+) -> anyhow::Result<Result<Vec<u8>, DownloadError>> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = reqwest::Url::parse(&format!("http://{}/SHA256SUMS", listener.local_addr()?))?;
+    let reply = async {
+        let (socket, _) = listener.accept().await?;
+        let mut socket = BufReader::new(socket);
+        let mut header = String::new();
+        while socket.read_line(&mut header).await? > 0 && header != "\r\n" {
+            header.clear();
+        }
+        let socket = socket.get_mut();
+        socket.write_all(b"HTTP/1.1 ").await?;
+        socket.write_all(response).await?;
+        socket.shutdown().await
+    };
+    let (response, sent) = tokio::join!(
+        fetch_limited(client, url, limit),
+        tokio::time::timeout(Duration::from_secs(5), reply)
+    );
+    sent??;
+    Ok(response)
+}
 
 struct Fixture {
     directory: TempDir,
