@@ -97,12 +97,7 @@ impl ChatRuntime {
             state
                 .connections
                 .retain(|_, binding| binding.conversation_id != *id);
-            if state.web_conversations.remove(id)
-                && state.web_conversations.is_empty()
-                && let Some(speech) = &runtime.speech
-            {
-                speech.last_web_chat_released();
-            }
+            runtime.release_web_voice(&mut state, id);
             Ok::<_, String>(())
         });
         if let Err(message) = task

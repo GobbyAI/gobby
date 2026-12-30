@@ -237,10 +237,21 @@ async fn returning_web_prepare_cancels_pending_tts_retirement() {
     let models = VoiceModelRuntime::new(config, Some(stt.clone()), move |_| Some(engine.clone()));
     models.unload();
     until(|| stt.unloaded.load(Ordering::SeqCst) == 1).await;
+    let mut old_retirement = models
+        .state()
+        .tts_unloading
+        .as_ref()
+        .expect("pending TTS retirement")
+        .state
+        .clone();
     models.prepare(Some(false), Some(true));
     until(|| models.status(Some(false), Some(true))["voice_ready"] == true).await;
     assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
     drop(reply);
+    old_retirement
+        .wait_for(|done| *done)
+        .await
+        .expect("old retirement resolved");
     assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
     models.unload();
     until(|| tts.unloaded.load(Ordering::SeqCst) == 1).await;

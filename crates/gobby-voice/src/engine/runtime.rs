@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{oneshot, watch};
 use tokio::time::sleep;
 
+use super::shared::{FIRST_RETRY, MAX_RETRY};
 use super::{EngineError, LocalSpeechPaths, SpeechEngine, shared::SharedSpeech};
 use crate::crane::{CraneSettings, expand_home};
 
@@ -95,9 +96,6 @@ struct Selected {
     engine: Option<Arc<dyn SpeechEngine>>,
     status: SpeechStatus,
 }
-
-const FIRST_RETRY: Duration = Duration::from_secs(60);
-const MAX_RETRY: Duration = Duration::from_secs(600);
 
 struct RetryDelay(Duration);
 

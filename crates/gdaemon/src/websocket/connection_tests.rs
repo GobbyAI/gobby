@@ -81,6 +81,7 @@ fn socket(runtime: Arc<ConnectionRuntime>, lifecycle: Vec<Arc<dyn WsLifecyclePor
             key_id: "fixture-key".into(),
         },
         lifecycle,
+        64 * 1024,
     )
     .expect("running runtime accepts the socket");
     Socket {

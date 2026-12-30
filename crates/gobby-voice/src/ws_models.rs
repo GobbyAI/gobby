@@ -9,16 +9,14 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
+use crate::engine::shared::{FIRST_RETRY, MAX_RETRY};
 use crate::engine::{SpeechEngine, SpeechSettings};
 use crate::http::{configured_status, speech_capabilities};
 use crate::stt::{SttEngine, WhisperSettings};
 
 type SelectSpeech = dyn Fn(&ConfigEpoch) -> Option<Arc<dyn SpeechEngine>> + Send + Sync;
-
-// Python's first failure waits 30 × 2 seconds, with a 600-second ceiling.
-const FIRST_RETRY: Duration = Duration::from_secs(60);
-const MAX_RETRY: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Phase {
@@ -73,6 +71,7 @@ struct ModelState {
     tts: Option<ModelJob<Phase>>,
     stt_unloading: Option<ModelJob<bool>>,
     tts_unloading: Option<ModelJob<bool>>,
+    cancel_tts_unload: CancellationToken,
 }
 
 /// Controls model preparation without giving an individual socket ownership of
@@ -210,13 +209,14 @@ impl VoiceModelRuntime {
                 delay,
                 async move {
                     let probe = Arc::clone(&stt);
-                    spawn_blocking(move || probe.is_available())
+                    let ready = spawn_blocking(move || probe.is_available())
                         .await
                         .unwrap_or(false)
                         && stt
                             .warm_model(WhisperSettings::from_values(&values))
                             .await
-                            .is_ok()
+                            .is_ok();
+                    ready.then_some(()).ok_or(None)
                 },
             ));
         }
@@ -225,12 +225,18 @@ impl VoiceModelRuntime {
             && let Some(delay) = phase(&state.tts).delay()
             && let Some(engine) = (self.speech)(&epoch)
         {
+            state.cancel_tts_unload.cancel();
             state.tts = Some(start_warmup(
                 self.config.clone(),
                 move |next| tts_settings(next) != current_tts,
                 state.tts_unloading.as_ref().map(|job| job.state.clone()),
                 delay,
-                async move { engine.ready().await.is_ok() },
+                async move {
+                    engine
+                        .ready()
+                        .await
+                        .map_err(|_| engine.readiness_retry_at())
+                },
             ));
         }
     }
@@ -245,9 +251,13 @@ impl VoiceModelRuntime {
                 let _ = spawn_blocking(move || stt.unload_model()).await;
             });
         }
-        if let Some(tts) = (self.speech)(&epoch) {
+        if let Some(tts) = (self.speech)(&epoch)
+            && !retirement_active(&state.tts_unloading)
+        {
+            let cancel = CancellationToken::new();
+            state.cancel_tts_unload = cancel.clone();
             retire(&mut state.tts_unloading, async move {
-                tts.retire_idle().await;
+                tts.retire_idle_with_cancel(&cancel).await;
             });
         }
     }
@@ -258,7 +268,7 @@ impl VoiceModelRuntime {
 }
 
 fn retire(job: &mut Option<ModelJob<bool>>, unload: impl Future<Output = ()> + Send + 'static) {
-    if job.as_ref().is_some_and(|job| !job.task.is_finished()) {
+    if retirement_active(job) {
         return;
     }
     let (done, state) = watch::channel(false);
@@ -267,6 +277,11 @@ fn retire(job: &mut Option<ModelJob<bool>>, unload: impl Future<Output = ()> + S
         done.send_replace(true);
     });
     *job = Some(ModelJob { state, task });
+}
+
+fn retirement_active(job: &Option<ModelJob<bool>>) -> bool {
+    job.as_ref()
+        .is_some_and(|job| !*job.state.borrow() && !job.task.is_finished())
 }
 
 fn stt_settings(epoch: &ConfigEpoch) -> Option<(String, bool)> {
@@ -297,7 +312,7 @@ fn start_warmup(
     mut changed: impl FnMut(&ConfigEpoch) -> bool + Send + 'static,
     after_unload: Option<watch::Receiver<bool>>,
     delay: Duration,
-    warmup: impl Future<Output = bool> + Send + 'static,
+    warmup: impl Future<Output = Result<(), Option<Instant>>> + Send + 'static,
 ) -> ModelJob<Phase> {
     let (phase, state) = watch::channel(Phase::Loading);
     let task = tokio::spawn(async move {
@@ -311,10 +326,13 @@ fn start_warmup(
             biased;
             _ = config.wait_for(&mut changed) => { phase.send_replace(Phase::Idle); },
             ready = warmup => {
-                phase.send_replace(if ready { Phase::Ready } else { Phase::Error {
-                    retry_at: Instant::now() + delay,
-                    next_delay: (delay * 2).min(MAX_RETRY),
-                } });
+                phase.send_replace(match ready {
+                    Ok(()) => Phase::Ready,
+                    Err(retry_at) => Phase::Error {
+                        retry_at: retry_at.unwrap_or_else(|| Instant::now() + delay),
+                        next_delay: (delay * 2).min(MAX_RETRY),
+                    },
+                });
             }
         }
     });

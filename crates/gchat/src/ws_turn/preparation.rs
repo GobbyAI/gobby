@@ -155,11 +155,6 @@ impl ChatRuntime {
             } else if !delivery.reserve_voice_admission(&mut state) {
                 Err("Chat target is unavailable")
             } else {
-                if matches!(owner, TurnOwner::Connection(_)) {
-                    state
-                        .web_conversations
-                        .insert(target.conversation_id.clone());
-                }
                 state.pending_turns.insert(
                     target.conversation_id.clone(),
                     PendingTurn {

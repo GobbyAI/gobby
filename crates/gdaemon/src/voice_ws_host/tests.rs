@@ -2,8 +2,14 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use gobby_chat::ws_heartbeat::LiveConversation;
-use gobby_core::admission::Caller;
-use gobby_core::family::websocket::{WsClaim, WsConnectionId, WsFrame, WsSendRefused, WsSender};
+use gobby_chat::ws_observe::{
+    CliDelivery, CliMessage, CliReceipt, ContinueRequest, ContinuedSession, ObservationBinding,
+    ObserveError, ObserveMetadata, ObservedSession,
+};
+use gobby_core::admission::{AgentClaims, Caller};
+use gobby_core::family::websocket::{
+    WsClaim, WsConnectionId, WsFrame, WsLifecyclePort, WsSendRefused, WsSender,
+};
 use gobby_core::route_family::BoxFut;
 use gobby_voice::VoiceService;
 use gobby_voice::attached::AttachedSpeech;
@@ -109,6 +115,178 @@ async fn voice_status_broker_delivers_only_to_the_verified_chat_scope() {
     assert_eq!(
         serde_json::from_str::<Value>(&frame).expect("JSON"),
         json!({ "marker": "admitted" })
+    );
+    broker.disconnect(&registration);
+}
+
+#[derive(Default)]
+struct AttachedTerminal(Mutex<Vec<(String, String)>>);
+
+impl ObserveHost for AttachedTerminal {
+    fn session<'a>(
+        &'a self,
+        _: &'a Caller,
+        id: &'a str,
+    ) -> BoxFut<'a, Result<Option<ObservedSession>, ObserveError>> {
+        Box::pin(async move {
+            Ok((id == SESSION).then(|| ObservedSession {
+                project_id: PROJECT.into(),
+                session_type: ObservedSessionType::Terminal,
+                external_id: None,
+                locally_owned: true,
+                metadata: ObserveMetadata::default(),
+            }))
+        })
+    }
+
+    fn bind<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: WsConnectionId,
+        _: Option<&'a ObservationBinding>,
+        _: Option<&'a ObservationBinding>,
+    ) -> BoxFut<'a, Result<(), ObserveError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn unbind_connection(&self, _: WsConnectionId) {}
+
+    fn resume_blocked<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<String>, ObserveError>> {
+        panic!("unexpected resume check")
+    }
+
+    fn release_source<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), ObserveError>> {
+        panic!("unexpected source release")
+    }
+
+    fn continue_session<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: ContinueRequest<'a>,
+    ) -> BoxFut<'a, Result<ContinuedSession, ObserveError>> {
+        panic!("unexpected chat continuation")
+    }
+
+    fn prepare_cli_attachments<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+        content: &'a str,
+        attachments: &'a [Value],
+    ) -> BoxFut<'a, Result<String, ObserveError>> {
+        Box::pin(async move {
+            assert!(attachments.is_empty());
+            Ok(content.into())
+        })
+    }
+
+    fn send_cli<'a>(
+        &'a self,
+        _: &'a Caller,
+        message: CliMessage<'a>,
+    ) -> BoxFut<'a, Result<CliReceipt, ObserveError>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .expect("deliveries")
+                .push((message.session_id.into(), message.content.into()));
+            Ok(CliReceipt {
+                message_id: "input".into(),
+                delivery: CliDelivery::Queued,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn attached_voice_uses_verified_observation_for_cli_and_broker_delivery() {
+    let terminal = Arc::new(AttachedTerminal::default());
+    let chat = Arc::new(ChatRuntime::default().with_observe_host(terminal.clone()));
+    let connection = socket(1);
+    chat.connected(&connection).await.expect("connected");
+    chat.handle(
+        &connection,
+        "attach_to_session",
+        json!({"session_id": SESSION}),
+    )
+    .await
+    .expect("attached");
+    let (sent, mut heard) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let sink = futures_util::sink::unfold(sent, |sent, frame| async move {
+        sent.send(frame).expect("test receiver is live");
+        Ok::<_, std::convert::Infallible>(sent)
+    });
+    let broker = BroadcastBroker::default();
+    let registration = broker
+        .register(ConnectionId::new(1), EntryMode::Direct, false, sink, || {})
+        .expect("test registration");
+    let (_config, config) = watch::channel(ConfigEpoch::unpublished());
+    let voice = NativeVoiceWsHost::new(
+        chat,
+        Some(terminal.clone()),
+        Arc::new(ScriptedModels::default()),
+        broker.clone(),
+        config,
+        4096,
+    );
+    let target = voice
+        .resolve_audio(&connection, Some(SESSION))
+        .await
+        .expect("attached target");
+    assert_eq!(
+        target.target().attached_session_id.as_deref(),
+        Some(SESSION)
+    );
+    assert!(
+        voice
+            .submit_audio(
+                &connection,
+                &target,
+                VoiceDestination::AttachedSession {
+                    session_id: SESSION
+                },
+                "request",
+                "say this",
+                false
+            )
+            .await
+            .expect("submitted")
+    );
+    assert_eq!(
+        *terminal.0.lock().expect("deliveries"),
+        [(SESSION.to_owned(), "say this".to_owned())]
+    );
+    let wrong = VoiceTarget {
+        project_id: "foreign-project".into(),
+        ..voice
+            .resolve(&connection, Some(SESSION))
+            .await
+            .expect("attached target")
+    };
+    voice
+        .broadcast_to_conversation(&wrong, json!({"marker": "foreign"}))
+        .await;
+    voice
+        .broadcast_to_conversation(target.target(), json!({"marker": "terminal"}))
+        .await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), heard.recv())
+        .await
+        .expect("broker delivery")
+        .expect("frame");
+    let Message::Text(frame) = frame else {
+        panic!("expected status JSON")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&frame).expect("JSON"),
+        json!({"marker": "terminal"})
     );
     broker.disconnect(&registration);
 }
@@ -450,6 +628,32 @@ async fn voice_status_and_model_preparation_work_before_any_chat_is_bound() {
         )
         .await
         .expect("global warmup before a chat is bound");
+
+    let restricted = WsConnection {
+        caller: Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: SESSION.into(),
+            project_id: PROJECT.into(),
+            machine_id: "fixture-machine".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 0,
+            exp: 1,
+        }),
+        ..socket(2)
+    };
+    assert!(
+        voice
+            .handle(&restricted, "voice_status_request", json!({}))
+            .await
+            .is_err()
+    );
+    assert!(
+        voice
+            .handle(&restricted, "voice_prepare", json!({"stt_enabled": true}))
+            .await
+            .is_err()
+    );
 
     let frames = recording.0.lock().expect("socket frame log");
     assert_eq!(frames.len(), 2);

@@ -101,6 +101,10 @@ impl NativeVoiceWsHost {
 }
 
 impl VoiceWsHost for NativeVoiceWsHost {
+    fn permits_model_controls(&self, connection: &WsConnection) -> bool {
+        caller_permits(&connection.caller, None, None)
+    }
+
     fn resolve<'a>(
         &'a self,
         connection: &'a WsConnection,

@@ -96,11 +96,17 @@ impl CraneLimits {
 pub struct CraneEngine {
     settings: CraneSettings,
     limits: Option<CraneLimits>,
-    generation: Mutex<Option<ClientGeneration>>,
+    generation: Mutex<GenerationSlot>,
     #[cfg(test)]
     preflight_gate: Mutex<Option<tests::PreflightGate>>,
     #[cfg(test)]
     queue_probe: Mutex<Option<tokio::sync::oneshot::Sender<usize>>>,
+}
+
+#[derive(Default)]
+struct GenerationSlot {
+    active: Option<ClientGeneration>,
+    closed: bool,
 }
 
 #[derive(Clone)]
@@ -125,7 +131,7 @@ impl CraneEngine {
         Self {
             settings,
             limits,
-            generation: Mutex::new(None),
+            generation: Mutex::default(),
             #[cfg(test)]
             preflight_gate: Mutex::new(None),
             #[cfg(test)]
@@ -138,7 +144,10 @@ impl CraneEngine {
             .generation
             .lock()
             .map_err(|_| EngineError::Unavailable)?;
-        if slot.is_none() {
+        if slot.closed {
+            return Err(EngineError::Unavailable);
+        }
+        if slot.active.is_none() {
             let client = Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -146,15 +155,27 @@ impl CraneEngine {
                 .read_timeout(self.settings.io_timeout)
                 .build()
                 .map_err(|_| EngineError::Upstream)?;
-            *slot = Some(ClientGeneration {
+            slot.active = Some(ClientGeneration {
                 client,
                 cancel: CancellationToken::new(),
                 requests: TaskTracker::new(),
             });
         }
-        let generation = slot.as_ref().ok_or(EngineError::Unavailable)?;
+        let generation = slot.active.as_ref().ok_or(EngineError::Unavailable)?;
         // Register while holding the same lock unload uses to retire this generation.
         Ok((generation.clone(), generation.requests.token()))
+    }
+
+    async fn retire_generation(&self, close: bool) {
+        let generation = self.generation.lock().ok().and_then(|mut slot| {
+            slot.closed |= close;
+            slot.active.take()
+        });
+        if let Some(generation) = generation {
+            generation.cancel.cancel();
+            generation.requests.close();
+            generation.requests.wait().await;
+        }
     }
 
     fn reference_preflight(
@@ -260,14 +281,11 @@ impl SpeechEngine for CraneEngine {
     }
 
     fn unload(&self) -> BoxFut<'_, ()> {
-        Box::pin(async {
-            let generation = self.generation.lock().ok().and_then(|mut slot| slot.take());
-            if let Some(generation) = generation {
-                generation.cancel.cancel();
-                generation.requests.close();
-                generation.requests.wait().await;
-            }
-        })
+        Box::pin(self.retire_generation(false))
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(self.retire_generation(true))
     }
 }
 
@@ -577,7 +595,14 @@ mod tests {
         assert!(existing.cancel.is_cancelled());
         resume.send(()).expect("resume late admission");
         assert_eq!(late_admission.await.err(), Some(EngineError::Unavailable));
-        assert!(engine.generation.lock().expect("generation").is_none());
+        assert!(
+            engine
+                .generation
+                .lock()
+                .expect("generation")
+                .active
+                .is_none()
+        );
     }
 
     pub(super) struct PreflightGate {
