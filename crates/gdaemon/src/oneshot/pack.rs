@@ -2,7 +2,14 @@
 
 use std::path::PathBuf;
 
-use super::{Caller, not_ported};
+use gobby_core::activation;
+
+use super::Caller;
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod archive;
+
+const HELD: &str = "Native archives are not active yet. Use the Python gobby command.";
 
 #[derive(Debug, clap::Args)]
 pub struct Options {
@@ -36,22 +43,38 @@ pub enum ArchiveCommand {
     Unpack(UnpackOptions),
 }
 
-pub fn run(_options: Options, caller: Caller) -> i32 {
-    not_ported("pack", caller)
+pub fn run(options: Options, caller: Caller) -> i32 {
+    run_admitted(ArchiveCommand::Pack(options), |operation| {
+        activation::refusal(operation, caller.agent_token_present()).or(Some(HELD))
+    })
 }
 
-pub fn run_unpack(_options: UnpackOptions, caller: Caller) -> i32 {
-    not_ported("unpack", caller)
+pub fn run_unpack(options: UnpackOptions, caller: Caller) -> i32 {
+    run_admitted(ArchiveCommand::Unpack(options), |operation| {
+        activation::refusal(operation, caller.agent_token_present()).or(Some(HELD))
+    })
 }
 
 #[doc(hidden)]
 pub fn run_admitted(
     action: ArchiveCommand,
-    _refusal: impl FnOnce(&str) -> Option<&'static str>,
+    refusal: impl FnOnce(&str) -> Option<&'static str>,
 ) -> i32 {
     let command = match action {
         ArchiveCommand::Pack(_) => "pack",
         ArchiveCommand::Unpack(_) => "unpack",
     };
-    not_ported(command, Caller::with_agent_token(false))
+    if let Some(reason) = refusal(command) {
+        eprintln!("Error: {reason}");
+        return 1;
+    }
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        archive::run(action)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    {
+        eprintln!("Error: Native archives are not supported on this platform.");
+        1
+    }
 }

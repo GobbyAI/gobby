@@ -201,9 +201,16 @@ fn archive_goldens_replay() -> anyhow::Result<()> {
             &json!({"exit": child.status.code(), "stdout": stdout, "stderr": stderr}),
             &aliases,
         );
-        assert_eq!(actual["exit"], golden.response.exit, "{name} exit");
-        assert_eq!(actual["stdout"], golden.response.stdout, "{name} stdout");
-        assert_eq!(actual["stderr"], golden.response.stderr, "{name} stderr");
+        golden.assert_output(
+            serde_json::from_value(actual["exit"].clone())
+                .with_context(|| format!("{name} exit"))?,
+            actual["stdout"]
+                .as_str()
+                .with_context(|| format!("{name} stdout"))?,
+            actual["stderr"]
+                .as_str()
+                .with_context(|| format!("{name} stderr"))?,
+        );
         if name == "cli_v1a_unpack_no_postgres" {
             assert_eq!(
                 fs::read(home.join("session_summaries/cli-fixture.md"))?,

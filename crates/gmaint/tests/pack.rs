@@ -706,6 +706,7 @@ async fn the_bootstrap_is_published_atomically() -> TestResult {
         )?;
         let plan = UnpackPlan::prepare(&target.locations(), &output, restore_identity)?;
         let claim = maintenance_claim(&target.home)?;
+        plan.apply(&claim)?;
         let needs_enrollment = plan
             .restore_bootstrap(&claim, Duration::from_secs(1), &CancelSignal::new())
             .await?;

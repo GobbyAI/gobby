@@ -2,11 +2,12 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Write},
-    os::unix::ffi::OsStringExt,
+    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
 use flate2::{Compression, write::GzEncoder};
+use gobby_core::child::CancelSignal;
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, FileType, Mode, OFlags},
@@ -17,6 +18,7 @@ use crate::files_archive::{
     FilesArchiveError, HomeClaim, OperatorPath, SpecialKind,
     write::{StagedArchive, append_pack_files, state},
 };
+use crate::postgres_backup::{DUMP_NAME, Database, METADATA_NAME, PostgresBackup, SUMS_NAME};
 
 use super::{ArchiveError, Locations, require_claim};
 
@@ -75,6 +77,62 @@ impl<'a> PackArchive<'a> {
         result
     }
 
+    /// Takes and stores a logical database backup while this archive's home claim is held.
+    pub async fn append_postgres(
+        &mut self,
+        postgres: &PostgresBackup,
+        database: &impl Database,
+        cancel: &CancelSignal,
+    ) -> Result<(), ArchiveError> {
+        require_claim(self.claim.gobby_home(), self.claim)?;
+        let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
+        let stage = tempfile::Builder::new()
+            .prefix("gobby-pack-backup-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let backup = postgres
+            .backup_with_claim(
+                database,
+                Some(&stage.path().join("postgres")),
+                cancel,
+                Some(self.claim),
+            )
+            .await
+            .map_err(ArchiveError::Postgres)?;
+        for name in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
+            let file = File::from(fs::open(
+                backup.directory.join(name),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+            }
+            append_private(
+                &mut writer,
+                &Path::new("gobby/postgres").join(name),
+                metadata.len(),
+                file,
+            )?;
+        }
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    pub fn append_manifest(&mut self, bytes: &[u8]) -> Result<(), ArchiveError> {
+        require_claim(self.claim.gobby_home(), self.claim)?;
+        let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
+        append_private(
+            &mut writer,
+            Path::new("gobby/manifest.json"),
+            bytes.len() as u64,
+            bytes,
+        )?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
     pub fn publish(self) -> Result<(), ArchiveError> {
         require_claim(self.claim.gobby_home(), self.claim)?;
         self.writer
@@ -85,6 +143,19 @@ impl<'a> PackArchive<'a> {
             .publish_replacing(self.claim, &self.files_home)?;
         Ok(())
     }
+}
+
+fn append_private(
+    writer: &mut Writer,
+    path: &Path,
+    size: u64,
+    contents: impl io::Read,
+) -> io::Result<()> {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::Regular);
+    header.set_mode(0o600);
+    header.set_size(size);
+    writer.append_data(&mut header, path, contents)
 }
 
 fn append_home_path(writer: &mut Writer, root: &OwnedFd, path: &Path) -> Result<(), ArchiveError> {

@@ -3,6 +3,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{FileExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -48,9 +49,78 @@ pub struct UnpackPlan {
     files_identity: Option<Identity>,
     project_gobby: PathBuf,
     project_identity: Option<Identity>,
+    applied_under: Mutex<Option<uuid::Uuid>>,
 }
 
 impl UnpackPlan {
+    /// Lists the members in archive order from the same checked bytes used for restoration.
+    pub fn summary(&self) -> Result<super::ArchiveSummary, ArchiveError> {
+        let mut archive = tar::Archive::new(MemberReader {
+            file: &self.archive,
+            offset: 0,
+            remaining: self.archive.metadata()?.len(),
+        });
+        let mut summary = super::ArchiveSummary::default();
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            let name = entry.path()?.to_string_lossy().into_owned();
+            let size = entry.size();
+            if name == "gobby/manifest.json" && entry.header().entry_type().is_file() {
+                let mut contents = Vec::new();
+                (&mut entry).take(65_537).read_to_end(&mut contents)?;
+                if contents.len() > 65_536 || summary.manifest.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid archive manifest",
+                    )
+                    .into());
+                }
+                summary.manifest = Some(serde_json::from_slice(&contents).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid archive manifest")
+                })?);
+            }
+            summary.members.push((
+                name,
+                (!entry.header().entry_type().is_dir()).then_some(size),
+            ));
+        }
+        Ok(summary)
+    }
+
+    pub fn has_docker_volumes(&self) -> bool {
+        self.has_area(Area::Docker)
+    }
+
+    /// A full dry preflight of destinations already validated by the archive plan.
+    pub fn would_overwrite(&self) -> Result<bool, ArchiveError> {
+        for member in &self.members {
+            if member.directory {
+                continue;
+            }
+            let base = match member.area {
+                Area::Home => &self.home,
+                Area::Files => &self.files_home,
+                Area::Project => &self.project_gobby,
+                Area::Docker | Area::Postgres => continue,
+            };
+            match std::fs::symlink_metadata(base.join(member.relative.as_str())) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn restored_home_files(&self) -> impl Iterator<Item = &str> {
+        self.members.iter().filter_map(|member| {
+            (member.area == Area::Home
+                && !member.directory
+                && member.relative.as_str() != "bootstrap.yaml")
+                .then_some(member.relative.as_str())
+        })
+    }
+
     /// Reads and validates the archive without writing any destination.
     pub fn prepare(
         locations: &Locations<'_>,
@@ -80,6 +150,7 @@ impl UnpackPlan {
             files_identity: None,
             project_gobby: std::path::absolute(locations.project_gobby)?,
             project_identity: None,
+            applied_under: Mutex::new(None),
         };
         plan.verify_destinations(Area::Home, &plan.home, &held_home, &held_home)?;
         if plan.has_area(Area::Files) {
@@ -150,10 +221,26 @@ impl UnpackPlan {
             .await
             .map_err(ArchiveError::BootstrapLock)?;
         self.check_bootstrap_home(claim)?;
+        let applied_under = self
+            .applied_under
+            .lock()
+            .map_err(|_| io::Error::other("archive restore state is unavailable"))?;
         let merged = update_bootstrap_locked(
             &lock,
             &path,
-            |existing| self.merge_bootstrap(existing, &archived),
+            |existing| {
+                let merged = self.merge_bootstrap(existing, &archived)?;
+                if has_api_key(&merged) {
+                    if *applied_under != Some(claim.acquisition) {
+                        return Err(AdoptionError::Refused(
+                            "restore ordinary archive files before publishing the archived API key"
+                                .into(),
+                        ));
+                    }
+                    self.check_restored_machine_id(claim)?;
+                }
+                Ok(merged)
+            },
             || {
                 check_bootstrap_cancel(cancel)?;
                 self.check_bootstrap_home(claim)
@@ -170,6 +257,37 @@ impl UnpackPlan {
         self.claimed_home(claim).map(drop).map_err(|_| {
             AdoptionError::Refused("Gobby home changed before publishing bootstrap.yaml".into())
         })
+    }
+
+    fn check_restored_machine_id(&self, claim: &HomeClaim) -> Result<(), AdoptionError> {
+        fn parsed(bytes: &[u8]) -> Option<uuid::Uuid> {
+            uuid::Uuid::parse_str(std::str::from_utf8(bytes).ok()?.trim()).ok()
+        }
+
+        let mismatch =
+            || AdoptionError::Refused("restored machine ID does not match the archive".into());
+        let archived = self.metadata_bytes("machine_id")?;
+        let expected = archived.as_deref().and_then(parsed).ok_or_else(mismatch)?;
+        let file = fs::openat(
+            claim.directory(),
+            "machine_id",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|_| mismatch())?;
+        let metadata = file.metadata().map_err(|_| mismatch())?;
+        if !metadata.is_file() || metadata.len() > 128 {
+            return Err(mismatch());
+        }
+        let mut bytes = Vec::new();
+        file.take(129)
+            .read_to_end(&mut bytes)
+            .map_err(|_| mismatch())?;
+        if bytes.len() > 128 || parsed(&bytes) != Some(expected) {
+            return Err(mismatch());
+        }
+        Ok(())
     }
 
     fn preview_bootstrap(&self) -> Result<(), ArchiveError> {
@@ -219,6 +337,11 @@ impl UnpackPlan {
     /// Applies the validated local files while the caller still owns the claim.
     pub fn apply(&self, claim: &HomeClaim) -> Result<(), ArchiveError> {
         let home = self.claimed_home(claim)?;
+        let mut applied_under = self
+            .applied_under
+            .lock()
+            .map_err(|_| io::Error::other("archive restore state is unavailable"))?;
+        *applied_under = None;
         let files = self
             .has_area(Area::Files)
             .then(|| FilesHome::hold(&self.files_home))
@@ -251,6 +374,7 @@ impl UnpackPlan {
         if let Some(files) = files {
             self.write_area(Area::Files, &files)?;
         }
+        *applied_under = Some(claim.acquisition);
         Ok(())
     }
 

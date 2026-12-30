@@ -12287,3 +12287,10 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### Native `gobby pack` and `gobby unpack` (#27377, dormant)
+
+- The archive commands refuse before stopping the daemon when a protected run is active or the run list cannot be read. Python pack and unpack do not make that protected-run check. Unpack's `--force` grants archive overwrite consent. Clearing the stop protection requires a separate `gobby stop --force` or `gobby stop --wait`.
+- PostgreSQL archive commands use the resolved maintenance home for Docker. Native pack reports that it skips Docker volume export. Native unpack refuses Docker volume members unless the operator explicitly chooses `--no-docker`, in which case it reports the skipped members.
+- The archived API key can be published only after the ordinary files have been restored and the archived machine ID matches the destination machine ID. Both checks use the same maintenance claim.
+- Before activation, run an isolated archive exercise with the installed gclient and its paired installed gdaemon.
