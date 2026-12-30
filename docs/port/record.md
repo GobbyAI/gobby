@@ -4653,6 +4653,10 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:MEM-4 -->
+- #27609 stamps every eligible review lesson in one native backfill. The Python
+  command requests an unlimited list, but the repository caps it at 50. Stamping
+  updates the sort timestamp, so repeated calls can keep selecting recently
+  stamped lessons while older eligible lessons remain unstamped.
 <!-- gport:end debt:MEM-4 -->
 
 ### CIX-1: Code index 1: the /api/code-index routes
