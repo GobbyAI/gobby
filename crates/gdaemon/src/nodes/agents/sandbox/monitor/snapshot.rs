@@ -195,4 +195,5 @@ fn revision(meta: &Metadata) -> (u64, i64, i64, i64, i64) {
 }
 
 #[cfg(test)]
+#[path = "snapshot/tests.rs"]
 mod tests;
