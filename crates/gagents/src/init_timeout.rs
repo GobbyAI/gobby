@@ -26,7 +26,7 @@ use crate::capture::{
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, IntentOutcome, RunEnding, TerminationIntent, store_ending, store_intent, superseded,
+    Admitted, IntentOutcome, RunEnding, TerminationIntent, release_intent, store_ending, store_intent, superseded,
 };
 
 /// How the caller can stop a run that never initialized.
@@ -285,7 +285,7 @@ pub async fn stop_uninitialized_run(
         }
     };
     let release =
-        |superseded_only| release_intent(pool, run, &admitted, requested_at, superseded_only);
+        |superseded_only| release_intent(pool, &intent, &admitted, Some(requested_at), superseded_only);
     let bound = incarnation.as_ref();
     let stopped = match stop_recorded(pool, terminal, &intent, state, Some(&admitted), bound).await
     {
@@ -323,53 +323,6 @@ pub async fn stop_uninitialized_run(
     Ok(Some(ended))
 }
 
-/// Clears the fail intent this driver stored, and returns whether it did. With
-/// `superseded_only` it clears only once the run is another instance; without it, as when
-/// the host holds another attempt of the terminal, the unchanged run's intent clears too.
-/// The action, reason and request time must still be the ones stored, so an intent another
-/// writer stored or rewrote stays. An identical rewrite (the same action and reason) keeps
-/// the first request time, as Python's COALESCE does, so it is the same intent and clears.
-async fn release_intent(
-    pool: &Pool,
-    run: &UninitializedRun,
-    admitted: &Admitted,
-    requested_at: SystemTime,
-    superseded_only: bool,
-) -> Result<bool, RunReadError> {
-    pool.fenced_transaction(None, async |tx| {
-        let released = tx
-            .execute(
-                "UPDATE agent_runs
-                 SET pending_terminal_action = NULL,
-                     pending_terminal_reason = NULL,
-                     termination_requested_at = NULL,
-                     updated_at = statement_timestamp()
-                 WHERE id = $1
-                   AND status IN ('pending', 'running')
-                   AND pending_terminal_action = 'fail'
-                   AND pending_terminal_reason = $2
-                   AND termination_requested_at = $3
-                   AND (NOT $7
-                        OR started_at IS DISTINCT FROM $4
-                        OR child_session_id IS DISTINCT FROM $5
-                        OR terminal_id IS DISTINCT FROM $6)",
-                &[
-                    &run.id,
-                    &run.error,
-                    &requested_at,
-                    &admitted.started_at,
-                    &admitted.child_session,
-                    &admitted.terminal_id,
-                    &superseded_only,
-                ],
-            )
-            .await?;
-        Ok::<_, RunReadError>(released == 1)
-    })
-    .await
-}
-
-/// What the run's locked row holds once it is selected again.
 struct Locked {
     status: String,
     terminal_id: Option<Uuid>,
