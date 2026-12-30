@@ -54,8 +54,12 @@ impl HeldRepository {
         let canonical = registered.canonicalize()?;
         ensure!(held_directory::still_names(&canonical, &root), REQUIRED);
         let identity = CheckoutIdentity::observe(&canonical, &root)?;
-        let guard = project_metadata::lock_in(&root, &canonical, MAX_LOCK_WAIT)?;
-        let marker = guard.read_bounded(MAX_PLAN_BYTES)?.context(REQUIRED)?;
+        let guard = project_metadata::lock_in(&root, &canonical, MAX_LOCK_WAIT)
+            .map_err(|_| anyhow::anyhow!(REQUIRED))?;
+        let marker = guard
+            .read_bounded(MAX_PLAN_BYTES)
+            .map_err(|_| anyhow::anyhow!(REQUIRED))?
+            .context(REQUIRED)?;
         let project = project.to_string();
         ensure!(
             marker
