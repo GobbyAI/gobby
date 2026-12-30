@@ -11,11 +11,12 @@ use gobby_comms::telegram_decisions::{DecisionContext, DecisionError, publish_an
 use gobby_comms::telegram_questions::QuestionComms;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use super::RuntimeView;
 use super::chat_backend::ChatComms;
+use super::chat_transport::reply_metadata;
 use super::outbound::{NativeSend, Outgoing};
 use super::telegram::TelegramComms;
 
@@ -39,12 +40,16 @@ impl NativeChatComms {
     /// Sends and stores a text for the conversation, and the thread, that `metadata` names.
     async fn deliver(
         &self,
-        channel: &str,
+        original: &ChannelConfig,
         content: &str,
         session: Option<Uuid>,
         mut metadata: Map<String, Value>,
     ) -> Result<(), PlatformError> {
-        let channel = self.active(channel)?;
+        let channel = self.active(&original.name)?;
+        if channel.config.id != original.id || channel.config.channel_type != original.channel_type
+        {
+            return Err(PlatformError);
+        }
         let label = self
             .telegram
             .publisher()
@@ -82,7 +87,7 @@ impl ChatComms for NativeChatComms {
         session_id: Option<Uuid>,
         metadata: Map<String, Value>,
     ) -> BoxFut<'a, Result<(), PlatformError>> {
-        Box::pin(self.deliver(&channel.name, content, session_id, metadata))
+        Box::pin(self.deliver(channel, content, session_id, metadata))
     }
 
     fn send_typing<'a>(
@@ -121,21 +126,22 @@ impl ResponderComms for NativeChatComms {
 
     fn send<'a>(
         &'a self,
-        channel: &'a str,
-        conversation_id: &'a str,
-        session_id: Option<Uuid>,
+        context: &'a ResponderContext,
         content: &'a str,
     ) -> BoxFut<'a, Result<(), PlatformError>> {
         Box::pin(async move {
-            let mut metadata = Map::new();
-            metadata.insert("platform_destination".into(), json!(conversation_id));
-            let id = self.active(channel)?.config.id;
-            if let Some(thread) =
-                session_id.and_then(|session| self.sender.tracked_thread(id, session))
-            {
-                metadata.insert("thread_id".into(), json!(thread));
-            }
-            self.deliver(channel, content, session_id, metadata).await
+            let session_id = context.message.session_id;
+            let tracked;
+            let thread = if context.channel.channel_type == "telegram" {
+                tracked = session_id
+                    .and_then(|session| self.sender.tracked_thread(context.channel.id, session));
+                tracked.as_deref()
+            } else {
+                context.message.platform_thread_id.as_deref()
+            };
+            let metadata = reply_metadata(context, thread);
+            self.deliver(&context.channel, content, session_id, metadata)
+                .await
         })
     }
 

@@ -26,6 +26,7 @@ use crate::termination::{
 };
 use crate::termination_authority::{caller_may_terminate_in, not_owned_refusal};
 use crate::termination_requests::{AdmittedKill, KillStatus};
+use crate::watchdog_recovery::Failure as WatchdogFailure;
 
 /// The reason a cancelled run stores, as Python's tools record it.
 const USER_CANCELLED: &str = "user_cancelled";
@@ -127,6 +128,7 @@ pub async fn stop_run(
     let request = Request {
         action: TerminalAction::Cancel,
         kill: false,
+        idle_reason: None,
     };
     execute(execution, caller, run, request).await
 }
@@ -151,8 +153,28 @@ pub async fn kill_run(
         KillStatus::Cancelled => TerminalAction::Cancel,
         KillStatus::Error => TerminalAction::Fail,
     };
-    let request = Request { action, kill: true };
+    let request = Request {
+        action,
+        kill: true,
+        idle_reason: None,
+    };
     execute(execution, caller, &kill.run, request).await
+}
+
+/// Finish an idle run through the same fenced capture, stop and settlement as
+/// `stop_run` and `kill_run`. The watchdog has already established that the
+/// session is idle and the observed turn is still eligible for recovery.
+pub(crate) async fn finish_idle_run(
+    execution: Execution<'_>,
+    run: &AgentRunRow,
+    failure: Option<WatchdogFailure>,
+) -> Executed {
+    let request = Request {
+        action: failure.map_or(TerminalAction::Complete, |_| TerminalAction::Fail),
+        kill: false,
+        idle_reason: Some(failure.map_or("completed idle agent work", WatchdogFailure::reason)),
+    };
+    execute(execution, None, run, request).await
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +182,8 @@ struct Request {
     action: TerminalAction,
     /// `kill_agent`, which answers a finished run's stored ending.
     kill: bool,
+    /// The native watchdog is allowed to settle a running, unparked run without a terminal.
+    idle_reason: Option<&'static str>,
 }
 
 /// What the run lock decided.
@@ -189,10 +213,10 @@ async fn execute(
     if run.machine_id != execution.machine_id {
         return Ok(Err(Refusal::NotPorted(NotPorted::OtherMachine)));
     }
-    let reason = match request.action {
+    let reason = request.idle_reason.unwrap_or(match request.action {
         TerminalAction::Fail => SELF_REPORTED_ERROR,
         _ => USER_CANCELLED,
-    };
+    });
     let intent = TerminationIntent {
         run_id: run.id,
         action: request.action,
@@ -238,7 +262,7 @@ async fn execute(
     };
     let ending = RunTermination {
         intent,
-        terminal_reason: None,
+        terminal_reason: request.idle_reason,
         close_details: None,
         counters: recorded.counters,
         sandbox_violations: None,
@@ -312,6 +336,9 @@ async fn lock(
         return Ok(Locked::Conflict);
     }
     let status = status_from_stored(row.get("status"))?;
+    if request.idle_reason.is_some() && status != RunStatus::Running {
+        return Ok(Locked::Refused(Refusal::NotActive { status }));
+    }
     let active = matches!(status, RunStatus::Pending | RunStatus::Running);
     if !active && !request.kill {
         return Ok(Locked::Refused(Refusal::NotActive { status }));
@@ -326,19 +353,23 @@ async fn lock(
         return Ok(Locked::Refused(Refusal::NotPorted(NotPorted::ParkedRun)));
     }
     let signal = Locked::Refused(Refusal::NotPorted(NotPorted::ProcessSignal));
-    let (Some(terminal_id), Some(terminal)) = (terminal_id, terminal) else {
-        return Ok(signal);
-    };
-    if terminal.machine_id != execution.machine_id || terminal.agent_run_id != Some(run.id) {
-        return Ok(Locked::Conflict);
-    }
-    let exited = match terminal.state {
-        State::Exited => true,
-        State::Pending | State::Live => false,
-        State::Orphaned => return Ok(signal),
+    let host = match (terminal_id, terminal) {
+        (Some(_), Some(terminal)) => {
+            if terminal.machine_id != execution.machine_id || terminal.agent_run_id != Some(run.id)
+            {
+                return Ok(Locked::Conflict);
+            }
+            match terminal.state {
+                State::Exited => None,
+                State::Pending | State::Live => Some(TerminalIncarnation::from(&terminal)),
+                State::Orphaned => return Ok(signal),
+            }
+        }
+        (None, None) if request.idle_reason.is_some() => None,
+        _ => return Ok(signal),
     };
     if !active {
-        return Ok(if exited {
+        return Ok(if host.is_none() {
             Locked::Finished(status)
         } else {
             signal
@@ -357,12 +388,12 @@ async fn lock(
     Ok(Locked::Recorded(Box::new(Recorded {
         state,
         admitted: Admitted {
-            terminal_id: Some(terminal_id),
+            terminal_id,
             started_at,
             child_session: Some(child),
             requested_at: Some(requested_at),
         },
-        host: (!exited).then(|| TerminalIncarnation::from(&terminal)),
+        host,
         counters: [
             row.get::<_, Option<i32>>("tool_calls_count")
                 .unwrap_or_default(),

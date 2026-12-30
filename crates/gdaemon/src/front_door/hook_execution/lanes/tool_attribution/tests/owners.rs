@@ -28,6 +28,7 @@ use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides, Lanes
 use crate::hook_handlers::{
     composer::provider_recovery::{RecoveryJobs, WakeBinding},
     shell_receipts::ShellReceiptOwner,
+    test_support::logged,
 };
 use crate::hook_skill_metadata::HubSkillMetadata;
 use crate::lifecycle::stop::control::StopControl;
@@ -239,6 +240,49 @@ async fn a_remote_shell_event_never_reads_the_hub() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_failed_normalization_logs_its_reason_once_without_the_input() -> anyhow::Result<()> {
+    const SECRET: &str = "private-fixture-text";
+    let fixture = Fixture::new().await?;
+    register(&fixture, MACHINE).await?;
+    let lanes = lanes(&fixture, None);
+    let services = lanes.tool_attribution(REMOTE).services;
+    // A runtime that shut down cancels the blocking task before it starts.
+    let gone = tokio::runtime::Runtime::new()?;
+    let stopped = gone.handle().clone();
+    gone.shutdown_background();
+
+    for (stop, reason) in [
+        (false, "checkout read failed"),
+        (true, "blocking task lost"),
+    ] {
+        let mut merge = event(
+            &fixture,
+            SessionSource::Claude,
+            bash(&format!("git merge {SECRET}")),
+        )?;
+        merge
+            .metadata
+            .insert("_platform_session_id".into(), json!(OWNER));
+        let entered = stop.then(|| stopped.enter());
+        let (answer, lines) =
+            logged(services.normalize(EpochScope::Remote(FAR_MACHINE), &mut merge)).await;
+        drop(entered);
+
+        assert!(answer.is_err(), "{reason}: {:?}", merge.data);
+        assert_eq!(lines.len(), 1, "{reason}: {lines:?}");
+        for part in [
+            "WARN",
+            &format!("session_id={OWNER}"),
+            &format!("reason={reason}"),
+        ] {
+            assert!(lines[0].contains(part), "{part}: {lines:?}");
+        }
+        assert!(!lines[0].contains(SECRET), "{reason}: {lines:?}");
+    }
+    Ok(())
+}
+
 async fn installed(
     source: &dyn SkillMetadataSource,
     project: Option<Uuid>,
@@ -436,6 +480,94 @@ async fn a_settled_shell_call_attributes_its_edits_to_the_bound_task() -> anyhow
     );
     assert_eq!(stored["session_edited_files"], json!(["ours.rs"]));
     assert_eq!(fixture.had_edits(OWNER).await?, Some(true));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mixed_formatter_calls_credit_the_combined_checkout_diff() -> anyhow::Result<()> {
+    for (label, command, mixed) in [
+        ("formatter only", "cargo fmt -p probe", false),
+        (
+            "explicit write",
+            "cargo fmt -p probe && printf 'source change' > ours.rs",
+            true,
+        ),
+        (
+            "script and formatter",
+            "uv run --no-sync python fixture.py && cargo fmt -p probe",
+            true,
+        ),
+    ] {
+        let fixture = Fixture::new().await?;
+        register(&fixture, MACHINE).await?;
+        let root = fixture.root()?;
+        let task = TASK.to_string();
+        fixture.write("owned.rs", "owned preimage")?;
+        fixture.write("unowned.rs", "already dirty")?;
+        let mut owner = bound_call(root);
+        owner["task_edited_checkout_hashes"] =
+            json!({(&task): {(root): {"owned.rs": blob("owned preimage")}}});
+        owner["task_edited_checkout_times"] = json!({(&task): {(root): {"owned.rs": 100.0}}});
+        fixture.seed(OWNER, &owner).await?;
+        fixture
+            .seed(
+                PEER,
+                &json!({
+                    "session_dirty_files": ["held.rs"],
+                    "session_dirty_file_checkouts": {(root): ["held.rs"]},
+                }),
+            )
+            .await?;
+        let lanes = lanes(&fixture, None);
+        let receipts = receipts(&lanes, LOCAL);
+        let mut shell = event(&fixture, SessionSource::Claude, bash(command))?;
+        // Provider metadata cannot override the classification of the input.
+        shell
+            .data
+            .insert("canonical_mixed_formatter_mutation".into(), json!(!mixed));
+        shell.event_type = HookEventType::BeforeTool;
+        lanes
+            .tool_attribution(LOCAL)
+            .services
+            .normalize(EpochScope::Local, &mut shell)
+            .await
+            .map_err(|_| anyhow::anyhow!("{label}: shell command did not normalize"))?;
+        assert_eq!(shell.data["canonical_formatter_mutation"], true, "{label}");
+        receipts.begin(&shell, &OWNER).await?;
+        let begun = fixture.variables(OWNER).await?;
+        let call = &begun["worktree_shell_calls"][CALL];
+        assert_eq!(call["root"], root, "{label}: registered checkout");
+        assert_eq!(call["attributable"], true, "{label}: selected claim");
+        assert_eq!(
+            begun["task_edited_checkout_hashes"][&task][root]["owned.rs"],
+            blob("owned preimage"),
+            "{label}: starting ownership"
+        );
+
+        // Supply file effects without invoking a formatter or script.
+        fixture.write("owned.rs", "formatted owned bytes")?;
+        fixture.write("unowned.rs", "formatted dirty bytes")?;
+        fixture.write("held.rs", "peer output")?;
+        if mixed {
+            fixture.write("ours.rs", "source change")?;
+        }
+        shell.event_type = HookEventType::AfterTool;
+        receipts
+            .record_worktree_shell_writes(&shell, &OWNER, None)
+            .await?;
+
+        let stored = fixture.variables(OWNER).await?;
+        assert!(stored["worktree_shell_calls"][CALL].is_null(), "{label}");
+        let mut expected = json!({"owned.rs": blob("formatted owned bytes")});
+        if mixed {
+            expected["ours.rs"] = json!(blob("source change"));
+            expected["unowned.rs"] = json!(blob("formatted dirty bytes"));
+        }
+        assert_eq!(
+            stored["task_edited_checkout_hashes"][&task][root], expected,
+            "{label}"
+        );
+    }
     Ok(())
 }
 

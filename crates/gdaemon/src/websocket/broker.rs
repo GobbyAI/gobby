@@ -18,7 +18,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt};
 use gobby_core::family::websocket::{WsConnectionId, WsFrame, WsSendRefused, WsSender};
-use gobby_core::family::{FramePublisher, PublishRefused};
+use gobby_core::family::{ConfigEpoch, FramePublisher, PublishRefused};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::{WorkspaceEventScope, WorkspaceSubscription};
 use serde_json::Value;
@@ -30,6 +30,8 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use super::dispatch::BROWSER_REFUSED;
+pub use super::queue_budget::MAX_QUEUED_BYTES;
+use super::queue_budget::{Overflow, QueueBudget, append_bytes, overflow_frame};
 use super::subscriptions::{
     EntryMode, Inbound, SubscriptionState, is_subscription_control, parse_control,
 };
@@ -58,11 +60,6 @@ fn subscription_reply(state: &mut SubscriptionState, text: &str) -> Option<Utf8B
     }
 }
 
-/// Pending batches one connection may hold behind its in-flight batch.
-pub const MAX_QUEUED_BATCHES: usize = 16;
-/// Frame bytes one connection may hold queued, and the largest batch. Matches
-/// gclient's aggregate assembly bound.
-pub const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 /// Longest one frame send may stall before its client is retired.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest the 1011 close of a retired client may take.
@@ -151,14 +148,15 @@ impl Batch {
         Self::with(Frame::Text(frame), bytes)
     }
 
-    /// A keepalive ping, which costs no queue bytes.
+    /// A keepalive ping with an empty payload.
     fn ping() -> Self {
         Self::with(Frame::Ping, 0)
     }
 
-    /// An ordered close, which costs no queue bytes.
+    /// An ordered close.
     fn close(frame: CloseFrame) -> Self {
-        Self::with(Frame::Close(frame), 0)
+        let bytes = frame.reason.len();
+        Self::with(Frame::Close(frame), bytes)
     }
 
     fn with(frame: Frame, bytes: usize) -> Self {
@@ -198,18 +196,11 @@ impl std::fmt::Debug for Registration {
 
 #[derive(Debug, Clone)]
 enum Retirement {
-    Overflow,
+    Overflow(Overflow),
     SendTimeout,
     Disconnected,
     /// A close the caller chose, sent to the peer as given.
     Closed(CloseFrame),
-}
-
-fn overflow_frame() -> CloseFrame {
-    CloseFrame {
-        code: CloseCode::Error,
-        reason: Utf8Bytes::from_static("Broadcast queue overflow"),
-    }
 }
 
 impl Retirement {
@@ -217,7 +208,7 @@ impl Retirement {
     /// gets none.
     fn close_frame(&self) -> Option<CloseFrame> {
         let (code, reason) = match self {
-            Self::Overflow => return Some(overflow_frame()),
+            Self::Overflow(_) => return Some(overflow_frame()),
             Self::SendTimeout => (CloseCode::Error, "Broadcast send timed out"),
             Self::Disconnected => return None,
             Self::Closed(frame) => return Some(frame.clone()),
@@ -238,15 +229,18 @@ struct Queue {
 }
 
 type Completion = oneshot::Sender<()>;
+type Rejected = (Retirement, Option<Completion>);
 
 struct QueuedBatch {
     batch: Batch,
     completion: Option<Completion>,
+    charge: usize,
 }
 
 /// Shared by one connection's registry entry and its writer task.
 #[derive(Default)]
 struct Link {
+    limit: usize,
     queue: Mutex<Queue>,
     ready: Notify,
     retired: Notify,
@@ -257,17 +251,27 @@ impl Link {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Queues `batch` unless it would cross either queue limit.
-    fn push(&self, batch: Batch, completion: Option<Completion>) -> Result<(), Option<Completion>> {
+    fn push(&self, batch: Batch, completion: Option<Completion>) -> Result<(), Rejected> {
         let mut queue = self.lock();
-        if queue.retirement.is_some()
-            || queue.batches.len() >= MAX_QUEUED_BATCHES
-            || queue.bytes + batch.bytes > MAX_QUEUED_BYTES
-        {
-            return Err(completion);
+        if let Some(reason) = &queue.retirement {
+            return Err((reason.clone(), completion));
         }
-        queue.bytes += batch.bytes;
-        queue.batches.push_back(QueuedBatch { batch, completion });
+        // Include deque spare slots, the shared frame allocation, and a receipt when present.
+        let receipt = if completion.is_some() { 128 } else { 0 };
+        let overhead = 2 * size_of::<QueuedBatch>() + 2 * size_of::<usize>() + receipt;
+        let charge = batch
+            .bytes
+            .saturating_add(overhead)
+            .saturating_add(batch.frames.len().saturating_mul(size_of::<Frame>()));
+        queue.bytes = match append_bytes(queue.bytes, charge, self.limit) {
+            Ok(bytes) => bytes,
+            Err(overflow) => return Err((Retirement::Overflow(overflow), completion)),
+        };
+        queue.batches.push_back(QueuedBatch {
+            batch,
+            completion,
+            charge,
+        });
         drop(queue);
         self.ready.notify_one();
         Ok(())
@@ -280,7 +284,7 @@ impl Link {
         }
         let queued = queue.batches.pop_front();
         if let Some(queued) = &queued {
-            queue.bytes -= queued.batch.bytes;
+            queue.bytes -= queued.charge;
         }
         Ok(queued)
     }
@@ -296,6 +300,9 @@ impl Link {
         queue.batches.clear();
         queue.bytes = 0;
         drop(queue);
+        if let Retirement::Overflow(overflow) = &reason {
+            overflow.log();
+        }
         self.retired.notify_one();
         reason
     }
@@ -357,8 +364,8 @@ fn deliver(
     let Some(entry) = owned(entries, registration) else {
         return;
     };
-    if entry.link.push(batch, completion).is_err() {
-        retire(entries, registration.id, Retirement::Overflow);
+    if let Err((reason, _)) = entry.link.push(batch, completion) {
+        retire(entries, registration.id, reason);
     } else if greeting {
         entry.broadcast_ready = true;
     }
@@ -368,9 +375,42 @@ fn deliver(
 #[derive(Clone, Default)]
 pub struct BroadcastBroker {
     entries: Arc<Mutex<Entries>>,
+    budget: Arc<QueueBudget>,
+    #[cfg(unix)]
+    pane_refs: Option<crate::workspace_effects::pane_refs::Publisher>,
 }
 
 impl BroadcastBroker {
+    #[cfg(unix)]
+    pub(crate) fn with_pane_refs(
+        mut self,
+        publisher: crate::workspace_effects::pane_refs::Publisher,
+    ) -> Self {
+        self.pane_refs = Some(publisher);
+        self
+    }
+
+    fn workspace_committed(&self) {
+        #[cfg(unix)]
+        if let Some(publisher) = self.pane_refs.as_ref() {
+            publisher.refresh();
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn pane_refs(&self) -> Option<&crate::workspace_effects::pane_refs::Publisher> {
+        self.pane_refs.as_ref()
+    }
+
+    /// Latch the startup queue budget before registering public connections.
+    pub fn configure_queue(&self, config: &ConfigEpoch) {
+        self.budget.configure(config);
+    }
+
+    pub(super) fn queue_limit(&self) -> usize {
+        self.budget.limit()
+    }
+
     /// A sender bound to the given registration.
     pub fn sender(&self, registration: &Registration) -> Arc<dyn WsSender> {
         Arc::new(RegisteredSender {
@@ -436,7 +476,10 @@ impl BroadcastBroker {
     {
         let registration = Registration {
             id,
-            link: Arc::new(Link::default()),
+            link: Arc::new(Link {
+                limit: self.queue_limit(),
+                ..Link::default()
+            }),
         };
         match self.entries().entry(id) {
             hash_map::Entry::Occupied(_) => return Err(AlreadyRegistered),
@@ -522,6 +565,9 @@ impl BroadcastBroker {
     /// `filter`, the original message even when the frames are fragments.
     /// Returns once each selected connection has queued it or been retired.
     pub fn publish(&self, filter: &Value, batch: &Batch) {
+        if filter["type"] == "workspace_event" {
+            self.workspace_committed();
+        }
         self.publish_selected(batch, |entry| entry.takes(filter));
     }
 
@@ -575,17 +621,19 @@ impl BroadcastBroker {
 
     fn publish_selected_by(&self, batch: &Batch, selects: impl Fn(ConnectionId, &Entry) -> bool) {
         let mut entries = self.entries();
-        let overflowed: Vec<ConnectionId> = entries
+        let overflowed: Vec<_> = entries
             .iter()
-            .filter(|(id, entry)| {
-                entry.broadcast_ready
-                    && selects(**id, entry)
-                    && entry.link.push(batch.clone(), None).is_err()
+            .filter(|(id, entry)| entry.broadcast_ready && selects(**id, entry))
+            .filter_map(|(&id, entry)| {
+                entry
+                    .link
+                    .push(batch.clone(), None)
+                    .err()
+                    .map(|(reason, _)| (id, reason))
             })
-            .map(|(id, _)| *id)
             .collect();
-        for id in overflowed {
-            retire(&mut entries, id, Retirement::Overflow);
+        for (id, reason) in overflowed {
+            retire(&mut entries, id, reason);
         }
     }
 
@@ -614,6 +662,7 @@ impl BroadcastBroker {
         scope: WorkspaceEventScope<'_>,
         batch: &Batch,
     ) {
+        self.workspace_committed();
         self.publish_selected(batch, |entry| {
             entry
                 .workspace_subscriptions
@@ -732,9 +781,14 @@ impl BroadcastBroker {
     }
 
     /// Retires the public socket and returns the same overflow close for its private leg.
-    pub(super) fn retire_overflow(&self, registration: &Registration) -> CloseFrame {
-        self.retire_registration(registration, Retirement::Overflow);
-        overflow_frame()
+    pub(super) fn retire_overflow(
+        &self,
+        registration: &Registration,
+        overflow: Overflow,
+    ) -> CloseFrame {
+        self.retire_registration(registration, Retirement::Overflow(overflow))
+            .close_frame()
+            .unwrap_or_else(overflow_frame)
     }
 
     /// Retires `registration` now, with a close frame that skips the queue.
@@ -764,7 +818,7 @@ impl BroadcastBroker {
             return;
         }
         entries.remove(&registration.id);
-        if let Err(completion) = registration
+        if let Err((_, completion)) = registration
             .link
             .push(Batch::close(frame.clone()), completion)
         {
@@ -936,7 +990,9 @@ async fn send_batch<S>(
 where
     S: Sink<Message>,
 {
-    let QueuedBatch { batch, completion } = queued;
+    let QueuedBatch {
+        batch, completion, ..
+    } = queued;
     for frame in batch.frames.iter() {
         let message = frame.message();
         let sent = tokio::select! {

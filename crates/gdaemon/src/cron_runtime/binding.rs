@@ -23,6 +23,7 @@ use gobby_cron::scheduler::{
     is_commit_unknown, is_write_timeout,
 };
 use gobby_cron::system_jobs::{FeedbackOutcome, SystemJobAction, recover_feedback_outcome};
+use gobby_pipelines::runs::RunControl;
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -36,6 +37,8 @@ use crate::periodic::{NativeFuture, NativeOutcome, NativeStep, NativeStop, Regis
 use super::actions::DomainActions;
 use super::production::NativeCronHandlers;
 use super::{CLEANUP_GROUP, CronRuntime, TICK_GROUP};
+
+mod pipelines;
 
 #[cfg(all(test, unix))]
 mod fence_tests;
@@ -73,6 +76,7 @@ pub struct CronBinding {
     emit: Box<dyn Fn(Uuid) -> Event + Send + Sync>,
     output_files: Option<OutputFiles>,
     domain_actions: Option<DomainActions>,
+    native_pipeline_control: Option<Arc<RunControl>>,
     workspace_maintenance_root: Option<PathBuf>,
 }
 
@@ -102,6 +106,7 @@ impl CronBinding {
             emit: Box::new(move |id| Box::pin(emit(id))),
             output_files: None,
             domain_actions: None,
+            native_pipeline_control: None,
             workspace_maintenance_root: None,
         }
     }
@@ -113,6 +118,11 @@ impl CronBinding {
 
     pub fn with_domain_worker(mut self, exchange: watch::Receiver<Option<ExchangeClient>>) -> Self {
         self.domain_actions = Some(DomainActions::new(exchange));
+        self
+    }
+
+    pub(crate) fn with_native_pipeline_control(mut self, control: Arc<RunControl>) -> Self {
+        self.native_pipeline_control = Some(control);
         self
     }
 
@@ -480,6 +490,20 @@ impl CronLease {
         mut stop: watch::Receiver<bool>,
     ) {
         if *stop.borrow() || self.require_authority().is_err() {
+            return;
+        }
+        if claim.job.action_type == ActionType::Pipeline
+            && let Some(control) = &self.binding.native_pipeline_control
+        {
+            if self
+                .authority
+                .clone()
+                .scope(self.dispatch_pipeline(control, run_id, &claim, &settings, stop))
+                .await
+                .is_err()
+            {
+                tracing::warn!(%run_id, "native cron pipeline dispatch failed");
+            }
             return;
         }
         let handler = (claim.job.action_type == ActionType::Handler)

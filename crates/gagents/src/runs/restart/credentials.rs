@@ -17,7 +17,8 @@ const PARKED: &str = "run.status = 'cancelled' AND run.terminal_reason = 'daemon
     AND run.resume_metadata_json -> 'reconciliation_pending' = 'true'::jsonb";
 const RETRY: &str = "Managed access revocation for a parked run will be retried";
 
-pub(super) async fn schema(pool: &Pool) -> Result<String, RunReadError> {
+/// The quoted name of the credential schema that belongs to the pool's schema.
+pub(in crate::runs) async fn schema(pool: &Pool) -> Result<String, RunReadError> {
     let client = pool.get().await.map_err(TransactionError::from)?;
     let row = client
         .query_one("SELECT current_schema()::text", &[])
@@ -27,12 +28,14 @@ pub(super) async fn schema(pool: &Pool) -> Result<String, RunReadError> {
     Ok(quote_identifier(&auth_schema_for(name)).map_err(DomainError::internal)?)
 }
 
+/// Bindings of parked runs whose terminal has exited or lost its host. Processes may outlive
+/// a dead host, so an orphaned terminal does not delay the revocation.
 pub(super) fn parked_source(auth: &str) -> String {
     format!(
         "FROM {auth}.managed_binding_states($1) binding
          JOIN agent_runs run ON run.id = binding.agent_run_id
          JOIN terminals terminal ON terminal.id = run.terminal_id AND terminal.agent_run_id = run.id
-          AND terminal.machine_id = run.machine_id AND terminal.state = 'exited'
+          AND terminal.machine_id = run.machine_id AND terminal.state IN ('exited', 'orphaned')
          WHERE binding.owner_kind = 'agent_run' AND run.machine_id = $1 AND {PARKED}"
     )
 }
@@ -107,7 +110,7 @@ pub(super) async fn revoke_parked(
                 let proof = tx
                     .query_opt(
                         "SELECT id FROM terminals WHERE id = $1 AND machine_id = $2
-                         AND agent_run_id = $3 AND state = 'exited' FOR SHARE",
+                         AND agent_run_id = $3 AND state IN ('exited', 'orphaned') FOR SHARE",
                         &[&terminal, &machine, &binding.run],
                     )
                     .await?;

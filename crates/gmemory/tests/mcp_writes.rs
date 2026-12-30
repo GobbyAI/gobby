@@ -236,22 +236,13 @@ async fn write_tools_match_python() {
         (ABSENT_PROJECT, corpus!("promote_memory_to_global_absent")),
         (ABSENT_PROJECT, corpus!("demote_memory_from_global_missing")),
         (ABSENT_PROJECT, corpus!("move_memory_absent")),
+        (MOVE_PROJECT, corpus!("move_memory_ok")),
         (ABSENT_PROJECT, corpus!("create_memory_blank_rationale")),
     ] {
         let (actual, expected, name) =
             replay(&family, &session_caller(project), fixture, false).await;
         assert_eq!(actual, expected, "{name}");
     }
-    // Declared divergence (operator ruling A): only an unconfined caller moves a row to another
-    // project; `write_scope_refuses_move_outside_project` pins the session caller's refusal.
-    let (actual, expected, name) = replay(
-        &family,
-        &api_key_caller(MOVE_PROJECT),
-        corpus!("move_memory_ok"),
-        false,
-    )
-    .await;
-    assert_eq!(actual, expected, "{name}");
 }
 
 #[tokio::test]
@@ -395,7 +386,7 @@ async fn write_scope_hides_other_project_rows() {
 }
 
 #[tokio::test]
-async fn write_scope_refuses_move_outside_project() {
+async fn session_moves_its_own_memory_to_another_existing_project() {
     let db = database(false).await;
     execute(
         &db,
@@ -407,20 +398,40 @@ async fn write_scope_refuses_move_outside_project() {
     )
     .await;
     let family = started(&db).await;
+    let caller = session_caller(MOVE_PROJECT);
     let before = memory_rows(&db).await;
-    let reply = call(
+    let changes = projection_change_count(&db).await;
+    let absent = call(
         &family,
         "move_memory",
-        &session_caller(MOVE_PROJECT),
-        json!({"memory_id":MOVE_MEMORY,"new_project_id":MOVE_PEER}),
+        &caller,
+        json!({"memory_id":MOVE_MEMORY,"new_project_id":ABSENT_PROJECT}),
     )
     .await;
     assert_eq!(
-        reply,
-        json!({"success":false,
-               "error":format!("Memory {MOVE_MEMORY} cannot be moved outside its project")})
+        absent,
+        json!({"success":false,"error":format!("Project {ABSENT_PROJECT} not found")})
     );
     assert_eq!(memory_rows(&db).await, before);
+    assert_eq!(projection_change_count(&db).await, changes);
+
+    let reply = call(
+        &family,
+        "move_memory",
+        &caller,
+        json!({"memory_id":MOVE_MEMORY,"new_project_id":MOVE_PEER}),
+    )
+    .await;
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(reply["memory"]["project_id"], MOVE_PEER);
+    // No vector store answers here, so the mark the move commits stays visible.
+    let moved = memory_rows(&db).await;
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0]["id"], MOVE_MEMORY);
+    assert_eq!(moved[0]["content"], before[0]["content"]);
+    assert_eq!(moved[0]["project_id"], MOVE_PEER);
+    assert_eq!(moved[0]["vector_needs_reindex"], true);
+    assert_eq!(projection_change_count(&db).await, changes + 1);
 }
 
 #[tokio::test]

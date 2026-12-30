@@ -251,21 +251,59 @@ fn invalid(outcome: Result<Committed, ConfigWriteError>) -> Result<(String, Opti
 }
 
 #[tokio::test]
-async fn dormant_plan_limit_refuses_mixed_patch_atomically() -> Result<()> {
+async fn plan_limit_below_minimum_is_refused_and_large_values_accepted() -> Result<()> {
+    database_case(async |db| {
+        let hub = Hub::at_revision(db, 4).await?;
+        let limit = "gobby-tasks.plan_file_max_bytes";
+        for invalid_value in ["0", "-1"] {
+            let request = patch(&[(limit, invalid_value)], &[])?;
+            let (_, key) = invalid(hub.user(&request, 4).await)?;
+            assert_eq!(key.as_deref(), Some(limit));
+            assert!(hub.rows().await?.is_empty());
+            assert_eq!(hub.revision().await?, 4);
+        }
+        let written = hub.user(&patch(&[(limit, "67108865")], &[])?, 4).await?;
+        assert_eq!(written.revision, 5);
+        let stored = hub.rows().await?;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0, limit);
+        assert_eq!(stored[0].1, "67108865");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn plan_limit_patch_applies_atomically() -> Result<()> {
     database_case(async |db| {
         let hub = Hub::at_revision(db, 4).await?;
         let ordinary = "gobby-tasks.show_result_on_create";
-        let dormant = "gobby-tasks.plan_file_max_bytes";
+        let limit = "gobby-tasks.plan_file_max_bytes";
         hub.seed(ordinary, "false").await?;
-        let rows = hub.rows().await?;
-        let revision = hub.revision().await?;
-        let update = patch(&[(ordinary, "true"), (dormant, "4096")], &[])?;
+        let before = hub.rows().await?;
+        let refused = patch(&[(ordinary, "true"), (limit, "0")], &[])?;
+        let (_, key) = invalid(hub.user(&refused, 4).await)?;
+        assert_eq!(key.as_deref(), Some(limit));
+        assert_eq!(hub.rows().await?, before);
+        assert_eq!(hub.revision().await?, 4);
 
-        let (message, key) = invalid(hub.user(&update, revision).await)?;
-        assert_eq!(message, format!("Unknown configuration key: {dormant}"));
-        assert_eq!(key.as_deref(), Some(dormant));
-        assert_eq!(hub.rows().await?, rows);
-        assert_eq!(hub.revision().await?, revision);
+        let accepted = patch(&[(ordinary, "true"), (limit, "4096")], &[])?;
+        let written = hub.user(&accepted, 4).await?;
+        assert_eq!(written.revision, 5);
+        let mut stored = hub
+            .rows()
+            .await?
+            .into_iter()
+            .map(|row| (row.0, row.1))
+            .collect::<Vec<_>>();
+        stored.sort();
+        assert_eq!(
+            stored,
+            [
+                (limit.to_owned(), "4096".to_owned()),
+                (ordinary.to_owned(), "true".to_owned())
+            ]
+        );
         Ok(())
     })
     .await

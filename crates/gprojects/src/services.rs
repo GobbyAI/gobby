@@ -117,12 +117,13 @@ impl ProjectServices {
             "type": "project_event", "event": event, "project_id": project.to_string(),
             "timestamp": Utc::now().to_rfc3339(), "checkout": checkout,
         });
-        if let Err(error) = self
+        if self
             .context
             .publisher()
             .publish_frames(&message, vec![message.to_string()])
+            .is_err()
         {
-            log::warn!("Could not broadcast project event {event} for {project}: {error:?}");
+            tracing::warn!(event, project_id = %project, "Could not broadcast project event");
         }
     }
 }

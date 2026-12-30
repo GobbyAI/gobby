@@ -4,10 +4,15 @@ use std::time::Duration;
 
 use gobby_core::{
     family::{FamilyContext, LeaseState},
+    postgres_pool::FenceCapture,
     recovery_step::RecoveryProgress,
 };
 
-use crate::{graph::GraphQueue, projection_repair::SLOT};
+use crate::{
+    graph::GraphQueue,
+    projection_repair::{SLOT, retry_graph_scopes},
+    store::{MemoryStore, Result as StoreResult, StoreError},
+};
 
 // Match src/gobby/runner_maintenance_recurring.py::memory_reconcile_loop.
 pub const RECONCILE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -36,12 +41,10 @@ pub async fn run_reconcile(
         return None;
     }
     let interval = interval.unwrap_or(RECONCILE_INTERVAL);
-    let retry = match GraphQueue::reconcile_applied(context).await {
-        Ok(report) => report["qdrant"]["error"]
-            .as_str()
-            .is_some_and(|error| !error.is_empty()),
+    let retry = match reconcile(context).await {
+        Ok(retry) => retry,
         Err(_) => {
-            log::warn!("Memory reconciliation pass failed");
+            tracing::warn!("Memory reconciliation pass failed");
             true
         }
     };
@@ -51,6 +54,32 @@ pub async fn run_reconcile(
     } else {
         interval
     })
+}
+
+async fn reconcile(context: &FamilyContext) -> StoreResult<bool> {
+    let Some(pool) = context.serve_pool() else {
+        return Ok(false);
+    };
+    let capture = match FenceCapture::current_for(&pool) {
+        Some(capture) => capture,
+        None if FenceCapture::current().is_some() => {
+            return Err(StoreError::Projection(
+                "Memory reconciliation has a foreign pool capture",
+            ));
+        }
+        None => pool.capture_fence(),
+    };
+    let store = MemoryStore::new(pool, context.clone());
+    capture
+        .scope(async {
+            let retry_graph = retry_graph_scopes(&store, context).await?;
+            let report = GraphQueue::reconcile_applied(context).await?;
+            let retry_vectors = report["qdrant"]["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty());
+            Ok(retry_graph || retry_vectors)
+        })
+        .await
 }
 
 #[doc(hidden)]

@@ -224,7 +224,7 @@ export function useIntegrations() {
 
   // Real-time updates via WebSocket (debounced)
   useWebSocketEvent(
-    "comms_event",
+    "communications_event",
     useCallback(() => {
       if (debounceRef.current) window.clearTimeout(debounceRef.current);
       debounceRef.current = window.setTimeout(() => {

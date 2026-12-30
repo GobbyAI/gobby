@@ -646,6 +646,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `session_lifecycle.droid_transcript_dir` | `string or null` | `null` | — or null | live | public | Directory of Droid transcripts; unset uses ~/.factory/sessions |
 | `session_lifecycle.expire_check_interval_minutes` | `integer` | `60` | — | live | public | How often to check for stale sessions (minutes) |
 | `session_lifecycle.grok_transcript_dir` | `string or null` | `null` | — or null | live | public | Directory of Grok transcripts; unset uses ~/.grok/sessions |
+| `session_lifecycle.liveness_poll_interval_seconds` | `integer` | `30` | > `0` | live | public | Seconds between native terminal session liveness checks |
 | `session_lifecycle.stale_session_timeout_hours` | `integer` | `24` | — | live | public | Hours after which inactive sessions are marked expired |
 | `session_lifecycle.transcript_archive_dir` | `string or null` | `null` | — or null | live | public | Directory for gzip-compressed transcript backups; unset uses <GOBBY_HOME>/session_transcripts |
 | `session_lifecycle.transcript_processing_batch_size` | `integer` | `10` | — | live | public | Maximum sessions to process per batch |

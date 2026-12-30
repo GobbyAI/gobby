@@ -90,7 +90,10 @@ pub(crate) async fn list_check_keys(
     match check_keys(store, project_id, &request).await {
         Ok(keys) => json!({"success": true, "count": keys.len(), "check_keys": keys}),
         Err(failure) => {
-            log::warn!("Review-learning check-key read failed: {failure}");
+            tracing::warn!(
+                error_class = super::surface::class(&failure),
+                "Review-learning check-key read failed"
+            );
             error("Internal server error")
         }
     }
@@ -319,7 +322,10 @@ pub(crate) async fn recall_by_class(
             })
         }
         Err(failure) => {
-            log::warn!("Review-learning class recall failed: {failure}");
+            tracing::warn!(
+                error_class = super::surface::class(&failure),
+                "Review-learning class recall failed"
+            );
             error("Internal server error")
         }
     }

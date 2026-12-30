@@ -3201,16 +3201,18 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.178"
+version = "0.1.180"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "console",
  "crossterm",
  "dark-light",
  "futures-util",
  "gobby-core",
  "gobby-terminal",
+ "gobby-terminals",
  "libc",
  "ratatui",
  "reqwest",
@@ -3233,7 +3235,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-code"
-version = "1.9.155"
+version = "1.9.157"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3262,6 +3264,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "toml",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",
@@ -3308,6 +3311,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-service",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
 ]
@@ -3368,6 +3372,7 @@ dependencies = [
  "dirs",
  "fernet",
  "flate2",
+ "form_urlencoded",
  "futures-util",
  "gobby-test-support",
  "hmac 0.13.0",
@@ -3400,6 +3405,7 @@ dependencies = [
  "tokio-postgres",
  "tokio-tungstenite 0.29.0",
  "toml",
+ "tracing",
  "unicode_names2",
  "ureq",
  "urlencoding",
@@ -3438,7 +3444,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.207"
+version = "0.4.209"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3447,6 +3453,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "chrono-tz",
  "clap",
  "deadpool-postgres",
  "dirs",
@@ -3488,6 +3495,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "log",
  "md-5",
  "mime_guess",
  "nix 0.29.0",
@@ -3524,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.118"
+version = "0.9.120"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3536,6 +3544,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "shlex",
  "temp-env",
  "tempfile",
  "ureq",
@@ -3597,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.82"
+version = "0.1.84"
 dependencies = [
  "anyhow",
  "clap",
@@ -3639,6 +3648,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower",
+ "tracing",
  "unicode-normalization",
  "uuid",
 ]
@@ -3686,6 +3696,7 @@ dependencies = [
  "postgres",
  "rand 0.8.6",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tracing",
@@ -3749,7 +3760,6 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "hyper-util",
- "log",
  "md-5",
  "percent-encoding",
  "rustix",
@@ -3758,6 +3768,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
  "yaml_serde",
 ]
@@ -3947,7 +3958,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.59"
+version = "0.1.61"
 dependencies = [
  "base64 0.22.1",
  "bincode",
@@ -8077,6 +8088,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

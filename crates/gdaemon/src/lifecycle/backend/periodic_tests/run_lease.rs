@@ -9,12 +9,14 @@ use crate::lifecycle::worker_handshake::MAX_DOMAIN_OP_REQUEST_BYTES;
 use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
 use crate::periodic::registry::AttemptContext;
 use crate::periodic::unhealthy_agents::RECONCILE_OP;
-use crate::periodic::unhealthy_agents::tests::sweep_host;
+use crate::periodic::unhealthy_agents::tests::{run_cleanup, sweep_host};
 use anyhow::{Context, Result, ensure};
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
 use gobby_core::periodic::NativeFuture;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::start_migrated_run_database;
@@ -34,6 +36,18 @@ const COMMS_FILES: &str = "comms-message-attachment-files";
 const DEFINITIONS: &str = "soft-deleted-definition-purge";
 const UNHEALTHY: &str = "unhealthy-agents";
 const IN_DOUBT_OP: &str = "terminal_spawns_in_doubt";
+
+/// A closed delivery. The sweep under a restored lease ends the seeded run and hands it off.
+struct Closed;
+
+impl CompletionDelivery for Closed {
+    fn deliver_completion(
+        &self,
+        _: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async { Err(CompletionRefusal::AdmissionClosed) })
+    }
+}
 
 /// Each step under test, the rows seeded for it, and the count of those it has yet to handle.
 /// Comms is last because its files are counted beside every step.
@@ -148,12 +162,16 @@ struct Fixture<'a> {
 
 impl Fixture<'_> {
     fn begin(&self, step: &str) -> Result<NativeFuture> {
+        self.begin_with_epoch(step, ConfigEpoch::unpublished())
+    }
+
+    fn begin_with_epoch(&self, step: &str, epoch: ConfigEpoch) -> Result<NativeFuture> {
         let bound = self
             .registry
             .native(step)
             .with_context(|| format!("{step} is bound"))?;
         let attempt = AttemptContext {
-            epoch: ConfigEpoch::unpublished(),
+            epoch,
             utc_anchor: SystemTime::now(),
         };
         Ok(bound.run(NativeStop(self.stop.subscribe()), Some(&attempt), None))
@@ -260,6 +278,7 @@ fn with_bound_steps(test: impl FnOnce(&mut Fixture<'_>) -> Result<()>) -> Result
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut extensions = Extensions::new();
         extensions.insert(sweep_host());
+        extensions.insert(run_cleanup(&pool, home.path(), Arc::new(Closed)));
         extensions.insert(WorkerOps::new(current_worker));
         let family = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),
@@ -555,6 +574,144 @@ fn comms_keeps_its_files_when_the_commit_fails() -> Result<()> {
             (0, 0, true, None),
             "the next run removes the message and its file"
         );
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+fn age_attachment(path: &std::path::Path) -> Result<()> {
+    let old = SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 60 * 60);
+    std::fs::File::open(path)?.set_times(std::fs::FileTimes::new().set_modified(old))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_comms_retention(fixture: &mut Fixture<'_>) -> Result<()> {
+    let messages = fixture.run(COMMS)?;
+    assert!(messages.ok, "{messages:?}");
+    let files = fixture.runtime.block_on(fixture.begin(COMMS_FILES)?);
+    assert!(files.ok, "{:?}", files.error);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn comms_sweeps_only_aged_unreferenced_attachments_in_the_managed_root() -> Result<()> {
+    with_bound_steps(|fixture| {
+        let storage = &fixture.storage;
+        let legacy_orphan = storage.join("legacy-orphan.txt");
+        let publication_dir = storage.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&publication_dir)?;
+        let staged_orphan = publication_dir.join(uuid::Uuid::new_v4().to_string());
+        let young_publication_dir = storage.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&young_publication_dir)?;
+        let young_publication = young_publication_dir.join(uuid::Uuid::new_v4().to_string());
+        let young = storage.join("young.txt");
+        let retained = storage.join("retained.txt");
+        let outside = tempfile::tempdir()?;
+        let outside_attachment = outside.path().join(uuid::Uuid::new_v4().to_string());
+        let link = storage.join(uuid::Uuid::new_v4().to_string());
+        std::os::unix::fs::symlink(outside.path(), &link)?;
+        for path in [
+            &legacy_orphan,
+            &staged_orphan,
+            &retained,
+            &young,
+            &young_publication,
+            &outside_attachment,
+        ] {
+            std::fs::write(path, b"attachment fixture")?;
+        }
+        for path in [&legacy_orphan, &staged_orphan, &retained, &publication_dir] {
+            age_attachment(path)?;
+        }
+        age_attachment(&outside_attachment)?;
+        age_attachment(outside.path())?;
+
+        let message_id = uuid::Uuid::new_v4();
+        let retained_path = retained.to_str().context("a UTF-8 attachment path")?;
+        fixture.admin.execute(
+            "INSERT INTO comms_messages (id, channel_id, direction, content)
+             SELECT $1, channel_id, direction, content FROM comms_messages",
+            &[&message_id],
+        )?;
+        fixture.admin.execute(
+            "INSERT INTO comms_attachments
+               (id, machine_id, message_id, filename, content_type, local_path, size_bytes)
+             VALUES (gen_random_uuid(), '27285000-0000-4000-8000-000000000002',
+                     $1, 'retained.txt', 'text/plain', $2, $3)",
+            &[
+                &message_id,
+                &retained_path,
+                &i32::try_from(std::fs::metadata(&retained)?.len())?,
+            ],
+        )?;
+        let attachments = fixture
+            .runtime
+            .block_on(gobby_comms::store::message_attachments(
+                &fixture.pool,
+                uuid::Uuid::parse_str(MACHINE)?,
+                message_id,
+            ))?;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].filename, "retained.txt");
+        assert_eq!(attachments[0].content_type, "text/plain");
+        assert_eq!(attachments[0].local_path.as_deref(), Some(retained_path));
+
+        for _ in 0..2 {
+            run_comms_retention(fixture)?;
+            assert!(!fixture.storage.join("old.txt").exists());
+            assert!(young.is_file());
+            assert!(young_publication.is_file());
+            assert!(retained.is_file());
+            assert!(outside_attachment.is_file());
+            assert!(std::fs::symlink_metadata(&link)?.is_symlink());
+            assert!(
+                !legacy_orphan.exists(),
+                "aged flat orphan survives retention"
+            );
+            assert!(
+                !staged_orphan.exists(),
+                "aged staged orphan survives retention"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn comms_retention_uses_one_age_and_the_configured_batch_limit() -> Result<()> {
+    with_bound_steps(|fixture| {
+        let orphans = [fixture.storage.join("one"), fixture.storage.join("two")];
+        for orphan in &orphans {
+            std::fs::write(orphan, b"old unreferenced attachment")?;
+            age_attachment(orphan)?;
+        }
+        let run = |days: i64| -> Result<()> {
+            let epoch = ConfigEpoch {
+                revision: days,
+                active_values: Arc::new(serde_json::Map::from_iter([
+                    ("communications.retention_days".to_owned(), days.into()),
+                    ("communications.retention_batch_limit".to_owned(), 1.into()),
+                ])),
+            };
+            let result = fixture
+                .runtime
+                .block_on(fixture.begin_with_epoch(COMMS, epoch)?);
+            assert!(result.ok, "{:?}", result.error);
+            Ok(())
+        };
+
+        let row_attachment = fixture.storage.join("old.txt");
+        run(50)?;
+        assert!(row_attachment.is_file());
+        assert!(orphans.iter().all(|orphan| orphan.is_file()));
+        run(30)?;
+        assert!(!row_attachment.exists());
+        assert_eq!(orphans.iter().filter(|orphan| orphan.is_file()).count(), 1);
+        run(30)?;
+        assert!(orphans.iter().all(|orphan| !orphan.exists()));
         Ok(())
     })
 }

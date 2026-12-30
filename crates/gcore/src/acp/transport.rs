@@ -187,7 +187,9 @@ impl Writer {
             Some(stdin) => {
                 let _ = write_rpc_result(stdin, id, result).await;
             }
-            None => log::debug!("ACP client pipe closed while writing JSON-RPC response"),
+            None => {
+                tracing::debug!(target: "gobby.acp", "ACP client pipe closed while writing JSON-RPC response")
+            }
         }
     }
 
@@ -201,7 +203,9 @@ impl Writer {
         let mut stdin = self.stdin.lock().await;
         match stdin.as_mut() {
             Some(stdin) => ignore_closed_pipe(write_line(stdin, &response).await),
-            None => log::debug!("ACP client pipe closed while writing JSON-RPC response"),
+            None => {
+                tracing::debug!(target: "gobby.acp", "ACP client pipe closed while writing JSON-RPC response")
+            }
         }
     }
 }
@@ -215,7 +219,7 @@ async fn write_line(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> 
 
 fn ignore_closed_pipe(result: io::Result<()>) {
     if let Err(error) = result {
-        log::debug!("ACP client pipe closed while writing JSON-RPC response: {error}");
+        tracing::debug!(error_kind = ?error.kind(), "ACP client pipe closed while writing JSON-RPC response");
     }
 }
 

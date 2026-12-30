@@ -18,6 +18,17 @@ pub(crate) struct RegistryEffectContext<'a> {
     pub oauth_operator: bool,
 }
 
+/// The configured time for reading one server's inventory.
+pub(in crate::mcp) fn refresh_budget(epoch: &ConfigEpoch) -> Duration {
+    epoch
+        .active_values
+        .get("mcp_client_proxy.refresh_timeout")
+        .and_then(Value::as_f64)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .filter(|budget| !budget.is_zero())
+        .unwrap_or(Duration::from_secs(300))
+}
+
 impl ExternalBackend {
     pub(crate) async fn apply_registry_effect(
         &self,
@@ -51,14 +62,7 @@ impl ExternalBackend {
                 let Ok(Some(row)) = registry::get_by_id(&self.db, project, id).await else {
                     return ServerHealth::default();
                 };
-                let budget = context
-                    .epoch
-                    .active_values
-                    .get("mcp_client_proxy.refresh_timeout")
-                    .and_then(Value::as_f64)
-                    .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-                    .filter(|budget| !budget.is_zero())
-                    .unwrap_or(Duration::from_secs(300));
+                let budget = refresh_budget(context.epoch);
                 let mut observed = None;
                 let health = warm(async || {
                     self.warm_registry_row(&row, &context, budget, &mut observed)
@@ -95,6 +99,7 @@ impl ExternalBackend {
                 auth_command: Some(command),
                 ..
             })) => {
+                self.note_configuration(row.id, true);
                 return ListToolsOutcome::AuthorizationRequired { command };
             }
             _ => return ListToolsOutcome::Unavailable,
@@ -105,12 +110,20 @@ impl ExternalBackend {
         )
         .await
         {
-            Ok(Ok(resolved)) => resolved,
+            Ok(Ok(resolved)) => {
+                self.note_configuration(row.id, false);
+                resolved
+            }
             Ok(Err(SpecError::NeedsConfiguration { missing, .. })) => {
+                self.note_configuration(row.id, true);
                 return ListToolsOutcome::MissingSecrets {
                     names: missing,
                     global: row.project_id.to_string() == GLOBAL_PROJECT_ID,
                 };
+            }
+            Ok(Err(SpecError::ReservedSecretValue { .. })) => {
+                self.note_configuration(row.id, true);
+                return ListToolsOutcome::Unavailable;
             }
             _ => return ListToolsOutcome::Unavailable,
         };

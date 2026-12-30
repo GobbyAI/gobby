@@ -8,6 +8,7 @@ mod preparation_reads;
 mod registration;
 pub mod resume;
 pub mod run_hook;
+pub mod start_mark;
 pub mod start_refresh;
 mod terminal_backfill;
 mod transcript;
@@ -173,6 +174,7 @@ pub struct HookRows<'a> {
     ghost_wait: Duration,
     mappings: Mutex<HashMap<MappingKey, (Uuid, Instant)>>,
     run: run_hook::RunGuard,
+    start: start_mark::StartMark,
 }
 
 type Row = Result<Option<SessionRow>, DomainError>;
@@ -199,6 +201,7 @@ impl<'a> HookRows<'a> {
             ghost_wait: ghost_locks::DEFAULT_WAIT,
             mappings: Mutex::default(),
             run: run_hook::RunGuard::default(),
+            start: Default::default(),
         }
     }
 

@@ -1,8 +1,9 @@
 //! The hub reads that bind a hook to its project and its session.
 
 use gobby_core::admission::AgentClaims;
+use gobby_core::domain_error::DomainError;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::AdapterExecutionError;
 use gobby_ingress::cwd_marker_checkout::CwdMarker;
@@ -13,22 +14,57 @@ use gobby_sessions::model::SessionRow;
 use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::Value;
 use std::path::Path;
+use std::sync::OnceLock;
 use uuid::Uuid;
 
-use super::{PassBinding, failed};
+use super::failures::{NO_ANSWER, undecided};
+use super::{PassBinding, failed, unavailable};
 
 /// The hub reads resolution runs on. A failed session read warns and answers `None`,
-/// preserving Python's fallback. The checkout read and the cwd read fail closed.
+/// preserving Python's fallback. The checkout read and the cwd read fail closed. In a hook that
+/// decides on a tool every read ends at the hook's cutoff, and [`Self::undecided`] tells that a
+/// session read failed: the fallback could name a project whose rules are not the session's.
 pub(super) struct BindingReads<'a> {
-    pub(super) rows: &'a HookRows<'a>,
-    pub(super) pool: &'a Pool,
+    rows: &'a HookRows<'a>,
+    pool: &'a Pool,
+    undecided: OnceLock<AdapterExecutionError>,
+}
+
+impl<'a> BindingReads<'a> {
+    pub(super) fn new(rows: &'a HookRows<'a>, pool: &'a Pool) -> Self {
+        Self {
+            rows,
+            pool,
+            undecided: OnceLock::new(),
+        }
+    }
+
+    /// The refusal of a hook that must not decide on the project these reads resolved.
+    pub(super) fn undecided(self) -> Result<(), AdapterExecutionError> {
+        self.undecided.into_inner().map_or(Ok(()), Err)
+    }
+
+    async fn owned<E>(
+        &self,
+        read: impl Future<Output = Result<Option<SessionRow>, E>>,
+        path: &'static str,
+    ) -> Option<OwnedRow> {
+        match binding_read(read, path).await {
+            Ok(row) => owned(row),
+            Err(refusal) => {
+                // The first refusal stands for every later one.
+                let _ = self.undecided.set(refusal);
+                None
+            }
+        }
+    }
 }
 
 impl HookProjectReads for BindingReads<'_> {
     fn session<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, Option<OwnedRow>> {
         Box::pin(async move {
             let id = Uuid::parse_str(session_id).ok()?;
-            owned(binding_read(self.rows.get(id).await, "session"))
+            self.owned(self.rows.get(id), "session").await
         })
     }
 
@@ -51,9 +87,8 @@ impl HookProjectReads for BindingReads<'_> {
         Box::pin(async move {
             let row = self
                 .rows
-                .find_active_by_external_id(external_id, source, "terminal")
-                .await;
-            owned(binding_read(row, "active_session"))
+                .find_active_by_external_id(external_id, source, "terminal");
+            self.owned(row, "active_session").await
         })
     }
 
@@ -63,23 +98,21 @@ impl HookProjectReads for BindingReads<'_> {
         source: &'a str,
     ) -> BoxFut<'a, Option<OwnedRow>> {
         Box::pin(async move {
-            let row = self
-                .rows
-                .try_recover_session(HookExternalSession {
-                    external_id,
-                    source,
-                    project_id: None,
-                    session_type: Some("terminal"),
-                })
-                .await;
-            owned(binding_read(row, "recover_session"))
+            let row = self.rows.try_recover_session(HookExternalSession {
+                external_id,
+                source,
+                project_id: None,
+                session_type: Some("terminal"),
+            });
+            self.owned(row, "recover_session").await
         })
     }
 
     fn checkout_rows(&self, machine: Uuid) -> BoxFut<'_, Result<Vec<CheckoutRow>, ProjectError>> {
         Box::pin(async move {
-            checkouts_for_machine(self.pool, machine)
+            FenceCapture::cut(checkouts_for_machine(self.pool, machine))
                 .await
+                .map_err(|error| ProjectError::ReadUnavailable(error.to_string()))?
                 .map_err(|error| ProjectError::ReadUnavailable(error.to_string()))
         })
     }
@@ -95,13 +128,19 @@ impl HookProjectReads for BindingReads<'_> {
     }
 }
 
-fn binding_read<T, E>(result: Result<Option<T>, E>, path: &'static str) -> Option<T> {
-    match result {
-        Ok(row) => row,
-        Err(_) => {
-            tracing::warn!(target: "gobby.hooks", parent: None, "hook binding read failed: {path}");
-            None
-        }
+/// One session read. A failed one warns; a hook that decides on a tool is refused, and any other
+/// hook goes on without the row.
+async fn binding_read<T, E>(
+    read: impl Future<Output = Result<Option<T>, E>>,
+    path: &'static str,
+) -> Result<Option<T>, AdapterExecutionError> {
+    if let Ok(Ok(row)) = FenceCapture::cut(read).await {
+        return Ok(row);
+    }
+    tracing::warn!(target: "gobby.hooks", parent: None, "hook binding read failed: {path}");
+    match FenceCapture::cutoff() {
+        Some(_) => Err(unavailable(NO_ANSWER)),
+        None => Ok(None),
     }
 }
 
@@ -151,7 +190,9 @@ pub(super) async fn trusted_row(
     if scope != EpochScope::Local {
         return None;
     }
-    let row = binding_read(rows.get(session).await, "trusted_row")?;
+    let row = binding_read(rows.get(session), "trusted_row")
+        .await
+        .ok()??;
     (row.machine_id == machine && row.source == source.as_str()).then_some(row)
 }
 
@@ -163,11 +204,14 @@ pub(super) async fn bound_session(
     machine: Uuid,
     external_id: &str,
     source: SessionSource,
-) -> Option<SessionRow> {
-    let id = Uuid::parse_str(id?).ok()?;
-    let row = binding_read(rows.get(id).await, "bound_session")?;
-    (row.machine_id == machine && row.external_id == external_id && row.source == source.as_str())
-        .then_some(row)
+) -> Result<Option<SessionRow>, AdapterExecutionError> {
+    let Some(id) = id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        return Ok(None);
+    };
+    let row = binding_read(rows.get(id), "bound_session").await?;
+    Ok(row.filter(|row| {
+        row.machine_id == machine && row.external_id == external_id && row.source == source.as_str()
+    }))
 }
 
 /// The row of `machine` that a verified run's credential names by itself.
@@ -175,10 +219,12 @@ pub(super) async fn proven_row(
     rows: &HookRows<'_>,
     id: Option<&str>,
     machine: Uuid,
-) -> Option<SessionRow> {
-    let id = Uuid::parse_str(id?).ok()?;
-    let row = binding_read(rows.get(id).await, "proven_row")?;
-    (row.machine_id == machine).then_some(row)
+) -> Result<Option<SessionRow>, AdapterExecutionError> {
+    let Some(id) = id.and_then(|id| Uuid::parse_str(id).ok()) else {
+        return Ok(None);
+    };
+    let row = binding_read(rows.get(id), "proven_row").await?;
+    Ok(row.filter(|row| row.machine_id == machine))
 }
 
 /// The hub's row of the CLI session `external_id`, which a token minted on the hub proves.
@@ -191,7 +237,9 @@ pub(super) async fn proven_session(
 ) -> Option<SessionRow> {
     let agent =
         agent.filter(|agent| Uuid::parse_str(&agent.machine_id).is_ok_and(|id| id == hub))?;
-    bound_session(rows, Some(&agent.session_id), hub, external_id, source).await
+    bound_session(rows, Some(&agent.session_id), hub, external_id, source)
+        .await
+        .ok()?
 }
 
 /// Claude's node pre-tool delivery cannot auto-register a missing session on the hub.
@@ -222,20 +270,16 @@ pub(super) async fn refuse_missing_claude_node_session(
         project_id: Some(project),
         session_type: Some("terminal"),
     };
-    let lookup_error = |_| failed("could not look up hook session");
-    if binding
-        .rows
-        .find_by_external_id(query)
-        .await
-        .map_err(lookup_error)?
-        .is_some()
-        || binding
-            .rows
-            .recover_session(query)
-            .await
-            .map_err(lookup_error)?
-            .is_some()
-    {
+    let known = FenceCapture::cut(async {
+        Ok::<_, DomainError>(
+            binding.rows.find_by_external_id(query).await?.is_some()
+                || binding.rows.recover_session(query).await?.is_some(),
+        )
+    });
+    let Ok(Ok(known)) = known.await else {
+        return Err(undecided("could not look up hook session"));
+    };
+    if known {
         return Ok(());
     }
     Err(failed(format!(

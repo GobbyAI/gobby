@@ -24,6 +24,7 @@ use crate::lifecycle::worker_ops::WorkerOps;
 
 mod admin_lifecycle;
 mod bind_marker;
+mod chat_retirement;
 mod cut;
 mod exchange;
 mod exit_close;

@@ -431,6 +431,7 @@ async fn serve_backend(
     if let Some(response) = table.hook_shutdown_refusal(backend_state, &request) {
         return response;
     }
+    crate::mcp::tool_discovery::mark_gateway_request(table, &backend_state.context, &mut request);
     let mut state = backend_state.clone();
     let health_path = !state.ws_listener
         && !ws::is_upgrade(request.headers())

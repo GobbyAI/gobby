@@ -143,8 +143,8 @@ fn open_capture(
     root: &Identity,
     create: bool,
 ) -> Option<OwnedHandle> {
-    let unusable = |why: &dyn std::fmt::Display| {
-        log::warn!("files_home capture directory is unusable: {why}");
+    let unusable = |reason: &'static str| {
+        tracing::warn!(reason, "files_home capture directory is unusable");
         None
     };
     let disposition = if create { FILE_OPEN_IF } else { FILE_OPEN };
@@ -158,15 +158,13 @@ fn open_capture(
     ) {
         Ok(capture) => capture,
         Err(error) if !create && error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => return unusable(&error),
+        Err(_) => return unusable("open failed"),
     };
     match nt::info(&capture) {
-        Ok(info) if info.is_reparse() => unusable(&"a reparse point"),
-        Ok(info) if !info.identity.same_volume(root) => {
-            unusable(&"on another volume than the root")
-        }
+        Ok(info) if info.is_reparse() => unusable("a reparse point"),
+        Ok(info) if !info.identity.same_volume(root) => unusable("on another volume than the root"),
         Ok(_) => Some(capture),
-        Err(error) => unusable(&error),
+        Err(_) => unusable("stat failed"),
     }
 }
 
@@ -508,7 +506,7 @@ impl FilesHome {
                         cleanup: Box::new(cleanup.into()),
                     });
                 }
-                log::warn!("files_home staging was not removed: {cleanup}");
+                tracing::warn!(error_kind = ?cleanup.kind(), "files_home staging was not removed");
             }
             return Err(error);
         }
@@ -526,7 +524,7 @@ impl FilesHome {
         }) {
             Ok(()) => Durability::Complete,
             Err(error) => {
-                log::warn!("files_home directory flush failed after publication: {error}");
+                tracing::warn!(error_kind = ?error.kind(), "files_home directory flush failed after publication");
                 Durability::Uncertain
             }
         };

@@ -547,8 +547,7 @@ unavailable, internal) and the HTTP, MCP and CLI adapters. This family maps
 its domain errors onto those classes and declares its existing envelopes and
 codes, including the node routing codes `ambiguous_reference`,
 `checkout_unresolved`, `machine_not_found` and `machine_not_owned` and the
-hub-flow codes `machine_cap_reached`, `remote_loopback_endpoint`,
-`spawn_in_doubt` and `not_stopped`, through those adapters. It adds no
+hub-flow codes `machine_cap_reached`, `spawn_in_doubt` and `not_stopped`, through those adapters. It adds no
 family-local error framework.
 
 **S3 compare safety:** compare mode runs Python and native side by side only
@@ -901,7 +900,7 @@ Fake `claude`, `codex`, `droid`, `grok`, `agy` and `srt` executables on a
 temporary `PATH` record argv, environment keys (never values), working
 directory and stdin. The isolated terminal host records spawned commands and
 writes. Remote vectors record the `agent.spawn` and `agent.cancel` frames and
-cover `machine_cap_reached`, `remote_loopback_endpoint`, `spawn_in_doubt`
+cover `machine_cap_reached`, a loopback endpoint's frame, `spawn_in_doubt`
 and `not_stopped`. Each vector also records the run's final `agent_runs` row,
 including the capture written before kill, and the parent's mailbox
 delivery. Remote termination vectors seed the reported pane store
@@ -1613,7 +1612,7 @@ run through the store; 6.1 adds delivery to the parent and the completion
 handoff (Decision 15). gdaemon's effects
 implement `spawn`: a hub-local run goes to `hub_launch.rs`, and a run for
 another machine sends `agent.spawn` with the payload 4.3 builds, mapping
-`machine_cap_reached`, `remote_loopback_endpoint` and `spawn_in_doubt`.
+`machine_cap_reached` and `spawn_in_doubt`.
 
 **Granularity:** The store trait, its two implementations and the spawn
 effect are one launch path; neither mode can launch without the shared
@@ -1702,7 +1701,7 @@ cleanup through 2.2's delete service.
   results and partial failures.
   test: `crates/gagents/tests/spawn_execute.rs::spawn_batch_matches_python`.
 - 4.3.3 - The spawn service reproduces 0.3's isolation, run rows, remote
-  frames and the `spawn_in_doubt` and `remote_loopback_endpoint` outcomes.
+  frames and the `spawn_in_doubt` outcome.
   test: `crates/gagents/tests/spawn_execute.rs::spawn_service_matches_corpus`.
 
 Planned verification: `CARGO_BUILD_JOBS=3 cargo nextest run -p gobby-agents --test spawn_execute`.

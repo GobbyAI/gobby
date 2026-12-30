@@ -21,6 +21,9 @@ use crate::model::ChannelConfig;
 use crate::platform_http::{Failure, PlatformHttp, PlatformHttpError};
 use crate::webhook_ingress::VerifiedTeamsDelivery;
 
+mod routes;
+pub use routes::TeamsRouteStore;
+
 const PLATFORM: &str = "Teams";
 const TOKEN_ORIGIN: &str = "https://login.microsoftonline.com";
 const TOKEN_PATH: &str = "botframework.com/oauth2/v2.0/token";
@@ -29,9 +32,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TOKEN_LIFETIME: u64 = 3_600;
 const REFRESH_EARLY: u64 = 300;
 
-/// Python's communications/adapters/teams.py:278–287 retains every reference.
-/// Bound native state instead. An evicted conversation cannot send until its next
-/// verified Activity refreshes the reference.
+/// Bound the in-process route map used by standalone adapters without a hub.
 const MAX_CONVERSATION_ROUTES: usize = 1_024;
 
 struct Loopback {
@@ -52,6 +53,7 @@ struct Connection {
     app_password: String,
     oauth: PlatformHttp,
     token: AsyncMutex<Token>,
+    durable_routes: Option<TeamsRouteStore>,
     routes: Mutex<VecDeque<(String, Url)>>,
 }
 
@@ -96,6 +98,16 @@ impl TeamsAdapter {
         })
     }
 
+    /// Connects the native generation with its authoritative, credential-bound route store.
+    pub async fn connect_with_routes(
+        &self,
+        channel: &ChannelConfig,
+        secrets: &dyn SecretLookup,
+        routes: TeamsRouteStore,
+    ) -> Result<(), AdapterError> {
+        self.authenticate(channel, secrets, Some(routes)).await
+    }
+
     fn state(&self) -> MutexGuard<'_, ConnectionState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -118,6 +130,7 @@ impl TeamsAdapter {
         &self,
         channel: &ChannelConfig,
         secrets: &dyn SecretLookup,
+        durable_routes: Option<TeamsRouteStore>,
     ) -> Result<(), AdapterError> {
         let generation = self.invalidate();
         let app_id = teams_app_id(channel, secrets)
@@ -147,6 +160,7 @@ impl TeamsAdapter {
             app_password,
             oauth,
             token: AsyncMutex::new(token),
+            durable_routes,
             routes: Mutex::default(),
         }));
         Ok(())
@@ -158,7 +172,15 @@ impl TeamsAdapter {
     ) -> Result<Option<String>, AdapterError> {
         let connection = self.connection()?;
         let segment = conversation_segment(&message.platform_destination)?;
-        let root = connection.route(&message.platform_destination)?;
+        let root = connection.route(&message.platform_destination).await?;
+        if let Some(origin) = message.metadata.get(TEAMS_REPLY_SERVICE_URL) {
+            let origin = origin.as_str().ok_or_else(|| {
+                AdapterError::Config("Teams reply has no originating route".into())
+            })?;
+            if service_root(origin)? != root {
+                return Err(AdapterError::Config("Teams reply route changed".into()));
+            }
+        }
         let activity = outgoing_activity(message)?;
         let local_root = self
             .loopback
@@ -191,7 +213,7 @@ impl TeamsAdapter {
         response_id(&answer.json(PLATFORM)?)
     }
 
-    fn verified_messages(
+    async fn verified_messages(
         &self,
         delivery: VerifiedTeamsDelivery<'_>,
     ) -> Result<Vec<InboundMessage>, AdapterError> {
@@ -209,33 +231,46 @@ impl TeamsAdapter {
             return Ok(Vec::new());
         };
         if usable_conversation_id(&message.platform_destination) {
-            connection.update_route(&message.platform_destination, root);
+            connection
+                .update_route(&message.platform_destination, root)
+                .await?;
         }
         Ok(vec![message])
     }
 }
 
 impl Connection {
-    fn route(&self, destination: &str) -> Result<Url, AdapterError> {
+    async fn route(&self, destination: &str) -> Result<Url, AdapterError> {
+        let missing = || AdapterError::Config("Teams conversation has no verified route".into());
+        if let Some(store) = &self.durable_routes {
+            let root = store.lookup(&self.app_id, destination).await?;
+            return service_root(root.as_deref().ok_or_else(missing)?);
+        }
         self.routes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .find(|(id, _)| id == destination)
             .map(|(_, root)| root.clone())
-            .ok_or_else(|| AdapterError::Config("Teams conversation has no verified route".into()))
+            .ok_or_else(missing)
     }
 
-    fn update_route(&self, destination: &str, root: Option<Url>) {
+    async fn update_route(&self, destination: &str, root: Option<Url>) -> Result<(), AdapterError> {
+        if let Some(store) = &self.durable_routes {
+            return store
+                .observe(&self.app_id, destination, root.as_ref().map(Url::as_str))
+                .await;
+        }
         let mut routes = self.routes.lock().unwrap_or_else(PoisonError::into_inner);
         routes.retain(|(id, _)| id != destination);
         let Some(root) = root else {
-            return;
+            return Ok(());
         };
         if routes.len() == MAX_CONVERSATION_ROUTES {
             routes.pop_front();
         }
         routes.push_back((destination.to_owned(), root));
+        Ok(())
     }
 
     async fn authorization(&self) -> Result<String, AdapterError> {
@@ -319,6 +354,9 @@ fn valid_bearer(token: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
 }
+
+/// Internal outbound metadata binding a chat reply to its verified inbound route.
+pub const TEAMS_REPLY_SERVICE_URL: &str = "teams_reply_service_url";
 
 fn service_root(raw: &str) -> Result<Url, AdapterError> {
     let refuse = || AdapterError::Config("invalid Teams service URL".into());
@@ -474,7 +512,7 @@ impl ChannelAdapter for TeamsAdapter {
         channel: &'a ChannelConfig,
         secrets: &'a dyn SecretLookup,
     ) -> AdapterCall<'a, ()> {
-        Box::pin(self.authenticate(channel, secrets))
+        Box::pin(self.authenticate(channel, secrets, None))
     }
 
     fn disconnect(&self) -> AdapterCall<'_, ()> {
@@ -502,7 +540,7 @@ impl ChannelAdapter for TeamsAdapter {
         &'a self,
         delivery: VerifiedTeamsDelivery<'a>,
     ) -> AdapterCall<'a, Vec<InboundMessage>> {
-        Box::pin(async move { self.verified_messages(delivery) })
+        Box::pin(self.verified_messages(delivery))
     }
 
     fn acknowledge<'a>(&'a self, _stored: &'a [InboundMessage]) -> AdapterCall<'a, ()> {

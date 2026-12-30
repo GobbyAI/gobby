@@ -45,6 +45,25 @@ pub enum AdapterError {
 /// An adapter call.
 pub type AdapterCall<'a, T> = BoxFut<'a, Result<T, AdapterError>>;
 
+/// One fully rendered provider request. Only platform adapters construct these.
+pub struct TranscriptPart(pub(crate) Value);
+
+/// The exact ordered requests and effective options for one transcript delivery.
+pub struct TranscriptRender {
+    pub parts: Vec<TranscriptPart>,
+    pub digest: [u8; 32],
+    /// Null records an explicit absence of preview options.
+    pub link_preview_options: Value,
+}
+
+/// Fixed reasons for ending a transcript part attempt.
+#[derive(Debug)]
+pub enum TranscriptSendError {
+    Unavailable,
+    RateLimited(Duration),
+    Failed,
+}
+
 /// Publishes the wait from an adapter's rate-limited request.
 pub type RateLimitSink = Arc<dyn Fn(Duration) + Send + Sync>;
 
@@ -217,6 +236,23 @@ pub trait ChannelAdapter: Send + Sync {
 
     /// Sends a message; the platform's message id when it returns one.
     fn outbound<'a>(&'a self, message: &'a OutboundMessage) -> AdapterCall<'a, Option<String>>;
+
+    /// Renders a delivery without dispatching it. A saved null overrides live defaults.
+    fn render_transcript(
+        &self,
+        _message: &OutboundMessage,
+        _saved_previews: Option<&Value>,
+    ) -> Result<TranscriptRender, TranscriptSendError> {
+        Err(TranscriptSendError::Unavailable)
+    }
+
+    /// Makes exactly one request for an already rendered part.
+    fn send_transcript_part<'a>(
+        &'a self,
+        _part: &'a TranscriptPart,
+    ) -> BoxFut<'a, Result<String, TranscriptSendError>> {
+        Box::pin(async { Err(TranscriptSendError::Unavailable) })
+    }
 
     /// Shows once that the bot is typing in `conversation`, or in its `thread` (Python's
     /// `send_typing`).

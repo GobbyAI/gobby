@@ -26,6 +26,7 @@ use super::{
 };
 use crate::{
     config::{CrossrefSettings, GraphRead, SearchSettings},
+    mcp::surface::class,
     search::{embed, remove_memory_node},
     store::{MemoryStore, Result, StoreError},
 };
@@ -133,7 +134,15 @@ pub(crate) enum VectorRepairError {
 
 /// Repair a live vector using the same admitted writes and snapshot checks as mutations.
 pub(crate) async fn reconcile_vector(store: &MemoryStore, record: &Value) -> Result<bool> {
-    match repair_vector(store, record).await {
+    reconcile_vector_for(store, record, None).await
+}
+
+pub(crate) async fn reconcile_vector_for(
+    store: &MemoryStore,
+    record: &Value,
+    generation: Option<&ServingGeneration>,
+) -> Result<bool> {
+    match repair_vector_for(store, record, generation).await {
         Ok(converged) => Ok(converged),
         Err(VectorRepairError::Load(error) | VectorRepairError::Store(error)) => Err(error),
         Err(VectorRepairError::Upsert | VectorRepairError::Backfill) => Ok(false),
@@ -145,10 +154,24 @@ pub(crate) async fn repair_vector(
     store: &MemoryStore,
     record: &Value,
 ) -> std::result::Result<bool, VectorRepairError> {
+    repair_vector_for(store, record, None).await
+}
+
+async fn repair_vector_for(
+    store: &MemoryStore,
+    record: &Value,
+    expected: Option<&ServingGeneration>,
+) -> std::result::Result<bool, VectorRepairError> {
     let Some(snapshot) = Snapshot::of(record) else {
         return Ok(false);
     };
     let projector = Projector::new(store);
+    if let Some(expected) = expected
+        && !matches!(&projector.serving, Serving::Current(current)
+            if std::ptr::eq(current.as_ref(), expected))
+    {
+        return Err(VectorRepairError::Backfill);
+    }
     let load = async {
         let mut session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
         let current = projector
@@ -313,7 +336,7 @@ pub(crate) async fn purge_deleted_batch(
         // A concurrent writer can recreate a committed ID while projection I/O runs.
         // The repaired row, if present, must remain eligible for projection repair.
         if mark_recreated(&projector.pool, &[id]).await.is_err() {
-            log::warn!("Dream purge projection repair failed");
+            tracing::warn!("Dream purge projection repair failed");
         }
     }
 }
@@ -330,15 +353,18 @@ async fn within<T: Send + 'static>(
     match tokio::time::timeout(budget, tokio::spawn(capture.scope(work))).await {
         Ok(Ok(Ok(done))) => Some(done),
         Ok(Ok(Err(error))) => {
-            log::warn!("Memory projection failed for {id}: {error}");
+            tracing::warn!(
+                error_class = class(&error),
+                "Memory projection failed for {id}"
+            );
             None
         }
         Ok(Err(_)) => {
-            log::warn!("Memory projection worker failed for {id}");
+            tracing::warn!("Memory projection worker failed for {id}");
             None
         }
         Err(_) => {
-            log::warn!("Memory projection deadline expired for {id}");
+            tracing::warn!("Memory projection deadline expired for {id}");
             None
         }
     }
@@ -424,7 +450,7 @@ impl Projector {
         if let Some(graph) = self.graph.take() {
             match tokio::time::timeout(SQL_BUDGET, graph.resolve(store.family_context())).await {
                 Ok(Ok(graph)) => self.graph = Some(graph),
-                _ => log::warn!("Memory graph cleanup credential unavailable"),
+                _ => tracing::warn!("Memory graph cleanup credential unavailable"),
             }
         }
     }
@@ -482,7 +508,10 @@ impl Projector {
         let targets = match self.targets().await {
             Ok(targets) => targets,
             Err(error) => {
-                log::warn!("Memory vector targets unavailable: {error}");
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Memory vector targets unavailable"
+                );
                 return (VectorWrite::Stopped, None);
             }
         };
@@ -500,7 +529,7 @@ impl Projector {
                 return (written, None);
             }
             let Some(embedding) = embed_document(serving, snapshot.text(), deadline).await else {
-                log::warn!("Embedding failed for memory {id}");
+                tracing::warn!("Embedding failed for memory {id}");
                 return (VectorWrite::Stopped, None);
             };
             let vector = embedding.clone();
@@ -519,11 +548,8 @@ impl Projector {
         ProjectWriteFence::new(Arc::clone(&self.pool))
             .writer(snapshot.project_id, write)
             .await
-            .unwrap_or_else(|error| {
-                log::warn!(
-                    "Memory vector write not admitted for {}: {error}",
-                    snapshot.id
-                );
+            .unwrap_or_else(|_| {
+                tracing::warn!(memory_id = %snapshot.id, "Memory vector write not admitted");
                 (VectorWrite::Stopped, None)
             })
     }
@@ -622,14 +648,19 @@ impl Projector {
     async fn remove(&self, id: Uuid, scope: Scope, deadline: Instant) {
         if let Some(qdrant) = self.qdrant.clone() {
             match self.targets().await {
-                Ok(targets) => {
+                Ok(mut targets) => {
+                    // A legacy collection may still have a point from before the switch.
+                    // Deleting from a missing collection is already a successful no-op.
+                    if !targets.iter().any(|target| target == PRIMARY_COLLECTION) {
+                        targets.push(PRIMARY_COLLECTION.to_owned());
+                    }
                     let ids = [id.to_string()];
                     self.write_each(None, targets, deadline, move |collection| {
                         qdrant::delete_points(&qdrant, collection, &ids)
                     })
                     .await;
                 }
-                Err(_) => log::warn!("Memory vector targets unavailable"),
+                Err(_) => tracing::warn!("Memory vector targets unavailable"),
             }
         }
         self.remove_from_graph(id, scope, deadline).await;
@@ -653,24 +684,21 @@ impl Projector {
         })
         .await;
         if !matches!(removed, Ok(true)) {
-            log::warn!("Failed to delete memory node from the graph");
+            tracing::warn!("Failed to delete memory node from the graph");
         }
     }
 
     /// Every collection that holds or is being built to hold this projection.
     async fn targets(&self) -> Result<Vec<String>> {
-        let mut targets = EmbeddingGenerationState::new(Arc::clone(&self.pool))
-            .projection_targets(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)
-            .await?;
-        if let Serving::Current(serving) = &self.serving {
-            let served = serving
+        let primary = match &self.serving {
+            Serving::Current(serving) => serving
                 .binding
-                .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?;
-            if !targets.iter().any(|target| target == served) {
-                targets.push(served.to_owned());
-            }
-        }
-        Ok(targets)
+                .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?,
+            Serving::Absent | Serving::Lost => PRIMARY_COLLECTION,
+        };
+        Ok(EmbeddingGenerationState::new(Arc::clone(&self.pool))
+            .projection_targets(ProjectionSourceKind::Memory, primary)
+            .await?)
     }
 
     /// Run `write` on each collection, checking the lease and the deadline before each one.
@@ -703,7 +731,7 @@ impl Projector {
                         return Ok(VectorWrite::Stopped);
                     }
                     if write(&collection).is_err() {
-                        log::warn!("Memory vector write failed");
+                        tracing::warn!("Memory vector write failed");
                         return Ok(VectorWrite::StoreFailed);
                     }
                     Ok(VectorWrite::Written)
@@ -711,7 +739,7 @@ impl Projector {
             )
             .await
             .unwrap_or_else(|_| {
-                log::warn!("Memory vector write stopped before submission");
+                tracing::warn!("Memory vector write stopped before submission");
                 VectorWrite::Stopped
             });
             if result != VectorWrite::Written {

@@ -34,6 +34,9 @@ pub(super) async fn run(
         Ok(request) => request,
         Err(output) => return output,
     };
+    if !client.has_credential() {
+        return failure(LOGIN_HINT);
+    }
     let Ok(root) = std::fs::canonicalize(&request.checkout) else {
         return failure("checkout root could not be resolved");
     };

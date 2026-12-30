@@ -570,14 +570,15 @@ def queue_landed_paths(
     main: Path,
     project_id: str,
     paths: set[str],
-) -> None:
-    """Queue the landed paths the refresh did not index; the trigger retries them."""
+) -> bool:
+    """Submit landed paths to the index trigger and report whether it was available."""
     trigger = code_index.index_trigger if code_index is not None else None
     if trigger is None:
-        return
+        return False
     root = str(main)
     for path in sorted(paths):
         trigger.notify_file_changed(str(main / path), project_id, root)
+    return True
 
 
 async def land_candidate(

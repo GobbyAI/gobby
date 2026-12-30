@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::common::rest_fixture::{
     AGENT_SESSION, Ctx, Fixture, Hub, OPERATOR_TOOLS, SIGNING_KEY, agent_bearer, allow,
+    seed_agent_sessions,
 };
 use crate::http_replay::mcp_session::{session_call_as, session_door, stub_answer};
 use crate::http_replay::{Door, Presents};
@@ -201,8 +202,10 @@ fn session_bearing_api_key_is_refused_operator_only() {
 fn agent_bearer_is_never_operator() {
     let hub = Hub::start();
     hub.runtime.block_on(async {
+        seed_agent_sessions(&hub.pool, &[AGENT_SESSION])
+            .await
+            .unwrap();
         let fixture = Fixture::operating(&hub).await;
-        fixture.context(Ctx::Session(Some(AGENT_SESSION)));
         let stats = json!({"project": CALLER_PROJECT});
         fixture.decide(allow(
             OPS_SERVER,
@@ -224,6 +227,7 @@ fn agent_bearer_is_never_operator() {
         }
         let reply = send(&fixture, agent).await;
         assert_operator_only("get_task_stats", &reply);
+        assert!(fixture.log.contexts().is_empty());
         assert_eq!(fixture.log.phases(), ["before", "after"]);
         assert!(fixture.log.relays().is_empty());
 

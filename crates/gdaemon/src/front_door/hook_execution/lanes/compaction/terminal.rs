@@ -1,5 +1,4 @@
-//! The terminal half of a compaction: the turn composer records the submit, the worker handoff
-//! settles the boundary, and the Python worker continues a Grok handoff.
+//! The terminal half of a compaction: submit recording, boundary settlement, and continuation.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,6 +69,9 @@ impl CompactionTerminal for BoundTerminal<'_> {
         session: &'a CompactionSession,
     ) -> CompactionEffect<'a> {
         Box::pin(async move {
+            if self.owners.handoff.continue_native(self.binding).await {
+                return Ok(());
+            }
             let continuation = CompactContinuation {
                 pool: &self.owners.pool,
                 worker: &self.owners.worker,

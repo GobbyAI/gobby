@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_ingress::handlers::skill_interceptor::{ROUTER, load_catalog};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -77,6 +77,14 @@ impl Lanes {
         delivery: ToolDelivery<'_>,
         event: &mut HookEvent,
     ) -> Result<HookResponse, HandlerError> {
+        // A tool decision's waits all end at its cutoff, so its refusal still reaches the client.
+        let delivery = match FenceCapture::cutoff() {
+            Some(cutoff) => ToolDelivery {
+                deadline: delivery.deadline.min(cutoff.into_std()),
+                ..delivery
+            },
+            None => delivery,
+        };
         let handles = self.handles();
         let pool = &handles.pool;
         let machine = delivery.machine(handles.hub);

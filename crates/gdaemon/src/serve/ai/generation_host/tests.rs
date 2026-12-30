@@ -549,7 +549,8 @@ async fn memory_finds_the_handles_serve_registers() {
         },
         &activation,
     )
-    .await;
+    .await
+    .expect("memory runtime installation");
     let context = FamilyContext::new(parts);
 
     let service = context

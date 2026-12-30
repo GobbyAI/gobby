@@ -10,9 +10,14 @@ fn serve_logs_unavailable_singleton() -> anyhow::Result<()> {
     use gobby_daemon::lifecycle::pid_file::{Role, claim_pid_file};
 
     let home = tempfile::tempdir()?;
+    gobby_core::durable_file::durable_replace(
+        &home.path().join("bootstrap.yaml"),
+        b"mode: standalone\ndatabase_url: postgresql://gobby_test@127.0.0.1:1/gobby_test\n",
+        0o600,
+    )?;
     std::fs::write(
-        home.path().join("bootstrap.yaml"),
-        "mode: standalone\ndatabase_url: postgresql://gobby_test@127.0.0.1:1/gobby_test\n",
+        home.path().join("machine_id"),
+        "21000000-0000-4000-8000-000000000002",
     )?;
     let pid_file = home.path().join("gobby.pid");
     let _claim = claim_pid_file(&pid_file, Role::Maintenance)?

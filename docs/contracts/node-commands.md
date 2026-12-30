@@ -75,6 +75,7 @@ A node produces these.
 | `not_found` | `"none"` |
 | `cancelled` | `"none"` |
 | `command_failed` | `"none"` or `"partial"` |
+| `model_unavailable` | `"none"` |
 | `prompt_changed` | `"none"` |
 | `no_project_root` | `"none"` |
 | `outside` | `"none"` |
@@ -110,16 +111,14 @@ Routing also reuses `node_offline`.
 
 These stay with the flows that produce them. They are not node-command
 frames. `machine_cap_reached` is section 2.5's per-machine
-`max_active_agents` ceiling. `remote_loopback_endpoint` refuses, with
-`stage` `"none"` and before any row, a remote spawn whose resolved generation
-endpoint is loopback: a loopback `api_base` names a different server on each
-machine. A non-loopback endpoint reaches the node unchanged.
+`max_active_agents` ceiling. A generation endpoint is no reason for a refusal
+here: its `api_base` reaches the node unchanged, and a loopback one means the
+machine the agent runs on.
 
 | Code |
 | --- |
 | `not_stopped` |
 | `spawn_in_doubt` |
-| `remote_loopback_endpoint` |
 | `machine_cap_reached` |
 
 ### Hub route codes
@@ -162,6 +161,7 @@ Payload, in order:
 | `workflow_name` | string or null |
 | `provider` | string |
 | `model` | string or null |
+| `model_lookup` | `{protocol, api_base, api_key}`; left out unless the node has to name the model |
 | `prompt` | string |
 | `provider_args` | array of strings |
 | `reasoning_effort` | string or null |
@@ -215,7 +215,27 @@ variables from the typed fields: `GOBBY_SESSION_ID`, `GOBBY_AGENT_RUN_ID`,
 to its own front door and `GOBBY_PROMPT_FILE` to a node-local file holding
 `prompt`.
 
-Result: `{"accepted":true}`.
+The hub sends `model_lookup` when `model` is `"auto"` and the endpoint's
+address is a loopback one, which means the node's own machine. `protocol` is
+`"vllm"`, `"lmstudio"`, or `"ollama"`. `api_base` is a string. `api_key` is a
+string or null. The node refuses an `api_base` that is not a loopback `http` or
+`https` address as `invalid_payload` and asks nothing. It also asks nothing for
+a spawn whose `extra_env` it refuses. Otherwise it asks that
+server for its loaded model before it accepts the run, directly, without a
+proxy, and follows no redirect. It loads and unloads nothing. The lookup holds
+up no other command, and a cancel that arrives during it answers the spawn with
+`cancelled`. The found name replaces `model`. For Codex the node also adds the
+override `model=<quoted name>`, which the hub leaves out.
+
+Without a usable model the node answers `model_unavailable` with `stage`
+`"none"` and records no run. The message is a fixed text that names no address,
+key or server answer. The field is additive inside version 5. A node that
+predates it refuses such a spawn as `invalid_payload` (unknown fields). In both
+cases the hub fails the run with a reason and never uses the model of its own
+server.
+
+Result: `{"accepted":true}`, or `{"accepted":true,"model":"<name>"}` after a
+lookup.
 
 ### `agent.cancel`
 
@@ -770,8 +790,8 @@ Each `SpawnRequest` field (`src/gobby/agents/spawn_models.py`) that the
 - `placement_releaser`: a hub-side callable that frees the terminal placement;
   the node never receives it.
 - `claimed_session_id`, `machine_id`, `is_local`: run-row attributes the hub
-  records. A loopback endpoint is refused with `remote_loopback_endpoint`,
-  and node bodies name no machine.
+  records. `is_local` also marks a run on a loopback endpoint of its node.
+  Node bodies name no machine.
 - `requested_reasoning_effort`, `reasoning_required`, `reasoning_status`,
   `reasoning_message`: the hub resolves reasoning and records it; the node
   gets the effective effort as `reasoning_effort`.

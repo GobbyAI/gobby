@@ -13,7 +13,8 @@ pub(crate) mod writer;
 #[doc(hidden)]
 pub use maintenance::{GraphQueue, MaintenanceCoordination};
 pub(crate) use maintenance::{
-    Maintenance, MaintenanceBinding, dream_vectors, invalidate_claims, invalidate_router,
+    Maintenance, MaintenanceBinding, dream_vectors, maintenance_claims, maintenance_router,
+    status_claims,
 };
 
 use std::{

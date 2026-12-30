@@ -706,6 +706,135 @@ async fn rust_mode_runs_the_order_after_the_phases() {
     );
 }
 
+#[tokio::test]
+async fn worker_published_config_is_adopted_before_first_service() -> Result<()> {
+    use gobby_core::family::{
+        ConfigEpoch, ContextParts, DegradedServices, Extensions, config_channel,
+    };
+    use gobby_core::grant::deployment_token;
+    use gobby_core::postgres::connect_readwrite_without_grant;
+    use gobby_core::schema::{SchemaRunner, schema_identity};
+    use gobby_test_support::database::start_migrated_run_database;
+
+    use crate::family_start::{ActiveConfigSource, ConfigEpochSource};
+
+    let database = tokio::task::spawn_blocking(|| -> Result<_> {
+        let url = database_url_for_tests()?;
+        let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+        let identity = schema_identity();
+        Ok(start_migrated_run_database(
+            &guard,
+            identity.runner_protocol_version,
+            &identity.root_hash,
+            |url| {
+                let mut connection = connect_readwrite_without_grant(url)?;
+                SchemaRunner::new(&mut connection, "public")?.apply()?;
+                Ok(())
+            },
+        )?)
+    })
+    .await??;
+    let pool = Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-worker-config-order-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?);
+    let home = tempfile::tempdir()?;
+    let token = deployment_token(home.path());
+    let source: Arc<dyn ConfigEpochSource> = Arc::new(ActiveConfigSource {
+        pool: Arc::clone(&pool),
+        token: token.clone(),
+    });
+    let mut extensions = Extensions::new();
+    extensions.insert(Arc::clone(&source));
+    let unpublished = ConfigEpoch::unpublished();
+    let (config_publisher, config) = config_channel(unpublished.clone());
+    let ctx = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&pool)),
+        config,
+        home: home.path().to_owned(),
+        degraded: DegradedServices::default(),
+        config_publisher,
+        startup: None,
+        extensions,
+    });
+    let first_service = format!("services.start.{}", SERVICE_START_ORDER[0].name());
+    let fixture = json!({"park_create": true, (first_service): {"park": true}});
+    let config = fixture_config(home.path(), &fixture);
+    let progress = RecoveryProgress::new();
+    let driver = Arc::new(driver(&ctx, &progress, Vec::new(), Vec::new()));
+    // Start only the Worker supervisor so the front door's periodic poller cannot advance the epoch.
+    let mut supervisor = supervisor(home.path(), config, RunnerMode::Rust, driver)
+        .with_native_families::<FrontDoorState>(&ctx, &[]);
+
+    let observe = async {
+        ensure!(
+            wait_until(SPAWN_WAIT, || home.path().join("create-parked").exists()).await,
+            "Worker parked inside its final initialization phase"
+        );
+        let document = json!({
+            "desired_values": {},
+            "active_values": {"test_mode": true},
+            "desired_overrides": {},
+            "pending_restart_keys": [],
+            "failed_live_keys": {},
+            "desired_bindings": {},
+            "active_bindings": {},
+        });
+        let stored = timeout(SPAWN_WAIT, async {
+            pool.get()
+                .await?
+                .execute(
+                    "INSERT INTO config_active_state (deployment_token, revision, state)
+                     VALUES ($1, 1, $2::text::jsonb)",
+                    &[&token, &document.to_string()],
+                )
+                .await?;
+            source.read().await
+        })
+        .await
+        .context("publish and read the isolated active row while create is parked")??;
+        ensure!(
+            stored.revision == 1 && stored.active_values.get("test_mode") == Some(&json!(true)),
+            "fixture published the active row"
+        );
+        ensure!(
+            ctx.config_epoch() == unpublished,
+            "Rust is still unpublished during create"
+        );
+        std::fs::write(home.path().join("create-release"), "")?;
+        ensure!(
+            wait_until(SPAWN_WAIT, || home.path().join("op-parked").exists()).await,
+            "Worker reached its first service start"
+        );
+        let during = ctx.config_epoch();
+        ensure!(
+            during == stored,
+            "Rust must adopt the active row before starting services (expected revision {}, got {})",
+            stored.revision,
+            during.revision
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    supervise(&mut supervisor, async {
+        let observed = observe.await;
+        let release_create = std::fs::write(home.path().join("create-release"), "");
+        let release_service = std::fs::write(home.path().join("op-release"), "");
+        observed?;
+        release_create?;
+        release_service?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+}
+
 /// The every-start steps run again on a respawn.
 #[tokio::test]
 async fn every_start_steps_run_again_on_respawn() {
@@ -1357,27 +1486,27 @@ async fn a_fatal_pre_spawn_error_that_a_relaunch_could_clear_spawns_nothing_and_
 /// and spawns no child.
 #[tokio::test]
 async fn a_fatal_pre_spawn_error_a_relaunch_cannot_clear_refuses_the_backend() {
-    pre_spawn_refusal_shows(|_| Err(fatal(false)), FAMILY).await;
+    let reason = pre_spawn_refusal_reason(|_| Err(fatal(false))).await;
+    assert_eq!(reason.as_deref(), Some(FAMILY));
 }
 
 /// A refused pre-spawn step refuses the backend with its public reason and spawns no child.
 #[tokio::test]
 async fn a_refused_pre_spawn_step_shows_its_public_reason() {
-    pre_spawn_refusal_shows(
-        |_| {
-            Err(HookError::Refused {
-                message: "the private cause".into(),
-                public_reason: PublicRefusal("the public reason".into()),
-            })
-        },
-        "the public reason",
-    )
+    let reason = pre_spawn_refusal_reason(|_| {
+        Err(HookError::Refused {
+            message: "the private cause".into(),
+            public_reason: PublicRefusal("the public reason".into()),
+        })
+    })
     .await;
+    assert_eq!(reason.as_deref(), Some("the public reason"));
 }
 
-/// Runs a pre-spawn step that gives `answer`: the backend is refused with exactly `reason`,
-/// and no child is spawned.
-async fn pre_spawn_refusal_shows(answer: fn(usize) -> Result<StepOutput, HookError>, reason: &str) {
+/// Returns the reason after checking that a pre-spawn refusal did not spawn a child.
+async fn pre_spawn_refusal_reason(
+    answer: fn(usize) -> Result<StepOutput, HookError>,
+) -> Option<String> {
     let step = Scripted::new(answer);
     let mut rig = Rig::with(json!({}), pre_spawn_step(step.clone()), Vec::new());
     let (statuses, collector) = Statuses::collect(&rig.supervisor);
@@ -1395,8 +1524,8 @@ async fn pre_spawn_refusal_shows(answer: fn(usize) -> Result<StepOutput, HookErr
         "the supervisor refused: {:?}",
         statuses.list()
     );
-    assert_eq!(statuses.refused().as_deref(), Some(reason));
     assert_eq!(statuses.starts(), 0, "no child was spawned");
+    statuses.refused()
 }
 
 /// An ordinary pre-spawn failure is a failed slot: every worker slot still runs, readiness

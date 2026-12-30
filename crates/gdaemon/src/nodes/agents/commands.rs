@@ -4,6 +4,10 @@
 //! names a run then waits for that run's earlier turns. A spawn starts its preparation only once
 //! its acceptance is delivered; an undelivered acceptance cancels the run.
 #[cfg(unix)]
+mod model_lookup;
+#[cfg(unix)]
+mod spawn_check;
+#[cfg(unix)]
 mod stop_exact;
 
 use super::{NodeAgents, launch::LaunchContext};
@@ -13,10 +17,6 @@ use super::{
     lanes::Turn,
     launch::{LaunchFailure, cancelled_failure, now_ms, record_failure, spawn_plan, start_planned},
     repair::RepairEnv,
-    sandbox::{
-        external_roots::validate_external_write_roots, operator_bootstrap_path,
-        runtime::require_managed_srt,
-    },
     state::{RunPhase, RunRecord},
     workspace::{self, plan_workspace},
 };
@@ -30,6 +30,8 @@ use crate::node_commands::{CancelSignal, ExitReason, StopExactPayload, WriteKind
 #[cfg(unix)]
 use crate::pane_detection::{PROMPT_PANE_BYTES, PROMPT_PANE_LINES, pane_fingerprint};
 #[cfg(unix)]
+use gobby_ai::llm::endpoint_prepare::ModelLookup;
+#[cfg(unix)]
 use gobby_terminals::control::{
     ControlError, KillSignal, WriteKind as TerminalWriteKind, WriteRequest,
 };
@@ -37,10 +39,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(unix)]
-use std::{
-    path::{Path, PathBuf},
-    sync::PoisonError,
-};
+use std::{path::PathBuf, sync::PoisonError};
 #[cfg(unix)]
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
@@ -55,14 +54,20 @@ const CANCEL_GRACE_MS: u64 = 1_000;
 /// Seed bound for the `uv` environment seed.
 #[cfg(unix)]
 pub(crate) const SEED_TIMEOUT: Duration = Duration::from_secs(180);
-/// Providers a spawn may name. Each maps to a command in `provider_command`.
-#[cfg(unix)]
-const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "droid", "agy"];
 
 /// One admitted command. A reply decided at admission still waits for its run's earlier turns
 /// when it names a run; a cancel or write waits for them before it acts.
 pub enum Admitted {
     Answered(Dispatched),
+    /// A checked spawn whose model is asked for before the run is accepted.
+    #[cfg(unix)]
+    Lookup {
+        agents: Arc<NodeAgents>,
+        context: Arc<LaunchContext>,
+        request_id: String,
+        payload: Box<SpawnPayload>,
+        lookup: ModelLookup,
+    },
     #[cfg(unix)]
     Cancel {
         agents: Arc<NodeAgents>,
@@ -93,13 +98,26 @@ impl Admitted {
     /// Waits for this command's turn, then runs it.
     pub async fn run(self) -> Dispatched {
         match self {
-            Self::Answered(dispatched) => {
-                #[cfg(unix)]
-                if let Some(turn) = &dispatched.turn {
-                    turn.wait().await;
+            Self::Answered(dispatched) => dispatched.in_turn().await,
+            #[cfg(unix)]
+            Self::Lookup {
+                agents,
+                context,
+                request_id,
+                payload,
+                lookup,
+            } => match model_lookup::find(&lookup).await {
+                Ok(model) => {
+                    let accepted = accept(&agents, &context, &request_id, *payload, Some(model));
+                    accepted.await.in_turn().await
                 }
-                dispatched
-            }
+                Err(message) => Dispatched::answer(reply_err(
+                    &request_id,
+                    "model_unavailable",
+                    message,
+                    Stage::None,
+                )),
+            },
             #[cfg(unix)]
             Self::Cancel {
                 agents,
@@ -160,6 +178,15 @@ impl Dispatched {
             #[cfg(unix)]
             release: Release::default(),
         }
+    }
+
+    /// The reply once its run's earlier turns have ended.
+    async fn in_turn(self) -> Self {
+        #[cfg(unix)]
+        if let Some(turn) = &self.turn {
+            turn.wait().await;
+        }
+        self
     }
 
     #[cfg(unix)]
@@ -305,9 +332,7 @@ pub async fn admit(
     let command = frame["command"].as_str().unwrap_or_default().to_owned();
     match command.as_str() {
         "agent.spawn" => match serde_json::from_value::<SpawnCommand>(frame) {
-            Ok(command) => {
-                Admitted::Answered(spawn(agents, context, &request_id, command.payload).await)
-            }
+            Ok(command) => spawn(agents, context, &request_id, command.payload).await,
             Err(error) => answered(invalid_payload(&request_id, &error)),
         },
         "agent.cancel" => match serde_json::from_value::<CancelCommand>(frame) {
@@ -364,82 +389,50 @@ fn answered(reply: Value) -> Admitted {
     Admitted::Answered(Dispatched::answer(reply))
 }
 
-/// Accepts a spawn and commits the acceptance. Preparation starts when the reply is delivered.
+/// Admits a spawn. One that has to name its model asks the model server in its own turn.
 #[cfg(unix)]
 async fn spawn(
     agents: &Arc<NodeAgents>,
     context: &Arc<LaunchContext>,
     request_id: &str,
-    payload: SpawnPayload,
-) -> Dispatched {
-    if payload.has_private_composer_prompt() {
-        return Dispatched::answer(reply_err(
-            request_id,
-            "remote_composer_ledger_unavailable",
-            "Launch node has no bound composer ledger",
-            Stage::None,
-        ));
+    mut payload: SpawnPayload,
+) -> Admitted {
+    if let Err((code, message)) = spawn_check::check(agents, context, &payload) {
+        return answered(reply_err(request_id, code, message, Stage::None));
     }
-    if !PROVIDERS.contains(&payload.provider.as_str()) {
-        let message = format!("unsupported provider `{}`", payload.provider);
-        return Dispatched::answer(reply_err(
-            request_id,
-            "invalid_payload",
-            message,
-            Stage::None,
-        ));
-    }
-    if !Path::new(&payload.source_root).is_dir() {
-        let message = format!("source_root `{}` is not a directory", payload.source_root);
-        return Dispatched::answer(reply_err(
-            request_id,
-            "invalid_payload",
-            message,
-            Stage::None,
-        ));
-    }
-    if let Err(error) = require_managed_srt(&payload.sandbox) {
-        return Dispatched::answer(reply_err(
-            request_id,
-            "invalid_payload",
-            error.to_string(),
-            Stage::None,
-        ));
-    }
-    // Refused before acceptance, so the hub settles the run as never launched.
-    let operator_bootstrap = match operator_bootstrap_path() {
-        Ok(path) => path,
-        Err(error) => {
-            return Dispatched::answer(reply_err(
-                request_id,
-                "invalid_payload",
-                format!("operator account lookup failed: {error}"),
-                Stage::None,
-            ));
-        }
+    let lookup = payload.model_lookup.take();
+    // `accept` refuses such a variable, after its answers to a cancelled or repeated run.
+    let refused = spawn_check::refused_variable(&payload).is_some();
+    let Some(lookup) = lookup.filter(|_| !refused) else {
+        return Admitted::Answered(accept(agents, context, request_id, payload, None).await);
     };
-    if let Err(message) = validate_external_write_roots(
-        &payload.sandbox.extra_write_paths,
-        &agents.home,
-        &context.home,
-        &context.ambient,
-        operator_bootstrap.as_deref(),
-    ) {
-        return Dispatched::answer(reply_err(
-            request_id,
-            "invalid_write_grant",
-            message,
-            Stage::None,
-        ));
+    Admitted::Lookup {
+        agents: Arc::clone(agents),
+        context: Arc::clone(context),
+        request_id: request_id.to_owned(),
+        payload: Box::new(payload),
+        lookup,
     }
-    if context.installation.root.as_os_str().is_empty() {
-        let message = "SRT install is not verified; managed spawns are refused";
-        return Dispatched::answer(reply_err(
-            request_id,
-            "command_failed",
-            message,
-            Stage::None,
-        ));
+}
+
+/// Accepts a spawn and commits the acceptance. Preparation starts when the reply is delivered.
+/// The run takes `found`, the model that this machine looked up.
+#[cfg(unix)]
+async fn accept(
+    agents: &Arc<NodeAgents>,
+    context: &Arc<LaunchContext>,
+    request_id: &str,
+    mut payload: SpawnPayload,
+    found: Option<String>,
+) -> Dispatched {
+    let mut result = json!({"accepted": true});
+    if let Some(model) = found {
+        result["model"] = json!(model);
+        if payload.provider == "codex" {
+            let setting = format!("model={}", result["model"]);
+            payload.codex_config_overrides.push(setting);
+        }
+        payload.model = Some(model);
     }
     let run_id = payload.run_id.clone();
     let mut state = agents.state.lock().await;
@@ -453,6 +446,17 @@ async fn spawn(
     }
     if state.runs.contains_key(&run_id) {
         return Dispatched::held(reply_ok(request_id, json!({"accepted": true})), turn);
+    }
+    // A refusal here proves this fresh request has no accepted run or launch effects.
+    if let Some(key) = spawn_check::refused_variable(&payload) {
+        drop(state);
+        let name: String = key.escape_default().take(80).collect();
+        let message = format!("Node launch disallows extra_env key \"{name}\"");
+        tracing::warn!(target: "gobby.nodes.agents", "{message}");
+        return Dispatched::held(
+            reply_err(request_id, "invalid_payload", message, Stage::None),
+            turn,
+        );
     }
     if state.live_and_accepted() >= LIVE_LIMIT {
         let message = format!("node holds {LIVE_LIMIT} live or accepted runs");
@@ -494,7 +498,7 @@ async fn spawn(
         .insert(run_id, Preparing { cancel, busy });
     drop(state);
     Dispatched {
-        reply: reply_ok(request_id, json!({"accepted": true})),
+        reply: reply_ok(request_id, result),
         turn: Some(turn),
         release: Release(Some(Box::new(Prepare {
             agents: Arc::clone(agents),
@@ -944,8 +948,8 @@ async fn spawn(
     _context: &Arc<LaunchContext>,
     request_id: &str,
     _payload: SpawnPayload,
-) -> Dispatched {
-    Dispatched::answer(unsupported_platform(request_id))
+) -> Admitted {
+    answered(unsupported_platform(request_id))
 }
 
 #[cfg(not(unix))]

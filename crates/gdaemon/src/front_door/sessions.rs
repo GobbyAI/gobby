@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 
 use axum::Router;
 use axum::http::request::Parts;
@@ -11,10 +11,9 @@ use gobby_chat::resume_read::{
     ChatResumeObservations, ChatResumeReader, ChatResumeSource, CurrentChatPolicy,
 };
 use gobby_chat::ws_heartbeat::ChatRuntime;
-use gobby_core::config::exact_key_default;
+use gobby_core::admission::{self, Admission, Caller};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::family::ConfigEpoch;
-use gobby_core::json::{CANONICAL, Json, dumps};
 use gobby_core::machine::read_local_machine_id;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -27,6 +26,8 @@ use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, WebChatRead};
+use gobby_sessions::processor::Processor;
+use gobby_sessions::status_line::{TranscriptFlush, TranscriptFlusher};
 use gobby_sessions::variables::stored_or_default;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost, StatusWorker};
 use gobby_tasks::session_refs::{
@@ -36,14 +37,13 @@ use gobby_templates::{DefinitionUnread, enabled_definition};
 #[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 #[cfg(unix)]
 use tokio::time::Instant;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 
-use super::admission::local::{BreakGlassRequest, break_glass_admits};
+use super::admission::local::{BreakGlassRequest, break_glass_admits, presents_machine_bearer};
 use super::browser_testing::ObservedPeer;
 use super::{FrontDoorState, ws};
 #[cfg(unix)]
@@ -74,6 +74,15 @@ impl SessionsHost for FrontDoorState {
 
     fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>> {
         self.context.serve_pool().map(definition_capabilities)
+    }
+
+    fn proves_operator_variable_write<'a>(&'a self, parts: &'a Parts) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            matches!(
+                admission::of(parts),
+                Admission::Admitted(Caller::ApiKey { .. })
+            ) && presents_machine_bearer(&self.auth.bootstrap_path, &parts.headers).await
+        })
     }
 
     /// Admission names an API key before a recovery key, so the caller class cannot answer.
@@ -190,6 +199,56 @@ pub fn tools(pool: &Arc<Pool>) -> SessionsTools {
     SessionsTools::new(Arc::clone(pool), tasks, checkouts, read_local_machine_id)
 }
 
+/// The registry is built before the hook door starts its generation's processor.
+#[derive(Default)]
+pub(crate) struct TranscriptProcessorSlot(RwLock<Weak<Processor>>);
+
+impl TranscriptProcessorSlot {
+    pub(crate) fn bind(&self, processor: &Arc<Processor>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(processor);
+    }
+
+    pub(crate) fn status_line_flusher(self: &Arc<Self>) -> Arc<TranscriptFlusher> {
+        let slot = Arc::clone(self);
+        Arc::new(move |session| slot.flush(session))
+    }
+
+    pub(crate) fn refresh_for_wake(
+        &self,
+        session: Uuid,
+    ) -> BoxFut<'static, Result<(), DomainError>> {
+        let flush = self.flush(session);
+        Box::pin(async move {
+            match flush.await {
+                TranscriptFlush::Flushed | TranscriptFlush::Unregistered => Ok(()),
+                TranscriptFlush::Unavailable => Err(DomainError::internal(std::io::Error::other(
+                    "native transcript flush unavailable",
+                ))),
+            }
+        })
+    }
+
+    fn flush(&self, session: Uuid) -> BoxFut<'static, TranscriptFlush> {
+        let processor = self
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        Box::pin(async move {
+            let Some(processor) = processor else {
+                return TranscriptFlush::Unavailable;
+            };
+            match processor.flush(session).await {
+                Ok(result) if result.flushed => TranscriptFlush::Flushed,
+                Ok(result) if result.error.as_deref() == Some("session is not registered") => {
+                    TranscriptFlush::Unregistered
+                }
+                _ => TranscriptFlush::Unavailable,
+            }
+        })
+    }
+}
+
 /// Compose the dormant Sessions read owners with the shared web-chat runtime.
 pub fn read_services_with_chat(
     pool: &Arc<Pool>,
@@ -231,34 +290,9 @@ pub fn native_read_mount(
 /// Use one active revision per read, including reloads after the mount was built.
 pub fn current_chat_policy(config: watch::Receiver<ConfigEpoch>) -> Arc<CurrentChatPolicy> {
     Arc::new(move || {
-        let values = Arc::clone(&config.borrow().active_values);
-        // Match Python's versioned web_chat_sandbox_policy_hash payload and JSON bytes.
-        let mut policy = json!({"version": 2, "scope": "web_chat"});
-        for field in [
-            "enabled",
-            "backend",
-            "mode",
-            "allow_network",
-            "extra_read_paths",
-            "extra_write_paths",
-            "extra_deny_read_paths",
-            "extra_deny_write_paths",
-            "allowed_domains",
-            "denied_domains",
-            "allow_git_network",
-            "allow_package_registries",
-            "allow_unix_sockets",
-        ] {
-            let key = format!("web_chat_sandbox.{field}");
-            policy[field] = values
-                .get(&key)
-                .or_else(|| exact_key_default(&key))
-                .cloned()
-                .expect("each WebChat sandbox field has a registered default");
-        }
-        let bytes = dumps(&Json::from(&policy), CANONICAL)
-            .expect("the WebChat sandbox policy contains only strings, booleans and lists");
-        format!("{:x}", Sha256::digest(bytes.as_bytes())).into()
+        crate::chat_launch::web_chat_sandbox(&config.borrow())
+            .map(|snapshot| Arc::from(snapshot.policy_hash))
+            .unwrap_or_default()
     })
 }
 
@@ -300,8 +334,14 @@ pub fn hub_tools(pool: &Arc<Pool>) -> HubSessions {
 }
 
 /// Checkout reads over the serve pool.
-struct PoolCheckoutRead {
+pub(crate) struct PoolCheckoutRead {
     pool: Arc<Pool>,
+}
+
+impl PoolCheckoutRead {
+    pub(crate) fn new(pool: Arc<Pool>) -> Self {
+        Self { pool }
+    }
 }
 
 impl CheckoutRead for PoolCheckoutRead {

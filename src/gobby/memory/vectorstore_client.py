@@ -152,11 +152,14 @@ class VectorStoreClient:
                     api_key=store._api_key,
                     timeout=QDRANT_CLIENT_TIMEOUT_SECONDS,
                 )
-            else:
+            elif store._path:
                 store._client = await asyncio.to_thread(
                     self._local_client_factory,
                     path=store._path,
                 )
+            else:
+                # Without an address the client library connects to localhost:6333.
+                raise VectorStoreUnavailableError("VectorStore has no URL and no path configured")
 
         client = store._client
         if client is None:

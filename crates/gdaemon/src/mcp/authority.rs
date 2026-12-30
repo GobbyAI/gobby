@@ -70,6 +70,7 @@
 use axum::http::request::Parts;
 use gobby_core::admission::{self, Admission, Caller, LauncherScope};
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
+use gobby_core::family::websocket::WsConnection;
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
 use gobby_workflows::engine::driver::SessionBinding;
@@ -79,7 +80,8 @@ use uuid::Uuid;
 use crate::front_door::internal_call::VerifiedCredential;
 
 /// The authority of one call. Only [`EffectAuthority::from_verified`],
-/// [`EffectAuthority::daemon_owned`] and [`EffectAuthority::hook_session`] build one.
+/// [`EffectAuthority::from_socket`], [`EffectAuthority::daemon_owned`] and
+/// [`EffectAuthority::hook_session`] build one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectAuthority(Kind);
 
@@ -179,6 +181,27 @@ impl EffectAuthority {
         Ok(EffectAuthority(kind))
     }
 
+    /// The authority of a call on the admitted socket `connection`, from the caller verified
+    /// at its upgrade. Only an API key and an unconfined browser session have one.
+    pub(super) fn from_socket(connection: &WsConnection) -> Option<EffectAuthority> {
+        let kind = match &connection.caller {
+            Caller::ApiKey { user_id, .. } => Kind::ApiKey {
+                scope_user_id: user_id.clone(),
+            },
+            Caller::Browser { user_id } => Kind::Browser {
+                scope_user_id: user_id.clone(),
+            },
+            Caller::BreakGlass
+            | Caller::BrowserConfined(_)
+            | Caller::Agent(_)
+            | Caller::AgentRenewal(_)
+            | Caller::RuntimeGrant(_)
+            | Caller::Internal { .. }
+            | Caller::DaemonOwned { .. } => return None,
+        };
+        Some(EffectAuthority(kind))
+    }
+
     /// The authority of daemon-owned execution.
     pub fn daemon_owned(authority: DaemonOwnedAuthority) -> EffectAuthority {
         EffectAuthority(Kind::DaemonOwned(authority))
@@ -241,6 +264,14 @@ impl EffectAuthority {
         };
         let is = |claim: &str, id: Uuid| Uuid::parse_str(claim).is_ok_and(|claim| claim == id);
         is(session_id, session) && is(project_id, project) && is(machine_id, machine)
+    }
+
+    /// The agent run the verified claims name, if any.
+    pub(crate) fn claimed_run(&self) -> Option<&str> {
+        match &self.0 {
+            Kind::Agent { agent_run_id, .. } => agent_run_id.as_deref(),
+            Kind::ApiKey { .. } | Kind::Browser { .. } | Kind::DaemonOwned(_) => None,
+        }
     }
 
     /// Whether this agent bearer speaks for the stored `(session, project, machine)` row as

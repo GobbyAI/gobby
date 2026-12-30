@@ -26,7 +26,9 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{ContextPart, HookEvent, HookEventType, HookResponse};
+use gobby_workflows::event::{
+    ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource,
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -46,6 +48,7 @@ use crate::front_door::hook_runtime::policy::{SessionActivation, reconcile_ahead
 use crate::hook_deferred_activation::StartupAdmission;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_dispatch_composition::LaneHookOwners;
+use crate::hook_handlers::session_start::terminal_owner::LocalCliProof;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
 use crate::hook_handlers::session_start::terminal_owner::native::reported_pane::PaneProbe;
 use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
@@ -201,7 +204,7 @@ pub(in crate::front_door::hook_execution) struct Dispatched {
 }
 
 /// Marks the live event among the held ones the dispatcher may replay before it.
-const LIVE_EVENT: &str = "_door_live_event";
+pub(super) const LIVE_EVENT: &str = "_door_live_event";
 
 /// What the live event's own rule pass left for the door.
 #[derive(Default)]
@@ -551,7 +554,17 @@ impl Lanes {
                 .metadata
                 .insert("_platform_session_id".to_owned(), json!(id.to_string()));
         }
-        let live_event = json!(Uuid::new_v4().to_string());
+        let mut live_event = json!({"id": Uuid::new_v4().to_string()});
+        if matches!(scope, EpochScope::Local)
+            && event.event_type == HookEventType::SessionStart
+            && event.source == SessionSource::Claude
+            && event.data.get("source").and_then(Value::as_str) == Some("compact")
+            && let Some(peer) = delivery.caller().peer.as_ref()
+            && let Some(proof) = LocalCliProof::from_verified_peer(peer).await
+        {
+            // A held start keeps its own process witness for the read-only compact match.
+            live_event["compact_seat"] = json!({"pid": proof.pid, "birth": proof.birth.created_at});
+        }
         event
             .metadata
             .insert(LIVE_EVENT.to_owned(), live_event.clone());
@@ -573,6 +586,7 @@ impl Lanes {
         let webhooks = rules.webhooks();
         let native = DoorHandlers {
             delivery,
+            live_event: &live_event,
             skipped_begin,
             launch_submission,
             lanes: self,
@@ -632,13 +646,17 @@ impl Lanes {
                 tools: Arc::clone(&pass.tools),
                 help,
                 peer,
+                processor: self
+                    .processor()
+                    .cloned()
+                    .filter(|_| matches!(scope, EpochScope::Local)),
             },
             self.webhooks(),
             self.agent_instructions(),
             self.startup_claim_commit(),
             self.turns_arc(),
         );
-        let deferral = startup.for_delivery(&held, &webhooks, &held);
+        let deferral = startup.for_delivery(&held, &webhooks, &held, rows);
         let mut composition = self.composition(DeliveryOwners {
             rows,
             project: PassProject::Project(project),
@@ -677,6 +695,7 @@ impl Lanes {
         };
         let mut carried = StagedEffects::default();
         let after_tool = event.event_type == HookEventType::AfterTool;
+        let own_start = event.event_type == HookEventType::SessionStart;
         let response = composition
             .dispatch_with_lane_owners(
                 manager,
@@ -704,6 +723,13 @@ impl Lanes {
             return Err(DispatchError::Rule(DriverError::SeamUnavailable));
         }
         let response = response?;
+        // The CLI's own start has finished once its rules ran, or once its handler blocked it.
+        if own_start
+            && (pass.session.is_some()
+                || matches!(response.decision, HookDecision::Block | HookDecision::Deny))
+        {
+            rows.finish_start();
+        }
         let session = receipt_session(pass.session, deferral.started(), &carried)?;
         Ok(Dispatched {
             response,

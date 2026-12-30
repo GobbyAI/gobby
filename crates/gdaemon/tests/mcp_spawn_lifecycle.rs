@@ -472,6 +472,57 @@ fn external_write_grant_requires_absolute_paths_and_records_the_asserting_root()
     })
 }
 
+/// The lease of another run refuses a spawn until it expires. The started run then keeps its own.
+#[test]
+fn a_started_run_keeps_its_task_lease_and_an_expired_one_blocks_no_spawn() -> Result<()> {
+    use gobby_tasks::write::dispatch_mutex::{DispatchLease, acquire_dispatch_lease_in};
+
+    fixture(FakeIo::default(), async |pool, registry, _| {
+        let other = read_id(&call(registry, PARENT, spawn_arguments()).await?, "run_id");
+        wait_for_status(pool, other, "running").await?;
+        let mut args = spawn_arguments();
+        args["task_id"] = json!(TASK);
+        let mut answer = Value::Null;
+        for (age, admitted) in [(0, false), (601, true)] {
+            pool.transaction(None, async |tx| {
+                acquire_dispatch_lease_in(
+                    tx,
+                    &DispatchLease {
+                        task_id: TASK.parse()?,
+                        holder: "synthetic-holder",
+                        action_kind: "spawn_agent",
+                        run_id: other,
+                        now: chrono::Utc::now() - chrono::TimeDelta::seconds(age),
+                        ttl: chrono::TimeDelta::seconds(600),
+                    },
+                )
+                .await?
+                .map_err(|_| anyhow::anyhow!("the fixture lease was refused"))
+            })
+            .await?;
+            answer = call(registry, PARENT, args.clone()).await?;
+            assert_eq!(answer["success"], admitted, "lease age {age}: {answer}");
+        }
+        let run = read_id(&answer, "run_id");
+        wait_for_status(pool, run, "running").await?;
+        let row = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT m.run_id, r.resume_metadata_json ->> 'spawn_lease_run_id',
+                        m.lease_until > now()
+                 FROM task_dispatch_mutex m JOIN agent_runs r ON r.id = $1
+                 WHERE m.task_id = $2::text::uuid",
+                &[&run, &TASK],
+            )
+            .await?;
+        assert_eq!(row.get::<_, Option<Uuid>>(0), Some(run));
+        assert_eq!(row.get::<_, Option<String>>(1), Some(run.to_string()));
+        assert!(row.get::<_, bool>(2));
+        Ok(())
+    })
+}
+
 #[test]
 fn hub_refusal_settles_the_attempt_and_keeps_the_parent_claim() -> Result<()> {
     fixture(

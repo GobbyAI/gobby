@@ -1,18 +1,16 @@
 //! `AcpClient` lifecycle: launch, handshake, sessions, prompts and stop.
 
 use std::collections::VecDeque;
+use std::future::{Future, pending};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::content::{extract_text, normalize_prompt_blocks};
-use super::diagnostics::{
-    credential_values, diagnostic_excerpt, initialize_diagnostic, redacted_repr,
-};
+use super::content::normalize_prompt_blocks;
+use super::diagnostics::{credential_values, redacted_repr};
 use super::filesystem::{Root, admit_root};
-#[cfg(any(unix, windows))]
 use super::launch::PROVIDER_GRACE;
 use super::launch::{env_get, plan_launch, provider_cwd};
 use super::protocol::{Connection, ConnectionParts, cancel_notification, prompt_idle_timeout};
@@ -25,7 +23,6 @@ use super::{
     AcpCallbacks, AcpClient, AcpLaunchOptions, AcpPrompt, ClientError, PreToolCallback,
     PromptInput, SessionId,
 };
-#[cfg(any(unix, windows))]
 use crate::child::StopLadder;
 
 const PROMPT_TIMEOUT_ENV_GROK: &str = "GOBBY_GROK_ACP_PROMPT_TIMEOUT_SECONDS";
@@ -76,7 +73,17 @@ impl AcpClient {
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
     ) -> Result<Self, StartFailure> {
-        Self::start_inner(options, callbacks, true).await
+        Self::start_inner(options, callbacks, true, pending()).await
+    }
+
+    /// Interrupt initialization on serving shutdown and return any started client to
+    /// the caller for a confirmed stop under its serving deadline.
+    pub async fn start_with_serving_stop(
+        options: AcpLaunchOptions,
+        callbacks: AcpCallbacks,
+        serving_stop: impl Future<Output = ()> + Send,
+    ) -> Result<Self, StartFailure> {
+        Self::start_inner(options, callbacks, true, serving_stop).await
     }
 
     /// Launch the provider under the watchdog and complete the ACP handshake.
@@ -84,7 +91,7 @@ impl AcpClient {
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
     ) -> Result<Self, ClientError> {
-        Self::start_inner(options, callbacks, false)
+        Self::start_inner(options, callbacks, false, pending())
             .await
             .map_err(|failure| failure.error)
     }
@@ -93,10 +100,11 @@ impl AcpClient {
         options: AcpLaunchOptions,
         callbacks: AcpCallbacks,
         checked_cleanup: bool,
+        serving_stop: impl Future<Output = ()> + Send,
     ) -> Result<Self, StartFailure> {
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = (options, callbacks, checked_cleanup);
+            let _ = (options, callbacks, checked_cleanup, serving_stop);
             return Err(ClientError::Unsupported(
                 "ACP clients are not available on this platform".into(),
             )
@@ -104,13 +112,24 @@ impl AcpClient {
         }
         #[cfg(any(unix, windows))]
         {
-            let plan = plan_launch(&options, &callbacks).await?;
+            tokio::pin!(serving_stop);
+            let stopped = || ClientError::Refused("ACP serving is shutting down".into());
+            let prepared = async {
+                let plan = plan_launch(&options, &callbacks).await?;
+                // Pin these paths before the provider runs, so it cannot choose what they name.
+                let caller_roots =
+                    admit_roots(options.roots.iter().map(|root| lossy(root)).collect()).await?;
+                let cwd_root = admit_cwd(options.cwd.to_str().map(str::to_owned)).await?;
+                Ok::<_, ClientError>((plan, caller_roots, cwd_root))
+            };
+            let (plan, caller_roots, cwd_root) = tokio::select! {
+                biased;
+                () = &mut serving_stop => return Err(stopped().into()),
+                prepared = prepared => prepared?,
+            };
             // Dropped on every early return or cancelled start, which runs it once.
             let sandbox_cleanup = plan.sandbox_cleanup;
-            // Pinned before the provider runs, so it cannot choose what they name.
-            let caller_roots =
-                admit_roots(options.roots.iter().map(|root| lossy(root)).collect()).await?;
-            let cwd_root = admit_cwd(options.cwd.to_str().map(str::to_owned)).await?;
+            // Once the watchdog launch begins, join it so the caller can prove cleanup.
             let mut process = super::launch::launch_supervised(
                 &options.supervisor,
                 &plan.argv,
@@ -165,32 +184,43 @@ impl AcpClient {
                 reasoning_effort: options.reasoning_effort.clone(),
                 stopped: false,
             };
-            let handshake = if checked_cleanup {
-                tokio::time::timeout(
-                    options.request_timeout.saturating_mul(3),
-                    client.handshake(&options, &callbacks),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(ClientError::Timeout("ACP initialization timed out".into()))
-                })
-            } else {
-                client.handshake(&options, &callbacks).await
+            let handshake = tokio::select! {
+                biased;
+                () = &mut serving_stop => None,
+                result = async {
+                    if checked_cleanup {
+                        tokio::time::timeout(
+                            options.request_timeout.saturating_mul(3),
+                            client.handshake(&options, &callbacks),
+                        )
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(ClientError::Timeout("ACP initialization timed out".into()))
+                        })
+                    } else {
+                        client.handshake(&options, &callbacks).await
+                    }
+                } => Some(result),
+            };
+            let Some(handshake) = handshake else {
+                return Err(StartFailure {
+                    error: stopped(),
+                    unconfirmed: Some(Box::new(client)),
+                });
             };
             if let Err(error) = handshake {
                 if checked_cleanup {
-                    return match tokio::time::timeout(
-                        CHECKED_START_CLEANUP_LIMIT,
-                        client.stop_checked(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => Err(error.into()),
-                        _ => Err(StartFailure {
-                            error,
-                            unconfirmed: Some(Box::new(client)),
-                        }),
+                    let confirmed = tokio::select! {
+                        biased;
+                        () = &mut serving_stop => false,
+                        result = tokio::time::timeout(CHECKED_START_CLEANUP_LIMIT, client.stop_checked()) => {
+                            matches!(result, Ok(Ok(())))
+                        }
                     };
+                    return Err(StartFailure {
+                        error,
+                        unconfirmed: (!confirmed).then(|| Box::new(client)),
+                    });
                 }
                 // The landed path signalled TERM before the stop ladder; a graceful stop is
                 // that TERM, now confirmed across the whole tree.
@@ -230,15 +260,10 @@ impl AcpClient {
                 }),
             )
             .await?;
-        log::debug!(
-            "ACP initialize: {}",
-            initialize_diagnostic(
-                &options.cli_name,
-                &options.display_name,
-                &options.purpose,
-                &reply,
-                &self.conn.credentials,
-            )
+        tracing::debug!(
+            target: "gobby.acp",
+            bytes = reply.to_string().len(),
+            "ACP initialize response received"
         );
         let negotiated = reply.get("protocolVersion").cloned().unwrap_or(Value::Null);
         if negotiated != json!(version) {
@@ -491,15 +516,10 @@ impl AcpClient {
             *self.conn.active_prompt() = None;
             return Err(error.into());
         }
-        log::debug!(
-            "Sent prompt to {} ACP: {}",
-            self.conn.display_name,
-            diagnostic_excerpt(
-                &extract_text(&json!(prompt)),
-                &self.conn.credentials,
-                80,
-                false
-            )
+        tracing::debug!(
+            target: "gobby.acp",
+            bytes = request.to_string().len(),
+            "ACP prompt request sent"
         );
         Ok(AcpPrompt {
             conn: self.conn.clone(),
@@ -559,6 +579,48 @@ impl AcpClient {
         self.stop_inner(true).await
     }
 
+    /// Settle the owned watchdog's process group before serving releases its fence.
+    pub async fn stop_serving(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), ClientError> {
+        if let Some(cancel) = &self.scoped_cancel {
+            cancel.send_replace(true);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let grace = (remaining / 3).min(PROVIDER_GRACE);
+        let ladder = if grace < Duration::from_millis(250) {
+            StopLadder::immediate_force(remaining.min(PROVIDER_GRACE))
+        } else {
+            StopLadder::graceful(grace, grace)
+        };
+        if !matches!(
+            tokio::time::timeout_at(deadline, self.stop_process_checked(ladder)).await,
+            Ok(Ok(()))
+        ) {
+            self.finish_serving_stop(ladder).await?;
+        }
+        let _ = tokio::time::timeout_at(deadline, self.conn.terminals.release_all()).await;
+        self.sandbox_cleanup.run();
+        self.finish_stop();
+        Ok(())
+    }
+
+    async fn finish_serving_stop(&mut self, ladder: StopLadder) -> Result<(), ClientError> {
+        #[cfg(any(unix, windows))]
+        {
+            self.process
+                .finish_watched_stop(ladder)
+                .await
+                .map_err(|error| std::io::Error::other(error).into())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = ladder;
+            Err(ClientError::Unsupported("provider shutdown".to_owned()))
+        }
+    }
+
     async fn stop_inner(&mut self, checked: bool) -> Result<(), ClientError> {
         if self.stopped {
             return if checked {
@@ -572,9 +634,9 @@ impl AcpClient {
         }
         self.sandbox_cleanup.run();
         self.conn.terminals.release_all().await;
-        let conn = self.conn.clone();
         #[cfg(any(unix, windows))]
         {
+            let conn = self.conn.clone();
             let process = &mut self.process;
             if matches!(process.try_wait(), Ok(None)) {
                 // Each stop step settles the whole tree before the next wait observes the
@@ -624,23 +686,35 @@ impl AcpClient {
         if checked {
             self.confirm_shutdown().await?;
         }
-        conn.stderr.stop();
-        conn.state().reset();
-        *conn.active_prompt() = None;
-        self.session_id = None;
-        self.stopped = true;
+        self.finish_stop();
         Ok(())
     }
 
+    fn finish_stop(&mut self) {
+        self.conn.stderr.stop();
+        self.conn.state().reset();
+        *self.conn.active_prompt() = None;
+        self.session_id = None;
+        self.stopped = true;
+    }
+
     async fn confirm_shutdown(&mut self) -> Result<(), ClientError> {
+        self.stop_process_checked(StopLadder::immediate_force(PROVIDER_GRACE))
+            .await
+    }
+
+    async fn stop_process_checked(&mut self, ladder: StopLadder) -> Result<(), ClientError> {
         #[cfg(any(unix, windows))]
         {
             self.process
-                .stop_checked(StopLadder::immediate_force(PROVIDER_GRACE))
+                .stop_checked(ladder)
                 .await
                 .map_err(|error| std::io::Error::other(error).into())
         }
         #[cfg(not(any(unix, windows)))]
-        Err(ClientError::Unsupported("provider shutdown".to_owned()))
+        {
+            let _ = ladder;
+            Err(ClientError::Unsupported("provider shutdown".to_owned()))
+        }
     }
 }

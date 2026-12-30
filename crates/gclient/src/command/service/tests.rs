@@ -11,10 +11,11 @@ use gobby_core::pid_file::{
     cancel_service_reservation, claim_pid_file, convert_or_acquire_service_claim,
     probe_daemon_lock, reservation_is_live, reserve_service_start, ProbeState, Role,
 };
+use gobby_core::service_manager::{check_runtime_directory, systemd_runtime_dir};
 use serde::Deserialize;
 use tempfile::TempDir;
 
-use super::manager_route::{check_runtime_directory, systemd_runtime_dir, ManagerRoute};
+use super::manager_route::ManagerRoute;
 use super::{
     admit, await_successor, check_loaded, check_unit, claim_stopped, control_with, execute, launch,
     publish_unit, run_with, stop_client::gated_stop_output, unit_text, Backend, Control,
@@ -284,6 +285,7 @@ impl Fixture {
                 bin_dir,
                 session: None,
                 daemon_url: None,
+                cargo_target_dir: None,
             },
         })
     }
@@ -494,7 +496,9 @@ fn an_ambiguous_home_refuses_without_manager_calls() -> io::Result<()> {
                 )
             }
             Backend::Systemd => {
-                format!("[Service]\nEnvironment=\"GOBBY_HOME={home}\"\nEnvironment=\"GOBBY_HOME={home}\"\n")
+                format!(
+                    "[Service]\nEnvironment=\"GOBBY_HOME={home}\"\nEnvironment=\"GOBBY_HOME={home}\"\n"
+                )
             }
         };
         fs::create_dir_all(path.parent().expect("unit parent"))?;
@@ -877,6 +881,74 @@ fn a_hold_ends_only_with_settlement_and_identity() -> io::Result<()> {
         assert!(settlement_checked);
         assert!(claim_pid_file(&pid, Role::Daemon)?.is_some());
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_proven_reboot_ends_the_hold() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let pid = fixture.paths.pid_file();
+    let lock = pid.with_extension("pid.lock");
+    let mut maintenance = claim_pid_file(&pid, Role::Maintenance)?.expect("maintenance");
+    maintenance.begin_service_stop(Backend::Launchd.name(), None)?;
+    drop(maintenance);
+
+    let before = fs::read(&lock)?;
+    let mut record = gobby_core::pid_file::decode_record(&before).expect("stop hold record");
+    let reservation: serde_json::Value = serde_json::from_str(record["reservation"].get())?;
+    let recorded = reservation["boot_session_id"]
+        .as_str()
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .expect("a native stop hold must record the kernel boot session UUID");
+    let earlier = uuid::Uuid::new_v4();
+    assert_ne!(recorded, earlier);
+    let mut reservation = reservation;
+    reservation["boot_session_id"] = serde_json::json!(earlier.to_string());
+    record.insert(
+        "reservation".into(),
+        serde_json::value::to_raw_value(&reservation)?,
+    );
+    let hold = gobby_core::pid_file::encode_record(&record)?;
+    fs::write(&lock, &hold)?;
+
+    assert_eq!(
+        super::recover_stop_with(&pid, Backend::Launchd, || Ok(false))?,
+        gobby_core::pid_file::ServiceStopRecovery::Unsettled
+    );
+    assert_eq!(fs::read(&lock)?, hold);
+    assert_eq!(
+        super::recover_stop_with(&pid, Backend::Launchd, || Ok(true))?,
+        gobby_core::pid_file::ServiceStopRecovery::Cleared
+    );
+    assert!(claim_pid_file(&pid, Role::Daemon)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_hold_names_the_command_that_clears_it() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let pid = fixture.paths.pid_file();
+    let lock = pid.with_extension("pid.lock");
+    let mut maintenance = claim_pid_file(&pid, Role::Maintenance)?.expect("maintenance");
+    maintenance.begin_service_stop(Backend::Launchd.name(), None)?;
+    drop(maintenance);
+
+    let before = fs::read(&lock)?;
+    let nonce_path = pid.with_extension("pid.service-nonce");
+    let Err(error) = convert_or_acquire_service_claim(&pid, Some(&nonce_path)) else {
+        panic!("a service launch cannot consume an unsettled stop hold");
+    };
+    let message = error.to_string();
+    assert!(message.contains("stop is unsettled"), "{message}");
+    assert!(message.contains("`gobby stop`"), "{message}");
+    assert_eq!(fs::read(&lock)?, before);
+
+    assert_eq!(
+        super::recover_stop_with(&pid, Backend::Launchd, || Ok(true))?,
+        gobby_core::pid_file::ServiceStopRecovery::Cleared
+    );
+    assert!(convert_or_acquire_service_claim(&pid, Some(&nonce_path)).is_ok());
     Ok(())
 }
 

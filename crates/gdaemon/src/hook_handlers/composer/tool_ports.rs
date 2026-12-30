@@ -104,16 +104,28 @@ impl<B, L> NativeTools<'_, B, L> {
         let owner = self
             .binding
             .filter(|binding| binding.session == session)
-            .ok_or_else(unavailable)?;
+            .ok_or_else(|| refused(session, "session not admitted"))?;
         still_admitted_until(self.pool, owner, cutoff)
             .await
-            .map_err(failed)?
+            .map_err(|error| self.failed(error))?
             .then_some(owner)
-            .ok_or_else(unavailable)
+            .ok_or_else(|| refused(session, "session not admitted"))
+    }
+
+    /// Logs an owner's failure by its class alone: the error itself can carry SQL, a server
+    /// message, a command or a path.
+    fn failed(&self, error: impl Into<anyhow::Error>) -> HandlerError {
+        let error_class = error_class(&error.into());
+        tracing::warn!(
+            session_id = self.binding.map(|binding| tracing::field::display(binding.session)),
+            %error_class,
+            "Scoped tool hook owner failed"
+        );
+        unavailable()
     }
 
     async fn after_owner(&self, session: &str) -> Result<WakeBinding<'_>, HandlerError> {
-        self.admitted(Uuid::parse_str(session).map_err(failed)?)
+        self.admitted(Uuid::parse_str(session).map_err(|error| self.failed(error))?)
             .await
     }
 
@@ -122,7 +134,7 @@ impl<B, L> NativeTools<'_, B, L> {
         session: &str,
         cutoff: Instant,
     ) -> Result<WakeBinding<'_>, HandlerError> {
-        let session = Uuid::parse_str(session).map_err(failed)?;
+        let session = Uuid::parse_str(session).map_err(|error| self.failed(error))?;
         self.admitted_until(session, Some(cutoff)).await
     }
 
@@ -188,7 +200,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
                 self.call_id(),
             )
             .await
-            .map_err(failed)?;
+            .map_err(|error| self.failed(error))?;
             Ok(())
         })
     }
@@ -202,18 +214,18 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
         Box::pin(async move {
             let owner = self.admitted(session).await?;
             let event = self.correlated(event);
-            let evidence = project_turn_evidence(&event).map_err(failed)?;
+            let evidence = project_turn_evidence(&event).map_err(|error| self.failed(error))?;
             match transition {
                 BeforeToolTurn::EnterWait(kind) => {
                     if self.admission.execution_id.is_none() {
-                        return Err(unavailable());
+                        return Err(refused(session, "wait without execution id"));
                     }
                     // The answer resolves the wait by this token, so the wait opens with it.
                     let token = event
                         .lifecycle
                         .wait_token
                         .as_deref()
-                        .ok_or_else(unavailable)?;
+                        .ok_or_else(|| refused(session, "wait without token"))?;
                     self.turns.enter(owner, kind, token, evidence).await
                 }
                 BeforeToolTurn::Start => {
@@ -227,7 +239,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
                         .await
                 }
             }
-            .map_err(failed)
+            .map_err(|error| self.failed(error))
         })
     }
 
@@ -253,7 +265,16 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
             .await
             .map_err(|error| match error {
                 SkillInterceptionError::Unavailable => BeforeToolSkillError::Unavailable,
-                SkillInterceptionError::Handler(error) => BeforeToolSkillError::Handler(error),
+                SkillInterceptionError::Unreadable(_) => BeforeToolSkillError::Unreadable,
+                SkillInterceptionError::Handler(error) => {
+                    // The error can name the skill the tool asked for.
+                    tracing::warn!(
+                        session_id = session.map(tracing::field::display),
+                        reason = %"skill resolution failed",
+                        "Scoped tool hook owner failed"
+                    );
+                    BeforeToolSkillError::Handler(error)
+                }
             })
         })
     }
@@ -312,7 +333,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
                         BeforeToolOwnershipError::Refused(reason)
                     }
                     EditReservationError::Host(error) => {
-                        BeforeToolOwnershipError::Handler(failed(error))
+                        BeforeToolOwnershipError::Handler(self.failed(error))
                     }
                 })
         })
@@ -335,7 +356,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
                 .map_err(|error| match error {
                     GitOperationError::Refused(reason) => BeforeToolOwnershipError::Refused(reason),
                     error @ GitOperationError::Unavailable => {
-                        BeforeToolOwnershipError::Handler(failed(error))
+                        BeforeToolOwnershipError::Handler(self.failed(error))
                     }
                 })?;
             Ok(!roots.is_empty())
@@ -352,7 +373,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
             self.git
                 .cancel_git_operation_call(git_scope(owner), execution)
                 .await
-                .map_err(failed)
+                .map_err(|error| self.failed(error))
         })
     }
 
@@ -366,7 +387,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
             self.edits
                 .release_edit_path(self.edit_scope(owner), &self.correlated(event))
                 .await
-                .map_err(failed)
+                .map_err(|error| self.failed(error))
         })
     }
 
@@ -380,7 +401,8 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
             self.services
                 .task_binding(owner, &self.correlated(event), false)
                 .await
-                .map_err(failed)
+                // The service logged its own failure.
+                .map_err(|_| unavailable())
         })
     }
 
@@ -394,7 +416,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> BeforeToolPor
             self.receipts
                 .begin(&self.correlated(event), &session)
                 .await
-                .map_err(failed)
+                .map_err(|error| self.failed(error))
         })
     }
 }
@@ -423,21 +445,26 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         let owner = self.after_owner(session).await?;
         track_tool_outcome(self.pool, owner.session, &self.correlated(event))
             .await
-            .map_err(failed)?;
+            .map_err(|error| self.failed(error))?;
         Ok(())
     }
 
-    async fn record_tool_progress(&self, event: &HookEvent, session: &str, tool: &str) {
-        if let Ok(owner) = self.after_owner(session).await {
-            record_tool_completion(
-                Some(self.pool),
-                owner.session,
-                tool,
-                &json!(&event.data),
-                self.call_id(),
-            )
-            .await;
-        }
+    async fn record_tool_progress(
+        &self,
+        event: &HookEvent,
+        session: &str,
+        tool: &str,
+    ) -> Result<(), HandlerError> {
+        let owner = self.after_owner(session).await?;
+        record_tool_completion(
+            Some(self.pool),
+            owner.session,
+            tool,
+            &json!(&event.data),
+            self.call_id(),
+        )
+        .await
+        .map_err(|error| self.failed(error))
     }
 
     async fn schedule_handoff_delivery(
@@ -469,8 +496,8 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         self.receipts
             .receipt_job_tree_until(&self.correlated(event), &owner.session, Some(cutoff))
             .await
-            .map_err(failed)?
-            .map(|tree| serde_json::to_string(&tree).map_err(failed))
+            .map_err(|error| self.failed(error))?
+            .map(|tree| serde_json::to_string(&tree).map_err(|error| self.failed(error)))
             .transpose()
     }
 
@@ -482,7 +509,10 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
     ) -> Result<(), HandlerError> {
         let cutoff = self.receipts.cutoff(self.deadline);
         let owner = self.shell_owner(session, cutoff).await?;
-        let tree = tree.map(serde_json::from_str).transpose().map_err(failed)?;
+        let tree = tree
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| self.failed(error))?;
         self.receipts
             .record_worktree_shell_writes_until(
                 &self.correlated(event),
@@ -491,7 +521,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
                 Some(cutoff),
             )
             .await
-            .map_err(failed)
+            .map_err(|error| self.failed(error))
     }
 
     async fn record_file_mutation(
@@ -508,7 +538,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         {
             Ok(()) => Ok(FileMutationOutcome::Completed),
             Err(error) if error.is::<ClaimSpent>() => Ok(FileMutationOutcome::ClaimUnsettled),
-            Err(error) => Err(failed(error)),
+            Err(error) => Err(self.failed(error)),
         }
     }
 
@@ -520,7 +550,10 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
     ) -> Result<(), HandlerError> {
         let cutoff = self.receipts.cutoff(self.deadline);
         let owner = self.shell_owner(session, cutoff).await?;
-        let tree = tree.map(serde_json::from_str).transpose().map_err(failed)?;
+        let tree = tree
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| self.failed(error))?;
         self.receipts
             .adopt_shell_writes_until(
                 &self.correlated(event),
@@ -529,7 +562,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
                 Some(cutoff),
             )
             .await
-            .map_err(failed)
+            .map_err(|error| self.failed(error))
     }
 
     async fn mark_credit_owed(&self, event: &HookEvent, session: &str) -> Result<(), HandlerError> {
@@ -538,7 +571,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         self.receipts
             .mark_credit_owed(owner.session, &self.correlated(event), self.deadline)
             .await
-            .map_err(failed)
+            .map_err(|error| self.failed(error))
     }
 
     async fn release_worktree_edit_calls(
@@ -556,7 +589,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         self.edits
             .release_worktree_edit_calls(scope, &self.correlated(event))
             .await
-            .map_err(failed)
+            .map_err(|error| self.failed(error))
     }
 
     async fn defer_git_operation_call(
@@ -570,11 +603,14 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         if self.admission.execution_id.as_deref() != Some(execution) {
             return Ok(());
         }
-        let tree = tree.map(serde_json::from_str).transpose().map_err(failed)?;
+        let tree = tree
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|error| self.failed(error))?;
         self.git
             .defer_git_operation_call(git_scope(owner), execution, receipt, tree.as_ref())
             .await
-            .map_err(failed)
+            .map_err(|error| self.failed(error))
     }
 
     async fn finish_git_operation_call(
@@ -589,7 +625,7 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         self.git
             .finish_git_operation_call(git_scope(owner), execution)
             .await
-            .map_err(failed)
+            .map_err(|error| self.failed(error))
     }
 
     async fn complete_task_bindings(
@@ -605,7 +641,8 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
                 .services
                 .complete_shell_binding(owner, &self.correlated(event), self.deadline)
                 .await
-                .map_err(failed);
+                // The service logged its own failure.
+                .map_err(|_| unavailable());
         }
         let owner = self.after_owner(session).await?;
         self.complete_task_binding(event, owner.session).await
@@ -625,11 +662,9 @@ fn unavailable() -> HandlerError {
     }
 }
 
-/// Logs an owner's failure by its class alone: the error itself can carry SQL, a server message,
-/// a command or a path.
-fn failed(error: impl Into<anyhow::Error>) -> HandlerError {
-    let error_class = error_class(&error.into());
-    tracing::warn!(%error_class, "Scoped tool hook owner failed");
+/// Logs the fixed reason of a refusal that no error explains.
+fn refused(session: Uuid, reason: &'static str) -> HandlerError {
+    tracing::warn!(session_id = %session, %reason, "Scoped tool hook owner failed");
     unavailable()
 }
 

@@ -115,8 +115,8 @@ struct RawValues {
 /// as in Python. A refusal is logged at warn level.
 pub fn resolve(source: &mut impl ConfigSource) -> Result<OffloadConfig, OffloadConfigError> {
     let resolved = read_raw(source).and_then(|raw| validate(&raw));
-    if let Err(error) = &resolved {
-        log::warn!("refusing tool_result_offload configuration: {error}");
+    if resolved.is_err() {
+        tracing::warn!("refusing tool_result_offload configuration");
     }
     resolved
 }

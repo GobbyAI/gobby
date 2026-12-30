@@ -213,6 +213,16 @@ fn header<'a>(
     Ok(Some(value))
 }
 
+pub(in crate::mcp) fn validate_rest_terminal_header(
+    headers: &HeaderMap,
+    wrapper: bool,
+) -> Result<(), OperatorResolutionError> {
+    if wrapper && headers.contains_key(TERMINAL_HEADER) {
+        terminal_header(headers)?;
+    }
+    Ok(())
+}
+
 fn terminal_header(headers: &HeaderMap) -> Result<Map<String, Value>, OperatorResolutionError> {
     use OperatorResolutionError::SessionRequired;
 

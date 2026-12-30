@@ -257,6 +257,30 @@ pub enum FilesHomeError {
     Io(#[from] std::io::Error),
 }
 
+impl FilesHomeError {
+    /// A diagnostic class that carries no file names or underlying error text.
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Untrusted(_) => "untrusted",
+            Self::IdentityChanged => "identity_changed",
+            Self::InvalidPath => "invalid_path",
+            Self::Symlink => "symlink",
+            Self::NotRegular => "not_regular",
+            Self::HardLinked => "hard_linked",
+            Self::Range => "range",
+            Self::LimitExceeded => "limit_exceeded",
+            Self::Cancelled => "cancelled",
+            Self::Replaced => "replaced",
+            Self::Moved { .. } => "moved",
+            Self::CaptureUnavailable => "capture_unavailable",
+            Self::AfterCapture { .. } => "after_capture",
+            Self::StageCleanup { .. } => "stage_cleanup",
+            Self::Io(_) => "io",
+        }
+    }
+}
+
 /// The per-instance test hook slot; nothing outside tests.
 #[cfg(all(test, any(unix, windows)))]
 type Hooks = hook::Slot;
@@ -362,6 +386,20 @@ impl FilesHome {
         }
     }
 
+    /// Holds the resolved checkout directory for archive restoration.
+    /// Checkout access follows filesystem permissions and needs no unlink capture.
+    #[cfg(unix)]
+    pub fn hold_archive_project(path: &Path) -> Result<Self, FilesHomeError> {
+        let hooks = Hooks::default();
+        let resolved = std::fs::canonicalize(path)?;
+        let (held, parked) = unix::hold(&resolved, false, unix::Admission::Project, &hooks)?;
+        Ok(Self {
+            held,
+            parked,
+            hooks,
+        })
+    }
+
     /// `hold` that, without `capture`, neither opens nor creates the capture directory. With
     /// `readable`, group and other may read and search the root, never write it; Windows has
     /// no mode test, so there it changes nothing.
@@ -373,7 +411,16 @@ impl FilesHome {
         hooks: Hooks,
     ) -> Result<Self, FilesHomeError> {
         #[cfg(unix)]
-        let (held, parked) = unix::hold(path, capture, readable, &hooks)?;
+        let (held, parked) = unix::hold(
+            path,
+            capture,
+            if readable {
+                unix::Admission::Readable
+            } else {
+                unix::Admission::Private
+            },
+            &hooks,
+        )?;
         #[cfg(windows)]
         let (held, parked) = {
             let _ = readable;
@@ -515,7 +562,7 @@ impl FilesHome {
     ) -> Result<Published, FilesHomeError> {
         #[cfg(unix)]
         {
-            self.write_stream_impl(rel, src, limit, cancel, Some(before_publish))
+            self.write_stream_impl(rel, src, limit, cancel, Some(before_publish), None)
         }
         #[cfg(windows)]
         {

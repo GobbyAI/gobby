@@ -272,7 +272,8 @@ counts as a Target. `target-coverage` keeps reading every path on the line.
 | Source Target | Required carrier Targets |
 | --- | --- |
 | Any path under `crates/gcore/assets/schema/migrations/`; `crates/gcore/assets/schema/baseline.sql`; or `crates/gcore/src/schema/assets.rs` | `crates/gcore/assets/schema/catalog.manifest.json`; `crates/gcore/src/grant/bundle.rs`; `crates/gcore/tests/schema_contract.rs`; `crates/gdaemon/tests/cli_contract.rs`; `src/gobby/storage/schema_expected_identity.json` |
-| Any `.py` under `src/gobby/config/` | `crates/gcore/assets/config/runtime_config_contract.json` |
+| Any `.py` under `src/gobby/config/` | `crates/gcore/assets/config/runtime_config_contract.json`; `crates/gcore/assets/config/runtime_config_registry.json` |
+| `crates/gcore/assets/config/runtime_config_registry.json` | `crates/gcore/assets/config/runtime_config_contract.json`; `crates/gruntime/assets/runtime_config_validation.json`; `docs/guides/configuration-keys.md` |
 
 Consumer coverage uses active `code_calls` rows plus `code_imports` rows whose
 importer mentions the symbol's bare name as a whole word in its indexed content

@@ -53,6 +53,9 @@ struct StartConfigChannel(Arc<ConfigEpochPublisher>, watch::Receiver<ConfigEpoch
 
 /// Give the tool registry a receiver before family preparation publishes its first epoch.
 pub(crate) fn install_config_channel(extensions: &mut Extensions) -> watch::Receiver<ConfigEpoch> {
+    if let Some(channel) = extensions.get::<StartConfigChannel>() {
+        return channel.1.clone();
+    }
     let (publisher, config) = config_channel(ConfigEpoch::unpublished());
     extensions.insert(StartConfigChannel(publisher, config.clone()));
     config
@@ -201,8 +204,12 @@ async fn prepare_from(
         crate::closure_evaluator::install(&mut parts.extensions, hooks.backend);
     }
     #[cfg(unix)]
-    let parts = crate::serve::install_mcp_runtime(parts, &activation).await;
+    let parts = crate::serve::install_mcp_runtime(parts, &activation).await?;
     let ctx = FamilyContext::new(parts);
+    crate::mcp::registry_hook::bind_tool_ai(&ctx);
+    if let Some(preview) = ctx.extension::<crate::agent_tools::PreviewCapabilities>() {
+        preview.bind(ctx.extension());
+    }
     crate::task_candidates::bind_task_candidates(&ctx);
     #[cfg(unix)]
     bind_terminal_transcripts(&ctx);

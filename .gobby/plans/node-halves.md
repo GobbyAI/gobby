@@ -199,15 +199,13 @@ gobby#15977):
 
 Writer decisions for the no-deferrals revision:
 
-25. **Loopback generation endpoints stay on the hub.** A remote spawn whose
-    resolved generation endpoint is loopback (`is_local`, from
-    `is_loopback_model_endpoint`) is refused before any row with
-    `remote_loopback_endpoint`, `stage: "none"` (hub-mode 2.5). The hub's
-    local-model preflight (`ensure_local_model`,
-    `refresh_local_model_context`) probes the hub's own loopback server, so it
-    cannot vouch for a model server on the node, and a loopback `api_base`
-    names a different server on each machine. A non-loopback endpoint is
-    carried in the payload and reaches the node unchanged.
+25. **A loopback generation endpoint means the machine the agent runs on.**
+    Josh, 2026-12-28, 2:54 PM Central: "localhost should mean the local
+    machine the agent is on." A remote spawn on such an endpoint is sent like
+    any other: its `api_base` is carried in the payload and reaches the node
+    unchanged. This replaces the earlier decision, which refused that spawn on
+    the hub. To use the hub's own model server from a node, the endpoint names
+    the hub's network address.
 26. **The provider token lives only in memory and the provider's
     environment.** `api_token` crosses the key-authenticated node channel
     inside `agent.spawn`. The node keeps it in the in-memory launch job, puts
@@ -2766,9 +2764,8 @@ change in one commit, because the shared corpus fails on either side alone.
 - The contract document:
   - "v1 commands" becomes "Commands", and the version 2 payload table
     replaces the version 1 table;
-  - the hub-flow table drops `remote_resume_unsupported` and adds
-    `remote_loopback_endpoint` (Decision 25), and the hub route table adds
-    `run_not_found` (404);
+  - the hub-flow table drops `remote_resume_unsupported`, and the hub route
+    table adds `run_not_found` (404);
   - the report section documents `pane`, `sandbox` and their fields;
   - the node duties say the node observes `timeout_seconds` and its pane
     states and asks the hub to terminate (Decision 30), that each report
@@ -2793,8 +2790,8 @@ change in one commit, because the shared corpus fails on either side alone.
     model that `_PARSERS` reaches, recursively through nested models, and
     asserts that each appears backticked in the document. It also asserts
     that `CONTRACT_VERSION`, the four new body paths, `run_not_found`,
-    `remote_loopback_endpoint`, `spawn_agent requires managed SRT` and
-    `300 seconds` appear and that `remote_resume_unsupported` does not.
+    `spawn_agent requires managed SRT` and `300 seconds` appear and that
+    `remote_resume_unsupported` and `remote_loopback_endpoint` do not.
   - `test_fields_not_carried_matches_spawn_request` collects the backticked
     names before each colon in the "Fields not carried" section and asserts
     that they equal
@@ -2822,8 +2819,8 @@ change in one commit, because the shared corpus fails on either side alone.
     `prepare_terminal_spawn` before it sends, and agy's second merge is
     redundant on that path.
   - `claimed_session_id`, `machine_id` and `is_local`: run-row attributes
-    the hub records. A loopback endpoint is refused (Decision 25), and node
-    bodies name no machine.
+    the hub records. `is_local` also marks a run on a loopback endpoint of
+    its node (Decision 25). Node bodies name no machine.
   - `requested_reasoning_effort`, `reasoning_required`, `reasoning_status`
     and `reasoning_message`: the hub resolves reasoning and records it;
     the node gets the effective effort as `reasoning_effort`.
@@ -2849,7 +2846,7 @@ Verification planned:
 - 3.1.1 - Every corpus message, including one of each new body and answer, a spawn with an `existing` workspace, a report agent with a `pane` and a `sandbox`, and an exit with a `sandbox`, round-trips through the Rust models with `v` equal to `CONTRACT_VERSION`, and an unknown field fails. test: `crates/gdaemon/tests/node_command_corpus.rs::corpus_round_trips`.
 - 3.1.2 - The same corpus round-trips through the Python models with `v` equal to `CONTRACT_VERSION`, and an unknown field fails. test: `tests/hub/test_node_command_corpus.py::test_corpus_round_trips`.
 - 3.1.3 - Each new body refuses a `machine_id`, a spawn payload with version 1's `sandbox.network` or with `env` or `cwd` fails, an `existing` workspace without a `path` or a `path` with another mode fails, and a 1,001-entry report fails. test: `tests/hub/test_node_command_corpus.py::test_node_bodies_name_no_machine`.
-- 3.1.4 - The contract document names every field of every version 2 model, including the `existing` workspace, the pane block, the sandbox record and the four new bodies, and states `run_not_found`, `remote_loopback_endpoint`, the node's managed-SRT refusal and the 300-second preparation deadline, and no longer lists `remote_resume_unsupported`. test: `tests/hub/test_node_command_corpus.py::test_contract_doc_covers_version_2`.
+- 3.1.4 - The contract document names every field of every version 2 model, including the `existing` workspace, the pane block, the sandbox record and the four new bodies, and states `run_not_found`, the node's managed-SRT refusal and the 300-second preparation deadline, and no longer lists `remote_resume_unsupported`. test: `tests/hub/test_node_command_corpus.py::test_contract_doc_covers_version_2`.
 - 3.1.5 - The contract document's "Fields not carried" section names exactly the `SpawnRequest` fields that `SpawnPayload` lacks, each with its reason. test: `tests/hub/test_node_command_corpus.py::test_fields_not_carried_matches_spawn_request`.
 - 3.1.6 - A report whose `attention.fingerprint` or `attention.payload.fingerprint` holds `sk-ABCDEFGHIJKLMNOPQRSTUV`, 63 hex characters or uppercase hex, or whose `sandbox` holds such a `policy_hash`, a `runtime_version` of `sk-ABCDEFGHIJKLMNOPQRSTUV` or `0.0.79-x`, an operation name outside the pattern, the operation name `sk-abcdefghijklmnopqrstuv`, a negative count or 101 events, fails the Python parse, and the same report with valid digests, `runtime_version` `0.0.79` and the operation names `file-write-create`, `file-write*` and `unclassified` parses with them unchanged. test: `tests/hub/test_node_command_corpus.py::test_report_digests_and_sandbox_records_validate`.
 
@@ -4529,7 +4526,7 @@ uv run gobby plans validate .gobby/plans/node-halves.md -p .
 
     3.1.4: The contract document names every field of every version 2 model, including
     the `existing` workspace, the pane block, the sandbox record and the four new
-    bodies, and states `run_not_found`, `remote_loopback_endpoint`, the node''s managed-SRT
+    bodies, and states `run_not_found`, the node''s managed-SRT
     refusal and the 300-second preparation deadline, and no longer lists `remote_resume_unsupported`.
     test: `tests/hub/test_node_command_corpus.py::test_contract_doc_covers_version_2`.
 

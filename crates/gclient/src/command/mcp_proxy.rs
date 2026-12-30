@@ -1,18 +1,27 @@
-//! Dormant operator mcp-proxy read verbs, as `gobby mcp-proxy` prints them
+//! Dormant operator mcp-proxy verbs, as `gobby mcp-proxy` prints them
 //! (`src/gobby/cli/mcp_proxy.py` and `src/gobby/cli/mcp_proxy_templates.py`).
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::click::{Arguments, Click, ValueOption};
+use super::comms::Console;
 use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
-use super::option_suggestion::no_such_option;
+use super::operator_dispatch::OperatorContext;
 use super::CommandError;
+
+mod call;
+mod discovery;
+mod oauth;
+mod registry;
 
 #[cfg(test)]
 #[path = "../../tests/mcp_proxy_verb.rs"]
@@ -46,15 +55,23 @@ const OUTSIDE_PROJECT: &str =
     "not inside a registered Gobby project; pass --global for a machine-wide instance";
 /// Python cuts a tool's brief to this many characters.
 const BRIEF_CHARACTERS: usize = 60;
+// Python gives MCP operations that can connect to a server or fetch schemas 30 seconds.
+const MCP_OPERATION_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum Kind {
     ListServers,
     ListTools,
     GetSchema,
+    CallTool,
+    Discovery(discovery::Kind),
     Status,
     ListTemplates,
     ShowTemplate,
+    Auth,
+    OAuthShape,
+    ImportServer,
+    RemoveServer,
 }
 
 /// One subcommand's Click contract.
@@ -65,8 +82,8 @@ struct Verb {
     /// The help text after the usage line.
     help: &'static str,
     switches: &'static [&'static str],
-    /// Whether `--server` (and `-s`) takes a value.
-    server: bool,
+    /// Options that take a value.
+    values: &'static [ValueOption],
     arguments: &'static [&'static str],
 }
 
@@ -83,7 +100,7 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &["--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -99,7 +116,10 @@ Options:
   --help             Show this message and exit.
 ",
         switches: &["--json"],
-        server: true,
+        values: &[ValueOption {
+            long: "--server",
+            short: Some("-s"),
+        }],
         arguments: &[],
     },
     // Python's help adds an examples paragraph that names third-party servers.
@@ -114,8 +134,99 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &[],
-        server: false,
+        values: &[],
         arguments: &["SERVER_NAME", "TOOL_NAME"],
+    },
+    Verb {
+        name: "call-tool",
+        kind: Kind::CallTool,
+        synopsis: "[OPTIONS] SERVER_NAME TOOL_NAME",
+        help: "
+  Execute a tool on an MCP server.
+
+Options:
+  -a, --arg TEXT        Tool argument in key=value format
+  -j, --json-args TEXT  Tool arguments as JSON string
+  --raw                 Output raw result without formatting
+  --help                Show this message and exit.
+",
+        switches: &["--raw"],
+        values: &[
+            ValueOption {
+                long: "--arg",
+                short: Some("-a"),
+            },
+            ValueOption {
+                long: "--json-args",
+                short: Some("-j"),
+            },
+        ],
+        arguments: &["SERVER_NAME", "TOOL_NAME"],
+    },
+    Verb {
+        name: "search-tools",
+        kind: Kind::Discovery(discovery::Kind::Search),
+        synopsis: "[OPTIONS] QUERY",
+        help: "
+  Search for tools using semantic similarity.
+
+  Examples:     gobby mcp-proxy search-tools \"query a database\"     gobby mcp-
+  proxy search-tools \"search files\" --top-k 5
+
+Options:
+  -k, --top-k INTEGER         Max results to return
+  -s, --min-similarity FLOAT  Min similarity threshold
+  -S, --server TEXT           Filter by server name
+  --json                      Output as JSON
+  --help                      Show this message and exit.
+",
+        switches: &["--json"],
+        values: &[
+            discovery::TOP_K,
+            ValueOption {
+                long: "--min-similarity",
+                short: Some("-s"),
+            },
+            ValueOption {
+                long: "--server",
+                short: Some("-S"),
+            },
+        ],
+        arguments: &["QUERY"],
+    },
+    Verb {
+        name: "recommend-tools",
+        kind: Kind::Discovery(discovery::Kind::Recommend),
+        synopsis: "[OPTIONS] TASK_DESCRIPTION",
+        help: "
+  Get AI-powered tool recommendations for a task.
+
+  Examples:     gobby mcp-proxy recommend-tools \"I need to query a database\"
+  gobby mcp-proxy recommend-tools \"Search for files\" --mode semantic     gobby
+  mcp-proxy recommend-tools \"Search for documentation\" --agent my-agent
+
+Options:
+  -a, --agent TEXT                Agent ID for filtered recommendations
+  -m, --mode [llm|semantic|hybrid]
+                                  Search mode: llm (default), semantic, or
+                                  hybrid
+  -k, --top-k INTEGER             Max results (semantic/hybrid)
+  --json                          Output as JSON
+  --help                          Show this message and exit.
+",
+        switches: &["--json"],
+        values: &[
+            ValueOption {
+                long: "--agent",
+                short: Some("-a"),
+            },
+            ValueOption {
+                long: "--mode",
+                short: Some("-m"),
+            },
+            discovery::TOP_K,
+        ],
+        arguments: &["TASK_DESCRIPTION"],
     },
     Verb {
         name: "status",
@@ -129,7 +240,7 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &["--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -145,7 +256,7 @@ Options:
   --help    Show this message and exit.
 ",
         switches: &["--global", "--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -160,167 +271,251 @@ Options:
   --help    Show this message and exit.
 ",
         switches: &["--global"],
-        server: false,
+        values: &[],
+        arguments: &["NAME"],
+    },
+    Verb {
+        name: "auth",
+        kind: Kind::Auth,
+        synopsis: "[OPTIONS] NAME",
+        help: "
+  Sign in to an HTTP/SSE MCP server in your browser.
+
+Options:
+  --global               Authorize a machine-wide instance
+  --timeout FLOAT RANGE  [default: 300; x>=1]
+  --help                 Show this message and exit.
+",
+        switches: &["--global"],
+        values: &[ValueOption {
+            long: "--timeout",
+            short: None,
+        }],
+        arguments: &["NAME"],
+    },
+    Verb {
+        name: "oauth-shape",
+        kind: Kind::OAuthShape,
+        synopsis: "[OPTIONS] NAME",
+        help: "
+  Print which stored OAuth fields exist, as types, never as values.
+
+Options:
+  --global  Inspect a machine-wide instance
+  --help    Show this message and exit.
+",
+        switches: &["--global"],
+        values: &[],
+        arguments: &["NAME"],
+    },
+    Verb {
+        name: "import-server",
+        kind: Kind::ImportServer,
+        synopsis: "[OPTIONS]",
+        help: "
+  Import MCP server(s) from various sources.
+
+  Examples:     gobby mcp-proxy import-server --from-project my-other-project
+  gobby mcp-proxy import-server --from-project prod -s context7 -s exa
+  gobby mcp-proxy import-server --github https://github.com/user/mcp-server
+  gobby mcp-proxy import-server --query \"supabase mcp server\"
+
+Options:
+  -p, --from-project TEXT  Import from another Gobby project
+  -g, --github TEXT        Import from GitHub repository URL
+  -q, --query TEXT         Search for MCP server by name/description
+  -s, --server TEXT        Specific servers to import
+  --json                   Output as JSON
+  --global                 Import as machine-wide (global) server instances
+  --help                   Show this message and exit.
+",
+        switches: &["--json", "--global"],
+        values: &[
+            ValueOption {
+                long: "--from-project",
+                short: Some("-p"),
+            },
+            ValueOption {
+                long: "--github",
+                short: Some("-g"),
+            },
+            ValueOption {
+                long: "--query",
+                short: Some("-q"),
+            },
+            ValueOption {
+                long: "--server",
+                short: Some("-s"),
+            },
+        ],
+        arguments: &[],
+    },
+    Verb {
+        name: "remove-server",
+        kind: Kind::RemoveServer,
+        synopsis: "[OPTIONS] NAME",
+        help: "
+  Remove an MCP server configuration.
+
+Options:
+  --global  Remove a machine-wide (global) server instance
+  --yes     Confirm the action without prompting.
+  --help    Show this message and exit.
+",
+        switches: &["--global", "--yes"],
+        values: &[],
         arguments: &["NAME"],
     },
 ];
 
-/// A parsed subcommand: its switches, its last `--server` value and its arguments.
-#[derive(Default)]
-struct Call<'a> {
-    switches: Vec<&'a str>,
-    server: Option<&'a str>,
-    positions: Vec<&'a str>,
-}
-
-impl Call<'_> {
-    fn has(&self, switch: &str) -> bool {
-        self.switches.contains(&switch)
-    }
-}
-
 impl Verb {
-    fn usage(&self) -> String {
-        format!("Usage: gobby mcp-proxy {} {}\n", self.name, self.synopsis)
+    fn confirm(
+        &self,
+        call: &Arguments<'_>,
+        open_console: impl FnOnce() -> std::io::Result<Console>,
+    ) -> Result<(), OperatorOutput> {
+        if matches!(self.kind, Kind::RemoveServer) && !call.has("--yes") {
+            registry::confirm_removal(open_console)?;
+        }
+        Ok(())
     }
 
-    fn usage_error(&self, message: &str) -> OperatorOutput {
-        usage_error(&self.usage(), &format!(" {}", self.name), message)
-    }
-
-    /// Parse as Click does: an unknown option refuses before `--help` prints, and `--help`
-    /// prints before missing or extra arguments are refused. The error side is a finished
-    /// output.
-    fn parse<'a>(&self, arguments: &'a [String]) -> Result<Call<'a>, OperatorOutput> {
-        let mut call = Call::default();
-        let mut help = false;
-        let mut words = arguments.iter().map(String::as_str);
-        while let Some(word) = words.next() {
-            if word == "--" {
-                call.positions.extend(words.by_ref());
-                break;
-            }
-            if word == "-" || !word.starts_with('-') {
-                call.positions.push(word);
-                continue;
-            }
-            let attached_short = word
-                .strip_prefix("-s")
-                .filter(|value| self.server && !value.is_empty() && !word.starts_with("--"));
-            let (name, attached) = match (word.split_once('='), attached_short) {
-                (_, Some(value)) => ("-s", Some(value)),
-                (Some((name, value)), None) if name.starts_with("--") => (name, Some(value)),
-                _ if word.starts_with("--") => (word, None),
-                // Click reports a short cluster by its first letter.
-                _ => (
-                    word.char_indices()
-                        .nth(2)
-                        .map_or(word, |(end, _)| &word[..end]),
-                    None,
-                ),
-            };
-            if self.server && matches!(name, "--server" | "-s") {
-                let value = attached
-                    .or_else(|| words.next())
-                    .ok_or_else(|| option_value_error(name, "requires an argument"))?;
-                call.server = Some(value);
-            } else if name == "--help" || self.switches.contains(&name) {
-                if attached.is_some() {
-                    return Err(option_value_error(name, "does not take a value"));
-                }
-                if name == "--help" {
-                    help = true;
-                } else {
-                    call.switches.push(name);
-                }
-            } else {
-                let server = self.server.then_some("--server");
-                let long_options: Vec<&str> = std::iter::once("--help")
-                    .chain(self.switches.iter().copied())
-                    .chain(server)
-                    .collect();
-                return Err(self.usage_error(&no_such_option(name, &long_options)));
-            }
+    fn parse<'a>(&self, arguments: &'a [String]) -> Result<Arguments<'a>, OperatorOutput> {
+        let click = Click {
+            command: &format!("mcp-proxy {}", self.name),
+            usage: &format!("Usage: gobby mcp-proxy {} {}\n", self.name, self.synopsis),
+        };
+        let call = click.parse(arguments, self.switches, self.values)?;
+        if call.has("--help") {
+            return Err(click.help(self.help));
         }
-        if help {
-            return Err(printed(format!("{}{}", self.usage(), self.help)));
-        }
-        if let Some(missing) = self.arguments.get(call.positions.len()) {
-            return Err(self.usage_error(&format!("Missing argument '{missing}'.")));
-        }
-        let extra = &call.positions[self.arguments.len()..];
-        if !extra.is_empty() {
-            let noun = if extra.len() == 1 {
-                "argument"
-            } else {
-                "arguments"
-            };
-            return Err(self.usage_error(&format!(
-                "Got unexpected extra {noun} ({})",
-                extra.join(" ")
-            )));
-        }
+        click.exact_positions(&call.positions, self.arguments)?;
         Ok(call)
     }
 }
 
-/// Run the words after `mcp-proxy`. `cwd` locates the project marker.
-pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
-    dispatch(arguments, cwd, client)
-        .await
-        .unwrap_or_else(|output| output)
+/// Run the words after `mcp-proxy`. Local shape inspection needs no HTTP client.
+pub async fn run_operator(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    run_with_relay(arguments, context, &mut |message| {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(message.as_bytes());
+        let _ = stdout.flush();
+    })
+    .await
 }
 
-/// The error side is a finished output: help, a usage error or a failed request.
-async fn dispatch(
+async fn run_with_relay(
+    arguments: &[String],
+    context: &OperatorContext,
+    emit_relay: &mut (dyn FnMut(&str) + Send),
+) -> OperatorOutput {
+    let (verb, call) = match parse(arguments) {
+        Ok(command) => command,
+        Err(output) => return output,
+    };
+    if let Err(output) = verb.confirm(&call, Console::stdin) {
+        return output;
+    }
+    let global = call.has("--global");
+    let result = match verb.kind {
+        Kind::Auth => {
+            let timeout = match call.value("--timeout").map(oauth::timeout).transpose() {
+                Ok(timeout) => timeout.unwrap_or(300.0),
+                Err(message) => {
+                    return Click {
+                        command: "mcp-proxy auth",
+                        usage: "Usage: gobby mcp-proxy auth [OPTIONS] NAME\n",
+                    }
+                    .usage_error(&message);
+                }
+            };
+            oauth::auth(context, call.positions[0], global, timeout, emit_relay).await
+        }
+        Kind::OAuthShape => oauth::shape(context, call.positions[0], global).await,
+        _ => match context.client() {
+            Ok(client) => dispatch(verb, &call, &context.cwd, &client).await,
+            Err(error) => return OperatorOutput::from_error(error),
+        },
+    };
+    result.unwrap_or_else(failure)
+}
+
+#[cfg(test)]
+pub(super) async fn run(
     arguments: &[String],
     cwd: &Path,
     client: &OperatorClient,
-) -> Result<OperatorOutput, OperatorOutput> {
-    let Some((word, rest)) = arguments.split_first() else {
-        return Err(OperatorOutput {
-            exit: 2,
-            stderr: format!("{GROUP_USAGE}{GROUP_HELP}"),
-            ..OperatorOutput::default()
-        });
+) -> OperatorOutput {
+    run_with_input(arguments, cwd, client, "").await
+}
+
+#[cfg(test)]
+async fn run_with_input(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+    input: &str,
+) -> OperatorOutput {
+    let (verb, call) = match parse(arguments) {
+        Ok(command) => command,
+        Err(output) => return output,
     };
-    let verb = match word.as_str() {
-        "--help" => return Ok(printed(format!("{GROUP_USAGE}{GROUP_HELP}"))),
-        option if option.starts_with('-') && option != "-" => {
-            let name = if option.starts_with("--") {
-                option.split_once('=').map_or(option, |(name, _)| name)
-            } else {
-                option
-                    .char_indices()
-                    .nth(2)
-                    .map_or(option, |(end, _)| &option[..end])
-            };
-            if name == "--help" {
-                return Err(option_value_error(name, "does not take a value"));
-            }
-            return Err(usage_error(
-                GROUP_USAGE,
-                "",
-                &no_such_option(name, &["--help"]),
-            ));
-        }
-        name => VERBS
-            .iter()
-            .find(|verb| verb.name == name)
-            .ok_or_else(|| usage_error(GROUP_USAGE, "", &format!("No such command '{name}'.")))?,
+    if let Err(output) = verb.confirm(&call, || Ok(Console::scripted(input))) {
+        return output;
+    }
+    dispatch(verb, &call, cwd, client)
+        .await
+        .unwrap_or_else(failure)
+}
+
+fn parse(arguments: &[String]) -> Result<(&'static Verb, Arguments<'_>), OperatorOutput> {
+    let click = Click {
+        command: "mcp-proxy",
+        usage: GROUP_USAGE,
     };
-    let call = verb.parse(rest)?;
+    let (name, rest) = click.subcommand(arguments, GROUP_HELP)?;
+    let verb = VERBS
+        .iter()
+        .find(|verb| verb.name == name)
+        .ok_or_else(|| click.unknown_command(name))?;
+    Ok((verb, verb.parse(rest)?))
+}
+
+async fn dispatch(
+    verb: &Verb,
+    call: &Arguments<'_>,
+    cwd: &Path,
+    client: &OperatorClient,
+) -> Result<OperatorOutput, CommandError> {
     let json = call.has("--json");
     let global = call.has("--global");
-    let result = match verb.kind {
+    match verb.kind {
         Kind::ListServers => list_servers(cwd, client, json).await,
-        Kind::ListTools => list_tools(cwd, client, call.server, json).await,
+        Kind::ListTools => list_tools(cwd, client, call.value("--server"), json).await,
         Kind::GetSchema => get_schema(cwd, client, call.positions[0], call.positions[1]).await,
+        Kind::CallTool => call::run(cwd, client, call).await,
+        Kind::Discovery(kind) => {
+            let request = match discovery::Request::parse(kind, call) {
+                Ok(request) => request,
+                Err(message) => {
+                    return Ok(Click {
+                        command: &format!("mcp-proxy {}", verb.name),
+                        usage: &format!("Usage: gobby mcp-proxy {} {}\n", verb.name, verb.synopsis),
+                    }
+                    .usage_error(&message));
+                }
+            };
+            request.run(cwd, client).await
+        }
         Kind::Status => status(client, json).await,
         Kind::ListTemplates => list_templates(cwd, client, global, json).await,
         Kind::ShowTemplate => show_template(cwd, client, global, call.positions[0]).await,
-    };
-    result.map_err(failure)
+        Kind::ImportServer => registry::import(cwd, client, call).await,
+        Kind::RemoveServer => registry::remove(cwd, client, global, call.positions[0]).await,
+        Kind::Auth | Kind::OAuthShape => {
+            Err(CommandError::usage("OAuth requires an operator context"))
+        }
+    }
 }
 
 async fn list_servers(
@@ -334,7 +529,7 @@ async fn list_servers(
         .map(|id| ("project_id", id))
         .into_iter()
         .collect();
-    let result = get(client, &["api", "mcp", "servers"], &query).await?;
+    let result = get_inventory(client, &["api", "mcp", "servers"], &query).await?;
     if json {
         return OperatorOutput::json(&result);
     }
@@ -374,7 +569,7 @@ async fn list_tools(
     if let Some(project) = project.as_deref() {
         query.push(("project_id", project));
     }
-    let result = get(client, &["api", "mcp", "tools"], &query).await?;
+    let result = get_inventory(client, &["api", "mcp", "tools"], &query).await?;
     if json {
         return OperatorOutput::json(&result);
     }
@@ -421,19 +616,20 @@ async fn get_schema(
         body.insert("project_id".to_owned(), Value::from(project));
     }
     let reply = client
-        .request(
+        .request_with_deadline(
             Method::POST,
             &["api", "mcp", "tools", "schema"],
             &[],
             None,
             Some(&Value::Object(body)),
+            MCP_OPERATION_DEADLINE,
         )
         .await?;
     OperatorOutput::json(&reply_body(reply)?)
 }
 
 async fn status(client: &OperatorClient, json: bool) -> Result<OperatorOutput, CommandError> {
-    let result = get(client, &["api", "mcp", "status"], &[]).await?;
+    let result = get_inventory(client, &["api", "mcp", "status"], &[]).await?;
     if json {
         return OperatorOutput::json(&result);
     }
@@ -584,6 +780,17 @@ async fn get(
     reply_body(reply)
 }
 
+async fn get_inventory(
+    client: &OperatorClient,
+    path: &[&str],
+    query: &[(&str, &str)],
+) -> Result<Value, CommandError> {
+    let reply = client
+        .request_with_deadline(Method::GET, path, query, None, None, MCP_OPERATION_DEADLINE)
+        .await?;
+    reply_body(reply)
+}
+
 /// Python's `call_mcp_api`: any reply but 200 is refused with its body. A 5xx is described by
 /// its status alone, because its body can quote backend output.
 fn reply_body(reply: OperatorReply) -> Result<Value, CommandError> {
@@ -635,27 +842,6 @@ fn failure(error: CommandError) -> OperatorOutput {
     OperatorOutput {
         exit: error.code,
         stderr: format!("Error: {}\n", error.message),
-        ..OperatorOutput::default()
-    }
-}
-
-/// Python prints these errors without the usage block.
-fn option_value_error(option: &str, problem: &str) -> OperatorOutput {
-    OperatorOutput {
-        exit: 2,
-        stderr: format!("Error: Option '{option}' {problem}.\n"),
-        ..OperatorOutput::default()
-    }
-}
-
-/// The message may quote arguments, so it is escaped here.
-fn usage_error(usage: &str, verb: &str, message: &str) -> OperatorOutput {
-    let message = escape_terminal_text(message);
-    OperatorOutput {
-        exit: 2,
-        stderr: format!(
-            "{usage}Try 'gobby mcp-proxy{verb} --help' for help.\n\nError: {message}\n"
-        ),
         ..OperatorOutput::default()
     }
 }

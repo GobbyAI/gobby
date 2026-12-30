@@ -214,7 +214,7 @@ impl End {
 }
 
 /// The watch over one connection's credential.
-pub(super) struct Lifetime {
+pub(crate) struct Lifetime {
     credential: Credential,
     timing: ChannelTiming,
     /// Subscribed before the first proof, so no change falls between the two.
@@ -238,18 +238,30 @@ impl Lifetime {
     /// is dropped before the end is returned, so nothing it would have done follows. Only an
     /// upgrade that did not come through a front door has no `lifetime`.
     pub(super) async fn guard(lifetime: Option<Self>, work: impl Future) -> Option<End> {
+        Self::run(lifetime, false, work).await.err()
+    }
+
+    /// HTTP streams require a standing proof before their work or first event.
+    pub(crate) async fn proven<T>(self, work: impl Future<Output = T>) -> Option<T> {
+        Self::run(Some(self), true, work).await.ok()
+    }
+
+    async fn run<T>(
+        lifetime: Option<Self>,
+        require_proof: bool,
+        work: impl Future<Output = T>,
+    ) -> Result<T, End> {
         let Some(Self {
             credential,
             timing,
             mut changed,
         }) = lifetime
         else {
-            work.await;
-            return None;
+            return Ok(work.await);
         };
         let mut work = pin!(work);
-        let mut started = false;
-        // The upgrade itself was the first proof. Only another one moves this clock.
+        let mut ready = false;
+        // Time from admission until a standing proof succeeds.
         let mut proven = Instant::now();
         let mut expiry = None;
         // A failed proof does not wait for the period while this is set.
@@ -257,18 +269,20 @@ impl Lifetime {
         loop {
             let proof = tokio::select! {
                 biased;
-                () = until(expiry) => return Some(End::Gone),
+                () = until(expiry) => return Err(End::Gone),
                 proof = timeout(timing.recheck_deadline, credential.standing()) => proof,
-                () = sleep_until(proven + timing.idle_timeout) => return Some(End::Unproven),
-                _ = &mut work, if started => return None,
+                () = sleep_until(proven + timing.idle_timeout) => return Err(End::Unproven),
+                result = &mut work, if ready && !require_proof => return Ok(result),
             };
+            ready = !require_proof;
             match proof {
                 Ok(Ok(Standing::Good { left })) => {
                     proven = Instant::now();
                     expiry = left.map(|left| proven + left);
                     owed = false;
+                    ready = true;
                 }
-                Ok(Ok(Standing::Gone)) => return Some(End::Gone),
+                Ok(Ok(Standing::Gone)) => return Err(End::Gone),
                 Ok(Err(Unreadable)) => tracing::warn!(
                     credential = credential.kind(),
                     "public socket credential check failed; the socket stays open for now"
@@ -278,7 +292,7 @@ impl Lifetime {
                     "public socket credential check timed out; the socket stays open for now"
                 ),
             }
-            started = true;
+            owed |= !ready;
             let pause = if owed {
                 RETRY.min(timing.key_recheck)
             } else {
@@ -286,11 +300,11 @@ impl Lifetime {
             };
             tokio::select! {
                 biased;
-                () = until(expiry) => return Some(End::Gone),
-                () = sleep_until(proven + timing.idle_timeout) => return Some(End::Unproven),
+                () = until(expiry) => return Err(End::Gone),
+                () = sleep_until(proven + timing.idle_timeout) => return Err(End::Unproven),
                 () = signalled(&mut changed) => owed = true,
                 () = tokio::time::sleep(pause) => {}
-                _ = &mut work => return None,
+                result = &mut work, if ready => return Ok(result),
             }
         }
     }
@@ -315,6 +329,15 @@ pub(crate) fn changes_credentials(method: &Method, path: &str) -> bool {
 }
 
 impl NativeWs {
+    /// Recheck the credential carried by an admitted HTTP stream using socket timing.
+    pub(crate) fn http_lifetime(
+        &self,
+        state: &FrontDoorState,
+        request: &Request<Body>,
+    ) -> Option<Lifetime> {
+        self.lifetime(Credential::presented(state, EntryMode::Browser, request).ok())
+    }
+
     /// Admits one public upgrade the front door routed here, for as long as the credential
     /// it presented holds.
     pub(crate) async fn accept_from(

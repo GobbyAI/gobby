@@ -22,11 +22,17 @@ mod host_lifecycle;
 #[path = "leases.rs"]
 mod leases;
 
+#[path = "local_spawn.rs"]
+mod local_spawn;
+
 #[path = "protocol_contract.rs"]
 mod protocol_contract;
 
 #[path = "reconcile.rs"]
 mod reconcile;
+
+#[path = "settler.rs"]
+mod settler;
 mod verified_submit;
 
 #[path = "write_coordinator.rs"]

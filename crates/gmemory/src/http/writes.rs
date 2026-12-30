@@ -19,6 +19,7 @@ use uuid::Uuid;
 use super::{PREFIX, StoreState, error, internal_error, unavailable};
 use crate::{
     mark_due::Scheduled,
+    mcp::surface::class,
     store::{MemoryStore, MemoryType, StoreError},
     write::{
         policy::{MAX_SUPERSEDES, ScopeError, WriteScope, over_content_cap},
@@ -29,7 +30,7 @@ use crate::{
 
 type WriteReply = Result<Response, Failure>;
 
-enum Failure {
+pub(crate) enum Failure {
     Refused(Refusal),
     Reply(StatusCode, Json<Value>),
 }
@@ -107,7 +108,7 @@ async fn create(State(state): State<StoreState>, parts: Parts, body: Bytes) -> W
     detached(async move {
         let store = started(&state)?;
         let created = store.create(&new).await.map_err(|error| {
-            log::error!("Failed to create memory: {error}");
+            tracing::error!(error_class = class(&error), "Failed to create memory");
             internal_error()
         })?;
         for id in &new.supersedes {
@@ -287,7 +288,7 @@ fn failure(raw_id: &str, cause: &StoreError) -> Failure {
         StoreError::NotFound => error(StatusCode::NOT_FOUND, &format!("Memory {raw_id} not found")),
         StoreError::Rejected(message) => error(StatusCode::NOT_FOUND, message),
         cause => {
-            log::error!("Memory write failed: {cause}");
+            tracing::error!(error_class = class(cause), "Memory write failed");
             internal_error()
         }
     }
@@ -295,13 +296,13 @@ fn failure(raw_id: &str, cause: &StoreError) -> Failure {
 }
 
 /// A JSON body validated field by field, with the errors FastAPI reports for it.
-struct Fields {
+pub(crate) struct Fields {
     body: Map<String, Value>,
     errors: Vec<Value>,
 }
 
 impl Fields {
-    fn required(headers: &HeaderMap, bytes: &Bytes) -> Result<Self, Failure> {
+    pub(crate) fn required(headers: &HeaderMap, bytes: &Bytes) -> Result<Self, Failure> {
         Self::optional_body(headers, bytes)?.ok_or_else(|| {
             unprocessable(vec![json!({
                 "type": "missing", "loc": ["body"], "msg": "Field required", "input": null
@@ -347,7 +348,7 @@ impl Fields {
         }
     }
 
-    fn finish(self) -> Result<(), Failure> {
+    pub(crate) fn finish(self) -> Result<(), Failure> {
         if self.errors.is_empty() {
             Ok(())
         } else {
@@ -413,7 +414,7 @@ impl Fields {
         text
     }
 
-    fn optional_text(&mut self, name: &str) -> Option<String> {
+    pub(crate) fn optional_text(&mut self, name: &str) -> Option<String> {
         self.optional(name, Self::text)
     }
 
@@ -432,7 +433,7 @@ impl Fields {
     }
 
     /// A field with a default, where null is invalid.
-    fn defaulted<T>(
+    pub(crate) fn defaulted<T>(
         &mut self,
         name: &str,
         default: T,
@@ -482,7 +483,7 @@ impl Fields {
     }
 
     /// The JSON forms Pydantic reads as a boolean.
-    fn boolean(&mut self, loc: Value, input: Value) -> Option<bool> {
+    pub(crate) fn boolean(&mut self, loc: Value, input: Value) -> Option<bool> {
         let parsed = match &input {
             Value::Bool(value) => Some(*value),
             Value::Number(number) => match number.as_f64() {

@@ -349,6 +349,14 @@ fn observe_sequence(case: Case, sequence: &Sequence) -> Result<Seen> {
                     },
                 }))
                 .context("resolve the admitted fixture caller")?;
+            if case.bearer_session == FOREIGN_SESSION {
+                assert_eq!(
+                    result,
+                    json!({"success": false, "error": "policy evaluation refused"}),
+                    "a caller that is not the session's gets no native tool",
+                );
+                continue;
+            }
             assert_eq!(
                 result.get("arguments"),
                 Some(&json!({"label": "after"})),
@@ -505,10 +513,10 @@ fn a_bearer_for_another_session_marks_nothing() -> Result<()> {
         rewrite: false,
         replies: vec![after_reply(Some(true))],
     })?;
-    assert_eq!(
-        seen.phases,
-        ["after"],
-        "the call was admitted and the worker answered its after phase"
+    assert!(
+        seen.phases.is_empty(),
+        "the refused call reached no worker phase: {:?}",
+        seen.phases
     );
     assert_eq!(
         seen.duplicates,

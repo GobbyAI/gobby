@@ -29,7 +29,7 @@ impl Folder {
     }
 
     pub(in crate::files_home) fn hold_private(path: &Path) -> Result<Self, FilesHomeError> {
-        let (held, _) = super::hold(path, false, false, &Hooks::default())?;
+        let (held, _) = super::hold(path, false, super::Admission::Private, &Hooks::default())?;
         Ok(Self(held.root))
     }
 

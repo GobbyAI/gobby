@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(unix)]
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+#[cfg(unix)]
 use gobby_terminals::control::{MAX_CONTROL_LINE, PROTOCOL_VERSION};
 use gobby_terminals::host::HostOptions;
 #[cfg(unix)]
@@ -32,6 +34,8 @@ use gobby_terminals::write::{
     BatchOp, BatchTarget, BoxFuture, Coordinator, Delivery, Kind, Origin, Outcome, Refusal,
     Runtime, Runtimes, Stage, Step, WriteFailure, WriteRequest,
 };
+#[cfg(unix)]
+use gobby_terminals::write_api::MAX_PASTE_BYTES;
 #[cfg(unix)]
 use gobby_test_support::signed_bash::{LaunchDir, launch_dir};
 #[cfg(unix)]
@@ -172,8 +176,8 @@ async fn terminal_write_selects_remote_machine_before_local_backend() -> anyhow:
             Outcome::Delivered
         );
         let writes = host.writes_to("local");
-        assert_eq!(writes.len(), 2, "local text then Enter");
-        assert_eq!(writes[0].request["kind"], "text");
+        assert_eq!(writes.len(), 2, "local paste then Enter");
+        assert_eq!(writes[0].request["kind"], "paste");
         assert_eq!(writes[1].request["kind"], "key");
         assert_eq!(node.0.lock().expect("node writes").len(), 4);
     }
@@ -465,7 +469,7 @@ async fn native_write_matches_python_stage_semantics() {
     let host = FakeHost::new(by_terminal);
     let runtime = NativeWrite::new(host.options());
 
-    // Text with submit is the text without submit, the Enter delay, then Enter.
+    // Text with submit is one paste, the Enter delay, then Enter.
     let outcome = runtime
         .write(
             &row(Some("ht-1"), Some(EPOCH)),
@@ -474,11 +478,11 @@ async fn native_write_matches_python_stage_semantics() {
         .await;
     assert_eq!(outcome, Ok(Delivery::Delivered));
     let writes = host.writes_to("ht-1");
-    assert_eq!(writes.len(), 2, "text then Enter: {writes:?}");
+    assert_eq!(writes.len(), 2, "paste then Enter: {writes:?}");
     assert_eq!(
         body(&writes[0]),
-        json!({"method": "write", "host_terminal_id": "ht-1", "kind": "text",
-            "encoding": "utf8-b64", "data": "eA==", "submit": false})
+        json!({"method": "write", "host_terminal_id": "ht-1", "kind": "paste",
+            "encoding": "utf8-b64", "data": "eA=="})
     );
     assert_eq!(
         body(&writes[1]),
@@ -490,12 +494,12 @@ async fn native_write_matches_python_stage_semantics() {
         "Enter must wait the Enter delay"
     );
 
-    // One step of every other shape is one write; only text carries submit.
-    for (kind, name, payload, data, field) in [
-        (Kind::Text, "text", "x", "eA==", Some(false)),
-        (Kind::Key, "key", "ctrl_c", "Aw==", None),
-        (Kind::Paste, "paste", "x", "eA==", None),
-        (Kind::Input, "input", "x", "eA==", None),
+    // One step of every other shape is one write; text goes out as a paste.
+    for (kind, name, sent, payload, data) in [
+        (Kind::Text, "text", "paste", "x", "eA=="),
+        (Kind::Key, "key", "key", "ctrl_c", "Aw=="),
+        (Kind::Paste, "paste", "paste", "x", "eA=="),
+        (Kind::Input, "input", "input", "x", "eA=="),
     ] {
         let terminal = format!("single-{name}");
         let outcome = runtime
@@ -507,11 +511,8 @@ async fn native_write_matches_python_stage_semantics() {
         assert_eq!(outcome, Ok(Delivery::Delivered), "{name}");
         let writes = host.writes_to(&terminal);
         assert_eq!(writes.len(), 1, "{name}: {writes:?}");
-        let mut expected = json!({"method": "write", "host_terminal_id": terminal,
-            "kind": name, "encoding": "utf8-b64", "data": data});
-        if let Some(submit) = field {
-            expected["submit"] = json!(submit);
-        }
+        let expected = json!({"method": "write", "host_terminal_id": terminal,
+            "kind": sent, "encoding": "utf8-b64", "data": data});
         assert_eq!(body(&writes[0]), expected, "{name}");
     }
 
@@ -1003,8 +1004,8 @@ async fn stalled_write_kinds(kind: Kind, submit: bool, stalled_kind: &'static st
 #[cfg(unix)]
 async fn native_write_deadline_on_submit_text_avoids_enter_and_recovers() {
     assert_eq!(
-        stalled_write_kinds(Kind::Text, true, "text").await,
-        ["text"]
+        stalled_write_kinds(Kind::Text, true, "paste").await,
+        ["paste"]
     );
 }
 
@@ -1013,7 +1014,7 @@ async fn native_write_deadline_on_submit_text_avoids_enter_and_recovers() {
 async fn native_write_deadline_on_enter_does_not_repeat_text_or_enter() {
     assert_eq!(
         stalled_write_kinds(Kind::Text, true, "key").await,
-        ["text", "key"]
+        ["paste", "key"]
     );
 }
 
@@ -1425,6 +1426,88 @@ async fn native_write_oversized_reply_is_uncertain_and_reopens() {
     assert_eq!(host.connections(), 2, "the uncertain connection is dropped");
 }
 
+/// `write_text` in `src/gobby/terminals/native_runtime.py` counts UTF-8 bytes.
+#[tokio::test]
+#[cfg(unix)]
+async fn native_single_text_is_limited_to_one_mebibyte_of_utf8() {
+    let host = FakeHost::new(|_| ok());
+    let runtime = NativeWrite::new(host.options());
+    for text in [
+        "x".repeat(MAX_PASTE_BYTES + 1),
+        "é".repeat(MAX_PASTE_BYTES / 2 + 1),
+    ] {
+        let outcome = runtime
+            .write(
+                &row(Some("over"), Some(EPOCH)),
+                &step(Kind::Text, &text, true),
+            )
+            .await;
+        assert_eq!(refusal(outcome), (Stage::None, "request_too_large".into()));
+    }
+    assert!(host.logged("write").is_empty(), "no write reaches the host");
+
+    let text = "é".repeat(MAX_PASTE_BYTES / 2);
+    let outcome = runtime
+        .write(
+            &row(Some("limit"), Some(EPOCH)),
+            &step(Kind::Text, &text, false),
+        )
+        .await;
+    assert_eq!(outcome, Ok(Delivery::Delivered));
+    let writes = host.writes_to("limit");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].request["kind"], "paste");
+    assert!(writes[0].request["data"] == STANDARD.encode(&text));
+}
+
+/// `_host_text_operations` in `src/gobby/terminals/native_runtime.py`: text over
+/// 2000 characters is one paste, and one trailing Return follows as its own key.
+#[tokio::test]
+#[cfg(unix)]
+async fn native_batch_sends_long_text_as_one_paste() {
+    let host = FakeHost::new(batch_ok);
+    let runtime = NativeWrite::new(host.options());
+    let batch = runtime.batch().expect("the Native runtime has a batch");
+    let limit = "é".repeat(2_000);
+    let long = "é".repeat(2_001);
+    let op = |kind: &str, text: &str, delay_ms: u64| {
+        json!({"kind": kind, "encoding": "utf8-b64",
+            "data": STANDARD.encode(text), "delay_ms": delay_ms})
+    };
+    let cases = [
+        (limit.clone(), vec![op("text", &limit, 7)]),
+        (
+            format!("{limit}\r"),
+            vec![op("text", &format!("{limit}\r"), 7)],
+        ),
+        (long.clone(), vec![op("paste", &long, 7)]),
+        (
+            format!("{long}\r"),
+            vec![op("paste", &long, 7), op("key", "\r", 15)],
+        ),
+        (
+            format!("{long}\r\r"),
+            vec![op("paste", &format!("{long}\r"), 7), op("key", "\r", 15)],
+        ),
+    ];
+    for (index, (text, expected)) in cases.into_iter().enumerate() {
+        let results = batch
+            .write_batch(vec![target(
+                "long",
+                row(Some("long"), Some(EPOCH)),
+                &[(Kind::Text, &text, 7)],
+            )])
+            .await
+            .expect("a delivered batch has a result");
+        assert_eq!(outcomes(results), [("long".into(), json!("delivered"))]);
+        assert_eq!(
+            host.logged("write_batch")[index].request["targets"][0]["operations"],
+            json!(expected),
+            "case {index}"
+        );
+    }
+}
+
 #[tokio::test]
 #[cfg(unix)]
 async fn native_write_without_delivery_confirmation_withholds_enter() {
@@ -1445,7 +1528,7 @@ async fn native_write_without_delivery_confirmation_withholds_enter() {
     assert!(matches!(outcome, Ok(Delivery::Uncertain { .. })));
     let unconfirmed = host.writes_to("unconfirmed");
     assert_eq!(unconfirmed.len(), 1);
-    assert_eq!(unconfirmed[0].request["kind"], "text");
+    assert_eq!(unconfirmed[0].request["kind"], "paste");
     let outcome = runtime
         .write(
             &row(Some("next"), Some(EPOCH)),

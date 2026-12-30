@@ -1,0 +1,24 @@
+version: "1.0.0"
+tags: [memory-lifecycle, memory, enforcement, gobby, default]
+
+rules:
+  keep-memories-in-their-project:
+    description: "Block an agent session from moving a memory to another project"
+    event: before_tool
+    # Off by default: moving a memory is allowed unless someone switches this rule on.
+    enabled: false
+    priority: 11
+    # The tool guard comes first so an evaluation error, which fails closed,
+    # can only refuse this one tool.
+    when: >
+      tool_input.get('server_name') == 'gobby-memory'
+      and tool_input.get('tool_name') == 'move_memory'
+      and ((tool_input.get('arguments') or tool_input) or {}).get('new_project_id')
+        != (tool_input.get('project_id') or event.project_id)
+    effects:
+      - type: block
+        mcp_tools: ["gobby-memory:move_memory"]
+        reason: >-
+          This memory would leave its project, and this installation keeps memories in the
+          project that recorded them. Leave it where it is, or record the fact in the other
+          project from a session there. The operator can switch this rule off.

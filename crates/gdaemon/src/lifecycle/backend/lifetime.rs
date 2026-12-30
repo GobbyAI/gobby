@@ -137,7 +137,10 @@ impl BackendSupervisor {
         if gated.is_none() {
             // Either failure is the lifetime's error and still reaches the release below.
             let admitted = match admit(self.fence.clone()).await {
-                Ok(()) => self.start_lease_work().await,
+                Ok(()) => {
+                    self.start_serving_chat();
+                    self.start_lease_work().await
+                }
                 Err(error) => Err(error),
             };
             if let Err(error) = admitted {
@@ -151,12 +154,27 @@ impl BackendSupervisor {
                 self.settle_pulse(&mut pulse, None).await;
                 Ok(exit)
             } else {
+                // A failure starting lease work can occur after Chat has been admitted.
+                let mut pulse = Pulse::new(self);
+                pulse
+                    .through(None, self.retire_serving_chat(None, false))
+                    .await;
+                self.settle_pulse(&mut pulse, None).await;
                 result
             }
         } else {
             let mut pulse = Pulse::new(self);
             let result = self.supervise(&mut shutdown, &mut pulse).await;
             let exit = result.as_ref().ok().copied();
+            // A successful worker-only restart stays inside supervise. Other exits retire
+            // Chat while this lifetime still owns the serving fence.
+            let budget = *self.stop.exit_intent().borrow();
+            pulse
+                .through(
+                    exit,
+                    self.retire_serving_chat(budget, exit == Some(SupervisorExit::LeaseLost)),
+                )
+                .await;
             // A committed stop that did not respawn cuts the periodic work under its budget,
             // before any teardown is awaited.
             self.cut_on_exit(exit);
@@ -180,6 +198,7 @@ impl BackendSupervisor {
             self.settle_pulse(&mut pulse, cut_end).await;
             result
         };
+        self.finish_serving_chat().await;
         if let Some(driver) = self.recovery_driver() {
             driver.after_lifetime(&result, &**shared());
         }

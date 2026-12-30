@@ -6,13 +6,15 @@ use super::{
     ListenerShared, ServeExit, ServingConsumer, ServingRegistration, TARGET, admin_ports, ai,
     backend_table, bind, browser_testing_for,
     doors::{bind_listeners, serve_doors, shutdown_signal, signal_stop},
-    ending, entry, hook_door, load_enabled_bootstrap, native_reload, native_templates,
+    ending, entry, hook_door, load_enabled_bootstrap,
+    mcp_runtime::McpBindHost,
+    native_reload, native_templates,
     owned::{Doors, Owner, serve_owned},
     publish_start_outcome,
     routed::{RoutedActivation, routed_backend_command},
 };
 use crate::front_door::{
-    FrontDoor, FrontDoorState,
+    FrontDoor,
     admission::{agent::HubAgentAuthority, cookie::SessionCookieVerifier},
     auth::{AuthState, KeyResolver, PostgresKeyResolver},
     compare::CompareLog,
@@ -40,7 +42,6 @@ use crate::websocket::{broker::BroadcastBrokerPublisher, transport::NativeWs};
 use anyhow::{Context, Result};
 use gobby_core::{
     bootstrap::{RouteBackend, RunMode, backend_ports, bootstrap_path},
-    family::{FamilyContext, lifecycle::ActivationEntry},
     recovery_step::{RecoveryProgress, RecoveryRegistry},
 };
 use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
@@ -53,6 +54,7 @@ use std::{
 // The native owner can be enabled once every bundled kind, including skills, is ready.
 const NATIVE_BUNDLED_CONTENT: bool = false;
 const NATIVE_LANDED_IMPORT: bool = false;
+const NATIVE_EXTERNAL_MCP: bool = false;
 
 #[derive(Clone, Copy)]
 pub(super) struct TemplateFixture {
@@ -99,10 +101,12 @@ pub(super) fn raise_nofile_limit(
 pub(super) enum ServeFixture {
     #[cfg(unix)]
     PublishTemplates(TemplateFixture),
+    /// The harness's pool policy: it serves from a binary without a child watchdog.
+    NativeExternalMcp(crate::mcp_client::PoolConfig),
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
-    ObserveMemoryContext(fn(FamilyContext)),
+    ObserveMemoryContext(fn(gobby_core::family::FamilyContext)),
 }
 
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -159,6 +163,10 @@ where
     let pid_file = home.join("gobby.pid");
     let adopted = adopt_inherited_claim(&pid_file, inherited)?;
     let bootstrap = load_enabled_bootstrap(&path)?;
+    #[cfg(unix)]
+    if adopted.is_none() {
+        super::service_recovery::recover_before_service_start(&pid_file)?;
+    }
     #[cfg(unix)]
     match raise_nofile_limit(NOFILE_TARGET) {
         Ok((before, after)) => {
@@ -322,6 +330,15 @@ where
             .clone()
             .context("backend requires database_url")?;
         let broker = crate::websocket::broker::BroadcastBroker::default();
+        #[cfg(unix)]
+        let broker = match machine_id.as_ref().ok().and_then(|id| id.parse().ok()) {
+            Some(machine) => broker.with_pane_refs(crate::workspace_effects::pane_refs::start(
+                Arc::clone(&pool),
+                home.to_owned(),
+                machine,
+            )),
+            None => broker,
+        };
         let hub = PgHubStep {
             connector: Arc::new(
                 PgHubConnector::new(database_url).with_startup_diagnostics(diagnostics.clone()),
@@ -376,6 +393,7 @@ where
             let release = gate.release_port();
             extensions.insert_shared(gate);
             extensions.insert(crate::wake_host::NativeComposerLedger::default());
+            extensions.insert(crate::front_door::health::GtermHealthPort::default());
             Some(release)
         } else {
             (form == StartForm::Worker && runner == RunnerMode::Rust).then(|| {
@@ -423,6 +441,32 @@ where
             )));
             extensions.insert(mcp::registry_hook::ServeMemory(memory));
         }
+        let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
+        let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
+        let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
+            .with_policy_http(policy_http.clone());
+        let policy = hook_door::gateway(
+            &bootstrap.front_door.routes,
+            mcp::serve_policy(policy_worker()),
+            &mut extensions,
+        );
+        // Before the registry, whose management tools take the gateway's backend as they are built.
+        if runner == RunnerMode::Rust
+            && mount == GatewayMount::Native
+            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp(_))))
+        {
+            let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
+            let config = match &fixture {
+                Some(ServeFixture::NativeExternalMcp(config)) => config.clone(),
+                _ => crate::mcp_client::PoolConfig::default(),
+            };
+            extensions.insert(mcp::external::ExternalBackend::new(
+                Arc::clone(&pool),
+                home,
+                config,
+                Arc::clone(policy),
+            ));
+        }
         let worker_ops = supervisor.worker_ops();
         extensions.insert(worker_ops.clone());
         let publisher: Arc<dyn gobby_core::family::FramePublisher> =
@@ -447,15 +491,6 @@ where
             task_writes,
             close_and_landing,
         )?;
-        let target = SocketAddr::from(([127, 0, 0, 1], backend_http));
-        let policy_http = InternalCaller::for_backend(target, Arc::clone(&auth), form);
-        let policy_worker = || WorkerHandle::new(supervisor.exchange_watch())
-            .with_policy_http(policy_http.clone());
-        let policy = hook_door::gateway(
-            &bootstrap.front_door.routes,
-            mcp::serve_policy(policy_worker()),
-            &mut extensions,
-        );
         let reader = reader
             .with_native_gateway(
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
@@ -591,11 +626,17 @@ where
             #[cfg(unix)]
             supervisor.worker_ops(),
         );
-        let epoch_source = if bootstrap.front_door.routes.get("ai") == Some(&RouteBackend::Native) {
-            ai::install_native(&mut extensions, &pool, home, machine_id.as_deref().ok())?
-        } else {
-            ai::install(&mut extensions, &pool, home)
-        };
+        let epoch_source = ai::install_for_routes(
+            &mut extensions,
+            &pool,
+            home,
+            machine_id.as_deref().ok(),
+            &bootstrap.front_door.routes,
+        )?;
+        extensions.insert(Arc::clone(&epoch_source));
+        if form == StartForm::NoWorker {
+            extensions.insert(crate::active_config::Workerless::new(Arc::clone(&epoch_source)));
+        }
         if let Some(backend) = extensions.get::<mcp::external::ExternalBackend>()
             && let Some(model) = extensions.get::<gobby_ai::llm::TextGenerationService>()
         {
@@ -710,6 +751,7 @@ where
         };
         let (applier, mut first_read) = match &started {
             Ok(started) => {
+                broker.configure_queue(&started.ctx.subscribe_config().borrow());
                 let routed = RoutedActivation {
                     settings: crate::logging::LogSettings::for_home(home),
                     backend_command: routed_backend_command(form, home)?,
@@ -780,6 +822,9 @@ where
         });
         let hook_door = started.as_ref().ok().and_then(|started| hook_door::bind(&started.ctx));
         if let Ok(started) = started.as_ref() {
+            if let Some(backend) = started.ctx.extension::<mcp::external::ExternalBackend>() {
+                backend.bind_config(started.ctx.subscribe_config());
+            }
             #[cfg(all(unix, feature = "memory-recovery-fixture"))]
             if let Some(ServeFixture::ObserveMemoryContext(observe)) = fixture {
                 observe(started.ctx.clone());
@@ -815,11 +860,10 @@ where
                     .ok()
                     .and_then(|id| uuid::Uuid::parse_str(id).ok());
                 if let Some(daemon_id) = daemon_id {
-                    supervisor = supervisor.with_embedding_serving(ServingRegistration::new(
-                        Arc::clone(&pool),
-                        consumer,
-                        daemon_id,
-                    ));
+                    supervisor = supervisor.with_embedding_serving(
+                        ServingRegistration::new(Arc::clone(&pool), consumer, daemon_id)
+                            .with_memory_refill(started.ctx.clone()),
+                    );
                 } else {
                     tracing::warn!(target: TARGET, "embedding serving requires a UUID machine ID");
                 }
@@ -914,49 +958,4 @@ where
     ending::log_end(&result, stop_control.as_ref());
     entry::exit_on_readiness_failure(&result);
     result
-}
-
-struct McpBindHost(String, GatewayMount);
-
-pub(crate) async fn install_mcp_runtime(
-    mut parts: gobby_core::family::ContextParts,
-    activation: &[ActivationEntry<FrontDoorState>],
-) -> gobby_core::family::ContextParts {
-    // Start with the prepared handles. The final context also owns the runtime itself.
-    let ctx = FamilyContext::new(gobby_core::family::ContextParts {
-        publisher: Arc::clone(&parts.publisher),
-        backend: parts.backend.clone(),
-        lease: parts.lease.clone(),
-        budget: parts.budget.clone(),
-        serve_pool: parts.serve_pool.clone(),
-        config: parts.config.clone(),
-        home: parts.home.clone(),
-        degraded: Default::default(),
-        config_publisher: Arc::clone(&parts.config_publisher),
-        startup: parts.startup.clone(),
-        extensions: parts.extensions.clone(),
-    });
-    if let (Some(pool), Some(inputs)) = (
-        ctx.serve_pool(),
-        ctx.extension::<gobby_ai::switch::SwitchRouteInputs>(),
-    ) {
-        parts.extensions.insert(inputs.coordinator(pool));
-    }
-    gobby_workflows::registry::bind_export_home(&ctx);
-    mcp::registry_hook::fill_native_tools(&ctx);
-    if activation
-        .iter()
-        .any(|entry| entry.family.name() == "memory" && entry.backend == RouteBackend::Native)
-    {
-        super::embedding_generation::production::install(&ctx, &mut parts.extensions);
-    }
-    hook_door::install(&ctx, &mut parts).await;
-    if let Some(host) = ctx.extension::<McpBindHost>()
-        && host.1 == GatewayMount::Native
-    {
-        let runtime =
-            mcp::runtime::start(&ctx, &host.0, host.1, mcp::runtime::tailscale_node_name()).await;
-        parts.extensions.insert(runtime);
-    }
-    parts
 }

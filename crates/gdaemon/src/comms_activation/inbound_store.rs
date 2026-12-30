@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use super::native_actions::{NativeActions, action_session};
 use super::operator_io::{NativeOperator, is_agent_command, is_agent_menu, is_question_press};
+use super::outbound::BrowserEvents;
 use super::telegram::TelegramComms;
 
 /// `gobby_core::project::PERSONAL_PROJECT_ID`, the project of an ordinary sender's session.
@@ -40,17 +41,23 @@ pub(super) enum Answers {
         actions: Arc<NativeActions>,
         controller: TelegramActionController,
         questions: Arc<TelegramQuestionController>,
+        events: Arc<BrowserEvents>,
     },
 }
 
 impl Answers {
-    pub(super) fn native(actions: NativeActions, telegram: Arc<TelegramComms>) -> Self {
+    pub(super) fn native(
+        actions: NativeActions,
+        telegram: Arc<TelegramComms>,
+        events: Arc<BrowserEvents>,
+    ) -> Self {
         let actions = Arc::new(actions);
         let controller = TelegramActionController::new(actions.clone(), actions.sender());
         Self::Native {
             actions,
             controller,
             questions: Arc::new(TelegramQuestionController::new(telegram)),
+            events,
         }
     }
 }
@@ -343,9 +350,11 @@ impl InboundComms for HubInboundStore {
     }
 
     fn emit_message_received<'a>(&'a self, message: &'a CommsMessage) -> InboundCall<'a, ()> {
-        match self.supplied() {
-            Some(actions) => actions.emit_message_received(message),
-            None => Box::pin(async { Ok(()) }),
+        match &self.answers {
+            Answers::Supplied(actions) => actions.emit_message_received(message),
+            Answers::Native { events, .. } => {
+                Box::pin(async move { events.message_received(message) })
+            }
         }
     }
 

@@ -9,11 +9,12 @@ use regex::Regex;
 use uuid::Uuid;
 
 use crate::pystr::{lower, strip};
+use crate::reserved_names::{RESERVED, is_reserved};
 use crate::secrets::{SecretError, SecretStore};
 
 /// The encrypted value of `$1` for the nullable project `$2`: the project's own row
 /// first, else the global row. A null `$2` matches the global row alone.
-pub(crate) const SCOPED_READ: &str = "SELECT encrypted_value FROM secrets \
+pub(crate) const SCOPED_READ: &str = "SELECT encrypted_value, id, updated_at FROM secrets \
      WHERE name = $1 \
        AND project_id IN (COALESCE($2::uuid, '00000000-0000-0000-0000-000000000002'::uuid), \
                           '00000000-0000-0000-0000-000000000002'::uuid) \
@@ -144,6 +145,11 @@ async fn validated_ciphertext(
         )));
     }
     let name = normalize_and_validate_secret_name(name)?;
+    if is_reserved(&name) {
+        return Err(SecretWriteError::Invalid(format!(
+            "Invalid secret name: {RESERVED}"
+        )));
+    }
     let encrypted = store.encrypt_in(tx, plaintext).await?;
     Ok((name, encrypted))
 }
@@ -238,6 +244,13 @@ pub(crate) fn referenced_names(text: &str) -> impl Iterator<Item = String> {
 pub async fn find_persisted_secret_references(
     tx: &Transaction<'_>,
 ) -> Result<BTreeSet<String>, SecretWriteError> {
+    find_scoped_persisted_secret_references(tx, None).await
+}
+
+pub(crate) async fn find_scoped_persisted_secret_references(
+    tx: &Transaction<'_>,
+    project_id: Option<Uuid>,
+) -> Result<BTreeSet<String>, SecretWriteError> {
     let rows = tx
         .query(
             r#"SELECT value FROM config_store
@@ -246,8 +259,9 @@ pub async fn find_persisted_secret_references(
                FROM mcp_servers
                CROSS JOIN LATERAL (VALUES (env), (headers)) AS document(body)
                CROSS JOIN LATERAL
-                   jsonb_path_query(body, 'strict $.** ? (@.type() == "string")') AS held(value)"#,
-            &[],
+                   jsonb_path_query(body, 'strict $.** ? (@.type() == "string")') AS held(value)
+               WHERE $1::uuid IS NULL OR mcp_servers.project_id = $1"#,
+            &[&project_id],
         )
         .await?;
     let mut names = BTreeSet::new();

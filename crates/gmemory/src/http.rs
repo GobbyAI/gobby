@@ -1,7 +1,7 @@
 pub(crate) mod admission;
 mod graph_reads;
 mod query;
-mod writes;
+pub(crate) mod writes;
 
 use std::sync::{Arc, OnceLock};
 
@@ -74,6 +74,18 @@ pub(crate) fn record_request(method: &Method, uri: &Uri) -> bool {
     record_row(method, uri.path()).is_some()
 }
 
+pub(crate) fn graph_read_request(method: &Method, path: &str) -> bool {
+    *method == Method::GET
+        && match path.strip_prefix("/api/memories/graph") {
+            Some("" | "/counts" | "/entities") => true,
+            Some(rest) => rest
+                .strip_prefix("/entities/")
+                .and_then(|tail| tail.strip_suffix("/neighbors"))
+                .is_some_and(|key| !key.is_empty() && !key.contains('/')),
+            None => false,
+        }
+}
+
 /// The first segments of the other memory routes under the prefix.
 const LITERALS: [&str; 7] = [
     "graph",
@@ -95,8 +107,8 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(
         .route(SEARCH, get(search))
         .route("/api/memories/{memory_id}", get(one));
     let writes = writes::router();
-    let (reads, writes) = if let Some(gate) = gate {
-        let ready = (Arc::clone(&state), gate);
+    let ready = gate.map(|gate| (Arc::clone(&state), gate));
+    let (reads, writes) = if let Some(ready) = ready.clone() {
         (
             reads.route_layer(middleware::from_fn_with_state(ready.clone(), admit_ready)),
             writes
@@ -104,11 +116,12 @@ pub(crate) fn router<S: Clone + Send + Sync + 'static>(
                 .route_layer(middleware::from_fn(writes::admit_write)),
         )
     } else {
-        (reads, writes.merge(graph_reads::router()))
+        (reads, writes)
     };
     reads
         .route_layer(middleware::from_fn(admission::admit_read))
         .merge(writes)
+        .merge(graph_reads::router(ready))
         .with_state(state)
 }
 
@@ -216,9 +229,10 @@ async fn one(State(state): State<StoreState>, Path(id): Path<String>, uri: Uri) 
     {
         MemoryLookup::Found(record) => Ok(Json(record)),
         MemoryLookup::Missing => Err(error(StatusCode::NOT_FOUND, "Memory not found")),
-        MemoryLookup::Ambiguous => {
-            Err(error(StatusCode::CONFLICT, "Memory reference is ambiguous"))
-        }
+        MemoryLookup::Ambiguous(candidates) => Err((
+            StatusCode::CONFLICT,
+            Json(json!({"detail": "Memory reference is ambiguous", "candidates": candidates})),
+        )),
     }
 }
 

@@ -249,6 +249,7 @@ pub(super) async fn recover_registered(
     fence: FenceCapture,
     run: ExpansionRun,
     cancelled: Option<&watch::Receiver<bool>>,
+    max_plan_bytes: u64,
 ) -> Result<Recovery> {
     let Some(prepared) = checkpoint(&run)? else {
         return Ok(Recovery::Unprepared(run));
@@ -262,7 +263,7 @@ pub(super) async fn recover_registered(
                 .await
         })
         .await?;
-    let folder = open_folder(root.clone(), run.project_id)
+    let folder = open_folder(root.clone(), run.project_id, max_plan_bytes)
         .await
         .map_err(|_| anyhow::anyhow!("prepared checkout could not be safely opened"))?;
     prepared.checkout.verify(&folder, &root)?;

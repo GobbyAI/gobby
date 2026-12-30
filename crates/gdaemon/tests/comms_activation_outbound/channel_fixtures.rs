@@ -21,7 +21,7 @@ use gobby_comms::runtime::{ActiveChannels, AdapterFactory, ChannelRuntime, Retry
 use gobby_comms::store::StoreError;
 use gobby_core::admission::Admission;
 use gobby_core::mcp::ToolRegistry;
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, PooledClient};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::comms_activation::channel_owner::{
     CHANNEL_CONFIG_LOCK, NativeChannelParts, NativeChannels,
@@ -41,6 +41,11 @@ use super::send_tools::{call, seat};
 pub(super) const CHANNELS: &str = "/api/comms/channels";
 /// Text that no answer may contain: every scripted failure and every plain secret carries it.
 pub(super) const PRIVATE: &str = "synthetic-private-marker";
+/// A failure text with a synthetic secret in it, and what an answer shows of it.
+pub(super) const FAILURE_SECRET: &str = "SECRET-token";
+pub(super) const RAW_FAILURE: &str =
+    "401 from https://api.telegram.org/bot123456:SECRET-token/getMe";
+pub(super) const REDACTED_FAILURE: &str = "401 from https://api.telegram.org/bot<redacted>/getMe";
 
 type Hold = (Arc<Notify>, Arc<Notify>);
 
@@ -240,6 +245,7 @@ impl BindingComms for Unused {
         _: Uuid,
         _: &'a str,
         _: Option<Uuid>,
+        _: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         unreachable!("binding write")
     }
@@ -532,7 +538,7 @@ impl ChannelRig {
     }
 
     /// Holds the shared lock of every channel change until the client commits.
-    pub(super) async fn hold_changes(&self) -> Result<deadpool_postgres::Client> {
+    pub(super) async fn hold_changes(&self) -> Result<PooledClient> {
         let holder = self.pool.get().await?;
         holder
             .batch_execute(&format!(

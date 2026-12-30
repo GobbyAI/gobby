@@ -11,6 +11,9 @@ use gobby_core::admission::{Admission, Confinement};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::schema::{SchemaRunner, schema_identity};
+use gobby_terminals::control::{ControlError, Inventory};
+use gobby_terminals::repository::session_binding::BindOutcome;
+use gobby_terminals::repository::{RepositoryError, session_binding};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use serde_json::json;
@@ -19,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
 use crate::chat_hosts::session_create::NativeSessionCreate;
+use crate::session_terminals::{ExpiryControl, ExpiryHost, SessionTerminals};
 use crate::websocket::broker::{Batch, ConnectionId};
 use crate::websocket::subscriptions::EntryMode;
 
@@ -50,7 +54,11 @@ struct ScriptedTerminal {
 }
 
 impl ObserveTerminal for ScriptedTerminal {
-    fn release<'a>(&'a self, source: &'a SessionRow) -> BoxFut<'a, Result<bool, ObserveError>> {
+    fn release<'a>(
+        &'a self,
+        source: &'a SessionRow,
+        _: &'a FenceCapture,
+    ) -> BoxFut<'a, Result<Option<Terminal>, ObserveError>> {
         Box::pin(async move {
             self.releases.fetch_add(1, Ordering::SeqCst);
             let outcome = *self.release.lock().expect("release script");
@@ -76,7 +84,27 @@ impl ObserveTerminal for ScriptedTerminal {
                     .await
                     .map_err(|_| unavailable())?;
             }
-            Ok(!matches!(outcome, Release::Unconfirmed))
+            if matches!(outcome, Release::Unconfirmed) {
+                return Ok(None);
+            }
+            client
+                .execute(
+                    "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                    project_id, session_id, locator, locator_key, host_epoch, process)
+                 VALUES ($1, 'native', 'gobby', 'exited', 'observe-scripted', $2, $3, $4,
+                    '{\"host_terminal_id\":\"scripted-pane\"}'::jsonb,
+                    'native:observe-host:scripted-pane', 'observe-host',
+                    '{\"pgid\":1234,\"start_time\":1700000000}'::jsonb)
+                 ON CONFLICT (id) DO NOTHING",
+                    &[&TRACKED, &source.machine_id, &source.project_id, &source.id],
+                )
+                .await
+                .map_err(|_| unavailable())?;
+            drop(client);
+            self.pool
+                .read_snapshot(async |tx| gobby_terminals::repository::get(tx, TRACKED).await)
+                .await
+                .map_err(|_| unavailable())
         })
     }
 
@@ -537,6 +565,318 @@ fn serial_db_continue_releases_local_terminal_before_converting_its_identity() -
         assert_eq!(row.get::<_, Value>(2), json!({"parent_pid":1234}));
         Ok(())
     })
+}
+
+async fn native_release_fixture(f: &Fixture) -> Result<(NativeObserve, Arc<ReleaseHost>, Value)> {
+    let context = json!({"parent_pid": 1234, "gobby_terminal_id": TRACKED});
+    let client = f.pool.get().await?;
+    client
+        .execute(
+            "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+            &[&SOURCE, &context],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                    project_id, session_id, locator, locator_key, host_epoch, process)
+                 VALUES ($1, 'native', 'gobby', 'live', 'observe-fixture', $2, $3, $4,
+                    '{\"host_terminal_id\":\"observe-pane\"}'::jsonb,
+                    'native:observe-host:observe-pane', 'observe-host',
+                    '{\"pgid\":1234,\"start_time\":1700000000}'::jsonb)",
+            &[&TRACKED, &LOCAL, &PROJECT, &SOURCE],
+        )
+        .await?;
+    let host = Arc::new(ReleaseHost::default());
+    let terminal = Arc::new(NativeObserveTerminal {
+        pool: f.pool.clone(),
+        terminals: SessionTerminals::with_host(f.pool.clone(), host.clone()),
+    });
+    let observe = NativeObserve::new(
+        f.pool.clone(),
+        LOCAL,
+        Arc::new(|| Arc::from(POLICY)),
+        f.home.path().to_owned(),
+        terminal,
+        f.broker.clone(),
+    );
+    Ok((observe, host, context))
+}
+
+#[test]
+fn serial_db_continue_requires_the_lease_that_released_the_terminal() -> Result<()> {
+    run(async |f| {
+        let caller = confined();
+        let source = SOURCE.to_string();
+        let project = PROJECT.to_string();
+        let (observe, host, context) = native_release_fixture(&f).await?;
+        result(observe.release_source(&caller, &source).await)?;
+        assert_eq!(host.kills.load(Ordering::SeqCst), 1);
+
+        let client = f.pool.get().await?;
+        let released = client
+            .query_one(
+                "SELECT t.state, s.terminal_context FROM terminals t
+                 JOIN sessions s ON s.id = $2 WHERE t.id = $1",
+                &[&TRACKED, &SOURCE],
+            )
+            .await?;
+        assert_eq!(released.get::<_, String>(0), "exited");
+        assert_eq!(released.get::<_, Value>(1), context);
+        client
+            .execute(
+                "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+                &[&DEPLOYMENT],
+            )
+            .await?;
+        drop(client);
+        f.pool
+            .rebind_fence(gobby_core::write_fence::WriteFence::new(DEPLOYMENT, 2));
+
+        let old_release = continuation(&source, &project, &source, Some(&source));
+        assert!(
+            observe
+                .continue_session(&caller, old_release)
+                .await
+                .is_err(),
+            "a release from the previous epoch cannot convert the terminal"
+        );
+        let client = f.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT session_type, terminal_context FROM sessions WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), "terminal");
+        assert_eq!(row.get::<_, Value>(1), context);
+        drop(client);
+        result(observe.release_source(&caller, &source).await)?;
+        let retried = continuation(&source, &project, &source, Some(&source));
+        let continued = result(observe.continue_session(&caller, retried).await)?;
+        assert_eq!(continued.session_id, source);
+        assert_eq!(
+            host.kills.load(Ordering::SeqCst),
+            1,
+            "retry must not send a second kill"
+        );
+        Ok(())
+    })
+}
+
+const TRACKED: Uuid = Uuid::from_u128(0x7418000000004000800000000000000a);
+const REPLACEMENT: Uuid = Uuid::from_u128(0x7418000000004000800000000000000b);
+
+#[test]
+fn serial_db_continue_refuses_an_older_exit_after_an_untracked_resume() -> Result<()> {
+    run(async |f| {
+        let caller = confined();
+        let source = SOURCE.to_string();
+        let project = PROJECT.to_string();
+        let (observe, host, _) = native_release_fixture(&f).await?;
+        result(observe.release_source(&caller, &source).await)?;
+        let kills_before_resume = host.kills.load(Ordering::SeqCst);
+        assert_eq!(kills_before_resume, 1);
+
+        let untracked = json!({"parent_pid": 5678});
+        let client = f.pool.get().await?;
+        client
+            .execute(
+                "UPDATE sessions SET terminal_context = $2 WHERE id = $1",
+                &[&SOURCE, &untracked],
+            )
+            .await?;
+        drop(client);
+
+        assert!(observe.release_source(&caller, &source).await.is_err());
+        let request = continuation(&source, &project, &source, Some(&source));
+        assert!(observe.continue_session(&caller, request).await.is_err());
+        assert_eq!(host.kills.load(Ordering::SeqCst), kills_before_resume);
+        let client = f.pool.get().await?;
+        let row = client
+            .query_one(
+                "SELECT s.session_type, s.terminal_context, t.state FROM sessions s
+                 JOIN terminals t ON t.session_id = s.id WHERE s.id = $1 AND t.id = $2",
+                &[&SOURCE, &TRACKED],
+            )
+            .await?;
+        assert_eq!(row.get::<_, String>(0), "terminal");
+        assert_eq!(row.get::<_, Value>(1), untracked);
+        assert_eq!(row.get::<_, String>(2), "exited");
+        Ok(())
+    })
+}
+
+#[test]
+fn serial_db_binding_and_in_place_conversion_exclude_each_other() -> Result<()> {
+    run(async |f| {
+        let mut client = f.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id,
+                    project_id, locator, locator_key, host_epoch, process)
+                 VALUES ($1, 'native', 'gobby', 'live', 'observe-replacement', $2, $3,
+                    '{\"host_terminal_id\":\"replacement-pane\"}'::jsonb,
+                    'native:observe-host:replacement-pane', 'observe-host',
+                    '{\"pgid\":2345,\"start_time\":1700000000}'::jsonb)",
+                &[&REPLACEMENT, &LOCAL, &PROJECT],
+            )
+            .await?;
+        let conversion = client.transaction().await?;
+        conversion
+            .query_one(
+                "SELECT id FROM sessions WHERE id = $1 FOR UPDATE",
+                &[&SOURCE],
+            )
+            .await?;
+        let bind = bind_replacement(&f.pool);
+        tokio::pin!(bind);
+        let wait_on_conversion = async {
+            loop {
+                let row = conversion
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                         WHERE NOT granted
+                           AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                        &[],
+                    )
+                    .await?;
+                if row.get::<_, bool>(0) {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+            }
+        };
+        let early = tokio::select! {
+            outcome = &mut bind => Some(outcome?),
+            blocked = tokio::time::timeout(Duration::from_secs(5), wait_on_conversion) => {
+                blocked.context("bind did not reach the source session lock")??;
+                None
+            }
+        };
+        conversion
+            .execute(
+                "UPDATE sessions SET session_type = 'web_chat' WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?;
+        conversion.commit().await?;
+        let pending_bind = match early {
+            Some(outcome) => outcome,
+            None => bind.await?,
+        };
+        let holder = client
+            .query_one(
+                "SELECT session_id FROM terminals WHERE id = $1",
+                &[&REPLACEMENT],
+            )
+            .await?
+            .get::<_, Option<Uuid>>(0);
+
+        client
+            .execute(
+                "UPDATE terminals SET session_id = NULL, last_bound_session_id = NULL WHERE id = $1",
+                &[&REPLACEMENT],
+            )
+            .await?;
+        client
+            .execute(
+                "UPDATE sessions SET session_type = 'terminal' WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?;
+        drop(client);
+        let caller = confined();
+        let source = SOURCE.to_string();
+        let project = PROJECT.to_string();
+        result(f.observe.release_source(&caller, &source).await)?;
+        assert!(matches!(
+            bind_replacement(&f.pool).await?,
+            BindOutcome::Bound { .. }
+        ));
+        let request = continuation(&source, &project, &source, Some(&source));
+        let refused_conversion = f.observe.continue_session(&caller, request).await.is_err();
+        let kind = f
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT session_type FROM sessions WHERE id = $1",
+                &[&SOURCE],
+            )
+            .await?
+            .get::<_, String>(0);
+
+        assert_eq!(
+            (
+                early.is_none(),
+                pending_bind,
+                holder,
+                refused_conversion,
+                kind.as_str()
+            ),
+            (true, BindOutcome::Refused, None, true, "terminal"),
+            "conversion excludes later binds, and an earlier committed bind refuses conversion"
+        );
+        Ok(())
+    })
+}
+
+async fn bind_replacement(pool: &Pool) -> Result<BindOutcome, RepositoryError> {
+    pool.fenced_transaction(None, async |tx| {
+        session_binding::bind_session(tx, REPLACEMENT, SOURCE, PROJECT, None).await
+    })
+    .await
+}
+
+#[derive(Clone, Default)]
+struct ReleaseHost {
+    kills: Arc<AtomicUsize>,
+}
+
+impl ExpiryHost for ReleaseHost {
+    fn machine(&self) -> Uuid {
+        LOCAL
+    }
+
+    fn open(&self) -> BoxFut<'_, Result<Box<dyn ExpiryControl>, ControlError>> {
+        Box::pin(async { Ok(Box::new(self.clone()) as Box<dyn ExpiryControl>) })
+    }
+}
+
+impl ExpiryControl for ReleaseHost {
+    fn list(&mut self) -> BoxFut<'_, Result<Inventory, ControlError>> {
+        Box::pin(async {
+            let kills = self.kills.load(Ordering::SeqCst);
+            let terminals = if kills == 0 {
+                vec![json!({
+                    "host_terminal_id": "observe-pane",
+                    "terminal_id": TRACKED.to_string(),
+                    "pgid": 1234,
+                    "start_time": 1700000000,
+                    "commit_state": "committed",
+                })]
+            } else {
+                Vec::new()
+            };
+            Ok(Inventory {
+                epoch: "observe-host".into(),
+                seq: kills as u64,
+                terminals,
+            })
+        })
+    }
+
+    fn kill_reporting<'a>(
+        &'a mut self,
+        host_terminal_id: &'a str,
+        _grace_ms: u64,
+    ) -> BoxFut<'a, Result<bool, ControlError>> {
+        Box::pin(async move {
+            assert_eq!(host_terminal_id, "observe-pane");
+            self.kills.fetch_add(1, Ordering::SeqCst);
+            Ok(true)
+        })
+    }
 }
 
 #[test]

@@ -142,7 +142,9 @@ fn public_run_options(mut options: Value) -> Value {
     options
 }
 
-pub(crate) fn status_payload(run: DreamRun) -> Value {
+/// `use_z` writes UTC as `Z`, as Python's HTTP answer does; its MCP answer writes `+00:00`.
+pub(crate) fn status_payload(run: DreamRun, use_z: bool) -> Value {
+    let timestamp = |time| timestamp(time, use_z);
     let error = match (run.status.as_str(), run.error) {
         ("failed", Some(error)) if error == "invalid dream prompt" => {
             Some(format!("{error}: {}", DreamSweepConfig::DEFAULT_PROMPT_KEY))
@@ -167,14 +169,14 @@ pub(crate) fn status_payload(run: DreamRun) -> Value {
     }})
 }
 
-fn timestamp(time: SystemTime) -> String {
+fn timestamp(time: SystemTime, use_z: bool) -> String {
     let time = DateTime::<Utc>::from(time);
     let precision = if time.timestamp_subsec_micros() == 0 {
         SecondsFormat::Secs
     } else {
         SecondsFormat::Micros
     };
-    time.to_rfc3339_opts(precision, false)
+    time.to_rfc3339_opts(precision, use_z)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -319,7 +321,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         }
         // Store errors can name the database endpoint, so the log keeps only the class.
         dream_vectors(context, config.evidence_channel_timeout).unwrap_or_else(|_| {
-            log::warn!(target: "gobby.memory", "Memory dream vector store unavailable");
+            tracing::warn!(target: "gobby.memory", "Memory dream vector store unavailable");
             None
         })
     }
@@ -436,7 +438,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
         let planner = &config.sweep.planner;
         if let Err(error) = validate_feature_routing(&planner.profile, &planner.candidates) {
             let error = DreamServiceError::InvalidPlannerRouting(error);
-            log::warn!(target: "gobby.memory", "{error}");
+            tracing::warn!(target: "gobby.memory", "Memory dream planner routing is invalid");
             return Err(error);
         }
         let mut options = json!(request);
@@ -481,7 +483,7 @@ impl<P: DreamPlanner> MemoryDreamService<P> {
             match GraphQueue::reconcile_applied(context).await {
                 Ok(report) => result["reconcile"] = report,
                 Err(_) => {
-                    log::warn!(target: "gobby.memory", "Memory dream revert reconcile failed");
+                    tracing::warn!(target: "gobby.memory", "Memory dream revert reconcile failed");
                     result["reconcile_error"] = json!("Memory reconciliation failed");
                 }
             }
@@ -641,7 +643,7 @@ impl<P: DreamPlanner + Send + 'static> MemoryDreamService<P> {
                 if let Err(error) = service.execute_run(id).await {
                     let error = DreamSweepError::Store(error);
                     if fail_scope(&service.store, id, &error).await.is_err() {
-                        log::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
+                        tracing::warn!(target: "gobby.memory", "Could not persist memory dream run failure for {id}");
                     }
                 }
             }));

@@ -120,10 +120,14 @@ pub struct Fixture {
     pool: Arc<Pool>,
     runtime: Runtime,
     client: Mutex<Client>,
-    _database: RunDatabase,
+    database: RunDatabase,
 }
 
 impl Fixture {
+    #[allow(
+        clippy::print_stderr,
+        reason = "isolated database fixtures report when DATABASE_URL is unset"
+    )]
     pub fn new() -> Option<Self> {
         let url = database_url_for_tests().expect("valid test database settings");
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
@@ -169,7 +173,7 @@ impl Fixture {
             pool: Arc::new(pool),
             runtime: Builder::new_current_thread().enable_all().build().unwrap(),
             client: Mutex::new(client),
-            _database: database,
+            database,
         })
     }
 
@@ -182,6 +186,11 @@ impl Fixture {
             .build()
             .unwrap();
         Some(fixture)
+    }
+
+    /// The database address, for another engine that writes to the same rows.
+    pub fn url(&self) -> &str {
+        self.database.url()
     }
 
     pub fn store(&self) -> ExecutionStore {
@@ -896,8 +905,8 @@ impl Project {
 }
 
 impl ProjectContext for Project {
-    fn project_path(&self) -> Option<String> {
-        self.path.clone()
+    fn project_path(&self, _: Uuid) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { self.path.clone() })
     }
 
     fn current_branch<'a>(&'a self, project_path: &'a str) -> BoxFuture<'a, Option<String>> {
