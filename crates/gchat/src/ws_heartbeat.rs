@@ -187,6 +187,10 @@ impl ChatRuntime {
         self.register_configured_conversation(id, conversation, LiveConfig::default());
     }
 
+    pub fn wake_target(&self, _session: uuid::Uuid) -> Option<TurnIdentity> {
+        None
+    }
+
     pub fn conversation(&self, id: &str) -> Option<LiveConversation> {
         self.state()
             .conversations
