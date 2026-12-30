@@ -1,6 +1,13 @@
 //! The reap of runs a daemon stop parked, as `reap_daemon_stop_orphans` in
 //! `src/gobby/agents/lifecycle_monitor.py`, and the kill that follows with it, as
 //! `kill_agent`. Dormant: the periodic caller and the kill tool come with their activation.
+//!
+//! Its claim makes the run an ordinary finished one, so two other owners do the rest. Nothing
+//! may bind the reap before both are active:
+//! - The run recovery step (`gobby_agents::run_recovery`) closes the terminal the run left on
+//!   this machine and releases its claimed task.
+//! - The startup recovery of completion subscribers (`completion_delivery/native.rs`) tells the
+//!   waiters whose hand-off was refused. Their notice then has the stored ending.
 
 use gobby_agents::runs::completion::ComposedResult;
 use gobby_agents::runs::relaunch::reap::{Orphan, claim, finish, orphans};
@@ -50,7 +57,7 @@ impl RunCleanup {
         if !claim(&self.pool, run, child_session).await? {
             return Ok(false);
         }
-        // A refused hand-off keeps the stored ending for the waiters to read.
+        // A refused hand-off keeps the subscriber rows; the next daemon start delivers them.
         let _ = self.delivery.deliver_completion(handoff(orphan)).await;
         self.clear_attention(run).await;
         if let Some((session_id, scope)) = self.ended_run(run).await?.and_then(|run| run.session) {
