@@ -90,15 +90,19 @@ fn git_hooks_share_linked_worktree_hooks_directory() {
     let shared_hook = repo.path().join(".git/hooks/pre-commit");
     assert!(shared_hook.is_file());
     assert!(!gitdir.join("hooks").exists());
-    let remove = uninstall_git_hooks(&worktree);
-    assert!(remove.success(), "{remove:?}");
-    assert_eq!(remove.removed, HOOK_NAMES);
-    assert_eq!(
-        fs::read_to_string(shared_hook).unwrap(),
-        "#!/usr/bin/env bash\n"
-    );
+    #[cfg(unix)]
+    {
+        let remove = uninstall_git_hooks(&worktree);
+        assert!(remove.success(), "{remove:?}");
+        assert_eq!(remove.removed, HOOK_NAMES);
+        assert_eq!(
+            fs::read_to_string(shared_hook).unwrap(),
+            "#!/usr/bin/env bash\n"
+        );
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn git_hooks_preserve_foreign_code_and_avoid_redundant_backups() {
     let repo = repo();
@@ -135,6 +139,7 @@ fn git_hooks_preserve_foreign_code_and_avoid_redundant_backups() {
     assert_eq!(second.not_found, HOOK_NAMES);
 }
 
+#[cfg(unix)]
 #[test]
 fn git_hooks_replace_framework_wrapper_and_refresh_only_managed_section() {
     let repo = repo();
@@ -200,9 +205,12 @@ fn git_hooks_accept_a_user_owned_separate_git_directory() {
     assert!(installed.success(), "{installed:?}");
     assert_eq!(installed.installed, HOOK_NAMES);
     assert!(separate.path().join("hooks/pre-commit").is_file());
-    let removed = uninstall_git_hooks(checkout.path());
-    assert!(removed.success(), "{removed:?}");
-    assert_eq!(removed.removed, HOOK_NAMES);
+    #[cfg(unix)]
+    {
+        let removed = uninstall_git_hooks(checkout.path());
+        assert!(removed.success(), "{removed:?}");
+        assert_eq!(removed.removed, HOOK_NAMES);
+    }
 }
 
 #[test]
@@ -493,6 +501,39 @@ fn git_hooks_leave_a_windows_hook_with_an_alternate_stream_on_full_removal() {
     assert!(report.error.unwrap().contains("pre-commit"));
     assert_eq!(fs::read_to_string(hook).unwrap(), managed);
     assert_eq!(fs::read_to_string(stream).unwrap(), "attribute data\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_remove_a_fully_managed_windows_hook_with_only_its_main_stream() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, wrap_section("echo managed")).unwrap();
+
+    let report = uninstall_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    assert_eq!(report.removed, ["pre-commit"]);
+    assert!(!hook.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_refuse_changed_windows_hooks_until_conditional_rename_is_available() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let original = "#!/bin/sh\necho existing hook\n";
+    fs::write(&hook, original).unwrap();
+
+    let report = install_git_hooks(repo.path());
+    let error = report.error.unwrap();
+    assert!(error.contains("pre-commit"));
+    assert!(error.contains("conditional rename"));
+    assert_eq!(fs::read_to_string(hook).unwrap(), original);
+    assert_eq!(fs::read_dir(hooks).unwrap().count(), 1);
 }
 
 #[cfg(windows)]
