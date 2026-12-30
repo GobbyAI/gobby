@@ -1008,6 +1008,7 @@ async fn found_work_project_metadata_distinguishes_absence_from_admission_refusa
         EpochScope::Local,
         Instant::now() + BUDGET,
     );
+    let expired = host(Arc::clone(&pool), EpochScope::Local, Instant::now());
     let remote = host(pool, EpochScope::Remote(REMOTE), Instant::now() + BUDGET);
     let absent = reads.found_work_project_metadata(checkout_path).await;
     let metadata = serde_json::json!({"id": PROJECT, "verification": {"test": "fixture verify"}});
@@ -1017,18 +1018,25 @@ async fn found_work_project_metadata_distinguishes_absence_from_admission_refusa
     std::fs::write(foreign.join(".gobby/project.json"), &encoded)?;
     let admitted = reads.found_work_project_metadata(checkout_path).await;
     let remote = remote.found_work_project_metadata(checkout_path).await;
+    let expired = expired.found_work_project_metadata(checkout_path).await;
     let unregistered = reads.found_work_project_metadata(foreign_path).await;
+    std::fs::write(&marker, json!({"id": OTHER_PROJECT}).to_string())?;
+    let wrong_id = reads.found_work_project_metadata(checkout_path).await;
     std::fs::write(&marker, b"{")?;
     let invalid = reads.found_work_project_metadata(checkout_path).await;
     assert_eq!(
-        [absent, admitted, remote, unregistered, invalid],
+        [absent, admitted, remote, expired],
         [
             Read::Missing,
             Read::Available(metadata.as_object().expect("object fixture").clone()),
             Read::Unavailable,
-            Read::Unavailable,
             Read::Unavailable
         ]
+    );
+    assert_eq!(
+        [unregistered, wrong_id, invalid],
+        [Read::Missing, Read::Missing, Read::Missing],
+        "a certain answer without usable settings means the defaults, as in Python"
     );
     Ok(())
 }

@@ -222,6 +222,39 @@ fn a_stop_in_a_linked_worktree_reads_its_validation_evidence() -> Result<()> {
 }
 
 #[test]
+fn a_stop_uses_the_default_settings_when_project_json_is_malformed() -> Result<()> {
+    for (values, expected) in [
+        (json!({}), true),
+        (json!({"validation_detection.enabled": false}), false),
+    ] {
+        let hub = Hub::new(Some(HUB))?;
+        let paths = seed_failed_validation(&hub)?;
+        let marker = Path::new(&hub.project_dir).join(".gobby/project.json");
+        std::fs::write(marker, "{fixture-malformed-content")?;
+        let (blocked, log) = stop_in(&hub, paths, values)?;
+        ensure!(
+            blocked == expected,
+            "only the failed cargo test blocks: {log}"
+        );
+        ensure!(
+            !log.contains("rule condition failed"),
+            "the rule read its facts: {log}"
+        );
+        ensure!(
+            log.matches("Project settings not used; Stop uses the validation defaults")
+                .count()
+                == 1,
+            "one line names the reason: {log}"
+        );
+        ensure!(
+            !log.contains("fixture-malformed-content"),
+            "the file's content stays out of the log"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn an_invalid_validation_setting_is_logged_and_keeps_the_stop_evidence() -> Result<()> {
     let (blocked, log) =
         stop_under_settings(json!({"validation_detection.enabled": "fixture-invalid-value"}))?;
