@@ -209,13 +209,40 @@ fn existing_record(
     workspace: &SpawnWorkspace,
     home: &Path,
 ) -> Result<WorkspaceRecord> {
+    let Some(given) = workspace.path.as_deref() else {
+        ensure_component("project id", project_id)?;
+        anyhow::bail!("an existing workspace needs its path");
+    };
+    let (mode, path) = owned_workspace_path(project_id, Path::new(given), home)?;
+    Ok(WorkspaceRecord {
+        mode,
+        path,
+        branch_name: workspace
+            .branch_name
+            .clone()
+            .context("an existing workspace needs its branch name")?,
+        base_branch: None,
+        source_root: source_root.to_owned(),
+        reused: true,
+        created: false,
+        #[cfg(unix)]
+        removal_witness: None,
+    })
+}
+
+/// Resolve an existing directory directly beneath one of this project's managed workspace roots.
+pub(super) fn owned_workspace_path(
+    project_id: &str,
+    given: &Path,
+    home: &Path,
+) -> Result<(WorkspaceMode, PathBuf)> {
     ensure_component("project id", project_id)?;
-    let given = workspace
-        .path
-        .as_deref()
-        .context("an existing workspace needs its path")?;
-    let path = fs::canonicalize(given)
-        .with_context(|| format!("existing workspace {given} is missing or unreadable"))?;
+    let path = fs::canonicalize(given).with_context(|| {
+        format!(
+            "existing workspace {} is missing or unreadable",
+            given.display()
+        )
+    })?;
     ensure!(
         path.is_dir(),
         "existing workspace {} is not a directory",
@@ -232,20 +259,7 @@ fn existing_record(
                 path.display()
             )
         })?;
-    Ok(WorkspaceRecord {
-        mode,
-        path,
-        branch_name: workspace
-            .branch_name
-            .clone()
-            .context("an existing workspace needs its branch name")?,
-        base_branch: None,
-        source_root: source_root.to_owned(),
-        reused: true,
-        created: false,
-        #[cfg(unix)]
-        removal_witness: None,
-    })
+    Ok((mode, path))
 }
 
 #[cfg(unix)]
