@@ -23,6 +23,8 @@ use super::{AdminRun, ParkedMarkerRead, send};
 
 #[path = "guard_lease_order.rs"]
 mod guard_lease_order;
+#[path = "guard_stop_signal.rs"]
+mod guard_stop_signal;
 
 pub(super) const MACHINE: Uuid = Uuid::from_u128(1);
 const OTHER_MACHINE: Uuid = Uuid::from_u128(2);

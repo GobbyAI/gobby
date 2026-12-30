@@ -7,7 +7,7 @@ use gobby_workflows::templates::{TemplateMode, Templates};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::{Match, Operation, failure, ranking, registry, round_score, semantic};
+use super::{Match, Operation, SemanticQuery, failure, ranking, registry, round_score, semantic};
 
 pub(super) async fn recommend(
     context: &FamilyContext,
@@ -26,7 +26,19 @@ pub(super) async fn recommend(
     } else {
         top_k
     };
-    let rows = semantic(context, epoch, project, query, limit, min_similarity, None).await;
+    let rows = semantic(
+        context,
+        epoch,
+        project,
+        SemanticQuery {
+            text: query,
+            top_k: limit,
+            min_similarity,
+            server: None,
+            deadline: None,
+        },
+    )
+    .await;
     if mode == "semantic" {
         return semantic_answer(query, mode, &rows);
     }
@@ -151,7 +163,6 @@ async fn llm(context: &FamilyContext, epoch: &ConfigEpoch, project: Uuid, query:
                     && emitted.insert((server.to_owned(), tool.to_owned()))
             })
         })
-        .take(super::MAX_RESULTS)
         .collect();
     json!({
         "success": true, "task": query, "search_mode": "llm",

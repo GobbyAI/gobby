@@ -8,7 +8,8 @@ use axum::http::{Method, Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use axum::{Json, Router};
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::FamilyContext;
+use gobby_core::config::mcp_discovery;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::route_family::{
     BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim, RouteFamily,
 };
@@ -25,7 +26,6 @@ use crate::front_door::{FrontDoorState, routes::RouteTable, ws};
 mod service;
 
 const FAMILY: &str = "mcp_discovery";
-const FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const SEARCH: &str = "/api/mcp/tools/search";
 const RECOMMEND: &str = "/api/mcp/tools/recommend";
 const EMBED: &str = "/api/mcp/tools/embed";
@@ -192,10 +192,16 @@ pub(super) async fn enrich_failure(
     }
     let (server, tool) = (&finish.fin.server, &finish.fin.tool);
     let description = registry.tool(server, tool).map(|tool| tool.description());
-    let deadline = finish.context.policy_deadline(FALLBACK_TIMEOUT);
+    let epoch = context.config_epoch();
+    let deadline = finish.context.policy_deadline(fallback_timeout(&epoch));
     if let Some(suggestions) = bounded_fallback(
+        context,
+        &epoch,
+        project,
+        server,
+        tool,
+        description,
         deadline,
-        service::fallback(context, project, server, tool, description),
     )
     .await
     {
@@ -232,22 +238,52 @@ pub(super) async fn remote_suggestions(
 ) -> Option<Value> {
     let context = context?;
     let project = scope.project_id()?.parse().ok()?;
+    let epoch = context.config_epoch();
+    let deadline = deadline.min(tokio::time::Instant::now() + fallback_timeout(&epoch));
     // Upstream error text can contain private tool data. Search with the tool identity.
     bounded_fallback(
+        context,
+        &epoch,
+        project,
+        &call.server,
+        &call.tool,
+        None,
         deadline,
-        service::fallback(context, project, &call.server, &call.tool, None),
     )
     .await
 }
 
+fn fallback_timeout(epoch: &ConfigEpoch) -> std::time::Duration {
+    mcp_discovery::failure_suggestion_timeout(
+        epoch
+            .active_values
+            .get(mcp_discovery::FAILURE_SUGGESTION_TIMEOUT_MS),
+    )
+}
+
 async fn bounded_fallback(
+    context: &FamilyContext,
+    epoch: &ConfigEpoch,
+    project: uuid::Uuid,
+    server: &str,
+    tool: &str,
+    description: Option<&str>,
     deadline: tokio::time::Instant,
-    search: impl Future<Output = Value>,
 ) -> Option<Value> {
-    let limit = tokio::time::Instant::now() + FALLBACK_TIMEOUT;
-    tokio::time::timeout_at(deadline.min(limit), search)
-        .await
-        .ok()
+    tokio::time::timeout_at(
+        deadline,
+        service::fallback(
+            context,
+            epoch,
+            project,
+            server,
+            tool,
+            description,
+            deadline.into_std(),
+        ),
+    )
+    .await
+    .ok()
 }
 
 async fn serve(state: &FrontDoorState, request: Request<Body>) -> Response<Body> {

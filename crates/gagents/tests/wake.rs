@@ -78,6 +78,7 @@ impl Fixture {
                 state: Some(WakeState {
                     status: "idle".into(),
                     route: WakeRoute::LocalTerminal("terminal".into()),
+                    spawned_run_id: None,
                     unread: true,
                     debounced: false,
                     handoff_pending: false,
@@ -310,6 +311,7 @@ impl WakeTerminal for FixtureTerminal<'_> {
             match effect {
                 WakeWrite::Prompt(prompt) => facts.calls.push(Call::Prompt(prompt.into())),
                 WakeWrite::EnterOnly => facts.calls.push(Call::Enter),
+                WakeWrite::WipeThenPrompt { .. } => panic!("fixture has no spawned terminal"),
             }
             facts.effect
         })

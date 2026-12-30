@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use gobby_agents::attention::AttentionStore;
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, WaitOutcome};
 use gobby_terminals::repository::{self, State, session_binding};
@@ -15,16 +16,25 @@ use crate::wake_host::NativeComposerLedger;
 pub(in super::super) struct NativeLedger {
     machine: Uuid,
     ledger: Option<Arc<NativeComposerLedger>>,
+    attention: Arc<AttentionStore>,
 }
 
 impl NativeLedger {
-    pub(in super::super) fn new(machine: Uuid, ledger: Option<Arc<NativeComposerLedger>>) -> Self {
-        Self { machine, ledger }
+    pub(in super::super) fn new(
+        machine: Uuid,
+        ledger: Option<Arc<NativeComposerLedger>>,
+        attention: Arc<AttentionStore>,
+    ) -> Self {
+        Self {
+            machine,
+            ledger,
+            attention,
+        }
     }
 
     pub(super) async fn submitted(&self, pool: &Pool, binding: WakeBinding<'_>, at: DateTime<Utc>) {
         let submitted_at = seconds(at.min(Utc::now()));
-        self.update(pool, binding, |ledger, id| {
+        self.update(pool, binding, Some(submitted_at), |ledger, id| {
             ledger.record_late_submit(id, submitted_at);
         })
         .await;
@@ -40,7 +50,7 @@ impl NativeLedger {
         if op == ComposerOp::RecordSubmit {
             return None;
         }
-        self.update(pool, binding, |ledger, id| match op {
+        self.update(pool, binding, None, |ledger, id| match op {
             ComposerOp::RecordSubmit => (),
             ComposerOp::RecordQueuedSubmit => {
                 if let Some(at) = extra
@@ -69,6 +79,7 @@ impl NativeLedger {
         &self,
         pool: &Pool,
         binding: WakeBinding<'_>,
+        submitted_at: Option<f64>,
         effect: impl FnOnce(&mut ComposerLedger, &str),
     ) -> Option<u64> {
         let storage = self.ledger.as_ref()?;
@@ -122,7 +133,21 @@ impl NativeLedger {
             {
                 return Ok(None);
             }
-            effect(&mut ledger, &id);
+            if let Some(at) = submitted_at
+                && let Some(entered_at) = ledger.human_enter_for_delivery(&id, at)
+                && crate::wake_host::retire_wake_submission_in(
+                    tx,
+                    Some(&self.attention),
+                    terminal.id,
+                    binding.session,
+                    Some(entered_at),
+                )
+                .await?
+            {
+                ledger.settle_human_enter_for_delivery(&id, at);
+            } else {
+                effect(&mut ledger, &id);
+            }
             Ok(u64::try_from(terminal.attempt_generation).ok())
         })
         .await

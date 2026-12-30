@@ -12,6 +12,8 @@ use crate::hook_handlers::session_start::admission::StartRowKind;
 use crate::hook_handlers::test_support::{seed_run_owned_terminal, with_session_held};
 
 #[cfg(unix)]
+mod refused_start;
+#[cfg(unix)]
 mod reported_pane;
 
 const SESSION: Uuid = Uuid::from_u128(1);
