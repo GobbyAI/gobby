@@ -19,7 +19,6 @@ mod tests;
 #[derive(Debug, PartialEq, Eq)]
 pub enum LifecycleEffect {
     None,
-    NeedsConfiguration(Vec<String>),
     Disconnect(Uuid),
     Warm { describe: bool },
 }
