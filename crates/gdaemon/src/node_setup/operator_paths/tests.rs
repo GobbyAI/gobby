@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
-use super::{OperatorDirectory, resolve_home};
+use super::{OperatorDirectory, resolve_home, resolve_or_create_home};
 
 #[test]
 fn resolves_the_home_once_and_admits_readable_operator_directories() {
@@ -26,6 +26,39 @@ fn resolves_the_home_once_and_admits_readable_operator_directories() {
         fs::metadata(written).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+#[test]
+fn creates_a_missing_home_below_an_existing_alias() {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let real = base.join("real");
+    let alias = base.join("alias");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &alias).unwrap();
+
+    let home = resolve_or_create_home(&alias.join("state/node")).unwrap();
+    assert_eq!(home, real.join("state/node"));
+    for path in [real.join("state"), home] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
+#[test]
+fn refuses_a_dangling_alias_or_parent_traversal_in_the_missing_home_suffix() {
+    let temporary = tempfile::tempdir().unwrap();
+    let base = temporary.path().canonicalize().unwrap();
+    let missing = base.join("missing");
+    let dangling = base.join("dangling");
+    symlink(&missing, &dangling).unwrap();
+
+    assert!(resolve_or_create_home(&dangling.join("node")).is_err());
+    assert!(resolve_or_create_home(&base.join("missing/../node")).is_err());
+    assert!(!missing.exists());
+    assert!(!base.join("node").exists());
 }
 
 #[test]
