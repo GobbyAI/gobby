@@ -10,8 +10,11 @@ use gobby_voice::attached::AttachedSpeech;
 use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
 use gobby_voice::ws::VoiceWs;
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::*;
+use crate::websocket::broker::ConnectionId;
+use crate::websocket::subscriptions::EntryMode;
 
 struct Sink;
 
@@ -57,6 +60,57 @@ async fn bound_chat() -> (ChatRuntime, WsConnection) {
         .await
         .expect("heartbeat");
     (chat, connection)
+}
+
+#[tokio::test]
+async fn voice_status_broker_delivers_only_to_the_verified_chat_scope() {
+    let (chat, connection) = bound_chat().await;
+    let (sent, mut heard) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let sink = futures_util::sink::unfold(sent, |sent, frame| async move {
+        sent.send(frame).expect("test receiver is live");
+        Ok::<_, std::convert::Infallible>(sent)
+    });
+    let broker = BroadcastBroker::default();
+    let registration = broker
+        .register(ConnectionId::new(1), EntryMode::Direct, false, sink, || {})
+        .expect("test registration");
+    let (_config, config) = watch::channel(ConfigEpoch::unpublished());
+    let voice = NativeVoiceWsHost::new(
+        Arc::new(chat),
+        None,
+        Arc::new(ScriptedModels::default()),
+        broker.clone(),
+        config,
+        4096,
+    );
+    let target = voice
+        .resolve(&connection, Some(CHAT))
+        .await
+        .expect("live chat target");
+    let wrong = VoiceTarget {
+        conversation_id: target.conversation_id.clone(),
+        project_id: "foreign-project".into(),
+        session_id: target.session_id.clone(),
+        attached_session_id: None,
+    };
+    voice
+        .broadcast_to_conversation(&wrong, json!({ "marker": "foreign" }))
+        .await;
+    voice
+        .broadcast_to_conversation(&target, json!({ "marker": "admitted" }))
+        .await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), heard.recv())
+        .await
+        .expect("broker delivered verified status")
+        .expect("status frame");
+    let Message::Text(frame) = frame else {
+        panic!("expected status JSON")
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&frame).expect("JSON"),
+        json!({ "marker": "admitted" })
+    );
+    broker.disconnect(&registration);
 }
 
 #[tokio::test]
