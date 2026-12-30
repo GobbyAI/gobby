@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Instant;
 
@@ -39,10 +40,13 @@ impl fmt::Display for InvalidBatch {
 
 impl std::error::Error for InvalidBatch {}
 
-fn validate_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), InvalidBatch> {
+fn validate_paths<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+    max_request_bytes: NonZeroUsize,
+) -> Result<(), InvalidBatch> {
     let mut seen = HashSet::new();
     for path in paths {
-        if path.len() > 4096
+        if path.len() > max_request_bytes.get()
             || path.contains(['\\', '\0'])
             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
             || !Path::new(path).is_relative()
@@ -91,8 +95,12 @@ pub(crate) fn plan_overlay(
     ctx: &Context,
     full: bool,
     present: &[FileHash],
+    max_request_bytes: NonZeroUsize,
 ) -> anyhow::Result<IndexPlanResponse> {
-    validate_paths(present.iter().map(|file| file.path.as_str()))?;
+    validate_paths(
+        present.iter().map(|file| file.path.as_str()),
+        max_request_bytes,
+    )?;
     let ProjectIndexScope::Overlay {
         parent_project_id, ..
     } = &ctx.index_scope
@@ -128,6 +136,7 @@ pub(crate) fn apply_overlay(
     conn: &mut Client,
     ctx: &Context,
     request: &IndexApplyRequest,
+    max_request_bytes: NonZeroUsize,
 ) -> anyhow::Result<ApplyOutput> {
     let started = Instant::now();
     let ProjectIndexScope::Overlay {
@@ -160,13 +169,16 @@ pub(crate) fn apply_overlay(
         && filter != Path::new("")
         && filter != Path::new(".")
     {
-        validate_paths([filter.to_str().ok_or(InvalidBatch)?])?;
+        validate_paths([filter.to_str().ok_or(InvalidBatch)?], max_request_bytes)?;
     }
     let in_scope = |path: &str| {
         relative_filter
             .is_none_or(|filter| Path::new(path).starts_with(filter) || filter == Path::new("."))
     };
-    validate_paths(request.files.iter().map(|file| file.path.as_str()))?;
+    validate_paths(
+        request.files.iter().map(|file| file.path.as_str()),
+        max_request_bytes,
+    )?;
     if request.files.iter().any(|file| !in_scope(&file.path)) {
         return Err(InvalidBatch.into());
     }
@@ -179,12 +191,21 @@ pub(crate) fn apply_overlay(
         .flat_map(|batch| batch.present.iter().map(|file| (file.path.as_str(), file)))
         .collect();
     if let Some(batch) = batch {
-        validate_paths(batch.present.iter().map(|file| file.path.as_str()))?;
-        validate_paths(batch.indexed_paths.iter().map(String::as_str))?;
+        validate_paths(
+            batch.present.iter().map(|file| file.path.as_str()),
+            max_request_bytes,
+        )?;
+        validate_paths(
+            batch.indexed_paths.iter().map(String::as_str),
+            max_request_bytes,
+        )?;
         if present.keys().any(|path| !in_scope(path))
             || listed.iter().any(|path| !present.contains_key(path))
             || request.files.iter().any(|file| {
                 let path = file.path.as_str();
+                if matches!(file.facts, FileFacts::Absent | FileFacts::Removed) {
+                    return present.contains_key(path);
+                }
                 facts_hash(&file.facts).is_some_and(|hash| {
                     !listed.contains(path)
                         || !present
@@ -213,7 +234,7 @@ pub(crate) fn apply_overlay(
     // carries no authority to retain selectors or schedule follow-up writes on the hub.
     let mut progress = IndexApplyProgress::new();
     for file in &request.files {
-        let result = apply_input(conn, ctx, &selectors, file, request.full)?;
+        let result = apply_parsed_input(conn, ctx, &selectors, file, request.full)?;
         progress.insert(file.path.clone(), result);
     }
     let Some(batch) = batch else {
@@ -277,6 +298,26 @@ pub(crate) fn apply_overlay(
         .iter()
         .map(|file| file.path.as_str())
         .collect();
+    // Keep selector removal with finalization. A partial batch or a pass that still
+    // needs a reparse cannot retire a projection from a completed run's outcome.
+    for file in &request.files {
+        let path = file.path.as_str();
+        let action = match file.facts {
+            FileFacts::Absent => selectors.action(path, None, request.full),
+            FileFacts::Removed => overlay_reconcile_action(
+                true,
+                None,
+                selectors.pinned.get(path),
+                selectors.owned.get(path),
+                false,
+            ),
+            _ => continue,
+        };
+        progress.insert(
+            file.path.clone(),
+            apply_selector(conn, ctx, &selectors, path, action)?,
+        );
+    }
     let absent: BTreeSet<_> = selectors
         .pinned
         .keys()
@@ -430,7 +471,7 @@ fn facts_hash(facts: &FileFacts) -> Option<&str> {
     }
 }
 
-fn apply_input(
+fn apply_parsed_input(
     conn: &mut Client,
     ctx: &Context,
     selectors: &Selectors,
@@ -444,19 +485,10 @@ fn apply_input(
             ..Default::default()
         });
     }
-    let action = if matches!(file.facts, FileFacts::Removed) {
-        overlay_reconcile_action(
-            true,
-            None,
-            selectors.pinned.get(&file.path),
-            selectors.owned.get(&file.path),
-            false,
-        )
-    } else {
-        selectors.action(&file.path, facts_hash(&file.facts), full)
-    };
-    if action != OverlayReconcileAction::Index {
-        return apply_selector(conn, ctx, selectors, &file.path, action);
+    if !facts_hash(&file.facts).is_some_and(|hash| {
+        selectors.action(&file.path, Some(hash), full) == OverlayReconcileAction::Index
+    }) {
+        return Ok(FileApplyOutcome::default());
     }
     let mut outcome = IndexOutcome::new(&ctx.project_id);
     primary::apply_file(conn, ctx, file, api::IndexWriteMode::Overlay, &mut outcome)?;

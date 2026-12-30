@@ -128,6 +128,7 @@ pub(super) async fn graph_project(
             .try_get(0)
             .map_err(|_| graph_failure("read hub project id"))?,
         overlay_project_id: None,
+        overlay_index_roots: None,
     };
     let scope = NodeScope {
         root,

@@ -377,6 +377,8 @@ fn overlay_scope(h: &Harness, parent: &Project, overlay: &Project) -> (HubScope,
     hub.overlay_index_roots = Some(OverlayIndexRoots {
         overlay: overlay.root.path().to_path_buf(),
         parent: parent.root.path().to_path_buf(),
+        max_request_bytes: std::num::NonZeroUsize::new(64 * 1024)
+            .expect("positive test wire limit"),
     });
     let mut scope = Harness::node_scope(overlay);
     scope.parent_root = Some(parent.root.path().to_string_lossy().into_owned());

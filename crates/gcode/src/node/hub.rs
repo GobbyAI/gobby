@@ -1,6 +1,7 @@
 //! Hub-side code-index entry points. A hub read answers from the database for the
 //! verified principal and never opens a path on the hub's own disk.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -59,6 +60,8 @@ pub struct HubScope {
 pub struct OverlayIndexRoots {
     pub overlay: PathBuf,
     pub parent: PathBuf,
+    /// The configured wire request limit, supplied by the server admitting the request.
+    pub max_request_bytes: NonZeroUsize,
 }
 
 #[derive(Debug)]
@@ -73,11 +76,7 @@ impl std::fmt::Display for OverlayScopeMismatch {
 impl std::error::Error for OverlayScopeMismatch {}
 
 impl HubScope {
-    fn verify_overlay_index_scope(
-        &self,
-        conn: &mut postgres::Client,
-        ctx: &Context,
-    ) -> anyhow::Result<()> {
+    fn verify_overlay_index_scope(&self, ctx: &Context) -> anyhow::Result<&OverlayIndexRoots> {
         let ProjectIndexScope::Overlay {
             overlay_root,
             parent_root,
@@ -100,15 +99,31 @@ impl HubScope {
         {
             return Err(OverlayScopeMismatch.into());
         }
+        Ok(roots)
+    }
+
+    fn require_overlay_parent(
+        &self,
+        conn: &mut impl postgres::GenericClient,
+        roots: &OverlayIndexRoots,
+        lock: bool,
+    ) -> anyhow::Result<()> {
         let machine_id = db::id_param(&self.machine_id)?;
         let parent_id = db::id_param(&self.project_id)?;
-        checkout_fence::require_registered_checkout(
-            conn,
-            &machine_id,
-            &parent_id,
-            roots.parent.to_str().ok_or(OverlayScopeMismatch)?,
-        )
-        .map_err(|_| OverlayScopeMismatch.into())
+        let root = roots.parent.to_str().ok_or(OverlayScopeMismatch)?;
+        let read = "SELECT 1 FROM project_checkouts WHERE machine_id = $1 AND project_id = $2 AND root_path = $3";
+        let query = if lock {
+            format!("{read} FOR SHARE")
+        } else {
+            read.to_string()
+        };
+        if conn
+            .query_opt(&query, &[&machine_id, &parent_id, &root])?
+            .is_none()
+        {
+            return Err(OverlayScopeMismatch.into());
+        }
+        Ok(())
     }
 
     /// Builds the read context for a node request, after the overlay claims check.
@@ -190,13 +205,22 @@ pub fn plan_index(
 ) -> Result<IndexPlanResponse, RouteError> {
     let ctx = scope.context(&request.scope)?;
     if request.scope.parent_root.is_some() {
+        let roots = scope
+            .verify_overlay_index_scope(&ctx)
+            .map_err(|error| overlay_index_error("read_failed", error))?;
         let mut conn = db::connect_readonly(&ctx.database_url)
             .map_err(|error| overlay_index_error("database_unavailable", error))?;
         scope
-            .verify_overlay_index_scope(&mut conn, &ctx)
+            .require_overlay_parent(&mut conn, roots, false)
             .map_err(|error| overlay_index_error("read_failed", error))?;
-        return remote::plan_overlay(&mut conn, &ctx, request.full, &request.files)
-            .map_err(|error| overlay_index_error("read_failed", error));
+        return remote::plan_overlay(
+            &mut conn,
+            &ctx,
+            request.full,
+            &request.files,
+            roots.max_request_bytes,
+        )
+        .map_err(|error| overlay_index_error("read_failed", error));
     }
     let mut conn = connect(&ctx)?;
     let plan = primary::plan_primary(
@@ -233,9 +257,17 @@ pub fn apply_index(
             route_error(code, error)
         }
     };
+    let overlay_roots = overlay
+        .then(|| scope.verify_overlay_index_scope(&ctx))
+        .transpose()
+        .map_err(|error| error_for("write_failed", error))?;
     let mut conn = db::connect_readwrite(&ctx.database_url)
         .map_err(|error| error_for("database_unavailable", error))?;
-    if !overlay {
+    if let Some(roots) = overlay_roots {
+        scope
+            .require_overlay_parent(&mut conn, roots, false)
+            .map_err(|error| error_for("write_failed", error))?;
+    } else {
         let machine_id =
             db::id_param(&ctx.machine_id).map_err(|error| route_error("write_failed", error))?;
         let project_id =
@@ -257,9 +289,16 @@ pub fn apply_index(
             poll: APPLY_LOCK_POLL,
         },
         || {
-            if overlay {
-                scope.verify_overlay_index_scope(&mut conn, &ctx)?;
-                return remote::apply_overlay(&mut conn, &ctx, &request);
+            if let Some(roots) = overlay_roots {
+                // Keep the parent registration locked across the independent per-file
+                // transactions of this batch. Primary and overlay selectors have distinct IDs.
+                let mut registration = db::connect_readwrite(&ctx.database_url)?;
+                let mut fence = registration.transaction()?;
+                scope.require_overlay_parent(&mut fence, roots, true)?;
+                let applied =
+                    remote::apply_overlay(&mut conn, &ctx, &request, roots.max_request_bytes)?;
+                fence.commit()?;
+                return Ok(applied);
             }
             primary::apply_primary(
                 &mut conn,
