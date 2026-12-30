@@ -346,6 +346,12 @@ impl Runtime for Pane {
                     }
                 }
                 Kind::Key => {
+                    if matches!(
+                        step.payload.as_str(),
+                        "insert" | "delete" | "ctrl_k" | "backspace" | "ctrl_u"
+                    ) {
+                        return Ok(Delivery::Delivered);
+                    }
                     assert_eq!(step.payload, "enter");
                     *self.frame.lock().unwrap() = None;
                     let mut ledger = self.ledger.lock().await;
@@ -1135,6 +1141,81 @@ async fn an_idle_seat_takes_the_prompt_and_its_enter() -> Result<()> {
     assert_eq!(rig.pane.writes(), wake_typed());
     assert_eq!(rig.ledger(terminal).await, ComposerRead::Empty);
     assert!(rig.sent_at(session).await?.is_some(), "live_wake_sent_at");
+    Ok(())
+}
+
+async fn spawned_seat_with_opaque_composer(rig: &Rig) -> Result<(Uuid, Uuid)> {
+    let (session, terminal) = rig.seat_at(610, 1).await?;
+    let (parent, _) = rig.seat(620).await?;
+    let run = id(630);
+    rig.pane
+        .execute(
+            "INSERT INTO agent_runs
+                (id, machine_id, parent_session_id, child_session_id, terminal_id,
+                 provider, prompt, status)
+             SELECT $1, $2, $3, s.id, $5, s.source, '', 'running'
+             FROM sessions s WHERE s.id = $4",
+            &[&run, &LOCAL, &parent, &session, &terminal],
+        )
+        .await;
+    rig.pane
+        .execute(
+            "UPDATE sessions SET agent_run_id = $2, parent_session_id = $3,
+                spawned_by_agent_id = $3::uuid::text WHERE id = $1",
+            &[&session, &run, &parent],
+        )
+        .await;
+    rig.pane
+        .execute(
+            "UPDATE terminals SET agent_run_id = $2 WHERE id = $1",
+            &[&terminal, &run],
+        )
+        .await;
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&terminal.to_string(), BlockReason::Gap);
+    rig.pane.unreadable.store(true, Ordering::SeqCst);
+    Ok((session, terminal))
+}
+
+fn blind_wipe_keys() -> Vec<(Kind, String)> {
+    std::iter::once("insert")
+        .chain((0..128).flat_map(|_| ["delete", "ctrl_k"]))
+        .chain((0..128).flat_map(|_| ["backspace", "ctrl_u"]))
+        .map(|key| (Kind::Key, key.to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_idle_spawned_seat_wipes_an_opaque_composer_before_wake() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, terminal) = spawned_seat_with_opaque_composer(&rig).await?;
+    assert_eq!(
+        activity_of(&rig, session, terminal).await?.state,
+        ComposerState::Unknown
+    );
+
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    let mut expected = blind_wipe_keys();
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    assert!(rig.sent_at(session).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_withholds_enter_when_the_turn_opens_after_paste() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    Pane::arm(&rig.pane.after_paste, Interrupt::Turn(Some(true)));
+
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut expected = blind_wipe_keys();
+    expected.push((Kind::Text, WAKE_PROMPT.to_owned()));
+    assert_eq!(rig.pane.writes(), expected);
+    assert!(rig.sent_at(session).await?.is_none());
     Ok(())
 }
 
