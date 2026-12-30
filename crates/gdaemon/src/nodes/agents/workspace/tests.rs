@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn owned_workspace_path_requires_a_direct_child_of_the_project_root() -> Result<()> {
+fn existing_workspace_requires_a_direct_child_of_the_project_root() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let worktree = home.join("worktrees/project/owned");
@@ -13,21 +13,21 @@ fn owned_workspace_path_requires_a_direct_child_of_the_project_root() -> Result<
     }
 
     assert_eq!(
-        owned_workspace_path("project", &worktree, &home)?,
+        existing_workspace_location(&worktree, &home)?,
         (WorkspaceMode::Worktree, worktree)
     );
     assert_eq!(
-        owned_workspace_path("project", &clone, &home)?,
+        existing_workspace_location(&clone, &home)?,
         (WorkspaceMode::Clone, clone)
     );
     for path in [nested, other_project, home.join("clones/project/missing")] {
-        assert!(owned_workspace_path("project", &path, &home).is_err());
+        assert!(existing_workspace_location(&path, &home).is_err());
     }
     Ok(())
 }
 
 #[test]
-fn owned_workspace_path_rejects_a_symlink_to_another_project() -> Result<()> {
+fn existing_workspace_rejects_a_symlink_to_another_project() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path().canonicalize()?;
     let project = home.join("worktrees/project");
@@ -37,8 +37,23 @@ fn owned_workspace_path_rejects_a_symlink_to_another_project() -> Result<()> {
     let link = project.join("escape");
     std::os::unix::fs::symlink(&other, &link)?;
 
-    assert!(owned_workspace_path("project", &link, &home).is_err());
+    assert!(existing_workspace_location(&link, &home).is_err());
     Ok(())
+}
+
+fn existing_workspace_location(given: &Path, home: &Path) -> Result<(WorkspaceMode, PathBuf)> {
+    let record = existing_record(
+        "project",
+        &home.join("checkout"),
+        &SpawnWorkspace {
+            mode: SpawnMode::Existing,
+            path: Some(given.to_str().context("fixture path must be UTF-8")?.into()),
+            branch_name: Some("topic".into()),
+            base_branch: None,
+        },
+        home,
+    )?;
+    Ok((record.mode, record.path))
 }
 
 #[tokio::test]
