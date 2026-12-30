@@ -6,7 +6,7 @@ use gobby_chat::ws_heartbeat::{ChatRuntime, caller_permits};
 use gobby_chat::ws_observe::{ObserveHost, ObservedSessionType};
 use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::family::ConfigEpoch;
-use gobby_core::family::websocket::{WsClaimPort, WsConnection, WsConversationIds, WsHandlerError};
+use gobby_core::family::websocket::{WsClaimPort, WsConnection, WsHandlerError};
 use gobby_core::route_family::BoxFut;
 use gobby_voice::ws::{VoiceAudioTarget, VoiceDestination, VoiceTarget, VoiceWsHost};
 use gobby_voice::ws_models::VoiceModelRuntime;
