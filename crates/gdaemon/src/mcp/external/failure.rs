@@ -68,8 +68,9 @@ impl Failure {
 
     pub(super) fn not_found(project: Uuid) -> Self {
         Self {
+            code: "SERVER_NOT_FOUND",
             not_found_in: Some(project),
-            ..Self::new("SERVER_NOT_FOUND", REFUSED.message)
+            ..REFUSED
         }
     }
 
