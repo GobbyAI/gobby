@@ -6,13 +6,14 @@ use gobby_core::provider_hook_config::ProviderHookSettings;
 use serde_json::{Map, Value};
 
 use super::{Caller, managed_services::OperatorHub};
+use crate::logging;
 
 const TIMEOUT: &str = "hooks.provider_timeout";
 const HOLD_MARGIN: &str = "hooks.hold_answer_margin_seconds";
 
 pub(super) fn run(caller: Caller) -> i32 {
     if caller.agent_token_present() {
-        eprintln!("Error: Provider hook settings require a local operator.");
+        logging::raw_stderr("Error: Provider hook settings require a local operator.");
         return 1;
     }
     let result = (|| {
@@ -26,7 +27,7 @@ pub(super) fn run(caller: Caller) -> i32 {
         Ok::<(), anyhow::Error>(())
     })();
     if result.is_err() {
-        eprintln!("Error: Could not read provider hook settings from the hub.");
+        logging::raw_stderr("Error: Could not read provider hook settings from the hub.");
         return 1;
     }
     0
