@@ -95,16 +95,35 @@ pub(super) fn check(arguments: &Map<String, Value>, schema: &Value) -> Vec<Strin
 /// the input schema.
 pub(super) fn refusal(server: &str, tool: &str, errors: Vec<String>, schema: &Value) -> Value {
     let listed: Vec<String> = errors.iter().map(|error| str_repr(error)).collect();
-    json!({
+    refusal_with_message(
+        server,
+        tool,
+        format!("Invalid arguments: [{}]", listed.join(", ")),
+        errors,
+        Some(schema),
+    )
+}
+
+pub(super) fn refusal_with_message(
+    server: &str,
+    tool: &str,
+    message: String,
+    errors: Vec<String>,
+    schema: Option<&Value>,
+) -> Value {
+    let mut reply = json!({
         "success": false,
-        "error": format!("Invalid arguments: [{}]", listed.join(", ")),
+        "error": message,
         "error_code": "INVALID_ARGUMENTS",
         "validation_errors": errors,
         "server_name": server,
         "tool_name": tool,
         "hint": "Review the schema for the accepted arguments.",
-        "schema": schema,
-    })
+    });
+    if let Some(schema) = schema {
+        reply["schema"] = schema.clone();
+    }
+    reply
 }
 
 /// What Python's `_evaluate_type_schema` makes of a value against one property schema:

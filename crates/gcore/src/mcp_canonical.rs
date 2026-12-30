@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// Why a wrapper input does not canonicalize: `CallToolWrapperAmbiguityError` and
 /// `CallToolWrapperInputError` of `_call_tool_wrapper.py`.
@@ -137,25 +137,28 @@ fn legacy_decode(raw: &str) -> Option<String> {
     Some(decoded)
 }
 
+/// Read a tool argument object using its JSON spelling or the legacy escaped spellings.
+/// The reader returns `None` for any spelling the caller cannot interpret as an object.
+pub fn coerce_string_arguments<T>(raw: &str, mut read: impl FnMut(&str) -> Option<T>) -> Option<T> {
+    if let Some(arguments) = read(raw) {
+        return Some(arguments);
+    }
+    if !raw.contains("\\\"") {
+        return None;
+    }
+    read(&raw.replace("\\\"", "\"")).or_else(|| legacy_decode(raw).as_deref().and_then(read))
+}
+
 fn coerce(value: &Value, field: &str) -> Result<Value, WrapperRefusal> {
     if value.is_null() || value.is_object() {
         return Ok(value.clone());
     }
-    if let Some(raw) = value.as_str() {
-        for candidate in [raw.to_owned(), raw.replace("\\\"", "\"")] {
-            if let Ok(parsed) = serde_json::from_str::<Value>(&candidate)
-                && parsed.is_object()
-            {
-                return Ok(parsed);
-            }
-        }
-        if raw.contains("\\\"")
-            && let Some(decoded) = legacy_decode(raw)
-            && let Ok(parsed) = serde_json::from_str::<Value>(&decoded)
-            && parsed.is_object()
-        {
-            return Ok(parsed);
-        }
+    if let Some(raw) = value.as_str()
+        && let Some(arguments) = coerce_string_arguments(raw, |json| {
+            serde_json::from_str::<Map<String, Value>>(json).ok()
+        })
+    {
+        return Ok(Value::Object(arguments));
     }
     Err(WrapperRefusal::Input {
         field: field.to_owned(),
