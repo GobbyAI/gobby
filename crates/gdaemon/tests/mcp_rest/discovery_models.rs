@@ -342,7 +342,7 @@ struct RerankCase<'a> {
     second_batch_model: Option<&'static str>,
     reject_last_batch: bool,
     deadline_probe: bool,
-    wire_byte_limit: Option<usize>,
+    request_limits: Option<(usize, usize)>,
     min_probability: f64,
     top_k: usize,
     probabilities: Vec<f64>,
@@ -359,7 +359,7 @@ impl Default for RerankCase<'_> {
             second_batch_model: None,
             reject_last_batch: false,
             deadline_probe: false,
-            wire_byte_limit: None,
+            request_limits: None,
             min_probability: 0.7,
             top_k: 3,
             probabilities: vec![0.7, 0.9, 0.9, 0.69],
@@ -410,7 +410,7 @@ async fn classify_recommendations(
     ));
     let vectors = Vectors::new(hits).await?;
     let (mut epoch, mut extensions) = vectors.context_parts(hub).await?;
-    let ai_values = json!({
+    let mut ai_values = json!({
         "ai.generation.endpoints.discovery-fixture.api_base": "http://127.0.0.1:9/v1",
         "ai.generation.endpoints.discovery-fixture.model": "fixture-model",
         "ai.generation.endpoints.discovery-fixture.protocol": "openai-compatible",
@@ -418,13 +418,16 @@ async fn classify_recommendations(
         "ai.decisions.wire_api": "systemone",
         "ai.decisions.model": CLASSIFIER_MODEL,
         "ai.decisions.identity_contract": "response_version",
-        "ai.decisions.max_request_bytes": case.wire_byte_limit,
         "ai.decisions.tool_rerank.mode": case.mode,
         "ai.decisions.tool_rerank.evaluated_model": case.evaluated_model,
         "ai.decisions.tool_rerank.evaluated_backend": case.evaluated_backend,
         "ai.decisions.tool_rerank.min_probability": case.min_probability,
         "recommend_tools.candidates": ["endpoint:discovery-fixture/fixture-model"],
     });
+    if let Some((tokens, bytes)) = case.request_limits {
+        ai_values["ai.decisions.max_input_tokens"] = json!(tokens);
+        ai_values["ai.decisions.max_request_bytes"] = json!(bytes);
+    }
     let document = serde_json::from_value(json!({
         "active_values": ai_values, "active_bindings": {}, "desired_values": {},
         "desired_bindings": {}, "desired_overrides": {}, "pending_restart_keys": [],
@@ -469,22 +472,30 @@ async fn classify_recommendations(
 fn discovery_batches_fit_the_encoded_wire_byte_limit() -> anyhow::Result<()> {
     let hub = Hub::start();
     hub.runtime.block_on(async {
-        const LIMIT: usize = 300;
+        const MAX_INPUT_TOKENS: usize = 256;
+        const MAX_REQUEST_BYTES: usize = 4 * MAX_INPUT_TOKENS + 3;
+        const CANDIDATES: usize = 20;
+        const TOP_K: usize = 10;
         let (response, host) = classify_recommendations(
             &hub,
             RerankCase {
-                wire_byte_limit: Some(LIMIT),
+                request_limits: Some((MAX_INPUT_TOKENS, MAX_REQUEST_BYTES)),
+                probabilities: vec![0.8; CANDIDATES],
+                top_k: TOP_K,
                 ..RerankCase::default()
             },
         )
         .await?;
         assert_eq!(response["search_mode"], "decide", "{response}");
-        assert_eq!(response["recommendations"].as_array().unwrap().len(), 3);
+        assert_eq!(response["recommendations"].as_array().unwrap().len(), TOP_K);
         let wire = host.wire.lock().expect("classifier wire metrics");
         assert!(wire.len() > 1);
-        assert!(wire.iter().all(|&(bytes, _)| bytes <= LIMIT), "{wire:?}");
+        assert!(
+            wire.iter().all(|&(bytes, _)| bytes <= MAX_REQUEST_BYTES),
+            "{wire:?}"
+        );
         let requests = host.requests.lock().expect("classifier requests");
-        let keys: Vec<_> = requests
+        let mut keys: Vec<_> = requests
             .iter()
             .flat_map(|body| {
                 body["questions"]
@@ -494,7 +505,10 @@ fn discovery_batches_fit_the_encoded_wire_byte_limit() -> anyhow::Result<()> {
                     .map(String::as_str)
             })
             .collect();
-        assert_eq!(keys, ["c0", "c1", "c2", "c3"]);
+        keys.sort_unstable();
+        let mut expected: Vec<_> = (0..CANDIDATES).map(|index| format!("c{index}")).collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
         Ok(())
     })
 }
