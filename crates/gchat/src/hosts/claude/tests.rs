@@ -1159,7 +1159,9 @@ async fn a_stopped_turn_without_a_result_reconnects_with_resume() {
     let starts = rig.logged("start");
     assert_eq!(starts.len(), 2);
     assert_eq!(argument(&starts[0], "--resume"), None);
-    assert_eq!(argument(&starts[1], "--resume"), Some("old"));
+    let resumed = starts[1]["argv"].as_array().unwrap();
+    assert!(resumed.iter().any(|arg| arg == "--resume=old"));
+    assert!(!resumed.iter().any(|arg| arg == "--continue"));
 }
 
 #[tokio::test]
