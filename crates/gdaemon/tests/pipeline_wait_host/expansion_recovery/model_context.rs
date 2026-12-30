@@ -187,22 +187,35 @@ fn model_expansion_collects_guarded_context_before_provider_access() -> Result<(
             })
             .await?;
         let run = runtime.start(FIRST, start_request(None, false)).await?;
+        ensure!(
+            run.options
+                .as_ref()
+                .and_then(|options| options.get("repository_checkout"))
+                .is_some(),
+            "no guarded repository checkout was pinned at admission"
+        );
         waiter
             .wait(run.id, Some(Duration::from_secs(10)), &reads)
             .await
             .map_err(|error| anyhow::anyhow!("guarded context fixture did not settle: {error:?}"))
     })?;
+    let captured = trace.0.lock().expect("trace capture");
+    let log = std::str::from_utf8(&captured)?;
+    let collected = log.contains("Guarded repository context collected");
     let requests = provider.0.lock().expect("provider requests");
-    let messages =
-        requests.first().context("no provider request received")?["messages"].to_string();
+    let first = requests.first().with_context(|| {
+        format!(
+            "no provider request received (context collected: {collected}, status: {}, error: {})",
+            live["status"], live["error"]
+        )
+    })?;
+    let messages = first["messages"].to_string();
     assert!(messages.contains("included_main_source"));
     assert!(messages.contains("included_related_test"));
     assert!(messages.contains("1 unreadable"));
     assert!(messages.contains("touch verification-ran"));
     assert!(!messages.contains("default-verification-ran"));
-    let captured = trace.0.lock().expect("trace capture");
-    let log = std::str::from_utf8(&captured)?;
-    assert!(log.contains("Guarded repository context collected"));
+    assert!(collected);
     assert!(log.contains("omitted_files=1"));
     for forbidden in [OMITTED, PRIVATE_CONTENT] {
         assert!(!messages.contains(forbidden));
