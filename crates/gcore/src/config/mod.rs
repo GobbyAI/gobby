@@ -9,6 +9,7 @@ mod daemon_source;
 mod effective_value;
 pub mod landing_worktree_limits;
 mod machine_config;
+pub mod mcp_discovery;
 pub mod plan_file_limit;
 pub mod regex_cap;
 mod resolve;
