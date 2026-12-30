@@ -180,6 +180,36 @@ fn a_remote_debug_kill_ends_the_run_and_leaves_its_terminal() {
 }
 
 #[test]
+fn a_remote_kill_without_a_stop_stores_no_ending() {
+    for (tool, close_terminal) in [(CANCEL, true), (FAIL, true), (Tool::Debug, false)] {
+        let (fixture, run) = seeded("running", "live");
+        let before = stored_run(&fixture, RUN);
+        let terminal = FakeTerminal::live();
+        let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+        let call = Call {
+            stop: false,
+            ..node.call(&terminal, tool, Some(OWNER))
+        };
+        let (outcome, deliveries) = call.on(&fixture, &run);
+        assert_eq!(stored_run(&fixture, RUN), before, "{tool:?}");
+        let kept = EndedRun {
+            status: RunStatus::Running,
+            ended_here: false,
+            effect: StopEffect::Killed,
+        };
+        assert!(
+            matches!(&outcome, Ok(Ok(ended)) if *ended == kept),
+            "{tool:?}: {outcome:?}"
+        );
+        assert_eq!(node.sent(), [command(NodeSignal::Term, close_terminal)]);
+        let state = if close_terminal { "exited" } else { "live" };
+        assert_eq!(stored_terminal(&fixture)["state"], state, "{tool:?}");
+        assert_eq!(deliveries, []);
+        fixture.teardown();
+    }
+}
+
+#[test]
 fn a_node_is_sent_only_the_signals_it_accepts() {
     let (fixture, run) = seeded("running", "live");
     let terminal = FakeTerminal::live();
