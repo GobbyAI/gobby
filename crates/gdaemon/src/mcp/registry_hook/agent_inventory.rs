@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use gobby_core::mcp::ToolRegistry;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -13,6 +13,8 @@ use uuid::Uuid;
 
 use crate::mcp::external::{ExternalBackend, refresh_budget};
 use crate::mcp::registry;
+
+type CachedTools = (String, BTreeSet<String>);
 
 pub(super) struct EvaluationInventory {
     pool: Arc<Pool>,
@@ -49,13 +51,14 @@ impl EvaluationInventory {
             .internal
             .get()
             .context("agent evaluation registry unavailable")?;
-        let rows = registry::list_runtime(&self.pool, project, true).await?;
+        let rows =
+            timeout_at(deadline, registry::list_runtime(&self.pool, project, true)).await??;
         let ids: Vec<_> = rows
             .iter()
             .filter(|row| !internal.servers.contains(&row.name))
             .map(|row| row.id)
             .collect();
-        let mut cached = self.cached(&ids).await?;
+        let mut cached = timeout_at(deadline, self.cached(&ids)).await??;
         let mut inventory = AgentMcpInventory::default();
         let mut discovery_error = None;
         let mut found_inventory = false;
@@ -67,20 +70,15 @@ impl EvaluationInventory {
                 continue;
             };
             if names.is_empty() && !self.external.empty_inventory_current(row.id, &revision) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if let Err(error) = self
-                    .external
-                    .refresh_inventory(project, &row, remaining)
-                    .await
-                {
-                    discovery_error.get_or_insert(error);
-                    inventory.servers.insert(row.name.clone());
-                    inventory.tools.insert(row.name, names);
-                    continue;
-                }
-                let Some((current, refreshed)) = self.cached(&[row.id]).await?.remove(&row.id)
-                else {
-                    continue;
+                let (current, refreshed) = match self.refresh_cold(project, &row, deadline).await {
+                    Ok(Some(inventory)) => inventory,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        discovery_error.get_or_insert(error);
+                        inventory.servers.insert(row.name.clone());
+                        inventory.tools.insert(row.name, names);
+                        continue;
+                    }
                 };
                 if current != revision {
                     continue;
@@ -107,7 +105,27 @@ impl EvaluationInventory {
         Ok(inventory)
     }
 
-    async fn cached(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, (String, BTreeSet<String>)>> {
+    async fn refresh_cold(
+        &self,
+        project: Uuid,
+        row: &registry::ServerRow,
+        deadline: Instant,
+    ) -> Result<Option<CachedTools>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "MCP inventory discovery budget exhausted"
+        );
+        timeout_at(deadline, async {
+            self.external
+                .refresh_inventory(project, row, remaining)
+                .await?;
+            Ok(self.cached(&[row.id]).await?.remove(&row.id))
+        })
+        .await?
+    }
+
+    async fn cached(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, CachedTools>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -132,7 +150,7 @@ impl AgentMcpInventoryReader for EvaluationInventory {
                 let deadline = Instant::now()
                     .checked_add(budget)
                     .context("invalid inventory budget")?;
-                timeout_at(deadline, self.read_scoped(project, deadline)).await?
+                self.read_scoped(project, deadline).await
             }
             .await;
             result.map_err(|_| "Failed to query MCP servers".to_owned())
