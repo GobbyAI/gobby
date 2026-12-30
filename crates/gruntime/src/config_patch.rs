@@ -252,6 +252,22 @@ async fn apply(
     }
     for key in patch.keys() {
         match public_policy(key) {
+            Some(ValuePolicy::Plain)
+                if carrier()
+                    .resolve(key)
+                    .is_ok_and(|(spec, _)| spec.activation() == "managed") =>
+            {
+                return json_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"error": {
+                        "code": "managed_activation_required",
+                        "message": "Configuration key requires managed activation",
+                        "path": invalid_path(&paths, Some(key)),
+                        "retryable": false,
+                        "action": "/api/embeddings/switch/start",
+                    }}),
+                );
+            }
             Some(ValuePolicy::Plain) => {}
             Some(ValuePolicy::Reference | ValuePolicy::MaskItems(_)) => {
                 return failure(

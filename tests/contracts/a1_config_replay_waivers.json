@@ -16,6 +16,14 @@
     "decision": "#25968 a1-config.template-put.validation-detail",
     "message": "Complete configuration candidate is invalid: code_index.enabled: Input should be a valid boolean"
   },
+  "a1_config_validation_preview_bad_config": {
+    "decision": "#27615 validation preview omits submitted input details",
+    "detail": "1 validation error for ValidationDetectionConfig\nmatchers\n  Extra inputs are not permitted"
+  },
+  "a1_config_validation_preview_strict": {
+    "decision": "#27615 validation preview omits submitted input details",
+    "detail": "1 validation error for ValidationDetectionConfig\nenabled\n  Input should be a valid boolean"
+  },
   "a1_config_yaml11_bool": {
     "decision": "#25968 D18 known-bad-bdbd24422a82",
     "status": 422,

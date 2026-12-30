@@ -105,6 +105,10 @@ def _with_native_config_answer(case: dict[str, Any]) -> dict[str, Any]:
         response["body"]["content"] = content.replace(recorded, waiver["native_yaml"], 1)
         return case
 
+    if "detail" in waiver:
+        response["body"]["detail"] = waiver["detail"]
+        return case
+
     if "message" in waiver:
         response["body"]["error"]["message"] = waiver["message"]
         return case

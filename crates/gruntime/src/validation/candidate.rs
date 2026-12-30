@@ -21,6 +21,7 @@ mod plan_file_limit_tests;
 
 /// What a stored secret reference starts with; the secret's name follows.
 pub(crate) const REFERENCE: &str = "$secret:";
+const COMPOSER_INTERVAL: &str = "terminal_host.composer_ledger_save_interval_seconds";
 
 /// The secret a stored reference resolved to. No `Debug`: it holds plaintext.
 #[derive(Clone)]
@@ -334,6 +335,10 @@ fn validate_candidate_in(
         let (spec, matched) = resolve(registry, patch, key, allow_internal)?;
         let value = validate_value_in(registry, key, value).map_err(|error| match error {
             ValueError::Unported { .. } => CandidateError::Internal(error.to_string()),
+            // Python checks this bound on the complete candidate.
+            ValueError::Invalid { detail, .. } if key == COMPOSER_INTERVAL => {
+                invalid(key, candidate_message(&format!("{key}: {detail}")))
+            }
             refused => invalid(key, refused.to_string()),
         })?;
         if key == AGENT_BUILD_ROOT_KEY
@@ -561,12 +566,13 @@ fn refused_tree(
     let message = if secret {
         "Secret configuration value is invalid".to_string()
     } else {
-        format!(
-            "Complete configuration candidate is invalid: {}",
-            messages::detail(errors)
-        )
+        candidate_message(&messages::detail(errors))
     };
     Ok(CandidateError::Invalid { message, key })
+}
+
+fn candidate_message(detail: &str) -> String {
+    format!("Complete configuration candidate is invalid: {detail}")
 }
 
 /// `config_key_to_secret_name`: the canonical secret name of a config key.
