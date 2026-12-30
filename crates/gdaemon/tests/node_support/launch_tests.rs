@@ -1509,6 +1509,41 @@ async fn a_launch_without_an_endpoint_masks_its_keys_for_the_provider() -> Resul
     Ok(())
 }
 
+/// `local-droid-not-on-path` and `local-unknown-provider` of the recorded launch cases.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_or_unknown_provider_program_starts_nothing() -> Result<()> {
+    for (installed, detail) in [
+        (false, "synthetic-cli executable not found in PATH"),
+        (true, "no provider command for `synthetic-cli`"),
+    ] {
+        let mut fixture = LaunchFixture::new().await?;
+        fixture.payload.provider = "synthetic-cli".into();
+        if installed {
+            executable(&fixture.tree.path("bin").join("synthetic-cli"), "exit 0")?;
+        }
+        let failure = launch_with(
+            &fixture.agents,
+            &fixture.context,
+            &fixture.payload.run_id,
+            &fixture.payload,
+            &fixture.tree.path("workspace"),
+        )
+        .await
+        .expect_err("a provider without a program or a command must refuse");
+        assert_eq!(failure.reason, ExitReason::PrepareFailed);
+        assert!(failure.detail.contains(detail), "{}", failure.detail);
+        assert!(
+            !fixture
+                .host
+                .requests()
+                .iter()
+                .any(|request| request["method"] == "spawn")
+        );
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 async fn droid_launch_fixture(mode: DroidMode, resume: Option<&str>) -> Result<LaunchFixture> {
     let mut fixture = LaunchFixture::new().await?;
