@@ -497,7 +497,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         (CreditReason::ProofUnavailable, Err(error))
                     }
                     Ok(CreditRejection::Refused(reason)) => {
-                        (CreditReason::NoEligibleEdit, Err(anyhow::anyhow!(reason)))
+                        (CreditReason::Conflict, Err(anyhow::anyhow!(reason)))
                     }
                     Err(error) => (CreditReason::PersistenceFailed, Err(error)),
                 };

@@ -15,6 +15,7 @@ pub(super) enum CreditReason {
     NotCompleted,
     Credited,
     NoEligibleEdit,
+    Conflict,
     ProofUnavailable,
     PersistenceFailed,
 }
