@@ -7,6 +7,7 @@ use tokio::process::Child;
 use tokio::sync::oneshot;
 
 use super::super::super::protected_runs::clear_proved_runs;
+use super::super::{local_daemon, prove_serving};
 use super::*;
 
 const LISTENER_PROBE: &str = "GOBBY_TEST_STOP_LISTENER_PROBE";
