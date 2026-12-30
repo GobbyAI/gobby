@@ -164,6 +164,40 @@ async def test_path_facts_queries_node_once_per_delivery(node: FakeNode, tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_prefix", [b"", b"alp"])
+async def test_path_facts_retries_first_entry_cut_by_reply_budget(
+    node: FakeNode, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_prefix: bytes
+) -> None:
+    cwd = str(tmp_path)
+    alpha, beta = f"{cwd}/alpha.txt", f"{cwd}/beta.txt"
+    node.add_file(NODE_MACHINE, alpha, b"alpha")
+    node.add_file(NODE_MACHINE, beta, b"")
+    node.set_checkout(NODE_MACHINE, cwd, root=cwd, project_id="project-a")
+    send = node.send
+
+    async def budgeted_send(
+        machine_id: str, command: str, payload: dict[str, Any], timeout_ms: int
+    ) -> dict[str, Any]:
+        reply = await send(machine_id, command, payload, timeout_ms)
+        if payload["query"]["paths"] == [alpha, beta]:
+            reply["files"][0]["data"] = base64.b64encode(first_prefix).decode("ascii")
+            reply["files"][0]["truncated"] = True
+        return reply
+
+    monkeypatch.setattr(node, "send", budgeted_send)
+    with delivery_scope(NODE_MACHINE, asyncio.get_running_loop(), cwd):
+        facts = await asyncio.to_thread(path_facts, [alpha, beta], read_limit=64)
+        assert [(fact.path, fact.data, fact.truncated) for fact in facts.files] == [
+            (alpha, b"alpha", False),
+            (beta, b"", False),
+        ]
+        cached = await asyncio.to_thread(path_facts, [alpha, beta], read_limit=64)
+        assert cached == facts
+
+    assert [request[2]["query"]["paths"] for request in node.requests] == [[alpha, beta], [alpha]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("code", [*_LATCHING, *_NON_LATCHING])
 async def test_unavailable_answers_latch_per_delivery(
     node: FakeNode, tmp_path: Path, code: str
