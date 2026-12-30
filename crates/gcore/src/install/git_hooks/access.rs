@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
 #[path = "posix.rs"]
@@ -19,9 +19,40 @@ pub(super) struct Directory {
 
 impl Directory {
     fn open(path: &Path) -> io::Result<Self> {
-        let path: PathBuf = path.components().collect();
-        let file = at(&path, platform::directory(&path))?;
-        Ok(Self { path, file })
+        #[cfg(target_os = "macos")]
+        let selected = platform::system_git_path(path)?;
+        #[cfg(not(target_os = "macos"))]
+        let selected = path;
+        let mut components = selected.components();
+        let mut start = PathBuf::new();
+        if let Some(Component::Prefix(prefix)) = components.clone().next() {
+            start.push(prefix.as_os_str());
+            let _ = components.next();
+        }
+        let Some(root @ Component::RootDir) = components.next() else {
+            return Err(path_error(path, io::ErrorKind::InvalidInput.into()));
+        };
+        start.push(root.as_os_str());
+        let file = at(&start, platform::directory(&start))?;
+        let mut held = vec![Self { path: start, file }];
+        for component in components {
+            match component {
+                Component::Normal(name) => {
+                    let parent = held.last().ok_or_else(|| changed(path))?;
+                    held.push(parent.child(name)?);
+                }
+                Component::ParentDir if held.len() > 1 => {
+                    drop(held.pop());
+                }
+                Component::CurDir | Component::ParentDir => {}
+                _ => return Err(path_error(path, io::ErrorKind::InvalidInput.into())),
+            }
+        }
+        let current = held.pop().ok_or_else(|| changed(path))?;
+        Ok(Self {
+            path: path.to_owned(),
+            file: current.file,
+        })
     }
 
     fn child(&self, name: &OsStr) -> io::Result<Self> {
@@ -67,6 +98,30 @@ impl Directory {
         Ok(())
     }
 
+    pub(super) fn require_contents(
+        &self,
+        name: &OsStr,
+        expected: &File,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let path = self.path.join(name);
+        let Some(mut current) = self.read(name)? else {
+            return Err(changed(&path));
+        };
+        if platform::id(&current)? != platform::id(expected)? {
+            return Err(changed(&path));
+        }
+        read_expected(&mut current, &path, bytes)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn require_writable(&self, name: &OsStr, expected: &File) -> io::Result<()> {
+        at(
+            &self.path.join(name),
+            platform::require_writable(&self.file, name, expected),
+        )
+    }
+
     pub(super) fn create(&self, name: &OsStr, mode: u32) -> io::Result<File> {
         at(
             &self.path.join(name),
@@ -99,13 +154,97 @@ impl Directory {
 
     pub(super) fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
         self.check()?;
+        #[cfg(unix)]
+        let names = at(&self.path, platform::names(&self.file))?;
         // Enumeration supplies names only. Each name is opened relative to the held directory.
+        #[cfg(windows)]
         let names = at(&self.path, fs::read_dir(&self.path))?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<io::Result<_>>()?;
         self.check()?;
         Ok(names)
     }
+
+    #[cfg(windows)]
+    pub(super) fn require_no_recovery(&self, name: &str) -> io::Result<()> {
+        let recovery = recovery_name(name);
+        if self.read(recovery.as_ref())?.is_some() {
+            return Err(path_error(
+                &self.path.join(recovery),
+                io::Error::other("an interrupted hook update has a recovery copy"),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn update_with_recovery(
+        &self,
+        repository: &Repository,
+        name: &str,
+        expected: &File,
+        before: &[u8],
+        after: &[u8],
+    ) -> io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let path = self.path.join(name);
+        let mut original = at(
+            &path,
+            platform::lock_for_update(&self.file, name.as_ref(), expected),
+        )?;
+        read_expected(&mut original, &path, before)?;
+
+        let recovery = recovery_name(name);
+        let recovery_name = OsStr::new(&recovery);
+        let recovery_path = self.path.join(recovery_name);
+        let mut snapshot = self.create(recovery_name, 0o600)?;
+        let copy = (|| {
+            snapshot.write_all(before)?;
+            super::metadata::preserve(&original, &snapshot)?;
+            snapshot.sync_all()?;
+            snapshot.seek(SeekFrom::Start(0))?;
+            read_expected(&mut snapshot, &recovery_path, before)
+        })();
+        if let Err(error) = copy {
+            return super::cleanup_failed_write(self, recovery_name, &snapshot, error);
+        }
+        if let Err(error) = repository.check().and_then(|()| self.check_owned()) {
+            return super::cleanup_failed_write(self, recovery_name, &snapshot, error);
+        }
+
+        let write = |file: &mut File, contents: &[u8]| {
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(contents)?;
+            file.set_len(contents.len() as u64)?;
+            file.sync_all()?;
+            file.seek(SeekFrom::Start(0))?;
+            read_expected(file, &path, contents)
+        };
+        if let Err(error) = write(&mut original, after) {
+            if let Err(restore) = write(&mut original, before) {
+                return Err(path_error(
+                    &path,
+                    io::Error::other(format!(
+                        "update failed ({error}); recovery failed ({restore}); verified copy at {}",
+                        recovery_path.display(),
+                    )),
+                ));
+            }
+            return super::cleanup_failed_write(self, recovery_name, &snapshot, error);
+        }
+        self.remove(recovery_name, &snapshot).map_err(|error| {
+            io::Error::other(format!(
+                "{} was updated. The verified recovery copy could not be removed: {error}",
+                path.display(),
+            ))
+        })
+    }
+}
+
+#[cfg(windows)]
+fn recovery_name(name: &str) -> String {
+    format!(".{name}.gobby-recovery")
 }
 
 struct Marker {
@@ -154,7 +293,12 @@ pub(super) struct Repository {
 
 impl Repository {
     pub(super) fn open(project_path: &Path) -> io::Result<Option<Self>> {
-        let root = Directory::open(&std::path::absolute(project_path)?)?;
+        // The operator selects this checkout. All repository-controlled pointers below
+        // are opened without canonicalizing through arbitrary links.
+        let Some(root) = present(at(project_path, fs::canonicalize(project_path)))? else {
+            return Ok(None);
+        };
+        let root = Directory::open(&root)?;
         let repository = if let Ok(own) = root.child(OsStr::new(".git")) {
             Self {
                 root,
@@ -175,15 +319,6 @@ impl Repository {
                     .require_owner()?;
                 let backlink = Marker::read(&own, "gitdir")?
                     .ok_or_else(|| changed(&own.path.join("gitdir")))?;
-                let link = own.path.join(backlink.content.trim());
-                let parent = link
-                    .parent()
-                    .ok_or_else(|| changed(&own.path.join("gitdir")))?;
-                if link.file_name() != Some(OsStr::new(".git"))
-                    || platform::id(&Directory::open(parent)?.file)? != platform::id(&root.file)?
-                {
-                    return Err(changed(&own.path.join("gitdir")));
-                }
                 Some(Linked {
                     common,
                     common_marker,
@@ -218,6 +353,14 @@ impl Repository {
             linked.common.check_owned()?;
             linked.common_marker.check(&self.own, "commondir")?;
             linked.backlink.check(&self.own, "gitdir")?;
+            let link = self.own.path.join(linked.backlink.content.trim());
+            let marker_path = self.own.path.join("gitdir");
+            let parent = link.parent().ok_or_else(|| changed(&marker_path))?;
+            if link.file_name() != Some(OsStr::new(".git"))
+                || platform::id(&Directory::open(parent)?.file)? != platform::id(&self.root.file)?
+            {
+                return Err(changed(&marker_path));
+            }
             let name = self
                 .own
                 .path
@@ -272,6 +415,15 @@ fn changed(path: &Path) -> io::Error {
         path,
         io::Error::other("path changed or does not belong to the selected checkout"),
     )
+}
+
+fn read_expected(file: &mut File, path: &Path, expected: &[u8]) -> io::Result<()> {
+    let mut current = Vec::new();
+    at(path, file.read_to_end(&mut current))?;
+    if current != expected {
+        return Err(path_error(path, io::Error::other("file contents changed")));
+    }
+    Ok(())
 }
 
 pub(super) fn at<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {

@@ -90,6 +90,8 @@ fn install_hook(
     force: bool,
     report: &mut GitHookInstallReport,
 ) -> io::Result<()> {
+    #[cfg(windows)]
+    hooks.require_no_recovery(name)?;
     let section = wrap_section(script);
     let original = HookFile::read(hooks, name.as_ref())?;
     let next = if let Some(original) = &original {
@@ -155,6 +157,8 @@ pub fn uninstall_git_hooks(project_path: &Path) -> GitHookUninstallReport {
 }
 
 fn uninstall_hook(repository: &Repository, hooks: &Directory, name: &str) -> io::Result<bool> {
+    #[cfg(windows)]
+    hooks.require_no_recovery(name)?;
     let Some(original) = HookFile::read(hooks, name.as_ref())? else {
         return Ok(false);
     };
@@ -166,6 +170,7 @@ fn uninstall_hook(repository: &Repository, hooks: &Directory, name: &str) -> io:
     if remaining.is_empty() {
         repository.check()?;
         hooks.check_owned()?;
+        original.require_current(hooks, name.as_ref())?;
         hooks.remove(name.as_ref(), &original.file)?;
     } else {
         replace_hook(repository, hooks, name, Some(&original), &remaining, false)?;
@@ -219,6 +224,10 @@ impl HookFile {
 
     fn content(&self) -> Cow<'_, str> {
         text_mode(&self.raw)
+    }
+
+    fn require_current(&self, hooks: &Directory, name: &OsStr) -> io::Result<()> {
+        hooks.require_contents(name, &self.file, self.raw.as_bytes())
     }
 }
 
@@ -326,7 +335,7 @@ fn backup_hook(
     loop {
         repository.check()?;
         hooks.check_owned()?;
-        hooks.require_entry(name.as_ref(), Some(&original.file))?;
+        original.require_current(hooks, name.as_ref())?;
         let backup = format!("{name}.{stamp}.backup");
         let backup_name = OsStr::new(&backup);
         let mut file = match hooks.create(backup_name, 0o600) {
@@ -360,13 +369,27 @@ fn replace_hook(
     content: &str,
     executable: bool,
 ) -> io::Result<()> {
+    repository.check()?;
+    hooks.check_owned()?;
+    #[cfg(windows)]
+    if let Some(original) = original {
+        return hooks.update_with_recovery(
+            repository,
+            name,
+            &original.file,
+            original.raw.as_bytes(),
+            content.as_bytes(),
+        );
+    }
     let name = OsStr::new(name);
     let stage_name = format!(".gobby-hook-{}.tmp", uuid::Uuid::new_v4());
     let stage_name = OsStr::new(&stage_name);
-    repository.check()?;
-    hooks.check_owned()?;
     let source = original.map(|hook| &hook.file);
     hooks.require_entry(name, source)?;
+    #[cfg(unix)]
+    if let Some(original) = original {
+        hooks.require_writable(name, &original.file)?;
+    }
     let mut staged = hooks.create(stage_name, if source.is_some() { 0o600 } else { 0o666 })?;
     let result = (|| {
         staged.write_all(content.as_bytes())?;
@@ -374,16 +397,13 @@ fn replace_hook(
         staged.sync_all()?;
         repository.check()?;
         hooks.check_owned()?;
+        if let Some(original) = original {
+            original.require_current(hooks, name)?;
+        }
         hooks.publish(&staged, stage_name, name, source)
     })();
     if let Err(error) = result {
         return cleanup_failed_write(hooks, stage_name, &staged, error);
-    }
-    if let Some(source) = source {
-        at(
-            &hooks.path.join(name),
-            metadata::copy_flags(source, &staged),
-        )?;
     }
     Ok(())
 }

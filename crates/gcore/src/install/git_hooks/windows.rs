@@ -11,8 +11,8 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
-    FileIdInfo, GetFileInformationByHandleEx, READ_CONTROL,
+    FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_TRAVERSE, FileIdInfo, GetFileInformationByHandleEx, READ_CONTROL,
 };
 
 use crate::files_home::windows::nt;
@@ -109,13 +109,39 @@ pub(super) fn read_file(parent: &File, name: &OsStr) -> io::Result<File> {
     open_file(parent, name, FILE_GENERIC_READ, FILE_OPEN)
 }
 
-pub(super) fn create_file(parent: &File, name: &OsStr, _mode: u32) -> io::Result<File> {
-    open_file(
+pub(super) fn create_file(parent: &File, name: &OsStr, mode: u32) -> io::Result<File> {
+    let private = if mode == 0o600 {
+        Some(crate::windows_security::OwnerOnlySecurity::for_process_user()?)
+    } else {
+        None
+    };
+    let file = nt::open_at_with_security(
         parent,
-        name,
+        &nt::entry_name(name)?,
         FILE_GENERIC_WRITE | FILE_GENERIC_READ | DELETE,
+        nt::SHARE_ALL,
         FILE_CREATE,
-    )
+        FILE_NON_DIRECTORY_FILE,
+        private.as_ref(),
+    )?;
+    check_type(file.into(), false)
+}
+
+pub(super) fn lock_for_update(parent: &File, name: &OsStr, expected: &File) -> io::Result<File> {
+    let file = nt::open_at(
+        parent,
+        &nt::entry_name(name)?,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+        FILE_SHARE_READ,
+        FILE_OPEN,
+        FILE_NON_DIRECTORY_FILE,
+    )?;
+    let file = check_type(file.into(), false)?;
+    require_owner(&file)?;
+    if id(&file)? != id(expected)? || nt::info(&file)?.links != 1 {
+        return Err(io::Error::other("file changed or has multiple hard links"));
+    }
+    Ok(file)
 }
 
 pub(super) fn rename(

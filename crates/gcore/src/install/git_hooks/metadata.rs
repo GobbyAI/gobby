@@ -31,7 +31,11 @@ pub(super) fn prepare_replacement(
     }
     #[cfg(not(unix))]
     let _ = (&mut permissions, executable);
-    destination.set_permissions(permissions)
+    destination.set_permissions(permissions)?;
+    if let Some(source) = source {
+        copy_flags(source, destination)?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
