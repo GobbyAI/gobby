@@ -14,6 +14,8 @@ use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::project_metadata::MetadataRefusal;
 use gobby_plans::expansion_runs::{self, ExpansionRun, ExpansionStatus};
 use gobby_plans::guarded_files::FileError;
+use gobby_tasks::closure::ClosureEvaluator;
+use gobby_tasks::expansion::{close_vacated, reset_output_in};
 use gobby_tasks::write::WriteError;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -55,6 +57,19 @@ pub enum ExpansionRuntimeError {
     RecoveryPending(&'static str),
     #[error("{0}")]
     PlanRefused(&'static str),
+    #[error("{0}")]
+    ResetRefused(String),
+}
+
+impl From<WriteError> for ExpansionRuntimeError {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Invalid(reason) => Self::ResetRefused(reason),
+            WriteError::NotFound(_) => Self::TaskNotFound,
+            WriteError::Transaction(error) => error.into(),
+            _ => Self::Unavailable,
+        }
+    }
 }
 
 impl From<TransactionError> for ExpansionRuntimeError {
@@ -131,10 +146,26 @@ impl ExpansionRuntime {
         session_id: Uuid,
         request: StartExpansion,
     ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let (run, _reused) = self
+            .start_reporting(session_id, None, request, None)
+            .await?;
+        Ok(run)
+    }
+
+    /// [`Self::start`] for a task expected in `project`, answering whether an active run was
+    /// reused. With `reset` the output of earlier runs is deleted in the transaction that
+    /// creates the run, and its evaluator closes the parents that leaves without children.
+    async fn start_reporting(
+        &self,
+        session_id: Uuid,
+        project: Option<Uuid>,
+        request: StartExpansion,
+        reset: Option<&dyn ClosureEvaluator>,
+    ) -> Result<(ExpansionRun, bool), ExpansionRuntimeError> {
         let fence = self.fence()?;
         fence
             .clone()
-            .scope(self.start_admitted(session_id, request, fence))
+            .scope(self.start_admitted(session_id, project, request, reset, fence))
             .await
     }
 
@@ -143,20 +174,34 @@ impl ExpansionRuntime {
         session_id: Uuid,
         run_id: Uuid,
     ) -> Result<ExpansionRun, ExpansionRuntimeError> {
-        let fence = self.fence()?;
-        fence
-            .clone()
-            .scope(self.resume_admitted(session_id, run_id, fence))
-            .await
+        let (run, _busy) = self.resume_reporting(session_id, run_id).await?;
+        Ok(run)
     }
 
-    pub async fn cancel(
+    /// [`Self::resume`], answering whether a worker already had the run.
+    async fn resume_reporting(
         &self,
         session_id: Uuid,
         run_id: Uuid,
-    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+    ) -> Result<(ExpansionRun, bool), ExpansionRuntimeError> {
         let fence = self.fence()?;
-        fence.scope(self.cancel_admitted(session_id, run_id)).await
+        // Read before the run is locked: a run whose worker still delivers its failure must not
+        // go back to running, because no second worker is scheduled for it.
+        let busy = self
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(&run_id);
+        let run = fence
+            .clone()
+            .scope(self.resume_admitted(session_id, run_id, busy, fence))
+            .await?;
+        Ok((run, busy))
+    }
+
+    pub async fn cancel(&self, run_id: Uuid) -> Result<ExpansionRun, ExpansionRuntimeError> {
+        let fence = self.fence()?;
+        fence.scope(self.cancel_admitted(run_id)).await
     }
 
     fn fence(&self) -> Result<FenceCapture, ExpansionRuntimeError> {
@@ -169,16 +214,19 @@ impl ExpansionRuntime {
     async fn start_admitted(
         &self,
         caller: Uuid,
+        project: Option<Uuid>,
         request: StartExpansion,
+        reset: Option<&dyn ClosureEvaluator>,
         fence: FenceCapture,
-    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+    ) -> Result<(ExpansionRun, bool), ExpansionRuntimeError> {
         let parent = request.parent_task_id;
         let project = self
             .pool
             .transaction(None, async |tx| {
-                store::task_project(tx, caller, parent, false).await
+                store::task_project(tx, parent, false).await
             })
             .await?
+            .filter(|found| project.is_none_or(|expected| expected == *found))
             .ok_or(ExpansionRuntimeError::TaskNotFound)?;
         let admitted = match request.plan_file.as_deref().filter(|path| !path.is_empty()) {
             Some(path) => Some(
@@ -203,10 +251,20 @@ impl ExpansionRuntime {
             self.settle(&run).await;
         }
 
-        let (run, reused, subscribers) = self
+        let (run, reused, subscribers, vacated) = self
             .pool
             .fenced_transaction(None, async |tx| {
-                store::task_project(tx, caller, parent, true)
+                // The reset locks generated tasks before the task itself, as a close does, so it
+                // runs before the lock below. A run that will be reused keeps the old output.
+                let resets = reset.is_some()
+                    && (request.force_new
+                        || store::active_run(tx, project, parent).await?.is_none());
+                let vacated = if resets {
+                    reset_output_in(tx, project, parent).await?
+                } else {
+                    Vec::new()
+                };
+                store::task_project(tx, parent, true)
                     .await?
                     .filter(|locked_project| *locked_project == project)
                     .ok_or(ExpansionRuntimeError::TaskNotFound)?;
@@ -216,6 +274,10 @@ impl ExpansionRuntime {
                     store::active_run(tx, project, parent).await?
                 };
                 let reused = existing.is_some();
+                if reset.is_some() && resets == reused {
+                    // A run started or ended since the first look. Nothing is kept.
+                    return Err(ExpansionRuntimeError::Unavailable);
+                }
                 let run = match existing {
                     Some(run) => run,
                     None => store::create(tx, project, caller, &request, admitted.as_ref()).await?,
@@ -225,15 +287,20 @@ impl ExpansionRuntime {
                 } else {
                     Vec::new()
                 };
-                Ok::<_, ExpansionRuntimeError>((run, reused, subscribers))
+                Ok::<_, ExpansionRuntimeError>((run, reused, subscribers, vacated))
             })
             .await?;
 
         if reused {
-            return self.refresh_subscription(run.id, &subscribers).await;
+            let run = self.refresh_subscription(run.id, &subscribers).await?;
+            return Ok((run, true));
+        }
+        if let Some(evaluator) = reset {
+            // Before the worker, which may create tasks under a vacated parent.
+            close_vacated(&self.pool, &vacated, evaluator).await;
         }
         self.schedule(run.id, caller, fence);
-        Ok(run)
+        Ok((run, false))
     }
 
     async fn refresh_subscription(
@@ -260,14 +327,18 @@ impl ExpansionRuntime {
         &self,
         caller: Uuid,
         id: Uuid,
+        busy: bool,
         fence: FenceCapture,
     ) -> Result<ExpansionRun, ExpansionRuntimeError> {
         let run = self
             .pool
             .fenced_transaction(None, async |tx| {
-                let run = store::admitted_run(tx, caller, id, true)
+                let mut run = store::locked_run(tx, id)
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
+                if !busy && run.status == ExpansionStatus::Failed && !store::has_prepare(&run) {
+                    run = store::retry(tx, &run).await?;
+                }
                 if run.completion().is_none() {
                     store::subscribe(tx, &run, caller).await?;
                 }
@@ -315,15 +386,11 @@ impl ExpansionRuntime {
         Ok(run)
     }
 
-    async fn cancel_admitted(
-        &self,
-        caller: Uuid,
-        id: Uuid,
-    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
+    async fn cancel_admitted(&self, id: Uuid) -> Result<ExpansionRun, ExpansionRuntimeError> {
         let result = self
             .pool
             .fenced_transaction(None, async |tx| {
-                let run = store::admitted_run(tx, caller, id, true)
+                let run = store::locked_run(tx, id)
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
                 if run.status.is_terminal() {
@@ -332,8 +399,10 @@ impl ExpansionRuntime {
                 let notify = run.completion().is_none();
                 let cancelled = tx
                     .query_opt_as(
-                        "UPDATE expansion_runs SET status = 'cancelled', error = 'Expansion cancelled',
-                         completed_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING *",
+                        "UPDATE expansion_runs SET status = 'cancelled',
+                                error = 'Expansion run cancelled by user',
+                                completed_at = NOW(), updated_at = NOW()
+                         WHERE id = $1 RETURNING *",
                         &[&id],
                     )
                     .await?
@@ -343,11 +412,7 @@ impl ExpansionRuntime {
             .await;
         let (run, notify) = match result {
             Err(ExpansionRuntimeError::OutcomeUnknown) => {
-                let run = self
-                    .pool
-                    .transaction(None, async |tx| {
-                        store::admitted_run(tx, caller, id, false).await
-                    })
+                let run = store::read(&self.pool, id)
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
                 if !run.status.is_terminal() {

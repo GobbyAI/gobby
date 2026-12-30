@@ -409,7 +409,7 @@ fn foreign_session_cancels_a_prepared_run() -> Result<()> {
     let (runtime, _) = runtime(&pool, &Arc::new(CompletionWaiter::default()));
 
     let cancelled = fixture
-        .run(runtime.cancel(SECOND, id))
+        .run(runtime.cancel(id))
         .expect("ruling 50 serves the session of another project");
 
     assert_eq!(cancelled.status, ExpansionStatus::Cancelled);
@@ -590,7 +590,7 @@ fn resumed_compile_only_run_stays_applicable_without_a_second_settlement() -> Re
         let resumed = runtime.resume(FIRST, accepted.id).await?;
         assert_eq!(resumed.status, ExpansionStatus::Compiled);
         apply_run(&pool, accepted.id, Some(FIRST)).await?;
-        let cancelled = runtime.cancel(FIRST, accepted.id).await?;
+        let cancelled = runtime.cancel(accepted.id).await?;
         assert_eq!(cancelled.status, ExpansionStatus::Completed);
         assert_pending(duplicate.as_mut());
         Ok::<_, anyhow::Error>(accepted.id)
@@ -615,11 +615,7 @@ fn cancellation_of_unowned_running_prepare_wins_and_resume_only_cleans_up() -> R
         assert_pending(wait.as_mut());
 
         assert_eq!(
-            runtime
-                .cancel(FIRST, id)
-                .await
-                .expect("cancel is admitted")
-                .status,
+            runtime.cancel(id).await.expect("cancel is admitted").status,
             ExpansionStatus::Cancelled
         );
         assert_eq!(
@@ -670,7 +666,7 @@ fn revoked_expansion_lease_refuses_start_and_cancel_without_writes() -> Result<(
     let mut request = start_request(Some(PLAN_PATH), false);
     request.force_new = true;
     let start = fixture.run(runtime.start(FIRST, request));
-    let cancel = fixture.run(runtime.cancel(FIRST, id));
+    let cancel = fixture.run(runtime.cancel(id));
 
     assert!(matches!(
         start,
@@ -931,7 +927,7 @@ fn reused_run_settling_before_subscription_commit_is_visible_to_the_caller() -> 
             }
         }
         assert_eq!(
-            runtime.cancel(FIRST, id).await?.status,
+            runtime.cancel(id).await?.status,
             ExpansionStatus::Cancelled
         );
         gate.rollback().await?;

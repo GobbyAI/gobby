@@ -323,15 +323,21 @@ fn expected(name: &str, case: &Case) -> Value {
             "run_id": case.recording["invocation"]["arguments"]["run_id"],
             "status": "cancelled",
         }),
-        _ => match case.recording["response"].get("result") {
-            Some(result) => result.clone(),
-            None => {
-                let text = case.recording["response"]["error"]
-                    .as_str()
-                    .unwrap_or_default();
-                refused(&text.replace("21000000-0000-4000-8000-000000000002", &MACHINE.to_string()))
+        _ => {
+            let response = &case.recording["response"];
+            if let Some(result) = response.get("result") {
+                return result.clone();
             }
-        },
+            let text = response["error"]
+                .as_str()
+                .unwrap_or_default()
+                .replace("21000000-0000-4000-8000-000000000002", &MACHINE.to_string());
+            match response.get("error_type") {
+                // The tool itself answers `success` with a checkout refusal.
+                Some(kind) => json!({"success": false, "error": text, "error_type": kind}),
+                None => refused(&text),
+            }
+        }
     }
 }
 
@@ -706,6 +712,8 @@ fn a_start_without_a_subscriber_still_ends_a_wait() -> Result<()> {
     Ok(())
 }
 
+/// The sequence advances only when the insert finds the child deleted, and keeps its value when
+/// the transaction rolls back.
 #[test]
 fn a_start_refused_after_the_reset_keeps_the_old_output() -> Result<()> {
     let fixture = fixture();
@@ -713,27 +721,31 @@ fn a_start_refused_after_the_reset_keeps_the_old_output() -> Result<()> {
     seed_checkout(&fixture, checkout.path())?;
     let (_, child) = seed_output(&fixture);
     fixture.sql(
-        "CREATE FUNCTION refuse_expansion_run() RETURNS trigger LANGUAGE plpgsql AS $$
+        "CREATE SEQUENCE inserts_after_reset;
+         CREATE FUNCTION refuse_expansion_run() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
            IF EXISTS (SELECT 1 FROM tasks WHERE title = 'Generated child')
            THEN RAISE EXCEPTION 'the run was created before the reset'; END IF;
+           PERFORM nextval('inserts_after_reset');
            RAISE EXCEPTION 'synthetic refusal after the reset';
          END $$;
          CREATE TRIGGER refuse_expansion_run BEFORE INSERT ON expansion_runs
          FOR EACH ROW EXECUTE FUNCTION refuse_expansion_run();",
     );
     let tools = Tools::new(&fixture)?;
-    tools.require(START);
     let before = state(&fixture);
-    let refused = fixture.run(tools.registry.call(
-        OPS_SERVER,
+    let answer = tools.call(
+        &fixture,
         START,
         context(Some(FIRST), PROJECT),
         json!({"task_id": "#1", "reset_output": true}),
-    ));
-    if let Ok(answer) = refused {
-        assert!(answer["error"].is_string(), "{answer}");
-    }
+    );
+    assert!(answer["error"].is_string(), "{answer}");
+    let reached = fixture.query("SELECT is_called FROM inserts_after_reset", &[]);
+    assert!(
+        reached[0].get::<_, bool>(0),
+        "no insert followed the reset: {answer}"
+    );
     assert!(exists(&fixture, child));
     assert_eq!(state(&fixture), before);
     Ok(())

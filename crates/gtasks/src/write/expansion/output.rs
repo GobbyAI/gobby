@@ -185,68 +185,80 @@ pub(crate) async fn reset_in(
         .await?
         .to_string();
     pool.fenced_transaction(Some(&TaskSeqAllocation(&project)), async |tx| {
-        tx.acquire_lock(&ExpansionApply(parent)).await?;
-        let mut result = ResetOutput {
-            parent_task_id: parent,
-            run_id,
-            deleted_task_ids: Vec::new(),
-        };
-        let Some(run) = reset_run(tx, parent, run_id).await? else {
-            set_artifact(tx, parent, "expansion_run_id", json!(null)).await?;
-            return Ok((result, Vec::new()));
-        };
-        result.run_id = Some(run.id);
-        let targets: Vec<Uuid> = targets(tx, parent, &run).await?.into_iter().collect();
-        // Leaves before their ancestors, as a close locks them. The row locks also hold off new
-        // children and artifacts through their foreign keys.
-        let ids: Vec<String> = targets.iter().map(Uuid::to_string).collect();
-        let ordered = lock_existing(tx, &ids).await?;
-        for id in &ordered {
-            tx.query_opt(
-                "SELECT 1 FROM task_artifacts WHERE task_id = $1 FOR UPDATE",
-                &[id],
-            )
-            .await?;
-        }
-        refuse_started(tx, &targets).await?;
-        let checked = lock_delete_holders(tx, ids.into_iter().collect()).await?;
-
-        let mode = DeleteMode {
-            cascade: false,
-            unlink: true,
-        };
-        let mut vacated = BTreeSet::new();
-        for id in ordered {
-            let deleted = delete_in(tx, &id.to_string(), mode, &checked).await?;
-            if deleted.found {
-                result.deleted_task_ids.push(id);
-            }
-            vacated.extend(deleted.closure_intent);
-        }
-        for id in &result.deleted_task_ids {
-            vacated.remove(&id.to_string());
-        }
-        let current: Option<Uuid> = match tx
-            .query_opt(
-                "SELECT expansion_run_id::text::uuid FROM task_artifacts WHERE task_id = $1",
-                &[&parent],
-            )
-            .await?
-        {
-            Some(row) => column(&row, 0)?,
-            None => None,
-        };
-        if current.is_none_or(|current| current == run.id) {
-            set_artifact(tx, parent, "expansion_run_id", json!(null)).await?;
-        }
-        expansion_runs::append_log(
-            tx,
-            run.id,
-            "Reset expansion output",
-            json!({"deleted_task_ids": result.deleted_task_ids}),
-        )
-        .await?;
-        Ok((result, vacated.into_iter().collect()))
+        reset_tx(tx, &project, parent, run_id).await
     })
     .await
+}
+
+/// [`reset_in`] inside the caller's transaction, which must hold no task row yet: the reset takes
+/// its advisory locks and then locks leaves before their ancestors.
+pub(crate) async fn reset_tx(
+    tx: &Transaction<'_>,
+    project: &str,
+    parent: Uuid,
+    run_id: Option<Uuid>,
+) -> Result<(ResetOutput, Vec<String>), WriteError> {
+    tx.acquire_lock(&TaskSeqAllocation(project)).await?;
+    tx.acquire_lock(&ExpansionApply(parent)).await?;
+    let mut result = ResetOutput {
+        parent_task_id: parent,
+        run_id,
+        deleted_task_ids: Vec::new(),
+    };
+    let Some(run) = reset_run(tx, parent, run_id).await? else {
+        set_artifact(tx, parent, "expansion_run_id", json!(null)).await?;
+        return Ok((result, Vec::new()));
+    };
+    result.run_id = Some(run.id);
+    let targets: Vec<Uuid> = targets(tx, parent, &run).await?.into_iter().collect();
+    // Leaves before their ancestors, as a close locks them. The row locks also hold off new
+    // children and artifacts through their foreign keys.
+    let ids: Vec<String> = targets.iter().map(Uuid::to_string).collect();
+    let ordered = lock_existing(tx, &ids).await?;
+    for id in &ordered {
+        tx.query_opt(
+            "SELECT 1 FROM task_artifacts WHERE task_id = $1 FOR UPDATE",
+            &[id],
+        )
+        .await?;
+    }
+    refuse_started(tx, &targets).await?;
+    let checked = lock_delete_holders(tx, ids.into_iter().collect()).await?;
+
+    let mode = DeleteMode {
+        cascade: false,
+        unlink: true,
+    };
+    let mut vacated = BTreeSet::new();
+    for id in ordered {
+        let deleted = delete_in(tx, &id.to_string(), mode, &checked).await?;
+        if deleted.found {
+            result.deleted_task_ids.push(id);
+        }
+        vacated.extend(deleted.closure_intent);
+    }
+    for id in &result.deleted_task_ids {
+        vacated.remove(&id.to_string());
+    }
+    let current: Option<Uuid> = match tx
+        .query_opt(
+            "SELECT expansion_run_id::text::uuid FROM task_artifacts WHERE task_id = $1",
+            &[&parent],
+        )
+        .await?
+    {
+        Some(row) => column(&row, 0)?,
+        None => None,
+    };
+    if current.is_none_or(|current| current == run.id) {
+        set_artifact(tx, parent, "expansion_run_id", json!(null)).await?;
+    }
+    expansion_runs::append_log(
+        tx,
+        run.id,
+        "Reset expansion output",
+        json!({"deleted_task_ids": result.deleted_task_ids}),
+    )
+    .await?;
+    Ok((result, vacated.into_iter().collect()))
 }
