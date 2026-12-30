@@ -192,7 +192,8 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          "$GITHUB_WORKSPACE/scripts/release/sign_release.sh" sums ghook-*.tar.gz ghook-*.zip ghook-*.tar.gz.sha256 ghook-*.zip.sha256
+          printf '%s\n' "${GITHUB_REF#refs/tags/}" > release-tag
+          "$GITHUB_WORKSPACE/scripts/release/sign_release.sh" sums release-tag ghook-*.tar.gz ghook-*.zip ghook-*.tar.gz.sha256 ghook-*.zip.sha256
 
       - name: Create GitHub Release
         env:
@@ -206,5 +207,5 @@ jobs:
             echo "::error::No ghook release assets found." >&2
             exit 1
           fi
-          assets+=(SHA256SUMS SHA256SUMS.sig)
+          assets+=(release-tag SHA256SUMS SHA256SUMS.sig)
           gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag --latest=false

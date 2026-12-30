@@ -55,27 +55,10 @@ probe() (
     env -i PATH=/usr/bin:/bin HOME="$PWD" "$@"
 )
 
-main() {
-    [[ $# -eq 2 && $1 == --tag ]] || fail 'Usage: node_bundle.sh --tag gdaemon-v<version>'
-    local tag=$2
-    local signing_key=${GOBBY_RELEASE_SIGNING_KEY:-}
-    unset GOBBY_RELEASE_SIGNING_KEY
-    [[ -n $signing_key ]] || fail 'GOBBY_RELEASE_SIGNING_KEY is required'
-
-    local script_dir
-    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-    local repo_root
-    repo_root=$(cd -- "$script_dir/../.." && pwd)
-    local public_key=$repo_root/crates/gdaemon/assets/release-signing.pub
-    local workspace=$PWD
-    stage=$(mktemp -d "$workspace/.node-bundle.XXXXXXXX")
-    trap 'rm -rf -- "$stage"' EXIT
-    trap 'exit 1' HUP INT TERM
+prepare() {
     mkdir -- "$stage/probe-home"
 
-    local -a labels=(Darwin-arm64 Darwin-x86_64 Linux-x86_64 Linux-aarch64)
     local -a triples=(aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu)
-    local -a binaries=(gobby gdaemon gcode ghook gmcp gterm)
     local -a tags=(gclient gdaemon gcode ghook gmcp gterm)
     local -a packages=(gobby-client gobby-daemon gobby-code gobby-hooks gobby-mcp gobby-terminal)
     local metadata
@@ -108,7 +91,7 @@ main() {
         else
             source=$stage/$binary
             mkdir -- "$source"
-            patterns=(--pattern SHA256SUMS --pattern SHA256SUMS.sig)
+            patterns=(--pattern SHA256SUMS --pattern SHA256SUMS.sig --pattern release-tag)
             for triple in "${triples[@]}"; do
                 patterns+=(--pattern "$binary-$triple.tar.gz")
             done
@@ -116,6 +99,9 @@ main() {
                 --repo "${GITHUB_REPOSITORY:-GobbyAI/gobby}" "${patterns[@]}" \
                 || fail "Cannot download member release $member_tag"
             verify_signature "$source/SHA256SUMS" || fail "Invalid signature for $member_tag"
+            verify_archive "$source/release-tag" "$source/SHA256SUMS"
+            cmp -s "$source/release-tag" <(printf '%s\n' "$member_tag") \
+                || fail "Signed release identity does not match $member_tag"
         fi
         for j in "${!labels[@]}"; do
             label=${labels[j]}
@@ -124,7 +110,7 @@ main() {
             if [[ $binary != gdaemon ]]; then
                 verify_archive "$archive" "$source/SHA256SUMS"
             fi
-            payload=$stage/$label/gobby-node
+            payload=$stage/node-inputs/$label/gobby-node
             mkdir -p -- "$payload"
             tar -xOzf "$archive" -- "$binary" > "$payload/$binary" \
                 || fail "Cannot read $binary from ${archive##*/}"
@@ -136,7 +122,7 @@ main() {
         done
     done
 
-    local linux=$stage/Linux-x86_64/gobby-node
+    local linux=$stage/node-inputs/Linux-x86_64/gobby-node
     local identity actual info contract
     identity=$(schema_identity "$linux/gdaemon" schema version --json) || fail 'Invalid gdaemon schema identity'
     for binary in gcode ghook; do
@@ -149,15 +135,41 @@ main() {
         | select(type == "number" and . >= 0 and floor == .)
     ' <<< "$info") || fail "Invalid gdaemon release-info for $tag"
 
-    local manifest=$stage/node-release.json
     jq -n --arg release "$daemon_version" --argjson contract "$contract" \
         --argjson versions "$versions" --argjson members "$members" \
-        '{release: $release, contract: $contract, versions: $versions, members: $members}' > "$manifest"
+        '{release: $release, contract: $contract, versions: $versions, members: $members}' \
+        > "$stage/node-inputs/node-release.json"
+    mv -T -- "$stage/node-inputs" "$workspace/node-inputs"
+}
+
+seal() {
+    [[ -n $signing_key ]] || fail 'GOBBY_RELEASE_SIGNING_KEY is required'
+    local inputs=$workspace/node-inputs
+    local manifest=$stage/node-release.json
+    cp -- "$inputs/node-release.json" "$manifest"
+    jq -es --arg tag "$tag" 'length == 1 and (.[0] | "gdaemon-v" + .release == $tag)' \
+        "$manifest" > /dev/null || fail "Bundle manifest does not match $tag"
+
+    local label binary payload expected digest archive
+    for label in "${labels[@]}"; do
+        payload=$stage/$label/gobby-node
+        mkdir -p -- "$payload"
+        for binary in "${binaries[@]}"; do
+            expected=$(jq -er --arg target "$label" --arg binary "$binary" \
+                '.members[$target][$binary] | select(test("^[0-9a-f]{64}$"))' "$manifest") \
+                || fail "Invalid prepared checksum for $label/$binary"
+            cp -- "$inputs/$label/gobby-node/$binary" "$payload/$binary"
+            digest=$(sha256sum < "$payload/$binary")
+            [[ ${digest%% *} == "$expected" ]] || fail "SHA-256 mismatch for prepared $label/$binary"
+            chmod 0755 "$payload/$binary"
+        done
+    done
+
     GOBBY_RELEASE_SIGNING_KEY=$signing_key "$script_dir/sign_release.sh" file "$manifest"
     unset signing_key
     verify_signature "$manifest" || fail 'Node manifest signing key differs from the release public key'
 
-    outputs=("$manifest" "$manifest.sig")
+    local -a outputs=("$manifest" "$manifest.sig")
     for label in "${labels[@]}"; do
         cp -- "$manifest" "$manifest.sig" "$stage/$label/gobby-node/"
         chmod 0644 "$stage/$label/gobby-node/node-release.json" "$stage/$label/gobby-node/node-release.json.sig"
@@ -166,6 +178,26 @@ main() {
         outputs+=("$archive")
     done
     mv -- "${outputs[@]}" "$workspace/"
+}
+
+main() {
+    [[ $# -eq 3 && $2 == --tag && ($1 == prepare || $1 == seal) ]] \
+        || fail 'Usage: node_bundle.sh <prepare|seal> --tag gdaemon-v<version>'
+    local mode=$1 tag=$3
+    local signing_key=${GOBBY_RELEASE_SIGNING_KEY:-}
+    unset GOBBY_RELEASE_SIGNING_KEY
+
+    local script_dir repo_root
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+    repo_root=$(cd -- "$script_dir/../.." && pwd)
+    local public_key=$repo_root/crates/gdaemon/assets/release-signing.pub
+    local workspace=$PWD
+    stage=$(mktemp -d "$workspace/.node-bundle.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+    local -a labels=(Darwin-arm64 Darwin-x86_64 Linux-x86_64 Linux-aarch64)
+    local -a binaries=(gobby gdaemon gcode ghook gmcp gterm)
+    "$mode"
 }
 
 main "$@"

@@ -189,7 +189,8 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          "$GITHUB_WORKSPACE/scripts/release/sign_release.sh" sums gclient-*.tar.gz gclient-*.tar.gz.sha256
+          printf '%s\n' "${GITHUB_REF#refs/tags/}" > release-tag
+          "$GITHUB_WORKSPACE/scripts/release/sign_release.sh" sums release-tag gclient-*.tar.gz gclient-*.tar.gz.sha256
 
       - name: Create GitHub Release
         env:
@@ -208,5 +209,5 @@ jobs:
               *windows*) echo "::error::Windows gclient assets are not shipped in Stage-0." >&2; exit 1 ;;
             esac
           done
-          assets+=(SHA256SUMS SHA256SUMS.sig)
+          assets+=(release-tag SHA256SUMS SHA256SUMS.sig)
           gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag --latest=false

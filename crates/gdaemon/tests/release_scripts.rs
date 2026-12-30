@@ -339,7 +339,10 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
             ("signature", "gmcp-v1.2.3"),
             ("archive", "gmcp-x86_64-unknown-linux-gnu.tar.gz"),
             ("identity", "ghook"),
-            ("replay", "gmcp-v1.2.3"),
+            (
+                "replay",
+                "Signed release identity does not match gmcp-v1.2.3",
+            ),
         ] {
             let fixture = fixture(damage == "identity");
             let root = fixture.path();
