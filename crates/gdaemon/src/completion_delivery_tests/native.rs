@@ -306,7 +306,7 @@ fn oracle(case_id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Result<()> {
+async fn native_delivery_wakes_queued_sessions_and_refuses_an_unreadable_one() -> Result<()> {
     let hub = Hub::new().await?;
     hub.run(RUN, MACHINE, "success", None, &[FIRST, SECOND])
         .await?;
@@ -347,7 +347,8 @@ async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Res
         .await;
     assert_eq!(result, Ok(StepOutput::Done));
     assert_eq!(hub.notices(RUN).await?.len(), 2);
-    assert_eq!(hub.wakes.sessions(), [SECOND]);
+    // The dispatcher decides whether a queued session is idle; delivery wakes it like any other.
+    assert_eq!(hub.wakes.sessions(), [FIRST, SECOND]);
 
     // An unreadable ID could name any session, so nobody is woken and every row stays owed.
     let owed = Uuid::new_v4();
@@ -374,7 +375,7 @@ async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Res
     assert!(result.is_err(), "an unreadable ID became {result:?}");
     assert!(hub.notices(owed).await?.is_empty());
     assert_eq!(hub.subscribers(owed).await?.len(), 2);
-    assert_eq!(hub.wakes.sessions(), [SECOND]);
+    assert_eq!(hub.wakes.sessions(), [FIRST, SECOND]);
     Ok(())
 }
 
