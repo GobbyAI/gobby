@@ -550,3 +550,107 @@ mod sweep {
         assert!(!missing.exists());
     }
 }
+
+#[cfg(windows)]
+mod windows_sweep {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use super::super::sweep_stale_stages;
+    use crate::windows_security::test_fixtures::{dir_with_dacl, foreign_owned_dir, junction};
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef";
+    const SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
+
+    /// The owner is set explicitly: an elevated process may create for Administrators.
+    fn stage(bin_dir: &Path, name: &str) -> PathBuf {
+        let directory = bin_dir.join(name);
+        dir_with_dacl("owned stage", &directory, "D:P(A;;FA;;;OW)");
+        fs::write(directory.join("payload"), b"staged").unwrap();
+        directory
+    }
+
+    fn after_grace() -> SystemTime {
+        SystemTime::now() + SWEEP_AGE + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn removes_only_stages_this_user_owns_older_than_the_sweep_age() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let swept = [
+            stage(&bin_dir, &format!(".ghook.exe-staging-{HEX}")),
+            stage(&bin_dir, &format!(".gclient.exe-staging-{HEX}")),
+            stage(&bin_dir, &format!(".gobby-restore-{HEX}")),
+        ];
+        let foreign = bin_dir.join(format!(".gcode.exe-staging-{HEX}"));
+        foreign_owned_dir("foreign stage", &foreign);
+        fs::write(foreign.join("payload"), b"foreign").unwrap();
+        let kept = [
+            foreign,
+            // Not exactly 32 lowercase hex digits after the prefix.
+            stage(&bin_dir, ".gdaemon.exe-staging-0123"),
+            stage(
+                &bin_dir,
+                &format!(".gdaemon.exe-staging-{}", HEX.to_uppercase()),
+            ),
+            // Receipt backups and generations are never exec stages.
+            stage(&bin_dir, &format!(".release-receipt-backup-{HEX}")),
+            stage(&bin_dir, &format!(".unknown-staging-{HEX}")),
+            stage(&bin_dir, "generations"),
+        ];
+        let target = stage(root.path(), "outside");
+        let linked = bin_dir.join(format!(".gterm.exe-staging-{HEX}"));
+        junction("linked stage", &linked, &target);
+        let file = bin_dir.join(format!(".gmcp.exe-staging-{HEX}"));
+        fs::write(&file, b"file").unwrap();
+
+        assert_eq!(sweep_stale_stages(&bin_dir, SystemTime::now()).unwrap(), 0);
+        assert!(swept.iter().all(|directory| directory.exists()));
+
+        assert_eq!(
+            sweep_stale_stages(&bin_dir, after_grace()).unwrap(),
+            swept.len()
+        );
+        assert!(swept.iter().all(|directory| !directory.exists()));
+        assert!(
+            kept.iter()
+                .all(|directory| directory.join("payload").exists())
+        );
+        assert!(fs::symlink_metadata(&linked).is_ok());
+        assert_eq!(fs::read(target.join("payload")).unwrap(), b"staged");
+        assert_eq!(fs::read(&file).unwrap(), b"file");
+    }
+
+    #[test]
+    fn a_stage_whose_owner_cannot_be_read_is_kept_and_the_sweep_goes_on() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        // DELETE and SYNCHRONIZE only, so READ_CONTROL is refused and cleanup still works.
+        let unreadable = bin_dir.join(format!(".gcode.exe-staging-{HEX}"));
+        dir_with_dacl("unreadable stage", &unreadable, "D:P(A;;0x110000;;;OW)");
+        let swept = stage(&bin_dir, &format!(".ghook.exe-staging-{HEX}"));
+
+        assert_eq!(sweep_stale_stages(&bin_dir, after_grace()).unwrap(), 1);
+        assert!(!swept.exists());
+        fs::remove_dir(&unreadable).unwrap();
+    }
+
+    #[test]
+    fn a_linked_bin_dir_is_refused_and_a_missing_one_sweeps_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        assert_eq!(sweep_stale_stages(&bin_dir, after_grace()).unwrap(), 0);
+        assert!(!bin_dir.exists());
+
+        let target = root.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        let kept = stage(&target, &format!(".ghook.exe-staging-{HEX}"));
+        junction("linked bin directory", &bin_dir, &target);
+        assert!(sweep_stale_stages(&bin_dir, after_grace()).is_err());
+        assert!(kept.join("payload").exists());
+    }
+}
