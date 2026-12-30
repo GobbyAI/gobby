@@ -223,6 +223,25 @@ async fn websocket_prepare_shares_the_selected_engines_readiness_backoff() {
     assert_eq!(tts.warmed.load(Ordering::SeqCst), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn websocket_status_observes_recovery_by_the_selected_engine_owner() {
+    let (_publisher, config) = watch::channel(config());
+    let tts = Arc::new(Probe::default());
+    tts.fails.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    let selected = engine.clone();
+    let models = VoiceModelRuntime::new(config, None, move |_| Some(selected.clone()));
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["tts_warmup_status"] == "error").await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tts.fails.store(false, Ordering::SeqCst);
+    engine.ready().await.expect("readiness recovered at owner");
+    let snapshot = models.status(Some(false), Some(true));
+    assert_eq!(snapshot["voice_ready"], true);
+    assert_eq!(snapshot["tts_warmup_status"], "ready");
+    assert_eq!(snapshot["tts_warmup_error"], "");
+}
+
 #[tokio::test]
 async fn returning_web_prepare_cancels_pending_tts_retirement() {
     let (_publisher, config) = watch::channel(config());
@@ -255,6 +274,37 @@ async fn returning_web_prepare_cancels_pending_tts_retirement() {
     assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
     models.unload();
     until(|| tts.unloaded.load(Ordering::SeqCst) == 1).await;
+}
+
+#[tokio::test]
+async fn a_second_idle_release_is_kept_when_a_cancelled_retirement_has_not_settled() {
+    let (_publisher, config) = watch::channel(config());
+    let tts = Arc::new(Probe::default());
+    tts.hold_stream.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    let reply = engine
+        .synthesize("Active external reply")
+        .await
+        .expect("stream");
+    let models = VoiceModelRuntime::new(config, None, move |_| Some(engine.clone()));
+    models.unload();
+    models.prepare(Some(false), Some(true));
+    // No yield occurs between returning demand and the next release.
+    models.unload();
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    drop(reply);
+    let mut removal = models
+        .state()
+        .tts_unloading
+        .as_ref()
+        .expect("latest release")
+        .state
+        .clone();
+    tokio::time::timeout(Duration::from_secs(2), removal.wait_for(|done| *done))
+        .await
+        .expect("release completed")
+        .expect("release outcome");
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 1);
 }
 
 async fn until(predicate: impl Fn() -> bool) {
