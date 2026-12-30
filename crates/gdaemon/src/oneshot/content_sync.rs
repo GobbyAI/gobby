@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_core::bootstrap::{postgres_database_url_from_bootstrap_file, read_daemon_endpoint_at};
-use gobby_core::daemon_url::local_daemon_url;
+use gobby_core::bootstrap::{is_loopback_host, postgres_database_url_from_bootstrap_file};
+use gobby_core::daemon_url::daemon_url_at;
 use gobby_core::local_token::read_daemon_auth_headers;
 use gobby_core::pid_file::read_checked_daemon;
 use gobby_core::postgres_pool::Pool;
@@ -473,27 +473,42 @@ fn daemon_serves(home: &Path, port: u16) -> bool {
 
 /// Tells a running daemon to reconnect each published server.
 ///
-/// The operator key goes only to this home's own daemon. That is proven before the key is
-/// read and again before each request, because another process can take the port meanwhile.
+/// The operator key goes only to a proven receiver. Over HTTPS the certificate proves it. Over
+/// plain HTTP it must be this home's own daemon, which is checked before the key is read and
+/// again before each request, because another process can take the port meanwhile.
 async fn refresh_daemon(home: &Path, stored: &[Stored]) {
     if stored.is_empty() {
         return;
     }
     let bootstrap = home.join("bootstrap.yaml");
-    let Ok(endpoint) = read_daemon_endpoint_at(&bootstrap) else {
+    let Some(url) = daemon_url_at(&bootstrap)
+        .ok()
+        .and_then(|base| reqwest::Url::parse(&format!("{base}/api/mcp/refresh")).ok())
+    else {
         println!("MCP live reconcile skipped: daemon client unavailable");
         return;
     };
-    if !daemon_serves(home, endpoint.port) {
+    let plain_port = match url.scheme() {
+        "https" => None,
+        "http" if url.host_str().is_some_and(is_loopback_host) => Some(url.port().unwrap_or(80)),
+        _ => {
+            println!(
+                "MCP live reconcile skipped: the configured daemon address is on another \
+                 machine and does not use HTTPS"
+            );
+            return;
+        }
+    };
+    let proven = || plain_port.is_none_or(|port| daemon_serves(home, port));
+    if !proven() {
         println!("MCP live reconcile skipped: daemon not running");
         return;
     }
-    // A configured client URL can name another machine, which this proof does not cover.
-    let url = local_daemon_url(&endpoint.host, endpoint.port);
     let (Ok(headers), Ok(client)) = (
         read_daemon_auth_headers(&bootstrap),
         reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(REFRESH_TIMEOUT)
             .build(),
     ) else {
@@ -506,13 +521,13 @@ async fn refresh_daemon(home: &Path, stored: &[Stored]) {
             None => json!({"server_id": server.id, "scope": "global"}),
         };
         let mut request = client
-            .post(format!("{url}/api/mcp/refresh"))
+            .post(url.clone())
             .header("Content-Type", "application/json")
             .header("X-Gobby-CLI-Internal", "1");
         for (name, value) in &headers {
             request = request.header(*name, value);
         }
-        if !daemon_serves(home, endpoint.port) {
+        if !proven() {
             println!("MCP live reconcile skipped: daemon not running");
             return;
         }

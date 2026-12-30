@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use assert_cmd::Command;
+use gobby_core::bootstrap::read_daemon_endpoint_at;
 use gobby_core::pid_file::{Role, claim_pid_file};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_test_support::database::RunDatabase;
@@ -594,6 +595,30 @@ fn a_foreign_listener_on_the_daemon_port_receives_nothing() -> anyhow::Result<()
 
     assert_eq!(requests.try_iter().count(), 0, "the listener was contacted");
     assert!(stdout(&output).contains("MCP live reconcile skipped: daemon not running\n"));
+    Ok(())
+}
+
+#[test]
+fn a_plain_http_address_off_loopback_receives_nothing() -> anyhow::Result<()> {
+    let mut hub = Hub::new(ready_database().expect("test hub"))?;
+    let requests = serve_daemon_port(&hub)?;
+    let _daemon =
+        claim_pid_file(&hub.home.path().join("gobby.pid"), Role::Daemon)?.expect("free claim");
+    let bootstrap = hub.home.path().join("bootstrap.yaml");
+    let port = read_daemon_endpoint_at(&bootstrap)?.port;
+    // The unspecified address is no loopback address, yet a connection to it reaches the listener.
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&bootstrap)?,
+        "\ndaemon_url: http://0.0.0.0:{port}"
+    )?;
+
+    let (output, _) = sync_a_server_file(&mut hub)?;
+
+    assert_eq!(requests.try_iter().count(), 0, "the listener was contacted");
+    assert!(stdout(&output).contains(
+        "MCP live reconcile skipped: the configured daemon address is on another machine \
+         and does not use HTTPS\n"
+    ));
     Ok(())
 }
 
