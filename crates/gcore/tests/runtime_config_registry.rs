@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::json::Json;
+use regex::Regex;
 
 #[path = "runtime_config_registry/docs.rs"]
 mod docs;
@@ -205,7 +206,47 @@ fn audit_registration_check_refuses_conflicts_and_invalid_retirements() -> Resul
     Ok(())
 }
 
-fn check_audit_registration_claims(_audit: &str, _registered: &[&str]) -> Result<()> {
+fn check_audit_registration_claims(audit: &str, registered: &[&str]) -> Result<()> {
+    const RETIRED_KEY: &str = "auth.username";
+    let mut claims = BTreeMap::new();
+    for line in audit.lines().filter(|line| line.starts_with("| ")) {
+        let columns: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if let [key, claim, _, _, _, _, _] = columns.as_slice() {
+            ensure!(
+                claims.insert(*key, *claim).is_none(),
+                "duplicate audit row for {key}"
+            );
+        }
+    }
+
+    ensure!(
+        !registered.contains(&RETIRED_KEY),
+        "{RETIRED_KEY} is registered"
+    );
+    let retirement = claims
+        .get(RETIRED_KEY)
+        .context("missing retired audit row for auth.username")?;
+    ensure!(
+        retirement.starts_with("Retired by account-identity-cutover"),
+        "{RETIRED_KEY} is not marked retired: {retirement}"
+    );
+
+    let unregistered_claim = Regex::new(concat!(
+        r"(?i)(?:",
+        r"\b(?:not|never|no longer)\b.{0,64}\b(?:registered|registry)\b",
+        r"|\b(?:unregistered|absent|excluded|missing|outside)\b.{0,64}",
+        r"\b(?:registry|registered|runtime config(?:uration)?)\b",
+        r"|\b(?:registry|registered)\b.{0,64}\b(?:does not|doesn't|not)\b",
+        r")",
+    ))?;
+    for key in registered {
+        if let Some(claim) = claims.get(key) {
+            ensure!(
+                !unregistered_claim.is_match(claim),
+                "registered key {key} has a contradictory audit claim: {claim}"
+            );
+        }
+    }
     Ok(())
 }
 
