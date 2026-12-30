@@ -169,12 +169,16 @@ pub(crate) async fn refresh_floor(host: &dyn ProcessorHost, registration: &Regis
         && start.offset > state.mirror_start_offset
     {
         state.mirror_start_offset = start.offset;
-        let eligibility = &mut state.mirror_eligibility;
-        eligibility.ids.clear();
-        eligibility
-            .waiting
-            .retain(|reply| !reply.whole || reply.start >= start.offset);
+        state.mirror_eligibility.ids.clear();
     }
+    let floor = state.mirror_start_offset;
+    let attached_at = start.map_or(0, |start| start.offset);
+    state.mirror_eligibility.waiting.retain_mut(|reply| {
+        // What was written before the attachment is not for this chat, confirmed or not.
+        reply.whole &= reply.start >= attached_at;
+        reply.admit(floor);
+        !reply.texts.is_empty()
+    });
 }
 
 pub(crate) fn warn_cut(session_id: Uuid) {
@@ -319,8 +323,12 @@ async fn hand_over_at(
 
 /// Takes a completed assistant group's texts. Consumes the group's eligibility.
 fn take_reply(progress: &mut Progress, message: &RenderedMessage, now: DateTime<Utc>) -> Reply {
-    let floor = progress.mirror_start_offset;
     let attachment = &progress.attachment;
+    // While the floor is unsettled the reply keeps its true places; `refresh_floor` cuts it.
+    let floor = match attachment.unsettled {
+        Some(_) => 0,
+        None => progress.mirror_start_offset,
+    };
     let (history_end, held_since) = (attachment.history_end, attachment.held_since);
     let state = &mut progress.mirror_eligibility;
     let whole = state.ids.remove(&message.id);
