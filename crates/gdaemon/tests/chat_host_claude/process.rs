@@ -309,6 +309,8 @@ fn with_provider_variables() -> Result<Files> {
 
 #[tokio::test]
 async fn an_endpoint_chat_gets_the_endpoints_credential_and_no_other() -> Result<()> {
+    let base = BASE.parse::<http::Uri>()?;
+    let host = base.host().context("endpoint fixture host")?;
     for (key, token) in [(Some(KEY), KEY), (None, NO_ENDPOINT_KEY)] {
         let mut files = with_provider_variables()?;
         let _endpoints = Endpoints::serve(&mut files.port, key, false);
@@ -328,11 +330,15 @@ async fn an_endpoint_chat_gets_the_endpoints_credential_and_no_other() -> Result
                 "GOBBY_SOURCE",
                 "HOME",
                 "MCP_TIMEOUT",
+                "NO_PROXY",
                 "PATH",
+                "no_proxy",
             ]
         );
         assert_eq!(env["ANTHROPIC_BASE_URL"], BASE);
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], token);
+        assert_eq!(env["NO_PROXY"], host);
+        assert_eq!(env["no_proxy"], host);
         assert!(!env.values().any(|value| value.contains("daemon-")));
 
         let model = process.model.context("a model")?;
@@ -609,14 +615,23 @@ async fn plain_and_endpoint_chats_keep_only_named_proxy_and_certificate_inputs()
     }
     files.ambient("CLAUDE_CODE_UNLISTED_SECRET", "unlisted-fixture");
     let _endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
-    for launch in [files.launch(), files.launch_on("endpoint:fixture")] {
+    let base = BASE.parse::<http::Uri>()?;
+    let host = base.host().context("endpoint fixture host")?;
+    for (launch, checked_http) in [
+        (files.launch(), false),
+        (files.launch_on("endpoint:fixture"), true),
+    ] {
         let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
         let env = child(&process);
         for (name, value) in inputs {
-            assert!(
-                env.get(name).is_some_and(|actual| actual == value),
-                "{name}"
-            );
+            if checked_http && matches!(name, "NO_PROXY" | "no_proxy") {
+                assert_eq!(env[name], format!("{value},{host}"), "{name}");
+            } else {
+                assert!(
+                    env.get(name).is_some_and(|actual| actual == value),
+                    "{name}"
+                );
+            }
         }
         assert!(!env.contains_key("CLAUDE_CODE_UNLISTED_SECRET"));
         let arguments = format!(
