@@ -11,6 +11,7 @@ use crate::engine::driver::{
     BlockingBudget, DriverError, DriverInput, DriverOutcome, StopAnalysisHost,
 };
 use crate::event::HookEvent;
+use crate::normalize::EXTRA_TEMP_ROOTS;
 use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 
 /// The event data key the plan write helper falls back to.
@@ -63,7 +64,9 @@ impl DeliveryPaths {
         let home = PathBuf::from(&facts.home);
         let temp = PathBuf::from(&facts.temp_dir);
         Some(Self(PathHost {
-            temp_roots: vec![temp.clone()],
+            temp_roots: std::iter::once(temp.clone())
+                .chain(EXTRA_TEMP_ROOTS.map(PathBuf::from))
+                .collect(),
             transcript_roots: vec![home.join(".claude/projects").to_string_lossy().into_owned()],
             workspaces_root: None,
             environment: crate::condition::helpers::read_path_patterns::HostEnvironment::new([

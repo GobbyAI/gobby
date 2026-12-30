@@ -38,6 +38,7 @@ struct Node {
     requests: Mutex<Vec<(Uuid, CheckoutRead)>>,
     refuse: Option<&'static str>,
     refuse_git_only: bool,
+    reported_checkout: Option<&'static str>,
 }
 
 impl MachineEffects for Node {
@@ -85,7 +86,11 @@ impl MachineEffects for Node {
             }
             let (files, git) = match request.query {
                 CheckoutQuery::Files { paths, .. } => {
-                    (Some(paths.into_iter().map(file_fact).collect()), None)
+                    let files = paths
+                        .into_iter()
+                        .map(|path| file_fact(path, self.reported_checkout.unwrap_or(ROOT)))
+                        .collect();
+                    (Some(files), None)
                 }
                 CheckoutQuery::Git { .. } => (
                     None,
@@ -114,7 +119,7 @@ impl MachineEffects for Node {
     }
 }
 
-fn file_fact(path: String) -> FileEntry {
+fn file_fact(path: String, checkout: &str) -> FileEntry {
     let resolved = if path.starts_with('/') {
         path.clone()
     } else {
@@ -129,8 +134,8 @@ fn file_fact(path: String) -> FileEntry {
         } else {
             EntryKind::Outside
         },
-        checkout_root: inside.then(|| ROOT.to_owned()),
-        git_common_dir: inside.then(|| format!("{ROOT}/.git")),
+        checkout_root: inside.then(|| checkout.to_owned()),
+        git_common_dir: inside.then(|| "/srv/main-app/.git".to_owned()),
         project_root: inside.then(|| ROOT.to_owned()),
         project_id: inside.then(|| NODE_PROJECT.to_owned()),
         data: None,
@@ -240,32 +245,35 @@ fn remote_shell_path_facts_reach_the_admitted_checkout() -> Result<()> {
     );
     drop(requests);
 
-    for (name, condition, path) in [
+    for (name, condition, paths) in [
         (
             "fixture-node-home",
             "write_paths_match(event.data, tool_input, '~/fixture.rs')",
-            format!("{HOME}/fixture.rs"),
+            vec![format!("{HOME}/fixture.rs")],
         ),
         (
             "fixture-node-temp",
             "temp_scratchpad_write(event.data, tool_input)",
-            format!("{TEMP}/fixture.rs"),
+            vec![format!("{TEMP}/fixture.rs"), "/tmp/fixture.rs".to_owned()],
         ),
     ] {
         let rule = json!({"event": "before_tool", "when": condition,
             "effects": [{"type": "block", "tools": ["Write"], "reason": name}]});
         seed_project_rule(&hub, NODE_PROJECT, name, 10, rule)?;
-        let delivery = remote_tool("Write", json!({"file_path": path, "content": "fixture"}))?;
-        let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
-        assert!(
-            outcome.evaluated,
-            "node path condition {condition} must be evaluated"
-        );
-        assert_eq!(
-            outcome.response["hookSpecificOutput"]["permissionDecision"],
-            json!("deny")
-        );
-        assert!(outcome.response.to_string().contains(name));
+        for path in paths {
+            let delivery = remote_tool("Write", json!({"file_path": path, "content": "fixture"}))?;
+            let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+            assert!(
+                outcome.evaluated,
+                "node path condition {condition} must be evaluated for {path}"
+            );
+            assert_eq!(
+                outcome.response["hookSpecificOutput"]["permissionDecision"],
+                json!("deny"),
+                "node path condition {condition} must block {path}"
+            );
+            assert!(outcome.response.to_string().contains(name));
+        }
     }
     Ok(())
 }
@@ -291,6 +299,33 @@ fn remote_git_probe_keeps_its_deadline_and_reaches_the_rule_pass() -> Result<()>
     assert!(
         outcome.evaluated,
         "the Git result must reach the composed pass"
+    );
+    Ok(())
+}
+
+#[test]
+fn inconsistent_checkout_root_refuses_the_hook() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
+    let node = Arc::new(Node {
+        reported_checkout: Some("/srv/main-app"),
+        ..Node::default()
+    });
+    let delivery = remote_shell("bash ./first.sh && bash ./second.sh")?;
+    let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
+    let requests = node.requests.lock().unwrap();
+    let invalid_reply = requests.iter().position(
+        |(_, read)| matches!(&read.query, CheckoutQuery::Files { paths, .. } if !paths.is_empty()),
+    );
+    assert_eq!(
+        invalid_reply.map(|index| index + 1),
+        Some(requests.len()),
+        "reads must stop after the invalid reply: {requests:?}"
+    );
+    assert!(!outcome.evaluated);
+    assert_eq!(
+        outcome.response["hookSpecificOutput"]["permissionDecision"],
+        json!("deny")
     );
     Ok(())
 }

@@ -300,12 +300,45 @@ fn path_fact(checkout: &RegisteredCheckout, entry: FileEntry) -> Result<PathFact
         EntryKind::Outside => PathKind::Outside,
     };
     let resolved = Path::new(&entry.resolved);
+    let normalized = lexical_normal(resolved);
     if kind != PathKind::Outside
-        && (!resolved.is_absolute() || !lexical_normal(resolved).starts_with(&checkout.root))
+        && (!resolved.is_absolute() || !normalized.starts_with(&checkout.root))
     {
         return Err(invalid_reply());
     }
-    if kind == PathKind::Outside && entry.data.is_some() {
+    if kind == PathKind::Outside
+        && (entry.data.is_some()
+            || entry.checkout_root.is_some()
+            || entry.git_common_dir.is_some()
+            || entry.project_root.is_some()
+            || entry.project_id.is_some())
+    {
+        return Err(invalid_reply());
+    }
+    if let Some(root) = entry.checkout_root.as_deref().map(Path::new) {
+        let normalized_root = lexical_normal(root);
+        if !root.is_absolute()
+            || !normalized_root.starts_with(&checkout.root)
+            || !normalized.starts_with(normalized_root)
+        {
+            return Err(invalid_reply());
+        }
+    }
+    // Linked worktrees can share a common dir outside the admitted root. Hooks compare
+    // this path as a repository fact; every read still goes through the registered checkout.
+    if entry
+        .git_common_dir
+        .as_deref()
+        .is_some_and(|dir| entry.checkout_root.is_none() || !Path::new(dir).is_absolute())
+        || entry.project_root.as_deref().is_some_and(|root| {
+            let root = Path::new(root);
+            !root.is_absolute() || lexical_normal(root) != checkout.root
+        })
+        || entry
+            .project_id
+            .as_deref()
+            .is_some_and(|id| id.parse::<Uuid>().ok() != Some(checkout.project))
+    {
         return Err(invalid_reply());
     }
     Ok(PathFact {
