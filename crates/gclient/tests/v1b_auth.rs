@@ -3,7 +3,7 @@
 use std::fs;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use gobby_client::command::operator::OperatorOutput;
 use gobby_client::command::operator_dispatch::{run, OperatorContext};
 use gobby_core::api_key_format;
@@ -35,7 +35,13 @@ impl KeyFixture {
         let current = api_key_format::encode(&[31; 32]);
         let successor = api_key_format::encode(&[32; 32]);
         let daemon = MockDaemon::start(&current).await;
-        let bootstrap = format!("api_key: {current}\napi_key_id: {CURRENT_ID}\nlog_level: info\n");
+        let files_home = serde_json::to_string(home.path())?;
+        let bootstrap = format!(
+            "api_key: {current}\napi_key_id: {CURRENT_ID}\nlog_level: info\nfiles_home: {files_home}\n"
+        );
+        let view = gobby_core::bootstrap::parse_files_home_view(&bootstrap)
+            .map_err(|_| anyhow!("fixture bootstrap must pass local file-home validation"))?;
+        assert_eq!(view.files_home.as_deref(), Some(home.path()));
         fs::write(home.path().join("bootstrap.yaml"), &bootstrap)?;
         fs::write(home.path().join("machine_id"), MACHINE_ID)?;
         let context = OperatorContext {
