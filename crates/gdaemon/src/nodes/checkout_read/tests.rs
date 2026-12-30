@@ -204,3 +204,20 @@ fn cwd_cannot_switch_projects_below_the_registered_root() -> Result<()> {
     assert_eq!(fixture.read(&nested, &[], None), Err("outside"));
     Ok(())
 }
+
+#[test]
+fn expands_node_home_and_preserves_requested_path() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let home_file = fixture.home.join("notes");
+    fs::write(&home_file, b"outside checkout")?;
+
+    let reply = fixture
+        .read(&fixture.root, &[Path::new("~/notes")], Some(32))
+        .expect("classify a path relative to the node home");
+    let entries = reply.files.expect("files result");
+    assert_eq!(entries[0].path, "~/notes");
+    assert_eq!(Path::new(&entries[0].resolved), home_file);
+    assert_eq!(entries[0].kind, EntryKind::Outside);
+    assert_eq!(entries[0].data, None);
+    Ok(())
+}
