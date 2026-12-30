@@ -74,6 +74,7 @@ enum BindingEvidence {
 struct ProviderRead {
     generation: CodexConnectionGeneration,
     thread_id: String,
+    ephemeral: Option<bool>,
     state: CodexThreadState,
 }
 
@@ -90,10 +91,11 @@ fn lookup(
     if let Some(ProviderRead {
         generation,
         thread_id,
+        ephemeral,
         state,
     }) = provider_read
     {
-        let _ = (generation, thread_id, state);
+        let _ = (generation, thread_id, ephemeral, state);
     }
     CodexThreadSeatLookup::Unknown
 }
