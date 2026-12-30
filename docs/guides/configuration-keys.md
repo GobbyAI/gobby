@@ -554,7 +554,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
-| `node_checkouts.marker_max_bytes` | `integer` | `1048576` | ≥ `1`, ≤ `4294967295` | live | public | Maximum project marker bytes read when admitting a node checkout. |
+| `node_checkouts.marker_max_bytes` | `integer` | `1048576` | ≥ `1`, ≤ `8388608` | live | public | Maximum project marker bytes read when admitting a node checkout. |
 
 ### node_reports
 
