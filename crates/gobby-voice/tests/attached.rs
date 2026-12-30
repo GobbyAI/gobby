@@ -835,6 +835,32 @@ async fn queued_chat_reply_uses_its_conversation_id_and_only_its_session_listene
 }
 
 #[tokio::test]
+async fn a_queued_chat_reply_leaves_the_terminal_reply_for_terminal_stop() {
+    let fixture = Fixture::new();
+    fixture.listen(1, "session").await;
+    fixture
+        .reply("session", "terminal", "Held terminal reply.")
+        .await;
+
+    fixture
+        .voice
+        .queue_chat_reply("session", "web-conversation", "chat", "Chat reply.");
+    fixture.driver.wait_started(1).await;
+    fixture.driver.step("chat", Step::Finish).await;
+
+    fixture.voice.finish_turn("session", true);
+    fixture.driver.wait_started(2).await;
+    fixture.driver.step("terminal", Step::Finish).await;
+    assert_eq!(
+        fixture.driver.started(),
+        [
+            ("session".to_owned(), "chat".to_owned()),
+            ("session".to_owned(), "terminal".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_finished_turn_speaks_only_its_last_text_and_only_once() {
     let fixture = Fixture::new();
     fixture.listen(1, "session").await;
