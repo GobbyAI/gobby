@@ -44,6 +44,52 @@ fn check_artifact(path: &Path, generated: &str) -> Result<()> {
 }
 
 #[test]
+fn checkout_marker_limit_rejects_values_above_the_registry_ceiling() -> Result<()> {
+    use gobby_core::admission::{
+        CHECKOUT_MARKER_LIMIT_KEY, NodeAdmissionReply, checkout_marker_limit,
+    };
+    use serde_json::json;
+
+    let registry = Registry::load()?;
+    let marker = registry
+        .root
+        .at("entries")
+        .array()
+        .iter()
+        .find(|entry| key(entry) == CHECKOUT_MARKER_LIMIT_KEY)
+        .context("checkout marker registry key")?;
+    let maximum = 8 * 1024 * 1024;
+    assert_eq!(marker.at("schema").at("le").index(), maximum);
+    assert_eq!(marker.at("default").index(), 1024 * 1024);
+
+    let mut admitted = json!({
+        "admitted": true,
+        "class": "A",
+        "user_id": null,
+        "project_id": "project",
+        "session_id": null,
+        "machine_id": "machine",
+        "checkout": {"root_path": std::env::current_dir()?, "marker_max_bytes": maximum},
+    });
+    assert!(checkout_marker_limit(&admitted["checkout"]["marker_max_bytes"]).is_some());
+    assert!(matches!(
+        NodeAdmissionReply::decode(&serde_json::to_vec(&admitted)?),
+        Some(NodeAdmissionReply::Admitted(_))
+    ));
+
+    admitted["checkout"]["marker_max_bytes"] = json!(maximum + 1);
+    assert_eq!(
+        checkout_marker_limit(&admitted["checkout"]["marker_max_bytes"]),
+        None
+    );
+    assert_eq!(
+        NodeAdmissionReply::decode(&serde_json::to_vec(&admitted)?),
+        None
+    );
+    Ok(())
+}
+
+#[test]
 fn registry_source_is_canonical() -> Result<()> {
     let registry = Registry::load()?;
     registry.validate()?;
