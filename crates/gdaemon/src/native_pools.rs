@@ -1,6 +1,7 @@
 //! The daemon's native PostgreSQL pools, each built lazily at its share of the native
 //! budget, and the budget outcome read from the hub.
 
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ pub(crate) const CONTROL_DB_WAIT: Duration = Duration::from_secs(2);
 
 /// The degraded name of a pool budget that could not be read.
 const DEGRADED_POOL: &str = "database_pool";
+const SERVE_ACQUIRE_TIMEOUT_KEY: &str = "database_concurrency.serve_pool_acquire_timeout_ms";
 
 /// The keys whose stored values size the pools, in [`StoredKeys`] field order.
 const BUDGET_KEYS: [&str; 4] = [
@@ -76,22 +78,19 @@ pub fn parse_recycle_timeout(raw: Option<&str>) -> Option<Duration> {
     }
 }
 
-async fn read_recycle_timeout(pool: &Pool) -> Result<Option<String>> {
+async fn read_pool_timeout(pool: &Pool, key: &str) -> Result<Option<String>> {
     let client = pool.get().await?;
     let row = client
-        .query_opt(
-            "SELECT value FROM config_store WHERE key = $1",
-            &[&RECYCLE_TIMEOUT_KEY],
-        )
+        .query_opt("SELECT value FROM config_store WHERE key = $1", &[&key])
         .await
-        .context("reading the stored pool recycle timeout")?;
+        .context("reading the stored pool timeout")?;
     Ok(row.map(|row| row.try_get(0)).transpose()?)
 }
 
 /// Reads the stored reset bound and applies it to `pool` and to every pool built after.
 /// An unreadable or invalid value applies the registry default and returns `false`.
 pub async fn apply_recycle_timeout(pool: &Pool) -> bool {
-    let stored = read_recycle_timeout(pool)
+    let stored = read_pool_timeout(pool, RECYCLE_TIMEOUT_KEY)
         .await
         .ok()
         .and_then(|raw| parse_recycle_timeout(raw.as_deref()));
@@ -103,10 +102,10 @@ pub async fn apply_recycle_timeout(pool: &Pool) -> bool {
     valid
 }
 
-/// Marks a resolved budget degraded when the stored reset bound was not usable.
-fn with_recycle_bound(outcome: PoolOutcome, recycle_valid: bool) -> PoolOutcome {
+/// Marks a resolved budget degraded when a stored timeout was unusable.
+fn with_timeout_bounds(outcome: PoolOutcome, timeouts_valid: bool) -> PoolOutcome {
     match outcome {
-        PoolOutcome::Ready(mut budget) if !recycle_valid => {
+        PoolOutcome::Ready(mut budget) if !timeouts_valid => {
             budget.degraded.get_or_insert(DEGRADED_POOL);
             PoolOutcome::Ready(budget)
         }
@@ -116,7 +115,31 @@ fn with_recycle_bound(outcome: PoolOutcome, recycle_valid: bool) -> PoolOutcome 
 
 /// The serve pool, `gobby-gdaemon`, which the front door's families share.
 pub fn build_serve(url: &str) -> Result<Pool> {
-    build(url, "gobby-gdaemon", Duration::from_secs(5))
+    build(
+        url,
+        "gobby-gdaemon",
+        Duration::from_millis(default_serve_acquire_timeout_ms().get()),
+    )
+}
+
+fn default_serve_acquire_timeout_ms() -> NonZeroU64 {
+    gobby_core::config::exact_key_default(SERVE_ACQUIRE_TIMEOUT_KEY)
+        .and_then(Value::as_u64)
+        .and_then(NonZeroU64::new)
+        .expect("registered serve pool acquire timeout must be a positive integer")
+}
+
+async fn apply_serve_acquire_timeout(pool: &Pool) -> bool {
+    let default = default_serve_acquire_timeout_ms();
+    let stored = read_pool_timeout(pool, SERVE_ACQUIRE_TIMEOUT_KEY)
+        .await
+        .ok()
+        .and_then(|raw| match raw {
+            Some(raw) => serde_json::from_str::<NonZeroU64>(&raw).ok(),
+            None => Some(default),
+        });
+    pool.set_acquire_timeout_ms(stored.unwrap_or(default));
+    stored.is_some()
 }
 
 /// The share for lease pools when startup did or did not resolve a budget.
@@ -258,10 +281,11 @@ pub fn outcome_for(read: Result<(StoredKeys, PostgresCapacity)>, cpu_count: u32)
     }
 }
 
-/// Applies the stored reset bound and resolved share before admission. An unusable
-/// reset bound runs on the default and degrades the pool.
+/// Applies the stored serve bounds and resolved share before admission. An unusable
+/// timeout runs on its default and degrades the pool.
 pub async fn resolve_outcome(pool: &Pool, cpu_count: u32) -> PoolOutcome {
     let recycle_valid = apply_recycle_timeout(pool).await;
+    let acquire_valid = apply_serve_acquire_timeout(pool).await;
     let outcome = outcome_for(read_budget_inputs(pool).await, cpu_count);
     if let PoolOutcome::Ready(budget) = &outcome {
         let resized = usize::try_from(budget.share)
@@ -273,7 +297,7 @@ pub async fn resolve_outcome(pool: &Pool, cpu_count: u32) -> PoolOutcome {
             };
         }
     }
-    with_recycle_bound(outcome, recycle_valid)
+    with_timeout_bounds(outcome, recycle_valid && acquire_valid)
 }
 
 #[cfg(test)]
@@ -364,11 +388,11 @@ mod tests {
                 resolve_pool_budget(&stored, &capacity(), 8).expect("the defaults resolve"),
             )
         };
-        let PoolOutcome::Ready(kept) = with_recycle_bound(ready(), true) else {
+        let PoolOutcome::Ready(kept) = with_timeout_bounds(ready(), true) else {
             panic!("a usable bound keeps the outcome");
         };
         assert_eq!(kept.degraded, None);
-        let PoolOutcome::Ready(marked) = with_recycle_bound(ready(), false) else {
+        let PoolOutcome::Ready(marked) = with_timeout_bounds(ready(), false) else {
             panic!("an unusable bound keeps the budget");
         };
         assert_eq!(marked.degraded, Some("database_pool"));

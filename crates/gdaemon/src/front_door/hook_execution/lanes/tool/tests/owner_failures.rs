@@ -65,6 +65,138 @@ fn one_line(cause: &str) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let session = SESSION.to_string();
+        let records = Records::default();
+        let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+        with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            // Both calls stop at the admission read. An unrelated execution ID
+            // keeps the rest of the finish operation out of this fixture.
+            let expired = pool
+                .capture_fence()
+                .with_cutoff(tokio::time::Instant::now(), Duration::from_secs(30));
+            assert_unavailable(
+                expired
+                    .scope(tools.finish_git_operation_call(&session, "unrelated"))
+                    .await,
+            );
+            assert_eq!(
+                assert_checkout_refusal(&records, "hook cutoff expired", 0, false),
+                0,
+                "an expired cutoff never starts a checkout"
+            );
+
+            let held = [pool.get().await?, pool.get().await?];
+            let caller_cutoff = pool.capture_fence().with_cutoff(
+                tokio::time::Instant::now() + Duration::from_millis(250),
+                Duration::from_secs(30),
+            );
+            assert_unavailable(
+                caller_cutoff
+                    .scope(tools.finish_git_operation_call(&session, "unrelated"))
+                    .await,
+            );
+            let wait = assert_checkout_refusal(&records, "hook cutoff expired", 2, true);
+            assert!((100..5_000).contains(&wait), "cutoff wait was {wait} ms");
+
+            let live = pool.capture_fence().with_cutoff(
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                Duration::from_secs(30),
+            );
+            assert_unavailable(
+                live.scope(tools.finish_git_operation_call(&session, "unrelated"))
+                    .await,
+            );
+            let wait = assert_checkout_refusal(&records, "pool timeout", 2, true);
+            assert!(
+                (5_000..15_000).contains(&wait),
+                "expected the 5 s pool budget to end the wait before the 30 s hook cutoff, waited {wait} ms"
+            );
+            drop(held);
+
+            tools
+                .finish_git_operation_call(&session, "unrelated")
+                .await?;
+            assert!(records.take().is_empty(), "the next admission succeeded");
+            anyhow::Ok(())
+        })
+        .await
+    })
+}
+
+fn assert_checkout_refusal(records: &Records, class: &str, in_use: u64, attempted: bool) -> u64 {
+    let logs = records.take();
+    assert_eq!(logs.len(), 1, "one warning per refusal: {logs:?}");
+    let fields = &logs[0];
+    assert!(
+        fields.contains(&format!("session_id={SESSION}")),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&format!("error_class={class}")),
+        "{fields:?}"
+    );
+    assert_eq!(fields.len(), 8, "unexpected fields in refusal: {fields:?}");
+    assert!(
+        fields
+            .iter()
+            .any(|field| field == "owner=\"tool_hook_admission\""),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&format!("checkout_attempted={attempted}")),
+        "{fields:?}"
+    );
+    let number = |name: &str| {
+        let prefix = format!("{name}=");
+        fields
+            .iter()
+            .find_map(|field| field.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("missing {name} in {fields:?}"))
+            .parse::<u64>()
+            .unwrap_or_else(|_| panic!("invalid {name} in {fields:?}"))
+    };
+    assert_eq!(number("pool_max_size"), 2);
+    assert_eq!(number("pool_in_use"), in_use);
+    assert_eq!(
+        number("checkout_hold_ms"),
+        0,
+        "admission never got a connection"
+    );
+    number("checkout_wait_ms")
+}
+
+#[test]
+fn serve_pool_acquisition_uses_the_registered_runtime_timeout() -> anyhow::Result<()> {
+    const KEY: &str = "database_concurrency.serve_pool_acquire_timeout_ms";
+
+    with_pool(json!({}), async |pool| {
+        crate::native_pools::resolve_outcome(pool, 8).await;
+        assert_eq!(pool.acquire_timeout(), Duration::from_secs(5));
+        {
+            let client = pool.get().await?;
+            client.batch_execute("RESET ROLE").await?;
+            client
+                .execute(
+                    "INSERT INTO config_store (key, value) VALUES ($1, '250')
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[&KEY],
+                )
+                .await?;
+        }
+        crate::native_pools::resolve_outcome(pool, 8).await;
+        assert_eq!(pool.acquire_timeout(), Duration::from_millis(250));
+        assert_eq!(
+            gobby_core::config::exact_key_default(KEY),
+            Some(&json!(5000))
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn a_tool_owner_that_refuses_without_an_error_logs_its_reason_once() -> anyhow::Result<()> {
     with_pool(json!({}), async |pool| {
         let turns = RecordedTurns::default();
@@ -217,7 +349,7 @@ fn a_failed_tool_owner_logs_its_session_and_error_class_alone() -> anyhow::Resul
 
             let held = [pool.get().await?, pool.get().await?];
             assert_unavailable(tools.release_worktree_edit_calls(&event, &session).await);
-            assert_eq!(records.take(), one_line("error_class=pool timeout"));
+            assert_checkout_refusal(&records, "pool timeout", 2, true);
             drop(held);
 
             pool.get()

@@ -2775,6 +2775,18 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 5000,
+      "description": "Milliseconds the native serve pool may spend acquiring a connection.",
+      "key": "database_concurrency.serve_pool_acquire_timeout_ms",
+      "machineExport": false,
+      "namespace": "database_concurrency",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 0.5,
       "description": "Minimum entity vector similarity score for graph search (0.0-1.0)",
       "key": "databases.falkordb.graph_min_score",
