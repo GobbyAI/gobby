@@ -57,8 +57,9 @@ fn an_unavailable_daemon_gets_the_signal() -> anyhow::Result<()> {
     };
     let daemon = start_daemon()?;
     assert!(wait_for(|| admission_open(&daemon)), "the worker is ready");
-    let identity = read_checked_daemon(&daemon.home().join("gobby.pid"))?
-        .context("the daemon holds its singleton")?;
+    let home = daemon.home().join("home");
+    let pid_file = home.join("gobby.pid");
+    let identity = read_checked_daemon(&pid_file)?.context("the daemon holds its singleton")?;
     assert_eq!(identity.pid, daemon.daemon_pid());
 
     // This process owns the other listener. It gets no request, and neither one gets a signal.
@@ -69,7 +70,7 @@ fn an_unavailable_daemon_gets_the_signal() -> anyhow::Result<()> {
         other.accept()?.0.read_to_end(&mut bytes)?;
         Ok(bytes)
     });
-    let (answer, exit) = stop_signal(daemon.home(), &url, &identity)?;
+    let (answer, exit) = stop_signal(&home, &url, &identity)?;
     assert_eq!(answer["status"], "refused");
     let reason = answer["reason"].as_str();
     // The connection has no owner until this process accepts it.
@@ -90,11 +91,11 @@ fn an_unavailable_daemon_gets_the_signal() -> anyhow::Result<()> {
         wait_for(|| !admission_open(&daemon)),
         "the daemon is unavailable"
     );
-    let (answer, exit) = stop_signal(daemon.home(), &daemon.front_door(), &identity)?;
+    let (answer, exit) = stop_signal(&home, &daemon.front_door(), &identity)?;
     assert_eq!(answer, json!({"status": "signalled"}));
     assert_eq!(exit, Some(0));
     assert!(
-        read_checked_daemon(&daemon.home().join("gobby.pid"))?.is_none(),
+        read_checked_daemon(&pid_file)?.is_none(),
         "the singleton is free"
     );
     daemon.teardown()?;

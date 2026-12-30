@@ -470,6 +470,10 @@ async fn a_fallback_without_a_confirmed_stop_is_an_error() -> anyhow::Result<()>
             r#"{"status":"refused","reason":"owner_mismatch"}"#,
             "owner_mismatch",
         ),
+        (
+            r#"{"status":"refused","reason":"guard_unavailable"}"#,
+            "use --force",
+        ),
         (r#"{"status":"unknown"}"#, "no valid answer"),
         ("not json", "no valid answer"),
         ("", "no valid answer"),

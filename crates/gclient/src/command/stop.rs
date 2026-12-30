@@ -324,6 +324,11 @@ async fn signal_stop(
         Some("incomplete") => {
             Err("incomplete stop: the daemon was signalled, but its exit is unconfirmed".into())
         }
+        Some("refused") if answer["reason"] == "guard_unavailable" => Err(
+            "pending handoffs could not be checked, so the unavailable daemon was not signalled; \
+             use --force to stop it without that check"
+                .into(),
+        ),
         Some("refused") => Err(format!(
             "the unavailable daemon was not signalled ({})",
             answer["reason"].as_str().unwrap_or("no reason given")
