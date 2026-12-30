@@ -175,3 +175,6 @@ fn refuses_unknown_target_and_incomplete_signed_member_set() {
     let error = fixture.verify().err().unwrap();
     assert!(error.to_string().contains("gterm"));
 }
+
+#[cfg(unix)]
+mod archive;
