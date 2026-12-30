@@ -7,6 +7,7 @@ use gobby_daemon::front_door::admission::cookie::BROWSER_COOKIE_PREFIX;
 
 use super::*;
 use crate::common::gw2_harness::{RECORDING_SERVER, RECORDING_TOOL, seed_recording_server};
+use crate::mcp_gw2_agent::poll_fixture;
 
 /// How long one answer may take. No call here is held longer than [`HELD`].
 const WAIT: Duration = Duration::from_secs(30);
@@ -219,6 +220,34 @@ fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow:
         json!({"server_name": "gobby-memory", "tool_name": "list_memories", "arguments": {}}),
     );
     let managed = harness.agent_session(SEED_PROJECT_ID);
+    // Native Memory policy reads the definition recorded by the spawn and bound to its child.
+    let definition = uuid::Uuid::new_v4().to_string();
+    let definition_name = "fixture-gateway-memory-writer";
+    let definition_json = json!({
+        "name": definition_name,
+        "prompts": {"agent": "Fixture prompt"},
+        "workflows": {"rules": [], "rule_selectors": {}, "variables": {}}
+    })
+    .to_string();
+    harness.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled, source)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::jsonb, true, 'installed')",
+        &[
+            &definition,
+            &managed.project_id,
+            &definition_name,
+            &definition_json,
+        ],
+    );
+    harness.execute(
+        "UPDATE agent_runs SET agent_name = $2 WHERE id = $1::text::uuid",
+        &[&managed.run_id, &definition_name],
+    );
+    harness.execute(
+        "INSERT INTO session_agent_definition_bindings (session_id, session_project_id, definition_id)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
+        &[&managed.session_id, &managed.project_id, &definition],
+    );
     let mut headers = managed.headers();
     headers.push(("mcp-session-id", session));
     headers.push(("mcp-protocol-version", "2025-06-18".to_owned()));
@@ -382,23 +411,22 @@ fn a_running_calls_request_id_sent_again_by_a_second_caller() {
                 &call("first payload"),
             )
         });
-        while harness.recorded_calls().len() == handled {
-            assert!(
-                !first.is_finished(),
+        poll_fixture(Instant::now() + WAIT, || {
+            (harness.recorded_calls().len() != handled || first.is_finished()).then_some(())
+        })
+        .expect("the recording tool receives the first call before its deadline");
+        if harness.recorded_calls().len() == handled {
+            panic!(
                 "the call ended before its tool received it: {:?}",
                 first.join()
             );
-            std::thread::sleep(Duration::from_millis(20));
         }
         let repeated =
             scope.spawn(|| send(&harness, &second, &session, "POST", &call("second payload")));
-        let limit = Instant::now() + HELD;
-        while !repeated.is_finished()
-            && harness.recorded_calls().len() == handled + 1
-            && Instant::now() < limit
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // Release the first call at the deadline even if the repeated request is still pending.
+        let _ = poll_fixture(Instant::now() + HELD, || {
+            (repeated.is_finished() || harness.recorded_calls().len() != handled + 1).then_some(())
+        });
         drop(held);
         (
             first.join().expect("the first request ends"),
