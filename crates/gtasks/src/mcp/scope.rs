@@ -1,11 +1,13 @@
 //! Caller-scoped resolution for the MCP reads: the project filter, task references and
 //! session references, as Python resolves them against its project context.
 
-use gobby_core::mcp::{ToolContext, ToolError};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolError};
+use gobby_core::postgres_pool::Pool;
 use gobby_core::session_ref::{SessionRefError, resolve_reference};
 use tokio_postgres::Client;
+use uuid::Uuid;
 
-use super::{Arguments, raised};
+use super::{Arguments, pool_failure, raised};
 use crate::detail::resolve_mcp_task_reference;
 
 /// The caller's project. An empty one is none.
@@ -14,6 +16,31 @@ pub(super) fn context_project(context: &ToolContext) -> Option<&str> {
         .project_id
         .as_deref()
         .filter(|project| !project.is_empty())
+}
+
+/// `context` with the project of the task a UUID `reference` names, for an API-key call that
+/// carries neither a project nor a session: Python reads the project from that task. Every
+/// other call keeps its context, so a `#N` without a project stays refused.
+pub(super) async fn with_task_project(
+    pool: &Pool,
+    mut context: ToolContext,
+    reference: &str,
+) -> Result<ToolContext, ToolError> {
+    let operator = matches!(context.caller, Some(ToolCaller::ApiKey { .. }))
+        && context.session_id.is_none()
+        && context_project(&context).is_none();
+    let Some(task) = Uuid::parse_str(reference).ok().filter(|_| operator) else {
+        return Ok(context);
+    };
+    let client = pool.get().await.map_err(pool_failure)?;
+    if let Some(row) = client
+        .query_opt("SELECT project_id::text FROM tasks WHERE id = $1", &[&task])
+        .await
+        .map_err(raised)?
+    {
+        context.project_id = row.try_get(0).map_err(raised)?;
+    }
+    Ok(context)
 }
 
 /// `resolve_project_filter_standalone` (`tasks/_context.py:254-281`): the named project, else
