@@ -556,6 +556,29 @@ fn client_swap_rejects_a_symlink_at_the_activation_stamp() {
 
 #[test]
 #[cfg(unix)]
+fn client_swap_rejects_a_malformed_activation_digest_before_swapping() {
+    for malformed in [String::new(), "a".repeat(63), "z".repeat(64)] {
+        let install = Install::new();
+        let (staged, _) = stage_companion(&install, "gclient");
+        let alias = install.binary("gobby");
+        let stamp = install.bin.join(".gobby-source-sha256");
+        fs::write(&alias, b"outgoing alias").unwrap();
+        fs::write(&stamp, &malformed).unwrap();
+
+        let report = swap_component_with(companion_request(&install, &staged), |_| {
+            Some("1.2.2".into())
+        });
+
+        assert!(report.failure.is_some(), "{report:?}");
+        assert!(report.promoted.is_empty(), "{report:?}");
+        assert_eq!(fs::read(install.binary("gclient")).unwrap(), b"outgoing");
+        assert_eq!(fs::read(&alias).unwrap(), b"outgoing alias");
+        assert_eq!(fs::read_to_string(&stamp).unwrap(), malformed);
+    }
+}
+
+#[test]
+#[cfg(unix)]
 fn companion_swap_refuses_coherent_member_before_probing() {
     let install = Install::new();
     let staged = install.stage("gcode");
