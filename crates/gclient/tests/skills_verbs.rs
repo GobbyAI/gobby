@@ -194,6 +194,27 @@ fn config_snapshot(daemon: &MockDaemon, revision: u64, hubs: Value) {
 }
 
 #[tokio::test]
+async fn hub_add_names_the_start_command_when_the_daemon_does_not_answer() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(TOKEN).await;
+    let _reply = daemon.enqueue_held("GET", VALUES, 200, json!({}));
+    let output = program
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["skills", "hub", "add", "orchard", "--type", "clawdhub"],
+        )
+        .await;
+    assert_exit(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        text(&output.stderr),
+        "Error: Could not reach the daemon. Start with: gobby start\n"
+    );
+    assert_requests(&daemon, &[("GET", VALUES)]);
+}
+
+#[tokio::test]
 async fn hub_add_writes_the_recorded_key_with_one_compare_and_set() {
     let program = OperatorProgram::new();
     let daemon = MockDaemon::start(TOKEN).await;

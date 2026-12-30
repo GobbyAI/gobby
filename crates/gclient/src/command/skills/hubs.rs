@@ -350,7 +350,7 @@ async fn get(
     let reply = client
         .request(Method::GET, path, query, None, None)
         .await
-        .map_err(|_| failure("Error: Failed to communicate with daemon"))?;
+        .map_err(|_| failure("Error: Could not reach the daemon. Start with: gobby start"))?;
     if !reply.status.is_success() {
         return Err(failure(&format!("Error: {}", status_error(reply.status))));
     }

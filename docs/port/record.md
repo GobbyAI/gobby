@@ -11569,7 +11569,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### V4
 
 <!-- gport:kept found:V4 -->
-- **Skill hub configuration (#26048).** Python's `skills hub add --type github` writes `github`, which the configuration schema rejects. Rust keeps the CLI spelling and stores the valid `github-collection` type with the requested repository and branch. Native `skills hub add` requires a running daemon for its configuration write. Python writes directly to the database and can run while the daemon is stopped.
+- **Skill hub configuration (#26048).** Python's `skills hub add --type github` writes `github`, which the configuration schema rejects. Rust keeps the CLI spelling and stores the valid `github-collection` type with the requested repository and branch. Python writes directly to the database and can run while the daemon is stopped. Native `skills hub add` requires the daemon and prints `gobby start` when it cannot reach it, as Josh approved for configuration writes in Q18 (December 30, 2026, 9:37 AM Central, Telegram `65d38894`, relayed by gobby#23332 in `8cf660ac`).
 - **Skill scaffold descriptions (#26048).** Native `skills new` quotes frontmatter descriptions when plain YAML would break the document or change the value. Python writes the description as supplied and can produce an invalid `SKILL.md`.
 <!-- gport:end found:V4 -->
 
