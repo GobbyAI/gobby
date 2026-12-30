@@ -557,8 +557,13 @@ mod windows_sweep {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
+    use windows_sys::Win32::Storage::FileSystem::DELETE;
+
     use super::super::sweep_stale_stages;
-    use crate::windows_security::test_fixtures::{dir_with_dacl, foreign_owned_dir, junction};
+    use crate::files_home::windows::nt;
+    use crate::windows_security::test_fixtures::{
+        dir_with_dacl, foreign_owned_dir, held_handle, junction,
+    };
 
     const HEX: &str = "0123456789abcdef0123456789abcdef";
     const SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
@@ -622,6 +627,31 @@ mod windows_sweep {
         assert!(fs::symlink_metadata(&linked).is_ok());
         assert_eq!(fs::read(target.join("payload")).unwrap(), b"staged");
         assert_eq!(fs::read(&file).unwrap(), b"file");
+    }
+
+    #[test]
+    fn removal_follows_the_checked_stage_and_never_its_name_or_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = stage(root.path(), "outside");
+        let checked = stage(root.path(), "checked");
+        fs::create_dir_all(checked.join("nested").join("deeper")).unwrap();
+        fs::write(checked.join("nested").join("payload"), b"nested").unwrap();
+        junction(
+            "nested link",
+            &checked.join("nested").join("link"),
+            &outside,
+        );
+
+        let held = held_handle("checked stage", &checked, DELETE);
+        let moved = root.path().join("moved");
+        fs::rename(&checked, &moved).unwrap();
+        let replacement = stage(root.path(), "checked");
+        nt::delete_tree(&held).unwrap();
+        drop(held);
+
+        assert!(!moved.exists());
+        assert_eq!(fs::read(replacement.join("payload")).unwrap(), b"staged");
+        assert_eq!(fs::read(outside.join("payload")).unwrap(), b"staged");
     }
 
     #[test]
