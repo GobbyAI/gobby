@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::Refusal;
 use crate::run_process::{FoundVia, ProcessStop, Processes, SignalOutcome};
+use crate::runs::RunStatus;
 use crate::termination::Admitted;
 use crate::termination_requests::KillSignal;
 use crate::unhealthy::process::{AgentProcess, ProcessIdentity};
@@ -19,6 +20,10 @@ const KILL_WAIT: [Duration; 2] = [Duration::from_millis(500), Duration::from_sec
 /// What the run lock read about the run's process.
 pub(super) struct Target {
     pub admitted: Admitted,
+    /// The run's status while it was locked.
+    pub status: RunStatus,
+    /// A daemon stop parked the run.
+    pub parked: bool,
     pub counters: [i32; 2],
     pub provider: String,
     pub session: Option<Uuid>,

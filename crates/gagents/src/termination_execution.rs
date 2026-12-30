@@ -21,6 +21,7 @@ use crate::messaging::admission::DefinitionSource;
 use crate::node_cancel::{CallerUser, NodeSignal, NodeStop, Reach};
 use crate::run_process::{FoundVia, ProcessStop, Processes};
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
+use crate::runs::relaunch::{RelaunchError, reap};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
     Admitted, CaptureState, IntentOutcome, TerminationIntent, status_from_stored, store_intent,
@@ -64,8 +65,6 @@ pub struct Execution<'a> {
 /// A case Python handles and this port does not yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotPorted {
-    /// A daemon stop parked the run, so a kill asks for its processes to be reaped.
-    ParkedRun,
     /// A run that ends itself as a success.
     SelfCompletion,
 }
@@ -183,7 +182,6 @@ impl Refusal {
 impl NotPorted {
     const fn text(self) -> &'static str {
         match self {
-            Self::ParkedRun => "Killing an agent parked by a daemon stop is not ported yet",
             Self::SelfCompletion => "Ending an agent's own run as a success is not ported yet",
         }
     }
@@ -223,6 +221,7 @@ pub async fn stop_run(
         signal: KillSignal::Term,
         close_terminal: true,
         kill: false,
+        stop: true,
         idle_reason: None,
     };
     execute(execution, reach, Some(processes), caller, run, request).await
@@ -245,7 +244,8 @@ pub struct KillMode {
 }
 
 /// Cancels or fails the run that [`crate::termination_requests::check_kill`] admitted. A run
-/// that already ended with an exited terminal answers its stored ending.
+/// that already ended with an exited terminal answers its stored ending. A run a daemon stop
+/// parked keeps its ending too, and its reap is requested, which hands that ending out.
 ///
 /// # Errors
 ///
@@ -268,6 +268,7 @@ pub async fn kill_run(
         signal: kill.signal,
         close_terminal: !mode.debug,
         kill: true,
+        stop: mode.stop,
         idle_reason: None,
     };
     execute(
@@ -294,6 +295,7 @@ pub(crate) async fn finish_idle_run(
         signal: KillSignal::Term,
         close_terminal: true,
         kill: false,
+        stop: true,
         idle_reason: Some(failure.map_or("completed idle agent work", WatchdogFailure::reason)),
     };
     let stopped = execute(execution, None, None, None, run, request).await?;
@@ -309,6 +311,8 @@ struct Request {
     close_terminal: bool,
     /// `kill_agent`, which answers a finished run's stored ending.
     kill: bool,
+    /// False stores no ending for an open run whose process was signalled.
+    stop: bool,
     /// The native watchdog is allowed to settle a running, unparked run without a terminal.
     idle_reason: Option<&'static str>,
 }
@@ -319,7 +323,10 @@ enum Locked {
     /// The run or its terminal is not the one admitted, so nothing was stored.
     Conflict,
     /// A finished run whose terminal exited.
-    Finished(RunStatus),
+    Finished {
+        status: RunStatus,
+        parked: bool,
+    },
     Recorded(Box<Recorded>),
     /// A run on another machine. Nothing was stored.
     Remote(Remote),
@@ -332,6 +339,8 @@ struct Remote {
     signal: NodeSignal,
     /// The attempt the ending is bound to.
     terminal: TerminalIncarnation,
+    /// A daemon stop parked the run.
+    parked: bool,
     counters: [i32; 2],
 }
 
@@ -354,10 +363,7 @@ async fn execute(
     if run.machine_id != execution.machine_id && reach.is_none() {
         return Ok(Err(Refusal::MachineNotOwned));
     }
-    let user = reach.and_then(|reach| match reach.user {
-        CallerUser::Unbound => None,
-        CallerUser::Bound(user) => user,
-    });
+    let user = reach.map_or(CallerUser::Unbound, |reach| reach.user);
     let reason = request.idle_reason.unwrap_or(match request.action {
         TerminalAction::Fail => SELF_REPORTED_ERROR,
         _ => USER_CANCELLED,
@@ -386,8 +392,8 @@ async fn execute(
     let recorded = match locked {
         Locked::Refused(refusal) => return Ok(Err(refusal)),
         Locked::Conflict => return Err(StopFailure::CaptureConflict),
-        Locked::Finished(status) => {
-            deliver(execution, run.id, request).await;
+        Locked::Finished { status, parked } => {
+            settle(execution, run.id, request, parked).await?;
             return Ok(Ok(without_process(EndedRun {
                 status,
                 ended_here: false,
@@ -416,7 +422,7 @@ async fn execute(
             let ended =
                 remote::stop(execution, reach.nodes, stop, &locked.terminal, &ending).await?;
             if ended.is_ok() {
-                deliver(execution, run.id, request).await;
+                settle(execution, run.id, request, locked.parked).await?;
             }
             return Ok(ended.map(without_process));
         }
@@ -443,7 +449,20 @@ async fn execute(
                 _ => execution.held_terminals,
             };
             let ending = ending(target.counters, held);
-            let ended = end(execution, &ending, &stopped, &target.admitted, request).await?;
+            let kept = EndedRun {
+                status: target.status,
+                ended_here: false,
+                effect: stopped.effect,
+            };
+            let open = matches!(target.status, RunStatus::Pending | RunStatus::Running);
+            let ended = if target.parked {
+                request_reap(execution, run.id).await?;
+                kept
+            } else if open && !request.stop {
+                kept
+            } else {
+                end(execution, &ending, &stopped, &target.admitted, request).await?
+            };
             return Ok(Ok(StoppedRun {
                 ended,
                 process: Some(process),
@@ -507,7 +526,7 @@ async fn lock(
     tx: &Transaction<'_>,
     execution: Execution<'_>,
     caller: Option<Uuid>,
-    user: Option<Uuid>,
+    user: CallerUser,
     run: &AgentRunRow,
     request: Request,
     intent: &TerminationIntent<'_>,
@@ -554,9 +573,12 @@ async fn lock(
     {
         return Ok(Locked::Conflict);
     }
-    if let Some(user) = user
-        && !remote::owns_machine(tx, run.machine_id, user).await?
-    {
+    let owned = match user {
+        CallerUser::Unbound => true,
+        CallerUser::Bound(None) => false,
+        CallerUser::Bound(Some(user)) => remote::owns_machine(tx, run.machine_id, user).await?,
+    };
+    if !owned {
         return Ok(Locked::Refused(Refusal::MachineNotOwned));
     }
     let counters = [
@@ -572,15 +594,11 @@ async fn lock(
     if !active && !request.kill {
         return Ok(Locked::Refused(Refusal::NotActive { status }));
     }
-    if !active
-        && parked(
-            status,
-            row.get("terminal_reason"),
-            row.get("resume_metadata_json"),
-        )
-    {
-        return Ok(Locked::Refused(Refusal::NotPorted(NotPorted::ParkedRun)));
-    }
+    let parked = parked(
+        status,
+        row.get("terminal_reason"),
+        row.get("resume_metadata_json"),
+    );
     if run.machine_id != execution.machine_id {
         if terminal_id.is_none() {
             return Ok(Locked::Refused(Refusal::NoTerminal));
@@ -591,7 +609,7 @@ async fn lock(
             return Ok(Locked::Conflict);
         };
         if !active && terminal.state == State::Exited {
-            return Ok(Locked::Finished(status));
+            return Ok(Locked::Finished { status, parked });
         }
         let Some(signal) = remote::node_signal(request.signal) else {
             return Ok(Locked::Refused(Refusal::UnsupportedSignal));
@@ -599,6 +617,7 @@ async fn lock(
         return Ok(Locked::Remote(Remote {
             signal,
             terminal: TerminalIncarnation::from(&terminal),
+            parked,
             counters,
         }));
     }
@@ -616,6 +635,8 @@ async fn lock(
                 child_session: Some(child),
                 requested_at: Some(row.get("termination_requested_at")),
             },
+            status,
+            parked,
             counters,
             provider: row.get("provider"),
             session: child,
@@ -635,7 +656,7 @@ async fn lock(
     };
     if !active {
         return Ok(if host.is_none() {
-            Locked::Finished(status)
+            Locked::Finished { status, parked }
         } else {
             by_process()
         });
@@ -684,6 +705,30 @@ fn truthy(value: &Value) -> bool {
         Value::String(text) => !text.is_empty(),
         Value::Array(items) => !items.is_empty(),
         Value::Object(fields) => !fields.is_empty(),
+    }
+}
+
+/// Hands out the ending of a run that a kill found finished. A parked run's reap does that.
+async fn settle(
+    execution: Execution<'_>,
+    run_id: Uuid,
+    request: Request,
+    parked: bool,
+) -> Result<(), StopFailure> {
+    if parked {
+        return request_reap(execution, run_id).await;
+    }
+    deliver(execution, run_id, request).await;
+    Ok(())
+}
+
+/// Ends the recovery window of a parked run. A run that recovery took over meanwhile is a
+/// [`StopFailure::CaptureConflict`].
+async fn request_reap(execution: Execution<'_>, run_id: Uuid) -> Result<(), StopFailure> {
+    match reap::request(execution.pool, run_id).await {
+        Ok(true) => Ok(()),
+        Err(RelaunchError::Read(error)) => Err(StopFailure::Storage(error)),
+        Ok(false) | Err(_) => Err(StopFailure::CaptureConflict),
     }
 }
 
