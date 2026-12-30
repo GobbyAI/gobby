@@ -633,6 +633,54 @@ impl Rig {
             .await
     }
 
+    async fn dispatch_after_restart(&self, session: Uuid) -> Result<LiveWake> {
+        let (leases, _events) = Registry::new(16);
+        let leases = Arc::new(leases);
+        let pool = Arc::clone(&self.hub.pool);
+        let coordinator = Arc::new(Coordinator::new(
+            Arc::clone(&pool),
+            Arc::clone(&leases),
+            Runtimes {
+                native: Some(self.pane.clone()),
+            },
+        ));
+        let host = NativeAttentionHost::new(
+            Arc::clone(&pool),
+            LOCAL,
+            Some(TerminalHandles {
+                route: Arc::new(FixedRoute(ResolvedRoute {
+                    coordinator,
+                    leases,
+                })),
+                ledger: Arc::clone(&self.pane.ledger),
+                probe: self.pane.clone(),
+                turn: self.pane.clone(),
+                foreground: self.pane.clone(),
+                attention: Arc::new(AttentionStore::new(
+                    pool,
+                    || (Utc::now(), Instant::now()),
+                    |_| Box::pin(async {}),
+                )),
+                screen: self.pane.clone(),
+                lease: Arc::default(),
+            }),
+            Arc::new(|_| {}),
+        );
+        Ok(LiveWakeDispatcher::default()
+            .dispatch(
+                &host,
+                &NativeWebChatWake,
+                WakeRequest {
+                    session,
+                    prompt: WAKE_PROMPT,
+                    require_unread: true,
+                    bypass_debounce: true,
+                    expected_terminal: None,
+                },
+            )
+            .await?)
+    }
+
     async fn release(&self, dispatcher: &LiveWakeDispatcher, terminal: Uuid) {
         self.host()
             .release_focus(dispatcher, &NativeWebChatWake, terminal)
@@ -1318,13 +1366,13 @@ async fn a_spawned_wake_quarantines_after_one_uncertain_enter_retry() -> Result<
     attempt.extend(wake_typed());
     assert_eq!(rig.pane.writes(), attempt);
 
-    assert_ne!(rig.dispatch(session).await?, delivered());
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
     let mut two_attempts = attempt.clone();
     two_attempts.extend(attempt);
     assert_eq!(rig.pane.writes(), two_attempts);
 
     rig.pane.uncertain_enter.store(false, Ordering::SeqCst);
-    assert_ne!(rig.dispatch(session).await?, delivered());
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
     assert_eq!(rig.pane.writes(), two_attempts);
     assert_eq!(
         rig.attention(session)
@@ -1334,6 +1382,29 @@ async fn a_spawned_wake_quarantines_after_one_uncertain_enter_retry() -> Result<
         Some("wake_submit_uncertain")
     );
     assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_quarantines_when_human_activity_proof_is_lost() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_enter.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut first_attempt = blind_wipe_keys();
+    first_attempt.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), first_attempt);
+
+    rig.pane.ledger.lock().await.await_subscription();
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
+    assert_eq!(rig.pane.writes(), first_attempt);
+    assert_eq!(
+        rig.attention(session)
+            .await?
+            .and_then(|(_, reason, _)| reason)
+            .as_deref(),
+        Some("wake_submit_uncertain")
+    );
     Ok(())
 }
 
