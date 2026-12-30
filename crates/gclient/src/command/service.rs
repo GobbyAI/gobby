@@ -753,6 +753,16 @@ fn install_message(backend: Backend, unit: &Path, paths: &ServicePaths) -> Strin
     )
 }
 
+/// Check for the installed unit without contacting the service manager.
+#[cfg(unix)]
+pub(super) fn installed_for_start(context: &OperatorContext) -> io::Result<bool> {
+    let Some(backend) = Backend::host() else {
+        return Ok(false);
+    };
+    let paths = ServicePaths::host(context).ok_or_else(|| io::Error::other("Missing home"))?;
+    paths.unit(backend).try_exists()
+}
+
 /// Start an installed unit after the caller's lifecycle admission.
 pub async fn service_start(context: &OperatorContext) -> std::io::Result<()> {
     service_control(context, Control::Start, None).await

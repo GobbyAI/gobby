@@ -8,7 +8,7 @@ use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::hub_identity::{system_session_external_id, system_session_id};
 use gobby_core::postgres_pool::{Pool, RowError, Transaction, TransactionError};
 use gobby_core::project::PERSONAL_PROJECT_ID;
-use gobby_core::session_variables::SessionVariableMutation;
+use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -151,6 +151,8 @@ pub(crate) enum RegisterError {
     },
     #[error(transparent)]
     Storage(#[from] TransactionError),
+    #[error(transparent)]
+    Variables(#[from] SessionVariableError),
 }
 
 impl RegisterError {

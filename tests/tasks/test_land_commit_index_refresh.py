@@ -225,9 +225,9 @@ async def test_refresh_runs_under_the_managed_launch_env(case: LandingCase) -> N
     assert refreshes.envs == [{"GOBBY_LAUNCH_GRANT": "granted"}]
 
 
-@pytest.mark.parametrize("returncode", [0, 2], ids=["indexed", "queued-for-retry"])
-async def test_worker_refresh_preserves_the_landing(
-    case: LandingCase, caplog: pytest.LogCaptureFixture, returncode: int
+@pytest.mark.parametrize("has_trigger", [True, False], ids=["queued", "unavailable"])
+async def test_worker_queues_landed_paths_without_inline_indexing(
+    case: LandingCase, has_trigger: bool
 ) -> None:
     path = "src/landed.py"
     sha = case.candidate("lane", {path: "landed = 1\n"})
@@ -243,12 +243,13 @@ async def test_worker_refresh_preserves_the_landing(
     repo = case.repo.resolve()
     factory = _LaunchFactory()
     trigger = MagicMock(spec=CodeIndexTrigger)
-    code_index = MagicMock(spec=CodeIndexContext, launch_factory=factory, index_trigger=trigger)
+    code_index = MagicMock(
+        spec=CodeIndexContext,
+        launch_factory=factory,
+        index_trigger=trigger if has_trigger else None,
+    )
     owner = SimpleNamespace(database=case.db, code_indexer=code_index)
-    refreshes = _Refreshes(returncode=returncode)
-    with patch.object(
-        GcodeGateway, "incremental_index", autospec=True, side_effect=refreshes.__call__
-    ):
+    with patch.object(GcodeGateway, "incremental_index", autospec=True) as incremental_index:
         reply = await invoke_op(
             owner,
             "refresh_landed_index",
@@ -256,13 +257,11 @@ async def test_worker_refresh_preserves_the_landing(
         )
 
     assert reply.error is None, reply
-    assert refreshes.calls == [(repo, {path})]
-    assert refreshes.locks == [GcodeIndexLock.WAIT]
-    assert factory.opens == [(task.project_id, overlay_project_id_for_root(repo))]
-    assert factory.exits == 1
-    expected_queue = [call(str(repo / path), task.project_id, str(repo))] if returncode else []
+    assert reply.result == {"queued": has_trigger}
+    incremental_index.assert_not_called()
+    assert not factory.opens
+    expected_queue = [call(str(repo / path), task.project_id, str(repo))] if has_trigger else []
     assert trigger.notify_file_changed.call_args_list == expected_queue
-    assert "index failed" not in caplog.text
     assert case.git("rev-parse", "trunk") == sha
     assert list_close_receipts(case.db, task.id) == receipts
 

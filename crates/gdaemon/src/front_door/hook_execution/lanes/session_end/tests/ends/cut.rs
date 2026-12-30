@@ -51,6 +51,7 @@ use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
 
 mod held_run;
+mod run_cleanup;
 #[cfg(unix)]
 mod snapshot;
 mod stop_join;

@@ -97,6 +97,8 @@ mod plans_registry;
 pub mod provider_project_hooks;
 mod retention;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod run_cleanup;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run_terminal;
 pub mod serve;
 mod session_liveness;

@@ -99,7 +99,11 @@ async fn compose_with_routes(
         extensions,
     };
     let activation = activation_plan(FAMILIES, routes);
-    FamilyContext::new(install_mcp_runtime(parts, &activation).await)
+    FamilyContext::new(
+        install_mcp_runtime(parts, &activation)
+            .await
+            .expect("route fixture runtime installation"),
+    )
 }
 
 struct StatusOnlyRunner;

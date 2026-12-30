@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use gobby_core::json::{indent::dumps2, Json};
 use gobby_core::project::{find_project_root, read_project_id};
-use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
@@ -132,18 +132,12 @@ pub struct OperatorOutput {
 }
 
 impl OperatorClient {
+    pub(super) fn has_credential(&self) -> bool {
+        self.authorization.is_some()
+    }
+
     pub fn new(base_url: &str, token: Option<&str>) -> Result<Self, CommandError> {
-        let base_url =
-            Url::parse(base_url).map_err(|_| CommandError::connection("invalid daemon address"))?;
-        if !matches!(base_url.scheme(), "http" | "https")
-            || base_url.host().is_none()
-            || !base_url.username().is_empty()
-            || base_url.password().is_some()
-            || base_url.query().is_some()
-            || base_url.fragment().is_some()
-        {
-            return Err(CommandError::connection("invalid daemon address"));
-        }
+        let base_url = Self::parse_daemon_url(base_url)?;
         let authorization = token
             .map(|token| {
                 if token.trim().is_empty() {
@@ -155,11 +149,7 @@ impl OperatorClient {
                 Ok(header)
             })
             .transpose()?;
-        let http = Client::builder()
-            .connect_timeout(DEADLINE)
-            .timeout(DEADLINE)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+        let http = Self::http_builder()
             .build()
             .map_err(|_| CommandError::connection("could not start daemon HTTP client"))?;
         Ok(Self {
@@ -167,6 +157,65 @@ impl OperatorClient {
             base_url,
             authorization,
         })
+    }
+
+    pub(super) fn for_browser_sign_in(
+        base_url: &str,
+        bootstrap_path: &Path,
+    ) -> Result<Self, CommandError> {
+        let base_url = Self::parse_daemon_url(base_url)?;
+        if !base_url
+            .host_str()
+            .is_some_and(gobby_core::bootstrap::is_loopback_host)
+        {
+            return Err(CommandError::connection(
+                "sign-in requires a loopback daemon",
+            ));
+        }
+        let credentials = gobby_core::local_token::read_daemon_auth_headers(bootstrap_path)
+            .map_err(|_| CommandError::connection("daemon authentication unavailable"))?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in credentials {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| CommandError::connection("invalid daemon authentication header"))?;
+            let mut value = HeaderValue::from_str(&value)
+                .map_err(|_| CommandError::connection("invalid daemon authentication header"))?;
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
+        let http = Self::http_builder()
+            .default_headers(headers)
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| CommandError::connection("could not start daemon HTTP client"))?;
+        Ok(Self {
+            http,
+            base_url,
+            authorization: None,
+        })
+    }
+
+    fn parse_daemon_url(base_url: &str) -> Result<Url, CommandError> {
+        let base_url =
+            Url::parse(base_url).map_err(|_| CommandError::connection("invalid daemon address"))?;
+        if !matches!(base_url.scheme(), "http" | "https")
+            || base_url.host().is_none()
+            || !base_url.username().is_empty()
+            || base_url.password().is_some()
+            || base_url.query().is_some()
+            || base_url.fragment().is_some()
+        {
+            return Err(CommandError::connection("invalid daemon address"));
+        }
+        Ok(base_url)
+    }
+
+    fn http_builder() -> reqwest::ClientBuilder {
+        Client::builder()
+            .connect_timeout(DEADLINE)
+            .timeout(DEADLINE)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
     }
 
     pub async fn request(

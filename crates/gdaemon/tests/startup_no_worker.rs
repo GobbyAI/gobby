@@ -46,6 +46,9 @@ mod memory_coordination;
 #[path = "startup_no_worker/memory_reads.rs"]
 mod memory_reads;
 
+#[path = "startup_no_worker/operator_memory.rs"]
+mod operator_memory;
+
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };

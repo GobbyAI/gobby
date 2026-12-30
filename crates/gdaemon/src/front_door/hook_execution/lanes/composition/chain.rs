@@ -26,7 +26,9 @@ use gobby_workflows::engine::driver::{
 };
 use gobby_workflows::engine::receipt_effects::StagedEffects;
 use gobby_workflows::engine::tool_class::ToolClassPolicy;
-use gobby_workflows::event::{ContextPart, HookEvent, HookEventType, HookResponse, SessionSource};
+use gobby_workflows::event::{
+    ContextPart, HookDecision, HookEvent, HookEventType, HookResponse, SessionSource,
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -650,7 +652,7 @@ impl Lanes {
             self.startup_claim_commit(),
             self.turns_arc(),
         );
-        let deferral = startup.for_delivery(&held, &webhooks, &held);
+        let deferral = startup.for_delivery(&held, &webhooks, &held, rows);
         let mut composition = self.composition(DeliveryOwners {
             rows,
             project: PassProject::Project(project),
@@ -689,6 +691,7 @@ impl Lanes {
         };
         let mut carried = StagedEffects::default();
         let after_tool = event.event_type == HookEventType::AfterTool;
+        let own_start = event.event_type == HookEventType::SessionStart;
         let response = composition
             .dispatch_with_lane_owners(
                 manager,
@@ -716,6 +719,13 @@ impl Lanes {
             return Err(DispatchError::Rule(DriverError::SeamUnavailable));
         }
         let response = response?;
+        // The CLI's own start has finished once its rules ran, or once its handler blocked it.
+        if own_start
+            && (pass.session.is_some()
+                || matches!(response.decision, HookDecision::Block | HookDecision::Deny))
+        {
+            rows.finish_start();
+        }
         let session = receipt_session(pass.session, deferral.started(), &carried)?;
         Ok(Dispatched {
             response,

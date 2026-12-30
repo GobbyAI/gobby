@@ -8,6 +8,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::model::SessionRow;
@@ -17,7 +18,7 @@ use crate::transcripts::parser::CliFormat;
 use crate::transcripts::raw_read::{
     ConfinedPrimary, TranscriptFile, archive_file_name, regular_file_metadata,
 };
-use crate::transcripts::reader::cli_format;
+use crate::transcripts::reader::{cli_format, read_flat_file};
 use crate::transcripts::window::{WindowRequest, WindowResult, render_indexed_window};
 
 /// Python's `require_local_session_ownership`: the row's owner must be this machine. The
@@ -119,6 +120,23 @@ impl Snapshot {
             request,
             chrono::Utc::now,
         )
+    }
+
+    pub(crate) fn flat_window(
+        &self,
+        limit: usize,
+        offset: usize,
+        role: Option<&str>,
+    ) -> io::Result<(Vec<Value>, usize)> {
+        let rows = read_flat_file(
+            self.source.file(),
+            self.format,
+            &self.session,
+            limit,
+            offset,
+            role,
+        )?;
+        Ok((rows, self.index.parsed_message_count))
     }
 }
 

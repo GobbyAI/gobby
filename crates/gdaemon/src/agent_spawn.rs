@@ -11,10 +11,13 @@ mod model;
 mod preflight;
 #[cfg(unix)]
 pub(crate) mod production;
+mod relaunch;
 pub(crate) mod request;
 mod retirement;
 mod safety;
 mod settle;
+
+pub use relaunch::Relaunch;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,6 +29,7 @@ use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_agents::spawn_prepare::SpawnPrepareError;
+use gobby_ai::llm::endpoint_prepare::LaunchEndpoint;
 use gobby_core::checkout_admission::{self, Error as CheckoutError, Kind as CheckoutKind};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -46,6 +50,8 @@ use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW}
 
 use self::admission::{Attempt, Reservation};
 use self::request::{SpawnArgs, refusal, routed_refusal};
+
+const OWN_CREDENTIALS: &str = "An agent definition cannot use the daemon's own credentials";
 
 /// Runtime effects used after spawn admits an attempt.
 pub trait SpawnIo: Send + Sync {
@@ -90,13 +96,34 @@ pub trait SpawnIo: Send + Sync {
     fn recollect_capabilities<'a>(&'a self, _provider: &'a str) -> BoxFut<'a, bool> {
         Box::pin(async { false })
     }
+
+    /// Make the generation endpoint that `model` selects ready. `None` when it is a plain model.
+    /// An error is a fixed text for the caller.
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>>;
+
+    /// The global secret `name`. `None` when it is missing or unreadable.
+    fn secret<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+}
+
+/// The generation endpoint a launch runs on.
+#[derive(Clone, Debug)]
+pub struct SpawnEndpoint {
+    pub launch: LaunchEndpoint,
+    /// The stored route and what was observed there, for a server on this machine.
+    pub local_context: Option<(Value, Value)>,
 }
 
 pub struct LaunchPlan {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     cwd: String,
-    prompt_path: Option<PathBuf>,
+    pub(crate) prompt_path: Option<PathBuf>,
 }
 
 impl LaunchPlan {
@@ -174,6 +201,8 @@ pub struct SpawnHost {
     work: Mutex<JoinSet<()>>,
     recovery_lock: Arc<tokio::sync::Mutex<()>>,
     retirement_lock: tokio::sync::Mutex<()>,
+    /// Held for each relaunch, so settling never takes a live one for an abandoned one.
+    relaunch_lock: tokio::sync::Mutex<()>,
     completion: Option<Arc<dyn CompletionDelivery>>,
     occupancy: Option<Arc<SpawnOccupancy>>,
     launch_attention: Option<Arc<NativeAttentionHost>>,
@@ -218,6 +247,7 @@ impl SpawnHost {
             work: Mutex::new(JoinSet::new()),
             recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             retirement_lock: tokio::sync::Mutex::new(()),
+            relaunch_lock: tokio::sync::Mutex::new(()),
             completion: None,
             occupancy: None,
             launch_attention: None,
@@ -285,9 +315,7 @@ impl SpawnHost {
         if !self.io.node_connected(selection.machine) {
             return Some(routed_refusal("node_offline", "Launch node is offline"));
         }
-        if (!args.prompt.is_empty() || selection.execution_mode(args) == "interactive")
-            && !self.io.node_private_prompt_supported(selection.machine)
-        {
+        if !self.io.node_private_prompt_supported(selection.machine) {
             return Some(routed_refusal(
                 "remote_prompt_transport_unavailable",
                 "Launch node has not proved private prompt transport support",
@@ -341,6 +369,29 @@ impl SpawnHost {
             .ok_or(SpawnError::Failed)?;
         self.recover_before_retry(&selection, &args).await?;
         self.queue_recovery().await;
+        if dispatch::names_daemon_credentials(&selection.body) {
+            return Ok(refusal(OWN_CREDENTIALS));
+        }
+        if let Some(model) = &selection.model {
+            selection.endpoint = match self.io.local_endpoint(&selection.provider, model).await {
+                Ok(endpoint) => endpoint,
+                Err(error) => return Ok(refusal(error)),
+            };
+        }
+        // A selected endpoint brings its own key, and a node gets none from the definition.
+        let own_key = if selection.machine == self.machine
+            && selection
+                .endpoint
+                .as_ref()
+                .is_none_or(|endpoint| endpoint.launch.api_base.is_none())
+        {
+            match dispatch::own_key(&*self.io, &selection.body).await {
+                Ok(key) => key,
+                Err(error) => return Ok(refusal(error)),
+            }
+        } else {
+            None
+        };
         let reservation = match Reservation::new(&selection, &args) {
             Ok(reservation) => reservation,
             Err(error) => return Ok(error),
@@ -439,6 +490,8 @@ impl SpawnHost {
                     || current.depth != selection.depth
                     || current.checkout != selection.checkout
                     || current.placement != selection.placement
+                    || current.body["api_base"] != selection.body["api_base"]
+                    || current.body["api_token"] != selection.body["api_token"]
                     || current
                         .resume
                         .as_ref()
@@ -451,6 +504,9 @@ impl SpawnHost {
                     return Ok(Err(refusal(
                         "Spawn authority or checkout changed during admission",
                     )));
+                }
+                if dispatch::names_daemon_credentials(&current.body) {
+                    return Ok(Err(refusal(OWN_CREDENTIALS)));
                 }
                 selection.effort = current.effort;
                 selection.body = current.body;
@@ -531,6 +587,12 @@ impl SpawnHost {
         let mut payload = dispatch::payload(&attempt, &selection, &args, sandbox);
         payload.credential_authority_roots = credential_roots;
         if !remote {
+            dispatch::use_own_endpoint(&mut payload, &selection.body, own_key);
+        }
+        if let Some(endpoint) = &selection.endpoint {
+            dispatch::use_endpoint(&mut payload, &endpoint.launch);
+        }
+        if !remote {
             let mode = if selection.checkout.worktree.is_some() {
                 SpawnMode::Worktree
             } else if selection.checkout.clone.is_some() {
@@ -546,8 +608,7 @@ impl SpawnHost {
                 &selection.root,
             );
         }
-        payload.prompt_transport = (!payload.prompt.is_empty())
-            .then_some(crate::node_commands::PromptTransport::PrivateV1);
+        payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
         let run = id.run_id;
         let terminal = id.terminal_id;
         let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();

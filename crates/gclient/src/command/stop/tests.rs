@@ -110,7 +110,12 @@ async fn docker_stop_uses_the_managed_services_command() -> anyhow::Result<()> {
     let gdaemon = context.bin_dir.join("gdaemon");
     fs::write(
         &gdaemon,
-        b"#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = managed-services ] && [ \"$2\" = stop ] || exit 1\n[ -d \"$GOBBY_HOME/bin\" ] || exit 1\n: > \"$GOBBY_HOME/fixture-stopped\"\n",
+        br#"#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = managed-services ] && [ "$2" = stop ] || exit 1
+[ "$3" = --assets ] && [ "$4" = "$GOBBY_HOME/services" ] || exit 1
+[ -d "$GOBBY_HOME/bin" ] || exit 1
+: > "$GOBBY_HOME/fixture-stopped"
+"#,
     )?;
     fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o700))?;
     let stopped = home.path().join("fixture-stopped");

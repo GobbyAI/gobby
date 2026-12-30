@@ -173,13 +173,19 @@ impl Maintenance {
         Ok(processed)
     }
 
-    pub(super) async fn has_graph_memories(&self, project: Option<Uuid>) -> Result<bool> {
+    /// Whether a rebuild of `project` selects any memory. Only `globals` counts the global
+    /// memories of other projects.
+    pub(super) async fn has_graph_memories(
+        &self,
+        project: Option<Uuid>,
+        globals: bool,
+    ) -> Result<bool> {
         let db = self.store.pool().get().await?;
         let row = db
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM memories WHERE deleted_at IS NULL
-            AND ($1::uuid IS NULL OR project_id = $1 OR is_global IS TRUE))",
-                &[&project],
+            AND ($1::uuid IS NULL OR project_id = $1 OR ($2 AND is_global IS TRUE)))",
+                &[&project, &globals],
             )
             .await?;
         Ok(row.try_get(0)?)
@@ -680,6 +686,13 @@ impl GraphRun {
             errors,
         )
     }
+}
+
+/// The report of a rebuild that selects no memory, as `run_graph` writes it.
+pub(super) fn empty_run(reservation: &Reservation) -> Value {
+    let progress = Progress::new(0);
+    reservation.progress(&progress.snapshot());
+    progress.finish()
 }
 
 pub(super) fn serving_generation(store: &MemoryStore) -> Result<Option<Arc<ServingGeneration>>> {

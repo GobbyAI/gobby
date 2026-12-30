@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use gobby_chat::ws_heartbeat::ChatRuntime;
-use gobby_core::family::lifecycle::SpawnKind;
+use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::Ledger;
 use gobby_core::periodic::{AttemptContext, NativeOutcome, NativeStop};
@@ -1044,6 +1044,47 @@ fn serve_parts(home: &Path, pool: &Arc<Pool>, extensions: Extensions) -> Context
     }
 }
 
+#[tokio::test]
+async fn native_chat_start_publishes_one_runtime_for_websocket_and_hold_lookup() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let inputs = test_inputs(home.path());
+    let pool = Arc::clone(&inputs.pool);
+    let machine = inputs.hub;
+    fs::write(home.path().join("machine_id"), machine.to_string())?;
+    let mut extensions = Extensions::default();
+    extensions.insert(TranscriptHost::new(
+        Arc::clone(&pool),
+        home.path().to_owned(),
+    ));
+    extensions.insert(NativeToolsSlot::default());
+    extensions.insert(gateway_slot::GatewaySlot::default());
+    extensions.insert(BroadcastBroker::default());
+    let parts = serve_parts(home.path(), &pool, extensions);
+    let entries = [ActivationEntry {
+        family: &gobby_chat::CHAT,
+        backend: RouteBackend::Native,
+    }];
+    let parts = crate::serve::install_mcp_runtime(parts, &entries)
+        .await
+        .map_err(|failure| anyhow::anyhow!(failure.message))?;
+    let ctx = FamilyContext::new(parts);
+    let served = bind(&ctx).context("native hook door must be bound first")?;
+    shutdown(Some(served)).await;
+    ensure!(
+        ctx.extension::<Arc<dyn LifecyclePort>>().is_some(),
+        "the hook door must provide the lifecycle port"
+    );
+    let runtime = ctx
+        .extension::<ChatRuntime>()
+        .context("native chat startup must publish the WebSocket runtime")?;
+    let lookup = ctx
+        .extension::<Arc<dyn ConversationLookup>>()
+        .context("held interactions must use the published runtime")?;
+    let same_runtime: Arc<dyn ConversationLookup> = runtime;
+    ensure!(Arc::ptr_eq(&same_runtime, lookup.as_ref()));
+    Ok(())
+}
+
 /// What the held interactions are composed from: the context with serve's broker and status
 /// worker, and the parts with the recovery registry and the chat runtime's `lookup`.
 fn hold_parts(
@@ -1213,7 +1254,7 @@ async fn the_hook_door_shares_its_attention_store_with_the_routes() -> Result<()
     published.insert(RwLock::new(None::<Arc<Route>>));
     let ctx = FamilyContext::new(parts(published));
     let mut served = parts(Extensions::default());
-    install(&ctx, &mut served).await;
+    install(&ctx, &mut served, false).await?;
 
     let lanes = served
         .extensions

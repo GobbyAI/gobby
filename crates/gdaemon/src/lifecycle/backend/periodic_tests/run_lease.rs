@@ -9,12 +9,14 @@ use crate::lifecycle::worker_handshake::MAX_DOMAIN_OP_REQUEST_BYTES;
 use crate::lifecycle::worker_ops::{WorkerOpClient, WorkerOps};
 use crate::periodic::registry::AttemptContext;
 use crate::periodic::unhealthy_agents::RECONCILE_OP;
-use crate::periodic::unhealthy_agents::tests::sweep_host;
+use crate::periodic::unhealthy_agents::tests::{run_cleanup, sweep_host};
 use anyhow::{Context, Result, ensure};
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
 use gobby_core::periodic::NativeFuture;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
 use gobby_test_support::database::start_migrated_run_database;
@@ -34,6 +36,18 @@ const COMMS_FILES: &str = "comms-message-attachment-files";
 const DEFINITIONS: &str = "soft-deleted-definition-purge";
 const UNHEALTHY: &str = "unhealthy-agents";
 const IN_DOUBT_OP: &str = "terminal_spawns_in_doubt";
+
+/// A closed delivery. The sweep under a restored lease ends the seeded run and hands it off.
+struct Closed;
+
+impl CompletionDelivery for Closed {
+    fn deliver_completion(
+        &self,
+        _: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        Box::pin(async { Err(CompletionRefusal::AdmissionClosed) })
+    }
+}
 
 /// Each step under test, the rows seeded for it, and the count of those it has yet to handle.
 /// Comms is last because its files are counted beside every step.
@@ -260,6 +274,7 @@ fn with_bound_steps(test: impl FnOnce(&mut Fixture<'_>) -> Result<()>) -> Result
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         let mut extensions = Extensions::new();
         extensions.insert(sweep_host());
+        extensions.insert(run_cleanup(&pool, home.path(), Arc::new(Closed)));
         extensions.insert(WorkerOps::new(current_worker));
         let family = FamilyContext::new(ContextParts {
             publisher: FamilyContext::unconfigured().publisher(),

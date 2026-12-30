@@ -46,7 +46,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use checkout_calls::{CheckoutTries, lock_checkout, overlaps};
+pub(crate) use checkout_calls::{CheckoutRetry, CheckoutTries, lock_checkout, overlaps};
 pub use job_tree::JobTree;
 pub(crate) use registration::HOLD_REGISTRATION;
 pub use store::OwnedPath;

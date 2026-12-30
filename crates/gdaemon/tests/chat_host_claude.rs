@@ -1,5 +1,4 @@
-//! The daemon's port of the Claude chat host. Rows with a database run on an isolated hub;
-//! no row starts a process.
+//! The daemon's port of the Claude chat host. Rows with a database run on an isolated hub.
 
 #[path = "chat_host_claude/endpoint.rs"]
 mod endpoint;
@@ -26,6 +25,7 @@ use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::chat_hosts::claude::ClaudeChatPort;
+use gobby_daemon::nodes::agents::sandbox::chat::ChatSandbox;
 use gobby_daemon::sessions_ports::PoolContextOverridesRead;
 use gobby_daemon::sessions_windows::AiModelWindows;
 use gobby_test_support::database::RunDatabase;
@@ -68,6 +68,12 @@ fn port(root: &Path, pool: Arc<Pool>, machine_id: Uuid) -> ClaudeChatPort {
         status: Arc::new(|_| {}),
         machine_id,
         gobby_home: root.join("other-gobby-home"),
+        sandbox: Arc::new(ChatSandbox::new(
+            root.join("home"),
+            root.join("other-gobby-home"),
+            root.canonicalize().expect("fixture root exists"),
+            Vec::new(),
+        )),
         ambient: BTreeMap::from([("PATH".into(), path), ("HOME".into(), home)]),
         windows: Arc::new(AiModelWindows::new(pool.clone(), None)),
         overrides: Arc::new(PoolContextOverridesRead::new(pool)),
@@ -183,18 +189,21 @@ impl Hub {
     }
 }
 
+/// A stored web chat. Its conversation is its session.
 async fn chat(pool: &Pool, machine: Uuid) -> Result<TurnIdentity> {
-    let [project, session, conversation] = std::array::from_fn(|_| Uuid::new_v4());
+    let [project, session] = std::array::from_fn(|_| Uuid::new_v4());
     pool.get()
         .await?
         .batch_execute(&format!(
             "INSERT INTO projects (id, name) VALUES ('{project}', 'chat-{project}'); \
-             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) \
-             VALUES ('{session}', '{session}', '{machine}', 'claude', '{project}', 'active');"
+             INSERT INTO sessions \
+             (id, external_id, machine_id, source, project_id, status, session_type) \
+             VALUES ('{session}', '{session}', '{machine}', 'claude', '{project}', 'active', \
+             'web_chat');"
         ))
         .await?;
     Ok(TurnIdentity {
-        conversation_id: conversation.to_string(),
+        conversation_id: session.to_string(),
         project_id: project.to_string(),
         session_id: session.to_string(),
     })

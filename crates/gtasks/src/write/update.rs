@@ -13,16 +13,19 @@ use uuid::Uuid;
 use super::annotations::replace_declared_in;
 use super::claims::session_role;
 use super::claims::{ClaimedTransition, require_claim_authority_locked};
-use super::create::{validate_category, validate_domain, validate_task_type};
+use super::create::{
+    TaskRowLock, task_rows_by_depth, validate_category, validate_domain, validate_task_type,
+};
 use super::crud::WriteWithCloseError;
 use super::labels::{LabelActor, LabelRefusal, storage_rule, stored_labels, tool_rule};
-use super::{WriteError, column};
+use super::{WriteError, column, retry_task_graph};
 use crate::close::{VacatedClose, close_vacated_parent};
 use crate::closure::ClosureEvaluator;
 use crate::targets::{TargetCheck, checkout, missing};
 
 /// `MAX_TASK_HIERARCHY_DEPTH` (src/gobby/storage/tasks/_path_cache.py:14).
 const MAX_DEPTH: i32 = 100;
+const HIERARCHY_CHANGED: &str = "The task hierarchy changed during the update. Retry the update.";
 
 /// The system definition an unseated operator terminal runs (`is_operator_session`).
 pub(super) const OPERATOR_DEFINITION: &str = "default";
@@ -147,6 +150,20 @@ pub async fn update_checked(
     patch: &TaskPatch,
     check: &UpdateCheck,
 ) -> Result<Updated, WriteError> {
+    retry_task_graph(
+        pool,
+        || update_attempt(pool, task_id, patch, check),
+        |error| matches!(error, WriteError::Invalid(message) if message == HIERARCHY_CHANGED),
+    )
+    .await
+}
+
+async fn update_attempt(
+    pool: &Pool,
+    task_id: &str,
+    patch: &TaskPatch,
+    check: &UpdateCheck,
+) -> Result<Updated, WriteError> {
     // HTTP passes the body's parent through unresolved; MCP passes a stored id.
     let given = patch.parent_task_id.clone().flatten();
     pool.transaction(None, async |tx| {
@@ -158,25 +175,26 @@ pub async fn update_checked(
             Some(given) => typed_parent(tx, given).await?,
             None => None,
         };
-        let locked: Vec<&str> = std::iter::once(task_id)
-            .chain(new_parent.as_deref())
-            .collect();
-        let acquired = tx
-            .query(
-                "SELECT id FROM tasks WHERE id = ANY($1::text[]::uuid[])
-                   AND ($2::text IS NULL OR project_id = $2::text::uuid)
-                 ORDER BY id FOR UPDATE",
-                &[&locked, &check.confined_project],
-            )
-            .await?;
-        // The target row must be among the rows locked: a missing task, or a confined caller's
-        // task outside its project, is answered as missing and nothing is read or written.
-        let target = uuid(task_id)?;
-        let mut target_locked = false;
-        for row in &acquired {
-            target_locked |= column::<Uuid>(row, 0)? == target;
-        }
-        if !target_locked {
+        let project = check.confined_project.as_deref();
+        if patch.parent_task_id.is_some() {
+            let before = move_rows(tx, task_id, new_parent.as_deref(), project).await?;
+            let target = uuid(task_id)?;
+            if !before.iter().any(|row| row.id == target) {
+                return Err(WriteError::NotFound(task_id.to_owned()));
+            }
+            let ids: Vec<_> = before.iter().map(|row| row.id.to_string()).collect();
+            let locked = task_rows_by_depth(tx, &ids, None, TaskRowLock::Update).await?;
+            // A child inserted while a row lock was pending needs a fresh depth-ordered pass.
+            if locked.len() != ids.len()
+                || move_rows(tx, task_id, new_parent.as_deref(), project).await? != before
+                || task_rows_by_depth(tx, &ids, None, TaskRowLock::Read).await? != locked
+            {
+                return Err(WriteError::Invalid(HIERARCHY_CHANGED.to_owned()));
+            }
+        } else if task_rows_by_depth(tx, &[task_id.to_owned()], project, TaskRowLock::Update)
+            .await?
+            .is_empty()
+        {
             return Err(WriteError::NotFound(task_id.to_owned()));
         }
         let origin = tx
@@ -305,6 +323,44 @@ pub async fn update_checked(
         })
     })
     .await
+}
+
+#[derive(PartialEq)]
+struct MoveRow {
+    id: Uuid,
+    parent: Option<Uuid>,
+    path: Option<String>,
+}
+
+async fn move_rows(
+    tx: &Transaction<'_>,
+    task: &str,
+    parent: Option<&str>,
+    project: Option<&str>,
+) -> Result<Vec<MoveRow>, WriteError> {
+    tx.query(
+        "WITH RECURSIVE subtree(id) AS (
+             SELECT id FROM tasks WHERE id = $1::text::uuid
+               AND ($3::text IS NULL OR project_id = $3::text::uuid)
+             UNION
+             SELECT child.id FROM tasks child JOIN subtree ON child.parent_task_id = subtree.id
+         )
+         SELECT id, parent_task_id, path_cache FROM tasks
+         WHERE id IN (SELECT id FROM subtree)
+            OR (id = $2::text::uuid AND ($3::text IS NULL OR project_id = $3::text::uuid))
+         ORDER BY id",
+        &[&task, &parent, &project],
+    )
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(MoveRow {
+            id: column(row, 0)?,
+            parent: column(row, 1)?,
+            path: column(row, 2)?,
+        })
+    })
+    .collect()
 }
 
 fn uuid(text: &str) -> Result<Uuid, WriteError> {

@@ -18,6 +18,8 @@ use serde_json::json;
 use tokio_postgres::Config;
 use uuid::Uuid;
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use crate::files_archive::HomeClaim;
 use crate::hub_backup::integrity::{digest_reader, open_exclusive_binary, open_regular_binary};
 use crate::services::docker_guard::{Docker, DockerError, Invocation, value};
 
@@ -27,6 +29,9 @@ pub mod target;
 
 pub use hub::HubDatabase;
 use target::Target;
+
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
+mod claim_tests;
 
 /// The dump inside a backup directory.
 pub const DUMP_NAME: &str = "gobby.dump";
@@ -100,6 +105,23 @@ pub struct PostgresBackup {
     pub environment: ProviderEnvironment,
 }
 
+pub(crate) enum RestoreDigest {
+    Sidecar {
+        allow_unverified: bool,
+    },
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    Manifest {
+        sha256: String,
+        size_bytes: u64,
+    },
+}
+
+pub(crate) struct PreparedRestore {
+    archive: File,
+    dump_sha256: String,
+    sha256_verified: bool,
+}
+
 impl PostgresBackup {
     pub fn new(home: PathBuf, environment: ProviderEnvironment) -> Self {
         Self { home, environment }
@@ -107,17 +129,45 @@ impl PostgresBackup {
 
     /// The database of the bootstrap file, when it is an allowed target.
     pub async fn target(&self) -> Result<Target, String> {
+        self.target_at(&self.home).await
+    }
+
+    async fn target_at(&self, home: &Path) -> Result<Target, String> {
         // The error could quote the file, which holds the password.
-        let database_url =
-            postgres_database_url_from_bootstrap_file(&self.home.join("bootstrap.yaml"))
-                .map_err(
-                    |_| "Unable to resolve PostgreSQL bootstrap DSN: bootstrap.yaml cannot be read",
-                )?
-                .ok_or(
-                    "PostgreSQL bootstrap DSN is not configured. Run `gobby postgres install` \
+        let database_url = postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
+            .map_err(
+                |_| "Unable to resolve PostgreSQL bootstrap DSN: bootstrap.yaml cannot be read",
+            )?
+            .ok_or(
+                "PostgreSQL bootstrap DSN is not configured. Run `gobby postgres install` \
                      first.",
-                )?;
-        target::resolve(&self.home, &self.environment, database_url).await
+            )?;
+        target::resolve(home, &self.environment, database_url).await
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) fn environment(&self) -> &ProviderEnvironment {
+        &self.environment
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) async fn target_with_claim(&self, claim: &HomeClaim) -> Result<Target, String> {
+        self.target_at(self.checked_home(Some(claim))?).await
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) async fn explicit_target(
+        &self,
+        claim: &HomeClaim,
+        database_url: &str,
+    ) -> Result<Target, String> {
+        let home = self.checked_home(Some(claim))?;
+        target::resolve(home, &self.environment, database_url.to_owned()).await
     }
 
     /// Dumps the database into `output`, or into a new directory under the home.
@@ -127,14 +177,38 @@ impl PostgresBackup {
         output: Option<&Path>,
         cancel: &CancelSignal,
     ) -> Result<Backup, String> {
-        let target = self.target().await?;
+        self.backup_with_claim(
+            database,
+            output,
+            cancel,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn backup_with_claim(
+        &self,
+        database: &impl Database,
+        output: Option<&Path>,
+        cancel: &CancelSignal,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
+    ) -> Result<Backup, String> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let home = self.checked_home(claim)?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        let home = self.home.as_path();
+        let target = self.target_at(home).await?;
         let limit = self.dump_limit()?;
         let docker = self.docker()?;
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let _claim = claim.is_none().then(|| self.claim()).transpose()?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let _claim = self.claim()?;
         let given = output.map_or_else(
             || {
                 let name = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-                self.home.join("backups").join("postgres").join(name)
+                home.join("backups").join("postgres").join(name)
             },
             Path::to_path_buf,
         );
@@ -206,14 +280,68 @@ impl PostgresBackup {
         options: RestoreOptions,
         cancel: &CancelSignal,
     ) -> Result<Restored, String> {
-        let target = self.target().await?;
+        self.restore_with_claim(
+            database,
+            source,
+            options,
+            cancel,
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn restore_with_claim(
+        &self,
+        database: &impl Database,
+        source: &Path,
+        options: RestoreOptions,
+        cancel: &CancelSignal,
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))] claim: Option<&HomeClaim>,
+    ) -> Result<Restored, String> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let home = self.checked_home(claim)?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        let home = self.home.as_path();
+        let target = self.target_at(home).await?;
         let docker = self.docker()?;
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        let _claim = claim.is_none().then(|| self.claim()).transpose()?;
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
         let _claim = self.claim()?;
         let dump_path = if source.is_dir() {
             source.join(DUMP_NAME)
         } else {
             source.to_path_buf()
         };
+        let prepared = self
+            .prepare_restore(
+                home,
+                &target,
+                &docker,
+                &dump_path,
+                RestoreDigest::Sidecar {
+                    allow_unverified: options.allow_unverified,
+                },
+                cancel,
+            )
+            .await?;
+        if cancel.is_cancelled() {
+            return Err("PostgreSQL restore was interrupted before any change".into());
+        }
+        self.apply_restore(database, &target, &docker, prepared, options.clean, cancel)
+            .await
+    }
+
+    pub(crate) async fn prepare_restore(
+        &self,
+        home: &Path,
+        target: &Target,
+        docker: &Docker,
+        dump_path: &Path,
+        digest: RestoreDigest,
+        cancel: &CancelSignal,
+    ) -> Result<PreparedRestore, String> {
         if dump_path
             .file_name()
             .is_some_and(|name| name == PARTIAL_NAME)
@@ -223,21 +351,37 @@ impl PostgresBackup {
                 dump_path.display()
             ));
         }
-        let dump = files::open_plain(&dump_path)?
+        let dump = files::open_plain(dump_path)?
             .ok_or_else(|| format!("PostgreSQL dump not found: {}", dump_path.display()))?;
-        let expected = files::recorded_digest(dump_path.parent().unwrap_or(Path::new("")))?;
-        if expected.is_none() && !options.allow_unverified {
-            return Err(format!(
-                "PostgreSQL dump is missing trusted checksum sidecar metadata. Place \
-                 {METADATA_NAME} or {SUMS_NAME} beside the dump, or rerun with \
-                 --allow-unverified to restore without SHA256 verification."
-            ));
-        }
-        let home = self.home.clone();
+        let (expected, size): (Option<String>, Option<u64>) = match digest {
+            RestoreDigest::Sidecar { allow_unverified } => {
+                let expected = files::recorded_digest(dump_path.parent().unwrap_or(Path::new("")))?;
+                if expected.is_none() && !allow_unverified {
+                    return Err(format!(
+                        "PostgreSQL dump is missing trusted checksum sidecar metadata. Place \
+                         {METADATA_NAME} or {SUMS_NAME} beside the dump, or rerun with \
+                         --allow-unverified to restore without SHA256 verification."
+                    ));
+                }
+                (expected, None)
+            }
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            RestoreDigest::Manifest { sha256, size_bytes } => (Some(sha256), Some(size_bytes)),
+        };
+        let home = home.to_owned();
         let archive = tokio::task::spawn_blocking(move || files::snapshot(dump, &home))
             .await
             .map_err(|_| "PostgreSQL dump cannot be copied")?
             .map_err(|error| format!("PostgreSQL dump cannot be copied: {error}"))?;
+        if let Some(size) = size {
+            let actual = archive
+                .metadata()
+                .map_err(|_| "PostgreSQL dump cannot be read")?
+                .len();
+            if size != actual {
+                return Err("PostgreSQL dump size mismatch".into());
+            }
+        }
         let dump_sha256 = files::digest(&archive).await?;
         if let Some(expected) = &expected
             && *expected != dump_sha256
@@ -246,24 +390,35 @@ impl PostgresBackup {
                 "PostgreSQL dump checksum mismatch: expected {expected}, got {dump_sha256}"
             ));
         }
-        self.check_archive(&docker, &target, &archive, cancel)
-            .await?;
-        if cancel.is_cancelled() {
-            return Err("PostgreSQL restore was interrupted before any change".into());
-        }
+        self.check_archive(docker, target, &archive, cancel).await?;
+        Ok(PreparedRestore {
+            archive,
+            dump_sha256,
+            sha256_verified: expected.is_some(),
+        })
+    }
 
+    pub(crate) async fn apply_restore(
+        &self,
+        database: &impl Database,
+        target: &Target,
+        docker: &Docker,
+        prepared: PreparedRestore,
+        clean: bool,
+        cancel: &CancelSignal,
+    ) -> Result<Restored, String> {
         let incomplete = |text: String| {
             format!(
                 "{text}. The target database is incomplete: run the restore again with --clean."
             )
         };
-        if options.clean {
+        if clean {
             database
                 .reset(&target.database_url)
                 .await
                 .map_err(incomplete)?;
         }
-        let (user, name) = account(&target)?;
+        let (user, name) = account(target)?;
         let args = [
             "exec",
             "-i",
@@ -277,9 +432,9 @@ impl PostgresBackup {
             "-d",
             &name,
         ];
-        let input = files::rewound(&archive)
+        let input = files::rewound(&prepared.archive)
             .map_err(|_| incomplete("PostgreSQL dump cannot be read".into()))?;
-        self.exec(&docker, &args, TRANSFER_LIMIT, cancel, Some(input), None)
+        self.exec(docker, &args, TRANSFER_LIMIT, cancel, Some(input), None)
             .await
             .map_err(|failure| incomplete(failure.hidden("Docker pg_restore")))?;
         let released_epoch = database
@@ -299,11 +454,20 @@ impl PostgresBackup {
         }
         Ok(Restored {
             target: redact_database_url(&target.database_url),
-            dump_sha256,
-            sha256_verified: expected.is_some(),
+            dump_sha256: prepared.dump_sha256,
+            sha256_verified: prepared.sha256_verified,
             released_epoch,
             inspection,
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn checked_home<'a>(&'a self, claim: Option<&'a HomeClaim>) -> Result<&'a Path, String> {
+        match claim {
+            None => Ok(&self.home),
+            Some(claim) if claim.holds_home(&self.home) => Ok(claim.gobby_home()),
+            Some(_) => Err("Maintenance claim does not hold this Gobby home".into()),
+        }
     }
 
     /// Keeps every daemon and every other maintenance out until it is dropped.

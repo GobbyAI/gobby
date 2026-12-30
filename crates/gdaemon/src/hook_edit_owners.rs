@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::hook_fact_reads::HookFactReads;
-use crate::hook_handlers::shell_receipts::{CheckoutTries, lock_checkout, overlaps};
+use crate::hook_handlers::shell_receipts::{CheckoutRetry, CheckoutTries, lock_checkout, overlaps};
 use ledger::{CALLS, EDIT_KEYS};
 
 pub(crate) use claim::ClaimSpent;
@@ -251,7 +251,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 }
                 let Some(id) = id else { return Ok(None) };
                 if !roots.is_empty() {
-                    let overlaps = mark_other_calls(tx, scope, &peers, &roots, now).await?;
+                    let overlaps = mark_other_calls(tx, &peers, &roots, now).await?;
                     mutate_in(tx, scope.session, &[CALLS], false, |variables| {
                         ledger::register_calls(variables, id, &roots, &overlaps, now);
                         ((), true)
@@ -305,7 +305,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 let mut roots = release_roots(tx, scope, id).await?;
                 roots.retain(|root| locked.contains(root));
                 if !roots.is_empty() {
-                    mark_other_calls(tx, scope, &peers, &roots, now).await?;
+                    mark_other_calls(tx, &peers, &roots, now).await?;
                     mutate_in(tx, scope.session, &[CALLS], false, |variables| {
                         ((), ledger::remove_calls(variables, id, &roots))
                     })
@@ -337,7 +337,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     .await,
             )
         };
-        if tracing::enabled!(target: "gobby", tracing::Level::DEBUG) {
+        if tracing::enabled!(target: "gobby", tracing::Level::INFO) {
             let tool_name = event
                 .data
                 .get("_original_tool_name")
@@ -357,7 +357,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 .request_id
                 .as_deref()
                 .map(|id| CALL_CORRELATION.hash_one((scope.session, id)));
-            tracing::debug!(
+            tracing::info!(
                 target: "gobby",
                 hook_type = ?event.event_type,
                 tool_name,
@@ -669,17 +669,44 @@ async fn lock_calls(
     for root in roots {
         lock_checkout(tx, calls, root).await?;
     }
+    let peers = overlapping_peers(tx, calls, scope.session, roots, now).await?;
+    let sessions: Vec<_> = peers.iter().copied().chain([scope.session]).collect();
+    tx.acquire_lock(&SessionVariableTransfer::new(sessions.iter().copied()))
+        .await?;
+    // Marker admission and edit calls take the same session rows in ID order.
+    let locked: BTreeSet<Uuid> = tx
+        .query(
+            "SELECT id FROM sessions WHERE id = ANY($1) AND project_id = $2 AND machine_id = $3
+             ORDER BY id FOR NO KEY UPDATE",
+            &[&sessions, &scope.project, &scope.machine],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?;
+    ensure!(
+        locked.contains(&scope.session),
+        "edit session does not match admission"
+    );
+    if locked.len() != sessions.len()
+        || overlapping_peers(tx, calls, scope.session, roots, now).await? != peers
+    {
+        return Err(CheckoutRetry::PeersChanged.into());
+    }
+    Ok(peers)
+}
+
+async fn overlapping_peers(
+    tx: &Transaction<'_>,
+    calls: HookMutationScope,
+    actor: Uuid,
+    roots: &BTreeSet<String>,
+    now: f64,
+) -> anyhow::Result<BTreeSet<Uuid>> {
     let mut peers = BTreeSet::new();
     for root in roots {
-        peers.extend(
-            overlaps(tx, calls, scope.session, root, now)
-                .await?
-                .into_keys(),
-        );
+        peers.extend(overlaps(tx, calls, actor, root, now).await?.into_keys());
     }
-    let sessions = peers.iter().copied().chain([scope.session]);
-    tx.acquire_lock(&SessionVariableTransfer::new(sessions))
-        .await?;
     Ok(peers)
 }
 
@@ -695,25 +722,18 @@ async fn release_roots(
 
 async fn mark_other_calls(
     tx: &Transaction<'_>,
-    scope: HookEditScope,
     peers: &BTreeSet<Uuid>,
     roots: &BTreeSet<String>,
     now: f64,
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut overlaps = BTreeSet::new();
     for &session in peers {
-        let scoped = tx.query_opt(
-            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 FOR NO KEY UPDATE",
-            &[&session, &scope.project, &scope.machine],
-        ).await?.is_some();
-        if scoped {
-            overlaps.extend(
-                mutate_in(tx, session, &[CALLS], false, |variables| {
-                    ledger::mark_overlaps(variables, roots, now)
-                })
-                .await?,
-            );
-        }
+        overlaps.extend(
+            mutate_in(tx, session, &[CALLS], false, |variables| {
+                ledger::mark_overlaps(variables, roots, now)
+            })
+            .await?,
+        );
     }
     Ok(overlaps)
 }

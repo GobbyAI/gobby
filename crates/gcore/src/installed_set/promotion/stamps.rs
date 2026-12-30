@@ -2,16 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use super::release::native::probe_native_version;
-use super::swap::{PreparedSwap, SwapReport, SwapRequest, require_regular_stage, swap_prepared};
+use super::swap::{
+    PreparedSwap, ReleaseCheck, SwapReport, SwapRequest, require_regular_stage,
+    require_trusted_release_inputs, swap_prepared,
+};
+use super::trust::trusted_bin_dir;
 use crate::durable_file::durable_replace;
 use crate::installed_set::{IDENTITY_STAMP_NAME, Identity, SET_MEMBERS};
 use crate::json::{CANONICAL, Json, PYTHON, Style, dumps};
+use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
 const RUNTIME_STAMP_NAME: &str = ".ghook-runtime.json";
 
@@ -31,20 +36,58 @@ pub struct WorkspaceRequest<'a> {
     pub metadata: Option<&'a WorkspaceMetadata<'a>>,
 }
 
+/// Validate a cutover target before probing any installed releases or stopping the daemon.
+pub fn workspace_bin_dir(bin_dir: &Path) -> io::Result<PathBuf> {
+    let bin_dir = trusted_bin_dir(bin_dir)?;
+    for pin in MANAGED_BIN_VERSION_PINS {
+        require_trusted_release_inputs(&bin_dir, pin.name)?;
+    }
+    Ok(bin_dir)
+}
+
 /// Install staged workspace members and settle stamps while holding the generation lock.
 ///
-/// Callers supply stages from trusted artifacts and the schema identity from
-/// workspace preflight. The callbacks execute inside the generation guard.
+/// Callers supply stages from trusted artifacts, their release admission receipts,
+/// and the schema identity from workspace preflight. The callbacks execute inside
+/// the generation guard.
 pub fn promote_staged_workspace(
     request: WorkspaceRequest<'_>,
     settle: impl FnMut(&str) -> io::Result<()>,
     after_swap: impl FnOnce() -> io::Result<()>,
 ) -> SwapReport {
-    promote_with_probe(request, probe_native_version, settle, after_swap)
+    if let Some(member) = request
+        .swap
+        .members
+        .iter()
+        .find(|member| member.receipt.is_none())
+    {
+        return SwapReport::preparation_failed(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no workspace release receipt", member.staged.member),
+        ));
+    }
+    promote(
+        request,
+        ReleaseCheck::Workspace,
+        probe_native_version,
+        settle,
+        after_swap,
+    )
 }
 
+#[cfg(test)]
 fn promote_with_probe(
     request: WorkspaceRequest<'_>,
+    probe: impl FnMut(&Path) -> Option<String>,
+    settle: impl FnMut(&str) -> io::Result<()>,
+    after_swap: impl FnOnce() -> io::Result<()>,
+) -> SwapReport {
+    promote(request, ReleaseCheck::Skip, probe, settle, after_swap)
+}
+
+fn promote(
+    request: WorkspaceRequest<'_>,
+    release_check: ReleaseCheck,
     probe: impl FnMut(&Path) -> Option<String>,
     mut settle: impl FnMut(&str) -> io::Result<()>,
     after_swap: impl FnOnce() -> io::Result<()>,
@@ -79,6 +122,7 @@ fn promote_with_probe(
 
     swap_prepared(
         prepared,
+        release_check,
         |bin_dir, name, _| {
             if let Some((metadata, versions)) = &metadata {
                 let version = versions.get(name).ok_or_else(|| {

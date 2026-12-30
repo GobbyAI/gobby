@@ -1,5 +1,7 @@
 use super::*;
 
+#[path = "discovery_fill.rs"]
+mod discovery_fill;
 #[path = "discovery_models.rs"]
 mod discovery_models;
 #[path = "discovery_vectors.rs"]
@@ -10,7 +12,7 @@ const RECOMMEND: &str = "/api/mcp/tools/recommend";
 const EMBED: &str = "/api/mcp/tools/embed";
 
 #[test]
-fn discovery_routes_only_claim_the_two_read_posts_when_selected() {
+fn discovery_routes_only_claim_their_three_posts_when_selected() {
     let auth = Arc::new(
         AuthState::new("boot-secret".into(), None, Default::default()).expect("auth state"),
     );
@@ -36,7 +38,7 @@ fn discovery_routes_only_claim_the_two_read_posts_when_selected() {
         [
             (None, Some("mcp_discovery"), None),
             (None, Some("mcp_discovery"), None),
-            (None, None, None),
+            (None, Some("mcp_discovery"), None),
         ]
     );
 }

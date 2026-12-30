@@ -118,6 +118,9 @@ pub struct Sweep<'a> {
 pub struct SweepPass {
     /// Runs that this pass ended or completed.
     pub ended: Vec<Uuid>,
+    /// The runs of `ended` that the session-end completion or another owner settled. That
+    /// owner also hands them off and releases what they held.
+    pub completed: Vec<Uuid>,
     /// Runs left alone because the host did not say whether their terminal is there.
     pub unanswered: Vec<Uuid>,
     /// Runs whose check or stop failed, which the next pass tries again, each with the kind of
@@ -140,6 +143,7 @@ pub struct UnhealthySweep {
 /// What the sweep did with one run.
 enum Checked {
     Ended,
+    Completed,
     Left,
     Unanswered,
 }
@@ -169,6 +173,10 @@ impl UnhealthySweep {
         for run in &runs {
             match self.check(sweep, run).await {
                 Ok(Checked::Ended) => pass.ended.push(run.id),
+                Ok(Checked::Completed) => {
+                    pass.ended.push(run.id);
+                    pass.completed.push(run.id);
+                }
                 Ok(Checked::Left) => {}
                 Ok(Checked::Unanswered) => pass.unanswered.push(run.id),
                 Err(failure) => pass.failed.push((run.id, failure_kind(&failure))),
@@ -280,7 +288,7 @@ impl UnhealthySweep {
                     self.unsettled.insert(run.id);
                     Checked::Left
                 } else {
-                    Checked::Ended
+                    Checked::Completed
                 }))
             }
         }

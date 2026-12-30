@@ -14,9 +14,9 @@ pub trait ConversationLookup: Send + Sync {
     /// (Python's `client_info["conversation_id"]`). `None` is unset.
     fn conversation(&self, connection: WsConnectionId) -> Option<String>;
 
-    /// Whether the client's caller may answer for `session`. An unknown client or session may
-    /// not.
-    fn permits(&self, connection: WsConnectionId, session: Uuid) -> bool;
+    /// Whether the runtime knows the client's caller. The broker can send to a client shortly
+    /// before that.
+    fn knows(&self, connection: WsConnectionId) -> bool;
 }
 
 /// The web chat runtime's per-connection binding, whatever its project (B1: an empty
@@ -26,8 +26,8 @@ impl ConversationLookup for gobby_chat::ws_heartbeat::ChatRuntime {
         self.connection_conversation_id(connection)
     }
 
-    fn permits(&self, connection: WsConnectionId, session: Uuid) -> bool {
-        self.connection_permits(connection, &session.to_string())
+    fn knows(&self, connection: WsConnectionId) -> bool {
+        self.connection_known(connection)
     }
 }
 
@@ -40,10 +40,10 @@ pub trait ConnectionFrames: Send + Sync {
     ) -> Result<(), PublishRefused>;
 }
 
-/// Delivers a held tool's frame to every client that may answer for the session and whose
-/// conversation is unset or equal to the session id. Python sends it whether or not the client
-/// may answer. Without a conversation lookup nothing is published; there is never a wider
-/// fallback.
+/// Delivers a held tool's frame to every client whose conversation is unset or equal to the
+/// session id, whether or not the client may answer, as Python does. A client the runtime does
+/// not know yet gets nothing, because a confined one would look unbound. Without a conversation
+/// lookup nothing is published; there is never a wider fallback.
 pub struct PendingToolFrames {
     connections: Arc<dyn ConnectionFrames>,
     lookup: Option<Arc<dyn ConversationLookup>>,
@@ -68,10 +68,10 @@ impl PendingToolFrames {
         };
         let session = session_id.to_string();
         let selects = |connection: WsConnectionId| {
-            lookup
-                .conversation(connection)
-                .is_none_or(|conversation| conversation == session)
-                && lookup.permits(connection, session_id)
+            lookup.knows(connection)
+                && lookup
+                    .conversation(connection)
+                    .is_none_or(|conversation| conversation == session)
         };
         // Best effort, as Python's per-client send: a refusal is dropped and never retried.
         let _ = self.connections.publish_where(frame.to_string(), &selects);

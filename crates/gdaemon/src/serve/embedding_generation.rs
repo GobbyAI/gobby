@@ -2,19 +2,8 @@
 
 pub(super) mod production;
 pub(super) mod switch;
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the embed route and the tool search will call this fill"
-    )
-)]
 pub(super) mod tool_fill;
 mod tool_rebuild;
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "the Wave 5 tool route will call this writer")
-)]
 pub(super) mod tool_writer;
 
 use std::{

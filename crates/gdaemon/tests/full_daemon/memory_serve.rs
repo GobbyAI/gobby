@@ -67,7 +67,7 @@ fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
 }
 
 #[test]
-fn memory_maintenance_missing_project_refuses_native_invalidate() {
+fn memory_maintenance_missing_project_matches_python() {
     let missing = uuid::Uuid::new_v4();
     let paths = [
         "/api/memories/embeddings/reindex",
@@ -121,12 +121,7 @@ fn memory_maintenance_missing_project_refuses_native_invalidate() {
             "{path}: Worker {worker_status} {worker_body} Python={} | Native selection {native_status} {native_body} Python={}",
             worker_relayed[index], native_relayed[index],
         ));
-        let native_expected = if *path == "/api/memories/invalidate" {
-            native_status == 500
-                && native[index].1["detail"] == format!("Project {missing} is absent or deleted")
-        } else {
-            worker_status == native_status && worker_body == native_body
-        };
+        let native_expected = worker_status == native_status && worker_body == native_body;
         if !worker_expected || !native_expected || !worker_relayed[index] || native_relayed[index] {
             differences.push(*path);
         }
@@ -136,6 +131,14 @@ fn memory_maintenance_missing_project_refuses_native_invalidate() {
         "differing routes: {differences:?}\n{}",
         observations.join("\n"),
     );
+    // No vector store address is configured. Python's store object refuses and reports it;
+    // native has no store and names none. With a store, gobby-memory's
+    // `absent_project_clears_nothing_and_a_deleted_one_is_refused` compares Python's recording.
+    let vectors = |body: &Value| ["vectors_cleared", "vectors_error"].map(|k| body.get(k).cloned());
+    let [cleared, error] = vectors(&worker[2].1);
+    assert_eq!(cleared, Some(json!(false)));
+    assert!(error.is_some_and(|error| error.is_string()));
+    assert_eq!(vectors(&native[2].1), [None, None]);
 }
 
 #[test]
@@ -188,9 +191,7 @@ fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Valu
         }),
         "/api/memories/invalidate" => json!({
             "crossrefs_cleared": body["crossrefs_cleared"].as_u64(),
-            "vectors_cleared": body["vectors_cleared"].as_bool(),
             "rebuild_started": body["rebuild_status"] == "started",
-            "has_vector_error": !body["vectors_error"].is_null(),
         }),
         _ => unreachable!("unexpected missing-project fixture route"),
     }
