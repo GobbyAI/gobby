@@ -12002,3 +12002,11 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - The Rust hook door runs native terminal repair on verified local Claude prompts when the session has no pending or live terminal binding on this machine. It uses the existing process and pane proofs to restore the binding shared by wake delivery and handoff target lookup.
 - A held Claude compact start carries its original verified caller for compact identity matching. Replay rechecks that process and preserves the saved pane link and durable holder while processing the canonical compact start and its receipt.
+
+### #27530 Transcript watchdog provider recovery (B2)
+
+- The dormant Rust recovery passes fixed `provider_error` or `provider_quota_exhausted` reasons to the existing termination owner. The native error uses the fixed reason where Python records `<Provider> provider error: <reason>`. Before activation, persist the classified `terminal_reason` on failed runs so Python and run listings can read it. The current Fail arm in `crates/gagents/src/capture.rs:611` drops that field.
+- Prove that the run, turn, composer and focus remain eligible through fenced capture and every terminal dispatch, including after the reasoning settle delay. Verify parked-run quota handling against Python and refuse future-dated quota evidence.
+- Bind standalone composer-wait attention to the observed error fingerprint. Show that an operator draft receives no input, that the waiting item appears, and that a delivered retry or superseding transcript clears the matching item.
+- Prove that a provider transcript is available only once its native run is Running. If startup failures can reach the watchdog while a run is Pending, port that case through the shared finish fence before activation.
+- Let spawned capacity exhaustion finish a run whose retry budget is already spent while a draft or unknown composer is held. Require a clean composer for reprompting and preserve all operator input.

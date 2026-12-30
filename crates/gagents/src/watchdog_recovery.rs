@@ -40,7 +40,7 @@ impl Failure {
         match self {
             Self::ProviderCapacity => "provider capacity after max reprompt attempts",
             Self::ProviderQuota => "provider_quota_exhausted",
-            Self::TerminalProvider => "terminal provider failure",
+            Self::TerminalProvider => "provider_error",
             Self::GobbyMcpStartup => {
                 "Gobby MCP proxy startup failed and no successful call was observed"
             }
