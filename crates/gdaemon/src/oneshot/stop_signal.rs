@@ -18,7 +18,7 @@ use axum::http::{HeaderValue, Request as HttpRequest, Uri};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use gobby_core::activation;
-use gobby_core::bootstrap::{parse_hub_database_bootstrap, read_daemon_endpoint_at};
+use gobby_core::bootstrap::read_daemon_endpoint_at;
 use gobby_core::daemon_url::{daemon_url, local_daemon_url};
 use gobby_core::pid_file::{CheckedDaemonIdentity, ProcessPresence, read_checked_daemon};
 use http_body_util::Full;
@@ -99,9 +99,8 @@ fn perform(options: &Options) -> Outcome {
     let Ok(home) = gobby_core::gobby_home() else {
         return refused("home_unavailable");
     };
-    let Some(credential) = operator_key(&home.join("bootstrap.yaml")) else {
-        return refused("credential_unavailable");
-    };
+    // Only a request needs the key, and `message` refuses without one.
+    let credential = gobby_core::local_token::read_api_key_at(&home).unwrap_or_default();
     let Some(address) = daemon_address(&home) else {
         return refused(NOT_LOOPBACK);
     };
@@ -135,23 +134,6 @@ fn perform(options: &Options) -> Outcome {
             exit_limit: TERM_LIMIT,
         },
     ))
-}
-
-/// The operator key, empty when there is none: only a request needs it, and [`message`] refuses
-/// without one. `None` means that the file cannot be read or parsed; a dangling link counts.
-fn operator_key(bootstrap: &Path) -> Option<String> {
-    let Ok(contents) = std::fs::read_to_string(bootstrap) else {
-        return bootstrap
-            .symlink_metadata()
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
-            .then(String::new);
-    };
-    let bootstrap = parse_hub_database_bootstrap(&contents).ok()?;
-    Some(
-        bootstrap
-            .and_then(|found| found.api_key)
-            .unwrap_or_default(),
-    )
 }
 
 /// The daemon's local address, chosen as `gobby stop` chooses it: a configured address gives
@@ -212,7 +194,7 @@ impl TargetProcess for SystemTarget {
 /// The daemon to stop, and what its shutdown route is asked.
 pub(crate) struct Request<'a> {
     pub address: SocketAddr,
-    /// Empty when no key exists; then no request is sent.
+    /// Empty when no key can be read; then no request is sent.
     pub credential: &'a str,
     pub pid_file: &'a Path,
     pub machine: &'a str,

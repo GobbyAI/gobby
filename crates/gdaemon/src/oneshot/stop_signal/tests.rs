@@ -217,6 +217,7 @@ enum Successor {
 
 #[derive(Clone, Copy)]
 struct Scenario {
+    credential: &'static str,
     force: bool,
     answer: Answer,
     closes: bool,
@@ -229,6 +230,7 @@ struct Scenario {
 }
 
 const REFUSING_DAEMON: Scenario = Scenario {
+    credential: KEY,
     restart: false,
     marker_written: true,
     force: false,
@@ -359,7 +361,7 @@ async fn attempt(scenario: Scenario) -> anyhow::Result<Seen> {
     let pid_file = singleton.pid_file();
     let request = Request {
         address,
-        credential: KEY,
+        credential: scenario.credential,
         pid_file: &pid_file,
         machine: MACHINE,
         identity: &identity,
@@ -494,6 +496,22 @@ async fn an_unproven_listener_gets_no_credential_and_no_signal() -> anyhow::Resu
             assert_eq!(seen.events, [""; 0], "case {index}, force={force}");
             assert_eq!(seen.connections, 1, "case {index}, force={force}");
         }
+    }
+    // Without an operator key, a proven listener gets nothing either.
+    for force in [false, true] {
+        let seen = attempt(Scenario {
+            force,
+            credential: "",
+            ..REFUSING_DAEMON
+        })
+        .await?;
+        assert_eq!(
+            seen.outcome,
+            refused("credential_unavailable"),
+            "force={force}"
+        );
+        assert_eq!(seen.request, "", "force={force}");
+        assert_eq!(seen.events, [""; 0], "force={force}");
     }
     Ok(())
 }
