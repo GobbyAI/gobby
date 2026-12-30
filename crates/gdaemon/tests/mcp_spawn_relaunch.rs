@@ -23,7 +23,7 @@ use gobby_terminals::write::{
 };
 use tokio::task::JoinHandle;
 
-use super::endpoints::{SELECTOR, answering, arguments, served, uses};
+use super::endpoints::{OWN_BASE, OWN_KEY, SELECTOR, answering, arguments, define, served, uses};
 use super::*;
 
 const RECORDED: &str =
@@ -642,6 +642,67 @@ fn a_definition_disabled_while_the_endpoint_loads_refuses_the_relaunch() -> Resu
         );
         assert_restored(pool, original).await?;
         assert!(effects(&io).is_empty());
+        Ok(())
+    })
+}
+
+/// A daemon that parks one run whose definition names its own address and key.
+fn own_address_fixture(test: impl AsyncFnOnce(&Arc<Pool>, &Parked) -> Result<()>) -> Result<()> {
+    fixture_with_binding(FakeIo::default(), async |pool, registry, _, _, _| {
+        define(pool, json!({"api_base": OWN_BASE, "api_token": OWN_KEY})).await?;
+        let original = park(pool, registry, arguments("plain-model")).await?;
+        test(pool, &original).await
+    })
+}
+
+#[test]
+fn a_relaunch_uses_the_address_and_key_its_definition_names_now() -> Result<()> {
+    const MOVED: &str = "https://moved.example.test/v1";
+    const KEY: &str = "synthetic-replaced-key";
+    own_address_fixture(async |pool, original| {
+        let own = json!({"api_base": MOVED, "api_token": "$secret:fixture_key"});
+        define(pool, own).await?;
+        let (host, io) = next_host(
+            pool,
+            FakeIo {
+                secret: Some(("fixture_key", KEY)),
+                ..FakeIo::default()
+            },
+        )?;
+        started(host.relaunch(original.run).await);
+        let payload = io.payloads.lock().unwrap().last().cloned();
+        uses(&payload.expect("a launch payload"), Some(MOVED), Some(KEY));
+        assert!(!stored(pool).await?.to_string().contains(KEY));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_relaunch_refuses_a_definition_whose_key_it_may_not_or_cannot_read() -> Result<()> {
+    own_address_fixture(async |pool, original| {
+        for (token, error) in [
+            (
+                "${DATABASE_URL}",
+                "An agent definition cannot use the daemon's own credentials",
+            ),
+            (
+                "$secret:absent",
+                "The secret that the agent definition's api_token names is unavailable",
+            ),
+        ] {
+            define(pool, json!({"api_token": token})).await?;
+            let (host, io) = next_host(pool, FakeIo::default())?;
+            let before = stored(pool).await?;
+            assert_eq!(
+                host.relaunch(original.run).await?,
+                Relaunch::Refused {
+                    run: None,
+                    error: error.into()
+                }
+            );
+            assert_eq!(stored(pool).await?, before);
+            assert!(effects(&io).is_empty());
+        }
         Ok(())
     })
 }
