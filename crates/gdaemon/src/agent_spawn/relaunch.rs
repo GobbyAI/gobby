@@ -306,6 +306,18 @@ impl SpawnHost {
                 Err(error) => return Ok(refused(None, error)),
             };
         }
+        // A selected endpoint brings its own key.
+        let own_key = if endpoint
+            .as_ref()
+            .is_none_or(|endpoint| endpoint.launch.api_base.is_none())
+        {
+            match dispatch::own_key(&*self.io, &plan.definition).await {
+                Ok(key) => key,
+                Err(error) => return Ok(refused(None, error)),
+            }
+        } else {
+            None
+        };
         if !revoked && !self.io.compensate(original, false).await {
             return Ok(refused(None, "resume_credential_not_revoked"));
         }
@@ -330,6 +342,7 @@ impl SpawnHost {
             child_session: parked.child,
         };
         let mut payload = plan.payload(&parked, &identity, terminal);
+        dispatch::use_own_endpoint(&mut payload, &plan.definition, own_key);
         if let Some(endpoint) = &endpoint {
             dispatch::use_endpoint(&mut payload, &endpoint.launch);
         }

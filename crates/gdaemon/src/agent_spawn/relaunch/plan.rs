@@ -22,7 +22,7 @@ use crate::node_commands::{
 use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 
 use super::super::safety::canonical_roots;
-use super::super::{SpawnError, SpawnHost, preflight};
+use super::super::{OWN_CREDENTIALS, SpawnError, SpawnHost, dispatch, preflight};
 
 const PROVIDERS: [&str; 5] = ["agy", "claude", "grok", "codex", "droid"];
 const CONTINUATION: &str = concat!(
@@ -103,15 +103,20 @@ impl Parked {
             .map(str::to_owned)
     }
 
-    /// Whether the definition of the run still allows a launch in `project`.
-    async fn defined(&self, tx: &Transaction<'_>, project: Uuid) -> anyhow::Result<bool> {
+    /// The definition of the run while it still allows a launch in `project`, null when the run
+    /// names none.
+    async fn definition(
+        &self,
+        tx: &Transaction<'_>,
+        project: Uuid,
+    ) -> anyhow::Result<Option<Value>> {
         let Some(agent) = self.agent.as_deref() else {
-            return Ok(true);
+            return Ok(Some(Value::Null));
         };
         let definition = preflight::definition(tx, agent, Some(project))
             .await
             .map_err(|_| anyhow::anyhow!("agent definition could not be read"))?;
-        Ok(definition.is_some_and(|(enabled, _)| enabled))
+        Ok(definition.and_then(|(enabled, body)| enabled.then_some(body)))
     }
 
     fn undefined(&self) -> String {
@@ -125,15 +130,15 @@ impl Parked {
     /// can change between this check and that commit.
     pub(super) async fn recheck(&self, tx: &Transaction<'_>, project: Uuid) -> Result<(), String> {
         if let Some(agent) = self.agent.as_deref() {
-            // Read for its locks. `defined` answers behind them, as it did for the plan.
+            // Read for its locks. `definition` answers behind them, as it did for the plan.
             match read_enabled_agent_definition_fenced(tx, agent, Some(project)).await {
                 Ok(_) | Err(FencedReadError::Invalid) => {}
                 Err(error) => return Err(format!("resume_preflight_failed:{error}")),
             }
         }
-        match self.defined(tx, project).await {
-            Ok(true) => self.check_grant().await,
-            Ok(false) => Err(self.undefined()),
+        match self.definition(tx, project).await {
+            Ok(Some(_)) => self.check_grant().await,
+            Ok(None) => Err(self.undefined()),
             Err(error) => Err(format!("resume_preflight_failed:{error}")),
         }
     }
@@ -158,6 +163,8 @@ pub(super) struct Plan {
     pub(super) thread: String,
     pub(super) prompt: String,
     sandbox: Sandbox,
+    /// The agent definition as it is now, null without one.
+    pub(super) definition: Value,
 }
 
 impl Plan {
@@ -278,7 +285,7 @@ impl SpawnHost {
         if !Path::new(cwd).is_absolute() {
             return refuse("resume_cwd_not_absolute");
         }
-        let (project_name, defined) = self
+        let (project_name, definition) = self
             .pool
             .read_snapshot(async |tx| {
                 let name: Option<String> = tx
@@ -286,11 +293,11 @@ impl SpawnHost {
                     .await?
                     .map(|row| row.try_get(0))
                     .transpose()?;
-                Ok::<_, anyhow::Error>((name, parked.defined(tx, project).await?))
+                Ok::<_, anyhow::Error>((name, parked.definition(tx, project).await?))
             })
             .await
             .map_err(|_| SpawnError::Failed)?;
-        if !defined {
+        let Some(definition) = definition else {
             let error = parked.undefined();
             let fenced = transitions::refuse(&self.pool, parked.run, parked.child, &error)
                 .await
@@ -299,6 +306,9 @@ impl SpawnHost {
                 self.deliver_failed_completion(parked.run).await;
             }
             return Ok(Err(error));
+        };
+        if dispatch::names_daemon_credentials(&definition) {
+            return refuse(OWN_CREDENTIALS);
         }
         let Some(project_name) = project_name else {
             return refuse("resume_metadata_incomplete");
@@ -328,6 +338,7 @@ impl SpawnHost {
                 .clone()
                 .unwrap_or_else(|| CONTINUATION.to_owned()),
             sandbox,
+            definition,
         }))
     }
 
