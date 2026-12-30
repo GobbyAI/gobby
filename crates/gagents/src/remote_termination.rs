@@ -1,5 +1,8 @@
 //! Attempt-bound admission for remote termination through the shared run lifecycle.
 
+#[cfg(test)]
+pub mod loop_checkpoint;
+
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
