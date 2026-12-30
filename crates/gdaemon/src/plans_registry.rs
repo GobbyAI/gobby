@@ -14,7 +14,10 @@ const DESCRIPTION: &str = "Plan management - DB-backed plan registry and coverag
 const PROJECT_FORMS: &str = "project name, UUID, or absolute path of a registered project's checkout (main checkout or linked worktree)";
 const PROJECT: &str = "Accepts a project name, UUID, or absolute path of a registered project's checkout (main checkout or linked worktree).";
 
-pub(crate) struct PlansTools(pub Arc<Pool>);
+pub(crate) struct PlansTools(
+    pub Arc<Pool>,
+    pub tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
+);
 
 #[derive(Clone, Copy)]
 enum Verb {
@@ -149,13 +152,20 @@ impl ToolFamily for PlansTools {
         .into_iter()
         .map(|verb| {
             let pool = Arc::clone(&self.0);
+            let config = self.1.clone();
             let (name, description, schema) = verb.definition();
             ToolDefinition::from_input_schema(name, description, schema, move |context, args| {
-                service::dispatch(Arc::clone(&pool), verb, context, args)
+                let limit = gobby_core::config::plan_file_limit::effective(
+                    config
+                        .borrow()
+                        .active_values
+                        .get(gobby_core::config::plan_file_limit::KEY),
+                );
+                service::dispatch(Arc::clone(&pool), verb, context, args, limit)
             })
             .read_only(!verb.is_write())
         })
-        .chain(review_rounds::definitions(&self.0))
+        .chain(review_rounds::definitions(&self.0, &self.1))
         .collect();
         ToolServer::new(SERVER, DESCRIPTION, definitions)
     }

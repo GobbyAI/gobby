@@ -493,6 +493,7 @@ pub fn plan_file_candidate_fragments(
 pub fn expansion_candidate_fragments(
     pool: Arc<Pool>,
     evaluator: Arc<dyn ClosureEvaluator>,
+    config: tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
 ) -> Vec<Fragment> {
     let reads = |slot, build| Fragment {
         slot,
@@ -512,7 +513,13 @@ pub fn expansion_candidate_fragments(
             }),
         },
         reads(Slot::OpsExpansion, ops_expansion::tools),
-        reads(Slot::OpsExpansion, ops_expansion_qa::tools),
+        Fragment {
+            slot: Slot::OpsExpansion,
+            family: Box::new(ops_expansion_qa::QaFamily {
+                pool: Arc::clone(&pool),
+                config,
+            }),
+        },
         reads(Slot::OpsAffectedFiles, ops_expansion_output::wire_tool),
     ]
 }

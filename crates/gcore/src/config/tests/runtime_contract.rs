@@ -7,21 +7,39 @@ fn rejects_unregistered_machine_key() {
 }
 
 #[test]
-fn plan_file_limit_is_dormant_until_python_config_readers_are_withdrawn() {
-    use crate::config::{is_registered_runtime_key, plan_file_limit, public_config_schema};
+fn plan_file_limit_is_a_registered_key() {
+    use crate::config::{
+        Activation, activation_of, exact_key_default, is_registered_runtime_key, plan_file_limit,
+        public_config_schema,
+    };
 
-    assert!(!is_registered_runtime_key(plan_file_limit::KEY));
-    assert!(
-        public_config_schema()["properties"]
-            .get(plan_file_limit::KEY)
-            .is_none()
-    );
-    assert_eq!(plan_file_limit::effective(None), plan_file_limit::DEFAULT);
-    assert_eq!(plan_file_limit::effective(Some(&serde_json::json!(1))), 1);
+    let key = plan_file_limit::KEY;
+    assert!(is_registered_runtime_key(key));
+    assert_eq!(activation_of(key), Some(Activation::Live));
+    assert_eq!(exact_key_default(key), Some(&serde_json::json!(8_388_608)));
+    assert_eq!(public_config_schema()["properties"][key]["type"], "integer");
+}
+
+#[test]
+fn plan_file_limit_effective_reads_default_and_saturates() {
+    use crate::config::{exact_key_default, plan_file_limit};
+
+    let default = exact_key_default(plan_file_limit::KEY)
+        .and_then(serde_json::Value::as_u64)
+        .expect("registered plan limit has an integer default");
+    assert_eq!(plan_file_limit::effective(None), default);
     assert_eq!(
-        plan_file_limit::effective(Some(&serde_json::json!(plan_file_limit::MAXIMUM + 1))),
-        plan_file_limit::DEFAULT
+        plan_file_limit::effective(Some(&serde_json::json!(1.5))),
+        default
     );
+    for bytes in [1, 64 * 1024 * 1024 + 1, u64::MAX] {
+        assert_eq!(
+            plan_file_limit::effective(Some(&serde_json::json!(bytes))),
+            bytes
+        );
+    }
+    let overflow = serde_json::from_str("18446744073709551616").expect("valid JSON number");
+    assert_eq!(plan_file_limit::effective(Some(&overflow)), u64::MAX);
 }
 
 #[test]
