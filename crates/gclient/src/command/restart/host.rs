@@ -21,7 +21,7 @@ use super::{
 const PROOF_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Proves that the installed daemon could start, while the running one is untouched.
-pub(super) async fn prove_start(
+pub(in crate::command) async fn prove_start(
     context: &OperatorContext,
     verbose: bool,
     output: &mut OperatorOutput,

@@ -21,6 +21,8 @@ use super::stop::{checked_identity, step};
 
 #[cfg(unix)]
 mod host;
+#[cfg(unix)]
+pub(super) use host::prove_start;
 mod seat;
 #[cfg(test)]
 mod tests;
