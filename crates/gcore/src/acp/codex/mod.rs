@@ -165,6 +165,85 @@ impl CodexClient {
         }
     }
 
+    /// Attach to an already verified local worker and leave server requests unanswered.
+    #[cfg(unix)]
+    pub async fn connect_passive(
+        mut options: CodexLaunchOptions,
+        expected_peer_pid: u32,
+        expected_peer_birth: f64,
+    ) -> Result<Self, ClientError> {
+        if let Some(prepared) = options.prepared_launch.take() {
+            let _cleanup = SandboxCleanup(Some(prepared.cleanup));
+            return Err(ClientError::Refused(
+                "A prepared Codex launch cannot attach to an existing daemon".into(),
+            ));
+        }
+        let socket = options
+            .daemon_socket
+            .take()
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| {
+                ClientError::Refused(
+                    "Passive Codex attachment needs an absolute Unix socket path".into(),
+                )
+            })?;
+        attach::connect_passive(&socket, options, expected_peer_pid, expected_peer_birth).await
+    }
+
+    /// Read the newest in-progress turn, if known. An absent turn does not prove idle.
+    pub async fn passive_active_turn_id(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<String>, ClientError> {
+        const NOT_MATERIALIZED: &str =
+            " is not materialized yet; thread/turns/list is unavailable before first user message";
+        let response = match self
+            .shared
+            .request(
+                "thread/turns/list",
+                json!({"threadId": thread_id, "limit": 1, "itemsView": "summary"}),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(ClientError::Protocol {
+                code: -32600,
+                message,
+            }) if message
+                .strip_prefix("thread ")
+                .and_then(|text| text.strip_suffix(NOT_MATERIALIZED))
+                == Some(thread_id) =>
+            {
+                return Ok(None);
+            }
+            Err(ClientError::Protocol { code, message }) => {
+                let reason = passive_turn_refusal(&message, NOT_MATERIALIZED);
+                tracing::debug!(code, reason, "Codex refused passive turn history read");
+                return Err(ClientError::Protocol {
+                    code,
+                    message: reason.into(),
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        match response["data"].as_array().map(Vec::as_slice) {
+            Some([]) => Ok(None),
+            Some([turn]) if turn["status"] != "inProgress" && turn["status"].is_string() => {
+                Ok(None)
+            }
+            Some([turn]) if turn["status"] == "inProgress" => turn["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(|id| Some(id.to_owned()))
+                .ok_or_else(|| {
+                    ClientError::Refused("Codex turn history omitted the active turn ID".into())
+                }),
+            _ => Err(ClientError::Refused(
+                "Codex returned malformed passive turn history".into(),
+            )),
+        }
+    }
+
     async fn spawn(
         options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
@@ -792,6 +871,22 @@ impl ThreadAuthority {
             return Err(authority_refusal("sandbox.type"));
         }
         CodexSandboxAuthority::parse(sandbox).map_err(authority_refusal)
+    }
+}
+
+fn passive_turn_refusal(message: &str, not_materialized: &str) -> &'static str {
+    // RPC error text can include arbitrary provider data. Keep only known reasons
+    // and discard the dynamic field, even when it resembles a thread ID.
+    if message.starts_with("thread ") && message.ends_with(not_materialized) {
+        "thread [masked] is not materialized yet; thread/turns/list is unavailable before first user message"
+    } else if message.starts_with("thread not loaded: ") {
+        "thread not loaded: [masked]"
+    } else if message.starts_with("no rollout found for thread id ") {
+        "no rollout found for thread id [masked]"
+    } else if message == "ephemeral threads do not support thread/turns/list" {
+        "ephemeral threads do not support thread/turns/list"
+    } else {
+        "unrecognized turn history refusal"
     }
 }
 
