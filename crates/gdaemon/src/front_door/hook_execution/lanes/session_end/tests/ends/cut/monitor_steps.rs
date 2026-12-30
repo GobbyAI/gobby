@@ -231,7 +231,12 @@ fn a_recorded_termination_is_carried_out_and_handed_off_once() -> anyhow::Result
         assert_eq!(passed(&steps.reconcile).await?, Some(1));
 
         assert_eq!(held(&fixture, RUN).await?, nothing("error"));
-        assert_eq!(verdict(&fixture, RUN).await?["error"], "fixture stop");
+        assert_eq!(
+            verdict(&fixture, RUN).await?["error"],
+            "fixture stop\n\n--- Last 20 lines of terminal output ---\n\
+             [capture failed: capture-pane returned no output]\n\
+             [full capture in agent_runs.result]"
+        );
         assert_eq!(steps.handed_off(RUN), 1);
         // No spawn owner answers here, so every terminal is held and keeps its state.
         let state = fixture
