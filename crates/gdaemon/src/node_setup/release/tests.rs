@@ -178,3 +178,6 @@ fn refuses_unknown_target_and_incomplete_signed_member_set() {
 
 #[cfg(unix)]
 mod archive;
+
+#[cfg(unix)]
+mod promotion;
