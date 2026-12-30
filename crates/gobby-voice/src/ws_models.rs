@@ -120,7 +120,7 @@ impl VoiceModelRuntime {
         let tts_settings = tts_settings(&epoch);
         let configured_stt = stt_settings.is_some();
         let configured_tts = tts_settings.is_some();
-        let (stt, tts) = {
+        let (stt, mut tts) = {
             let state = self.state();
             (
                 if state.stt_settings == stt_settings {
@@ -144,12 +144,16 @@ impl VoiceModelRuntime {
             fields.insert("stt_available".into(), json!(true));
             fields.insert("stt_reason".into(), json!(""));
         }
-        if configured_tts && (self.speech)(&epoch).is_some() && !matches!(tts, Phase::Error { .. })
-        {
-            fields.insert("tts_available".into(), json!(true));
-            fields.insert("tts_reason".into(), json!(""));
-            if fields.get("tts_provider") == Some(&json!("local")) {
-                fields.insert("tts_capabilities".into(), speech_capabilities(true));
+        if configured_tts && let Some(engine) = (self.speech)(&epoch) {
+            if tts != Phase::Idle && engine.has_ready_snapshot() {
+                tts = Phase::Ready;
+            }
+            if !matches!(tts, Phase::Error { .. }) {
+                fields.insert("tts_available".into(), json!(true));
+                fields.insert("tts_reason".into(), json!(""));
+                if fields.get("tts_provider") == Some(&json!("local")) {
+                    fields.insert("tts_capabilities".into(), speech_capabilities(true));
+                }
             }
         }
         let scope_stt = configured_stt && want_stt.unwrap_or(true);
@@ -252,11 +256,17 @@ impl VoiceModelRuntime {
             });
         }
         if let Some(tts) = (self.speech)(&epoch)
-            && !retirement_active(&state.tts_unloading)
+            && (!retirement_active(&state.tts_unloading) || state.cancel_tts_unload.is_cancelled())
         {
+            let previous = state.tts_unloading.take();
             let cancel = CancellationToken::new();
             state.cancel_tts_unload = cancel.clone();
             retire(&mut state.tts_unloading, async move {
+                // A cancellation can arrive after the owner starts eviction.
+                // Keep the previous task alive until its transition settles.
+                if let Some(mut previous) = previous {
+                    let _ = previous.state.wait_for(|done| *done).await;
+                }
                 tts.retire_idle_with_cancel(&cancel).await;
             });
         }

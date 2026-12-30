@@ -86,6 +86,10 @@ pub trait SpeechEngine: Send + Sync {
     fn readiness_retry_at(&self) -> Option<tokio::time::Instant> {
         None
     }
+    /// Whether this selection has already passed its shared readiness check.
+    fn has_ready_snapshot(&self) -> bool {
+        false
+    }
     /// Synthesizes `text` as a stream of PCM chunks.
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>>;
     /// Releases the engine's connections and cancels its live replies.

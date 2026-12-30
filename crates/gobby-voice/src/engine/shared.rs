@@ -135,6 +135,10 @@ impl SpeechEngine for SharedSpeech {
         }
     }
 
+    fn has_ready_snapshot(&self) -> bool {
+        !self.closed.load(Ordering::Acquire) && matches!(self.readiness(), Readiness::Ready)
+    }
+
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>> {
         Box::pin(async move {
             let lease = self.lease().await?;
