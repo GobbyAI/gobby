@@ -114,7 +114,7 @@ fn reasoning_rechecks_the_composer_before_control_paste_and_enter() {
         }
         let (leases, _events) = Registry::new(16);
         let coordinator = Coordinator::new(
-            Arc::new(fixture.armed_pool("watchdog-reasoning-writer")),
+            Arc::new(fixture.armed_pool("gobby-gdaemon-watchdog-reasoning-writer")),
             Arc::new(leases),
             Runtimes {
                 native: Some(pane.clone()),
@@ -201,7 +201,7 @@ fn interactive_composer_attention_clears_only_the_matching_error_and_turn() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
     super::runtime().block_on(async {
-        let pool = Arc::new(fixture.armed_pool("watchdog-interactive-attention"));
+        let pool = Arc::new(fixture.armed_pool("gobby-gdaemon-watchdog-interactive-attention"));
         let attention = AttentionStore::new(
             pool.clone(),
             || (Utc::now(), Instant::now()),
@@ -257,7 +257,7 @@ fn interactive_capacity_exhaustion_is_fenced_by_the_current_turn() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
     super::runtime().block_on(async {
-        let pool = fixture.armed_pool("watchdog-interactive-exhaustion");
+        let pool = fixture.armed_pool("gobby-gdaemon-watchdog-interactive-exhaustion");
         let prior = begin(&pool, "first-turn").await;
         let current = begin(&pool, "next-turn").await;
         let session = session_for(RUN);

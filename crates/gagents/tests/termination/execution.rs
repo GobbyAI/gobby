@@ -392,7 +392,7 @@ fn finish_from_watchdog(
     parked: bool,
     still_eligible: impl AsyncFnMut() -> bool,
 ) -> (Option<Action>, Vec<Delivery>) {
-    let pool = fixture.armed_pool("watchdog-capture-fence");
+    let pool = fixture.armed_pool("gobby-gdaemon-watchdog-capture-fence");
     let recorder = Recorder::new(fixture, run.id, false);
     let sessions = ignore_transitions();
     let pulse = ActivityPulse::default();
@@ -464,7 +464,7 @@ fn watchdog_withdraws_its_unissued_stop_if_eligibility_changes_during_capture() 
     assert_eq!(row["termination_requested_at"], Value::Null);
     let later_candidates = runtime()
         .block_on(termination_candidates(
-            &fixture.pool("watchdog-following-reconciliation"),
+            &fixture.pool("gobby-gdaemon-watchdog-following-reconciliation"),
             MACHINE,
             10,
         ))
@@ -490,7 +490,7 @@ fn watchdog_withdraws_its_unissued_stop_if_eligibility_changes_during_capture() 
 fn watchdog_leaves_an_existing_operator_stop_for_reconciliation() {
     let (fixture, run) = seeded("running", "live");
     let terminal = FakeTerminal::live();
-    let pool = fixture.armed_pool("watchdog-existing-operator-stop");
+    let pool = fixture.armed_pool("gobby-gdaemon-watchdog-existing-operator-stop");
     let (recorded, [_, before]) = record(&fixture, &pool, &cancel_intent(run.id));
     assert!(matches!(recorded, Ok(IntentOutcome::Recorded(_))));
     let before = before.expect("run with an operator intent");
@@ -583,7 +583,7 @@ fn watchdog_fails_only_the_verified_pending_provider_attempt_and_persists_classi
         ).unwrap();
     }
     let run = admitted(&fixture, RUN);
-    let pool = fixture.armed_pool("watchdog-startup-fence");
+    let pool = fixture.armed_pool("gobby-gdaemon-watchdog-startup-fence");
     let recorder = Recorder::new(&fixture, RUN, false);
     let sessions = ignore_transitions();
     let terminal = FakeTerminal::live();
