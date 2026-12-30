@@ -47,13 +47,13 @@ fn recorded(id: &str) -> Result<Value> {
         .clone())
 }
 
-struct Parked {
-    run: Uuid,
-    child: Uuid,
+pub(super) struct Parked {
+    pub(super) run: Uuid,
+    pub(super) child: Uuid,
 }
 
 /// Spawn, end the terminal and park, each through the product's own write.
-async fn park(pool: &Pool, registry: &ToolRegistry, args: Value) -> Result<Parked> {
+pub(super) async fn park(pool: &Pool, registry: &ToolRegistry, args: Value) -> Result<Parked> {
     let answer = call(registry, PARENT, args).await?;
     anyhow::ensure!(answer["success"] == true, "fixture spawn: {answer}");
     let run = read_id(&answer, "run_id");
@@ -76,7 +76,7 @@ async fn park(pool: &Pool, registry: &ToolRegistry, args: Value) -> Result<Parke
     Ok(Parked { run, child })
 }
 
-async fn terminal_of(pool: &Pool, run: Uuid) -> Result<Uuid> {
+pub(super) async fn terminal_of(pool: &Pool, run: Uuid) -> Result<Uuid> {
     let client = pool.get().await?;
     let row = client
         .query_one("SELECT id FROM terminals WHERE agent_run_id = $1", &[&run])
@@ -97,7 +97,7 @@ async fn exit_terminal(pool: &Pool, run: Uuid) -> Result<()> {
     Ok(())
 }
 
-async fn promote_terminal(pool: &Pool, run: Uuid) -> Result<()> {
+pub(super) async fn promote_terminal(pool: &Pool, run: Uuid) -> Result<()> {
     let terminal = terminal_of(pool, run).await?;
     let id = terminal.to_string();
     let key = format!("native:fixture-epoch:{id}");
@@ -189,7 +189,7 @@ fn next_host(pool: &Arc<Pool>, io: FakeIo) -> Result<(Arc<SpawnHost>, Arc<FakeIo
     Ok((test_host(pool, &io)?, io))
 }
 
-fn effects(io: &FakeIo) -> Vec<(&'static str, Uuid)> {
+pub(super) fn effects(io: &FakeIo) -> Vec<(&'static str, Uuid)> {
     io.effects.lock().unwrap().clone()
 }
 
@@ -197,7 +197,7 @@ fn launches(io: &FakeIo) -> usize {
     io.hub.load(Ordering::SeqCst)
 }
 
-fn started(outcome: Outcome) -> Uuid {
+pub(super) fn started(outcome: Outcome) -> Uuid {
     match outcome {
         Ok(Relaunch::Started { run }) => run,
         other => panic!("the run was not relaunched: {other:?}"),

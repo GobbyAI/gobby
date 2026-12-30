@@ -1,8 +1,11 @@
 //! Settlement and retirement for private prompts on local spawns.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gobby_agents::capture::TerminalIncarnation;
+use gobby_terminals::write::Coordinator;
+use gobby_terminals::write_api::Fence;
 use tokio::time::Instant;
 
 use crate::wake_host::{LaunchPromptDelivery, LaunchProof, LaunchRegistration, PROMPT_WINDOW};
@@ -10,6 +13,14 @@ use crate::wake_host::{LaunchPromptDelivery, LaunchProof, LaunchRegistration, PR
 #[cfg(test)]
 use super::{LAUNCH_PROMPT_UNCONFIRMED, prompt_test_attempt};
 use super::{SpawnHost, admission::Attempt, settle};
+
+/// The write route for a prompt the daemon types into a terminal on this machine.
+pub struct PromptRoute {
+    pub coordinator: Arc<Coordinator>,
+
+    /// Ends the typing once the route is retired. `None` fences nothing.
+    pub fence: Option<Fence>,
+}
 
 impl SpawnHost {
     pub(super) async fn deliver_and_settle_prompt(

@@ -8,7 +8,9 @@ use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::agent_spawn::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth};
+use gobby_daemon::agent_spawn::{
+    LaunchPlan, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth,
+};
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
@@ -28,6 +30,8 @@ use crate::fixture_database::migrated_database;
 #[cfg(unix)]
 #[path = "mcp_spawn_checkout_admission.rs"]
 mod checkout_admission;
+#[path = "mcp_spawn_codex_prompt.rs"]
+mod codex_prompt;
 #[path = "mcp_spawn_endpoints.rs"]
 mod endpoints;
 #[path = "mcp_spawn_lifecycle.rs"]
@@ -122,6 +126,8 @@ pub(crate) struct FakeIo {
     prepared_resume: Mutex<Option<(Option<String>, String)>>,
     /// The next node launch's outcome, in place of a plain acceptance.
     node_outcome: Mutex<Option<LaunchOutcome>>,
+    /// The screen and keyboard of every hub terminal. Without it no write route is published.
+    pane: Option<codex_prompt::Pane>,
 }
 
 #[cfg(unix)]
@@ -393,8 +399,19 @@ impl SpawnIo for FakeIo {
         })
     }
 
+    fn prompt_route(&self) -> Option<PromptRoute> {
+        self.pane.as_ref()?.route()
+    }
+
+    fn pane_text(&self, _: Uuid, _: Uuid) -> BoxFut<'_, Option<String>> {
+        Box::pin(async { self.pane.as_ref().map(codex_prompt::Pane::text) })
+    }
+
     fn health(&self, run: Uuid, _: Uuid) -> BoxFut<'_, TerminalHealth> {
         Box::pin(async move {
+            if let Some(pane) = &self.pane {
+                return pane.health();
+            }
             if self.scan_health {
                 return if *self.dead_scan_run.lock().unwrap() == Some(run) {
                     TerminalHealth::Dead { snapshot: None }

@@ -17,6 +17,7 @@ mod retirement;
 mod safety;
 mod settle;
 
+pub use launch_prompt::PromptRoute;
 pub use relaunch::Relaunch;
 
 use std::collections::BTreeMap;
@@ -108,6 +109,16 @@ pub trait SpawnIo: Send + Sync {
 
     /// The global secret `name`. `None` when it is missing or unreadable.
     fn secret<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    /// How the daemon types into a terminal here. `None` while no write route is published.
+    fn prompt_route(&self) -> Option<PromptRoute> {
+        None
+    }
+
+    /// The text a terminal here shows. `None` when it cannot be read.
+    fn pane_text(&self, _run: Uuid, _terminal: Uuid) -> BoxFut<'_, Option<String>> {
         Box::pin(async { None })
     }
 }
@@ -268,7 +279,7 @@ impl SpawnHost {
         self
     }
 
-    pub(crate) fn with_occupancy(mut self, occupancy: Option<Arc<SpawnOccupancy>>) -> Self {
+    pub fn with_occupancy(mut self, occupancy: Option<Arc<SpawnOccupancy>>) -> Self {
         self.occupancy = occupancy;
         self
     }
