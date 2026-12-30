@@ -12152,3 +12152,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### Workerless active configuration (#27559, ruling 8019db1a)
 
 - The admitted Rust writer reconciles the registry and publishes the deployment's seven-field configuration document before readiness. When its initial upsert fails, readiness proceeds and dependent reads retain the existing row or return unavailable if absent. The publisher retries on the 30-second poll. Worker mode leaves publication to Python.
+
+### #27558 Native Plans archive replies
+
+- The native archived-plan reply can add `retained_source_links` to Python’s reply shape on retry. The field lists matching checkout-relative hard links as candidates. The retry leaves those links in place.
