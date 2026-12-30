@@ -12,7 +12,7 @@ use gobby_chat::ws_turn::{
 };
 use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::websocket::{
-    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsLifecyclePort, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
@@ -689,6 +689,32 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
         .expect("submitted current transcript");
     output.wait_for_done().await;
     assert!(host.events().len() > events_before.len());
+}
+
+#[tokio::test]
+async fn a_verified_socket_can_start_a_stored_chat_with_its_first_voice_turn() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, output) = web_connection();
+    assert!(runtime.bind_voice_chat(&connection, SHARED).await.is_none());
+    runtime.connected(&connection).await.expect("connected");
+    let selected = runtime
+        .bind_voice_chat(&connection, SHARED)
+        .await
+        .expect("stored chat resolved through the turn owner");
+    assert_eq!(selected, target(SHARED));
+    let recording = runtime
+        .capture_voice_admission(&connection, Some(SHARED))
+        .expect("voice admitted to the stored chat");
+    runtime
+        .submit_voice_transcript(
+            &connection,
+            &recording,
+            json!({ "request_id": "first-voice", "content": "first voice turn" }),
+        )
+        .await
+        .expect("completed voice admission");
+    output.wait_for_done().await;
 }
 
 #[tokio::test]

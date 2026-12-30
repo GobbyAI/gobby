@@ -297,9 +297,16 @@ async fn native_voice_websocket_uses_scripted_models_and_preserves_the_cli_error
     voice
         .handle(
             &connection,
+            "voice_status_request",
+            json!({ "request_id": "bound-status" }),
+        )
+        .await
+        .expect("status for the bound socket");
+    voice
+        .handle(
+            &connection,
             "voice_prepare",
             json!({
-                "conversation_id": CHAT,
                 "stt_enabled": true,
                 "tts_enabled": false,
             }),
@@ -330,14 +337,25 @@ async fn native_voice_websocket_uses_scripted_models_and_preserves_the_cli_error
     );
 
     let frames = socket.0.lock().expect("socket frame log");
-    assert_eq!(frames.len(), 4);
-    assert_eq!(frames[0]["status"], "preparing");
-    assert_eq!(frames[0]["voice_loading"], true);
-    assert_eq!(frames[1]["status"], "transcribing");
-    assert_eq!(frames[2]["type"], "voice_transcription");
-    assert_eq!(frames[2]["request_id"], "spoken");
-    assert_eq!(frames[2]["text"], "scripted transcript");
-    assert_eq!(frames[3]["type"], "error");
+    assert_eq!(frames.len(), 5);
+    assert_eq!(frames[0]["status"], "snapshot");
+    assert_eq!(frames[0]["conversation_id"], "");
+    assert_eq!(frames[0]["request_id"], "bound-status");
+    assert_eq!(frames[1]["status"], "preparing");
+    assert_eq!(frames[1]["conversation_id"], "");
+    assert_eq!(frames[1]["voice_loading"], true);
+    assert_eq!(frames[2]["status"], "transcribing");
+    assert_eq!(frames[3]["type"], "voice_transcription");
+    assert_eq!(frames[3]["request_id"], "spoken");
+    assert_eq!(frames[3]["text"], "scripted transcript");
+    assert_eq!(
+        frames[4],
+        json!({
+            "type": "error",
+            "code": "ERROR",
+            "message": "Session manager not available",
+        })
+    );
 }
 
 #[tokio::test]

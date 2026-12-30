@@ -21,6 +21,15 @@ impl VoiceChatAdmission {
 }
 
 impl ChatRuntime {
+    /// Bind a voice client to the chat target selected by the chat owner.
+    pub async fn bind_voice_chat(
+        &self,
+        connection: &WsConnection,
+        conversation: &str,
+    ) -> Option<TurnIdentity> {
+        self.voice_chat_target(connection, Some(conversation))
+    }
+
     /// Read the socket's current live chat without replacing an audio admission.
     pub fn voice_chat_target(
         &self,

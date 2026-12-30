@@ -428,6 +428,39 @@ impl SttEngine for Transcriber {
 }
 
 #[tokio::test]
+async fn prebind_speech_preference_follows_the_first_authorized_audio_target() {
+    let host = Arc::new(Host::default());
+    let transcriber = Arc::new(Transcriber::default());
+    let attached = Arc::new(AttachedSpeech::new(|_, _, _| None, NoWire));
+    let voice = VoiceWs::new(
+        host,
+        attached.clone(),
+        Some(VoiceService::new(Some(transcriber), None)),
+    );
+    let socket = Arc::new(Socket::default());
+    let connection = browser(1, socket);
+    voice
+        .handle(
+            &connection,
+            "voice_prepare",
+            json!({ "conversation_id": "foreign", "stt_enabled": false, "tts_enabled": true }),
+        )
+        .await
+        .expect("global warmup");
+    assert!(!attached.is_voice_mode("foreign"));
+    assert!(!attached.is_voice_mode("session"));
+    voice
+        .handle(
+            &connection,
+            "voice_audio",
+            json!({ "conversation_id": "conversation", "audio_data": "YQ==", "request_id": "first" }),
+        )
+        .await
+        .expect("authorized audio");
+    assert!(attached.is_voice_mode("session"));
+}
+
+#[tokio::test]
 async fn attached_target_follows_admitted_chat_ingress() {
     let host = Arc::new(Host::default());
     let transcriber = Arc::new(Transcriber::default());
