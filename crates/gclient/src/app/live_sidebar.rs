@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[cfg(test)]
+#[path = "live_sidebar/tests.rs"]
+mod tests;
+
 /// Jittered exponential backoff for one sidebar query that a failure
 /// re-queues: every attempt pushes the next one out, and a success resets it.
 #[derive(Default)]

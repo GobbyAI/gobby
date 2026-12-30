@@ -7,9 +7,81 @@ use crate::ui::sidebar::agent_rows;
 use ratatui::{backend::TestBackend, layout::Rect, Terminal};
 use serde_json::json;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
+
+#[tokio::test]
+async fn machine_id_query_only_when_given() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address");
+    let client = RestClient::new(
+        Url::parse(&format!("http://{address}")).expect("url"),
+        "token".into(),
+    )
+    .expect("rest client");
+    let server = tokio::spawn(async move {
+        let mut targets = Vec::new();
+        for body in ["[]", "{}", r#"{"worktrees":[]}"#]
+            .into_iter()
+            .cycle()
+            .take(6)
+        {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut reader = BufReader::new(&mut stream);
+            let mut request_line = String::new();
+            reader
+                .read_line(&mut request_line)
+                .await
+                .expect("read request");
+            targets.push(
+                request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .expect("request target")
+                    .to_owned(),
+            );
+            loop {
+                let mut header = String::new();
+                let count = reader.read_line(&mut header).await.expect("read header");
+                assert_ne!(count, 0, "request ended before all headers");
+                if header == "\r\n" {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.expect("reply");
+        }
+        targets
+    });
+
+    for machine in [None, Some("node")] {
+        client.projects(machine).await.expect("projects");
+        client
+            .source_status("project", machine)
+            .await
+            .expect("status");
+        client
+            .worktrees("project", machine)
+            .await
+            .expect("worktrees");
+    }
+
+    assert_eq!(
+        server.await.expect("request targets"),
+        [
+            "/api/projects",
+            "/api/source-control/status?project_id=project",
+            "/api/source-control/worktrees?project_id=project",
+            "/api/projects?machine_id=node",
+            "/api/source-control/status?project_id=project&machine_id=node",
+            "/api/source-control/worktrees?project_id=project&machine_id=node",
+        ],
+    );
+}
 
 async fn read_json_response<T: DeserializeOwned>(
     response: impl AsRef<[u8]> + Send + 'static,
