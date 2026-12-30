@@ -363,14 +363,6 @@ impl SandboxReaper {
     /// `_retain_monitor_backlog`: appends a run's closed broker snapshot to its retained
     /// backlog under the monitor's lock, then removes the snapshot.
     fn retain_monitor_backlog(&self, run_id: &str) -> io::Result<Option<PathBuf>> {
-        self.retain_monitor_backlog_bounded(run_id, None)
-    }
-
-    fn retain_monitor_backlog_bounded(
-        &self,
-        run_id: &str,
-        budget: Option<&mut u64>,
-    ) -> io::Result<Option<PathBuf>> {
         if validate_run_key(run_id).is_err() {
             return Ok(None);
         }
@@ -380,28 +372,17 @@ impl SandboxReaper {
         if lstat(&source)?.is_none() {
             return Ok(None);
         }
-        let open_flags = libc::O_NOFOLLOW
-            | if budget.is_some() {
-                libc::O_NONBLOCK
-            } else {
-                0
-            };
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(open_flags)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(self.socket_directory.join(LOCK_NAME))?;
         owned_regular(&lock.metadata()?, "unsafe monitor recovery lock")?;
-        let lock_flags = if budget.is_some() {
-            libc::LOCK_EX | libc::LOCK_NB
-        } else {
-            libc::LOCK_EX
-        };
         // SAFETY: `lock` owns a valid descriptor for this call; flock only reads it. The
         // lock is released when `lock` is dropped at the end of this function.
-        if unsafe { libc::flock(lock.as_raw_fd(), lock_flags) } != 0 {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let Some(info) = lstat(&source)? else {
@@ -414,26 +395,18 @@ impl SandboxReaper {
         make_retention_directory(&self.retention_root())?;
         let mut evidence = OpenOptions::new()
             .read(true)
-            .custom_flags(open_flags)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&source)?;
         owned_regular(&evidence.metadata()?, "unsafe monitor backlog")?;
         let mut retained = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(open_flags)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&destination)?;
         owned_regular(&retained.metadata()?, "unsafe monitor retention")?;
         retained.set_permissions(fs::Permissions::from_mode(0o600))?;
-        if let Some(budget) = budget {
-            use std::io::Write;
-            let mut bytes = Vec::new();
-            copy_startup_diagnostic(evidence, &mut bytes, budget)?;
-            retained.write_all(&bytes)?;
-            retained.sync_all()?;
-        } else {
-            io::copy(&mut evidence, &mut retained)?;
-        }
+        io::copy(&mut evidence, &mut retained)?;
         fs::remove_file(&source)?;
         drop(lock);
         Ok(Some(destination))

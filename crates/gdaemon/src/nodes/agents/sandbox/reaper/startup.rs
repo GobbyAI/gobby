@@ -1,8 +1,9 @@
-//! Select stale node-owned roots for the existing per-run reap and diagnostic retention.
+//! Sweep stale node-local roots and retain their diagnostics. External temp and monitor
+//! backlog recovery require ownership proofs from startup integration.
 
 use super::{
-    RUN_TMP_REGISTRATION, SandboxReap, SandboxReaper, StartupAdmission, copy_startup_diagnostic,
-    current_uid, grace, managed_execution_root,
+    SandboxReap, SandboxReaper, StartupAdmission, copy_startup_diagnostic, current_uid, grace,
+    managed_execution_root,
 };
 use gobby_core::held_directory;
 use rustix::fs::{
@@ -12,8 +13,8 @@ use rustix::io::Errno;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
 #[cfg(target_os = "macos")]
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
@@ -151,12 +152,6 @@ impl SandboxReaper {
             };
             let roots: Vec<_> = candidates.iter().map(|entry| entry.path.clone()).collect();
             let run_id = run.to_string();
-            if roots.iter().any(|path| admit(path))
-                && let Err(error) = self
-                    .retain_monitor_backlog_bounded(&run_id, Some(&mut remaining_artifact_bytes))
-            {
-                tracing::warn!(target: "gobby.nodes.agents.sandbox", %error, %run, "Could not retain startup sandbox monitor backlog");
-            }
             let reap = self.reap_admitted_roots(
                 &run_id,
                 &roots,
@@ -335,8 +330,6 @@ pub(super) fn cleanup_root(root: &Path, scope: &mut StartupAdmission<'_>) -> io:
         return Err(io::Error::other("sandbox root changed before cleanup"));
     }
     let still_owned = || (scope.owns_startup)() && candidate.still_names_root();
-    let temporary_bytes =
-        remove_registered_tmp(&held, root, &still_owned, scope.remaining_entries)?;
     let mut work = tree::Walk::new(scope.remaining_entries, &still_owned);
     let held = held.into();
     work.check_ownership()?;
@@ -345,54 +338,7 @@ pub(super) fn cleanup_root(root: &Path, scope: &mut StartupAdmission<'_>) -> io:
     }
     work.prune(&held, &[])?;
     work.remove_empty_root(candidate.directory, &candidate.name, &candidate.identity)?;
-    Ok(RootReap::Removed(
-        temporary_bytes.saturating_add(work.removed_bytes),
-    ))
-}
-
-fn remove_registered_tmp(
-    root: &File,
-    root_path: &Path,
-    still_owned: &dyn Fn() -> bool,
-    entries: &mut usize,
-) -> io::Result<u64> {
-    const REGISTRATION_LIMIT: u64 = 4096;
-    let Some(mut registration) = open_artifact(root, RUN_TMP_REGISTRATION)? else {
-        return Ok(0);
-    };
-    let mut contents = String::new();
-    (&mut registration)
-        .take(REGISTRATION_LIMIT + 1)
-        .read_to_string(&mut contents)?;
-    let path = Path::new(&contents);
-    let parent = fs::canonicalize(std::env::temp_dir())?;
-    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
-    if contents.len() as u64 > REGISTRATION_LIMIT
-        || path.parent() != Some(parent.as_path())
-        || !name.starts_with("gobby-")
-        || name.len() != 14
-        || path == root_path
-    {
-        return Err(io::Error::other("invalid sandbox temp registration"));
-    }
-    // The system temp parent may be writable to other users. Hold the child and
-    // authenticate its ownership and identity before walking it.
-    let parent = held_directory::open(&parent)?;
-    let temporary = match open_owned_child(&parent, name) {
-        Ok(temporary) => temporary,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let identity = fstat(&temporary)?;
-    let owns_temporary = || {
-        still_owned()
-            && statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|live| tree::same_entry(&identity, &live).is_ok())
-    };
-    let mut work = tree::Walk::new(entries, &owns_temporary);
-    work.prune(&temporary, &[])?;
-    work.remove_empty_root(&parent, name, &identity)?;
-    Ok(work.removed_bytes)
+    Ok(RootReap::Removed(work.removed_bytes))
 }
 
 fn open_artifact(root: &File, name: &str) -> io::Result<Option<File>> {
