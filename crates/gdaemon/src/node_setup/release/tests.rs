@@ -199,3 +199,23 @@ fn refuses_local_manifest_over_configured_metadata_limit() {
         Err(ReleaseError::ManifestTooLarge { limit }) if limit == length - 1
     ));
 }
+
+#[test]
+fn configured_install_applies_the_registered_manifest_limit() {
+    use gobby_core::config::NODE_RELEASE_MANIFEST_MAX_BYTES_KEY;
+
+    use crate::node_setup::binaries::{BundleInstallError, install_configured_bundle};
+
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.directory.path().join("node-release.json.sig")).unwrap();
+    let config = Map::from_iter([(NODE_RELEASE_MANIFEST_MAX_BYTES_KEY.to_owned(), json!(32))]);
+    let bin = fixture.directory.path().join("bin");
+    let result = install_configured_bundle(fixture.directory.path(), TARGET, &bin, &config);
+    assert!(matches!(
+        result,
+        Err(BundleInstallError::Bundle(ReleaseError::ManifestTooLarge {
+            limit: 32
+        }))
+    ));
+    assert!(!bin.exists());
+}

@@ -4,11 +4,16 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
-use super::super::SET_MEMBERS;
+use super::super::{SET_MEMBERS, collect, native_bin_name};
+use super::generations::GenerationLock;
 use super::preflight_candidates;
+use super::release::native::probe_native_version;
 use super::stage::stage_bundle_member;
 use super::stamps::{write_schema_stamp, write_stamp};
-use super::swap::{PreparedSwap, ReleaseCheck, SwapMember, SwapReport, SwapRequest, swap_prepared};
+use super::swap::{
+    PreparedSwap, ReleaseCheck, SwapMember, SwapReport, SwapRequest,
+    require_trusted_release_inputs, swap_prepared,
+};
 use super::trust::trusted_bin_dir;
 
 /// Member names in bundle promotion order.
@@ -100,4 +105,37 @@ fn member_value<'a>(
             format!("missing {field} for {name}"),
         )
     })
+}
+
+/// Check that the installed set still agrees with the settled schema and release stamps.
+pub fn validate_installed_node_bundle(
+    bin_dir: &Path,
+    versions: &BTreeMap<String, String>,
+) -> io::Result<()> {
+    let bin_dir = trusted_bin_dir(bin_dir)?;
+    let _lock = GenerationLock::acquire(&bin_dir)?;
+    for name in NODE_BUNDLE_MEMBERS {
+        let expected = member_value(versions, name, "version")?;
+        require_trusted_release_inputs(&bin_dir, name)?;
+        let executable = bin_dir.join(native_bin_name(name));
+        if !executable.symlink_metadata()?.is_file()
+            || probe_native_version(&executable).as_deref() != Some(expected)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name} does not match its installed release version"),
+            ));
+        }
+    }
+    let installed = collect(&bin_dir);
+    if let Some(reason) = installed.refusal() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+    }
+    if installed.pin_identity.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "node schema identity stamp is missing",
+        ));
+    }
+    Ok(())
 }

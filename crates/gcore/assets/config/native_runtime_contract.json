@@ -1,0 +1,17 @@
+{
+  "exactKeys": [
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 1048576,
+      "description": "Maximum bytes accepted for a node release manifest",
+      "key": "gobby-daemon.node_release_manifest_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-daemon",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    }
+  ],
+  "patterns": []
+}

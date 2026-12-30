@@ -181,6 +181,14 @@ impl ReleaseVerifier {
         })
     }
 
+    pub(super) fn read_installed_manifest(&self, path: &Path) -> Result<NodeRelease, ReleaseError> {
+        let manifest = read_file(path, self.manifest_max_bytes.saturating_add(1))?;
+        self.check_manifest_size(manifest.len())?;
+        let manifest: NodeRelease = serde_json::from_slice(&manifest)?;
+        check_members(&manifest.versions, "versions")?;
+        Ok(manifest)
+    }
+
     fn check_manifest_size(&self, length: usize) -> Result<(), ReleaseError> {
         if length as u64 > self.manifest_max_bytes {
             return Err(ReleaseError::ManifestTooLarge {

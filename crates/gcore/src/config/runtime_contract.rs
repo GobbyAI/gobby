@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 const CONTRACT_JSON: &str = include_str!("../../assets/config/runtime_config_contract.json");
+const NATIVE_CONTRACT_JSON: &str = include_str!("../../assets/config/native_runtime_contract.json");
 
 /// Upper bound for a node release manifest prior to signature verification.
 pub const NODE_RELEASE_MANIFEST_MAX_BYTES_KEY: &str =
@@ -36,6 +37,12 @@ struct RuntimeConfigContract {
 struct RemovedKeys {
     keys: Vec<String>,
     sections: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeRuntimeContract {
+    exact_keys: Vec<ExactKeySpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -456,23 +463,11 @@ fn contract() -> &'static RuntimeConfigContract {
             .unwrap_or_else(|error| {
                 panic!("invalid embedded runtime configuration contract: {error}")
             });
-        // This key is consumed by the native node installer. The Python contract stays generated.
-        contract.exact_keys.push(ExactKeySpec {
-            key: NODE_RELEASE_MANIFEST_MAX_BYTES_KEY.to_owned(),
-            meta: SpecMeta {
-                value_type: Value::String("integer".to_owned()),
-                namespace: "gobby-daemon".to_owned(),
-                secrecy: Secrecy::None,
-                visibility: Visibility::Public,
-                activation: Activation::Live,
-                machine_export: false,
-                default: Some(Value::from(1024 * 1024)),
-                description: Some("Maximum bytes accepted for a node release manifest".to_owned()),
-                fields: BTreeMap::new(),
-                daemon_key: true,
-                identity_field: None,
-            },
-        });
+        let native: NativeRuntimeContract = serde_json::from_str(NATIVE_CONTRACT_JSON)
+            .unwrap_or_else(|error| {
+                panic!("invalid native runtime configuration contract: {error}")
+            });
+        contract.exact_keys.extend(native.exact_keys);
         contract
     })
 }

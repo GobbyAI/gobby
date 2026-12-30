@@ -164,10 +164,13 @@ mod typed_contract {
     #[test]
     fn specs_parse_every_contract_field() {
         let contract = parsed(CONTRACT);
+        let native = parsed(include_str!(
+            "../../../assets/config/native_runtime_contract.json"
+        ));
         let schema = public_config_schema();
         let properties = schema["properties"].as_object().expect("schema properties");
         let mut public = 0;
-        for entry in entries(&contract) {
+        for entry in entries(&contract).into_iter().chain(entries(&native)) {
             let name = entry_name(entry);
             assert!(
                 entry.get("daemonKey").and_then(Value::as_bool).is_some(),

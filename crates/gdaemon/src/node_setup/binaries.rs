@@ -4,7 +4,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use gobby_core::installed_set::promotion::bundle::{BundlePromotion, promote_verified_node_bundle};
+use gobby_core::config::NODE_RELEASE_MANIFEST_MAX_BYTES_KEY;
+use gobby_core::installed_set::promotion::bundle::{
+    BundlePromotion, promote_verified_node_bundle, validate_installed_node_bundle,
+};
 use gobby_core::installed_set::promotion::swap::SwapFailure;
 use thiserror::Error;
 
@@ -27,6 +30,10 @@ pub enum BundleInstallError {
     },
     #[error("install runs from a published node bundle: {0}")]
     Bundle(#[from] ReleaseError),
+    #[error(
+        "installed node bundle is incomplete ({cause}); re-run install from a published node bundle"
+    )]
+    InstalledIncomplete { cause: String },
     #[error(transparent)]
     Promotion(#[from] BundlePromotionFailure),
 }
@@ -41,6 +48,18 @@ pub struct BundlePromotionFailure {
     pub cause: SwapFailure,
 }
 
+/// Install from a bundle using the operator runtime configuration supplied by the command.
+pub fn install_configured_bundle(
+    source_dir: &Path,
+    target: &str,
+    bin_dir: &Path,
+    active_values: &serde_json::Map<String, serde_json::Value>,
+) -> Result<BundleInstall, BundleInstallError> {
+    let verifier = ReleaseVerifier::embedded()?
+        .with_manifest_config(active_values.get(NODE_RELEASE_MANIFEST_MAX_BYTES_KEY));
+    install_bundle(&verifier, source_dir, target, bin_dir)
+}
+
 /// Install from an extracted bundle directory or skip when the executable already
 /// runs from the installed bin directory. The supplied target comes from the node.
 pub fn install_bundle(
@@ -53,7 +72,15 @@ pub fn install_bundle(
         .canonicalize()
         .map_err(|source| directory_error(source_dir, source))?;
     match bin_dir.canonicalize() {
-        Ok(path) if source_dir == path => return Ok(BundleInstall::AlreadyInstalled),
+        Ok(path) if source_dir == path => {
+            let incomplete = |cause| BundleInstallError::InstalledIncomplete { cause };
+            let manifest = verifier
+                .read_installed_manifest(&path.join(".node-release.json"))
+                .map_err(|error| incomplete(error.to_string()))?;
+            validate_installed_node_bundle(&path, &manifest.versions)
+                .map_err(|error| incomplete(error.to_string()))?;
+            return Ok(BundleInstall::AlreadyInstalled);
+        }
         Ok(_) => (),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(directory_error(bin_dir, error)),
