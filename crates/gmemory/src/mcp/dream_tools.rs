@@ -124,7 +124,7 @@ pub(crate) async fn dispatch(
         }
         DreamTool::Revert => {
             let RunArgs { run_id } = parse(arguments)?;
-            match service.revert(run_id).await {
+            match Arc::clone(service).revert(run_id).await {
                 Ok(result) => Ok(result),
                 Err(DreamApplyError::UnknownRun(_)) => Ok(missing_run(run_id)),
                 Err(_) => Err(failed("Could not revert memory dream run")),
