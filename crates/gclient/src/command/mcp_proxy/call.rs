@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::time::Duration;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Map, Value};
@@ -7,10 +6,8 @@ use serde_json::{json, Map, Value};
 use super::super::{daemon_probe::HEALTH_PATH, operator::escape_terminal_multiline};
 use super::{
     cwd_project, escape_terminal_text, printed, reply_body, shown, status_error, Arguments,
-    CommandError, OperatorClient, OperatorOutput,
+    CommandError, OperatorClient, OperatorOutput, MCP_OPERATION_DEADLINE,
 };
-
-const CALL_DEADLINE: Duration = Duration::from_secs(30);
 
 pub(super) async fn run(
     cwd: &Path,
@@ -45,7 +42,7 @@ pub(super) async fn run(
             &[],
             None,
             Some(&payload),
-            CALL_DEADLINE,
+            MCP_OPERATION_DEADLINE,
         )
         .await?;
     let body = reply_body(reply)?;
