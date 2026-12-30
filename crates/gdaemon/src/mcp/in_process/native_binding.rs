@@ -101,12 +101,13 @@ pub(in crate::mcp) async fn bind_native_dispatch(
         }
         let tool_scope = match (policy, scope.session_id(), scope.project_id(), &admission) {
             (None, None, _, _) => ToolScopeEvaluation::NoMatch,
+            // A signed-in browser may name a target project other than its session's.
             (
                 None,
                 Some(session_id),
                 Some(project_id),
                 Admission::Admitted(Caller::Browser { .. }),
-            ) if scope.dispatch_project_id() == Some(project_id)
+            ) if scope.dispatch_project_id().is_some()
                 && context.session_id == session_id
                 && context.project_id.as_deref() == Some(project_id) =>
             {
