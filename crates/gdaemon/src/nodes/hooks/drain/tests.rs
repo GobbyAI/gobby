@@ -65,7 +65,10 @@ fn assert_replacement(path: &Path) {
 
 #[tokio::test]
 async fn node_quarantine_retention_only_removes_expired_pairs() -> Result<()> {
-    let (_directory, path, identity, ledger) = fixture()?;
+    let (_directory, path, _, ledger) = fixture()?;
+    let original_mtime = SystemTime::now() - Duration::from_secs(48 * 3600);
+    File::open(&path)?.set_modified(original_mtime)?;
+    let (_, _, identity) = read_envelope(&path)?;
     quarantine(&path, "superseded_hook", &identity).await?;
     assert!(
         !path.try_exists()?,

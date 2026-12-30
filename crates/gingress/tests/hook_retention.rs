@@ -421,15 +421,18 @@ fn quarantine_prune_ignores_oversize_sidecars_and_preserves_orphan_expiry() -> R
     let payload = dir.path().join("n-1-fresh.json");
     let meta = dir.path().join("n-1-fresh.json.meta.json");
     let orphan = dir.path().join("n-2-orphan.json");
+    let legacy_orphan = dir.path().join("n-3-orphan.meta.json");
     touch(&payload, now)?;
     let old_metadata = r#"{"quarantined_at":"2026-01-30T23:59:59Z"}"#;
     fs::write(&meta, format!("{old_metadata}{:65536}", ""))?;
     touch(&orphan, now - DAY - SECOND)?;
+    touch(&legacy_orphan, now - DAY - SECOND)?;
 
     let result = QuarantineDirectory::open(dir.path())?.prune(now, DAY, 10, || false)?;
 
-    assert_eq!(result.deleted, 1);
+    assert_eq!(result.deleted, 2);
     assert!(payload.try_exists()? && meta.try_exists()?);
     assert!(!orphan.try_exists()?);
+    assert!(!legacy_orphan.try_exists()?);
     Ok(())
 }
