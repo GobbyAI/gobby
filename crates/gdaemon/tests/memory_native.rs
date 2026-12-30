@@ -373,7 +373,6 @@ for path in paths:
                     step = seed.get("http")
                     if step is not None and step.get("credential") == "session:caller":
                         step["credential"] = mcp_caller
-        expected_refusal = None
         if mcp_caller in {"api_key:minted", "cookie:caller"} and case["kind"] == "mcp":
             invocation = case["invocation"]
             tool = invocation["tool"]
@@ -386,14 +385,7 @@ for path in paths:
                     if (step := seed.get("http")) is not None
                 )
                 evidence.project_scope = (requests, case_project_id(name))
-            if tool == "search_knowledge_graph":
-                expected_refusal = "Memory reads require a verified project"
-            if expected_refusal is not None:
-                case["response"] = {"success": False, "error": expected_refusal}
-                case["normalizers"] = {}
-                case["db_delta"] = []
-                case["side_effects"] = []
-            elif tool == "review_task_memories":
+            if tool == "review_task_memories":
                 case["response"] = {
                     "success": False,
                     "error": "missing_session_identity",
@@ -485,9 +477,6 @@ for path in paths:
             if verdict.pointer is not None:
                 result["expected"] = receipt_value(case, verdict.pointer)
                 result["observed"] = receipt_value(actual, verdict.pointer)
-            if (expected_refusal is not None and response.get("success") is False
-                    and response.get("error") == expected_refusal):
-                result = {"outcome": "passed"}
             expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
             if check_no_write and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
                 result["outcome"] = "refusal_changed_memory_rows"
