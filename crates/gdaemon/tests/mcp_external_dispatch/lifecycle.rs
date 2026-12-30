@@ -104,6 +104,14 @@ async fn admitted_add_warms_the_committed_server_and_reports_health() -> Result<
         json!({"name": SERVER, "transport": "http", "url": url, "description": "Fixture"}),
     )
     .await?;
+    let (list_status, listed) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::GET,
+        COLLECTION,
+        Value::Null,
+    )
+    .await?;
     let connected = world.backend.status().into_iter().any(|row| row.connected);
     world.backend.shutdown().await;
     server.abort();
@@ -111,6 +119,15 @@ async fn admitted_add_warms_the_committed_server_and_reports_health() -> Result<
     assert_eq!(body["success"], true);
     assert_eq!(body["connected"], true, "add did not report warm health");
     assert_eq!(body["needs_configuration"], false);
+    assert_eq!(list_status, StatusCode::OK);
+    let servers = listed["servers"].as_array().context("MCP registry list")?;
+    let entry = servers
+        .iter()
+        .find(|entry| entry["id"] == body["id"])
+        .context("added server in MCP registry list")?;
+    assert_eq!(entry["state"], "connected");
+    assert_eq!(entry["connected"], true);
+    assert_eq!(listed["connected"], 1);
     assert!(connected, "warm-up did not leave a usable connection");
     tokio::time::timeout(WAIT, peer.list_started.notified()).await?;
     Ok(())
