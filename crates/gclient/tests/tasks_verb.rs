@@ -773,20 +773,25 @@ async fn task_dep_add_replays_unknown_blocker_without_writing() {
 #[tokio::test]
 async fn task_dep_add_reports_self_dependency_and_cycle() {
     let cycle = format!("Adding dependency {DEP_TARGET} blocks {BLOCKER} would create a cycle");
-    for (blocker_ref, blocker, status, response, exit, diagnostic) in [
+    for (blocker_ref, blocker, response, exit, diagnostic) in [
         (
             "#6",
             DEP_TARGET,
-            200,
-            json!({"success": true, "result": {"error": "Task cannot depend on itself"}}),
+            json!({"success": false, "error": "Task cannot depend on itself"}),
             0,
             "Error: Task cannot depend on itself\n",
         ),
         (
             "#3",
             BLOCKER,
-            500,
-            json!({"code": "EXECUTION_ERROR", "message": cycle}),
+            json!({
+                "success": false,
+                "error": cycle,
+                "error_code": "EXECUTION_ERROR",
+                "server_name": "gobby-tasks",
+                "tool_name": "add_dependency",
+                "fallback_suggestions": [],
+            }),
             1,
             cycle.as_str(),
         ),
@@ -798,7 +803,7 @@ async fn task_dep_add_reports_self_dependency_and_cycle() {
         ] {
             daemon.enqueue("POST", TOOL_PATH, 200, response);
         }
-        daemon.enqueue("POST", DEP_ADD, status, response);
+        daemon.enqueue("POST", DEP_ADD, 200, response);
         let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
         let cwd = project_dir();
         let output = tasks::run(
