@@ -1,9 +1,9 @@
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_plans::expansion_runs::{self, ExpansionRun};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::expansion_compile::{AdmittedPlan, PLAN_CHECKOUT_OPTION};
+use crate::expansion_compile::{AdmittedPlan, PLAN_CHECKOUT_OPTION, REPOSITORY_CHECKOUT_OPTION};
 
 use super::StartExpansion;
 
@@ -72,6 +72,7 @@ pub(super) async fn create(
     caller: Uuid,
     request: &StartExpansion,
     admitted: Option<&AdmittedPlan>,
+    repository: Option<&Value>,
 ) -> Result<ExpansionRun, TransactionError> {
     let id = Uuid::new_v4();
     let plan = admitted.map(|plan| plan.path.as_str());
@@ -79,6 +80,8 @@ pub(super) async fn create(
     let mut options = json!({"auto_apply": request.auto_apply});
     if let Some(admitted) = admitted {
         options[PLAN_CHECKOUT_OPTION] = admitted.checkout.clone();
+    } else if let Some(repository) = repository {
+        options[REPOSITORY_CHECKOUT_OPTION] = repository.clone();
     }
     tx.query_opt_as(
         "INSERT INTO expansion_runs (id, parent_task_id, project_id, triggering_session_id,
