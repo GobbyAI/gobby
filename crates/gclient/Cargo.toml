@@ -33,6 +33,7 @@ console = { version = "0.16", default-features = false, features = ["std"] }
 dark-light = { version = "3", default-features = false, features = ["tokio"] }
 futures-util = "0.3"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process"] }
+gobby-skills = { path = "../gskills" }
 gobby-terminal = { path = "../gterminal", version = "0.1.0", default-features = false }
 gobby-terminals = { path = "../gterminals" }
 libc = "0.2"
