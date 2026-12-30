@@ -20,6 +20,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::capture::TerminalIncarnation;
+use crate::remote_stop::NORMALIZE_METADATA;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 
@@ -517,8 +518,9 @@ const INTENT_ATTEMPT: &str = "jsonb_build_object(
 
 /// Names the run's current attempt beside its stored intent, and returns the intent's request
 /// time. Whoever finds the intent later asks [`withdraw_replaced_intent`] first, then names
-/// the attempt again, which keeps what the intent could not name before. The caller holds the
-/// run's and the terminal's locks.
+/// the attempt again, which keeps what the intent could not name before. Old metadata that is
+/// no object, also once read out of its text, is replaced, as Python's writers replace it. The
+/// caller holds the run's and the terminal's locks.
 pub(crate) async fn bind_intent(
     tx: &Transaction<'_>,
     run_id: Uuid,
@@ -527,7 +529,9 @@ pub(crate) async fn bind_intent(
         .query_one(
             &format!(
                 "UPDATE agent_runs AS run
-                 SET resume_metadata_json = COALESCE(run.resume_metadata_json, '{{}}'::jsonb)
+                 SET resume_metadata_json =
+                     CASE WHEN jsonb_typeof({NORMALIZE_METADATA}) = 'object'
+                          THEN {NORMALIZE_METADATA} ELSE '{{}}'::jsonb END
                      || jsonb_build_object('terminal_intent_attempt', {INTENT_ATTEMPT})
                  WHERE run.id = $1
                  RETURNING run.termination_requested_at"

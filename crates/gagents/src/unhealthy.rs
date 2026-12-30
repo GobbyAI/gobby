@@ -492,7 +492,8 @@ impl Candidate {
 }
 
 /// This machine's active runs, or the one that is `only`. Recovery owns a run it marked, and
-/// the closing of a task ends its run unless the run is interactive.
+/// the closing of a task ends its run unless the run is interactive. A run whose terminal row
+/// names another run, no run or another machine is left out, before the host is asked.
 async fn select(
     tx: &Transaction<'_>,
     machine_id: Uuid,
@@ -522,6 +523,7 @@ async fn select(
              WHERE ar.status IN ('pending', 'running')
                AND ar.machine_id = $1
                AND ($2::uuid IS NULL OR ar.id = $2)
+               AND (t.id IS NULL OR (t.agent_run_id = ar.id AND t.machine_id = ar.machine_id))
                AND (ar.resume_metadata_json -> 'reconciliation_pending')
                    IS DISTINCT FROM 'true'::jsonb
                AND COALESCE(ar.resume_metadata_json ->> 'daemon_stop_resume_phase', '')
@@ -643,11 +645,8 @@ async fn admit(
     else {
         return Ok(None);
     };
-    if let Some(terminal) = row.get::<_, Option<Uuid>>(0)
-        && let Some(terminal) = get_for_update(tx, terminal).await?
-        && (terminal.machine_id != machine_id || terminal.agent_run_id != Some(run.id))
-    {
-        return Ok(None);
+    if let Some(terminal) = row.get::<_, Option<Uuid>>(0) {
+        get_for_update(tx, terminal).await?;
     }
     if let Some(child) = row.get::<_, Option<Uuid>>(1) {
         tx.execute("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", &[&child])
