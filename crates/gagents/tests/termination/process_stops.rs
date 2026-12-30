@@ -484,7 +484,8 @@ fn a_proven_session_process_is_stopped_before_the_run_ends() {
         ..own()
     };
     let other = Fake::reads_as(ProcessIdentity::Mismatched);
-    let [term, kill] = [KillSignal::Term, KillSignal::Kill];
+    let [term, kill, int] = [KillSignal::Term, KillSignal::Kill, KillSignal::Int];
+    let by_int = signalled(PID, int, FoundVia::Run);
     let by_run = signalled(PID, term, FoundVia::Run);
     let by_session = signalled(SESSION, term, FoundVia::TerminalContext);
     for (tool, table, process, sent) in [
@@ -498,27 +499,40 @@ fn a_proven_session_process_is_stopped_before_the_run_ends() {
         // Two groups.
         (
             CANCEL,
-            vec![(PID, own()), (SESSION, stubborn)],
+            vec![(PID, own()), (SESSION, stubborn.clone())],
             by_run,
             vec![(PID, term), (SESSION, term), (SESSION, kill)],
         ),
         // One group gets one signal.
         (
             CANCEL,
-            vec![(PID, own()), (SESSION, grouped)],
+            vec![(PID, own()), (SESSION, grouped.clone())],
             by_run,
+            vec![(PID, term)],
+        ),
+        // The session's process gets SIGTERM whatever was asked, and only its group is killed.
+        (
+            Tool::Signal(int),
+            vec![(PID, Fake::ending_on(&[])), (SESSION, stubborn.clone())],
+            by_int,
+            vec![(PID, int), (SESSION, term), (SESSION, kill)],
+        ),
+        (
+            Tool::Signal(int),
+            vec![(PID, own()), (SESSION, grouped)],
+            by_int,
             vec![(PID, term)],
         ),
         // A process that is not the run's is left alone.
         (
             CANCEL,
-            vec![(PID, own()), (SESSION, other.clone())],
+            vec![(PID, own()), (SESSION, other)],
             by_run,
             vec![(PID, term)],
         ),
         (
             CANCEL,
-            vec![(SESSION, other)],
+            vec![(SESSION, Fake::reads_as(ProcessIdentity::Mismatched))],
             ProcessStop::AlreadyDead { pid: PID },
             vec![],
         ),
@@ -538,6 +552,20 @@ fn a_proven_session_process_is_stopped_before_the_run_ends() {
         assert_eq!(processes.sent(), sent);
         fixture.teardown();
     }
+
+    // The recorded pid is another process now: the session's is stopped, and the run stays.
+    let (fixture, run) = without_terminal("running", &in_context(&json!(SESSION)));
+    let terminal = FakeTerminal::live();
+    let reused = Fake::reads_as(ProcessIdentity::Mismatched);
+    let processes = FakeProcesses::new(&fixture, &[(PID, reused), (SESSION, stubborn)]);
+    let expected = Refusal::ProcessMismatch {
+        pid: PID,
+        found_via: FoundVia::Run,
+        after_term: false,
+    };
+    assert_refused(&fixture, &processes.call(&terminal, CANCEL), &run, expected);
+    assert_eq!(processes.sent(), [(SESSION, term), (SESSION, kill)]);
+    fixture.teardown();
 
     // A session process that outlives SIGKILL keeps the run as it was.
     let (fixture, run) = without_terminal("running", &in_context(&json!(SESSION)));

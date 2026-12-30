@@ -45,9 +45,9 @@ struct Proven<'a> {
     found_via: FoundVia,
 }
 
-/// Signals the run's process, and with `close_terminal` also a proven process of its session
-/// in another group. A process that outlives SIGTERM is killed. `Err` when a proven process
-/// may still be there, or the one found is not provably the run's.
+/// Signals the run's process, and with `close_terminal` also ends a proven process of its
+/// session, by SIGTERM unless SIGKILL was asked. A process that outlives SIGTERM is killed.
+/// `Err` when a proven process may still be there, or the one found is not provably the run's.
 pub(super) async fn stop(
     processes: Processes<'_>,
     target: &Target,
@@ -64,6 +64,8 @@ pub(super) async fn stop(
         return Ok(ProcessStop::NoTarget);
     };
     let mut answer = ProcessStop::AlreadyDead { pid };
+    // Kept until the session's process is stopped, so the agent does not live on.
+    let mut refused = None;
     let mut proven = Vec::new();
     match table.inspect(&named(pid)) {
         ProcessIdentity::Matched { started } => proven.push(Proven {
@@ -73,7 +75,7 @@ pub(super) async fn stop(
         }),
         ProcessIdentity::Exited => {}
         ProcessIdentity::Mismatched | ProcessIdentity::Unverifiable => {
-            return Err(mismatch(pid, found_via, false));
+            refused = Some(mismatch(pid, found_via, false));
         }
     }
     if close_terminal
@@ -92,31 +94,52 @@ pub(super) async fn stop(
         .iter()
         .map(|own| table.group(own.process.pid))
         .collect();
-    for (index, own) in proven.iter().enumerate() {
+    let session = proven
+        .iter()
+        .position(|own| close_terminal && Some(own.process.pid) == target.session_pid);
+    let mut signalled = Vec::new();
+    let mut ending = Vec::new();
+    for (index, own) in proven.into_iter().enumerate() {
         let pid = own.process.pid;
-        if groups[index].is_some() && groups[..index].contains(&groups[index]) {
-            continue;
+        let group = groups[index];
+        let holds_session =
+            session.is_some_and(|at| at == index || group.is_some() && groups[at] == group);
+        let sending = match signal {
+            KillSignal::Hup | KillSignal::Int | KillSignal::Quit if holds_session => {
+                KillSignal::Term
+            }
+            asked => asked,
+        };
+        if group.is_none() || !signalled.contains(&group) {
+            match table.signal_group(&own.process, own.started, sending) {
+                SignalOutcome::Sent => {
+                    signalled.push(group);
+                    if !matches!(answer, ProcessStop::Signalled { .. }) {
+                        answer = ProcessStop::Signalled {
+                            pid,
+                            signal,
+                            found_via: own.found_via,
+                        };
+                    }
+                }
+                SignalOutcome::Gone if index == 0 => answer = ProcessStop::DiedDuringSignal,
+                SignalOutcome::Unproven if index == 0 => {
+                    refused.get_or_insert(mismatch(pid, own.found_via, false));
+                    continue;
+                }
+                SignalOutcome::Denied => return Err(Refusal::ProcessDenied { pid }),
+                SignalOutcome::Gone | SignalOutcome::Unproven => {}
+            }
         }
-        match table.signal_group(&own.process, own.started, signal) {
-            SignalOutcome::Sent if !matches!(answer, ProcessStop::Signalled { .. }) => {
-                answer = ProcessStop::Signalled {
-                    pid,
-                    signal,
-                    found_via: own.found_via,
-                };
-            }
-            SignalOutcome::Gone if index == 0 => answer = ProcessStop::DiedDuringSignal,
-            SignalOutcome::Unproven if index == 0 => {
-                return Err(mismatch(pid, own.found_via, false));
-            }
-            SignalOutcome::Denied => return Err(Refusal::ProcessDenied { pid }),
-            SignalOutcome::Sent | SignalOutcome::Gone | SignalOutcome::Unproven => {}
+        if sending == KillSignal::Term {
+            ending.push(own);
         }
     }
-    if signal == KillSignal::Term {
-        kill_survivors(processes, proven).await?;
+    let ended = kill_survivors(processes, ending).await;
+    match refused {
+        Some(refusal) => Err(refusal),
+        None => ended.map(|()| answer),
     }
-    Ok(answer)
 }
 
 /// The run's pid: the one it recorded, the one its session's terminal context names, or a
