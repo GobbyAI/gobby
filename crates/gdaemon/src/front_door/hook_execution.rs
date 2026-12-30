@@ -852,7 +852,9 @@ impl HookExecution {
                 );
             }
             let notice = if live {
-                self.window_notice(&pool, &adapter, row.as_ref()).await
+                let raised = crate::hook_handlers::event_time(&event);
+                self.window_notice(&pool, &adapter, row.as_ref(), raised)
+                    .await
             } else {
                 None
             };

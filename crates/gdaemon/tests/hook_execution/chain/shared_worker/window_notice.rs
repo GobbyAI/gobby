@@ -338,6 +338,7 @@ fn owner(thread: &Thread, host_pid: u32) -> Result<CodeOwner> {
         thread: thread.id.into(),
         session: uuid(thread.session)?,
         host_pid,
+        submitted_at: chrono::Utc::now(),
     })
 }
 

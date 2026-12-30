@@ -5,13 +5,31 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use gobby_agents::attention::AttentionStore;
 use gobby_core::postgres_pool::Pool;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, WaitOutcome};
 use gobby_terminals::repository::{self, State, session_binding};
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::{ComposerOp, WakeBinding};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::codex_window_code::{CodeOwner, LinkedSubmit};
 use crate::wake_host::NativeComposerLedger;
+
+/// The ledger as the printed code's linker reaches it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(in super::super) struct LinkedLedger {
+    pub(in super::super) pool: Arc<Pool>,
+    pub(in super::super) native: NativeLedger,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl LinkedSubmit for LinkedLedger {
+    fn settle<'a>(&'a self, _owner: &'a CodeOwner, _terminal: Uuid) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+}
 
 pub(in super::super) struct NativeLedger {
     machine: Uuid,

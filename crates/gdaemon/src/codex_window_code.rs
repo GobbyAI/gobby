@@ -13,6 +13,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{AnswerNotice, LiveNotice};
 use gobby_ingress::sessions::seat_search::Seat;
@@ -104,6 +105,8 @@ pub struct CodeOwner {
     pub session: Uuid,
     /// The shared host the thread runs on.
     pub host_pid: u32,
+    /// When the CLI raised the prompt that the code answers.
+    pub submitted_at: DateTime<Utc>,
 }
 
 /// One code, as it was printed.
@@ -244,6 +247,14 @@ pub enum LinkOutcome {
     Refused(LinkRefusal),
 }
 
+/// Settles the submit of the prompt that a code answered. The pane was unknown at the submit, so
+/// the composer ledger could not record it then.
+pub trait LinkedSubmit: Send + Sync {
+    /// `owner`'s prompt was entered in `terminal`, which its code has just linked. Nothing changes
+    /// once the session holds another terminal.
+    fn settle<'a>(&'a self, owner: &'a CodeOwner, terminal: Uuid) -> BoxFut<'a, ()>;
+}
+
 /// Prints codes and binds the panes that show them.
 pub struct WindowLinker {
     pub codes: WindowCodes,
@@ -251,6 +262,8 @@ pub struct WindowLinker {
     host: Arc<dyn RunHost>,
     windows: Arc<dyn HostWindows>,
     turn: Arc<dyn TurnProbe>,
+    /// Present only for the daemon that owns the native composer ledger.
+    submit: Option<Arc<dyn LinkedSubmit>>,
 }
 
 impl WindowLinker {
@@ -266,7 +279,21 @@ impl WindowLinker {
             host,
             windows,
             turn,
+            submit: None,
         }
+    }
+
+    /// Settles the linked prompt through `submit`.
+    pub fn with_linked_submit(self, submit: Arc<dyn LinkedSubmit>) -> Self {
+        Self {
+            submit: Some(submit),
+            ..self
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settles_submits(&self) -> bool {
+        self.submit.is_some()
     }
 
     /// The line for the answer of `owner`'s prompt. The search starts once that answer is sent.

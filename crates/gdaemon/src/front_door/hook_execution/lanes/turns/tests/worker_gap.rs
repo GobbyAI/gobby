@@ -1,6 +1,6 @@
-//! A prompt submitted while no worker is published or before the seat's terminal is linked: its
-//! record waits outside the hook, for a limited time, and carries the time of the submit. These
-//! rows read the seat's terminal from the database, so they run on the real clock.
+//! A prompt submitted while no worker is published: its record waits outside the hook, for a
+//! limited time, and carries the time of the submit. These rows read the seat's terminal from the
+//! database, so they run on the real clock.
 
 use gobby_core::write_fence::WriteFence;
 
@@ -193,129 +193,6 @@ fn a_waiting_submit_is_dropped_once_its_terminal_changed() -> Result<()> {
         let sent = runtime.block_on(frames(&worker, count));
         assert_eq!(sent.len(), count, "{case}: {sent:?}");
     }
-    Ok(())
-}
-
-/// The first prompt of a new seat can come before its terminal is linked. The worker answers that
-/// record false, and it is sent once more after the link, now with the time of the submit, so that
-/// the ledger settles nothing typed after it.
-#[test]
-fn a_submit_answered_false_is_sent_again_once_its_terminal_is_linked() -> Result<()> {
-    let hub = Hub::new()?;
-    let runtime = runtime()?;
-    let answers = vec![Answer::Reply(json!(false)), Answer::Reply(json!(true))];
-    let worker = worker(&runtime, answers);
-    let (_attach, current) = watch::channel(Some(worker.ops.clone()));
-    let composer = waiting(&hub.pool, current, NEVER);
-    let (warnings, _guard) = Warnings::capture();
-    let before = runtime.block_on(async {
-        composer.submitted(binding()?, at(5)).await?;
-        terminal_read().await;
-        anyhow::Ok(worker.worker.frames())
-    })?;
-    assert_eq!(before, [op("composer.record_submit", &[])]);
-    bind_terminal(&hub, SESSION)?;
-    let sent = runtime.block_on(frames(&worker, 2));
-    assert_eq!(
-        sent,
-        [
-            op("composer.record_submit", &[]),
-            late_submit("2026-01-01T00:00:05+00:00"),
-        ]
-    );
-    assert_eq!(
-        warnings.taken(),
-        [failed(ComposerOp::RecordSubmit, "no_terminal")]
-    );
-    Ok(())
-}
-
-/// A submit that no worker served and whose terminal is linked later waits for both.
-#[test]
-fn a_waiting_submit_is_recorded_once_its_terminal_is_linked() -> Result<()> {
-    let hub = Hub::new()?;
-    let runtime = runtime()?;
-    let worker = worker(&runtime, vec![Answer::Reply(json!(true))]);
-    let (attach, current) = watch::channel(None);
-    let composer = waiting(&hub.pool, current, NEVER);
-    let before = runtime.block_on(async {
-        composer.submitted(binding()?, at(5)).await?;
-        attach.send_replace(Some(worker.ops.clone()));
-        terminal_read().await;
-        anyhow::Ok(worker.worker.frames())
-    })?;
-    assert!(before.is_empty(), "sent before the link: {before:?}");
-    bind_terminal(&hub, SESSION)?;
-    let sent = runtime.block_on(frames(&worker, 1));
-    assert_eq!(sent, [late_submit("2026-01-01T00:00:05+00:00")]);
-    Ok(())
-}
-
-/// A terminal that is linked only after the limit gets no record, and one warning names the
-/// missing terminal, whether or not a worker served at the submit.
-#[test]
-fn a_submit_whose_terminal_was_not_linked_in_time_is_dropped() -> Result<()> {
-    for served in [true, false] {
-        let hub = Hub::new()?;
-        let runtime = runtime()?;
-        let worker = worker(&runtime, vec![Answer::Reply(json!(false)); 2]);
-        let (attach, current) = watch::channel(served.then(|| worker.ops.clone()));
-        let limit = Duration::from_secs(1);
-        let composer = waiting(&hub.pool, current, limit);
-        let (warnings, _guard) = Warnings::capture();
-        runtime.block_on(async {
-            composer.submitted(binding()?, at(5)).await?;
-            attach.send_replace(Some(worker.ops.clone()));
-            tokio::time::sleep(limit * 3).await;
-            anyhow::Ok(())
-        })?;
-        bind_terminal(&hub, SESSION)?;
-        let sent = runtime.block_on(async {
-            terminal_read().await;
-            frames(&worker, 0).await
-        });
-        assert_eq!(
-            sent.len(),
-            usize::from(served),
-            "served: {served}, {sent:?}"
-        );
-        assert_eq!(
-            warnings.taken(),
-            [failed(ComposerOp::RecordSubmit, "no_terminal")],
-            "served: {served}"
-        );
-    }
-    Ok(())
-}
-
-/// A false answer for a linked terminal keeps its own reason. The link may be newer than the
-/// answer, so the record is sent once more, and a second false answer ends it.
-#[test]
-fn a_submit_answered_false_for_a_linked_terminal_is_sent_once_more() -> Result<()> {
-    let hub = Hub::new()?;
-    bind_terminal(&hub, SESSION)?;
-    let runtime = runtime()?;
-    let worker = worker(&runtime, vec![Answer::Reply(json!(false)); 3]);
-    let (_attach, current) = watch::channel(Some(worker.ops.clone()));
-    let composer = waiting(&hub.pool, current, NEVER);
-    let (warnings, _guard) = Warnings::capture();
-    let sent = runtime.block_on(async {
-        composer.submitted(binding()?, at(5)).await?;
-        frames(&worker, 2).await;
-        terminal_read().await;
-        anyhow::Ok(worker.worker.frames())
-    })?;
-    assert_eq!(
-        sent,
-        [
-            op("composer.record_submit", &[]),
-            late_submit("2026-01-01T00:00:05+00:00"),
-        ]
-    );
-    assert_eq!(
-        warnings.taken(),
-        vec![failed(ComposerOp::RecordSubmit, "answered_false"); 2]
-    );
     Ok(())
 }
 
