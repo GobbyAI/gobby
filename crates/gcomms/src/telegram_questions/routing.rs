@@ -8,7 +8,7 @@ use crate::telegram_formatting::py_strip;
 
 use super::{
     AGENT_OFFLINE, ALREADY_RESOLVED, ANSWER_REMAINING, ANSWERED, CHOOSE_OTHER, Delivery, Prompt,
-    PromptState, QuestionError, TELEGRAM, TelegramQuestionController, id_text, refresh, registry,
+    PromptState, QuestionError, TELEGRAM, TelegramQuestionController, refresh, registry,
     same_live_channel, truthy,
 };
 
@@ -29,7 +29,7 @@ impl TelegramQuestionController {
         {
             return Ok(QuestionRoute::NoMatch);
         }
-        let Some((prompt, source)) = self.typed_prompt(channel, message).await? else {
+        let Some(prompt) = self.typed_prompt(channel, message).await? else {
             return Ok(QuestionRoute::NoMatch);
         };
         let Some(prompt) = prompt.filter(|prompt| message.session_id == Some(prompt.session_id))
@@ -37,14 +37,10 @@ impl TelegramQuestionController {
             return Ok(QuestionRoute::Terminal(Feedback::AlreadyResolved));
         };
         let state = prompt.state.lock().await;
-        let Some(delivery) = bound_delivery(channel, message, &prompt, &state, source.as_ref())
-            .filter(|_| !state.resolved)
+        let Some(delivery) = channel_delivery(channel, message, &state).filter(|_| !state.resolved)
         else {
             return Ok(QuestionRoute::Terminal(Feedback::AlreadyResolved));
         };
-        if !self.current_binding(&prompt, delivery).await? {
-            return Ok(QuestionRoute::Terminal(Feedback::AlreadyResolved));
-        }
         let (question_index, question_key) = match typed_question_index(&state, &prompt.questions) {
             Ok(question) => question,
             Err(feedback) => return Ok(QuestionRoute::Terminal(feedback)),
@@ -65,7 +61,8 @@ impl TelegramQuestionController {
         }))
     }
 
-    /// Applies an answer only while its original prompt and delivery are still bound.
+    /// Applies an answer only while its original prompt is open and its delivery's channel is
+    /// still the same live one.
     pub async fn apply_claim(
         &self,
         channel: &ChannelConfig,
@@ -109,7 +106,8 @@ impl TelegramQuestionController {
             delivery.message_id == *delivery_message_id
                 && at_destination(channel, delivery, chat_id, thread_id.as_deref())
         });
-        let Some(delivery) = deliveries.next().filter(|_| deliveries.next().is_none()) else {
+        let delivery = deliveries.next().filter(|_| deliveries.next().is_none());
+        let Some(delivery) = delivery else {
             return Ok(AppliedQuestion::Stale);
         };
         let active = self.comms.channel_by_name(&channel.name).await?;
@@ -126,11 +124,7 @@ impl TelegramQuestionController {
             }
         } else {
             let answer = py_strip(&message.content);
-            if state.resolved
-                || state.other != Some(*question_index)
-                || answer.is_empty()
-                || !self.current_binding(&prompt, delivery).await?
-            {
+            if state.resolved || state.other != Some(*question_index) || answer.is_empty() {
                 return Ok(AppliedQuestion::Stale);
             }
             state.answers.insert(question_key.clone(), json!(answer));
@@ -185,18 +179,6 @@ impl TelegramQuestionController {
         }
     }
 
-    pub(super) async fn current_binding(
-        &self,
-        prompt: &Prompt,
-        delivery: &Delivery,
-    ) -> Result<bool, QuestionError> {
-        let current = self
-            .comms
-            .attached_destination(delivery.channel_id, prompt.session_id)
-            .await?;
-        Ok(current.as_deref() == Some(delivery.destination.as_str()))
-    }
-
     pub(super) async fn finish_answer(
         &self,
         prompt: &Prompt,
@@ -229,30 +211,15 @@ impl Feedback {
     }
 }
 
-pub(super) fn bound_delivery<'a>(
+/// The question's delivery on the channel the answer came from, wherever the session is attached
+/// by now (Python compares the channel alone).
+pub(super) fn channel_delivery<'a>(
     channel: &ChannelConfig,
     message: &CommsMessage,
-    prompt: &Prompt,
     state: &'a PromptState,
-    source: Option<&CommsMessage>,
 ) -> Option<&'a Delivery> {
-    if message.channel_id != channel.id {
-        return None;
-    }
-    let meta = &message.metadata_json;
-    let chat = meta.get("chat_id").and_then(id_text)?;
-    let thread = meta.get("message_thread_id").and_then(id_text);
-    let source_id = meta.get("callback_source_id").and_then(Value::as_str);
-    if let Some(session) = meta.get("callback_session_id").and_then(Value::as_str)
-        && session != prompt.session_id.to_string()
-    {
-        return None;
-    }
-    state.deliveries.iter().find(|delivery| {
-        at_destination(channel, delivery, &chat, thread.as_deref())
-            && source_id.is_none_or(|id| id == delivery.message_id.to_string())
-            && source.is_none_or(|source| source.id == delivery.message_id)
-    })
+    let mut deliveries = state.deliveries.iter();
+    deliveries.find(|sent| sent.channel_id == channel.id && message.channel_id == channel.id)
 }
 
 fn at_destination(
