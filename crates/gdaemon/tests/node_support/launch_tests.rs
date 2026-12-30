@@ -1091,12 +1091,12 @@ async fn dispatch_refused_prompt_transport(transport: &str) -> Result<Value> {
 }
 
 #[cfg(unix)]
-struct LaunchFixture {
+struct LaunchFixture<H = fake_gterm::FakeGterm> {
     tree: SrtTree,
     context: LaunchContext,
     payload: SpawnPayload,
     agents: Arc<NodeAgents>,
-    host: fake_gterm::FakeGterm,
+    host: H,
     /// The policy compile's entry marker and release file, when the compile is held.
     policy: Option<(PathBuf, PathBuf)>,
     _monitor: StopMonitor,
@@ -1124,6 +1124,20 @@ impl LaunchFixture {
     }
 
     async fn build_case(block_policy: bool, case: &str) -> Result<Self> {
+        Self::build_case_with_host(block_policy, case, |home| async move {
+            fake_gterm::FakeGterm::start(&home).await
+        })
+        .await
+    }
+}
+
+#[cfg(unix)]
+impl<H> LaunchFixture<H> {
+    async fn build_case_with_host<F: std::future::Future<Output = Result<H>>>(
+        block_policy: bool,
+        case: &str,
+        start_host: impl FnOnce(PathBuf) -> F,
+    ) -> Result<Self> {
         let mut payload = CommandCase::new(case)?.payload;
         let root = tempfile::tempdir()?;
         let (mut tree, inputs) =
@@ -1210,7 +1224,7 @@ impl LaunchFixture {
                 }))?,
             )?;
         }
-        let host = fake_gterm::FakeGterm::start(&home).await?;
+        let host = start_host(home.clone()).await?;
         let agents = Arc::new(NodeAgents::open(&home)?);
         {
             let mut state = agents.state.lock().await;
@@ -1342,6 +1356,93 @@ async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() ->
             .count(),
         1
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn start_reservation_test_host(home: PathBuf) -> Result<tokio::process::Child> {
+    use gobby_daemon::nodes::agents::host::HostControl;
+    use std::process::Stdio;
+
+    let gterm = Path::new(env!("CARGO_BIN_EXE_gdaemon")).with_file_name("gterm");
+    fs::write(
+        home.join("bootstrap.yaml"),
+        "api_key: reservation-fixture\n",
+    )?;
+    let mut host = tokio::process::Command::new(gterm)
+        .args(["host", "--socket-dir"])
+        .arg(&home)
+        .env_clear()
+        .env("GOBBY_HOME", &home)
+        .env("GTERM_LOG_FILE", home.join("gterm.log"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(home.join("gterm.stderr"))?)
+        .kill_on_drop(true)
+        .spawn()
+        .context("start gterm fixture built in this checkout")?;
+    let control = HostControl::new(&home);
+    wait_until(Duration::from_secs(10), || async {
+        Ok(control.connect().await.is_ok())
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "gterm startup status: {:?}; stderr: {}",
+            host.try_wait(),
+            fs::read_to_string(home.join("gterm.stderr")).unwrap_or_default()
+        )
+    })?;
+    Ok(host)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_launch_reserves_and_commits_on_real_gterm() -> Result<()> {
+    use gobby_daemon::nodes::agents::host::HostControl;
+
+    let fixture =
+        LaunchFixture::build_case_with_host(false, "claude-fresh", start_reservation_test_host)
+            .await?;
+    let marker = fixture.agents.home.join("child-started");
+    monitor_node(
+        &fixture.tree,
+        &format!(
+            "case \" $* \" in\n  *' --preflight '*) exit 0 ;;\nesac\nprintf started > '{}'\nexec /bin/sleep 12\n",
+            marker.display()
+        ),
+    )?;
+    fixture.launch().await.context("real node launch")?;
+    let mut client = HostControl::new(&fixture.agents.home).connect().await?;
+    let info = client.list().await?;
+    let terminal = info
+        .terminals
+        .iter()
+        .find(|row| row["terminal_id"] == fixture.payload.terminal_id)
+        .context("real inventory contains the node terminal")?;
+    assert_eq!(terminal["spawn_key"], fixture.payload.run_id);
+    assert_eq!(terminal["commit_state"], "committed");
+    assert!(
+        terminal["reservation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    wait_until(Duration::from_secs(5), || async {
+        match fs::read_to_string(&marker) {
+            Ok(text) => Ok(text == "started"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await?;
+    client
+        .kill(
+            terminal["host_terminal_id"]
+                .as_str()
+                .context("host terminal ID")?,
+            0,
+        )
+        .await?;
     Ok(())
 }
 
