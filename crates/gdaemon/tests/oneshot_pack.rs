@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -317,5 +317,104 @@ fn pack_refuses_unusable_output_before_postgres_probe() -> anyhow::Result<()> {
             "preflight acquired a maintenance claim"
         );
     }
+    Ok(())
+}
+
+fn pack_fixture_home(root: &Path, bootstrap: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let home = root.join("home");
+    let account = root.join("operator");
+    fs::create_dir(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(account.join(".gobby"))?;
+    fs::write(account.join(".gobby/bootstrap.yaml"), b"{}\n")?;
+    let path = home.join("bootstrap.yaml");
+    fs::write(&path, bootstrap)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    fs::create_dir(root.join(".gobby"))?;
+    fs::write(root.join(".gobby/project.json"), b"{}\n")?;
+    Ok((home, account))
+}
+
+#[test]
+fn pack_dry_run_lists_the_current_project_state() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (home, account) =
+        pack_fixture_home(root.path(), &format!("database_url: {FIXTURE_DATABASE}\n"))?;
+    let arguments = [
+        "pack".to_owned(),
+        "--dry-run".to_owned(),
+        "--no-docker".to_owned(),
+    ];
+    let child = fixture_process(&account, &home, root.path(), &arguments)?.output()?;
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let stdout = String::from_utf8(child.stdout)?;
+    assert!(
+        stdout.contains("project-gobby/ (3B, 1 file"),
+        "project state was absent from preview: {stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn pack_without_a_database_includes_project_state_and_no_postgres_payload() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (home, account) = pack_fixture_home(root.path(), "{}\n")?;
+    let output = root.path().join("out.tar.gz");
+    let arguments = [
+        "pack".to_owned(),
+        output.display().to_string(),
+        "--no-docker".to_owned(),
+    ];
+    let preview = [arguments.as_slice(), &["--dry-run".to_owned()]].concat();
+    let child = fixture_process(&account, &home, root.path(), &arguments)?.output()?;
+    assert!(
+        child.status.success(),
+        "pack requires a database even though none is configured: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let listing = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(&output)
+        .output()?;
+    assert!(listing.status.success(), "cannot list the produced archive");
+    let listing = String::from_utf8(listing.stdout)?;
+    assert!(
+        listing
+            .lines()
+            .any(|name| name == "project-gobby/project.json"),
+        "{listing}"
+    );
+    assert!(!listing.contains("gobby/postgres/"), "{listing}");
+    let manifest = std::process::Command::new("tar")
+        .arg("-xOzf")
+        .arg(&output)
+        .arg("gobby/manifest.json")
+        .output()?;
+    assert!(
+        manifest.status.success(),
+        "cannot read the produced archive manifest"
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest.stdout)?;
+    assert_eq!(manifest["postgres_backup"], false, "{manifest}");
+
+    let child = fixture_process(&account, &home, root.path(), &preview)?
+        .env("GOBBY_ARCHIVE_PREFLIGHT", "1")
+        .output()?;
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let child = fixture_process(&account, &home, root.path(), &preview)?.output()?;
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(!String::from_utf8(child.stdout)?.contains("gobby/postgres/"));
     Ok(())
 }

@@ -57,7 +57,9 @@ mod lifecycle {
 
     use super::OperatorContext;
     use crate::command::operator::OperatorOutput;
-    use crate::command::pack::{pack_with_admission, unpack_with_admission, unpack_with_lifecycle};
+    use crate::command::pack::{
+        pack_with_admission, transact, unpack_with_admission, unpack_with_lifecycle, Verb,
+    };
 
     const REQUEST_LIMIT: Duration = Duration::from_secs(4);
     const PROTECTED: &str = "/api/admin/cron/protected-runs";
@@ -357,7 +359,10 @@ esac
 case " $* " in
     *' --dry-run '*) exit 0 ;;
 esac
-[ "$1" = unpack ] || exit 98
+case "$1" in
+    pack|unpack) ;;
+    *) exit 98 ;;
+esac
 "#;
         fs::write(&gdaemon, format!("{wrapper}{child}"))?;
         fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o755))?;
@@ -442,6 +447,7 @@ esac
     }
 
     const SIGNAL_FIXTURE: &str = "GOBBY_TEST_ARCHIVE_SIGNAL_FIXTURE";
+    const SIGNAL_VERB: &str = "GOBBY_TEST_ARCHIVE_SIGNAL_VERB";
 
     #[tokio::test]
     async fn archive_signal_fixture() -> Result<()> {
@@ -466,8 +472,23 @@ exit 98
             .context("fixture daemon lock")?;
         let started = context.bin_dir.join("started");
         let terminated = context.bin_dir.join("terminated");
-        let output = unpack_with_lifecycle(
-            &[archive(root)?, "--no-postgres".to_owned()],
+        let (verb, arguments) = match std::env::var(SIGNAL_VERB)?.as_str() {
+            "pack" => (
+                Verb::Pack,
+                vec![
+                    root.join("out.tar.gz").display().to_string(),
+                    "--no-docker".to_owned(),
+                ],
+            ),
+            "unpack" => (
+                Verb::Unpack,
+                vec![archive(root)?, "--no-postgres".to_owned()],
+            ),
+            verb => anyhow::bail!("unrecognized fixture verb: {verb}"),
+        };
+        let output = transact(
+            verb,
+            &arguments,
             &context,
             async || {
                 drop(claim);
@@ -489,6 +510,15 @@ exit 98
 
     #[tokio::test]
     async fn interrupt_reaps_archive_child_before_restarting() -> Result<()> {
+        interrupt_and_expect_recovery("unpack").await
+    }
+
+    #[tokio::test]
+    async fn interrupt_reaps_pack_child_before_restarting() -> Result<()> {
+        interrupt_and_expect_recovery("pack").await
+    }
+
+    async fn interrupt_and_expect_recovery(verb: &str) -> Result<()> {
         let (_, module) = module_path!()
             .split_once("::")
             .context("test module path")?;
@@ -500,6 +530,7 @@ exit 98
                 .args(["--exact", "--nocapture"])
                 .arg(format!("{module}::archive_signal_fixture"))
                 .env(SIGNAL_FIXTURE, root.path())
+                .env(SIGNAL_VERB, verb)
                 .kill_on_drop(true)
                 .spawn()?;
             let fixture_pid = fixture.id().context("fixture process ID")?.to_string();
