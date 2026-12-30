@@ -17,8 +17,99 @@ use uuid::Uuid;
 use super::RuntimeView;
 use super::chat_backend::ChatComms;
 use super::chat_transport::reply_metadata;
-use super::outbound::{NativeSend, Outgoing};
+use super::outbound::{NativeSend, NewFile, Outgoing};
 use super::telegram::TelegramComms;
+
+#[cfg(test)]
+mod telegram_reply_tests;
+
+/// Speech was available but did not produce a voice note.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("Telegram reply speech failed")]
+pub struct TelegramReplySpeechError;
+
+/// Supplies Telegram-ready Ogg Opus audio for the current speech provider.
+pub trait TelegramReplySpeech: Send + Sync {
+    /// Returns `Ok(None)` when the current configuration has no provider.
+    fn synthesize_ogg<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<Option<Vec<u8>>, TelegramReplySpeechError>>;
+}
+
+/// The attachment and attribution for one completed Telegram chat reply.
+pub struct TelegramVoiceNote<'a> {
+    pub caption: &'a str,
+    pub session: Option<Uuid>,
+    pub filename: &'static str,
+    pub content_type: &'static str,
+    pub metadata: Map<String, Value>,
+    pub bytes: Vec<u8>,
+}
+
+/// Sends a voice note through the channel that admitted the turn.
+pub trait TelegramVoiceDelivery: Send + Sync {
+    /// Succeeds when the recorded attachment message has status `sent`.
+    fn send_voice_note<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        note: TelegramVoiceNote<'a>,
+    ) -> BoxFut<'a, Result<(), PlatformError>>;
+}
+
+pub(super) struct TelegramReplyVoice {
+    speech: Arc<dyn TelegramReplySpeech>,
+    delivery: Arc<dyn TelegramVoiceDelivery>,
+}
+
+impl TelegramReplyVoice {
+    pub(super) fn new(
+        speech: Arc<dyn TelegramReplySpeech>,
+        delivery: Arc<dyn TelegramVoiceDelivery>,
+    ) -> Self {
+        Self { speech, delivery }
+    }
+
+    pub(super) async fn try_send(
+        &self,
+        context: &ResponderContext,
+        caption: &str,
+        session: Option<Uuid>,
+    ) -> bool {
+        let bytes = match self.speech.synthesize_ogg(caption).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return false,
+            Err(error) => {
+                tracing::warn!(%error, "could not synthesize a Telegram voice note; falling back to text");
+                return false;
+            }
+        };
+        let note = TelegramVoiceNote {
+            caption,
+            session,
+            filename: "reply.ogg",
+            content_type: "audio/ogg",
+            metadata: Map::from_iter([
+                (
+                    "platform_destination".into(),
+                    Value::String(context.conversation_id.clone()),
+                ),
+                ("voice_note".into(), Value::Bool(true)),
+            ]),
+            bytes,
+        };
+        if self
+            .delivery
+            .send_voice_note(&context.channel, note)
+            .await
+            .is_err()
+        {
+            tracing::warn!("could not send a Telegram voice note; falling back to text");
+            return false;
+        }
+        true
+    }
+}
 
 pub(super) struct NativeChatComms {
     pub(super) pool: Arc<Pool>,
@@ -68,6 +159,41 @@ impl NativeChatComms {
             // The sender logged why.
             _ => Err(PlatformError),
         }
+    }
+}
+
+impl TelegramVoiceDelivery for NativeChatComms {
+    fn send_voice_note<'a>(
+        &'a self,
+        original: &'a ChannelConfig,
+        note: TelegramVoiceNote<'a>,
+    ) -> BoxFut<'a, Result<(), PlatformError>> {
+        Box::pin(async move {
+            let channel = self.active(&original.name)?;
+            if channel.config.id != original.id || channel.config.channel_type != "telegram" {
+                return Err(PlatformError);
+            }
+            let session = note.session.map(|session| session.to_string());
+            let file = NewFile {
+                filename: note.filename.into(),
+                content_type: note.content_type.into(),
+                bytes: note.bytes,
+            };
+            match self
+                .sender
+                .send_file(
+                    channel,
+                    session.as_deref(),
+                    note.caption,
+                    note.metadata,
+                    file,
+                )
+                .await
+            {
+                Ok((message, _)) if message.status == "sent" => Ok(()),
+                _ => Err(PlatformError),
+            }
+        })
     }
 }
 
