@@ -151,6 +151,18 @@ impl Tools {
             .run(self.waiter.wait(id, Some(LIMIT), &reads))
             .expect("the run settles")
     }
+
+    /// Resumes a run that has its outcome. Its worker may still be delivering that outcome,
+    /// and until it ends the tool answers that the run is active.
+    fn resume_ended(&self, fixture: &Fixture, context: &ToolContext, id: Uuid) -> Value {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let answer = self.call(fixture, RESUME, context.clone(), json!({"run_id": id}));
+            if answer.get("message").is_none() || Instant::now() >= deadline {
+                return answer;
+            }
+        }
+    }
 }
 
 fn context(session: Option<Uuid>, project: Uuid) -> ToolContext {
@@ -289,12 +301,16 @@ fn seed_case(fixture: &Fixture, name: &str) -> Result<Case> {
     for file in steps.iter().filter_map(|step| step["sql"].as_str()) {
         sql.push_str(&fs::read_to_string(corpus().join("seeds").join(file))?);
     }
-    // Every seeded row names its own id and then its project.
-    let project = sql
-        .split_once("VALUES ('")
-        .and_then(|(_, row)| row.split("', '").nth(1))
-        .and_then(|text| Uuid::parse_str(text.get(..36)?).ok())
-        .context("the project of the case")?;
+    let project = if sql.contains("INSERT INTO projects") {
+        // The case names a project without a checkout. Its caller belongs to another one.
+        Uuid::new_v4()
+    } else {
+        // Every seeded row names its own id and then its project.
+        sql.split_once("VALUES ('")
+            .and_then(|(_, row)| row.split("', '").nth(1))
+            .and_then(|text| Uuid::parse_str(text.get(..36)?).ok())
+            .context("the project of the case")?
+    };
     let session = Uuid::new_v4();
     let checkout = tempfile::tempdir()?;
     let root = checkout.path().canonicalize()?;
@@ -307,12 +323,10 @@ fn seed_case(fixture: &Fixture, name: &str) -> Result<Case> {
          VALUES ($1, $2, $3, 'codex', $4)",
         &[&session, &session.to_string(), &MACHINE, &project],
     );
-    if !name.ends_with("_unresolved_checkout") {
-        fixture.query(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
-            &[&MACHINE, &project, &root.to_str().context("UTF-8 root")?],
-        );
-    }
+    fixture.query(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&MACHINE, &project, &root.to_str().context("UTF-8 root")?],
+    );
     fs::create_dir_all(root.join(".gobby/plans"))?;
     fs::write(
         root.join(".gobby/project.json"),
@@ -933,12 +947,7 @@ fn resume_leaves_a_failed_run_to_its_active_worker() -> Result<()> {
     assert_eq!(state(&fixture), before);
 
     fixture.sql("SELECT pg_advisory_unlock(27583)");
-    let deadline = Instant::now() + LIMIT;
-    let mut answer = resume();
-    while answer == busy && Instant::now() < deadline {
-        answer = resume();
-    }
-    assert_eq!(answer, running);
+    assert_eq!(tools.resume_ended(&fixture, &caller, id), running);
     Ok(())
 }
 
@@ -1000,7 +1009,7 @@ fn resume_applies_a_failed_run_that_has_a_spec() -> Result<()> {
     assert!(admitted["plan_checkout"].is_object() || admitted["plan_checkout"].is_string());
 
     let caller = foreign(&fixture);
-    let answer = tools.call(&fixture, RESUME, caller, json!({"run_id": id}));
+    let answer = tools.resume_ended(&fixture, &caller, id);
     assert_eq!(answer, json!({"run_id": id, "status": "running"}));
     assert_eq!(tools.outcome(&fixture, id)["status"], "completed");
     assert_eq!(options(), admitted);
@@ -1039,7 +1048,8 @@ fn resume_does_not_apply_over_existing_output() -> Result<()> {
         &[&id],
     );
 
-    tools.call(&fixture, RESUME, caller, json!({"run_id": id}));
+    let answer = tools.resume_ended(&fixture, &caller, id);
+    assert_eq!(answer, json!({"run_id": id, "status": "running"}));
     assert_eq!(tools.outcome(&fixture, id)["status"], "failed");
     let children = fixture.query("SELECT id FROM tasks WHERE parent_task_id = $1", &[&ROOT]);
     assert_eq!(children.len(), 1);
