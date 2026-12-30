@@ -26,8 +26,10 @@ use crate::termination::{SandboxViolations, TerminationIntent};
 
 /// What only the daemon side knows about a run that is about to end.
 pub struct BlockedRunFacts {
-    /// `None` when the run has no terminal.
-    pub terminal: Option<Arc<dyn RunTerminal>>,
+    /// The machine the host answers for, which the run and its terminal must be on.
+    pub machine_id: Uuid,
+    /// The run's terminal and its id. `None` when the run has no terminal.
+    pub terminal: Option<(Uuid, Arc<dyn RunTerminal>)>,
     /// Tool calls, then turns.
     pub counters: [i32; 2],
     /// `None` when the run has no trusted violation log, which keeps a stored count.
@@ -197,7 +199,7 @@ impl Shared {
             held_terminals: &facts.held_terminals,
         };
         let stopped = match &facts.terminal {
-            Some(terminal) => {
+            Some((_, terminal)) => {
                 capture_then_stop(&self.pool, terminal.as_ref(), &request.intent).await?
             }
             None => StoppedTerminal {

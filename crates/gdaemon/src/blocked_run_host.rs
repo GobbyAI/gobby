@@ -82,8 +82,11 @@ impl<S: SpawnOwners + Send> DaemonBlockedRuns<S> {
             "the spawn owners answered about another terminal"
         );
         Ok(BlockedRunFacts {
+            machine_id: self.hub,
             terminal: terminal_id.map(|terminal| {
-                Arc::new(self.terminals.terminal(run_id, terminal)) as Arc<dyn RunTerminal>
+                let port: Arc<dyn RunTerminal> =
+                    Arc::new(self.terminals.terminal(run_id, terminal));
+                (terminal, port)
             }),
             counters: COUNTERS,
             sandbox_violations,

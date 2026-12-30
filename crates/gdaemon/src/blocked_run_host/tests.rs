@@ -178,6 +178,7 @@ async fn a_run_without_a_terminal_answers_pythons_zero_counters_and_asks_no_owne
     let (facts, asked) = read(&hub, RUN, None).await;
 
     let facts = facts.expect("the run's facts");
+    assert_eq!(facts.machine_id, HUB);
     assert!(facts.terminal.is_none());
     assert_eq!(
         facts.counters,
@@ -200,7 +201,9 @@ async fn a_runs_terminal_is_held_only_while_its_spawn_is_in_doubt() -> Result<()
 
         let facts = facts.expect("the run's facts");
         assert!(
-            facts.terminal.is_some(),
+            facts
+                .terminal
+                .is_some_and(|(terminal, _)| terminal == TERMINAL),
             "the run's terminal can be stopped"
         );
         assert_eq!(facts.held_terminals, held);

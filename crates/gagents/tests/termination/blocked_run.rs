@@ -12,6 +12,7 @@ use super::*;
 
 const REFUSAL: &str = "synthetic third identical refusal";
 const UNAVAILABLE: Result<(), DriverError> = Err(DriverError::SeamUnavailable);
+const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 
 /// Whether `event` happened before the test gave up on it.
 async fn happened(event: &Notify) -> bool {
@@ -44,7 +45,8 @@ impl BlockedRunHost for Host {
             let reply = self.replies.lock().expect("host replies").pop_front();
             match reply {
                 Some(Reply::Terminal(terminal)) => Ok(BlockedRunFacts {
-                    terminal,
+                    machine_id: MACHINE,
+                    terminal: terminal.map(|terminal| (terminal_for(run_id), terminal)),
                     counters: [3, 4],
                     sandbox_violations: Some(COUNTED),
                     held_terminals: vec![terminal_for(HELD_RUN)],
@@ -225,6 +227,7 @@ fn a_third_refusal_ends_the_run_and_hands_it_off() {
 fn a_dropped_call_still_ends_the_run() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     let terminal = Arc::new(HeldTerminal::live());
     let binding = Binding::new(&fixture, [on(&terminal)]);
     let (stopping, delivered) = runtime().block_on(async {
@@ -253,6 +256,7 @@ fn a_dropped_call_still_ends_the_run() {
 fn a_repeated_call_changes_nothing() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     let terminal = Arc::new(HeldTerminal::live());
     let late_terminal = Arc::new(FakeTerminal::live());
     let binding = Binding::new(&fixture, [on(&terminal), on(&late_terminal)]);
@@ -287,6 +291,7 @@ fn a_repeated_call_changes_nothing() {
 fn a_failed_ending_is_tried_again_by_the_next_call() {
     let fixture = Fixture::new();
     fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
     let stuck = Arc::new(FakeTerminal {
         stop: StopReply::Fails,
         ..FakeTerminal::live()
@@ -318,6 +323,179 @@ fn a_failed_ending_is_tried_again_by_the_next_call() {
     assert_eq!(terminal.effects(), ["capture", "stop"]);
     assert_eq!(ended["status"], json!("error"));
     assert_eq!(deliveries, [failed_delivery()]);
+}
+
+/// Every host call names the attempt the run held when its ending was admitted.
+#[test]
+fn every_host_call_is_bound_to_the_runs_attempt() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    fixture.change_binding(&format!(
+        "UPDATE terminals SET attempt_generation = 7 WHERE id = '{}'",
+        terminal_for(RUN)
+    ));
+    let terminal = Arc::new(FakeTerminal::holding(7, None));
+    let binding = Binding::new(&fixture, [on(&terminal)]);
+    let outcome = runtime().block_on(binding.fail(RUN));
+    drop(binding);
+    fixture.teardown();
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(terminal.effects(), ["capture", "stop"]);
+    for (call, bound) in terminal.calls() {
+        let bound = bound.map(|bound| (bound.terminal_id, bound.attempt_generation));
+        assert_eq!(bound, Some((terminal_for(RUN), 7)), "{call}");
+    }
+}
+
+/// The terminal must be the one the run names, on the host's machine and owned by the run.
+/// Otherwise no host is called and no intent is stored.
+#[test]
+fn a_terminal_that_is_not_the_runs_own_is_never_touched() {
+    let other_machine = "60000000-0000-0000-0000-000000000002";
+    let terminal_row = terminal_for(RUN);
+    let cases = [
+        (
+            "owned by no run",
+            vec![format!(
+                "UPDATE terminals SET agent_run_id = NULL WHERE id = '{terminal_row}'"
+            )],
+            true,
+        ),
+        (
+            "on another machine",
+            vec![
+                format!(
+                    "INSERT INTO machines (id, hostname, owner_user_id) VALUES
+                       ('{other_machine}', 'other', '50000000-0000-0000-0000-000000000001')"
+                ),
+                format!(
+                    "UPDATE terminals SET machine_id = '{other_machine}'
+                     WHERE id = '{terminal_row}'"
+                ),
+            ],
+            true,
+        ),
+        (
+            "no longer the run's",
+            vec![format!(
+                "UPDATE agent_runs SET terminal_id = NULL WHERE id = '{RUN}'"
+            )],
+            true,
+        ),
+        ("appeared after the facts", Vec::new(), false),
+    ]
+    .map(|(case, statements, named)| {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        fixture.seed_terminal(RUN, "live");
+        for statement in &statements {
+            fixture.change_binding(statement);
+        }
+        let before = stored_run(&fixture, RUN);
+        let terminal = Arc::new(FakeTerminal::live());
+        let reply = if named {
+            on(&terminal)
+        } else {
+            Reply::Terminal(None)
+        };
+        let binding = Binding::new(&fixture, [reply]);
+        let outcome = runtime().block_on(binding.fail(RUN));
+        let deliveries = binding.deliveries();
+        drop(binding);
+        let after = stored_run(&fixture, RUN);
+        fixture.teardown();
+        (case, outcome, terminal.calls(), deliveries, before, after)
+    });
+    for (case, outcome, calls, deliveries, before, after) in cases {
+        assert_eq!(outcome, UNAVAILABLE, "{case}");
+        assert!(calls.is_empty(), "{case}: {calls:?}");
+        assert!(deliveries.is_empty(), "{case}: {deliveries:?}");
+        assert_eq!(after, before, "{case}");
+    }
+}
+
+/// The run or its terminal's attempt is replaced while the ending is at work. The replacement
+/// keeps running and keeps no intent that a later reconciliation could carry out on it.
+#[test]
+fn a_replacement_is_not_ended_and_keeps_no_intent() {
+    let restarted =
+        format!("UPDATE agent_runs SET started_at = to_timestamp(99) WHERE id = '{RUN}'");
+    let respawned = format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+        terminal_for(RUN)
+    );
+    let cases = [
+        (
+            "run restarted",
+            Some(("capture", restarted)),
+            None,
+            &["capture"][..],
+        ),
+        ("host holds the next attempt", None, Some(0), &[][..]),
+        (
+            "attempt replaced after the stop",
+            Some(("stop", respawned)),
+            None,
+            &["capture", "stop"][..],
+        ),
+    ]
+    .map(|(case, rival, respawn_at, effects)| {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        fixture.seed_terminal(RUN, "live");
+        let mut terminal = FakeTerminal::holding(1, respawn_at);
+        if let Some((during, statement)) = rival {
+            terminal = terminal.meanwhile(&fixture, during, statement);
+        }
+        let terminal = Arc::new(terminal);
+        let binding = Binding::new(&fixture, [on(&terminal)]);
+        let outcome = runtime().block_on(binding.fail(RUN));
+        let deliveries = binding.deliveries();
+        drop(binding);
+        let run = stored_run(&fixture, RUN);
+        fixture.teardown();
+        (case, outcome, terminal.effects(), effects, deliveries, run)
+    });
+    for (case, outcome, seen, effects, deliveries, run) in cases {
+        assert_eq!(outcome, UNAVAILABLE, "{case}");
+        assert_eq!(seen, effects, "{case}");
+        assert!(deliveries.is_empty(), "{case}: {deliveries:?}");
+        assert_eq!(run["status"], json!("running"), "{case}");
+        for field in [
+            "pending_terminal_action",
+            "pending_terminal_reason",
+            "termination_requested_at",
+        ] {
+            assert_eq!(run[field], Value::Null, "{case}: {field}");
+        }
+    }
+}
+
+/// A run whose spawn is still in doubt ends without a host call when its terminal is not
+/// proven to be the run's own, and the terminal row keeps its state.
+#[test]
+fn an_unproven_terminal_in_doubt_is_left_alone_while_its_run_ends() {
+    let fixture = Fixture::new();
+    fixture.seed_run(HELD_RUN, "running", None);
+    fixture.seed_terminal(HELD_RUN, "pending");
+    fixture.change_binding(&format!(
+        "UPDATE terminals SET agent_run_id = NULL WHERE id = '{}'",
+        terminal_for(HELD_RUN)
+    ));
+    let in_doubt = fixture.stored(TERMINAL_ROW, terminal_for(HELD_RUN));
+    let terminal = Arc::new(FakeTerminal::live());
+    let binding = Binding::new(&fixture, [on(&terminal)]);
+    let outcome = runtime().block_on(binding.fail(HELD_RUN));
+    drop(binding);
+    let run = stored_run(&fixture, HELD_RUN);
+    let after = fixture.stored(TERMINAL_ROW, terminal_for(HELD_RUN));
+    fixture.teardown();
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(run["status"], json!("error"));
+    assert_eq!(run["error"], json!(REFUSAL));
+    assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
+    assert_eq!(after, in_doubt);
 }
 
 /// The host finds no terminal for a run whose spawn is still in doubt.
@@ -429,11 +607,12 @@ fn another_writers_ending_is_left_to_it() {
     );
     let cases = [
         ("capture", rival_capture, &["capture"][..], "running"),
-        ("stop", rival_ending, &["capture", "stop"][..], "success"),
+        ("capture", rival_ending, &["capture"][..], "success"),
     ]
     .map(|(during, statement, effects, status)| {
         let fixture = Fixture::new();
         fixture.seed_run(RUN, "running", None);
+        fixture.seed_terminal(RUN, "live");
         let terminal = Arc::new(FakeTerminal::live().meanwhile(&fixture, during, statement));
         let binding = Binding::new(&fixture, [on(&terminal)]);
         let outcome = runtime().block_on(binding.fail(RUN));
