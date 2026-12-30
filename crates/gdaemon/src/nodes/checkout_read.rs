@@ -268,7 +268,7 @@ fn encode_reply(
     request_id: String,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, &'static str> {
-    let reply = OkReply {
+    let mut reply = OkReply {
         frame_type: ReplyTag,
         v: CONTRACT_VERSION,
         request_id,
@@ -279,6 +279,50 @@ fn encode_reply(
         bytes: Vec::new(),
         limit: max_frame_bytes,
     };
+    if serde_json::to_writer(&mut output, &reply).is_ok() {
+        return Ok(output.bytes);
+    }
+
+    // Reserve the full envelope and every entry's metadata before spending bytes on file data.
+    let ReplyResult::CheckoutRead(result) = &mut reply.result else {
+        return Err(INVALID_PAYLOAD);
+    };
+    let files = result.files.as_mut().ok_or(INVALID_PAYLOAD)?;
+    let data: Vec<_> = files
+        .iter_mut()
+        .map(|entry| {
+            let content = entry.data.as_mut().filter(|content| !content.is_empty())?;
+            let truncated = std::mem::replace(&mut entry.truncated, true);
+            Some((std::mem::take(content), truncated))
+        })
+        .collect();
+
+    output.bytes.clear();
+    serde_json::to_writer(&mut output, &reply).map_err(|_| INVALID_PAYLOAD)?;
+    let mut remaining = max_frame_bytes - output.bytes.len();
+    let ReplyResult::CheckoutRead(result) = &mut reply.result else {
+        return Err(INVALID_PAYLOAD);
+    };
+    let files = result.files.as_mut().ok_or(INVALID_PAYLOAD)?;
+    for (entry, saved) in files.iter_mut().zip(data) {
+        let Some((mut content, truncated)) = saved else {
+            continue;
+        };
+        // Base64 is ASCII and needs no JSON escapes. Restoring `false` costs one extra byte.
+        let full_cost = content.len() + usize::from(!truncated);
+        if full_cost <= remaining {
+            entry.truncated = truncated;
+            remaining -= full_cost;
+        } else {
+            // Keep complete quartets, excluding the original last quartet on truncation.
+            let prefix = (remaining / 4 * 4).min(content.len().saturating_sub(4));
+            content.truncate(prefix);
+            remaining -= prefix;
+        }
+        entry.data = Some(content);
+    }
+
+    output.bytes.clear();
     serde_json::to_writer(&mut output, &reply).map_err(|_| INVALID_PAYLOAD)?;
     Ok(output.bytes)
 }
