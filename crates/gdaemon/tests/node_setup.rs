@@ -155,14 +155,25 @@ fn enroll_refuses_unsafe_local_inputs_before_networking() {
 
 #[tokio::test]
 async fn enroll_creates_node_bootstrap_without_python() {
+    enroll_with_tls(false).await;
+}
+
+#[tokio::test]
+async fn enroll_revokes_new_key_when_pin_publication_fails() {
+    enroll_with_tls(true).await;
+}
+
+async fn enroll_with_tls(pin_collision: bool) {
     use std::convert::Infallible;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use gobby_core::api_key_format;
     use gobby_core::bootstrap::{RunMode, parse_hub_database_bootstrap};
+    use gobby_core::durable_file::durable_replace;
     use gobby_daemon::front_door::tls::{fingerprint, server_config};
     use http_body_util::{BodyExt, Full};
     use hyper::body::{Bytes, Incoming};
@@ -186,6 +197,25 @@ async fn enroll_creates_node_bootstrap_without_python() {
     let key_id = Uuid::new_v4();
     let expected_key = api_key_format::generate();
     let key = expected_key.clone();
+    let home = std::fs::canonicalize(sandbox.home()).unwrap();
+    let bootstrap = home.join("bootstrap.yaml");
+    let pin = home.join(format!("tls/hub-{key_id}.pem"));
+    let prior = pin_collision.then(|| {
+        let prior_id = Uuid::new_v4();
+        let prior_key = api_key_format::generate();
+        let prior_pin = home.join("tls/hub.pem");
+        std::fs::create_dir_all(home.join("tls")).unwrap();
+        durable_replace(&prior_pin, pem.as_bytes(), 0o600).unwrap();
+        durable_replace(&pin, b"existing certificate file", 0o600).unwrap();
+        let document = format!(
+            "datastore_mode: remote\nhub_daemon_url: {hub}\napi_key: {prior_key}\napi_key_id: {prior_id}\nhub_cert: {}\n",
+            prior_pin.display()
+        );
+        durable_replace(&bootstrap, document.as_bytes(), 0o600).unwrap();
+        (document, prior_pin)
+    });
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
     let stub = tokio::spawn(async move {
         let tls = TlsAcceptor::from(Arc::new(config));
         let (discovery, _) = listener.accept().await.unwrap();
@@ -194,7 +224,27 @@ async fn enroll_creates_node_bootstrap_without_python() {
         let enroll = tls.accept(enroll).await.unwrap();
         let service = service_fn(|request: Request<Incoming>| {
             let key = key.clone();
+            let request_number = observed.fetch_add(1, Ordering::Relaxed);
             async move {
+                if request_number == 1 && pin_collision {
+                    assert_eq!(request.method(), "POST");
+                    assert_eq!(request.uri().path(), "/api/auth/login");
+                    request.into_body().collect().await.unwrap();
+                    return Ok(Response::builder()
+                        .header("set-cookie", "gobby_session=fixture; Path=/")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap());
+                }
+                if request_number == 2 && pin_collision {
+                    assert_eq!(request.method(), "DELETE");
+                    assert_eq!(request.uri().path(), format!("/api/auth/keys/{key_id}"));
+                    assert_eq!(request.headers()["cookie"], "gobby_session=fixture");
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap());
+                }
+                assert_eq!(request_number, 0);
                 assert_eq!(request.method(), "POST");
                 assert_eq!(request.uri().path(), "/api/auth/keys/bootstrap");
                 let body = request.into_body().collect().await.unwrap().to_bytes();
@@ -252,6 +302,28 @@ async fn enroll_creates_node_bootstrap_without_python() {
         .await
         .expect("enrollment process timed out")
         .unwrap();
+    if let Some((document, prior_pin)) = prior {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "pin collision must fail enrollment"
+        );
+        assert!(stderr.contains("the new key was revoked"), "{stderr}");
+        assert!(output.stdout.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), stub)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Relaxed), 3);
+        assert!(
+            std::fs::read_to_string(&bootstrap).unwrap() == document,
+            "prior bootstrap changed after the pin collision"
+        );
+        assert_eq!(std::fs::read(&prior_pin).unwrap(), pem.as_bytes());
+        assert_eq!(std::fs::read(&pin).unwrap(), b"existing certificate file");
+        sandbox.assert_no_toolchain();
+        return;
+    }
     assert!(
         output.status.success(),
         "{}",
@@ -263,8 +335,7 @@ async fn enroll_creates_node_bootstrap_without_python() {
         .unwrap();
     sandbox.assert_no_toolchain();
 
-    let home = std::fs::canonicalize(sandbox.home()).unwrap();
-    let bootstrap = home.join("bootstrap.yaml");
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
     let bootstrap_text = std::fs::read_to_string(&bootstrap).unwrap();
     let parsed = parse_hub_database_bootstrap(&bootstrap_text)
         .unwrap()
@@ -278,7 +349,6 @@ async fn enroll_creates_node_bootstrap_without_python() {
             .is_some_and(|value| value == expected_key.as_str())
     );
     assert!(bootstrap_text.contains(&key_id.to_string()));
-    let pin = home.join(format!("tls/hub-{key_id}.pem"));
     assert_eq!(
         parsed.hub_cert.as_deref().map(std::path::Path::new),
         Some(pin.as_path())
