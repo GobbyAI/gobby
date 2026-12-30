@@ -338,6 +338,31 @@ fn command_requires_admission_of_every_pathspec_after_the_boundary() {
 }
 
 #[test]
+fn diff_revision_operands_have_an_explicit_pathspec_boundary() {
+    for revision in [
+        "HEAD",
+        "HEAD...MERGE_HEAD",
+        "0123456789abcdef0123456789abcdef01234567",
+    ] {
+        let input = args(&["diff", revision, "--name-only"]);
+        let parsed = GitArgs::parse(&input).unwrap();
+        let command = parsed
+            .command(
+                Path::new("/node/bin/git"),
+                Path::new("/checkout"),
+                |_, _| panic!("revision-only diff must not admit a pathspec"),
+            )
+            .unwrap();
+        let arguments: Vec<_> = command.get_args().collect();
+        assert!(arguments.ends_with(&[
+            OsStr::new(revision),
+            OsStr::new("--name-only"),
+            OsStr::new("--"),
+        ]));
+    }
+}
+
+#[test]
 fn clean_environment_replaces_the_entire_git_namespace_and_keeps_other_keys() {
     let inherited = [
         ("GIT_DIR", "redirected"),
