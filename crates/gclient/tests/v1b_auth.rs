@@ -211,6 +211,41 @@ async fn auth_key_show_hides_current_key_and_mint_leaves_bootstrap_alone() -> Re
 }
 
 #[tokio::test]
+async fn auth_key_escapes_untrusted_table_cells_and_refuses_an_invalid_hint() -> Result<()> {
+    let fixture = KeyFixture::new().await?;
+    fixture.daemon.enqueue(
+        "GET",
+        KEYS,
+        200,
+        json!({"keys": [{
+            "id": CURRENT_ID,
+            "hint": "hint\u{1b}",
+            "label": "label\twith\ncontrols",
+            "machine_id": "machine\u{202e}",
+            "created_at": "created\r",
+        }]}),
+    );
+    let listed = fixture.key(&["list"]).await;
+    assert_eq!(listed.exit, 0);
+    let expected = format!(
+        "{CURRENT_ID}\thint\\u{{1b}}\tlabel\\twith\\ncontrols\tmachine\\u{{202e}}\tcreated\\r\t-\t-\tcurrent\n"
+    );
+    assert!(
+        listed.stdout == expected,
+        "key table did not escape its fields"
+    );
+
+    let malformed = fixture.bootstrap.replace(&fixture.current, "invalid-key");
+    fs::write(fixture.context.gobby_home.join("bootstrap.yaml"), malformed)?;
+    let shown = fixture.key(&["--show"]).await;
+    assert_eq!(shown.exit, 1);
+    assert!(shown.stdout.is_empty());
+    assert_eq!(shown.stderr, "Error: invalid enrolled API key\n");
+    assert_eq!(fixture.daemon.requests().len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn auth_key_rotate_publishes_before_verification_and_retires_old_key() -> Result<()> {
     let fixture = KeyFixture::new().await?;
     let retire = format!("{KEYS}/{CURRENT_ID}");

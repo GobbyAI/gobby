@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use serde_yaml::Mapping;
 use uuid::Uuid;
 
-use super::{Operation, OperatorContext, OperatorOutput};
+use super::{escape_terminal_text, Operation, OperatorContext, OperatorOutput};
 
 const KEYS: &str = "/api/auth/keys";
 const STATUS: &str = "/api/auth/status";
@@ -46,12 +46,16 @@ impl Key {
             && data.get("api_key").and_then(serde_yaml::Value::as_str) == Some(&self.secret)
     }
 
-    fn summary(&self) -> String {
-        format!(
+    fn summary(&self) -> Result<String> {
+        ensure!(
+            api_key_format::parse(&self.secret).is_some(),
+            "invalid enrolled API key"
+        );
+        Ok(format!(
             "API key {} (id {})\n",
-            api_key_format::hint(&self.secret),
-            self.id
-        )
+            escape_terminal_text(api_key_format::hint(&self.secret)),
+            escape_terminal_text(&self.id)
+        ))
     }
 }
 
@@ -65,7 +69,7 @@ pub(super) async fn run(
         Key::from_bootstrap(&data).ok_or_else(|| anyhow!("no API key is enrolled; {ENROLL}"))?;
     let key_id = Uuid::parse_str(&key.id).map_err(|_| anyhow!("invalid enrolled API key id"))?;
     if matches!(operation, Operation::Show) {
-        return Ok(output(key.summary()));
+        return Ok(output(key.summary()?));
     }
     if let Operation::Revoke(id) = operation {
         ensure!(
@@ -75,7 +79,7 @@ pub(super) async fn run(
     }
     let client = KeyClient::new(context, &data)?;
     match operation {
-        Operation::Show => Ok(output(key.summary())),
+        Operation::Show => Ok(output(key.summary()?)),
         Operation::List => Ok(output(client.list(&key).await?)),
         Operation::Revoke(id) => {
             client.revoke(&key, &id.to_string()).await?;
@@ -268,10 +272,11 @@ impl KeyClient {
                 "revoked_at",
             ];
             let columns = fields.map(|field| {
-                row[field]
+                let value = row[field]
                     .as_str()
                     .filter(|value| !value.is_empty())
-                    .unwrap_or("-")
+                    .unwrap_or("-");
+                escape_terminal_text(value)
             });
             rows.push_str(&columns.join("\t"));
             if row["id"].as_str() == Some(&key.id) {
@@ -401,7 +406,7 @@ async fn rotate(
         "cannot check bootstrap after verification: {error}; both keys were left live. New key id {new_id}; use {KEY_CLEANUP}."
     ))?;
     ensure!(minted.is_current(&current), "another writer replaced the key; both keys were left live. New key id {new_id}; use {KEY_CLEANUP}.");
-    let mut output = output(minted.summary());
+    let mut output = output(minted.summary()?);
     if let Err(error) = client.revoke(minted, &prior.id).await {
         output.stderr = format!(
             "Old key id {} could not be revoked: {error}. Use {KEY_CLEANUP}.\n",

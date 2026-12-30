@@ -1,13 +1,17 @@
 use std::fs;
 use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 
 use super::*;
 use crate::auth_family::password::verify_password_hash;
+use crate::auth_family::sessions::AuthSessions;
 
 const EMAIL: &str = "auth-credentials-fixture@example.invalid";
 const OLD_PASSWORD: &str = "fixture-previous-password";
@@ -38,11 +42,24 @@ fn auth_credentials_checks_confirmation_and_updates_only_the_sole_user() -> Resu
         "INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'Fixture', $3)",
         &[&id, &EMAIL, &old_hash],
     )?;
-    client.execute(
-        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at) \
-         VALUES ($1, $2, 'fixture-token-hash', CURRENT_TIMESTAMP + INTERVAL '1 hour')",
-        &[&uuid::Uuid::new_v4(), &id],
-    )?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let sessions = AuthSessions::new(Arc::new(Pool::build(
+        database.url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-auth-credentials-test".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?));
+    let user = id.to_string();
+    assert!(verify_password_hash(OLD_PASSWORD, &old_hash));
+    assert!(
+        runtime
+            .block_on(sessions.create_verified(&user, &old_hash, false))?
+            .is_some()
+    );
     let select = "SELECT password_hash FROM users WHERE id = $1";
     let session_count = "SELECT count(*) FROM auth_sessions WHERE user_id = $1";
     let perform = |lines: String, output: &mut Vec<u8>| {
@@ -83,5 +100,17 @@ fn auth_credentials_checks_confirmation_and_updates_only_the_sole_user() -> Resu
     let stored: String = client.query_one(select, &[&id])?.get(0);
     assert!(verify_password_hash(NEW_PASSWORD, &stored));
     assert_eq!(client.query_one(session_count, &[&id])?.get::<_, i64>(0), 0);
+    assert!(
+        runtime
+            .block_on(sessions.create_verified(&user, &old_hash, false))?
+            .is_none()
+    );
+    assert_eq!(client.query_one(session_count, &[&id])?.get::<_, i64>(0), 0);
+    assert!(
+        runtime
+            .block_on(sessions.create_verified(&user, &stored, false))?
+            .is_some()
+    );
+    assert_eq!(client.query_one(session_count, &[&id])?.get::<_, i64>(0), 1);
     Ok(())
 }
