@@ -298,6 +298,11 @@ pub(super) struct ToolProjection {
     pub(super) project: Uuid,
 }
 
+pub(super) fn tool_point_id(server: &str, name: &str) -> Uuid {
+    let key = format!("{server}/{name}");
+    Uuid::new_v5(&Uuid::NAMESPACE_DNS, key.as_bytes())
+}
+
 impl ToolProjection {
     pub(super) async fn load(pool: &Pool, id: Uuid) -> Result<Option<Self>, Error> {
         let row = pool
@@ -371,8 +376,7 @@ impl ToolProjection {
     }
 
     pub(super) fn point(&self, vector: Vec<f32>, model: &str) -> UpsertRequest {
-        let key = format!("{}/{}", self.server_id, self.name);
-        let id = Uuid::new_v5(&Uuid::NAMESPACE_DNS, key.as_bytes());
+        let id = tool_point_id(&self.server_id, &self.name);
         let mut payload = serde_json::Map::from_iter([
             ("server_id".to_owned(), json!(self.server_id)),
             ("server_name".to_owned(), json!(self.server_name)),

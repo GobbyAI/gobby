@@ -14,6 +14,7 @@ pub mod mark_due;
 pub mod mcp;
 mod model;
 mod projection_repair;
+pub use projection_repair::refill_pending_vectors;
 pub mod rebuild_seam;
 pub mod search;
 pub mod serve_handles;

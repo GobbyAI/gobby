@@ -12,6 +12,7 @@ use gobby_core::{
         ProjectionChangeKind, ProjectionSourceKind, SwitchJournal, SwitchPhase, serving_binding,
     },
     family::{ConfigEpoch, ConfigEpochPublisher, Extensions, FamilyContext},
+    postgres_pool::Transaction,
     qdrant::{self, VectorCollectionSchema},
 };
 use gobby_memory::rebuild_seam::MemoryCollectionRebuild;
@@ -159,13 +160,12 @@ impl JointServingSource {
         let memory = binding.collection(ProjectionSourceKind::Memory, MEMORY_COLLECTION)?;
         let tools = binding.collection(ProjectionSourceKind::Tool, TOOL_COLLECTION)?;
         if managed {
-            check_managed_collections(&qdrant, [memory, tools], binding.dim).await?;
-            // Capture verified the completed switch receipt against this binding.
-            return if self.config.current() == epoch {
-                Ok(())
-            } else {
-                Err(Error::StaleRetarget)
-            };
+            if self.capture_binding().await? != *binding || self.config.current() != epoch {
+                return Err(Error::StaleRetarget);
+            }
+            return self
+                .recover_managed(binding, &epoch, qdrant, [memory, tools])
+                .await;
         }
 
         let guard = LegacyWriteGuard {
@@ -222,6 +222,117 @@ impl JointServingSource {
             }
         }
         guard.check().await
+    }
+
+    async fn check_recovery(
+        &self,
+        tx: &Transaction<'_>,
+        epoch: &ConfigEpoch,
+        binding: &EmbeddingServingBinding,
+    ) -> Result<(), Error> {
+        let snapshot = EmbeddingGenerationSnapshot::read_locked(tx).await?;
+        let current = serving_binding(
+            &snapshot,
+            CapturedEmbeddingConfig {
+                config: binding.config.clone(),
+                dim: binding.dim,
+                revision: epoch.revision,
+            },
+            0,
+        )?;
+        if &current != binding || &self.config.current() != epoch {
+            return Err(Error::StaleRetarget);
+        }
+        if let Some(row) = snapshot
+            .rows
+            .iter()
+            .find(|row| row.key == "ai.embeddings.switch_run")
+        {
+            let journal: SwitchJournal =
+                serde_json::from_value(row.value.clone()).map_err(|_| Error::InvalidSnapshot)?;
+            match journal.phase {
+                SwitchPhase::Aborted => (),
+                SwitchPhase::Active | SwitchPhase::Gc if journal.run_id == binding.generation => (),
+                _ => return Err(Error::StaleRetarget),
+            }
+        }
+        tx.check_external_authority(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn recover_managed(
+        &self,
+        binding: &EmbeddingServingBinding,
+        epoch: &ConfigEpoch,
+        qdrant: QdrantConfig,
+        collections: [&str; 2],
+    ) -> Result<(), Error> {
+        let (missing, refill_memory) =
+            probe_managed_collections(&qdrant, collections, binding.dim, true).await?;
+        self.pool
+            .fenced_transaction(None, async |tx| {
+                self.check_recovery(tx, epoch, binding).await?;
+                if refill_memory {
+                    // Commit the work list before creating a collection. A restarted refill can
+                    // then resume from the flags even when the index already contains points.
+                    tx.execute(
+                        "UPDATE memories SET vector_needs_reindex = TRUE
+                         WHERE deleted_at IS NULL AND NOT vector_needs_reindex",
+                        &[],
+                    )
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                }
+                Ok::<_, Error>(())
+            })
+            .await?;
+        if missing.into_iter().any(|missing| missing) {
+            self.pool
+                .fenced_transaction(None, async |tx| {
+                    for (collection, missing) in collections.into_iter().zip(missing) {
+                        if !missing {
+                            continue;
+                        }
+                        self.check_recovery(tx, epoch, binding).await?;
+                        let qdrant = qdrant.clone();
+                        let collection = collection.to_owned();
+                        let size = binding.dim as usize;
+                        let authority = self.pool.effective_capture();
+                        // If the owner is cancelled while the blocking probe is queued or
+                        // reading aliases, its transaction can no longer guard a new write.
+                        let (write, caller) = tokio::sync::oneshot::channel::<()>();
+                        tokio::task::spawn_blocking(move || {
+                            refuse_physical_aliases(&qdrant, [&collection])?;
+                            if write.is_closed() || !authority.is_current() {
+                                return Err(Error::StaleRetarget);
+                            }
+                            qdrant::create_collection(
+                                &qdrant,
+                                &collection,
+                                &VectorCollectionSchema {
+                                    size,
+                                    distance: "Cosine".to_owned(),
+                                },
+                            )
+                            .map_err(|_| Error::Unavailable)
+                        })
+                        .await
+                        .map_err(|_| Error::Unavailable)??;
+                        drop(caller);
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await?;
+            let (still_missing, _) =
+                probe_managed_collections(&qdrant, collections, binding.dim, false).await?;
+            if still_missing.into_iter().any(|missing| missing) {
+                return Err(Error::MissingCollection);
+            }
+        }
+        if &self.config.current() != epoch {
+            return Err(Error::StaleRetarget);
+        }
+        Ok(())
     }
 }
 
@@ -309,18 +420,38 @@ impl LegacyWriteGuard {
     }
 }
 
-async fn check_managed_collections(
+fn refuse_physical_aliases<const N: usize>(
+    qdrant: &QdrantConfig,
+    collections: [&str; N],
+) -> Result<(), Error> {
+    let aliases = qdrant::list_aliases(qdrant).map_err(|_| Error::Unavailable)?;
+    if collections
+        .into_iter()
+        .any(|collection| aliases.contains_key(collection))
+    {
+        return Err(Error::InvalidCompletion);
+    }
+    Ok(())
+}
+
+async fn probe_managed_collections(
     qdrant: &QdrantConfig,
     collections: [&str; 2],
     dim: u32,
-) -> Result<(), Error> {
+    count_memory: bool,
+) -> Result<([bool; 2], bool), Error> {
     let qdrant = qdrant.clone();
     let collections = collections.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        for collection in collections {
-            let found = qdrant::collection_schema(&qdrant, &collection)
-                .map_err(|_| Error::Unavailable)?
-                .ok_or(Error::MissingCollection)?;
+        refuse_physical_aliases(&qdrant, collections.each_ref().map(String::as_str))?;
+        let mut missing = [false; 2];
+        for (index, collection) in collections.iter().enumerate() {
+            let Some(found) =
+                qdrant::collection_schema(&qdrant, collection).map_err(|_| Error::Unavailable)?
+            else {
+                missing[index] = true;
+                continue;
+            };
             if found.size != Some(dim as usize)
                 || !found
                     .distance
@@ -329,7 +460,12 @@ async fn check_managed_collections(
                 return Err(Error::InvalidCompletion);
             }
         }
-        Ok(())
+        let refill = count_memory
+            && (missing[0]
+                || qdrant::exact_point_count(&qdrant, &collections[0])
+                    .map_err(|_| Error::Unavailable)?
+                    == 0);
+        Ok((missing, refill))
     })
     .await
     .map_err(|_| Error::Unavailable)?
