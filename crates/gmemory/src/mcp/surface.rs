@@ -1,10 +1,10 @@
 //! Rule-driven memory surfacing: Python's `surface_memories` (memory_surface.py:107-176).
 //!
 //! Verified callers surface for an explicitly named session, using that session's stored project.
-//! A daemon-owned pipeline step can name only its run session. Every refusal, unresolvable
-//! session and fault answers the empty index before any search runs or any surfaced statistic
-//! moves. A fault is logged by its class alone. Only a known trigger is logged or echoed.
-//! Arguments outside the descriptor's types are refused.
+//! A daemon-owned pipeline step can name only its run session within its run project.
+//! Unresolvable sessions, refusals and faults return an empty index before any search or
+//! surfaced statistic changes. A fault is logged by its class alone. Only a known trigger is
+//! logged or echoed. Arguments outside the descriptor's types are refused.
 
 use std::{
     sync::LazyLock,
@@ -138,6 +138,9 @@ async fn surface(
     let Some((Some(project), last_assistant)) = row else {
         return Ok(None);
     };
+    if scope.session_exact && scope.current_project != Some(project) {
+        return Ok(None);
+    }
 
     if fall_back {
         query = last_assistant

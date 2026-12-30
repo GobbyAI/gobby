@@ -504,4 +504,17 @@ async fn surface_memories_never_fails_its_caller() {
         surface(&family, &pipeline, SIX_WORDS, "task", OTHER_SESSION).await,
         Some(empty("task"))
     );
+
+    execute(
+        &db,
+        format!("UPDATE sessions SET project_id = '{TOKEN_PROJECT}' WHERE id = '{SESSION}'"),
+    )
+    .await;
+    let query = "The other lighthouse";
+    let ordinary = surface(&family, &caller(PROJECT, SESSION), query, "task", SESSION).await;
+    assert_eq!(ids(ordinary.as_ref()), vec![ELSEWHERE]);
+    assert_eq!(
+        surface(&family, &pipeline, query, "task", SESSION).await,
+        Some(empty("task"))
+    );
 }
