@@ -14,8 +14,8 @@
 //!   literal Python reads exactly and serde_json holds as a float (`-0`, or one beyond
 //!   64 bits);
 //! - the inner server:tool (for `list_tools`, the server) is compiled Native, or, for
-//!   `call_tool` with a Proxy backend bound, any other backend, and the caller session the
-//!   call names resolves;
+//!   `call_tool` with a Proxy backend bound, any other backend. The caller session resolves,
+//!   or a verified API-key operator calls a Native wrapper without a session or project;
 //! - a `call_tool` of a Native tool does not carry the argument its definition is marked to
 //!   relay with;
 //! - the liveness probe of the session passes.
@@ -27,12 +27,12 @@
 //! The checks up to the caller session are reads; the probe is the first upstream effect.
 //! Discovery is then answered as [`super::discovery`] describes. A
 //! served call then runs Python's `/mcp` `call_tool` in order: the wrapper's refusal, the
-//! fence check, one policy pass under its deadline, the cancel admission (which, with no
-//! namespace on `/mcp`, admits every call), the fence commit (a session that died
-//! since the probe gets the SDK's 404 once), the dispatch under the client guard, the
-//! post-dispatch hook for a call past Python's argument check, the schema lease latch, and
-//! the answer in Python's shapes. From the dispatch to the latch a call runs in its own
-//! task, so a request that goes away stops none of it.
+//! fence check, one policy pass under its deadline for a bound caller, cancel admission
+//! (with no namespace on `/mcp`, it admits every call), and the fence commit (a session
+//! that died since the probe gets the SDK's 404 once). The call then dispatches under
+//! the client guard, completes the result and any session-bound post-dispatch hook and
+//! schema lease, and answers in Python's shape. Dispatch through completion runs in a
+//! separate task so disconnecting the request leaves it running.
 //!
 //! The listener's [`NativeRuntime`] holds the [`NativeTools`] the gateway dispatches to,
 //! with the host policy and the session table, all built once at start.
@@ -54,7 +54,7 @@ use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::argument_check;
-use super::authority::{AuthorityClass, DispatchedPair, EffectAuthority};
+use super::authority::{AuthorityClass, AuthorizedScope, DispatchedPair, EffectAuthority};
 use super::call_tool::{self, ClientGuard, WrapperRead};
 use super::caller_sessions::HubCallerSessions;
 mod operator_caller;
@@ -82,6 +82,7 @@ use super::session::{
 };
 use super::surface::{Read, read_capped, resend, too_large};
 use super::variable_doors;
+use crate::front_door::admission::agent;
 pub(super) use policy_route::{
     Target, admits_effect, policy_pass, policy_route, policy_route_where,
 };
@@ -322,11 +323,32 @@ impl Call<'_> {
             None => None,
         };
         let operator_resolved = operator.is_some();
-        let context = match operator {
-            Some(Ok(context)) if context.session_id.is_empty() => return None,
-            Some(Ok(context)) => context,
+        let (context, pass_runs) = match operator {
+            Some(Ok(context)) if context.session_id.is_empty() => {
+                // Python answers an unbound call that names a project or session in a header.
+                let headers = &self.parts.headers;
+                if !native
+                    || !reference.is_empty()
+                    || context.project_id.is_some()
+                    || headers.contains_key(agent::SESSION_HEADER)
+                    || headers.contains_key(agent::TARGET_PROJECT_HEADER)
+                {
+                    return None;
+                }
+                let authority = context.effect_authority.as_ref().filter(|authority| {
+                    matches!(
+                        authority.class(),
+                        AuthorityClass::ApiKey | AuthorityClass::Browser
+                    )
+                })?;
+                // Python skips session workflow rules when no logical caller was resolved.
+                let scope = AuthorizedScope::new(authority.clone(), None, None, None);
+                let _ = context.authorized_scope.set(scope);
+                (context, false)
+            }
+            Some(Ok(context)) => (context, true),
             Some(Err(error)) => return failure(error),
-            None => {
+            None => (
                 self.tools
                     .sessions()
                     .resolve(
@@ -334,8 +356,9 @@ impl Call<'_> {
                         read.session_id.as_deref()?,
                         read.project_id.as_deref(),
                     )
-                    .await?
-            }
+                    .await?,
+                true,
+            ),
         };
         let Some(ticket) = self.ticket().await else {
             if operator_resolved {
@@ -400,14 +423,19 @@ impl Call<'_> {
             .tools
             .proxy()
             .filter(|_| self.native_ticket.is_none() && !direct);
-        let routed = policy_route(
-            self.tools.table(),
-            &*policy,
-            &context,
-            call,
-            proxy.is_some(),
-        );
-        let (call, target) = match routed.await {
+        let routed = if pass_runs {
+            policy_route(
+                self.tools.table(),
+                &*policy,
+                &context,
+                call,
+                proxy.is_some(),
+            )
+            .await
+        } else {
+            Ok((call, Target::Native))
+        };
+        let (call, target) = match routed {
             Ok(decided) => decided,
             Err(payload) => {
                 // An invalid-call answer's lease derives from the policy's reply, so it is
@@ -455,12 +483,18 @@ impl Call<'_> {
             return Some(session_not_found());
         };
         let bound = if matches!(&target, Target::Native) {
-            let Ok(bound) =
-                in_process::bind_native_dispatch(self.parts, &context, &call, Some(&*policy)).await
-            else {
-                return failure("policy evaluation unavailable".into());
-            };
-            bound
+            match in_process::bind_native_dispatch(
+                self.parts,
+                &context,
+                &call,
+                pass_runs.then_some(&*policy),
+                self.metrics_pool.map(Arc::as_ref),
+            )
+            .await
+            {
+                Ok(bound) => bound,
+                Err(error) => return failure(error.text().into()),
+            }
         } else {
             None
         };
@@ -520,16 +554,20 @@ impl Call<'_> {
                             session_id: pair.0.as_deref(),
                             project_id: pair.1.as_deref(),
                         },
-                        enforce: true,
+                        enforce: pass_runs,
                         offload: true,
                         cli_internal: false,
                         intent: read.intent.as_deref(),
                         form: ResultForm::Plain,
                     };
                     let hook = &**tools.post_dispatch();
-                    let armed = match hook.arm_native(&finish).await {
-                        Ok(armed) => armed,
-                        Err(refusal) => return McpAnswer::Shaped(refusal),
+                    let armed = if pass_runs {
+                        match hook.arm_native(&finish).await {
+                            Ok(armed) => armed,
+                            Err(refusal) => return McpAnswer::Shaped(refusal),
+                        }
+                    } else {
+                        None
                     };
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
@@ -539,7 +577,7 @@ impl Call<'_> {
                             .as_ref()
                             .and_then(EffectAuthority::verified_machine),
                         principal: handler_principal(&context),
-                        caller: handler_caller(&context),
+                        caller: handler_caller(&context, bound.as_ref()),
                         machine_id: tools.machine().map(str::to_owned),
                         intent: read.intent.clone(),
                         dispatch_authority: bound.as_ref().map(|bound| bound.authority().clone()),
@@ -613,7 +651,8 @@ async fn latch_schema_lease(
     call: &CanonicalCall,
     result: &Value,
 ) {
-    if let Some(leases) = tools.leases()
+    if !context.session_id.is_empty()
+        && let Some(leases) = tools.leases()
         && latches_schema_lease(result)
     {
         match table.fence(ticket).await {
@@ -681,9 +720,16 @@ pub(super) fn handler_principal(context: &CallContext) -> Option<String> {
     authority_principal(handler_authority(context)?)
 }
 
-/// The verified caller a Native handler is given, from its [`handler_authority`].
-pub(super) fn handler_caller(context: &CallContext) -> Option<ToolCaller> {
-    handler_authority(context).map(EffectAuthority::tool_caller)
+/// The verified caller a Native handler is given: the one its dispatch was bound for, which
+/// after a rebind is the run's successor, else its [`handler_authority`]'s.
+pub(super) fn handler_caller(
+    context: &CallContext,
+    bound: Option<&BoundDispatch>,
+) -> Option<ToolCaller> {
+    match bound {
+        Some(bound) => Some(bound.caller().clone()),
+        None => handler_authority(context).map(EffectAuthority::tool_caller),
+    }
 }
 
 /// The principal a Native handler running under `authority` is given: the operator for an

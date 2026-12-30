@@ -18,6 +18,7 @@ use super::{
 };
 
 const REFUSED: &str = "This agent is no longer running.";
+const UNDELIVERED: &str = "The action could not be delivered.";
 
 async fn rig(loopback: &TelegramLoopback) -> Result<Rig> {
     let root = loopback.root.clone();
@@ -27,6 +28,7 @@ async fn rig(loopback: &TelegramLoopback) -> Result<Rig> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -94,7 +96,8 @@ async fn deliver_batch(rig: &Rig, channel: &ChannelConfig, press: &Value, text: 
     Ok(())
 }
 
-/// Row 12, menu refusals. The last case is a guard: a store error already goes up today.
+/// Row 12, menu refusals. As in Python's `_consume_safely`, a refusal that fails is logged, the
+/// sender is told once if that can be recorded, and the press stays consumed.
 #[tokio::test]
 async fn a_menu_refusal_leaves_a_row_and_never_fails_the_batch_by_itself() -> Result<()> {
     let mut wrong = Vec::new();
@@ -152,25 +155,39 @@ async fn a_menu_refusal_leaves_a_row_and_never_fails_the_batch_by_itself() -> Re
             "{case}: live log capture"
         );
 
-        let continues = matches!(case, "sent" | "not sent");
-        // A failed message does not stop the later ones; the batch answers the error at its end.
+        // The press is stored before it is refused, so a failed refusal is logged and answered,
+        // and the batch goes on.
         let handled = rig.message(&channel, &text.to_string()).await?.is_some();
-        if delivered.is_ok() != continues || !handled {
+        let callback = press["callback_query"]["id"].as_str().context("press id")?;
+        let pressed = rig
+            .message(&channel, &format!("callback:{callback}"))
+            .await?;
+        let kept = pressed.is_some();
+        if delivered.is_err() || !handled || !kept {
             wrong.push(format!(
-                "{case}: batch {delivered:?}, later message stored {handled}"
+                "{case}: batch {delivered:?}, later message stored {handled}, press stored {kept}"
             ));
         }
-        if !continues {
-            // The press itself failed, and not the drain after the batch.
-            let callback = press["callback_query"]["id"].as_str().context("press id")?;
-            let press_id = format!("\"callback:{callback}\"");
-            let failures: Vec<_> = traces
-                .lines()
-                .filter(|line| line.contains("communications inbound storage failed"))
-                .collect();
-            if !matches!(failures.as_slice(), [line] if line.contains(&press_id)) {
-                wrong.push(format!("{case}: failure lines {failures:?}"));
-            }
+        let failures: Vec<_> = traces
+            .lines()
+            .filter(|line| line.contains("communications inbound action failed"))
+            .collect();
+        let logged = if matches!(case, "not recorded" | "store error") {
+            pressed.is_some_and(
+                |row| matches!(failures.as_slice(), [line] if line.contains(&row.id.to_string())),
+            )
+        } else {
+            failures.is_empty()
+        };
+        if !logged {
+            wrong.push(format!("{case}: failure lines {failures:?}"));
+        }
+        // Where no outbound row can be stored, nothing is sent either.
+        let told = outbound_rows(&rig, &channel, UNDELIVERED).await?;
+        let told: Vec<_> = told.iter().map(|row| &row["status"]).collect();
+        let expected = usize::from(case == "store error");
+        if told.len() != expected || told.iter().any(|status| **status != "sent") {
+            wrong.push(format!("{case}: undelivered notices {told:?}"));
         }
         if rig.config(&channel).await? != stored {
             wrong.push(format!("{case}: the press was not refused"));

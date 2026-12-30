@@ -24,7 +24,9 @@ pub mod platform;
 mod record;
 mod stop_hold;
 
-pub use checked_daemon::{CheckedDaemonIdentity, read_checked_daemon};
+pub use checked_daemon::{
+    CheckedDaemonIdentity, ProcessPresence, read_checked_daemon, recorded_daemon_generation,
+};
 pub use inheritance::{
     InheritedClaimError, InheritedClaimInput, LOCK_FD_ENV, LOCK_GENERATION_ENV, LOCK_ROLE_ENV,
     adopt_inherited_claim,
@@ -396,16 +398,16 @@ fn write_pid(pid_file: &Path) -> io::Result<()> {
 /// (zombie) owner has released every singleton descriptor and does not block, as in
 /// Python's `_pid_is_alive`; a process whose absence cannot be established does.
 fn other_pid_alive(pid_file: &Path) -> bool {
-    let Some(pid) = fs::read_to_string(pid_file)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
-    else {
+    if fs::symlink_metadata(pid_file).is_ok_and(|metadata| !metadata.is_file()) {
+        return true;
+    }
+    let Some(pid) = bounded_pid(pid_file) else {
         return false;
     };
-    if pid <= 0 || pid as u32 == std::process::id() {
+    if i32::try_from(pid).is_err() || pid == std::process::id() {
         return false;
     }
-    platform::blocks_claim(platform::observe(pid as u32))
+    platform::blocks_claim(platform::observe(pid))
 }
 
 fn record_value(record: &PidRecord, key: &str) -> Option<Value> {

@@ -2398,6 +2398,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 500,
+      "description": "Maximum messages and maximum orphan attachments removed per native retention pass",
+      "key": "communications.retention_batch_limit",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 30,
+      "description": "Days the native retention pass keeps communications messages and attachments",
+      "key": "communications.retention_days",
+      "machineExport": false,
+      "namespace": "communications",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": "",
       "key": "communications.webhook_base_url",
       "machineExport": false,
@@ -2751,6 +2775,18 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 5000,
+      "description": "Milliseconds the native serve pool may spend acquiring a connection.",
+      "key": "database_concurrency.serve_pool_acquire_timeout_ms",
+      "machineExport": false,
+      "namespace": "database_concurrency",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 0.5,
       "description": "Minimum entity vector similarity score for graph search (0.0-1.0)",
       "key": "databases.falkordb.graph_min_score",
@@ -2988,6 +3024,30 @@
         "string",
         "null"
       ],
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 16384,
+      "description": "Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt",
+      "key": "gobby-tasks.expansion.repository_context_file_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 65536,
+      "description": "Maximum combined source bytes contributed by repository files to an expansion prompt",
+      "key": "gobby-tasks.expansion.repository_context_total_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {
@@ -3293,6 +3353,18 @@
       "namespace": "gobby-tasks",
       "secrecy": "none",
       "type": "array",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 8388608,
+      "description": "Maximum bytes the native plan reader accepts for one plan file",
+      "key": "gobby-tasks.plan_file_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {
@@ -3615,7 +3687,7 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 2.0,
+      "default": 8.0,
       "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it.",
       "key": "hooks.codex_window_search_seconds",
       "machineExport": false,
@@ -3646,6 +3718,18 @@
       "namespace": "hooks",
       "secrecy": "none",
       "type": "number",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 250,
+      "description": "Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff.",
+      "key": "hooks.edit_claim_wait_ms",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {
@@ -4276,6 +4360,30 @@
       "key": "mcp_client_proxy.top_k",
       "machineExport": false,
       "namespace": "mcp_client_proxy",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5000,
+      "description": "Maximum time in milliseconds to produce a failure suggestion in native MCP discovery.",
+      "key": "mcp_discovery.failure_suggestion_timeout_ms",
+      "machineExport": false,
+      "namespace": "mcp_discovery",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 100,
+      "description": "Number of upstream vector results requested per page in native MCP discovery.",
+      "key": "mcp_discovery.vector_page_size",
+      "machineExport": false,
+      "namespace": "mcp_discovery",
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"
@@ -5050,6 +5158,18 @@
     },
     {
       "activation": "live",
+      "daemonKey": false,
+      "default": 1048576,
+      "description": "Maximum project marker bytes read when admitting a node checkout.",
+      "key": "node_checkouts.marker_max_bytes",
+      "machineExport": false,
+      "namespace": "node_checkouts",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
       "daemonKey": true,
       "default": 16777216,
       "description": "Report data the hub holds for one machine until it is taken; a report that would exceed it gets 429 and is retried.",
@@ -5702,6 +5822,28 @@
       "default": 5,
       "description": "How often to process pending transcripts (minutes)",
       "key": "session_lifecycle.transcript_processing_interval_minutes",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 240,
+      "key": "session_lifecycle.wake_replay_delay.max_seconds",
+      "machineExport": false,
+      "namespace": "session_lifecycle",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 15,
+      "key": "session_lifecycle.wake_replay_delay.min_seconds",
       "machineExport": false,
       "namespace": "session_lifecycle",
       "secrecy": "none",
@@ -7759,6 +7901,18 @@
       "namespace": "web_chat_sandbox",
       "secrecy": "none",
       "type": "string",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 67108864,
+      "description": "Charged byte budget for each native WebSocket queue, including queue overhead. An empty queue accepts one item within the ingress limit.",
+      "key": "websocket.broadcast_queue_max_bytes",
+      "machineExport": false,
+      "namespace": "websocket",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {

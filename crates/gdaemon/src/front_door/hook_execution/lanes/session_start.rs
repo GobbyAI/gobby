@@ -17,6 +17,7 @@ use gobby_ingress::seams::HandlerError;
 use gobby_ingress::sessions::verified_identity::VerifiedSession;
 use gobby_sessions::hook_rows::HookRows;
 use gobby_sessions::mutate::StatusSink;
+use gobby_sessions::processor::Processor;
 use gobby_sessions::status_sink_from;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use gobby_terminals::WorkspaceRead;
@@ -78,6 +79,8 @@ pub struct StartDelivery<'a> {
     pub owner_context: &'a Map<String, Value>,
     /// The proven local CLI; without one the start owns no terminal.
     pub caller: Option<LocalStartCaller<'a>>,
+    /// The original verified seat of a held compact start, for matching only.
+    pub held_seat: Option<gobby_ingress::sessions::seat_search::Seat>,
     /// The hook's paths, for a Codex `/clear` alone; without them no predecessor is proved.
     pub clear: Option<ClearRollout<'a>>,
     /// The process capture the claim may already have decided on.
@@ -145,6 +148,9 @@ impl StartLane {
         Box::pin(async move {
             let mut authority =
                 NativeStartAuthority::project(self.hub, input.project, input.owner_context);
+            if let Some(seat) = input.held_seat {
+                authority = authority.with_held_seat(seat)?;
+            }
             let folders = self.folders();
             let marks = HookStartupRegistration::new(&self.pool, input.rows);
             if let Some(caller) = input.caller {
@@ -252,6 +258,7 @@ pub(super) fn deferred_startup(
         tools,
         help,
         peer,
+        processor,
     } = delivery;
     let status = status_sink_from(
         Arc::clone(&handles.publisher),
@@ -276,8 +283,11 @@ pub(super) fn deferred_startup(
                 Arc::clone(&handles.pool),
                 AgentWorkspaceBinding::new(handles.home.join("agents_workspaces")),
                 handles.hub,
+                Arc::clone(&status),
             )
-            .with_caller_terminal(terminal),
+            .with_caller_terminal(terminal)
+            .with_profile_home(handles.home.clone())
+            .with_processor(processor),
         ),
         transcript: Arc::new(HubTranscriptRederive::new(
             Arc::clone(&handles.pool),
@@ -297,4 +307,5 @@ pub(super) struct DeferredDelivery {
     pub help: Arc<dyn HelpRouting + Send + Sync>,
     /// A local delivery's verified socket peer, whose live CLI alone proves its terminal.
     pub peer: Option<VerifiedSocketPeer>,
+    pub processor: Option<Arc<Processor>>,
 }

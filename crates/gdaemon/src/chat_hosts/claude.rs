@@ -38,6 +38,7 @@ use super::context_route::{self, ChatOwner};
 use crate::ai_transport::configured_model_cli_base;
 use crate::chat_launch::load_launch_history;
 use crate::nodes::agents::executable::find_on_path;
+pub use crate::nodes::agents::provider_env::NO_ENDPOINT_KEY;
 use crate::nodes::agents::provider_env::allowed_ambient;
 #[cfg(unix)]
 use crate::nodes::agents::sandbox::chat::{ChatSandbox, checked_policy};
@@ -45,9 +46,6 @@ use crate::nodes::agents::sandbox::chat::{ChatSandbox, checked_policy};
 pub const NO_CLI: &str = "The Claude CLI was not found";
 pub const NO_GMCP: &str = "The managed gmcp helper was not found";
 pub const NO_FOLDER: &str = "The chat's working directory is not an existing absolute folder";
-/// Given to the CLI as the key of an endpoint without one, so that it does not use the user's
-/// own sign-in there. It is no secret.
-pub const NO_ENDPOINT_KEY: &str = "gobby-endpoint-without-key";
 pub const SANDBOX: &str = "Claude chat sandbox policy is unavailable";
 pub const NO_LEASE: &str = "The daemon does not hold its write lease";
 pub const QUEUE_UNREADABLE: &str = "The chat's waiting context could not be read";

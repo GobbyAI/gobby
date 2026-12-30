@@ -16,6 +16,7 @@ use super::option_suggestion::no_such_option;
 use super::CommandError;
 
 mod dirty_paths;
+mod messages;
 mod restore;
 mod summarize;
 
@@ -32,7 +33,7 @@ const GROUP_USAGE: &str = "Usage: gobby sessions [OPTIONS] COMMAND [ARGS]...";
 const LIST_USAGE: &str = "Usage: gobby sessions list [OPTIONS]";
 const SHOW_USAGE: &str = "Usage: gobby sessions show [OPTIONS] SESSION_ID";
 const STATS_USAGE: &str = "Usage: gobby sessions stats [OPTIONS]";
-const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n  summarize            Create a transcript-based archival summary for a...\n";
+const GROUP_HELP: &str = "\n\n  Manage sessions.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  approve-dirty-paths  Let SESSION_REF write exactly PATHS, dirty with no...\n  list                 List sessions with optional filtering.\n  messages             Show messages for a session.\n  restore              Restore session transcript(s) from gzip archives...\n  show                 Show details for a session.\n  stats                Show session statistics.\n  summarize            Create a transcript-based archival summary for a...\n";
 const LIST_HELP: &str = "\n\n  List sessions with optional filtering.\n\nOptions:\n  -p, --project TEXT              Filter by project (name or UUID)\n  -s, --status [active|completed|awaiting_handoff|expired]\n                                  Filter by status\n  --source [claude|grok|codex|droid|agy]\n                                  Filter by source\n  --machine-id TEXT               Filter by client machine id\n  -n, --limit INTEGER RANGE       Max sessions to show  [x>=1]\n  --json                          Output as JSON\n  --help                          Show this message and exit.\n";
 const SHOW_HELP: &str = "\n\n  Show details for a session.\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
 const STATS_HELP: &str = "\n\n  Show session statistics.\n\nOptions:\n  -p, --project TEXT  Filter by project (name or UUID)\n  --help              Show this message and exit.\n";
@@ -43,6 +44,7 @@ pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> O
         .map(|(verb, rest)| (verb.as_str(), rest))
     {
         Some(("approve-dirty-paths", rest)) => return dirty_paths::run(rest, cwd, client).await,
+        Some(("messages", rest)) => return messages::run(rest, cwd, client).await,
         Some(("restore", rest)) => return restore::run(rest, cwd, client).await,
         Some(("summarize", rest)) => return summarize::run(rest, cwd, client).await,
         _ => {}
@@ -497,15 +499,17 @@ pub(super) async fn lookup(
     client: &OperatorClient,
 ) -> Result<OperatorReply, CommandError> {
     let project = client.resolve_project(cwd, None).await?;
+    lookup_reply(reference, project.as_deref(), client).await
+}
+
+async fn lookup_reply(
+    reference: &str,
+    project: Option<&str>,
+    client: &OperatorClient,
+) -> Result<OperatorReply, CommandError> {
     let request = json!({"session_id": reference});
     client
-        .request(
-            Method::POST,
-            SHOW_PATH,
-            &[],
-            project.as_deref(),
-            Some(&request),
-        )
+        .request(Method::POST, SHOW_PATH, &[], project, Some(&request))
         .await
 }
 
@@ -515,7 +519,25 @@ async fn show(
     cwd: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let mut response = lookup(reference, cwd, client).await?.into_json()?;
+    let project = client.resolve_project(cwd, None).await?;
+    match lookup_row(reference, project.as_deref(), client).await? {
+        None => Ok(OperatorOutput {
+            exit: 1,
+            ..OperatorOutput::default()
+        }),
+        Some(row) if json_format => OperatorOutput::json(&cli_row(row, "parent_session_id")?),
+        Some(row) => render_show(&row).map(stdout),
+    }
+}
+
+async fn lookup_row(
+    reference: &str,
+    project: Option<&str>,
+    client: &OperatorClient,
+) -> Result<Option<Value>, CommandError> {
+    let mut response = lookup_reply(reference, project, client)
+        .await?
+        .into_json()?;
     if response["success"] != true {
         return Err(CommandError {
             code: 1,
@@ -524,12 +546,8 @@ async fn show(
     }
     let row = response["result"].take();
     match row["found"].as_bool() {
-        Some(false) => Ok(OperatorOutput {
-            exit: 1,
-            ..OperatorOutput::default()
-        }),
-        Some(true) if json_format => OperatorOutput::json(&cli_row(row, "parent_session_id")?),
-        Some(true) => render_show(&row).map(stdout),
+        Some(false) => Ok(None),
+        Some(true) => Ok(Some(row)),
         None => Err(CommandError::connection("invalid session lookup response")),
     }
 }

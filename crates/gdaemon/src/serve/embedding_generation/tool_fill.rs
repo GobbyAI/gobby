@@ -1,10 +1,11 @@
-//! Dormant fill of one project's cached external tools into the tool vectors.
+//! Fill of one project's cached external tools into the tool vectors.
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use futures_util::{
@@ -16,14 +17,14 @@ use gobby_core::{
     embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration},
     family::ConfigEpochPublisher,
     postgres_pool::Pool,
-    qdrant::{self, QdrantError, SearchRequest},
+    qdrant::{self, QdrantError},
 };
 use gobby_runtime::active_credentials::ActiveCredentials;
-use serde_json::json;
 use uuid::Uuid;
 
 use super::{
     production::active_qdrant,
+    tool_rebuild::tool_point_id,
     tool_writer::{TOOL_COLLECTION, WriteError, write_cached_tool},
 };
 use crate::mcp::{external::ToolVectors, registry};
@@ -44,7 +45,7 @@ impl ToolVectors for ToolEmbeddingFill {
 
 /// What a search finds before it asks for ranked tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::serve) enum SearchState {
+pub(crate) enum SearchState {
     /// The project sees no cached external tool.
     NoTools,
     Present,
@@ -54,26 +55,26 @@ pub(in crate::serve) enum SearchState {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::serve) struct ServerStats {
-    pub(in crate::serve) embedded: usize,
-    pub(in crate::serve) skipped: usize,
-    pub(in crate::serve) failed: usize,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ServerStats {
+    pub(crate) embedded: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::serve) struct FillStats {
-    pub(in crate::serve) embedded: usize,
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FillStats {
+    pub(crate) embedded: usize,
     /// Tools deleted between the listing and their write.
-    pub(in crate::serve) skipped: usize,
-    pub(in crate::serve) failed: usize,
+    pub(crate) skipped: usize,
+    pub(crate) failed: usize,
     /// `server/tool: reason`, with the writer's fixed texts only.
-    pub(in crate::serve) errors: Vec<String>,
-    pub(in crate::serve) by_server: BTreeMap<String, ServerStats>,
+    pub(crate) errors: Vec<String>,
+    pub(crate) by_server: BTreeMap<String, ServerStats>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub(in crate::serve) enum FillError {
+pub(crate) enum FillError {
     #[error("tool vector service is unavailable")]
     Unavailable,
     #[error("an embedding switch to another configuration is in progress")]
@@ -83,7 +84,7 @@ pub(in crate::serve) enum FillError {
 type FillResult = Result<FillStats, FillError>;
 type RunningFills = HashMap<Uuid, Shared<BoxFuture<'static, FillResult>>>;
 
-pub(in crate::serve) struct ToolEmbeddingFill {
+pub struct ToolEmbeddingFill {
     pool: Arc<Pool>,
     slot: Arc<EmbeddingServingSlot>,
     config: Arc<ConfigEpochPublisher>,
@@ -92,7 +93,7 @@ pub(in crate::serve) struct ToolEmbeddingFill {
     /// Each write holds a fence connection, so all fills together write one tool at a time.
     write: tokio::sync::Mutex<()>,
     #[cfg(test)]
-    pub(in crate::serve) write_attempts: AtomicUsize,
+    pub(crate) write_attempts: AtomicUsize,
 }
 
 struct CachedTool {
@@ -116,7 +117,7 @@ impl Drop for RunningFill {
 }
 
 impl ToolEmbeddingFill {
-    pub(in crate::serve) fn new(
+    pub fn new(
         pool: Arc<Pool>,
         slot: Arc<EmbeddingServingSlot>,
         config: Arc<ConfigEpochPublisher>,
@@ -135,23 +136,35 @@ impl ToolEmbeddingFill {
     }
 
     /// Write every cached external tool the project sees, or join its running fill.
-    pub(in crate::serve) async fn fill(self: &Arc<Self>, project: Uuid) -> FillResult {
+    pub(crate) async fn fill(self: &Arc<Self>, project: Uuid) -> FillResult {
         self.join(project).await
     }
 
     /// Answer without waiting for a fill, and start one for tools without points.
-    pub(in crate::serve) async fn for_search(self: &Arc<Self>, project: Uuid) -> SearchState {
+    pub(crate) async fn for_search(self: &Arc<Self>, project: Uuid) -> SearchState {
         let Ok(tools) = self.visible_tools(project).await else {
             return SearchState::Unavailable;
         };
         if tools.is_empty() {
             return SearchState::NoTools;
         }
-        match self.has_points(&tools).await {
-            Ok(true) => SearchState::Present,
-            Ok(false) => {
-                drop(self.join(project));
-                SearchState::Generating
+        let Ok((serving, qdrant)) = self.services().await else {
+            return SearchState::Unavailable;
+        };
+        let present = count_existing_points(&serving, qdrant, &tools).await;
+        if !self.is_current(&serving) {
+            return SearchState::Unavailable;
+        }
+        match present {
+            Ok(present) => {
+                if present < tools.len() {
+                    drop(self.join(project));
+                }
+                if present == 0 {
+                    SearchState::Generating
+                } else {
+                    SearchState::Present
+                }
             }
             Err(_) => SearchState::Unavailable,
         }
@@ -188,12 +201,26 @@ impl ToolEmbeddingFill {
         if tools.is_empty() {
             return Ok(stats);
         }
-        // An unreachable vector service ends the fill before the first embedding.
-        self.has_points(&tools).await?;
+        let initial = self.slot.current().ok_or(FillError::Unavailable)?;
         for tool in tools {
             let _write = self.write.lock().await;
-            // A daemon stop retires the slot, which ends the fill here.
             let (serving, qdrant) = self.services().await?;
+            if !Arc::ptr_eq(&initial, &serving) {
+                return Err(FillError::Unavailable);
+            }
+            // Check under the write permit. A refresh or another project's fill may
+            // already have indexed this tool after the search checked the collection.
+            let present =
+                count_existing_points(&serving, qdrant.clone(), std::slice::from_ref(&tool))
+                    .await?;
+            if !self.is_current(&serving) {
+                return Err(FillError::Unavailable);
+            }
+            if present != 0 {
+                stats.skipped += 1;
+                stats.by_server.entry(tool.server).or_default().skipped += 1;
+                continue;
+            }
             #[cfg(test)]
             self.write_attempts.fetch_add(1, Ordering::Relaxed);
             let written = write_cached_tool(
@@ -281,50 +308,52 @@ impl ToolEmbeddingFill {
         Ok((serving, qdrant))
     }
 
-    /// Whether every project that owns one of these tools has a point for its servers.
-    /// Points of a global server must not stand in for the project's own ones.
-    async fn has_points(&self, tools: &[CachedTool]) -> Result<bool, FillError> {
-        let (serving, qdrant) = self.services().await?;
-        let collection = serving
-            .binding
-            .collection(ProjectionSourceKind::Tool, TOOL_COLLECTION)
-            .map_err(|_| FillError::Unavailable)?
-            .to_owned();
-        let dimension = serving.binding.dim as usize;
-        let mut owners: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-        for tool in tools {
-            owners.entry(tool.project).or_default().push(tool.server_id);
-        }
-        tokio::task::spawn_blocking(move || {
-            for (project, mut servers) in owners {
-                servers.dedup();
-                let request = SearchRequest {
-                    vector: vec![1.0; dimension],
-                    limit: 1,
-                    filter: Some(json!({"must": [
-                        {"key": "project_id", "match": {"value": project}},
-                        {"key": "server_id", "match": {"any": servers}},
-                    ]})),
-                };
-                match qdrant::search(&qdrant, &collection, request) {
-                    Ok(hits) if hits.is_empty() => return Ok(false),
-                    Ok(_) => {}
-                    // No collection yet: the first write creates it.
-                    Err(error)
-                        if matches!(
-                            error.downcast_ref::<QdrantError>(),
-                            Some(QdrantError::HttpStatus { status, .. })
-                                if status.as_u16() == 404
-                        ) =>
-                    {
-                        return Ok(false);
-                    }
-                    Err(_) => return Err(FillError::Unavailable),
-                }
-            }
-            Ok(true)
-        })
-        .await
-        .map_err(|_| FillError::Unavailable)?
+    fn is_current(&self, serving: &Arc<ServingGeneration>) -> bool {
+        self.config.current().revision == serving.binding.revision
+            && self
+                .slot
+                .current()
+                .is_some_and(|active| Arc::ptr_eq(&active, serving))
     }
+}
+
+async fn count_existing_points(
+    serving: &ServingGeneration,
+    qdrant: QdrantConfig,
+    tools: &[CachedTool],
+) -> Result<usize, FillError> {
+    let collection = serving
+        .binding
+        .collection(ProjectionSourceKind::Tool, TOOL_COLLECTION)
+        .map_err(|_| FillError::Unavailable)?
+        .to_owned();
+    // The server UUIDs came from the visible registry for this project. Together
+    // with tool names they identify the same points the writer would produce.
+    let ids: Vec<_> = tools
+        .iter()
+        .map(|tool| tool_point_id(&tool.server_id.to_string(), &tool.name).to_string())
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let mut present = 0;
+        for batch in ids.chunks(qdrant::DEFAULT_UPSERT_BATCH_SIZE) {
+            match qdrant::retrieve_point_vectors(
+                &qdrant,
+                &collection,
+                batch,
+                Duration::from_secs(5),
+            ) {
+                Ok(points) => present += batch.iter().filter(|id| points.contains_key(*id)).count(),
+                Err(error)
+                    if matches!(error.downcast_ref::<QdrantError>(),
+                    Some(QdrantError::HttpStatus { status, .. }) if status.as_u16() == 404) =>
+                {
+                    return Ok(0);
+                }
+                Err(_) => return Err(FillError::Unavailable),
+            }
+        }
+        Ok(present)
+    })
+    .await
+    .map_err(|_| FillError::Unavailable)?
 }

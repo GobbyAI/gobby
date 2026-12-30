@@ -147,6 +147,45 @@ pub struct TargetCheck {
     pub current_machine: Uuid,
 }
 
+/// `require_root` for a call (`tasks/_context.py:127-162`): the primary checkout of `project` on
+/// the session's machine, which must be this one, or on this machine with no session.
+pub(crate) async fn primary_root(
+    tx: &Transaction<'_>,
+    project: &str,
+    session: Option<&str>,
+    current_machine: Uuid,
+) -> Result<Result<PathBuf, CheckoutRefusal>, TransactionError> {
+    let current = current_machine.to_string();
+    if let Some(session) = session {
+        let owner: Option<String> = tx
+            .query_opt(
+                "SELECT machine_id::text FROM sessions WHERE id = $1::text::uuid",
+                &[&session],
+            )
+            .await?
+            .map(|row| row.try_get(0))
+            .transpose()?;
+        let Some(owner) = owner else {
+            return Ok(Err(CheckoutRefusal::Unresolved(format!(
+                "session {session} has no machine_id for project checkout"
+            ))));
+        };
+        if owner != current {
+            return Ok(Err(CheckoutRefusal::MachineMismatch {
+                project: project.to_owned(),
+                owner,
+                current,
+            }));
+        }
+    }
+    Ok(match require_root_in(tx, project, &current).await? {
+        Ok(root) => Ok(PathBuf::from(root)),
+        Err(error) => Err(CheckoutRefusal::Unresolved(
+            error.message(project, &current),
+        )),
+    })
+}
+
 /// The checkout a task's targets are judged in, read in `tx` (`targets_not_found_for_request`,
 /// `_task_scope.py:221-245`). `session` is the task's claim holder, else the caller, else none.
 /// The session's machine must be this one (`checkout_machine_id`, `tasks/_context.py:138-163`);

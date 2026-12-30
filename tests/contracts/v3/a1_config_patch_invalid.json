@@ -41,5 +41,23 @@
     }
   },
   "db_delta": [],
-  "mask": []
+  "mask": [],
+  "waiver": "a1-config.patch.validation-detail",
+  "native_response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "validation_error",
+        "message": "Invalid value for configuration key 'code_index.enabled': Input should be a valid boolean",
+        "path": [
+          "values",
+          "code_index.enabled"
+        ],
+        "retryable": false
+      }
+    }
+  }
 }

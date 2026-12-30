@@ -10,6 +10,7 @@ use axum::{Json, Router, http::StatusCode};
 use gobby_core::config::FalkorConfig;
 use gobby_core::falkor::GraphClient;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_runtime::config_write::{ConfigWrite, commit};
 use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::validation::candidate::{ConfigPatch, SecretUpdate};
@@ -371,6 +372,54 @@ fn native_graph_search_uses_embedding_and_substring_fallback() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn native_graph_search_without_project_returns_only_global_entities() -> Result<()> {
+    const GLOBAL_KEY: &str = "g:10:__global__|n:15:archive commons";
+    let runtime = tokio::runtime::Runtime::new()?;
+    let project = Uuid::parse_str(SEED_PROJECT_ID)?;
+    let mut graph = ReadGraph::seed(project, Uuid::new_v4())?;
+    graph.client.query(
+        "CREATE (e:_Entity:Concept {entity_key: $key, name: 'Archive Commons',
+            project_id: $project, is_global: true, entity_type: 'concept',
+            created_at: timestamp(), updated_at: timestamp()})",
+        Some(
+            [
+                ("key".to_owned(), json!(GLOBAL_KEY).to_string()),
+                ("project".to_owned(), json!(GLOBAL_PROJECT_ID).to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    )?;
+    let global = graph.client.query(
+        "MATCH (e:_Entity:Concept) WHERE e.is_global = true
+         RETURN e.entity_key AS entity_key, e.project_id AS project_id",
+        None,
+    )?;
+    assert_eq!(global.len(), 1);
+    assert_eq!(global[0]["entity_key"], GLOBAL_KEY);
+    assert_eq!(global[0]["project_id"], GLOBAL_PROJECT_ID);
+    let daemon = memory_serve_seeded(true, &NATIVE_KEYS, {
+        let config = graph.config.clone();
+        let name = graph.name.clone();
+        move |context| {
+            configure_graph(context, Some((&config, &name, config.port)), None, &runtime)
+                .map_err(|error| error.to_string())
+        }
+    });
+    let headers = [("authorization", format!("Bearer {}", daemon.operator_key()))];
+    let reply = native_read(&daemon, &headers, GRAPH, json!({"query": "Archive"}));
+    assert_graph_keys(&reply, &[GLOBAL_KEY])?;
+    assert_eq!(reply.1["success"], true, "{reply:?}");
+    assert_eq!(reply.1["result"]["results"][0]["name"], "Archive Commons");
+    assert_eq!(
+        reply.1["result"]["results"][0]["project_id"],
+        GLOBAL_PROJECT_ID
+    );
+    daemon.teardown();
+    Ok(())
+}
+
 fn assert_graph_keys(reply: &(u16, Value), expected: &[&str]) -> Result<()> {
     assert_eq!(reply.0, 200, "{reply:?}");
     let keys: Vec<_> = reply.1["result"]["results"]
@@ -384,7 +433,7 @@ fn assert_graph_keys(reply: &(u16, Value), expected: &[&str]) -> Result<()> {
 }
 
 #[test]
-fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Result<()> {
+fn native_graph_search_answers_empty_without_a_reachable_graph() -> Result<()> {
     let runtime = Arc::new(tokio::runtime::Runtime::new()?);
     for configured in [false, true] {
         let project = Uuid::parse_str(SEED_PROJECT_ID)?;
@@ -392,7 +441,7 @@ fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Resu
             .then(|| ReadGraph::seed(project, Uuid::new_v4()))
             .transpose()?;
         let closed_port = ephemeral_port()?;
-        let daemon = memory_serve_seeded(true, &NATIVE_KEYS, {
+        let mut daemon = memory_serve_seeded(true, &NATIVE_KEYS, {
             let settings = graph
                 .as_ref()
                 .map(|graph| (graph.config.clone(), graph.name.clone()));
@@ -409,6 +458,9 @@ fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Resu
                 .map_err(|error| error.to_string())
             }
         });
+        // On a fresh hub the first scope repair runs before the daemon has a configuration, so
+        // it skips the graph. After a restart the repair reads the stored setting.
+        daemon.restart();
         let owner = daemon.agent_session(SEED_PROJECT_ID);
         let reply = native_read(
             &daemon,
@@ -416,14 +468,9 @@ fn native_graph_search_distinguishes_missing_graph_from_unready_family() -> Resu
             GRAPH,
             json!({"query": "Archive"}),
         );
-        if configured {
-            // A configured but unreachable graph keeps startup recovery pending.
-            assert_eq!(reply.0, 200, "{reply:?}");
-            assert_eq!(reply.1["success"], false, "{reply:?}");
-            assert_eq!(reply.1["error_code"], "unavailable", "{reply:?}");
-        } else {
-            assert_graph_keys(&reply, &[])?;
-        }
+        // Python logs an unreachable graph and answers with an empty list.
+        assert_graph_keys(&reply, &[])
+            .with_context(|| format!("unreachable graph configured: {configured}"))?;
         daemon.teardown();
     }
     Ok(())

@@ -45,6 +45,7 @@ pub(crate) struct ActiveServices {
     retention: Option<JoinHandle<()>>,
     liveness: Option<crate::session_liveness::Lease>,
     bm25_repair: Option<JoinHandle<()>>,
+    config_publication: Option<crate::active_config::PublishingTask>,
     terminals: Option<TerminalFamily>,
     #[cfg(unix)]
     composer: Option<composer::ComposerOwner>,
@@ -82,6 +83,7 @@ impl ActiveServices {
             retention: None,
             liveness: None,
             bm25_repair: None,
+            config_publication: None,
             terminals: None,
             #[cfg(unix)]
             composer: None,
@@ -106,11 +108,22 @@ impl ActiveServices {
                 fence.as_ref(),
                 share,
             )?;
+            let active = Arc::new(pools.active);
+            if fence.is_some()
+                && let Some(workerless) =
+                    families.ctx.extension::<crate::active_config::Workerless>()
+            {
+                services.config_publication = Some(
+                    workerless
+                        .start(Arc::clone(&active), home, &families.ctx)
+                        .await?,
+                );
+            }
             if let (Some(writes), Some(authority)) =
                 (pools.terminal_writes, pools.terminal_authority)
                 && let Some(started) = start_terminal_host(
                     terminals,
-                    &pools.active,
+                    &active,
                     home,
                     (&machine, native_routes),
                     (writes, authority),
@@ -127,11 +140,10 @@ impl ActiveServices {
                 }
             }
             if terminal_ws {
-                host = HostOptions::from_pool(&pools.active, home, machine.clone())
+                host = HostOptions::from_pool(&active, home, machine.clone())
                     .await?
                     .map(HostAttach::new);
             }
-            let active = Arc::new(pools.active);
             #[cfg(unix)]
             if let Some(supervisor) = services
                 .terminals
@@ -248,6 +260,13 @@ impl ActiveServices {
             },
             None => Ok(()),
         };
+        let config_publication = match self.config_publication.take() {
+            Some(task) => family_wait
+                .run(task.stop())
+                .await
+                .map_or_else(|| left("the active configuration publisher"), Ok),
+            None => Ok(()),
+        };
         if let Some(mut task) = self.bm25_repair {
             task.abort();
             if family_wait.run(&mut task).await.is_none() {
@@ -304,6 +323,7 @@ impl ActiveServices {
         terminals?;
         retention?;
         liveness?;
+        config_publication?;
         if drain && let Some(failure) = failures.into_iter().next() {
             anyhow::bail!(
                 "family {} did not drain: {}",

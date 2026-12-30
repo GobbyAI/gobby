@@ -388,10 +388,7 @@ fn apply_start(
         "task_id": selected,
         "tool_name": event.data.get("tool_name").map_or_else(String::new, py_str),
         "pending": true,
-        "background": false,
         "fences_switch": fences_switch(event),
-        "anonymous": anonymous,
-        "source": event.source.as_str(),
         "checkout_tasks": checkout_tasks
     });
     if event.source == SessionSource::Codex
@@ -404,6 +401,8 @@ fn apply_start(
         call["native_outer_call_id"] = json!(outer);
     }
     if anonymous {
+        call["anonymous"] = json!(true);
+        call["source"] = json!(event.source.as_str());
         call["selection_count"] = json!(selection_count(variables));
     }
     let mut calls = bindings(variables);

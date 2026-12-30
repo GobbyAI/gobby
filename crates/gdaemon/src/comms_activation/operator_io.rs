@@ -28,7 +28,7 @@ use gobby_comms::telegram_fallback::{
 use gobby_comms::telegram_press::{Press, sender_admitted};
 use gobby_comms::telegram_questions::QUESTION_ACTION;
 use gobby_core::admission::Caller;
-use gobby_core::family::ConfigEpoch;
+use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
@@ -51,7 +51,7 @@ mod store;
 pub(super) use menu::{is_agent_command, is_agent_menu};
 use settled::Settled;
 pub(super) use settled::is_question_press;
-use store::{OperatorStore, ProjectSessions};
+use store::{MachineSessions, OperatorStore};
 
 /// Builds a Telegram adapter with the writer owned by this composition.
 pub type TelegramAdapterBuilder =
@@ -65,6 +65,8 @@ pub struct OperatorIoInputs {
     pub telegram_adapter: Option<Arc<TelegramAdapterBuilder>>,
     /// The chat behind comms sessions. Without one, no press answers a decision.
     pub chat_backend: Option<Arc<ChatRuntime>>,
+    /// Where the browser hears that messages changed. Without one, nobody is told.
+    pub publisher: Option<Arc<dyn FramePublisher>>,
 }
 
 pub(super) struct NativeOperator {
@@ -169,20 +171,15 @@ impl NativeOperator {
                     continue;
                 }
             };
-            let Some(project) = project else { continue };
-            let scoped = ProjectSessions {
-                store: &self.store,
-                project,
-            };
             let ended = SessionEnded {
                 session_id,
-                project_id: Some(project),
+                project_id: project,
             };
-            fallback_telegram_targets(&self.bindings, &scoped, &ended).await;
+            fallback_telegram_targets(&self.bindings, &MachineSessions(&self.store), &ended).await;
         }
     }
 
-    /// Drains the project's waiting messages, then rebinds or clears what the session held, in
+    /// Drains every channel's waiting messages, then rebinds or clears what the session held, in
     /// Python's order. `deleted_project` places a session whose row is gone. The first failed
     /// drain is returned once everything else has run.
     async fn reconcile_status(
@@ -190,18 +187,12 @@ impl NativeOperator {
         id: Uuid,
         deleted_project: Option<Uuid>,
     ) -> Result<(), SinkError> {
-        let Some(project) = BindingComms::session(self.store.as_ref(), id)
+        let project = BindingComms::session(self.store.as_ref(), id)
             .await?
             .and_then(|row| row.project_id)
-            .or(deleted_project)
-        else {
-            return Ok(());
-        };
+            .or(deleted_project);
         let mut drained = Ok(());
         for selected in self.store.view.active_channels() {
-            if operator_project(&selected.config) != Some(project) {
-                continue;
-            }
             let result = match self.sink() {
                 Ok(sink) => {
                     sink.idle_verified(&selected.config.name, selected.config.id)
@@ -214,15 +205,11 @@ impl NativeOperator {
             }
             drained = drained.and(result);
         }
-        let scoped = ProjectSessions {
-            store: &self.store,
-            project,
-        };
         let ended = SessionEnded {
             session_id: id,
-            project_id: Some(project),
+            project_id: project,
         };
-        fallback_telegram_targets(&self.bindings, &scoped, &ended).await;
+        fallback_telegram_targets(&self.bindings, &MachineSessions(&self.store), &ended).await;
         drained
     }
 
@@ -307,16 +294,12 @@ impl NativeOperator {
         channel: &ChannelConfig,
         conversation: &str,
     ) -> Result<OperatorTarget, StoreError> {
-        let Some(project) = operator_project(channel) else {
+        if operator_project(channel).is_none() {
             return Ok(OperatorTarget::Nobody);
-        };
-        let sessions = ProjectSessions {
-            store: &self.store,
-            project,
-        };
+        }
         let target = self
             .bindings
-            .reconcile_operator(channel, Some(conversation), &sessions)
+            .reconcile_operator(channel, Some(conversation), &MachineSessions(&self.store))
             .await;
         Ok(binding_result(target.map(Some))?.unwrap_or(OperatorTarget::Nobody))
     }
@@ -520,9 +503,8 @@ impl OwnerAdmission {
         let (sender, chat) = (&candidate.sender_id, &candidate.chat_id);
         let in_topic = candidate.topic_id.is_some();
         if candidate.action.as_deref() == Some("agent_target") {
-            return Ok(operator_scope(&row)
-                .is_some_and(|(_, operator)| *sender == operator && *chat == operator)
-                && !in_topic);
+            // The menu itself refuses `*` and groups in words, and serves a private chat's topics.
+            return Ok(sender_admitted(&row, sender, chat, false));
         }
         // A button of a stored message still follows its durable source.
         let source = gobby_comms::store::get_message(&self.store.pool, source_id).await?;
@@ -566,13 +548,6 @@ impl CallbackAdmission for OwnerAdmission {
             .iter()
             .any(|entry| self.owns(entry))
     }
-}
-
-fn operator_scope(channel: &ChannelConfig) -> Option<(Uuid, String)> {
-    let project = operator_project(channel)?;
-    let mut senders = allowed_senders(&channel.config_json).into_iter();
-    let sender = senders.next()?;
-    senders.next().is_none().then_some((project, sender))
 }
 
 fn source_matches(row: &CommsMessage, channel: Uuid, chat: &str, message: &str) -> bool {

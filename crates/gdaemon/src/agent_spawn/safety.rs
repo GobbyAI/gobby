@@ -75,11 +75,7 @@ impl SpawnHost {
                 asserted_at: Utc::now(),
             },
             Some(&session),
-            |paths| async {
-                tokio::task::spawn_blocking(move || paths.into_iter().map(canonical_root).collect())
-                    .await
-                    .map_err(|_| "Could not validate external write roots".to_owned())?
-            },
+            canonical_roots,
         )
         .await)
     }
@@ -204,6 +200,12 @@ impl SpawnHost {
         }
         Ok(())
     }
+}
+
+pub(super) async fn canonical_roots(paths: Vec<String>) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || paths.into_iter().map(canonical_root).collect())
+        .await
+        .map_err(|_| "Could not validate external write roots".to_owned())?
 }
 
 fn canonical_root(path: String) -> Result<String, String> {

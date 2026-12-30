@@ -1,6 +1,6 @@
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use gobby_agents::spawn_initial_variables::{
-    SpawnVariableFacts, SpawnVariableReasoning, build_initial_variables,
+    SpawnLocalContext, SpawnVariableFacts, SpawnVariableReasoning, build_initial_variables,
 };
 use gobby_agents::spawn_prepare::{FreshSpawn, SpawnTaskLease, prepare_fresh_spawn_in};
 use gobby_agents::spawn_resume_metadata::{ResumeLaunchFacts, build_resume_metadata};
@@ -106,6 +106,42 @@ pub(super) async fn lock_task(
     .transpose()
 }
 
+/// The terminal row a launch attempt stores before its process exists.
+pub(super) fn pending_terminal(
+    identity: &LaunchIdentity,
+    terminal: Uuid,
+    spawn_key: Uuid,
+    title: Option<&str>,
+    now: DateTime<Utc>,
+) -> Terminal {
+    Terminal {
+        id: terminal,
+        backend: Backend::Native,
+        ownership: Ownership::Gobby,
+        state: State::Pending,
+        spawn_key: Some(spawn_key.to_string()),
+        machine_id: identity.machine_id,
+        project_id: identity.project_id,
+        session_id: Some(identity.child_session_id),
+        agent_run_id: Some(identity.run_id),
+        locator: None,
+        locator_key: None,
+        title: title.map(str::to_owned),
+        host_epoch: None,
+        rows: None,
+        cols: None,
+        attempt_generation: 1,
+        attempt_started_at: now,
+        process: None,
+        unresolved_writes: json!({}),
+        automatic_write_quarantined_at: None,
+        automatic_write_quarantine_action_key: None,
+        created_at: now,
+        updated_at: now,
+        liveness_at: None,
+    }
+}
+
 pub(super) async fn prepare(
     host: &SpawnHost,
     tx: &Transaction<'_>,
@@ -170,7 +206,8 @@ pub(super) async fn prepare(
                 if args.claim
                     && tx
                         .query_opt(
-                            "SELECT 1 FROM task_dispatch_mutex WHERE task_id = $1",
+                            "SELECT 1 FROM task_dispatch_mutex
+                             WHERE task_id = $1 AND lease_until >= now()",
                             &[&task.id],
                         )
                         .await?
@@ -239,6 +276,14 @@ pub(super) async fn prepare(
             worktree_id: worktree_id.as_deref(),
             clone_id: clone_id.as_deref(),
             reused_worktree: worktree_id.is_some(),
+            local_context: selection
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.local_context.as_ref())
+                .map(|(route, observation)| SpawnLocalContext {
+                    route,
+                    observation: Some(observation),
+                }),
             ..SpawnVariableFacts::default()
         },
     );
@@ -315,11 +360,14 @@ pub(super) async fn prepare(
         git_branch: selection.checkout.branch.as_deref(),
         workspace_path: Some(cwd),
         owns_workspace: selection.machine == host.machine,
-        is_local: false,
+        is_local: selection
+            .endpoint
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.launch.is_local),
         sandbox_enabled: true,
         sandbox_policy_hash: None,
         prompt: &args.prompt,
-        model: selection.model.as_deref(),
+        model: selection.launch_model(),
         reasoning,
         reasoning_message: resolved_reasoning.message.as_deref(),
         timeout_seconds: selection.run_timeout(args).map(|seconds| seconds as f32),
@@ -359,32 +407,16 @@ pub(super) async fn prepare(
     } else {
         run
     };
-    let terminal_row = Terminal {
-        id: terminal,
-        backend: Backend::Native,
-        ownership: Ownership::Gobby,
-        state: State::Pending,
-        spawn_key: Some(spawn_key.to_string()),
+    let identity = LaunchIdentity {
+        attempt_id: run,
         machine_id: selection.machine,
         project_id: project,
-        session_id: Some(child),
-        agent_run_id: Some(run),
-        locator: None,
-        locator_key: None,
-        title: Some(args.agent.clone()),
-        host_epoch: None,
-        rows: None,
-        cols: None,
-        attempt_generation: 1,
-        attempt_started_at: now,
-        process: None,
-        unresolved_writes: json!({}),
-        automatic_write_quarantined_at: None,
-        automatic_write_quarantine_action_key: None,
-        created_at: now,
-        updated_at: now,
-        liveness_at: None,
+        run_id: run,
+        child_session_id: child,
+        parent_session_id: parent,
+        terminal_id: Some(terminal),
     };
+    let terminal_row = pending_terminal(&identity, terminal, spawn_key, Some(&args.agent), now);
     if let (Some(attempt), Some(target)) = (placement, &selection.placement) {
         reserve_spawn_pane(tx, target, attempt, selection.machine, project).await?;
         insert_pending(tx, attempt, &terminal_row).await?;
@@ -397,15 +429,7 @@ pub(super) async fn prepare(
     )
     .await?;
     Ok(Ok(Attempt {
-        identity: LaunchIdentity {
-            attempt_id: run,
-            machine_id: selection.machine,
-            project_id: project,
-            run_id: run,
-            child_session_id: child,
-            parent_session_id: parent,
-            terminal_id: Some(terminal),
-        },
+        identity,
         claimed_task,
         docs_task: task.is_some_and(|task| task.docs),
         actor,

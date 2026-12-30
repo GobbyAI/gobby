@@ -1,6 +1,7 @@
 //! Shared queries for the dormant checkout read handlers.
 
 mod detail;
+mod operator;
 pub(crate) use detail::{ROW as WORKTREE_ROW, qualified};
 
 use std::{
@@ -23,6 +24,7 @@ use crate::{checkout_gate::Principal, deletion::Kind};
 
 pub(crate) const WORKTREES: &str = "/api/source-control/worktrees";
 pub(crate) const WORKTREE_STATS: &str = "/api/source-control/worktrees/stats";
+pub(crate) const OPERATOR_WORKTREES: &str = "/api/source-control/worktrees/operator";
 pub(crate) const CLONES: &str = "/api/source-control/clones";
 
 #[derive(Clone, Copy)]
@@ -419,7 +421,10 @@ fn invalid_limit(kind: Kind, server: &str, tool: &str, limit: &Value) -> Value {
 }
 
 pub(crate) fn is_http_path(path: &str) -> bool {
-    matches!(path, WORKTREES | WORKTREE_STATS | CLONES)
+    matches!(
+        path,
+        WORKTREES | WORKTREE_STATS | OPERATOR_WORKTREES | CLONES
+    )
 }
 
 pub(crate) async fn http(
@@ -428,6 +433,9 @@ pub(crate) async fn http(
     path: &str,
     query: Option<&str>,
 ) -> Result<Value, DomainError> {
+    if path == OPERATOR_WORKTREES {
+        return operator::read(ctx, caller, query).await;
+    }
     let mut project = None;
     let mut machine = None;
     let mut status = None;

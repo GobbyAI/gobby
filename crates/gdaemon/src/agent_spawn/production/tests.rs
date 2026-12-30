@@ -17,6 +17,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::SystemTime;
 
+mod theme;
+
 const DEPLOYMENT: &str = "9800000000000001";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -83,6 +85,7 @@ async fn exercise_spawn_base(url: &str) -> Result<()> {
         workflow_name: None,
         provider: "claude".to_owned(),
         model: None,
+        model_lookup: None,
         prompt: "Synthetic".to_owned(),
         prompt_transport: None,
         provider_args: Vec::new(),
@@ -162,6 +165,17 @@ fn attaching_spawn_agent_does_not_install_a_workspace_occupancy_owner() {
     let mut extensions = Extensions::new();
     Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
     assert!(extensions.get::<SpawnOccupancy>().is_none());
+}
+
+#[test]
+fn attaching_spawn_agent_does_not_select_native_launches() {
+    let mut extensions = Extensions::new();
+    Binding::install(&mut extensions, Path::new("bootstrap.yaml"));
+    assert!(
+        extensions
+            .get::<crate::hub_launch::native::NativeLaunches>()
+            .is_none()
+    );
 }
 
 #[test]
@@ -256,6 +270,53 @@ async fn exercise_socket_root(url: &str) -> Result<()> {
     // No session holds this id, so the write fails and the launch has no plan.
     let unknown = record_socket_root(&pool, Uuid::new_v4(), Some(ROOT)).await;
     assert!(unknown.is_none(), "a failed write must refuse the launch");
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_unfinished_local_runs_of_this_machine_hold_the_local_model() -> Result<()> {
+    let database = tokio::task::spawn_blocking(test_database).await??;
+    let result = exercise_local_model_use(database.url()).await;
+    tokio::task::spawn_blocking(move || database.teardown()).await??;
+    result
+}
+
+async fn exercise_local_model_use(url: &str) -> Result<()> {
+    let pool = test_pool(url)?;
+    let [machine, project, user, run, child] = [(); 5].map(|()| Uuid::new_v4());
+    let client = pool.get().await?;
+    seed_pending_run(&client, machine, project, user, run, child).await?;
+    for (status, local, held) in [
+        ("pending", false, false),
+        ("pending", true, true),
+        ("queued", true, true),
+        ("running", true, true),
+        ("success", true, false),
+        ("error", true, false),
+        ("cancelled", true, false),
+    ] {
+        client
+            .execute(
+                "UPDATE agent_runs SET status = $2, is_local = $3 WHERE id = $1",
+                &[&run, &status, &local],
+            )
+            .await?;
+        // The product's reader accepts the seeded row.
+        gobby_agents::run_outcome::get_run_outcome(&pool, run).await?;
+        assert_eq!(
+            local_model_in_use(&pool, machine).await,
+            held,
+            "{status} {local}"
+        );
+        assert!(!local_model_in_use(&pool, Uuid::new_v4()).await);
+    }
+    // Without an answer no model may be taken away.
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let blind = test_pool(&format!(
+        "{url}{separator}options=-csearch_path%3Dpg_catalog"
+    ))?;
+    drop(blind.get().await?);
+    assert!(local_model_in_use(&blind, machine).await);
     Ok(())
 }
 

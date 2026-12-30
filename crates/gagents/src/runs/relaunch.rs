@@ -13,7 +13,9 @@ use std::fmt;
 use chrono::Utc;
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_tasks::write::WriteError;
-use gobby_tasks::write::dispatch_mutex::{DispatchLease, acquire_dispatch_lease_in};
+use gobby_tasks::write::dispatch_mutex::{
+    DispatchLease, acquire_dispatch_lease_in, clear_dispatch_mutex_by_run_in,
+};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -21,7 +23,9 @@ use super::RunReadError;
 use super::restart::credentials;
 use crate::remote_stop::{NORMALIZE_METADATA, run_workspace_held_in};
 use crate::run_liveness::isoformat;
-use crate::spawn_prepare::DISPATCH_LEASE_TTL;
+use crate::spawn_prepare::{
+    DISPATCH_LEASE_TTL, FreshSpawn, SpawnPrepareError, prepare_resume_spawn_in,
+};
 use crate::spawn_resume_plan::truthy;
 
 // Keys of `src/gobby/storage/daemon_resume_keys.py`.
@@ -36,6 +40,8 @@ const RESUMED_FROM: &str = "resumed_from_run_id";
 const PRE_BIND_SESSION_STATUS: &str = "daemon_stop_resume_pre_bind_session_status";
 const DISPATCH_LEASE_HELD: &str = "daemon_stop_dispatch_lease_held";
 const SPAWN_LEASE_RUN: &str = "spawn_lease_run_id";
+/// When the first run of a chain of failed relaunches was parked. Native only.
+pub const PARKED_SINCE: &str = "daemon_stop_parked_since";
 
 /// A parked run, the run that resumes it, and the session both share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +113,8 @@ pub enum RelaunchError {
     Lease(WriteError),
     Refused(FinalizeRefusal),
     RunMissing(Uuid),
+    /// The successor could not be appended to the session.
+    Prepare(SpawnPrepareError),
 }
 
 impl fmt::Display for RelaunchError {
@@ -116,6 +124,7 @@ impl fmt::Display for RelaunchError {
             Self::Lease(error) => error.fmt(f),
             Self::Refused(refusal) => refusal.fmt(f),
             Self::RunMissing(run) => write!(f, "Agent run {run} not found"),
+            Self::Prepare(error) => error.fmt(f),
         }
     }
 }
@@ -125,6 +134,7 @@ impl std::error::Error for RelaunchError {
         match self {
             Self::Read(error) => Some(error),
             Self::Lease(error) => Some(error),
+            Self::Prepare(error) => Some(error),
             Self::Refused(_) | Self::RunMissing(_) => None,
         }
     }
@@ -198,9 +208,213 @@ pub async fn refuse(
     .await
 }
 
+/// What a preparation did. Only [`Preparation::Prepared`] writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Preparation {
+    Prepared,
+    /// The original is no longer the parked run the caller read, or its session moved on.
+    Changed,
+    /// `recheck` refused with this text.
+    Refused(String),
+}
+
+/// Append the successor `spawn` to the session of a parked run.
+///
+/// `seen` is the original's metadata the caller built the successor from. The original must
+/// still be parked with it and own the session, and `recheck` runs in the same transaction
+/// while both are locked.
+pub async fn prepare(
+    pool: &Pool,
+    original: Uuid,
+    seen: &Map<String, Value>,
+    spawn: &FreshSpawn<'_>,
+    recheck: impl AsyncFnOnce(&Transaction<'_>) -> Result<(), String>,
+) -> Result<Preparation, RelaunchError> {
+    pool.fenced_transaction(Some(&ResumeKey(original)), async |tx| {
+        // The task before the runs, as in `finalize`.
+        tx.query_opt(
+            "SELECT 1 FROM tasks WHERE id = (SELECT task_id FROM agent_runs WHERE id = $1)
+             FOR KEY SHARE",
+            &[&original],
+        )
+        .await?;
+        let Some(run) = lock_run(tx, original).await? else {
+            return Ok(Preparation::Changed);
+        };
+        let Some(session) = lock_session(tx, spawn.child_id).await? else {
+            return Ok(Preparation::Changed);
+        };
+        if !run.parked()
+            || run.child_session != Some(spawn.child_id)
+            || run.metadata()? != seen
+            || session.run != Some(original)
+            || session.terminal()
+        {
+            return Ok(Preparation::Changed);
+        }
+        if let Err(error) = recheck(tx).await {
+            return Ok(Preparation::Refused(error));
+        }
+        prepare_resume_spawn_in(tx, spawn, Some(original))
+            .await
+            .map_err(RelaunchError::Prepare)?;
+        merge(
+            tx,
+            spawn.run_id,
+            &json!({
+                PHASE: "prepared",
+                RESUMED_FROM: original.to_string(),
+                PRE_BIND_SESSION_STATUS: session.status,
+            }),
+        )
+        .await?;
+        tx.execute(
+            "UPDATE agent_runs SET task_id = $2 WHERE id = $1",
+            &[&spawn.run_id, &run.task],
+        )
+        .await?;
+        Ok(Preparation::Prepared)
+    })
+    .await
+}
+
 /// Consume the original and move its waiters, session and spawn lease to the successor.
 /// Repeating a committed hand-off answers it again, whatever happened to the session since.
 pub async fn finalize(pool: &Pool, relaunch: Relaunch) -> Result<Finalized, RelaunchError> {
+    let launched = ["launch_requested", "runtime_persisted", "finalized"];
+    finalize_from(pool, relaunch, &launched, false, async |_, _| Ok(())).await
+}
+
+/// Hand the session to a successor whose process never ran or is proved dead, and park the
+/// successor in its turn. It takes over the original's failure count plus this failure, and
+/// the original's place in the retry window. A first hook may have finished the hand-off
+/// already. `false` when the successor has ended.
+///
+/// Python starts the successor at zero failures with a window of its own, so a launch that
+/// always fails is repeated without end.
+pub async fn park(pool: &Pool, relaunch: Relaunch) -> Result<bool, RelaunchError> {
+    let Relaunch {
+        original,
+        successor,
+        child_session,
+    } = relaunch;
+    let any = [
+        "prepared",
+        "launch_requested",
+        "runtime_persisted",
+        "finalized",
+    ];
+    let finalized = finalize_from(pool, relaunch, &any, true, async |tx, parked| {
+        let consumed = parked.metadata()?;
+        let since = tx
+            .query_one(
+                "SELECT COALESCE(completed_at, updated_at, created_at) FROM agent_runs
+                 WHERE id = $1",
+                &[&original],
+            )
+            .await?
+            .get(0);
+        clear_dispatch_mutex_by_run_in(tx, successor)
+            .await
+            .map_err(RelaunchError::Lease)?;
+        merge(
+            tx,
+            successor,
+            &json!({
+                FAILURE_COUNT: failures(consumed).saturating_add(1),
+                PARKED_SINCE: consumed
+                    .get(PARKED_SINCE)
+                    .filter(|since| truthy(since))
+                    .cloned()
+                    .unwrap_or_else(|| Value::String(isoformat(since))),
+                DISPATCH_LEASE_HELD: consumed.get(DISPATCH_LEASE_HELD).is_some_and(truthy),
+                SPAWN_LEASE_RUN: null,
+            }),
+        )
+        .await?;
+        tx.execute(
+            "UPDATE agent_runs
+             SET status = 'cancelled', terminal_reason = 'daemon_stop',
+                 completed_at = statement_timestamp(), updated_at = statement_timestamp()
+             WHERE id = $1",
+            &[&successor],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE sessions SET status = 'idle', updated_at = statement_timestamp()
+             WHERE id = $1",
+            &[&child_session],
+        )
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(!finalized.already_finalized)
+}
+
+/// Move an unconsumed successor from phase `from` to `to` together with `write`. `None` when it
+/// is in another phase or no longer owns the session; nothing is written then.
+///
+/// The first hook of a launched successor may finish its hand-off before the launch is recorded.
+/// `write` runs then too, and the phase stays `finalized`.
+pub async fn advance<T, E>(
+    pool: &Pool,
+    relaunch: Relaunch,
+    from: &str,
+    to: &str,
+    write: impl AsyncFnOnce(&Transaction<'_>) -> Result<T, E>,
+) -> Result<Option<T>, E>
+where
+    E: From<TransactionError> + From<RelaunchError>,
+{
+    let Relaunch {
+        original,
+        successor,
+        child_session,
+    } = relaunch;
+    pool.fenced_transaction(Some(&ResumeKey(original)), async |tx| {
+        let parked = lock_run(tx, original).await?;
+        let resumed = lock_run(tx, successor).await?;
+        let session = lock_session(tx, child_session).await?;
+        let (Some(parked), Some(resumed), Some(session)) = (parked, resumed, session) else {
+            return Ok(None);
+        };
+        let metadata = resumed.metadata().map_err(RelaunchError::from)?;
+        let consumed = parked.metadata().map_err(RelaunchError::from)?;
+        let phase = metadata.get(PHASE).and_then(Value::as_str);
+        let handed_over = from != "prepared"
+            && phase == Some("finalized")
+            && names(consumed, CONSUMED_BY, successor);
+        let in_phase = parked.parked()
+            && !consumed.get(CONSUMED_AT).is_some_and(truthy)
+            && phase == Some(from);
+        if !(handed_over || in_phase)
+            || !resumed.open()
+            || !names(metadata, RESUMED_FROM, original)
+            || session.run != Some(successor)
+            || session.terminal()
+        {
+            return Ok(None);
+        }
+        let written = write(tx).await?;
+        if !handed_over {
+            merge(tx, successor, &json!({PHASE: to})).await?;
+        }
+        Ok(Some(written))
+    })
+    .await
+}
+
+/// [`finalize`] for a successor in one of `phases`, with `then` in the same transaction. `then`
+/// receives the original as it was before the hand-off. With `reopen` a hand-off that is already
+/// committed is written again while the successor is open.
+async fn finalize_from(
+    pool: &Pool,
+    relaunch: Relaunch,
+    phases: &[&str],
+    reopen: bool,
+    then: impl AsyncFnOnce(&Transaction<'_>, &LockedRun) -> Result<(), RelaunchError>,
+) -> Result<Finalized, RelaunchError> {
     let Relaunch {
         original,
         successor,
@@ -227,7 +441,7 @@ pub async fn finalize(pool: &Pool, relaunch: Relaunch) -> Result<Finalized, Rela
         let launched = resumed.metadata()?;
         let by_successor = names(consumed, CONSUMED_BY, successor);
         let phase = launched.get(PHASE).and_then(Value::as_str);
-        if phase == Some("finalized") && by_successor {
+        if phase == Some("finalized") && by_successor && !(reopen && resumed.open()) {
             return Ok(Finalized {
                 subscribers: subscribers(tx, successor).await?,
                 already_finalized: true,
@@ -262,10 +476,7 @@ pub async fn finalize(pool: &Pool, relaunch: Relaunch) -> Result<Finalized, Rela
         {
             return refused(FinalizeRefusal::Consumed);
         }
-        if !matches!(
-            phase,
-            Some("launch_requested" | "runtime_persisted" | "finalized")
-        ) {
+        if !phase.is_some_and(|phase| phases.contains(&phase)) {
             return refused(FinalizeRefusal::Phase);
         }
 
@@ -327,6 +538,7 @@ pub async fn finalize(pool: &Pool, relaunch: Relaunch) -> Result<Finalized, Rela
             )
             .await?;
         }
+        then(tx, &parked).await?;
         Ok(Finalized {
             subscribers: subscribers(tx, successor).await?,
             already_finalized: false,
@@ -418,19 +630,49 @@ pub async fn count_failure(pool: &Pool, run: Uuid) -> Result<i32, RelaunchError>
         let Some(row) = lock_run(tx, run).await? else {
             return Err(RelaunchError::RunMissing(run));
         };
-        let failures = match row.metadata()?.get(FAILURE_COUNT) {
-            Some(Value::String(text)) => text.parse().ok(),
-            Some(value) => value.as_i64().and_then(|count| i32::try_from(count).ok()),
-            None => None,
-        };
-        let failures = failures
-            .filter(|count: &i32| *count >= 0)
-            .unwrap_or(0)
-            .saturating_add(1);
+        let failures = failures(row.metadata()?).saturating_add(1);
         merge(tx, run, &json!({FAILURE_COUNT: failures})).await?;
         Ok(failures)
     })
     .await
+}
+
+/// A parked run's metadata without the bookkeeping of its own spawn, stop and relaunch, which
+/// its successor starts afresh.
+pub fn inherited(metadata: &Map<String, Value>) -> Map<String, Value> {
+    let own = [
+        PHASE,
+        CONSUMED_AT,
+        CONSUMED_BY,
+        FAILURE_COUNT,
+        REAP_STARTED_AT,
+        REAP_REQUESTED_AT,
+        "daemon_stop_orphan_reaped_at",
+        "reconciliation_pending",
+        "reconciliation_blocked_reason",
+        FINALIZED_AT,
+        "daemon_stop_resume_terminal_id",
+        "daemon_stop_resume_spawn_key",
+        RESUMED_FROM,
+        PARKED_SINCE,
+        "resumed_spawn",
+    ];
+    metadata
+        .iter()
+        .filter(|(key, _)| !own.contains(&key.as_str()) && !key.starts_with("native_spawn_"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// The failed relaunches a run's metadata counts. An unreadable count is none.
+pub fn failures(metadata: &Map<String, Value>) -> i32 {
+    match metadata.get(FAILURE_COUNT) {
+        Some(Value::String(text)) => text.parse().ok(),
+        Some(value) => value.as_i64().and_then(|count| i32::try_from(count).ok()),
+        None => None,
+    }
+    .filter(|count: &i32| *count >= 0)
+    .unwrap_or(0)
 }
 
 /// The stored metadata as a SQL expression: older rows hold the object as JSON text, and a run
@@ -452,6 +694,10 @@ struct LockedRun {
 impl LockedRun {
     fn parked(&self) -> bool {
         self.status == "cancelled" && self.terminal_reason.as_deref() == Some("daemon_stop")
+    }
+
+    fn open(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "running")
     }
 
     /// Metadata that is no object may hide a remote stop, so no transition writes over it.

@@ -874,27 +874,22 @@ async fn operator_reconcile_keeps_the_target_when_the_resumability_lookup_fails(
     assert!(h.writes().is_empty());
 }
 
-/// A provider may resume a session from another project's directory, which moves its row. The
-/// operator could not attach that session, so it must not receive the waiting messages.
+/// A provider may resume a session from another project's directory, which moves its row. Python
+/// keeps the operator's choice whatever the session's project.
 #[tokio::test]
-async fn holder_that_resumes_in_a_project_the_channel_does_not_own_is_released() {
+async fn holder_that_resumes_in_another_project_keeps_the_chat() {
     let h = dm_held_by_resumable().await;
     assert_eq!(h.reconcile(DM).await.unwrap(), Offline);
 
     h.resume(OTHER_PROJECT_ID);
 
-    // Without an eligible seat nobody receives the messages, so they stay queued.
-    h.set_live(&[]);
-    assert_eq!(h.reconcile(DM).await.unwrap(), Nobody);
-    assert_eq!(h.holder(DM), None);
-
-    h.set_live(&[CANDIDATE]);
-    assert_eq!(h.reconcile(DM).await.unwrap(), Live(CANDIDATE));
+    assert_eq!(h.reconcile(DM).await.unwrap(), Live(ENDED));
+    assert_eq!(h.holder(DM), Some(ENDED));
 }
 
-/// The caller's copy of the channel may be older than the stored one, which decides.
+/// Python keeps a live choice when the channel moves to another project.
 #[tokio::test]
-async fn live_holder_is_released_when_the_stored_channel_moved_to_another_project() {
+async fn live_holder_keeps_the_chat_when_the_stored_channel_moved_to_another_project() {
     let h = Harness::new();
     h.attach(DM, ENDED).await;
     h.add(live_session(CANDIDATE, PROJECT_ID));
@@ -912,14 +907,13 @@ async fn live_holder_is_released_when_the_stored_channel_moved_to_another_projec
         .await
         .unwrap();
 
-    assert_eq!(target, Live(OTHER));
-    assert_eq!(h.holder(DM), Some(OTHER));
+    assert_eq!(target, Live(ENDED));
+    assert_eq!(h.holder(DM), Some(ENDED));
 }
 
-/// An offline holder is kept only for a session the stored channel still owns. Otherwise the
-/// messages would wait for a session that can never receive them.
+/// An offline choice that can resume waits for its session, also after the channel moved.
 #[tokio::test]
-async fn offline_resumable_holder_is_released_when_the_stored_channel_moved_to_another_project() {
+async fn offline_resumable_holder_is_kept_when_the_stored_channel_moved_to_another_project() {
     let h = dm_held_by_resumable().await;
     h.add(live_session(OTHER, OTHER_PROJECT_ID));
     h.set_live(&[CANDIDATE, OTHER]);
@@ -935,25 +929,8 @@ async fn offline_resumable_holder_is_released_when_the_stored_channel_moved_to_a
         .await
         .unwrap();
 
-    assert_eq!(target, Live(OTHER));
-    assert_eq!(h.holder(DM), Some(OTHER));
-}
-
-#[tokio::test]
-async fn offline_resumable_holder_is_kept_when_its_ownership_read_fails() {
-    let h = dm_held_by_resumable().await;
-    let fake = h.fake.clone();
-    // The first read of the holder succeeds; the one after the resumability lookup fails.
-    h.world().clear_attempt_hook = Some(Box::new(move || {
-        Box::pin(async move {
-            lock(&fake.world).failing.insert(Fail::BindingSession);
-        })
-    }));
-
-    assert!(h.reconcile(DM).await.is_err());
-    h.world().failing.remove(&Fail::BindingSession);
+    assert_eq!(target, Offline);
     assert_eq!(h.holder(DM), Some(ENDED));
-    assert!(h.writes().is_empty());
 }
 
 #[tokio::test]

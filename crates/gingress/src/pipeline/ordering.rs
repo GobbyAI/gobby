@@ -283,9 +283,10 @@ impl HookManager {
                         replayed_context.extend(response.context_contributors());
                     }
                     Ok(_) => {}
-                    Err(_) => tracing::warn!(
-                        event_type = replay.event_type.as_str(),
-                        "held hook replay failed"
+                    Err(error) => error.warn_held_replay(
+                        replay.event_type.as_str(),
+                        session_id(&replay),
+                        &replay.session_id,
                     ),
                 }
             }
@@ -870,6 +871,7 @@ fn receipt_request<'a>(
             event.event_type,
             HookEventType::BeforeTool | HookEventType::PermissionRequest
         ),
+        finished_start: None,
     }
 }
 

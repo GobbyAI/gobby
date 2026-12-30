@@ -1588,6 +1588,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.retention_batch_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.retention_days",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.webhook_base_url",
       "public": "plain",
       "removed": false
@@ -1828,6 +1844,14 @@
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,
+      "key": "database_concurrency.serve_pool_acquire_timeout_ms",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
       "key": "databases.falkordb.graph_min_score",
       "public": "plain",
       "removed": false
@@ -2044,6 +2068,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "gobby-tasks.plan_file_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "gobby-tasks.show_result_on_create",
       "public": "plain",
       "removed": false
@@ -2237,6 +2269,14 @@
       "export": "plain",
       "identityField": null,
       "key": "hooks.composer_submit_wait_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.edit_claim_wait_ms",
       "public": "plain",
       "removed": false
     },
@@ -3258,6 +3298,14 @@
     },
     {
       "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "node_checkouts.marker_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
       "export": "plain",
       "identityField": null,
       "key": "node_reports.max_pending_bytes_per_machine",
@@ -3269,6 +3317,30 @@
       "export": "plain",
       "identityField": null,
       "key": "node_reports.max_request_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_initial_delay_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_stop_timeout_seconds",
       "public": "plain",
       "removed": false
     },
@@ -3588,6 +3660,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "session_lifecycle.liveness_poll_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "session_lifecycle.stale_session_timeout_hours",
       "public": "plain",
       "removed": false
@@ -3613,6 +3693,22 @@
       "export": "plain",
       "identityField": null,
       "key": "session_lifecycle.transcript_processing_interval_minutes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.wake_replay_delay.max_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.wake_replay_delay.min_seconds",
       "public": "plain",
       "removed": false
     },
@@ -4921,6 +5017,14 @@
       "export": "plain",
       "identityField": null,
       "key": "web_chat_sandbox.mode",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "websocket.broadcast_queue_max_bytes",
       "public": "plain",
       "removed": false
     },

@@ -46,12 +46,12 @@ impl ToolCallWs {
         let failed = || error(FAILED, Some(&Value::from(request_id.as_str())));
 
         let tools = self.entry.tools();
-        let external = tools.external_for(&server).is_some();
-        if external || tools.table().backend(&server, &tool) != Backend::Native {
+        if tools.external_for(&server).is_none()
+            && tools.table().backend(&server, &tool) != Backend::Native
+        {
             // Only without another backend is a server no native tool names known to be absent.
-            let absent = !external
-                && tools.proxy().is_none()
-                && tools.registry().tools(&server).next().is_none();
+            let absent =
+                tools.proxy().is_none() && tools.registry().tools(&server).next().is_none();
             if !absent {
                 return failed();
             }
@@ -75,7 +75,7 @@ impl ToolCallWs {
         };
 
         let global = || Some(GLOBAL_PROJECT_ID.to_owned());
-        let context = CallContext::new(String::new(), None).with_authority(authority.clone());
+        let context = CallContext::new(String::new(), global()).with_authority(authority.clone());
         // A context built here has no scope before this one write.
         let _ =
             context

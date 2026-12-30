@@ -42,8 +42,14 @@ const SCHEMA_DERIVED_CARRIERS: &[&str] = &[
     "crates/gdaemon/tests/cli_contract.rs",
     "src/gobby/storage/schema_expected_identity.json",
 ];
-const CONFIG_DERIVED_CARRIERS: &[&str] =
-    &["crates/gcore/assets/config/runtime_config_contract.json"];
+const CONFIG_REGISTRY_PATH: &str = "crates/gcore/assets/config/runtime_config_registry.json";
+const CONFIG_CONTRACT_PATH: &str = "crates/gcore/assets/config/runtime_config_contract.json";
+const CONFIG_DERIVED_CARRIERS: &[&str] = &[CONFIG_CONTRACT_PATH, CONFIG_REGISTRY_PATH];
+const CONFIG_REGISTRY_DERIVED_CARRIERS: &[&str] = &[
+    CONFIG_CONTRACT_PATH,
+    "crates/gruntime/assets/runtime_config_validation.json",
+    "docs/guides/configuration-keys.md",
+];
 
 /// `(depends: ...)` references of deliverable and deferred sections that resolve to no
 /// deliverable section and no phase with deliverables.
@@ -219,6 +225,9 @@ pub fn lint_derived_carriers(
 fn required_derived_carriers(file_path: &str) -> &'static [&'static str] {
     if file_path.starts_with(SCHEMA_TRIGGER_PREFIX) || SCHEMA_TRIGGER_PATHS.contains(&file_path) {
         return SCHEMA_DERIVED_CARRIERS;
+    }
+    if file_path == CONFIG_REGISTRY_PATH {
+        return CONFIG_REGISTRY_DERIVED_CARRIERS;
     }
     // Python's `_suffix`: from the last dot anywhere in the path, lowercased.
     let suffix = file_path.rfind('.').map_or("", |index| &file_path[index..]);

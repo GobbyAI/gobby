@@ -493,7 +493,7 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn graph_without_selector_defaults_to_the_browser_project() {
+    async fn graph_without_selector_reads_all_projects_for_the_browser() {
         let fixture = fixture().await;
         let operator = get(
             &fixture.router,
@@ -507,15 +507,14 @@ mod managed_browser_reads_as_python {
             "the operator still reads every project: {}",
             operator.1
         );
-        let scoped = as_operator(&fixture.router, &format!("{GRAPH}?project_id={PROJECT}")).await;
         assert_eq!(
             get(&fixture.router, GRAPH, confined_browser()).await,
-            (StatusCode::OK, scoped),
+            operator,
         );
     }
 
     #[tokio::test]
-    async fn counts_without_selector_defaults_to_the_browser_project() {
+    async fn counts_without_selector_include_all_projects_for_the_browser() {
         let fixture = fixture().await;
         let (status, counts) = get(
             &fixture.router,
@@ -529,10 +528,9 @@ mod managed_browser_reads_as_python {
             counts["relationships"], 7,
             "every edge is counted: {counts}"
         );
-        let scoped = as_operator(&fixture.router, &format!("{COUNTS}?project_id={PROJECT}")).await;
         assert_eq!(
             get(&fixture.router, COUNTS, confined_browser()).await,
-            (StatusCode::OK, scoped),
+            (StatusCode::OK, counts),
         );
     }
 
@@ -704,24 +702,18 @@ mod managed_browser_reads_as_python {
         );
     }
 
-    /// The browser scope distinguishes selector-based reads from the stored rebuild job.
+    /// Graph reads and rebuild status use front-door project selector checks.
     #[test]
     fn browser_scope_serves_the_graph_reads() {
         let family: &dyn RouteFamily<()> = &gobby_memory::MEMORY;
         let scope = family.browser_scope().expect("the memory browser scope");
-        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS] {
+        for path in [GRAPH, COUNTS, ENTITIES, NEIGHBORS, REBUILD_STATUS] {
             assert_eq!(
                 scope.object_scope(&Method::GET, path),
                 Some(ObjectScope::ProjectSelector),
                 "GET {path}"
             );
         }
-        assert_eq!(
-            scope.object_scope(&Method::GET, REBUILD_STATUS),
-            Some(ObjectScope::Object {
-                kind: "memory_graph_rebuild"
-            }),
-        );
         for path in [REBUILD, "/api/memories/graph/clear"] {
             assert_eq!(scope.object_scope(&Method::POST, path), None, "POST {path}");
         }
@@ -751,7 +743,7 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn status_confines_jobs_to_the_browser_project() {
+    async fn status_without_project_selector_reads_all_jobs_for_the_browser() {
         assert_relayed(REBUILD_STATUS);
         let fixture = fixture().await;
         seed_rebuild_prompts(&fixture.context).await;
@@ -800,8 +792,6 @@ mod managed_browser_reads_as_python {
                 state,
                 operator,
                 browser,
-                own_project,
-                explicit,
             } = read;
             match state {
                 Some(state) => {
@@ -811,17 +801,7 @@ mod managed_browser_reads_as_python {
                 }
                 None => assert_eq!(operator.0, StatusCode::NOT_FOUND, "{label}: {}", operator.1),
             }
-            let expected = if state.is_none() || own_project {
-                operator
-            } else if explicit {
-                (
-                    StatusCode::NOT_FOUND,
-                    json!({"detail": format!("Rebuild job not found: {id}")}),
-                )
-            } else {
-                idle.clone()
-            };
-            assert_eq!(browser, expected, "confined browser: {label}");
+            assert_eq!(browser, operator, "confined browser: {label}");
         }
     }
 
@@ -833,8 +813,6 @@ mod managed_browser_reads_as_python {
         state: Option<&'static str>,
         operator: (StatusCode, Value),
         browser: (StatusCode, Value),
-        own_project: bool,
-        explicit: bool,
     }
 
     async fn status_read(
@@ -850,8 +828,6 @@ mod managed_browser_reads_as_python {
             state,
             operator: get(router, path, Admission::Admitted(Caller::BreakGlass)).await,
             browser: get(router, path, confined_browser()).await,
-            own_project: selector == Some(PROJECT),
-            explicit: path != REBUILD_STATUS,
         }
     }
 
@@ -1479,18 +1455,21 @@ mod internal_errors_are_safe_and_waived {
         check_public_error(case_name, &case, status.as_u16(), &body)
     }
 
-    async fn project_read_error(case_name: &str, path: &str) -> Result<(), String> {
+    async fn project_read_error(
+        db: &RunDatabase,
+        context: &FamilyContext,
+        case_name: &str,
+        path: &str,
+    ) -> Result<(), String> {
         let case = waiver(case_name);
-        let db = database().await;
-        let context = context(&db, json!({}));
         fail_select(
-            &db,
-            &context,
+            db,
+            context,
             ReadSource::Projects,
             case["sentinel"].as_str().expect("injected error text"),
         )
         .await;
-        let router = maintenance_fixture(&context);
+        let router = maintenance_fixture(context);
         let (status, body) = request(
             &router,
             Method::POST,
@@ -1557,16 +1536,27 @@ mod internal_errors_are_safe_and_waived {
 
     #[tokio::test]
     async fn s4_http_reindex() {
+        let db = database().await;
+        let vectors = VectorFixture::start(VectorOperation::None, "").await;
+        let context = vectors.context(&db, json!({})).await;
         assert_eq!(
-            project_read_error("http_reindex", "/api/memories/embeddings/reindex").await,
+            project_read_error(
+                &db,
+                &context,
+                "http_reindex",
+                "/api/memories/embeddings/reindex"
+            )
+            .await,
             Ok(())
         );
     }
 
     #[tokio::test]
     async fn s4_http_invalidate() {
+        let db = database().await;
+        let context = context(&db, json!({}));
         assert_eq!(
-            project_read_error("http_invalidate", "/api/memories/invalidate").await,
+            project_read_error(&db, &context, "http_invalidate", "/api/memories/invalidate").await,
             Ok(())
         );
     }

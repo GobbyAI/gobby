@@ -168,6 +168,17 @@ where
     Ok(canonical)
 }
 
+/// Check the grant a run's metadata records against the filesystem of today. Returns its roots.
+pub async fn revalidate_write_grant<Fut>(
+    metadata: &Value,
+    mut canonicalize: impl FnMut(Vec<String>) -> Fut,
+) -> Result<Vec<String>, String>
+where
+    Fut: Future<Output = Result<Vec<String>, String>>,
+{
+    revalidate_roots(Some(metadata), &mut canonicalize).await
+}
+
 async fn revalidate_roots<Fut>(
     metadata: Option<&Value>,
     canonicalize: &mut impl FnMut(Vec<String>) -> Fut,

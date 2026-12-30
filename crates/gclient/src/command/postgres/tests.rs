@@ -73,6 +73,7 @@ fn fixture() -> Result<(TempDir, OperatorContext)> {
         search_path: None,
         session: None,
         daemon_url: Some("http://127.0.0.1:0".into()),
+        cargo_target_dir: None,
     };
     Ok((root, context))
 }

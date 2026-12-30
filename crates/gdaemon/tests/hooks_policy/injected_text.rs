@@ -320,7 +320,7 @@ impl Door {
     }
 
     fn build(proxies: Option<Arc<dyn ProxyHooks>>, fenced: bool) -> Result<Self> {
-        let hub = Hub::new(Some(HUB))?;
+        let mut hub = Hub::new(Some(HUB))?;
         hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
         hub.session(OTHER, "claude-external-2", HUB, "claude", PROJECT)?;
         let answers = Answers::default();
@@ -382,7 +382,13 @@ impl Door {
                 ..base
             },
         );
+        // As in serve, the fence each delivery runs under is the one of the door's serve pool.
+        let unfenced = Arc::clone(&hub.pool);
+        if let Some(fenced) = &fenced {
+            hub.pool = Arc::clone(fenced);
+        }
         let port = adapter_execution(context_with_receipts(&hub, passes.hook, &inline_tools)?);
+        hub.pool = unfenced;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

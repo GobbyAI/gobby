@@ -301,13 +301,13 @@ impl DeferredMaterialization for HubDeferredMaterialization {
 
 impl HubDeferredMaterialization {
     /// Run the deferred startup on `rules` and `webhooks`: the startup pass, its blocking
-    /// webhooks and its startup dispatch (session_materialize.py:132, :147). `started` receives
+    /// webhooks and its startup dispatch (session_materialize.py:132, :147). `delivery` receives
     /// the session the startup pass runs for.
     async fn activate_on(
         &self,
         rules: &dyn RuleDriver,
         webhooks: &dyn Webhooks,
-        started: Option<&OnceLock<Uuid>>,
+        delivery: Option<&DeliveryDeferral<'_>>,
         event: &mut HookEvent,
         binding: Option<&SessionBinding>,
         deadline: Instant,
@@ -318,6 +318,9 @@ impl HubDeferredMaterialization {
         if event.event_type == HookEventType::BeforeAgent && self.is_help(event) {
             // Help produces, claims and acknowledges no startup; activation waits.
             self.mark_deferred(session.id, true).await?;
+            if let Some(delivery) = delivery {
+                delivery.rows.finish_start();
+            }
             return Ok(None);
         }
         let transcript_path = self.transcript.rederive(event, &session).await?;
@@ -337,8 +340,8 @@ impl HubDeferredMaterialization {
             EpochScope::Remote(session.machine_id)
         };
         let tool_classes = self.tools.tool_classes();
-        if let Some(started) = started {
-            let _ = started.set(session.id);
+        if let Some(delivery) = delivery {
+            let _ = delivery.started.set(session.id);
         }
         let pass = rules
             .evaluate(DriverInput {
@@ -446,6 +449,8 @@ pub struct DeliveryDeferral<'a> {
     rules: &'a dyn RuleDriver,
     webhooks: &'a dyn Webhooks,
     admission: &'a dyn StartupAdmission,
+    /// The delivery's own row store, which keeps what the delivery knows of the start.
+    rows: &'a HookRows<'a>,
     started: OnceLock<Uuid>,
 }
 
@@ -460,11 +465,37 @@ impl DeliveryDeferral<'_> {
     pub fn started(&self) -> Option<Uuid> {
         self.started.get().copied()
     }
+
+    /// Takes the session's unfinished start when this delivery may run it. A help prompt runs no
+    /// start, so it leaves the mark to the next hook.
+    async fn take_start(&self, event: &HookEvent) -> Result<bool, HandlerError> {
+        let Some(session) = platform_session(event) else {
+            return Ok(false);
+        };
+        let stored = |error| handler(format!("{error:?}"));
+        if !self.rows.start_due(session).await.map_err(stored)?
+            || (event.event_type == HookEventType::BeforeAgent && self.hub.is_help(event))
+            || !self.admission.admits(session).await?
+            || self.hub.bound_session(event).await?.is_none()
+        {
+            return Ok(false);
+        }
+        self.rows.take_start(session).await.map_err(stored)
+    }
 }
 
 impl DeferredMaterialization for DeliveryDeferral<'_> {
     fn has_deferred_help_activation<'a>(&'a self, event: &'a HookEvent) -> BoxFut<'a, bool> {
         self.hub.has_deferred_help_activation(event)
+    }
+
+    fn take_unfinished_start<'a>(&'a self, event: &'a HookEvent) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            self.take_start(event).await.unwrap_or_else(|error| {
+                tracing::warn!(?error, "Unfinished session start could not be taken");
+                false
+            })
+        })
     }
 
     fn activate<'a>(
@@ -480,16 +511,22 @@ impl DeferredMaterialization for DeliveryDeferral<'_> {
             {
                 return Ok(None);
             }
-            self.hub
+            let response = self
+                .hub
                 .activate_on(
                     self.rules,
                     self.webhooks,
-                    Some(&self.started),
+                    Some(self),
                     event,
                     binding,
                     deadline,
                 )
-                .await
+                .await?;
+            // A start its rules or webhooks block has finished too.
+            if self.started().is_some() {
+                self.rows.finish_start();
+            }
+            Ok(response)
         })
     }
 
@@ -503,19 +540,21 @@ impl DeferredMaterialization for DeliveryDeferral<'_> {
 }
 
 impl HubDeferredMaterialization {
-    /// This deferral for one delivery, over that delivery's rule driver, webhooks and admitted
-    /// sessions.
+    /// This deferral for one delivery, over that delivery's rule driver, webhooks, admitted
+    /// sessions and row store.
     pub fn for_delivery<'a>(
         &'a self,
         rules: &'a dyn RuleDriver,
         webhooks: &'a dyn Webhooks,
         admission: &'a dyn StartupAdmission,
+        rows: &'a HookRows<'a>,
     ) -> DeliveryDeferral<'a> {
         DeliveryDeferral {
             hub: self,
             rules,
             webhooks,
             admission,
+            rows,
             started: OnceLock::new(),
         }
     }

@@ -67,7 +67,7 @@ fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
 }
 
 #[test]
-fn memory_maintenance_missing_project_refuses_native_invalidate() {
+fn memory_maintenance_missing_project_matches_python() {
     let missing = uuid::Uuid::new_v4();
     let paths = [
         "/api/memories/embeddings/reindex",
@@ -121,17 +121,8 @@ fn memory_maintenance_missing_project_refuses_native_invalidate() {
             "{path}: Worker {worker_status} {worker_body} Python={} | Native selection {native_status} {native_body} Python={}",
             worker_relayed[index], native_relayed[index],
         ));
-        let native_expected = if *path == "/api/memories/invalidate" {
-            native_status == 500
-                && native[index].1["detail"] == format!("Project {missing} is absent or deleted")
-        } else {
-            worker_status == native_status && worker_body == native_body
-        };
-        if !worker_expected
-            || !native_expected
-            || !worker_relayed[index]
-            || native_relayed[index] != (*path != "/api/memories/invalidate")
-        {
+        let native_expected = worker_status == native_status && worker_body == native_body;
+        if !worker_expected || !native_expected || !worker_relayed[index] || native_relayed[index] {
             differences.push(*path);
         }
     }
@@ -140,6 +131,44 @@ fn memory_maintenance_missing_project_refuses_native_invalidate() {
         "differing routes: {differences:?}\n{}",
         observations.join("\n"),
     );
+    // No vector store address is configured. Python's store object refuses and reports it;
+    // native has no store and names none. With a store, gobby-memory's
+    // `absent_project_clears_nothing_and_a_deleted_one_is_refused` compares Python's recording.
+    let vectors = |body: &Value| ["vectors_cleared", "vectors_error"].map(|k| body.get(k).cloned());
+    let [cleared, error] = vectors(&worker[2].1);
+    assert_eq!(cleared, Some(json!(false)));
+    assert!(error.is_some_and(|error| error.is_string()));
+    assert_eq!(vectors(&native[2].1), [None, None]);
+}
+
+#[test]
+fn crossref_rebuild_with_absent_project_preserves_global_memories() {
+    const REBUILD: &str = "/api/memories/crossrefs/rebuild";
+    let missing = uuid::Uuid::new_v4();
+    let global = uuid::Uuid::new_v4().to_string();
+    for native in [false, true] {
+        let daemon = memory_serve(native, &[]);
+        seed_backup_memory(&daemon, &global, SEED_PROJECT_ID, true);
+        let (status, memory) = daemon.get(&format!("/api/memories/{global}"));
+        assert_eq!(
+            (status, &memory["id"], &memory["is_global"]),
+            (200, &json!(global), &json!(true))
+        );
+        let (status, body) = daemon.request(
+            "POST",
+            &format!("{REBUILD}?project_id={missing}"),
+            operator(&daemon),
+            json!({}),
+        );
+        let relayed = daemon.backend_log().iter().any(|event| {
+            event["event"] == "request" && event["method"] == "POST" && event["path"] == REBUILD
+        });
+        daemon.teardown();
+        assert_eq!(
+            (status, &body["memories_processed"], relayed),
+            (200, &json!(1), !native)
+        );
+    }
 }
 
 fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Value {
@@ -162,9 +191,7 @@ fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Valu
         }),
         "/api/memories/invalidate" => json!({
             "crossrefs_cleared": body["crossrefs_cleared"].as_u64(),
-            "vectors_cleared": body["vectors_cleared"].as_bool(),
             "rebuild_started": body["rebuild_status"] == "started",
-            "has_vector_error": !body["vectors_error"].is_null(),
         }),
         _ => unreachable!("unexpected missing-project fixture route"),
     }
@@ -185,6 +212,64 @@ fn select_native_fixture_route(context: &SeedContext<'_>, family: &str) -> Resul
 }
 
 fn memory_serve_seeded(
+    native: bool,
+    tools: &[&str],
+    seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
+) -> GatewayHarness {
+    let daemon = start_memory_serve(native, tools, seed);
+    if native {
+        wait_for_memory_admission(&daemon);
+    }
+    daemon
+}
+
+/// On a fresh hub native Memory answers 503 until the daemon's next configuration poll reads
+/// the active row that the Python worker wrote at its own start.
+fn wait_for_memory_admission(daemon: &GatewayHarness) {
+    let begun = Instant::now();
+    loop {
+        let (status, body) =
+            daemon.request("GET", "/api/memories/stats", operator(daemon), json!({}));
+        if status != 503 || body["code"] != "memory_unavailable" {
+            assert_eq!(status, 200, "Memory admission: {body}");
+            eprintln!("Memory admitted after {} ms", begun.elapsed().as_millis());
+            return;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(30),
+            "Memory stayed unavailable for 30 s: {body}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Starts the daemon as on a hub that has run before. On a fresh hub the Dream reconcile
+/// refuses at revision 0 and the dream routes answer 503 until the next worker start. That
+/// product fault has its own row and fix (an open condition of #26026); no row here covers it.
+fn seed_applied_config(context: &SeedContext<'_>) -> Result<(), String> {
+    let token = gobby_core::grant::deployment_token(context.home);
+    let state = json!({
+        "desired_values": {},
+        "active_values": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    });
+    postgres::Client::connect(context.database_url, postgres::NoTls)
+        .and_then(|mut database| {
+            database.execute(
+                "INSERT INTO config_active_state (deployment_token, revision, state)
+                 VALUES ($1, 1, $2::text::jsonb)",
+                &[&token, &state.to_string()],
+            )
+        })
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+fn start_memory_serve(
     native: bool,
     tools: &[&str],
     seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
@@ -218,7 +303,8 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         let orphan = uuid::Uuid::new_v4().to_string();
         let seed_orphan = orphan.clone();
         let (observed, witness) = mpsc::channel();
-        let daemon = memory_serve_seeded(native_http, tools, move |context| {
+        let daemon = start_memory_serve(native_http, tools, move |context| {
+            seed_applied_config(context)?;
             let (connection, locker) = lock_recovery_fixture(context.database_url, &seed_orphan)
                 .map_err(|error| error.to_string())?;
             thread::spawn(move || {
@@ -247,7 +333,15 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         observations.push(format!(
             "{label}: first observed claimants {owners:?}, final statuses {statuses:?}, Python recovery calls {python_calls}",
         ));
-        if owners != ["Python worker"] || statuses != ["interrupted"] || python_calls != 1 {
+        let (expected_owner, expected_python_calls) = if native_http {
+            ("Rust daemon", 0)
+        } else {
+            ("Python worker", 1)
+        };
+        if owners != [expected_owner]
+            || statuses != ["interrupted"]
+            || python_calls != expected_python_calls
+        {
             differences.push(label);
         }
         daemon.teardown();
@@ -264,11 +358,7 @@ fn lock_recovery_fixture(
     orphan: &str,
 ) -> Result<(postgres::Client, i32), postgres::Error> {
     let mut connection = postgres::Client::connect(database_url, postgres::NoTls)?;
-    connection.execute(
-        "INSERT INTO memory_dream_runs (id, project_id, status)
-         VALUES ($1::text::uuid, $2::text::uuid, 'running')",
-        &[&orphan, &SEED_PROJECT_ID],
-    )?;
+    seed_running_dream(&mut connection, orphan)?;
     connection.batch_execute("BEGIN")?;
     let locker = connection
         .query_one(
@@ -277,6 +367,18 @@ fn lock_recovery_fixture(
         )?
         .get(0);
     Ok((connection, locker))
+}
+
+fn seed_running_dream(
+    connection: &mut postgres::Client,
+    run_id: &str,
+) -> Result<(), postgres::Error> {
+    connection.execute(
+        "INSERT INTO memory_dream_runs (id, project_id, status)
+         VALUES ($1::text::uuid, $2::text::uuid, 'running')",
+        &[&run_id, &SEED_PROJECT_ID],
+    )?;
+    Ok(())
 }
 
 fn observe_recovery_owner(
@@ -390,7 +492,7 @@ fn worker_serve_connects_native_memory_crossrefs() {
 
 #[test]
 fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
-    let daemon = memory_serve(true, &["gobby-memory:memory_dream_status"]);
+    let daemon = memory_serve(false, &["gobby-memory:memory_dream_status"]);
     let run_id = seed_dream_run(&daemon);
     let (status, dream) = tool(
         &daemon,
@@ -409,11 +511,54 @@ fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
 
 #[test]
 fn worker_serve_connects_native_memory_dream_routes() {
-    let daemon = memory_serve(true, &[]);
+    let daemon = memory_serve_seeded(true, &[], seed_applied_config);
     let run_id = seed_dream_run(&daemon);
     let (status, body) = daemon.get(&format!("/memory/dream/{run_id}"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["run"]["id"], run_id, "{body}");
+    daemon.teardown();
+}
+
+#[test]
+fn first_worker_start_admits_native_memory_and_dream() {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let orphan = run_id.clone();
+    let daemon = start_memory_serve(true, &[], move |context| {
+        let mut connection = postgres::Client::connect(context.database_url, postgres::NoTls)
+            .map_err(|error| error.to_string())?;
+        let token = gobby_core::grant::deployment_token(context.home);
+        let active: bool = connection
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM config_active_state WHERE deployment_token = $1)",
+                &[&token],
+            )
+            .map_err(|error| error.to_string())?
+            .get(0);
+        if active {
+            return Err("expected the Worker deployment to have no published active config".into());
+        }
+        seed_running_dream(&mut connection, &orphan).map_err(|error| error.to_string())
+    });
+
+    let (stats_status, stats) = daemon.get("/api/memories/stats");
+    let (dream_status, dream) = daemon.get(&format!("/memory/dream/{run_id}"));
+    let status: String = daemon.query(
+        "SELECT status FROM memory_dream_runs WHERE id = $1::text::uuid",
+        &[&run_id],
+    )[0]
+    .get(0);
+    assert_eq!(
+        (
+            stats_status,
+            dream_status,
+            dream["run"]["id"].as_str(),
+            status.as_str()
+        ),
+        (200, 200, Some(run_id.as_str()), "interrupted"),
+        "first Worker: stats HTTP {stats_status} code={}, Dream HTTP {dream_status} code={}, orphan={status}",
+        stats["code"],
+        dream["code"],
+    );
     daemon.teardown();
 }
 
@@ -1084,13 +1229,11 @@ fn native_memory_maintenance_gate_owns_serve_requests() {
 
     assert!(
         refusals.iter().all(|(path, status, refused)| {
-            *status == 401
-                && *refused
-                && relayed("POST", path) == (*path != "/api/memories/invalidate")
+            *status == 401 && *refused && !relayed("POST", path)
         }) && read_status == 200
             && idle
-            && get_relayed,
-        "expected native invalidate refusal, five worker refusals, and a worker job read\n{}\nGET {REBUILD_STATUS}: {read_status}, idle={idle}, relayed={get_relayed}",
+            && !get_relayed,
+        "expected native maintenance refusals and a native idle job read\n{}\nGET {REBUILD_STATUS}: {read_status}, idle={idle}, relayed={get_relayed}",
         post_rows.join("\n"),
     );
 }

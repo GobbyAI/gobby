@@ -1,4 +1,4 @@
-//! The dormant HTTP routes for listing and testing configured webhooks.
+//! HTTP routes for listing and testing configured webhooks.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,7 @@ use axum::extract::{State, rejection::BytesRejection};
 use axum::http::{Method, Response, StatusCode, Uri};
 use axum::routing::{get, post};
 use gobby_core::admission::{BrowserScope, ObjectScope};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::{DomainError, DomainErrorClass, http};
 use gobby_core::family::FamilyContext;
 use gobby_core::route_family::RouteFamily;
@@ -44,6 +45,10 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for WebhooksFamily<S> {
 
     fn prefixes(&self) -> &'static [&'static str] {
         &[LIST_PATH]
+    }
+
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
     }
 
     fn router(&self) -> Router<S> {

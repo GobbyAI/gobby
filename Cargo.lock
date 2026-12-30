@@ -3201,16 +3201,18 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.176"
+version = "0.1.182"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "console",
  "crossterm",
  "dark-light",
  "futures-util",
  "gobby-core",
  "gobby-terminal",
+ "gobby-terminals",
  "libc",
  "ratatui",
  "reqwest",
@@ -3229,11 +3231,12 @@ dependencies = [
  "unicode-properties",
  "unicode-width",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "gobby-code"
-version = "1.9.153"
+version = "1.9.159"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3370,6 +3373,7 @@ dependencies = [
  "dirs",
  "fernet",
  "flate2",
+ "form_urlencoded",
  "futures-util",
  "gobby-test-support",
  "hmac 0.13.0",
@@ -3441,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.205"
+version = "0.4.211"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3452,6 +3456,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "console",
  "deadpool-postgres",
  "dirs",
  "fancy-regex 0.11.0",
@@ -3529,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.116"
+version = "0.9.122"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3541,6 +3546,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "shlex",
  "temp-env",
  "tempfile",
  "ureq",
@@ -3602,7 +3608,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.80"
+version = "0.1.86"
 dependencies = [
  "anyhow",
  "clap",
@@ -3692,6 +3698,7 @@ dependencies = [
  "postgres",
  "rand 0.8.6",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tracing",
@@ -3953,12 +3960,13 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.58"
+version = "0.1.63"
 dependencies = [
  "base64 0.22.1",
  "bincode",
  "bytes",
  "crossterm",
+ "gobby-core",
  "gobby-test-support",
  "interprocess",
  "libc",

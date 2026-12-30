@@ -77,7 +77,11 @@ impl CompletionDelivery for UnusedDelivery {
     }
 }
 
-fn run_cleanup(pool: &Arc<Pool>, home: &Path) -> RunCleanup {
+pub(crate) fn run_cleanup(
+    pool: &Arc<Pool>,
+    home: &Path,
+    delivery: Arc<dyn CompletionDelivery>,
+) -> RunCleanup {
     let attention = AttentionStore::new(
         Arc::clone(pool),
         || (Utc::now(), Instant::now()),
@@ -86,7 +90,7 @@ fn run_cleanup(pool: &Arc<Pool>, home: &Path) -> RunCleanup {
     RunCleanup::new(
         Arc::clone(pool),
         Arc::new(attention),
-        Arc::new(UnusedDelivery),
+        delivery,
         home.to_owned(),
     )
 }
@@ -152,7 +156,7 @@ impl SweepLease {
             extensions.insert(sweep_host());
         }
         if inputs.cleanup {
-            extensions.insert(run_cleanup(&pool, home.path()));
+            extensions.insert(run_cleanup(&pool, home.path(), Arc::new(UnusedDelivery)));
         }
         if inputs.worker_ops {
             extensions.insert(WorkerOps::<WorkerLink>::new(watch::channel(None).1));

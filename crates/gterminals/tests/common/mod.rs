@@ -194,6 +194,41 @@ impl Hub {
             })
             .await
     }
+
+    /// Rotates the deployment's epoch, as a successor does when it takes the lease. This hub's
+    /// own pool follows it, so a test can still read the rows.
+    pub async fn supersede(&self, fence: &WriteFence) -> anyhow::Result<()> {
+        let (url, schema) = (self.url.clone(), self.schema.clone());
+        let next = WriteFence::new(fence.token(), fence.epoch() + 1);
+        let (token, epoch) = (next.token().to_owned(), next.epoch());
+        tokio::task::spawn_blocking(move || {
+            let mut admin = gobby_core::postgres::connect_readwrite(&url)?;
+            let changed = admin.execute(
+                &format!(
+                    "UPDATE {schema}.deployment_runtime SET fencing_epoch=$2
+                     WHERE deployment_token=$1"
+                ),
+                &[&token, &epoch],
+            )?;
+            anyhow::ensure!(changed == 1, "the deployment has no epoch to rotate");
+            anyhow::Ok(())
+        })
+        .await??;
+        self.pool.rebind_fence(next);
+        Ok(())
+    }
+
+    /// Whether a successor's startup gate would pass now: nobody holds the write fence.
+    pub async fn successor_may_start(&self, fence: &WriteFence) -> anyhow::Result<bool> {
+        let (url, key) = (self.url.clone(), fence.key());
+        tokio::task::spawn_blocking(move || {
+            let mut admin = gobby_core::postgres::connect_readwrite(&url)?;
+            // Its own statement is the transaction, so a granted lock is released at once.
+            let row = admin.query_one("SELECT pg_try_advisory_xact_lock($1)", &[&key])?;
+            anyhow::Ok(row.try_get(0)?)
+        })
+        .await?
+    }
 }
 
 impl Drop for Hub {

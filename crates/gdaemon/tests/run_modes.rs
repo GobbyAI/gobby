@@ -189,13 +189,15 @@ async fn challenge(port: u16) {
 }
 
 fn write_node(home: &Path, ports: [u16; 2], extra: &str) {
-    std::fs::write(
-        home.join("bootstrap.yaml"),
+    gobby_core::durable_file::durable_replace(
+        &home.join("bootstrap.yaml"),
         format!(
             "datastore_mode: remote\nhub_daemon_url: {HUB}\napi_key: {KEY}\n\
              bind_host: 127.0.0.1\ndaemon_port: {}\nwebsocket_port: {}\n{extra}",
             ports[0], ports[1]
-        ),
+        )
+        .as_bytes(),
+        0o600,
     )
     .expect("write bootstrap");
 }
@@ -265,8 +267,14 @@ async fn node_serve_derives_no_backend_ports() {
 
     let home = tempfile::tempdir().expect("standalone home");
     std::fs::write(
-        home.path().join("bootstrap.yaml"),
-        "datastore_mode: local\nbind_host: 127.0.0.1\ndaemon_port: 65500\n",
+        home.path().join("machine_id"),
+        "21000000-0000-4000-8000-000000000002",
+    )
+    .expect("standalone machine ID");
+    gobby_core::durable_file::durable_replace(
+        &home.path().join("bootstrap.yaml"),
+        b"datastore_mode: local\nbind_host: 127.0.0.1\ndaemon_port: 65500\n",
+        0o600,
     )
     .expect("standalone bootstrap");
     let mut standalone = spawn(home.path(), "standalone.log");

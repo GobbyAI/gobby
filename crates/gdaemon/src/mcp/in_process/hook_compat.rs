@@ -6,9 +6,10 @@ use axum::http::{HeaderMap, HeaderValue, Request};
 use gobby_core::admission::AgentClaims;
 use gobby_core::capability_signing_key::read_capability_signing_key;
 use gobby_core::capability_token::SESSION_TOKEN_KIND;
+use gobby_workflows::engine::driver::SessionBinding;
 use uuid::Uuid;
 
-use super::{InProcessDispatchError, Map, Pool, SessionBinding, Value, compat_error, tool_result};
+use super::{InProcessDispatchError, Map, Pool, Value, compat_error, tool_result};
 use crate::codex_thread_credential::{SessionTokenSubject, issue_bound_session_token};
 use crate::front_door::admission::agent::{
     ACTIVE_AGENT_RUN_STATUSES, AGENT_RUN_HEADER, CALLER_PROJECT_HEADER, LIVE_SESSION_STATUSES,

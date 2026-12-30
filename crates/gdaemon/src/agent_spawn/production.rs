@@ -8,6 +8,8 @@ use std::time::Duration;
 use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation};
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_ai::AiState;
+use gobby_ai::llm::endpoint_prepare::{UNKNOWN, prepare_launch};
 use gobby_ai::providers::capabilities::CapabilityCoordinator;
 use gobby_core::bootstrap::HubDatabaseBootstrap;
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
@@ -18,16 +20,17 @@ use gobby_core::write_fence::WriteFence;
 use gobby_core::{break_glass, capability_signing_key::capability_signing_key_path};
 use gobby_runtime::managed::ManagedCredentials;
 use gobby_runtime::managed_credentials_for_home;
+use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::spawn_grant::{SpawnGrantRequest, issue_spawn_grant};
+use gobby_terminals::local_spawn::ThemeSource;
 use gobby_terminals::repository;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use crate::hub_launch::composition::{
-    AdmittedLaunch, LaunchOutcome, LaunchReceipt, dispatch_launch,
-};
+use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute};
+use crate::hub_launch::native::{NativeLaunches, Surroundings, route_launch};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
 use crate::node_commands::SpawnPayload;
@@ -41,8 +44,9 @@ use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
 use crate::nodes::code_index_warning::append_warning;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
+use crate::terminal_tools::terminal_for_session;
 
-use super::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
+use super::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
 
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -156,6 +160,7 @@ impl Binding {
         let terminals = RunTerminals::new(Arc::clone(pool), Arc::new(hub), Arc::new(System));
         let io = HostIo {
             worker,
+            native: context.extension(),
             nodes: Arc::clone(nodes),
             machine,
             home: home.to_owned(),
@@ -171,6 +176,7 @@ impl Binding {
             .with_sql_timeout(gobby_runtime::spawn_grant::SPAWN_GRANT_SQL_TIMEOUT),
             bootstrap_path: self.bootstrap_path.clone(),
             config: context.subscribe_config(),
+            ai: context.extension::<Arc<AiState>>().as_deref().cloned(),
             fence,
             capabilities: context.extension::<CapabilityCoordinator>(),
         };
@@ -210,6 +216,7 @@ impl Binding {
 
 struct HostIo {
     worker: Arc<WorkerOps>,
+    native: Option<Arc<NativeLaunches>>,
     nodes: Arc<HubNodes>,
     machine: Uuid,
     home: PathBuf,
@@ -219,6 +226,7 @@ struct HostIo {
     credentials: ManagedCredentials,
     bootstrap_path: PathBuf,
     config: watch::Receiver<ConfigEpoch>,
+    ai: Option<Arc<AiState>>,
     fence: WriteFence,
     capabilities: Option<Arc<CapabilityCoordinator>>,
 }
@@ -266,6 +274,31 @@ fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result
         .collect()
 }
 
+/// The spawning session's own native pane, as Python's `spawner_theme_source` finds it.
+async fn spawner_pane(pool: &Pool, spawner: Uuid) -> anyhow::Result<Option<ThemeSource>> {
+    let session = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT project_id, session_type, terminal_context FROM sessions WHERE id = $1",
+            &[&spawner],
+        )
+        .await?;
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let terminal = terminal_for_session(
+        pool,
+        &spawner.to_string(),
+        session.try_get(0)?,
+        session.try_get(1)?,
+        session.try_get::<_, Option<Value>>(2)?.as_ref(),
+        true,
+    )
+    .await?;
+    Ok(terminal.as_ref().and_then(ThemeSource::of))
+}
+
 async fn compensate_spawn(
     pool: &Arc<Pool>,
     credentials: &ManagedCredentials,
@@ -288,9 +321,61 @@ async fn compensate_spawn(
     !clean_isolation || isolation::compensate(pool, machine, run).await.is_ok()
 }
 
+/// Whether unfinished runs of `machine` use a local model: `count_active_local_agents`
+/// (agents/local_model.py). An unreadable answer counts as yes, so no model is taken away.
+async fn local_model_in_use(pool: &Pool, machine: Uuid) -> bool {
+    let Ok(client) = pool.get().await else {
+        return true;
+    };
+    client
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM agent_runs
+             WHERE machine_id = $1 AND is_local AND status IN ('queued', 'running', 'pending'))",
+            &[&machine],
+        )
+        .await
+        .map_or(true, |row| row.get(0))
+}
+
 impl SpawnIo for HostIo {
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
         Some(Arc::clone(&self.config.borrow().active_values))
+    }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        machine: Uuid,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        Box::pin(async move {
+            let Some(ai) = &self.ai else {
+                let selector = model.trim().starts_with("endpoint:");
+                return if selector { Err(UNKNOWN) } else { Ok(None) };
+            };
+            let busy = Box::pin(local_model_in_use(&self.pool, self.machine));
+            let elsewhere = machine != self.machine;
+            let Some(launch) = prepare_launch(ai, provider, model, elsewhere, busy).await? else {
+                return Ok(None);
+            };
+            let mut observed = None;
+            if let (Some(route), Some(service)) = (&launch.route, ai.local_context()) {
+                service.refresh(route.clone()).await;
+                observed = service.get_observation(route).await;
+            }
+            let local_context = launch.stored_route().map(|route| (route, json!(observed)));
+            Ok(Some(SpawnEndpoint {
+                launch,
+                local_context,
+            }))
+        })
+    }
+
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            let store = SecretStore::new(Arc::clone(&self.pool), self.home.clone());
+            store.secret(name).await.ok().flatten()
+        })
     }
 
     fn node_connected(&self, machine: Uuid) -> bool {
@@ -303,14 +388,33 @@ impl SpawnIo for HostIo {
         deadline: Instant,
     ) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
-            let Some(worker) = self.worker.under_lease(&self.pool).current() else {
-                return LaunchReceipt {
-                    identity: launch.identity,
-                    outcome: LaunchOutcome::NotDispatched,
-                };
+            let native = match (self.native.as_deref(), &launch.route) {
+                (Some(native), LaunchRoute::Hub(request)) => {
+                    let pane = async {
+                        spawner_pane(&self.pool, request.parent_session_id.parse()?).await
+                    };
+                    let Ok(Ok(theme_from)) = timeout_at(deadline, pane).await else {
+                        tracing::warn!(stage = "spawner_pane", "Native launch not dispatched");
+                        return LaunchReceipt {
+                            identity: launch.identity,
+                            outcome: LaunchOutcome::NotDispatched,
+                        };
+                    };
+                    let ambient = &self.launch.ambient;
+                    Some((
+                        native,
+                        Surroundings {
+                            ambient,
+                            theme_from,
+                        },
+                    ))
+                }
+                _ => None,
             };
-            dispatch_launch(
-                &worker,
+            let worker = self.worker.under_lease(&self.pool).current();
+            route_launch(
+                native,
+                worker.as_ref(),
                 &self.nodes.registry,
                 self.machine,
                 launch,

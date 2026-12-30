@@ -2,21 +2,27 @@
 
 pub(crate) mod bm25_startup;
 
+#[cfg(unix)]
+pub mod bootstrap_mode;
 mod embedding_generation;
-pub(crate) use embedding_generation::ServingRegistration;
-pub use embedding_generation::{ServingConsumer, ServingSource};
+pub use embedding_generation::{ServingConsumer, ServingSource, tool_fill::ToolEmbeddingFill};
+pub(crate) use embedding_generation::{ServingRegistration, tool_fill::SearchState};
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::{net::SocketAddr, path::Path};
 
+#[cfg(unix)]
+use self::bootstrap_mode::read_bootstrap_file as read_hub_database_bootstrap_file;
 use anyhow::{Context, Result};
 #[cfg(all(test, unix))]
 use gobby_core::bootstrap::RunMode;
+#[cfg(not(unix))]
+use gobby_core::bootstrap::read_hub_database_bootstrap_file;
 use gobby_core::bootstrap::{
     DEFAULT_BIND_HOST, DEFAULT_DAEMON_PORT, DEFAULT_WEBSOCKET_PORT, FrontDoorBootstrap,
-    HubDatabaseBootstrap, RouteBackend, TlsMode, read_hub_database_bootstrap_file,
+    HubDatabaseBootstrap, RouteBackend, TlsMode,
 };
 use gobby_core::family::FamilyContext;
 #[cfg(any(unix, windows))]
@@ -67,12 +73,12 @@ pub use entry::{
 };
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
 pub use entry::{run_memory_coordination_fixture, run_memory_recovery_fixture};
+#[cfg(any(unix, windows))]
+pub(crate) use mcp_runtime::install_mcp_runtime;
 #[cfg(all(test, unix))]
 use owned::{Doors, Owner, serve_owned};
 #[cfg(all(test, unix))]
 use routed::{RoutedActivation, routed_backend_command};
-#[cfg(any(unix, windows))]
-pub(crate) use start::install_mcp_runtime;
 #[cfg(any(unix, windows))]
 use start::run_adopting;
 #[cfg(all(test, unix))]
@@ -366,6 +372,8 @@ pub(crate) mod ending;
 mod entry;
 #[cfg(any(unix, windows))]
 mod hook_door;
+#[cfg(any(unix, windows))]
+mod mcp_runtime;
 pub mod native_reload;
 #[cfg(any(unix, windows))]
 mod native_templates;

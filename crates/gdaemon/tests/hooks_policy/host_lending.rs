@@ -142,6 +142,34 @@ fn seed_failed_validation(hub: &Hub) -> Result<HubPathFacts> {
 fn stop_under_settings(values: Value) -> Result<(bool, String)> {
     let hub = Hub::new(Some(HUB))?;
     let paths = seed_failed_validation(&hub)?;
+    stop_in(&hub, paths, values)
+}
+
+/// [`stop_under_settings`] for a session whose folder is a linked worktree of the project.
+fn stop_in_a_worktree(values: Value) -> Result<(bool, String)> {
+    let hub = Hub::new(Some(HUB))?;
+    let paths = seed_failed_validation(&hub)?;
+    let primary = tempfile::tempdir()?;
+    let worktree = Path::new(&hub.project_dir).canonicalize()?;
+    let mut conn = connect_readwrite_without_grant(hub.database.url())?;
+    conn.execute(
+        "UPDATE project_checkouts SET root_path = $1 WHERE machine_id = $2 AND project_id = $3",
+        &[
+            &primary.path().canonicalize()?.to_str(),
+            &uuid(HUB)?,
+            &uuid(PROJECT)?,
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                base_branch, status, last_activity_at, workspace_role)
+         VALUES (gen_random_uuid(), $1, $2, 'fixture', $3, 'main', 'active', now(), 'task')",
+        &[&uuid(PROJECT)?, &uuid(HUB)?, &worktree.to_str()],
+    )?;
+    stop_in(&hub, paths, values)
+}
+
+fn stop_in(hub: &Hub, paths: HubPathFacts, values: Value) -> Result<(bool, String)> {
     let (_publisher, config) = config_channel(ConfigEpoch {
         revision: 1,
         active_values: Arc::new(values.as_object().cloned().unwrap_or_default()),
@@ -151,13 +179,13 @@ fn stop_under_settings(values: Value) -> Result<(bool, String)> {
         uuid(HUB)?,
         PolicySeams {
             hub_paths: Some(paths),
-            ..seams_with_config(&hub, config)
+            ..seams_with_config(hub, config)
         },
     );
     let frames = Arc::new(Frames::default());
     let worker = Arc::new(Mutex::new(Vec::new()));
-    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
-    let stop = super::fifo_delivery(&hub, "agy", "Stop", SESSION);
+    let port = adapter_execution(context(hub, &frames, &worker, passes.hook)?);
+    let stop = super::fifo_delivery(hub, "agy", "Stop", SESSION);
     let log = tempfile::NamedTempFile::new()?;
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
@@ -176,6 +204,70 @@ fn the_stop_reads_the_published_validation_settings() -> Result<()> {
     ensure!(blocked, "the default settings recognize cargo test");
     let (blocked, _) = stop_under_settings(json!({"validation_detection.enabled": false}))?;
     ensure!(!blocked, "disabled detection finds no validation failure");
+    Ok(())
+}
+
+/// A block rule also blocks when its condition cannot be read, so the log tells the two apart.
+#[test]
+fn a_stop_in_a_linked_worktree_reads_its_validation_evidence() -> Result<()> {
+    let (blocked, log) = stop_in_a_worktree(json!({}))?;
+    ensure!(blocked, "the failed cargo test still blocks");
+    ensure!(
+        !log.contains("rule condition failed"),
+        "the rule read the failure instead of an unknown fact: {log}"
+    );
+    let (blocked, log) = stop_in_a_worktree(json!({"validation_detection.enabled": false}))?;
+    ensure!(!blocked, "a stop without a validation failure ends: {log}");
+    Ok(())
+}
+
+#[test]
+fn a_stop_blocks_and_logs_why_while_the_project_settings_cannot_be_trusted() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    let paths = seed_failed_validation(&hub)?;
+    let recovery = Path::new(&hub.project_dir).join(".gobby/.project-update-recovery");
+    std::fs::write(recovery, "")?;
+    let (blocked, log) = stop_in(&hub, paths, json!({"validation_detection.enabled": false}))?;
+    ensure!(blocked, "an unread fact blocks");
+    ensure!(
+        log.matches("gobby.workflows: Stop analysis project metadata read refused")
+            .count()
+            == 1,
+        "one line under a logged target names the reason: {log}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stop_uses_the_default_settings_when_project_json_is_malformed() -> Result<()> {
+    for (values, expected) in [
+        (json!({}), true),
+        (json!({"validation_detection.enabled": false}), false),
+    ] {
+        let hub = Hub::new(Some(HUB))?;
+        let paths = seed_failed_validation(&hub)?;
+        let marker = Path::new(&hub.project_dir).join(".gobby/project.json");
+        std::fs::write(marker, "{fixture-malformed-content")?;
+        let (blocked, log) = stop_in(&hub, paths, values)?;
+        ensure!(
+            blocked == expected,
+            "only the failed cargo test blocks: {log}"
+        );
+        ensure!(
+            !log.contains("rule condition failed"),
+            "the rule read its facts: {log}"
+        );
+        ensure!(
+            log.matches("Project settings not used; Stop uses the validation defaults")
+                .count()
+                == 1,
+            "one line names the reason: {log}"
+        );
+        ensure!(
+            !log.contains("fixture-malformed-content"),
+            "the file's content stays out of the log"
+        );
+    }
     Ok(())
 }
 

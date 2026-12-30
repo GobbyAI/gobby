@@ -227,6 +227,193 @@ fn python_reads(harness: &GatewayHarness) -> usize {
 }
 
 #[test]
+fn unbound_operator_runs_native_task_reads_and_writes_without_python() {
+    const UPDATE_TASK: &str = "update_task";
+    const TITLE: &str = "Updated by the unbound operator through native MCP";
+    let harness = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                seed_project(context, OTHER_PROJECT, "fixture-other")
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &["gobby-tasks:get_task", "gobby-tasks:update_task"],
+    );
+    seed_tasks(&harness);
+    let transport = harness.mcp_session();
+    let read = harness.mcp_tool(
+        &transport,
+        "call_tool",
+        json!({"server_name": TASKS, "tool_name": GET_TASK,
+               "arguments": {"task_id": TASK, "brief": true}}),
+    );
+    let write = harness.mcp_tool(
+        &transport,
+        "call_tool",
+        json!({"server_name": TASKS, "tool_name": UPDATE_TASK,
+               "arguments": {"task_id": TASK, "title": TITLE}}),
+    );
+    let backend_log = harness.backend_log();
+    let python_tools: Vec<_> = backend_log
+        .iter()
+        .filter(|entry| entry["event"] == "internal_call" && entry["server_name"] == TASKS)
+        .filter_map(|entry| entry["tool_name"].as_str())
+        .filter(|tool| [GET_TASK, UPDATE_TASK].contains(tool))
+        .collect();
+    assert!(python_tools.is_empty(), "Python handled {python_tools:?}");
+    assert_eq!(read["isError"], false, "{read}");
+    let text = read["content"][0]["text"]
+        .as_str()
+        .expect("the task reply contains tool text");
+    let task: Value = serde_json::from_str(text).expect("the task reply is JSON");
+    assert_eq!(task["id"], TASK);
+    assert_eq!(write["isError"], false, "{write}");
+    let rows = harness.query(
+        "SELECT title FROM tasks WHERE id = $1::text::uuid",
+        &[&TASK],
+    );
+    assert_eq!(rows[0].get::<_, String>(0), TITLE);
+    harness.teardown();
+}
+
+#[test]
+fn ordinary_browser_runs_native_task_reads_without_a_logical_session() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use gobby_daemon::front_door::admission::cookie::{SESSION_COOKIE, token_hash};
+    use std::time::Duration;
+
+    let harness = harness(true);
+    seed_tasks(&harness);
+    let users = harness.query(
+        "SELECT user_id::text FROM api_keys ORDER BY created_at LIMIT 1",
+        &[],
+    );
+    let user: String = users
+        .first()
+        .context("the fixture has an operator key")?
+        .get(0);
+    let cookie = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    harness.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+        &[&user, &token_hash(&cookie)],
+    );
+
+    let mut headers = vec![("cookie", format!("{SESSION_COOKIE}={cookie}"))];
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "browser-fixture", "version": "1"},
+        },
+    });
+    let wait = Duration::from_secs(30);
+    let (status, response_headers, body) = harness
+        .mcp_exchange("POST", &headers, Some(&initialize), wait)
+        .context("browser initialize timed out")?;
+    assert_eq!(status, 200, "browser initialize answered {body}");
+    let transport = response_headers
+        .into_iter()
+        .find_map(|(name, value)| (name == "mcp-session-id").then_some(value))
+        .context("browser initialize omitted the transport session")?;
+    headers.push(("mcp-session-id", transport));
+
+    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&initialized), wait)
+        .context("browser initialized notification timed out")?;
+    assert_eq!(
+        status, 202,
+        "browser initialized notification answered {body}"
+    );
+
+    let read = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": TASKS, "tool_name": GET_TASK,
+            "arguments": {"task_id": TASK, "brief": true},
+        }},
+    });
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&read), wait)
+        .context("browser task read timed out")?;
+    assert_eq!(status, 200, "browser task read answered {body}");
+    assert_eq!(
+        python_reads(&harness),
+        0,
+        "Python handled the browser task read"
+    );
+    let reply: Value = serde_json::from_str(
+        body.lines()
+            .find_map(|line| line.strip_prefix("data:").map(str::trim))
+            .unwrap_or(body.trim()),
+    )
+    .context("browser task read must return JSON-RPC")?;
+    let result = &reply["result"];
+    assert_eq!(
+        result["isError"], false,
+        "browser task read returned {reply}"
+    );
+    let task: Value = serde_json::from_str(
+        result["content"][0]["text"]
+            .as_str()
+            .context("browser task read omitted the task text")?,
+    )?;
+    assert_eq!(task["id"], TASK);
+
+    // `#1` resolves only inside a project. Python takes one from the project header, and its
+    // lookup by the session header never runs: nothing sets `app.state.session_manager`.
+    let session = harness.agent_session(SEED_PROJECT_ID).session_id;
+    let numbered = json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": TASKS, "tool_name": GET_TASK,
+            "arguments": {"task_id": TASK_REF, "brief": true},
+        }},
+    });
+    for (python_calls, header, value, refused) in [
+        (1, "x-gobby-project-id", SEED_PROJECT_ID.to_owned(), false),
+        (2, "x-gobby-session-id", session, true),
+    ] {
+        let mut scoped = headers.clone();
+        scoped.push((header, value));
+        let (status, _, body) = harness
+            .mcp_exchange("POST", &scoped, Some(&numbered), wait)
+            .with_context(|| format!("browser task read with {header} timed out"))?;
+        let reply: Value = serde_json::from_str(
+            body.lines()
+                .find_map(|line| line.strip_prefix("data:").map(str::trim))
+                .unwrap_or(body.trim()),
+        )
+        .with_context(|| format!("browser task read with {header} must return JSON-RPC"))?;
+        assert_eq!(
+            (status, &reply["result"]["isError"]),
+            (200, &json!(refused)),
+            "browser task read with {header} returned {reply}"
+        );
+        if refused {
+            assert_eq!(
+                reply["result"]["content"][0]["text"],
+                "Error: Task #1 requires project_id for seq_num lookup"
+            );
+        }
+        assert_eq!(
+            python_reads(&harness),
+            python_calls,
+            "Python must run a browser call that carries {header}"
+        );
+    }
+    harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn native_get_task_returns_a_large_record_inline_and_offloaded() {
     let harness = harness(true);
     let agent = harness.agent_session(SEED_PROJECT_ID);

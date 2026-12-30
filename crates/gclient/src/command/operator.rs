@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use gobby_core::json::{indent::dumps2, Json};
 use gobby_core::project::{find_project_root, read_project_id};
-use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
-use super::CommandError;
+use super::{daemon_probe::LocalOperatorListener, CommandError};
 
 pub mod probe;
 #[path = "projects.rs"]
@@ -34,6 +34,7 @@ mod tests;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const PROJECT_HEADER: &str = "x-gobby-project-id";
+const CLI_INTERNAL_HEADER: &str = "x-gobby-cli-internal";
 /// An error body longer than this is dropped.
 const MAX_ERROR_BODY: usize = 16 * 1024;
 
@@ -99,6 +100,7 @@ pub struct OperatorClient {
     http: Client,
     base_url: Url,
     authorization: Option<HeaderValue>,
+    local_listener: Option<LocalOperatorListener>,
 }
 
 /// A completed HTTP exchange. Callers can handle selected statuses before using the fallback.
@@ -137,17 +139,32 @@ impl OperatorClient {
     }
 
     pub fn new(base_url: &str, token: Option<&str>) -> Result<Self, CommandError> {
-        let base_url =
-            Url::parse(base_url).map_err(|_| CommandError::connection("invalid daemon address"))?;
-        if !matches!(base_url.scheme(), "http" | "https")
-            || base_url.host().is_none()
-            || !base_url.username().is_empty()
-            || base_url.password().is_some()
-            || base_url.query().is_some()
-            || base_url.fragment().is_some()
-        {
-            return Err(CommandError::connection("invalid daemon address"));
-        }
+        Self::with_credential(Self::parse_daemon_url(base_url)?, token, None)
+    }
+
+    pub(super) fn for_local_listener(
+        base_url: &str,
+        gobby_home: &Path,
+    ) -> Result<Self, CommandError> {
+        let mut base_url = Self::parse_daemon_url(base_url)?;
+        let address = LocalOperatorListener::loopback_address(&mut base_url)?;
+        let local_listener = LocalOperatorListener {
+            address,
+            pid_file: gobby_home.join("gobby.pid"),
+        };
+        let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();
+        Self::with_credential(
+            base_url,
+            token.as_deref().map(str::trim),
+            Some(local_listener),
+        )
+    }
+
+    fn with_credential(
+        base_url: Url,
+        token: Option<&str>,
+        local_listener: Option<LocalOperatorListener>,
+    ) -> Result<Self, CommandError> {
         let authorization = token
             .map(|token| {
                 if token.trim().is_empty() {
@@ -159,18 +176,79 @@ impl OperatorClient {
                 Ok(header)
             })
             .transpose()?;
-        let http = Client::builder()
-            .connect_timeout(DEADLINE)
-            .timeout(DEADLINE)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+        let mut http = Self::http_builder();
+        if local_listener.is_some() {
+            http = http.retry(reqwest::retry::never());
+        }
+        let http = http
             .build()
             .map_err(|_| CommandError::connection("could not start daemon HTTP client"))?;
         Ok(Self {
             http,
             base_url,
             authorization,
+            local_listener,
         })
+    }
+
+    pub(super) fn for_browser_sign_in(
+        base_url: &str,
+        bootstrap_path: &Path,
+    ) -> Result<Self, CommandError> {
+        let base_url = Self::parse_daemon_url(base_url)?;
+        if !base_url
+            .host_str()
+            .is_some_and(gobby_core::bootstrap::is_loopback_host)
+        {
+            return Err(CommandError::connection(
+                "sign-in requires a loopback daemon",
+            ));
+        }
+        let credentials = gobby_core::local_token::read_daemon_auth_headers(bootstrap_path)
+            .map_err(|_| CommandError::connection("daemon authentication unavailable"))?;
+        let mut headers = HeaderMap::new();
+        for (name, value) in credentials {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| CommandError::connection("invalid daemon authentication header"))?;
+            let mut value = HeaderValue::from_str(&value)
+                .map_err(|_| CommandError::connection("invalid daemon authentication header"))?;
+            value.set_sensitive(true);
+            headers.insert(name, value);
+        }
+        let http = Self::http_builder()
+            .default_headers(headers)
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| CommandError::connection("could not start daemon HTTP client"))?;
+        Ok(Self {
+            http,
+            base_url,
+            authorization: None,
+            local_listener: None,
+        })
+    }
+
+    fn parse_daemon_url(base_url: &str) -> Result<Url, CommandError> {
+        let base_url =
+            Url::parse(base_url).map_err(|_| CommandError::connection("invalid daemon address"))?;
+        if !matches!(base_url.scheme(), "http" | "https")
+            || base_url.host().is_none()
+            || !base_url.username().is_empty()
+            || base_url.password().is_some()
+            || base_url.query().is_some()
+            || base_url.fragment().is_some()
+        {
+            return Err(CommandError::connection("invalid daemon address"));
+        }
+        Ok(base_url)
+    }
+
+    fn http_builder() -> reqwest::ClientBuilder {
+        Client::builder()
+            .connect_timeout(DEADLINE)
+            .timeout(DEADLINE)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
     }
 
     pub async fn request(
@@ -190,11 +268,15 @@ impl OperatorClient {
         identity: HeaderValue,
         force: bool,
         terminals: bool,
+        restart: bool,
     ) -> Result<OperatorReply, CommandError> {
-        let query = [
+        let mut query = vec![
             ("force", if force { "true" } else { "false" }),
             ("terminals", if terminals { "true" } else { "false" }),
         ];
+        if restart {
+            query.push(("restart_supervisor", "true"));
+        }
         let response = self
             .request_builder(
                 Method::POST,
@@ -214,6 +296,35 @@ impl OperatorClient {
         } else {
             Self::read_body(response, MAX_ERROR_BODY).await?
         };
+        Ok(OperatorReply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
+    /// Ask the daemon to restart itself.
+    pub(super) async fn restart(
+        &self,
+        force: bool,
+        terminals: bool,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
+        let query = [
+            ("force", if force { "true" } else { "false" }),
+            ("terminals", if terminals { "true" } else { "false" }),
+        ];
+        let path = ["api", "admin", "restart"];
+        let response = self
+            .send(Method::POST, &path, &query, None, None, deadline)
+            .await?;
+        Self::bounded_reply(response).await
+    }
+
+    /// Read a bounded body for any status. A 503 on restart names a running shutdown there.
+    pub(super) async fn bounded_reply(response: Response) -> Result<OperatorReply, CommandError> {
+        let status = response.status();
+        let bytes = Self::read_body(response, MAX_ERROR_BODY).await?;
         Ok(OperatorReply {
             status,
             body: serde_json::from_slice(&bytes).ok(),
@@ -277,6 +388,9 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<reqwest::Result<Response>, CommandError> {
+        if let Some(listener) = &self.local_listener {
+            listener.verify().await?;
+        }
         let request = self.request_builder(method, path, query, project, body, deadline)?;
         Ok(request.send().await)
     }
@@ -305,6 +419,9 @@ impl OperatorClient {
         let mut request = self.http.request(method, url).timeout(deadline);
         if let Some(authorization) = &self.authorization {
             request = request.header(AUTHORIZATION, authorization.clone());
+        }
+        if path.starts_with(&["api", "mcp"]) {
+            request = request.header(CLI_INTERNAL_HEADER, "1");
         }
         if !query.is_empty() {
             request = request.query(query);
@@ -462,5 +579,67 @@ impl OperatorOutput {
             stderr: format!("{}\n", error.message),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_internal_tests {
+    use super::{Method, OperatorClient, CLI_INTERNAL_HEADER};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn operator_marks_only_mcp_requests_on_the_wire() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("loopback");
+        let address = listener.local_addr().expect("local address");
+        let routes: [(Method, &[&str]); 4] = [
+            (Method::POST, &["api", "mcp", "fixture", "tools", "read"]),
+            (Method::POST, &["api", "mcp", "tools", "call"]),
+            (Method::GET, &["api", "mcp", "tools"]),
+            (Method::POST, &["api", "mcp-settings"]),
+        ];
+        let request_count = routes.len();
+        let wire = tokio::spawn(async move {
+            let mut markers = Vec::with_capacity(request_count);
+            for _ in 0..request_count {
+                let (stream, _) = listener.accept().await.expect("fake request");
+                let mut stream = BufReader::new(stream);
+                let mut marker = None;
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.expect("read header") > 0 && line != "\r\n"
+                {
+                    if let Some((_, value)) = line
+                        .split_once(':')
+                        .filter(|(name, _)| name.eq_ignore_ascii_case(CLI_INTERNAL_HEADER))
+                    {
+                        marker = Some(value.trim().to_owned());
+                    }
+                    line.clear();
+                }
+                stream
+                    .into_inner()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .expect("fake reply");
+                markers.push(marker);
+            }
+            markers
+        });
+        let client =
+            OperatorClient::new(&format!("http://{address}"), None).expect("operator client");
+        for (method, path) in routes {
+            client
+                .request(method, path, &[], None, None)
+                .await
+                .expect("loopback response");
+        }
+        assert_eq!(
+            wire.await.expect("captured headers"),
+            [Some("1".into()), Some("1".into()), Some("1".into()), None]
+        );
     }
 }

@@ -1,4 +1,6 @@
 mod exit_budget;
+#[cfg(unix)]
+mod restart;
 
 use super::*;
 use gobby_core::bootstrap::RouteBackend;
@@ -86,8 +88,8 @@ async fn the_terminal_lease_is_bound_at_start_and_settled_at_stop() -> Result<()
     for (route, backend, bound) in [
         (RouteBackend::Proxy, RouteBackend::Native, true),
         (RouteBackend::Proxy, RouteBackend::Proxy, false),
-        // Python no longer owns the host, so the write route owns its registry.
-        (RouteBackend::Native, RouteBackend::Native, false),
+        // The owner of the host always serves its viewers, because Python cannot reach it.
+        (RouteBackend::Native, RouteBackend::Native, true),
     ] {
         let families = terminal_process(backend)?;
         let handle = families
@@ -234,6 +236,80 @@ pub(crate) async fn lose_terminal_host(
     settler.host_died().await
 }
 
+/// The settler of a daemon that launches on the native host itself, with the effects that the
+/// daemon uses.
+pub(crate) fn launching_settler(
+    pool: &Arc<gobby_core::postgres_pool::Pool>,
+    fence: gobby_core::write_fence::WriteFence,
+    spawn_in_doubt: Duration,
+    supervisor: Arc<gobby_terminals::host::HostSupervisor>,
+    options: HostOptions,
+    occupancy: Arc<gobby_agents::spawn_occupancy::SpawnOccupancy>,
+    launching: gobby_terminals::local_spawn::Launching,
+) -> Result<gobby_terminals::settler::Settler<impl gobby_terminals::settler::HostEffects>> {
+    let machine = Uuid::parse_str(&options.machine_id)?;
+    let effects = host_owner::OwnerEffects::fixture(
+        machine,
+        Arc::clone(pool),
+        supervisor,
+        Arc::new(|_| {}),
+        Arc::new(NoFrames),
+    )
+    .with_launches(options, occupancy, launching);
+    Ok(gobby_terminals::settler::Settler::new(
+        Arc::clone(pool),
+        machine,
+        fence,
+        spawn_in_doubt,
+        effects,
+    ))
+}
+
+/// Launches reach the native host only while its owner runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_owner_of_the_host_binds_selected_launches_until_it_stops() -> Result<()> {
+    use crate::hub_launch::native::NativeLaunches;
+    let mut extensions = gobby_core::family::Extensions::new();
+    extensions.insert(NativeLaunches::default());
+    let families = terminal_process_with(RouteBackend::Native, extensions)?;
+    let launches = families
+        .ctx
+        .extension::<NativeLaunches>()
+        .context("native launches are selected")?;
+    assert!(launches.runtime().is_none(), "nothing owns the host yet");
+    let pool = families
+        .ctx
+        .serve_pool()
+        .context("the process has a serve pool")?;
+    let options = HostOptions {
+        machine_id: Uuid::from_u128(5).to_string(),
+        ..HostOptions::default()
+    };
+    let supervisor = Arc::new(gobby_terminals::host::HostSupervisor::new(
+        options.clone(),
+        Arc::new(EmptyAuthority),
+    ));
+    let (_streams, received) = tokio::sync::mpsc::unbounded_channel();
+    let fence = gobby_core::write_fence::WriteFence::new("fixture", 1);
+
+    let owner = host_owner::HostOwner::start(
+        &families.ctx,
+        &pool,
+        supervisor,
+        &options,
+        Some((fence, received)),
+    )?;
+    assert!(launches.runtime().is_some(), "the owner binds its spawner");
+
+    drop(owner);
+    assert!(
+        launches.runtime().is_none(),
+        "a stopped owner launches nothing"
+    );
+    Ok(())
+}
+
 /// Services that own only `terminals` and `retention`.
 pub(crate) fn services(
     terminals: Option<gobby_terminals::family::TerminalFamily>,
@@ -244,6 +320,7 @@ pub(crate) fn services(
         retention,
         liveness: None,
         bm25_repair: None,
+        config_publication: None,
         terminals,
         #[cfg(unix)]
         composer: None,

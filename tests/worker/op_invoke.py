@@ -1,4 +1,4 @@
-"""Drive one op through a ready WorkerFacade, as the native worker channel does."""
+"""Drive ops through a ready WorkerFacade, as the native worker channel does."""
 
 import json
 
@@ -13,7 +13,12 @@ GENERATION = 9
 
 
 async def invoke_op(owner: object, op: str, params: dict[str, object]) -> Response:
-    """Handshake, initialize every phase over ``owner``, then invoke ``op`` once."""
+    (response,) = await invoke_ops(owner, (op, params))
+    return response
+
+
+async def invoke_ops(owner: object, *calls: tuple[str, dict[str, object]]) -> list[Response]:
+    """Initialize one facade and await each op serially on the same generation."""
 
     async def create() -> object:
         for phase in InitPhase:
@@ -44,4 +49,4 @@ async def invoke_op(owner: object, op: str, params: dict[str, object]) -> Respon
         assert isinstance(initialized.result, dict), initialized
         assert initialized.result.get("status") == "ready", initialized
 
-    return await send("invoke", {"op": op, "params": params})
+    return [await send("invoke", {"op": op, "params": params}) for op, params in calls]

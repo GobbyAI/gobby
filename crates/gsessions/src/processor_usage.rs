@@ -166,8 +166,11 @@ fn read_subagents(
         let (file_state, offset) = cursor
             .as_ref()
             .map_or((None, 0), |cursor| (Some(cursor.file_state), cursor.offset));
-        let batch = ConfinedPrimary::new(path.clone(), roots)
+        // Open the confined target, while keeping the alias as the child identity.
+        let batch = path
+            .canonicalize()
             .ok()
+            .and_then(|target| ConfinedPrimary::new(target, roots).ok())
             .and_then(|primary| read_batch(primary.file(), file_state, offset, true).ok());
         let Some(batch) = batch else {
             read.failed = true;

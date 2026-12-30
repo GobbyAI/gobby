@@ -5,6 +5,10 @@ use crate::cli_config::CliConfig;
 use crate::planned_shutdown::{is_stop_hook, restart_in_progress};
 use crate::transport::DeliveryFailureKind;
 
+#[cfg(unix)]
+#[path = "daemon_down/direct_panes.rs"]
+mod direct_panes;
+
 pub(crate) fn action(
     hook_type: &str,
     cfg: &CliConfig,
@@ -50,21 +54,26 @@ pub(crate) fn action_for(
     cfg: &CliConfig,
     failure_kind: DeliveryFailureKind,
     input: &serde_json::Value,
+    connection_refused: bool,
 ) -> Option<HookAction> {
     let paused = action(hook_type, cfg, failure_kind)?;
-    if paused.exit_code == 2 && admitted_during_outage(hook_type, input) {
+    if paused.exit_code == 2 && admitted_during_outage(hook_type, input, connection_refused) {
         return Some(continue_action(cfg.source, hook_type));
     }
     Some(paused)
 }
 
-pub(crate) fn admitted_during_outage(hook_type: &str, input: &serde_json::Value) -> bool {
+pub(crate) fn admitted_during_outage(
+    hook_type: &str,
+    input: &serde_json::Value,
+    connection_refused: bool,
+) -> bool {
     let hook: String = hook_type
         .chars()
         .filter(|c| *c != '-' && *c != '_')
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    match hook.as_str() {
+    let hold_call = match hook.as_str() {
         "userpromptsubmit" => true,
         "pretooluse" | "posttooluse" | "posttoolusefailure" | "beforetool" | "aftertool"
         | "aftertoolfailure" => is_hold_call(input),
@@ -73,7 +82,14 @@ pub(crate) fn admitted_during_outage(hook_type: &str, input: &serde_json::Value)
             .and_then(serde_json::Value::as_array)
             .is_some_and(|calls| !calls.is_empty() && calls.iter().all(is_hold_call)),
         _ => false,
+    };
+    if hold_call || !connection_refused {
+        return hold_call;
     }
+    #[cfg(unix)]
+    return direct_panes::admitted(&hook, input);
+    #[cfg(not(unix))]
+    false
 }
 
 fn text(value: Option<&serde_json::Value>) -> Option<&str> {

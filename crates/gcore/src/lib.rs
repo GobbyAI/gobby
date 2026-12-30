@@ -225,6 +225,7 @@ pub mod recovery_step;
 pub mod route_family;
 #[cfg(feature = "route-family")]
 pub mod session_ref;
+pub mod signed_request;
 #[cfg(feature = "route-family")]
 pub mod validation_detection;
 #[cfg(feature = "route-family")]

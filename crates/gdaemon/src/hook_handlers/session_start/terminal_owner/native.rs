@@ -128,6 +128,10 @@ impl TerminalStore for NativeTerminalStore {
             }
             self.pool
                 .transaction(None, async |tx| -> anyhow::Result<()> {
+                    let mut terminal = candidate.as_str().and_then(|id| id.parse::<Uuid>().ok());
+                    if !lock_run_owned_candidate(tx, &mut terminal).await? {
+                        return Ok(());
+                    }
                     let Some(context) = lock_admitted(tx, row, false, &TERMINAL_OWNER_STATUSES)
                         .await?
                         .flatten()
@@ -135,8 +139,7 @@ impl TerminalStore for NativeTerminalStore {
                     else {
                         return Ok(());
                     };
-                    if let Some(terminal_id) =
-                        candidate.as_str().and_then(|id| id.parse::<Uuid>().ok())
+                    if let Some(terminal_id) = terminal
                         && repository::get_for_update(tx, terminal_id)
                             .await?
                             .is_some_and(|terminal| {
@@ -186,6 +189,10 @@ impl TerminalStore for NativeTerminalStore {
             }
             self.pool
                 .transaction(None, async |tx| -> anyhow::Result<()> {
+                    let mut terminal = terminal;
+                    if !lock_run_owned_candidate(tx, &mut terminal).await? {
+                        return Ok(());
+                    }
                     context_reuse::expire(
                         tx,
                         scope(row),
@@ -318,7 +325,10 @@ impl NativeTerminalStore {
                     false
                 };
                 let stored = stored.and_then(parse_context);
-                let verification = if bindable(&terminal, row) {
+                let bindable = bindable(&terminal, row);
+                // An orphaned pane's shell and CLI may still run. It takes no new binding, and
+                // only a disproved terminal releases the one it has.
+                let verification = if bindable || matches!(terminal.state, State::Orphaned) {
                     verify_terminal(proof, &terminal).await
                 } else if verify_live_cli(proof).await.is_some() {
                     Verification::Refused
@@ -330,6 +340,9 @@ impl NativeTerminalStore {
                     Verification::Refused => {
                         clear_evaluated_refusal(tx, row, &terminal, stored, proof, &self.status)
                             .await?;
+                        return Ok(TerminalBindOutcome::NoCandidate);
+                    }
+                    Verification::Verified if !bindable => {
                         return Ok(TerminalBindOutcome::NoCandidate);
                     }
                     Verification::Verified => {}
@@ -449,6 +462,31 @@ fn in_scope(terminal: &Terminal, row: &StartRow) -> bool {
     terminal.project_id == row.project_id
         && terminal.machine_id == row.machine_id
         && terminal.agent_run_id.is_none()
+}
+
+/// Run termination takes the pane before any session. Once locked, a run-owned
+/// candidate is excluded from seat binding and process proof by the same ownership rule.
+async fn lock_run_owned_candidate(
+    tx: &Transaction<'_>,
+    terminal: &mut Option<Uuid>,
+) -> Result<bool, repository::RepositoryError> {
+    let Some(id) = *terminal else {
+        return Ok(true);
+    };
+    let Some(observed) = repository::get(tx, id)
+        .await?
+        .filter(|pane| pane.agent_run_id.is_some())
+    else {
+        return Ok(true);
+    };
+    let locked = repository::get_for_update(tx, id).await?;
+    *terminal = None;
+    Ok(locked.is_some_and(|pane| {
+        pane.agent_run_id == observed.agent_run_id
+            && pane.session_id == observed.session_id
+            && pane.project_id == observed.project_id
+            && pane.machine_id == observed.machine_id
+    }))
 }
 
 async fn bound_terminal(

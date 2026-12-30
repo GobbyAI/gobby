@@ -202,25 +202,22 @@ impl ChatRuntime {
     }
 
     /// The conversation the connection is bound to, whatever its project: an empty
-    /// conversation is `Some("")`. `None` only when the connection has no binding.
+    /// conversation is `Some("")`. A confined browser starts bound to the session of its
+    /// credential, as in Python. `None` when the connection has neither.
     pub fn connection_conversation_id(&self, connection: WsConnectionId) -> Option<String> {
-        self.state()
-            .connections
-            .get(&connection)
-            .map(|binding| binding.conversation_id.clone())
+        let state = self.state();
+        if let Some(binding) = state.connections.get(&connection) {
+            return Some(binding.conversation_id.clone());
+        }
+        match state.callers.get(&connection)? {
+            Caller::BrowserConfined(scope) => scope.session_id.clone(),
+            _ => None,
+        }
     }
 
-    /// Whether the connected client's caller may act on `session` in the project of a live
-    /// conversation that has it. An unknown client or session is refused.
-    pub fn connection_permits(&self, connection: WsConnectionId, session: &str) -> bool {
-        let state = self.state();
-        let Some(caller) = state.callers.get(&connection) else {
-            return false;
-        };
-        state.conversations.values().any(|(live, _)| {
-            live.session_id == session
-                && caller_permits(caller, Some(&live.project_id), Some(session))
-        })
+    /// Whether the connection's caller is known, from its connect hook to its disconnect hook.
+    pub fn connection_known(&self, connection: WsConnectionId) -> bool {
+        self.state().callers.contains_key(&connection)
     }
 
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {

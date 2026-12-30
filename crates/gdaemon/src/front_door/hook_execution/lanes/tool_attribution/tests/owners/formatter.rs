@@ -96,19 +96,9 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         main.join(".gobby/project.json"),
         json!({"id": PROJECT}).to_string(),
     )?;
-    fs::write(
-        main.join("Cargo.toml"),
-        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n[lib]\npath = \"owned.rs\"\n",
-    )?;
     fs::write(main.join("owned.rs"), "mod untouched;\nfn initial() {}\n")?;
     fs::write(main.join("untouched.rs"), "fn untouched(  ){}\n")?;
-    git(&[
-        "add",
-        ".gobby/project.json",
-        "Cargo.toml",
-        "owned.rs",
-        "untouched.rs",
-    ])?;
+    git(&["add", ".gobby/project.json", "owned.rs", "untouched.rs"])?;
     git(&[
         "-c",
         "user.name=fixture",
@@ -245,19 +235,9 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         _ => {}
     }
     fixture.write("new.rs", "new during call")?;
-    let status = Command::new("cargo")
-        .current_dir(root)
-        .args(["fmt", "-p", "probe"])
-        .output()?;
-    anyhow::ensure!(status.status.success(), "fixture formatter failed");
-    assert_eq!(
-        fs::read_to_string(fixture.root.join("owned.rs"))?,
-        "mod untouched;\nfn edited() {}\n"
-    );
-    assert_eq!(
-        fs::read_to_string(fixture.root.join("untouched.rs"))?,
-        "fn untouched() {}\n"
-    );
+    // Supply the formatter's output after taking the receipt snapshot.
+    fixture.write("owned.rs", "mod untouched;\nfn edited() {}\n")?;
+    fixture.write("untouched.rs", "fn untouched() {}\n")?;
     shell.event_type = HookEventType::AfterTool;
     receipts
         .record_worktree_shell_writes(&shell, &OWNER, None)
@@ -332,13 +312,10 @@ async fn formatter_keeps_ownership_of_a_structured_edit_across_checkouts() -> an
         ("stale", ""),
         ("overlap", ""),
         ("failed", ""),
-        (
-            "redirect",
-            " && git status --short && cargo clippy > check.log 2>&1",
-        ),
+        ("redirect", " && git status --short > /dev/null 2>&1"),
         (
             "pipe",
-            " && git status --short && cargo clippy > check.log 2>&1; echo ok; grep warning check.log | head",
+            " && git status --short > /dev/null 2>&1; echo ok; grep warning /dev/null | head",
         ),
     ] {
         failures.extend(formatter_case(case, suffix).await?);

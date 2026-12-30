@@ -123,6 +123,7 @@ impl VerifiedReceiptDelivery {
                     agy_turn_budget,
                     staged_effects,
                     skip_empty_receipt,
+                    finished_start: None,
                 },
                 Some(&self.identity),
             )

@@ -17,6 +17,87 @@ fn record_bytes_are_unchanged() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn a_fifo_pid_record_refuses_maintenance_promptly() -> anyhow::Result<()> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use gobby_core::pid_file::{MaintenanceBusy, MaintenanceClaimError, require_maintenance_claim};
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    assert!(Command::new("mkfifo").arg(&pid_file).status()?.success());
+    let worker_pid = pid_file.clone();
+    let (send, receive) = mpsc::sync_channel(1);
+    let worker = thread::spawn(move || send.send(require_maintenance_claim(&worker_pid, None)));
+
+    let outcome = receive.recv_timeout(Duration::from_secs(3));
+    if outcome.is_err() {
+        // Opening and closing the writer releases an older reader blocked on the fixture FIFO.
+        let _ = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&pid_file);
+    }
+    let result = outcome.expect("maintenance claim timed out on a FIFO PID record");
+    assert!(worker.join().expect("claim worker").is_ok());
+    assert!(matches!(
+        result,
+        Err(MaintenanceClaimError::Busy(MaintenanceBusy::Unverified))
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_to_a_live_pid_refuses_maintenance() -> anyhow::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
+
+    use gobby_core::pid_file::{MaintenanceBusy, MaintenanceClaimError, require_maintenance_claim};
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    let target = dir.path().join("other.pid");
+    let mut child = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    let outcome = (|| {
+        fs::write(&target, format!("{}\n", child.id()))?;
+        symlink(&target, &pid_file)?;
+        Ok::<_, std::io::Error>(require_maintenance_claim(&pid_file, None))
+    })();
+    assert!(child.wait()?.success());
+    assert!(matches!(
+        outcome?,
+        Err(MaintenanceClaimError::Busy(MaintenanceBusy::Unverified))
+    ));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_malformed_regular_pid_is_absent_for_maintenance() -> anyhow::Result<()> {
+    use std::fs;
+
+    use gobby_core::pid_file::{MaintenanceAdmission, require_maintenance_claim};
+
+    let dir = tempfile::tempdir()?;
+    let pid_file = dir.path().join("gobby.pid");
+    fs::write(&pid_file, b"malformed")?;
+    let admission = require_maintenance_claim(&pid_file, None);
+    assert!(matches!(admission, Ok(MaintenanceAdmission::Acquired(_))));
+    assert_eq!(fs::read(pid_file)?, b"malformed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn a_live_reservation_refuses_a_second_start() -> anyhow::Result<()> {
     use gobby_core::pid_file::{
         ProbeState, cancel_service_reservation, probe_daemon_lock, reserve_service_start,

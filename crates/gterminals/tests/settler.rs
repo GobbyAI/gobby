@@ -413,6 +413,28 @@ async fn a_gap_leaves_launches_in_progress_alone() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Time alone never ends a launch: the host's own list decides, however old the attempt is.
+#[tokio::test]
+async fn an_old_launch_in_doubt_goes_live_while_the_host_runs_its_child() -> anyhow::Result<()> {
+    let case = Case::new().await?;
+    let row = case.row(State::Pending, None, TimeDelta::hours(5)).await?;
+
+    case.recover(vec![listed(&row, "committed")], &[]).await?;
+
+    let stored = case.hub.get(row.id).await?;
+    assert_eq!(stored.state, State::Live);
+    assert_eq!(stored.host_epoch.as_deref(), Some(EPOCH));
+    assert!(
+        case.settler
+            .effects()
+            .killed
+            .lock()
+            .expect("kills")
+            .is_empty()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn host_death_orphans_live_rows_and_reaps_their_processes() -> anyhow::Result<()> {
     let case = Case::new().await?;

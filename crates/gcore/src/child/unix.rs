@@ -478,6 +478,7 @@ fn group_alive(provider: i32) -> bool {
 
 mod oneshot;
 pub(super) use oneshot::OneShot;
+pub use oneshot::wait_child_exit_unreaped;
 mod owned;
 pub(super) use owned::Watched;
 #[cfg(target_os = "macos")]

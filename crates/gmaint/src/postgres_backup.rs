@@ -105,6 +105,23 @@ pub struct PostgresBackup {
     pub environment: ProviderEnvironment,
 }
 
+pub(crate) enum RestoreDigest {
+    Sidecar {
+        allow_unverified: bool,
+    },
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    Manifest {
+        sha256: String,
+        size_bytes: u64,
+    },
+}
+
+pub(crate) struct PreparedRestore {
+    archive: File,
+    dump_sha256: String,
+    sha256_verified: bool,
+}
+
 impl PostgresBackup {
     pub fn new(home: PathBuf, environment: ProviderEnvironment) -> Self {
         Self { home, environment }
@@ -126,6 +143,31 @@ impl PostgresBackup {
                      first.",
             )?;
         target::resolve(home, &self.environment, database_url).await
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) fn home(&self) -> &Path {
+        &self.home
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) fn environment(&self) -> &ProviderEnvironment {
+        &self.environment
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) async fn target_with_claim(&self, claim: &HomeClaim) -> Result<Target, String> {
+        self.target_at(self.checked_home(Some(claim))?).await
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    pub(crate) async fn explicit_target(
+        &self,
+        claim: &HomeClaim,
+        database_url: &str,
+    ) -> Result<Target, String> {
+        let home = self.checked_home(Some(claim))?;
+        target::resolve(home, &self.environment, database_url.to_owned()).await
     }
 
     /// Dumps the database into `output`, or into a new directory under the home.
@@ -272,6 +314,34 @@ impl PostgresBackup {
         } else {
             source.to_path_buf()
         };
+        let prepared = self
+            .prepare_restore(
+                home,
+                &target,
+                &docker,
+                &dump_path,
+                RestoreDigest::Sidecar {
+                    allow_unverified: options.allow_unverified,
+                },
+                cancel,
+            )
+            .await?;
+        if cancel.is_cancelled() {
+            return Err("PostgreSQL restore was interrupted before any change".into());
+        }
+        self.apply_restore(database, &target, &docker, prepared, options.clean, cancel)
+            .await
+    }
+
+    pub(crate) async fn prepare_restore(
+        &self,
+        home: &Path,
+        target: &Target,
+        docker: &Docker,
+        dump_path: &Path,
+        digest: RestoreDigest,
+        cancel: &CancelSignal,
+    ) -> Result<PreparedRestore, String> {
         if dump_path
             .file_name()
             .is_some_and(|name| name == PARTIAL_NAME)
@@ -281,21 +351,37 @@ impl PostgresBackup {
                 dump_path.display()
             ));
         }
-        let dump = files::open_plain(&dump_path)?
+        let dump = files::open_plain(dump_path)?
             .ok_or_else(|| format!("PostgreSQL dump not found: {}", dump_path.display()))?;
-        let expected = files::recorded_digest(dump_path.parent().unwrap_or(Path::new("")))?;
-        if expected.is_none() && !options.allow_unverified {
-            return Err(format!(
-                "PostgreSQL dump is missing trusted checksum sidecar metadata. Place \
-                 {METADATA_NAME} or {SUMS_NAME} beside the dump, or rerun with \
-                 --allow-unverified to restore without SHA256 verification."
-            ));
-        }
+        let (expected, size): (Option<String>, Option<u64>) = match digest {
+            RestoreDigest::Sidecar { allow_unverified } => {
+                let expected = files::recorded_digest(dump_path.parent().unwrap_or(Path::new("")))?;
+                if expected.is_none() && !allow_unverified {
+                    return Err(format!(
+                        "PostgreSQL dump is missing trusted checksum sidecar metadata. Place \
+                         {METADATA_NAME} or {SUMS_NAME} beside the dump, or rerun with \
+                         --allow-unverified to restore without SHA256 verification."
+                    ));
+                }
+                (expected, None)
+            }
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            RestoreDigest::Manifest { sha256, size_bytes } => (Some(sha256), Some(size_bytes)),
+        };
         let home = home.to_owned();
         let archive = tokio::task::spawn_blocking(move || files::snapshot(dump, &home))
             .await
             .map_err(|_| "PostgreSQL dump cannot be copied")?
             .map_err(|error| format!("PostgreSQL dump cannot be copied: {error}"))?;
+        if let Some(size) = size {
+            let actual = archive
+                .metadata()
+                .map_err(|_| "PostgreSQL dump cannot be read")?
+                .len();
+            if size != actual {
+                return Err("PostgreSQL dump size mismatch".into());
+            }
+        }
         let dump_sha256 = files::digest(&archive).await?;
         if let Some(expected) = &expected
             && *expected != dump_sha256
@@ -304,24 +390,35 @@ impl PostgresBackup {
                 "PostgreSQL dump checksum mismatch: expected {expected}, got {dump_sha256}"
             ));
         }
-        self.check_archive(&docker, &target, &archive, cancel)
-            .await?;
-        if cancel.is_cancelled() {
-            return Err("PostgreSQL restore was interrupted before any change".into());
-        }
+        self.check_archive(docker, target, &archive, cancel).await?;
+        Ok(PreparedRestore {
+            archive,
+            dump_sha256,
+            sha256_verified: expected.is_some(),
+        })
+    }
 
+    pub(crate) async fn apply_restore(
+        &self,
+        database: &impl Database,
+        target: &Target,
+        docker: &Docker,
+        prepared: PreparedRestore,
+        clean: bool,
+        cancel: &CancelSignal,
+    ) -> Result<Restored, String> {
         let incomplete = |text: String| {
             format!(
                 "{text}. The target database is incomplete: run the restore again with --clean."
             )
         };
-        if options.clean {
+        if clean {
             database
                 .reset(&target.database_url)
                 .await
                 .map_err(incomplete)?;
         }
-        let (user, name) = account(&target)?;
+        let (user, name) = account(target)?;
         let args = [
             "exec",
             "-i",
@@ -335,9 +432,9 @@ impl PostgresBackup {
             "-d",
             &name,
         ];
-        let input = files::rewound(&archive)
+        let input = files::rewound(&prepared.archive)
             .map_err(|_| incomplete("PostgreSQL dump cannot be read".into()))?;
-        self.exec(&docker, &args, TRANSFER_LIMIT, cancel, Some(input), None)
+        self.exec(docker, &args, TRANSFER_LIMIT, cancel, Some(input), None)
             .await
             .map_err(|failure| incomplete(failure.hidden("Docker pg_restore")))?;
         let released_epoch = database
@@ -357,8 +454,8 @@ impl PostgresBackup {
         }
         Ok(Restored {
             target: redact_database_url(&target.database_url),
-            dump_sha256,
-            sha256_verified: expected.is_some(),
+            dump_sha256: prepared.dump_sha256,
+            sha256_verified: prepared.sha256_verified,
             released_epoch,
             inspection,
         })

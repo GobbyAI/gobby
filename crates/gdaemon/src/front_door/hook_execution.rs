@@ -305,7 +305,7 @@ impl HookExecution {
         replay: Option<Detached>,
         end: &OnceLock<EndHold>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
-        let closes_archived = matches!(replay, Some(Detached::CloseArchived(_)));
+        let closes_archived = matches!(replay, Some(Detached::CloseArchived(..)));
         let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
             mut envelope,
@@ -346,7 +346,8 @@ impl HookExecution {
         let sink = status_sink(&self.context)
             .ok_or_else(|| unavailable("no hub database pool is bound"))?;
         let rows = HookRows::new(&pool, &sink, None, hub)
-            .with_ghost_wait(&self.context.config_epoch().active_values);
+            .with_ghost_wait(&self.context.config_epoch().active_values)
+            .starting_until((mode == SweepMode::Live && !replayed).then_some(deadline));
         let live = mode == SweepMode::Live && !replayed && scope == EpochScope::Local;
         if live {
             self.note_codex_hook(&rows, hub, &envelope).await;
@@ -421,12 +422,14 @@ impl HookExecution {
             .await
             .map_err(|_| unavailable(NO_ANSWER))??
         };
-        let mutation_scope = replay.and_then(|replay| replay.binding().mutation_scope());
+        let mutation_scope = replay.and_then(Detached::mutation_scope);
         let replay_row = match mutation_scope {
             Some(scope) => Some(replay::scoped_row(&rows, scope).await?),
             None => None,
         };
-        if let Some(row) = &replay_row {
+        if let Some(row) = &replay_row
+            && (!closes_archived || scope == EpochScope::Local)
+        {
             replay::admit_replayed_start(&pool, self.context.home(), row, &envelope).await?;
         }
         let tool_decision = is_tool_decision(&source, &envelope.hook_type);
@@ -566,6 +569,16 @@ impl HookExecution {
                 let response = adapter
                     .render_answer(cause.denial())
                     .map_err(|_| unavailable("the denial could not be rendered"))?;
+                cause
+                    .audit(
+                        &pool,
+                        &rows,
+                        &adapter,
+                        admitted_machine,
+                        verified_agent.as_ref(),
+                        deadline,
+                    )
+                    .await;
                 return Ok(AdapterOutcome { response, ..empty });
             }
         };
@@ -586,10 +599,10 @@ impl HookExecution {
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
         if closes_archived {
-            let (Some(door), Some(scope)) = (self.door(), mutation_scope) else {
+            let (Some(door), Some(binding)) = (self.door(), mutation_scope) else {
                 return Err(unavailable("no hook lanes are bound"));
             };
-            archived_call::close(door.lanes.handles(), scope, &event, deadline)
+            archived_call::close(door.lanes.handles(), binding, scope, &event, deadline)
                 .await
                 .map_err(|error| unavailable(error.to_string()))?;
             return Ok(empty);
@@ -761,7 +774,14 @@ impl HookExecution {
                 &staged_effects,
                 tool_decision,
                 skipped_begin,
+                rows.finished_start(),
             );
+            if request.is_none()
+                && let Some(session) = receipt_owner
+                && let Err(error) = rows.clear_finished_start(session).await
+            {
+                tracing::warn!(target: "gobby.hooks", ?error, "finished start keeps its mark");
+            }
             let port = store.as_ref().map_or(
                 &UnboundReceiptPreparation as &dyn ReceiptPreparation,
                 |store| store.0.as_ref(),
@@ -785,6 +805,7 @@ impl HookExecution {
                     false,
                 ),
             };
+            rows.settle_start();
             // The store counted the charge even when the receipt is dropped below.
             let count = receipt
                 .as_ref()
