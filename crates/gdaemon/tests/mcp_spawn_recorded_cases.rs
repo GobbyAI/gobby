@@ -255,6 +255,42 @@ fn a_machine_at_its_agent_limit_refuses_before_any_row() -> Result<()> {
 }
 
 #[test]
+fn a_parent_at_the_depth_limit_is_refused_with_its_code_on_the_way_to_a_node() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "UPDATE sessions SET agent_depth = 5 WHERE id = '{CALLER}';
+                 UPDATE agent_definitions SET definition_json = jsonb_set(
+                     definition_json, '{{spawnable_agents}}', '[\"synthetic-open-recipient\"]'::jsonb
+                 ) WHERE name = 'synthetic-open-recipient'"
+            ))
+            .await?;
+        let recording =
+            include_str!("../../../tests/contracts/agents_launch/cases/remote_spawn.json");
+        let mut expected = recorded(recording, "remote-spawn-refused")?;
+        // The recording's runner allows no depth at all; the native limit is five.
+        let error = expected["error"]
+            .as_str()
+            .expect("a refusal text")
+            .replace('0', "5");
+        expected["error"] = json!(error);
+        let before = launch_rows(pool).await?;
+        let mut args = spawn_arguments();
+        args["parent_session_id"] = json!(CALLER);
+        assert_eq!(
+            call(registry, PARENT, args.clone()).await?,
+            json!({"success": false, "error": error})
+        );
+        args["machine"] = json!(NODE);
+        assert_eq!(call(registry, PARENT, args).await?, expected);
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(io.dispatches(), 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn a_disabled_sandbox_refuses_before_any_row() -> Result<()> {
     let settings = Map::from_iter([("agent_sandbox.enabled".into(), json!(false))]);
     let io = FakeIo {
