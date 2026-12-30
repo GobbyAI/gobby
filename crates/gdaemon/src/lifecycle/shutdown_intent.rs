@@ -451,8 +451,7 @@ fn marker_record(
 
 /// Writes Python's two marker files for the stop `stop_id` while `slot` is open for it. Each
 /// file is staged as a `.<name>.<uuid>.tmp` sibling, then both are renamed under the slot
-/// check and the writers' lock. A closed slot, or a lock held too long, removes both temps and
-/// publishes nothing. Blocking.
+/// check. A closed slot removes both temps and publishes nothing. Blocking.
 pub fn publish_intent(
     home: &Path,
     slot: &MarkerSlot,
@@ -468,9 +467,6 @@ pub fn publish_intent(
         (Staged::write(home, ACTIVE_MARKER, &bytes)?, ACTIVE_MARKER),
     ];
     {
-        // Taken before the slot, so a wait here never holds up the slot's closer.
-        #[cfg(unix)]
-        let _writers = lock_writers(home)?;
         let state = slot.lock();
         if *state != SlotState::Open(stop_id) {
             return Ok(Published::SlotClosed);
@@ -488,67 +484,6 @@ pub fn publish_intent(
     #[cfg(unix)]
     sync_home(home)?;
     Ok(Published::Renamed)
-}
-
-/// How long a marker writer waits for the writers' lock: below the daemon's `MARKER_IO`. A holder
-/// only renames, or checks and removes, two files.
-#[cfg(unix)]
-const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
-
-/// The lock that every marker writer holds while it puts a record in place, Python's
-/// `_write_marker_atomically` (src/gobby/shutdown_intent.py) included. Blocking.
-#[cfg(unix)]
-fn lock_writers(home: &Path) -> io::Result<gobby_core::durable_file::FileLock> {
-    let deadline = std::time::Instant::now() + WRITER_LOCK_WAIT;
-    let marker = home.join(ACTIVE_MARKER);
-    loop {
-        if let Some(lock) = gobby_core::durable_file::try_exclusive_file_lock(&marker)? {
-            return Ok(lock);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "another process holds the shutdown marker lock",
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-}
-
-/// Removes the two marker files that this process published, each only while it holds this
-/// process's record. The writers' lock covers the check and the removal, so another writer's
-/// record is never moved or removed. Without the lock both files stay. Best effort. Blocking.
-#[cfg(unix)]
-pub(crate) fn withdraw_own_intent(home: &Path) {
-    withdraw_checked(home, || {});
-}
-
-/// No signal is sent on this platform, so no record of one is withdrawn.
-#[cfg(not(unix))]
-pub(crate) fn withdraw_own_intent(_home: &Path) {}
-
-/// `checked` runs between the check of each own record and its removal.
-#[cfg(unix)]
-fn withdraw_checked(home: &Path, mut checked: impl FnMut()) {
-    let Ok(_writers) = lock_writers(home) else {
-        return;
-    };
-    // Hooks and the supervisor act on the active marker, so it goes first.
-    for name in [ACTIVE_MARKER, SOURCE_MARKER] {
-        let path = home.join(name);
-        if is_own_record(&path) {
-            checked();
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn is_own_record(path: &Path) -> bool {
-    std::fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|record| record["sender_pid"] == std::process::id())
 }
 
 /// Flushes the home after both renames with plain fsync, as Python's `_fsync_parent_directory`

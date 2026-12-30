@@ -30,7 +30,7 @@ use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuard, HandoffGuardPort
 use crate::ai_transport::http1;
 use crate::front_door::peer_identity::{ProcessTable, SystemTable, local_tuple, prove_server};
 use crate::lifecycle::shutdown_intent::{
-    MarkerIntent, MarkerSlot, Published, open_slot, publish_intent, withdraw_own_intent,
+    MarkerIntent, MarkerSlot, Published, open_slot, publish_intent,
 };
 use crate::logging;
 
@@ -213,8 +213,6 @@ pub(crate) trait TargetProcess: Send + Sync {
 pub(crate) trait StopMarker {
     /// Records a stop, or a restart of the whole daemon. Whether the record was written.
     fn publish(&self, restart: bool) -> bool;
-    /// Removes the record that this process wrote. Another writer's record stays.
-    fn withdraw(&self);
 }
 
 /// The record in the Gobby home.
@@ -236,10 +234,6 @@ impl StopMarker for HomeMarker<'_> {
             publish_intent(self.0, &slot, 1, source, intent, details),
             Ok(Published::Renamed)
         )
-    }
-
-    fn withdraw(&self) {
-        withdraw_own_intent(self.0);
     }
 }
 
@@ -388,10 +382,10 @@ async fn signal(
     let verify = || proven().map_err(|reason| doubt.set(reason)).is_ok();
     // The record must be there when the signal arrives. The signal proves the daemon again.
     proven()?;
-    // Hooks lose their grace without a record, but the stop goes on.
+    // Hooks lose their grace without a record, but the stop goes on. After a refused signal the
+    // record stays, as Python leaves it.
     ports.marker.publish(request.restart);
     if !ports.process.signal(identity.pid, false, &verify) {
-        ports.marker.withdraw();
         return Err(doubt.get());
     }
     if exits_within(ports, identity, ports.exit_limit).await {

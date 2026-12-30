@@ -36,7 +36,6 @@ fn python_reads(home: &Path) -> Value {
     serde_json::from_slice(&output.stdout).expect("the reader prints one JSON object")
 }
 
-/// The home's files without the writers' lock file, which stays by design.
 fn names(home: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(home)
         .expect("the home lists")
@@ -47,113 +46,9 @@ fn names(home: &Path) -> Vec<String> {
                 .to_string_lossy()
                 .into_owned()
         })
-        .filter(|name| name != ".shutdown_intent_active.json.lock")
         .collect();
     names.sort();
     names
-}
-
-/// Python's own writer in its own process, through the synced repository venv.
-#[cfg(unix)]
-const PYTHON_WRITE: &str = r#"
-import sys
-from pathlib import Path
-from gobby.shutdown_intent import write_shutdown_intent
-try:
-    write_shutdown_intent("cli_restart", "restart", home=Path(sys.argv[1]))
-except TimeoutError:
-    sys.exit(75)
-"#;
-
-#[cfg(unix)]
-fn python_writes(home: &Path) -> Option<i32> {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    Command::new(repo.join(".venv/bin/python"))
-        .args(["-c", PYTHON_WRITE])
-        .arg(home)
-        .current_dir(&repo)
-        .output()
-        .expect("the repository venv's python runs")
-        .status
-        .code()
-}
-
-/// Writers that arrive between a withdrawal's check and its removal are held off and told so:
-/// their record is never put in place and then lost. After the withdrawal they write, and a
-/// later withdrawal leaves their record alone.
-#[cfg(unix)]
-#[test]
-fn withdrawal_never_removes_a_concurrent_writers_record() -> io::Result<()> {
-    let home = tempfile::tempdir()?;
-    let slot = MarkerSlot::new();
-    open_slot(&slot, 1);
-    let publish = || {
-        publish_intent(
-            home.path(),
-            &slot,
-            1,
-            "cli_restart",
-            MarkerIntent::Restart,
-            None,
-        )
-    };
-    assert_eq!(publish()?, Published::Renamed);
-    let own = std::fs::read(home.path().join(ACTIVE))?;
-
-    let mut checks = 0;
-    withdraw_checked(home.path(), || {
-        checks += 1;
-        if checks > 1 {
-            return;
-        }
-        let refused = publish().expect_err("a Rust writer is held off");
-        assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(python_writes(home.path()), Some(75), "so is Python's");
-        for name in [ACTIVE, SOURCE] {
-            let current = std::fs::read(home.path().join(name)).expect("the record is in place");
-            assert_eq!(current, own, "{name} is unchanged");
-        }
-        assert_eq!(names(home.path()), [ACTIVE, SOURCE], "no temp file remains");
-    });
-    assert_eq!(checks, 2, "both own files were checked");
-    assert!(
-        names(home.path()).is_empty(),
-        "the own record is withdrawn from both files"
-    );
-
-    assert_eq!(python_writes(home.path()), Some(0), "the lock is free");
-    let foreign = [ACTIVE, SOURCE].map(|name| std::fs::read(home.path().join(name)).ok());
-    assert!(
-        foreign.iter().all(Option::is_some),
-        "both files are written"
-    );
-    withdraw_checked(home.path(), || panic!("a foreign record counts as own"));
-    assert_eq!(
-        [ACTIVE, SOURCE].map(|name| std::fs::read(home.path().join(name)).ok()),
-        foreign,
-        "the foreign record stays"
-    );
-    Ok(())
-}
-
-/// A withdrawal that cannot take the writers' lock leaves its record in place, as Python does.
-#[cfg(unix)]
-#[test]
-fn withdrawal_without_the_writers_lock_removes_nothing() -> io::Result<()> {
-    let home = tempfile::tempdir()?;
-    let slot = MarkerSlot::new();
-    open_slot(&slot, 1);
-    publish_intent(home.path(), &slot, 1, "cli_stop", MarkerIntent::Stop, None)?;
-    let held = lock_writers(home.path())?;
-    withdraw_own_intent(home.path());
-    assert_eq!(names(home.path()), [ACTIVE, SOURCE], "both files stay");
-    drop(held);
-    withdraw_own_intent(home.path());
-    assert!(
-        names(home.path()).is_empty(),
-        "a free lock lets it withdraw"
-    );
-    Ok(())
 }
 
 fn terminals() -> serde_json::Map<String, Value> {

@@ -202,10 +202,6 @@ impl StopMarker for Marker {
         });
         self.written
     }
-
-    fn withdraw(&self) {
-        lock(&self.events).push("withdraw");
-    }
 }
 
 /// When another start takes the singleton.
@@ -775,7 +771,7 @@ async fn a_restart_is_asked_for_and_recorded_before_the_signal() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn a_stop_without_a_signal_leaves_no_record() -> anyhow::Result<()> {
+async fn only_a_signal_refused_at_the_last_proof_leaves_a_record() -> anyhow::Result<()> {
     use Owners::{Nobody, Other, Own};
     let restart = Scenario {
         force: true,
@@ -791,7 +787,7 @@ async fn a_stop_without_a_signal_leaves_no_record() -> anyhow::Result<()> {
         (
             changed_before_the_signal,
             refused("owner_mismatch"),
-            vec!["restart_marker", "withdraw"],
+            vec!["restart_marker"],
         ),
         (
             Scenario {
@@ -799,7 +795,7 @@ async fn a_stop_without_a_signal_leaves_no_record() -> anyhow::Result<()> {
                 ..changed_before_the_signal
             },
             refused("owner_mismatch"),
-            vec!["marker", "withdraw"],
+            vec!["marker"],
         ),
         (
             Scenario {
@@ -855,7 +851,7 @@ async fn a_stop_without_a_signal_leaves_no_record() -> anyhow::Result<()> {
 }
 
 #[test]
-fn the_home_marker_records_the_stop_and_removes_only_its_own() -> anyhow::Result<()> {
+fn the_home_marker_records_the_stop_or_the_restart() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let paths =
         ["shutdown_source.json", "shutdown_intent_active.json"].map(|name| home.path().join(name));
@@ -873,22 +869,6 @@ fn the_home_marker_records_the_stop_and_removes_only_its_own() -> anyhow::Result
             assert_eq!(record["sender_pid"], std::process::id());
             assert_eq!(record["details"]["restart_scope"], scope);
         }
-        marker.withdraw();
-        for path in &paths {
-            assert!(!path.exists(), "{}", path.display());
-        }
-    }
-
-    assert!(marker.publish(true), "the record is written again");
-    let other = format!(
-        r#"{{"source":"cli_restart","intent":"restart","sender_pid":{OTHER},"timestamp":1.0}}"#
-    );
-    for path in &paths {
-        std::fs::write(path, &other)?;
-    }
-    marker.withdraw();
-    for path in &paths {
-        assert_eq!(std::fs::read_to_string(path)?, other);
     }
     Ok(())
 }

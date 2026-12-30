@@ -16,12 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from gobby.paths import get_gobby_home
-from gobby.utils.durable_file import exclusive_file_lock
 
 logger = logging.getLogger(__name__)
-
-# A holder only renames, or checks and removes, the two marker files.
-_WRITER_LOCK_SECONDS = 2.0
 
 
 class ShutdownIntent(StrEnum):
@@ -180,10 +176,7 @@ def _write_marker_atomically(marker: Path, data: Mapping[str, object]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         temp_path.chmod(0o600)
-        # gdaemon withdraws its own record under this lock, so it never removes ours.
-        lock_target = get_shutdown_marker_path(marker.parent)
-        with exclusive_file_lock(lock_target, timeout_seconds=_WRITER_LOCK_SECONDS):
-            os.replace(temp_path, marker)
+        os.replace(temp_path, marker)
         _fsync_parent_directory(marker.parent)
     except BaseException:
         if not file_object_created:
