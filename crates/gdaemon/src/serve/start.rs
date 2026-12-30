@@ -493,7 +493,7 @@ where
                 extensions.get::<crate::front_door::hook_runtime::gateway_slot::GatewaySlot>(),
             )
             .with_queue_capacity(supervisor.queue_capacity());
-        let native_tools = with_memory_tools(&registry, native_tools, bind_memory);
+        let native_tools = with_memory_tools(native_tools, bind_memory);
         let table = backend_table(&registry, &native_tools, policy)?;
         let tools = NativeTools::new(
             registry,

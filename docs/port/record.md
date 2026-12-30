@@ -12292,5 +12292,7 @@ Follow-up: #27597.
 
 - Without a `memory` entry in `front_door.routes`, the Memory routes, all tools of `gobby-memory` and `gobby-review-learning`, the dream reconcile at the start and the two dream retention steps run in Rust.
 - One selection decides all of them. `memory: proxy` returns all of them to Python at the next start. A start with only the tools or only the routes in Rust no longer exists.
+- Memory in Rust needs hooks in Rust. A start with `hooks: proxy` or `hooks: compare` and no `memory: proxy` is refused, and `gdaemon schema preflight` refuses it before restart or cutover stops the daemon.
+- A new tool of either server needs an entry in the reviewed list `MEMORY_TOOLS`.
 - The nightly dream job stays with the scheduler. Its handler moves in a separate commit after #27577.
 - Source only. It takes effect with the Memory cut.

@@ -344,6 +344,11 @@ fn inspect_schema(schema: Option<&str>, data_preflight: bool) -> Result<()> {
     if let Some(schema) = schema {
         validate_schema_name(schema)?;
     }
+    // Restart and cutover run the preflight before they stop the daemon, so a start that the
+    // routes would refuse is refused here.
+    if data_preflight && let Some(path) = gobby_core::bootstrap::bootstrap_path() {
+        gobby_daemon::serve::check_start_routes(&path)?;
+    }
     let database_url = resolve_database_url()?;
     let mut client = connect_readwrite(&database_url).map_err(|_| {
         anyhow::anyhow!(
