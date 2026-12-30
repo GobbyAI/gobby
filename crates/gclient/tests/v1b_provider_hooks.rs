@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+#[path = "v1b_provider_hook_links.rs"]
+mod links;
+
 const PROVIDER_TIMEOUT: u64 = 73;
 const AGY_TOOL_TIMEOUT: u64 = 303;
 
