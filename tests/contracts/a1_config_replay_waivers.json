@@ -1,0 +1,64 @@
+{
+  "a1_config_import_candidate_422": {
+    "decision": "#25968 a1-config.import.validation-detail",
+    "message": "Complete configuration candidate is invalid: code_index.enabled: Input should be a valid boolean"
+  },
+  "a1_config_patch_invalid": {
+    "decision": "#25968 a1-config.patch.validation-detail",
+    "message": "Invalid value for configuration key 'code_index.enabled': Input should be a valid boolean"
+  },
+  "a1_config_template_put_candidate_422": {
+    "decision": "#25968 a1-config.template-put.validation-detail",
+    "message": "Complete configuration candidate is invalid: code_index.enabled: Input should be a valid boolean"
+  },
+  "a1_config_yaml11_bool": {
+    "decision": "#25968 D18 known-bad-bdbd24422a82",
+    "status": 422,
+    "error": {
+      "code": "validation_error",
+      "message": "Complete configuration candidate is invalid: code_index.enabled: Input should be a valid boolean",
+      "path": ["content"],
+      "retryable": false
+    }
+  },
+  "a1_config_yaml11_octal": {
+    "decision": "#25968 D18 known-bad-802c149c889b",
+    "status": 422,
+    "error": {
+      "code": "validation_error",
+      "message": "Complete configuration candidate is invalid: code_index.maintenance_interval_seconds: Input should be a valid integer",
+      "path": ["content"],
+      "retryable": false
+    }
+  },
+  "a1_config_yaml11_sexagesimal": {
+    "decision": "#25968 D18 known-bad-f6e6dda77c0e",
+    "status": 422,
+    "error": {
+      "code": "validation_error",
+      "message": "Complete configuration candidate is invalid: code_index.maintenance_interval_seconds: Input should be a valid integer",
+      "path": ["content"],
+      "retryable": false
+    }
+  },
+  "a1_config_patch_secret_ok": {
+    "decision": "#26236 bf88527d46",
+    "status": 403,
+    "error": {
+      "code": "secret_key_requires_secrets_route",
+      "message": "Secret-classified keys require a secret-specific route",
+      "path": [],
+      "retryable": false
+    }
+  },
+  "a1_config_patch_secret_reference_422": {
+    "decision": "#26236 bf88527d46",
+    "status": 403,
+    "error": {
+      "code": "secret_key_requires_secrets_route",
+      "message": "Secret-classified keys require a secret-specific route",
+      "path": [],
+      "retryable": false
+    }
+  }
+}

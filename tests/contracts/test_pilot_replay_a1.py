@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -19,6 +20,9 @@ from tests.contracts.recorder_v3_redact import SecretRegistry
 FAMILIES = ("a1_runtime", "a1_config", "a1_publisher")
 CASES = {str(case["name"]): case for case in pilot_family.family_cases(*FAMILIES)}
 POLICY = pilot_policy.load_policy()
+CONFIG_REPLAY_WAIVERS = json.loads(
+    Path(__file__).with_name("a1_config_replay_waivers.json").read_text(encoding="utf-8")
+)
 # The one parameter while no case is recorded, so the replay test fails rather than skipping.
 NO_CASE = "no_recorded_case"
 # The schema identity members that every new migration moves; the others compare as recorded.
@@ -87,9 +91,28 @@ def _with_run_hub_port(case: dict[str, Any]) -> dict[str, Any]:
     return case
 
 
+def _with_native_config_answer(case: dict[str, Any]) -> dict[str, Any]:
+    waiver = CONFIG_REPLAY_WAIVERS.get(case["name"])
+    if waiver is None:
+        return case
+
+    case = copy.deepcopy(case)
+    response = case["response"]
+    if "message" in waiver:
+        response["body"]["error"]["message"] = waiver["message"]
+        return case
+
+    response["status"] = waiver["status"]
+    response["body"] = {"error": waiver["error"]}
+    # Keep observing the same DB rows and require no mutation from a refusal.
+    for delta in case["db_delta"]:
+        delta["recorded"] = {"added": [], "removed": [], "changed": []}
+    return case
+
+
 def _replay(case: dict[str, Any], daemon: pilot_replay.CaseDaemon) -> None:
     pilot_replay.replay_case(
-        _with_run_hub_port(_with_checkout_identity(case)),
+        _with_run_hub_port(_with_checkout_identity(_with_native_config_answer(case))),
         daemon=daemon,
         after_pass_observation=POLICY["after_pass_observation"],
         response_secret_fields=POLICY["RESPONSE_SECRET_FIELDS"],
@@ -130,6 +153,8 @@ def test_replay_has_cases() -> None:
     present = {str(case["family"]) for case in CASES.values()}
     missing = [family for family in FAMILIES if family not in present]
     assert not missing, f"these families have no recorded case to replay: {missing}"
+    config_cases = {name for name, case in CASES.items() if case["family"] == "a1_config"}
+    assert CONFIG_REPLAY_WAIVERS.keys() <= config_cases
 
 
 @pytest.mark.parametrize("name", list(CASES) or [NO_CASE])
