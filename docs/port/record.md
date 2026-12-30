@@ -12098,3 +12098,9 @@ Native memory reads over REST still depend on Python for verified Session caller
 - After an accepted commit the pane starts with an empty composer in the daemon's ledger, as Python's `commit_spawn` records it. A commit that arrives after the host was replaced records nothing. If the ledger is busy, the launch goes live without a record and nothing is typed into that pane blindly. The settler shares the spawner's running launches.
 - Agent launches, on this machine and on a node, apply Python's native environment policy, including the removal of an inherited `GOBBY_AGENT_API_TOKEN` when the managed bootstrap is set. A child takes its spawner's colours only within the same host epoch.
 - Conditions for whoever installs `NativeLaunches`, which is the activation: `SpawnOccupancy` is installed, and the activation conditions of #27524, #26001 and #27256 are met. `terminal_theme` for web terminals is still open and comes with the web route.
+
+### #27587 Open panes across a daemon restart
+
+- `open_panes_outlive_the_daemon_that_started_them` stops the daemon's services and starts them again over one real gterm host, with the next lease epoch. The new services adopt the same host. The open pane keeps its process and its terminal row, and the new services read it, write to it and settle its end. A pane that exited in between is settled as exited after the start.
+- The test does not cover a pane that Python started. That is proven once in the isolated activation run.
+- Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
