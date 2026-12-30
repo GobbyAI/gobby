@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::tail_cursor::{WatchdogActivity, WatchdogSnapshot};
 use gobby_terminals::write::verified_submit::VerifiedWriteGuard;
@@ -12,15 +14,16 @@ use gobby_terminals::write::{
     Coordinator, Kind, Origin, Outcome, SequenceRequest, SequenceStep, Step,
 };
 use gobby_terminals::write_api::Fence;
+use serde_json::json;
 use uuid::Uuid;
 
 use super::{Applied, Failure, NativeRecovery, Retry, allows_composer, record_reprompt};
-use crate::attention::AttentionStore;
+use crate::attention::{AttentionState, AttentionStore, AttentionTransition};
 use crate::host::{ComposerActivity, ComposerState};
 use crate::idle_activity::session_activity;
-use crate::runs::RunStatus;
+use crate::runs::{RunReadError, RunStatus};
 use crate::session_port::{AgentRunLookup, recover_agent_run};
-use crate::termination_execution::finish_idle_run;
+use crate::termination_execution::{ProviderEnding, finish_idle_run};
 use crate::turn::TurnEvidence;
 use crate::turn::provider_failure::{ProviderFailure, record_provider_failure};
 
@@ -86,15 +89,140 @@ struct Capacity {
 #[derive(Default)]
 pub struct ProviderRecovery {
     capacity: Option<Capacity>,
+    composer_wait: Option<CapacityEpisode>,
 }
 
 impl ProviderRecovery {
+    /// Apply standalone capacity recovery through the current turn's attention row.
+    pub async fn recover_interactive_capacity(
+        &mut self,
+        observed: ProviderObservation<'_>,
+        turn: InteractiveCapacityTurn<'_>,
+        mut retry: impl AsyncFnMut() -> Applied,
+    ) -> Result<Option<ProviderAction>, DomainError> {
+        if !matches!(observed.seat, Seat::Interactive) {
+            return Ok(None);
+        }
+        let Some(snapshot) = observed
+            .snapshot
+            .filter(|snapshot| snapshot.verified_for(observed.source, observed.transcript))
+        else {
+            return Ok(None);
+        };
+        let mut waiting = self.composer_wait;
+        if let Some(previous) = waiting
+            && (turn.generation != previous.generation
+                || self.capacity.as_ref().is_some_and(|capacity| {
+                    capacity.transcript == observed.transcript
+                        && capacity.last_handled == Some(previous.error_line)
+                })
+                || snapshot
+                    .latest_model_output_line()
+                    .is_some_and(|line| line > previous.error_line))
+        {
+            previous
+                .sync_composer_wait(turn.pool, turn.attention, turn.session, false)
+                .await?;
+            waiting = None;
+        }
+        let mut attention_failure = None;
+        let action = self
+            .recover(observed, async |action| {
+                let result = match action {
+                    ProviderAction::WaitForInteractiveComposer { error_line } => {
+                        let Some(observed_at) = snapshot
+                            .current_provider_error()
+                            .and_then(|error| error.event.timestamp)
+                        else {
+                            return Applied::Refused;
+                        };
+                        let episode = CapacityEpisode {
+                            generation: turn.generation,
+                            error_line,
+                            observed_at,
+                        };
+                        match episode
+                            .sync_composer_wait(turn.pool, turn.attention, turn.session, true)
+                            .await
+                        {
+                            Ok(true) => {
+                                waiting = Some(episode);
+                                Ok(Applied::Acknowledged)
+                            }
+                            Ok(false) => Ok(Applied::Refused),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    ProviderAction::RepromptCapacity => {
+                        let applied = retry().await;
+                        if applied == Applied::Acknowledged
+                            && let Some(episode) = waiting.take()
+                            && let Err(error) = episode
+                                .sync_composer_wait(turn.pool, turn.attention, turn.session, false)
+                                .await
+                        {
+                            waiting = Some(episode);
+                            attention_failure = Some(error);
+                        }
+                        Ok(applied)
+                    }
+                    ProviderAction::BlockInteractiveCapacity => Ok(block_interactive_capacity(
+                        turn.pool,
+                        turn.session,
+                        turn.generation,
+                        turn.status_sink.clone(),
+                    )
+                    .await),
+                    _ => Ok(Applied::Refused),
+                };
+                match result {
+                    Ok(applied) => applied,
+                    Err(error) => {
+                        attention_failure = Some(error);
+                        Applied::Refused
+                    }
+                }
+            })
+            .await;
+        self.composer_wait = waiting;
+        match attention_failure {
+            Some(error) => Err(error),
+            None => Ok(action),
+        }
+    }
+
     /// The effect owner rechecks the same evidence and eligibility before acting.
     /// For interactive capacity, it clears the matching composer-wait item when
     /// the transcript error is superseded or a retry is delivered.
     pub async fn recover(
         &mut self,
         observed: ProviderObservation<'_>,
+        mut apply: impl AsyncFnMut(ProviderAction) -> Applied,
+    ) -> Option<ProviderAction> {
+        self.recover_admitted(observed, false, &mut apply).await
+    }
+
+    /// The bound spawned retry owns the guarded wipe; other seats keep the composer gate.
+    pub async fn recover_with_submit(
+        &mut self,
+        observed: ProviderObservation<'_>,
+        spawned: Option<&SpawnedCapacityRetry<'_>>,
+        mut apply: impl AsyncFnMut(ProviderAction) -> Applied,
+    ) -> Option<ProviderAction> {
+        let spawned = spawned.filter(|_| matches!(observed.seat, Seat::Spawned { .. }));
+        self.recover_admitted(observed, spawned.is_some(), async |action| {
+            match (action, spawned) {
+                (ProviderAction::RepromptCapacity, Some(spawned)) => spawned.submit().await,
+                _ => apply(action).await,
+            }
+        })
+        .await
+    }
+
+    async fn recover_admitted(
+        &mut self,
+        observed: ProviderObservation<'_>,
+        guarded_spawned: bool,
         mut apply: impl AsyncFnMut(ProviderAction) -> Applied,
     ) -> Option<ProviderAction> {
         let snapshot = observed.snapshot?;
@@ -115,7 +243,13 @@ impl ProviderRecovery {
         if observed.source == "codex" && observed.pane_capacity && snapshot.conclusive_capacity() {
             let line = snapshot.current_provider_error()?.event.line;
             return self
-                .recover_capacity(&observed, line, snapshot.latest_model_output_line(), apply)
+                .recover_capacity(
+                    &observed,
+                    line,
+                    snapshot.latest_model_output_line(),
+                    guarded_spawned,
+                    apply,
+                )
                 .await;
         }
         let settle = observed.reasoning_settle?;
@@ -139,6 +273,7 @@ impl ProviderRecovery {
         observed: &ProviderObservation<'_>,
         line: usize,
         latest_output: Option<usize>,
+        guarded_spawned: bool,
         mut apply: impl AsyncFnMut(ProviderAction) -> Applied,
     ) -> Option<ProviderAction> {
         let interactive = matches!(observed.seat, Seat::Interactive);
@@ -152,18 +287,16 @@ impl ProviderRecovery {
         if state.last_handled == Some(line) {
             return None;
         }
-        if !observed
+        let composer_allowed = observed
             .composer
-            .is_some_and(|composer| allows_composer(composer, false))
-        {
-            if interactive
-                && observed.composer.is_none_or(|composer| {
-                    matches!(
-                        composer.state,
-                        ComposerState::Draft | ComposerState::Unknown
-                    )
-                })
-            {
+            .is_some_and(|composer| allows_composer(composer, false));
+        if interactive && !composer_allowed {
+            if observed.composer.is_none_or(|composer| {
+                matches!(
+                    composer.state,
+                    ComposerState::Draft | ComposerState::Unknown
+                )
+            }) {
                 let action = ProviderAction::WaitForInteractiveComposer { error_line: line };
                 return acknowledged(action, apply(action).await);
             }
@@ -186,7 +319,12 @@ impl ProviderRecovery {
         }
         let maximum = observed.max_reprompt_attempts;
         if state.reprompts < maximum && state.failed_deliveries < maximum {
-            match apply(ProviderAction::RepromptCapacity).await {
+            let delivery = if composer_allowed || guarded_spawned {
+                apply(ProviderAction::RepromptCapacity).await
+            } else {
+                return None;
+            };
+            match delivery {
                 Applied::Refused => return None,
                 Applied::Acknowledged => {
                     state.last_handled = Some(line);
@@ -217,6 +355,43 @@ impl ProviderRecovery {
     }
 }
 
+/// Durable identities and stores for a standalone capacity-recovery attempt.
+pub struct InteractiveCapacityTurn<'a> {
+    pub pool: &'a Pool,
+    pub attention: &'a AttentionStore,
+    pub session: Uuid,
+    pub generation: i64,
+    pub status_sink: StatusSink,
+}
+
+/// The terminal host obtains write admission only after a spawned retry is selected.
+pub trait SpawnedCapacityWriter: Send + Sync {
+    fn submit_capacity<'a>(
+        &'a self,
+        run: Uuid,
+        session: Uuid,
+        terminal: Uuid,
+        action_key: &'a str,
+    ) -> BoxFut<'a, Applied>;
+}
+
+/// Identity of one spawned retry, including the key reused after an uncertain write.
+pub struct SpawnedCapacityRetry<'a> {
+    pub writer: &'a dyn SpawnedCapacityWriter,
+    pub run: Uuid,
+    pub session: Uuid,
+    pub terminal: Uuid,
+    pub action_key: &'a str,
+}
+
+impl SpawnedCapacityRetry<'_> {
+    async fn submit(&self) -> Applied {
+        self.writer
+            .submit_capacity(self.run, self.session, self.terminal, self.action_key)
+            .await
+    }
+}
+
 fn terminal_action(
     observed: &ProviderObservation<'_>,
     snapshot: &WatchdogSnapshot,
@@ -226,7 +401,7 @@ fn terminal_action(
     }
     let error = snapshot.current_provider_error()?;
     let timestamp = error.event.timestamp?;
-    if timestamp < observed.attempt_not_before {
+    if timestamp < observed.attempt_not_before || timestamp > observed.now {
         return None;
     }
     let quota = observed.source == "codex" && error.reason() == "usage_limit_exceeded";
@@ -246,6 +421,24 @@ fn terminal_action(
     })
 }
 
+/// The early terminal-provider part of an idle scan. This does not admit a retry.
+pub fn verified_terminal_action(observed: &ProviderObservation<'_>) -> Option<ProviderAction> {
+    let snapshot = observed.snapshot?;
+    if observed.focused
+        || observed.live_turn
+        || !matches!(
+            observed.seat,
+            Seat::Spawned {
+                status: RunStatus::Running
+            }
+        )
+        || !snapshot.verified_for(observed.source, observed.transcript)
+    {
+        return None;
+    }
+    terminal_action(observed, snapshot)
+}
+
 fn acknowledged(action: ProviderAction, outcome: Applied) -> Option<ProviderAction> {
     (outcome == Applied::Acknowledged).then_some(action)
 }
@@ -254,11 +447,108 @@ impl NativeRecovery<'_> {
     /// Dormant startup failure path for a verified Pending terminal attempt.
     pub async fn recover_startup_provider(
         &self,
-        _attempt: &crate::capture::TerminalIncarnation,
-        _observed: ProviderObservation<'_>,
-        _still_eligible: impl AsyncFnMut() -> bool,
+        attempt: &crate::capture::TerminalIncarnation,
+        mut observed: ProviderObservation<'_>,
+        mut still_eligible: impl AsyncFnMut() -> bool,
     ) -> Result<Option<ProviderAction>, crate::capture::StopFailure> {
-        Ok(None)
+        use crate::capture::StopFailure;
+
+        let Some(session) = self.run.child_session_id else {
+            return Ok(None);
+        };
+        let Some(path) = observed.transcript.to_str() else {
+            return Ok(None);
+        };
+        let Some(snapshot) = observed.snapshot else {
+            return Ok(None);
+        };
+        if self.run.status != RunStatus::Pending
+            || self.run.machine_id != self.execution.machine_id
+            || self.run.provider != observed.source
+            || observed.focused
+            || observed.live_turn
+            || observed.parked
+            || attempt.host_epoch.as_deref().is_none_or(str::is_empty)
+            || !snapshot.verified_for(observed.source, observed.transcript)
+        {
+            return Ok(None);
+        }
+        let started = self
+            .execution
+            .pool
+            .read_snapshot(async |tx| -> Result<_, RunReadError> {
+                let row = tx
+                    .query_opt(
+                        "SELECT t.attempt_started_at
+                 FROM terminals t
+                 JOIN sessions s ON s.id = t.session_id
+                 JOIN agent_runs r ON r.id = t.agent_run_id AND r.terminal_id = t.id
+                 WHERE t.id = $1 AND t.attempt_generation = $2 AND t.host_epoch = $3
+                   AND s.id = $4 AND s.source = $5 AND s.transcript_path = $6
+                   AND r.id = $7 AND r.child_session_id = s.id AND r.status = 'pending'
+                   AND t.machine_id = r.machine_id AND t.state IN ('pending', 'live')",
+                        &[
+                            &attempt.terminal_id,
+                            &attempt.attempt_generation,
+                            &attempt.host_epoch,
+                            &session,
+                            &observed.source,
+                            &path,
+                            &self.run.id,
+                        ],
+                    )
+                    .await?;
+                row.map(|row| {
+                    row.try_get::<_, DateTime<Utc>>(0)
+                        .map_err(|_| RunReadError::Decode {
+                            column: "attempt_started_at",
+                        })
+                })
+                .transpose()
+            })
+            .await
+            .map_err(StopFailure::Storage)?;
+        let Some(started) = started else {
+            return Ok(None);
+        };
+        observed.attempt_not_before = observed
+            .attempt_not_before
+            .max(started)
+            .max(self.run.created_at.into());
+        observed.work_finished = false;
+        let Some(action @ (ProviderAction::FailProvider | ProviderAction::FailQuota)) =
+            terminal_action(&observed, snapshot)
+        else {
+            return Ok(None);
+        };
+        let Some(error) = provider_diagnostic(observed.source, snapshot) else {
+            return Ok(None);
+        };
+        if !still_eligible().await {
+            return Ok(None);
+        }
+        let failure = if action == ProviderAction::FailQuota {
+            Failure::ProviderQuota
+        } else {
+            Failure::TerminalProvider
+        };
+        match finish_idle_run(
+            self.execution,
+            self.run,
+            Some(failure),
+            Some(ProviderEnding {
+                startup: Some(attempt),
+                error: &error,
+                quota: action == ProviderAction::FailQuota,
+            }),
+            &mut still_eligible,
+        )
+        .await
+        {
+            Ok(Ok(ended)) if ended.ended_here => Ok(Some(action)),
+            Ok(_) | Err(StopFailure::WatchdogIneligible) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Recover a spawned run via the shared terminalization path. The caller binds
@@ -269,6 +559,7 @@ impl NativeRecovery<'_> {
         state: &mut ProviderRecovery,
         mut observed: ProviderObservation<'_>,
         idle_timeout: Duration,
+        spawned: Option<&SpawnedCapacityRetry<'_>>,
         mut still_eligible: impl AsyncFnMut(ProviderAction) -> bool,
         mut write: impl AsyncFnMut(ProviderAction) -> Applied,
     ) -> Option<ProviderAction> {
@@ -281,8 +572,10 @@ impl NativeRecovery<'_> {
         observed.seat = Seat::Spawned {
             status: self.run.status,
         };
+        observed.attempt_not_before = observed.attempt_not_before.max(self.run.created_at.into());
+        let spawned = spawned.filter(|retry| retry.run == self.run.id && retry.session == session);
         let applied = state
-            .recover(observed, async |action| {
+            .recover_admitted(observed, spawned.is_some(), async |action| {
                 let lookup = recover_agent_run(pool, machine, session, Some(self.run.id)).await;
                 if !matches!(lookup, AgentRunLookup::Found(run) if run.id == self.run.id)
                     || matches!(action, ProviderAction::InterruptReasoning { .. })
@@ -301,8 +594,13 @@ impl NativeRecovery<'_> {
                     return Applied::Refused;
                 }
                 let failure = match action {
-                    ProviderAction::RepromptCapacity
-                    | ProviderAction::InterruptReasoning { .. } => return write(action).await,
+                    ProviderAction::RepromptCapacity => {
+                        return match spawned {
+                            Some(retry) => retry.submit().await,
+                            None => write(action).await,
+                        };
+                    }
+                    ProviderAction::InterruptReasoning { .. } => return write(action).await,
                     ProviderAction::Complete => None,
                     ProviderAction::FailCapacity => Some(Failure::ProviderCapacity),
                     ProviderAction::FailCapacityDelivery => Some(Failure::UndeliverableReprompt),
@@ -311,7 +609,27 @@ impl NativeRecovery<'_> {
                     ProviderAction::WaitForInteractiveComposer { .. }
                     | ProviderAction::BlockInteractiveCapacity => return Applied::Refused,
                 };
-                match finish_idle_run(self.execution, self.run, failure).await {
+                let quota = observed.source == "codex"
+                    && observed
+                        .snapshot
+                        .and_then(|snapshot| snapshot.current_provider_error())
+                        .is_some_and(|error| error.reason() == "usage_limit_exceeded");
+                let diagnostic = match action {
+                    ProviderAction::FailQuota
+                    | ProviderAction::FailProvider
+                    | ProviderAction::Complete => observed
+                        .snapshot
+                        .and_then(|snapshot| provider_diagnostic(observed.source, snapshot)),
+                    _ => None,
+                };
+                let provider = diagnostic.as_deref().map(|error| ProviderEnding {
+                    startup: None,
+                    error,
+                    quota,
+                });
+                let mut guard = async || still_eligible(action).await;
+                match finish_idle_run(self.execution, self.run, failure, provider, &mut guard).await
+                {
                     Ok(Ok(ended)) if ended.ended_here => Applied::Acknowledged,
                     _ => Applied::Refused,
                 }
@@ -328,6 +646,18 @@ impl NativeRecovery<'_> {
         }
         Some(applied)
     }
+}
+
+fn provider_diagnostic(source: &str, snapshot: &WatchdogSnapshot) -> Option<String> {
+    let provider = match source {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        _ => return None,
+    };
+    Some(format!(
+        "{provider} provider error: {}",
+        snapshot.current_provider_error()?.reason()
+    ))
 }
 
 /// Apply an interactive exhaustion decision to the observed turn generation.
@@ -370,12 +700,79 @@ impl CapacityEpisode {
     /// Bind composer attention to the exact observed error and turn.
     pub async fn sync_composer_wait(
         self,
-        _pool: &Pool,
-        _attention: &AttentionStore,
-        _session: Uuid,
-        _waiting: bool,
-    ) -> Result<bool, gobby_core::domain_error::DomainError> {
-        Ok(false)
+        pool: &Pool,
+        attention: &AttentionStore,
+        session: Uuid,
+        waiting: bool,
+    ) -> Result<bool, DomainError> {
+        const REASON: &str = "provider_capacity_composer_wait";
+        let session_id = session.to_string();
+        let entry_id = format!("session:{session_id}");
+        let Some(current) = pool
+            .read_snapshot(async |tx| {
+                tx.query_opt_as::<AttentionState>(
+                    "SELECT * FROM attention_states WHERE entry_id = $1",
+                    &[&entry_id],
+                )
+                .await
+            })
+            .await
+            .map_err(DomainError::internal)?
+        else {
+            return Ok(false);
+        };
+        if waiting
+            && current.payload["turn_lifecycle"]["generation"].as_i64() != Some(self.generation)
+        {
+            return Ok(false);
+        }
+        let fingerprint = format!(
+            "capacity-composer:{}:{}:{}",
+            self.generation,
+            self.error_line,
+            self.observed_at.to_rfc3339()
+        );
+        let matching = current.reason.as_deref() == Some(REASON)
+            && current.fingerprint.as_deref() == Some(fingerprint.as_str());
+        if waiting {
+            if current.state.is_some() && current.reason.as_deref() != Some(REASON) {
+                return Ok(false);
+            }
+            let previous = &current.payload["capacity_episode"];
+            if previous["generation"].as_i64() == Some(self.generation)
+                && let Ok(time) =
+                    serde_json::from_value::<DateTime<Utc>>(previous["observed_at"].clone())
+                && (time, previous["line"].as_u64().unwrap_or_default())
+                    > (self.observed_at, self.error_line as u64)
+            {
+                return Ok(false);
+            }
+        } else if !matching {
+            return Ok(false);
+        }
+        let payload = json!({
+            "capacity_episode": {
+                "generation": self.generation,
+                "observed_at": self.observed_at,
+                "line": self.error_line,
+            },
+        });
+        let result = attention
+            .transition(AttentionTransition {
+                entry_id: &entry_id,
+                session_id: Some(&session_id),
+                state: waiting.then_some("blocked"),
+                reason: waiting.then_some(REASON),
+                kind: waiting.then_some("non_actionable"),
+                fingerprint: waiting.then_some(fingerprint.as_str()),
+                payload: waiting.then_some(&payload),
+                expected_attention_id: Some(&current.attention_id),
+                expected_fingerprint: current.fingerprint.as_deref(),
+                expected_payload: Some(&current.payload),
+                ..AttentionTransition::default()
+            })
+            .await?;
+        Ok(result.applied)
     }
 }
 
@@ -388,7 +785,7 @@ pub async fn interrupt_reasoning(
     run: Uuid,
     fence: Fence,
     settle: Duration,
-    _guard: &dyn VerifiedWriteGuard,
+    guard: &dyn VerifiedWriteGuard,
 ) -> Applied {
     let mut steps = Vec::with_capacity(4);
     steps.push(sequence_write(Kind::Key, "ctrl_c"));
@@ -398,15 +795,18 @@ pub async fn interrupt_reasoning(
     steps.push(sequence_write(Kind::Text, REASONING_CONTINUATION));
     steps.push(sequence_write(Kind::Key, "enter"));
     let report = coordinator
-        .run_sequence(SequenceRequest {
-            terminal_id: terminal,
-            action_key: format!("reasoning-interrupt:{run}"),
-            origin: Origin::Automatic,
-            lease: None,
-            latch: true,
-            steps,
-            fence: Some(fence),
-        })
+        .run_guarded_sequence(
+            SequenceRequest {
+                terminal_id: terminal,
+                action_key: format!("reasoning-interrupt:{run}"),
+                origin: Origin::Automatic,
+                lease: None,
+                latch: true,
+                steps,
+                fence: Some(fence),
+            },
+            guard,
+        )
         .await;
     match report.result {
         Ok(Outcome::Delivered) => Applied::Acknowledged,

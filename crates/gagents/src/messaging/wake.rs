@@ -186,6 +186,26 @@ fn terminal_skip(reason: &'static str) -> LiveWake {
 }
 
 impl<'a> GuardedWake<'a> {
+    /// A watchdog retry uses the same spawned-seat admission without requiring a mailbox item.
+    pub fn spawned_recovery(
+        session: Uuid,
+        state: &'a WakeState,
+        activity: &'a ComposerActivity,
+        prompt: &'a str,
+    ) -> Option<Self> {
+        let run_id = state.spawned_run_id?;
+        if state.handoff_pending || !matches!(state.status.as_str(), "idle" | "waiting") {
+            return None;
+        }
+        Some(Self {
+            session,
+            state,
+            activity,
+            require_unread: false,
+            effect: WakeWrite::WipeThenPrompt { run_id, prompt },
+        })
+    }
+
     pub fn session(&self) -> Uuid {
         self.session
     }

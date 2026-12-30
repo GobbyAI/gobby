@@ -36,7 +36,11 @@ fn observation() -> ObservationSet<'static> {
         queued_prompt: false,
         idle_retry: IdleRetry::Due,
         completed: None,
-        work_binding: None,
+        work_binding: Some(WorkBinding {
+            run_task_id: None,
+            claimed_tasks: &[],
+            step: None,
+        }),
         provider: ProviderObservation {
             seat: Seat::Spawned {
                 status: RunStatus::Running,
@@ -169,6 +173,25 @@ async fn idle_scan_preserves_python_gate_order_and_dispatches_the_selected_owner
             None,
         ),
         (
+            "recent plain idle",
+            ObservationSet {
+                recent: true,
+                ..observation()
+            },
+            None,
+        ),
+        (
+            "parked plain idle",
+            ObservationSet {
+                provider: ProviderObservation {
+                    parked: true,
+                    ..observation().provider
+                },
+                ..observation()
+            },
+            None,
+        ),
+        (
             "turn in flight",
             ObservationSet {
                 provider: ProviderObservation {
@@ -207,6 +230,18 @@ async fn idle_scan_preserves_python_gate_order_and_dispatches_the_selected_owner
                 ..observation()
             },
             Some(Effect::IdleExhausted),
+        ),
+        (
+            "exhaustion completes finished work first",
+            ObservationSet {
+                idle_retry: IdleRetry::Exhausted,
+                provider: ProviderObservation {
+                    work_finished: true,
+                    ..observation().provider
+                },
+                ..observation()
+            },
+            Some(Effect::IdleComplete),
         ),
         (
             "queued prompt does not suppress reprompt",
@@ -261,6 +296,30 @@ async fn idle_scan_preserves_python_gate_order_and_dispatches_the_selected_owner
             "{label}"
         );
     }
+}
+
+#[tokio::test]
+async fn failed_work_lookup_permits_neither_mcp_startup_failure_nor_completion() {
+    let mut watchdog = Watchdog::new();
+    let observed = || {
+        let mut observed = completed_turn();
+        observed.work_binding = None;
+        let completed = observed.completed.as_mut().unwrap();
+        completed.work_finished = true;
+        completed.gobby_startup_failed = true;
+        completed.successful_mcp_call = Some(false);
+        observed
+    };
+    assert_eq!(
+        dispatched(&mut watchdog, observed()).await,
+        Some(Effect::CompletedTurn(Action::Reprompt))
+    );
+    let mut exhausted = observed();
+    exhausted.completed.as_mut().unwrap().completion_line += 1;
+    assert_eq!(
+        dispatched(&mut watchdog, exhausted).await,
+        Some(Effect::CompletedTurn(Action::Fail(Failure::Exhausted)))
+    );
 }
 
 fn completed_turn() -> ObservationSet<'static> {

@@ -12192,7 +12192,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 ### #27530 Transcript watchdog provider recovery (B2)
 
-- The dormant Rust recovery passes fixed `provider_error` or `provider_quota_exhausted` reasons to the existing termination owner. The native error uses the fixed reason where Python records `<Provider> provider error: <reason>`. Before activation, persist the classified `terminal_reason` on failed runs so Python and run listings can read it. The current Fail arm in `crates/gagents/src/capture.rs:611` drops that field.
+- The dormant Rust caller supplies a fixed classified `<Provider> provider error: <reason>` and persists `provider_error` or `provider_quota_exhausted` on the failed run. The watchdog shares the existing capture and termination owners. The scheduler slot remains unbound.
 - Prove that the run, turn, composer and focus remain eligible through fenced capture and every terminal dispatch, including after the reasoning settle delay. Verify parked-run quota handling against Python and refuse future-dated quota evidence.
 - Bind standalone composer-wait attention to the observed error fingerprint. Show that an operator draft receives no input, that the waiting item appears, and that a delivered retry or superseding transcript clears the matching item.
 - Native launch can start a provider before the run settles to Running. A terminal provider error on a Pending run requires verified startup-attempt identity, current terminal/session binding, and fixed classification at the shared finish fence. Pending runs stay outside generic retries.

@@ -8,6 +8,7 @@
 mod acknowledged_stale_sweep;
 mod admission;
 pub(crate) mod agent_monitor;
+pub use agent_monitor::idle_watchdog;
 pub mod claim_sweep;
 mod dispatch_mutex_refresh;
 pub mod driver;

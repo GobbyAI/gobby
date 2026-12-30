@@ -14,15 +14,16 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
-    TerminalIncarnation, end_admitted_run, stop_recorded,
+    EndAdmission, EndBinding, EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure,
+    StoppedTerminal, TerminalIncarnation, end_admitted_run, end_watchdog_run,
+    stop_recorded_guarded,
 };
 use crate::messaging::admission::DefinitionSource;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, TerminationIntent, status_from_stored, store_intent,
-    stored_text,
+    Admitted, CaptureState, IntentOutcome, TerminationIntent, idle_termination_lock,
+    status_from_stored, store_intent, stored_text,
 };
 use crate::termination_authority::{caller_may_terminate_in, not_owned_refusal};
 use crate::termination_requests::{AdmittedKill, KillStatus};
@@ -129,8 +130,9 @@ pub async fn stop_run(
         action: TerminalAction::Cancel,
         kill: false,
         idle_reason: None,
+        allow_parked: false,
     };
-    execute(execution, caller, run, request).await
+    execute(execution, caller, run, request, None, &mut async || true).await
 }
 
 /// Cancels or fails the run that [`crate::termination_requests::check_kill`] admitted. A run
@@ -157,8 +159,17 @@ pub async fn kill_run(
         action,
         kill: true,
         idle_reason: None,
+        allow_parked: false,
     };
-    execute(execution, caller, &kill.run, request).await
+    execute(
+        execution,
+        caller,
+        &kill.run,
+        request,
+        None,
+        &mut async || true,
+    )
+    .await
 }
 
 /// Finish an idle run through the same fenced capture, stop and settlement as
@@ -168,13 +179,33 @@ pub(crate) async fn finish_idle_run(
     execution: Execution<'_>,
     run: &AgentRunRow,
     failure: Option<WatchdogFailure>,
+    provider: Option<ProviderEnding<'_>>,
+    still_eligible: &mut impl AsyncFnMut() -> bool,
 ) -> Executed {
+    // Reconciliation can adopt the intent after a process exit. It cannot
+    // dispatch while this watchdog attempt still owns a possible withdrawal.
+    let Some(_owner) = execution
+        .pool
+        .try_locked_dedicated_session(&idle_termination_lock(run.id))
+        .await
+        .map_err(|error| StopFailure::Storage(error.into()))?
+    else {
+        return Err(StopFailure::CaptureConflict);
+    };
     let request = Request {
         action: failure.map_or(TerminalAction::Complete, |_| TerminalAction::Fail),
         kill: false,
         idle_reason: Some(failure.map_or("completed idle agent work", WatchdogFailure::reason)),
+        allow_parked: provider.is_some_and(|provider| provider.quota),
     };
-    execute(execution, None, run, request).await
+    execute(execution, None, run, request, provider, still_eligible).await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProviderEnding<'a> {
+    pub(crate) startup: Option<&'a TerminalIncarnation>,
+    pub(crate) error: &'a str,
+    pub(crate) quota: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -184,6 +215,7 @@ struct Request {
     kill: bool,
     /// The native watchdog is allowed to settle a running, unparked run without a terminal.
     idle_reason: Option<&'static str>,
+    allow_parked: bool,
 }
 
 /// What the run lock decided.
@@ -209,6 +241,8 @@ async fn execute(
     caller: Option<Uuid>,
     run: &AgentRunRow,
     request: Request,
+    provider: Option<ProviderEnding<'_>>,
+    still_eligible: &mut impl AsyncFnMut() -> bool,
 ) -> Executed {
     if run.machine_id != execution.machine_id {
         return Ok(Err(Refusal::NotPorted(NotPorted::OtherMachine)));
@@ -220,13 +254,26 @@ async fn execute(
     let intent = TerminationIntent {
         run_id: run.id,
         action: request.action,
-        reason: Some(reason),
+        reason: Some(if request.action == TerminalAction::Fail {
+            provider.map_or(reason, |provider| provider.error)
+        } else {
+            reason
+        }),
         result_prefix: None,
     };
     let locked = execution
         .pool
         .fenced_transaction(None, async |tx| {
-            lock(tx, execution, caller, run, request, &intent).await
+            lock(
+                tx,
+                execution,
+                caller,
+                run,
+                request,
+                provider.and_then(|provider| provider.startup),
+                &intent,
+            )
+            .await
         })
         .await
         .map_err(StopFailure::Storage)?;
@@ -245,20 +292,31 @@ async fn execute(
     };
     let stopped = match &recorded.host {
         Some(bound) => {
-            stop_recorded(
+            stop_recorded_guarded(
                 execution.pool,
                 execution.terminal,
                 &intent,
                 recorded.state,
                 Some(&recorded.admitted),
                 Some(bound),
+                still_eligible,
             )
-            .await?
+            .await
         }
-        None => StoppedTerminal {
-            effect: StopEffect::AlreadyAbsent,
-            captured: None,
-        },
+        None => Ok((
+            StoppedTerminal {
+                effect: StopEffect::AlreadyAbsent,
+                captured: None,
+            },
+            false,
+        )),
+    };
+    let (stopped, dispatched) = match stopped {
+        Err(StopFailure::WatchdogIneligible) => {
+            withdraw_idle_intent(execution.pool, run.id, &recorded.admitted).await?;
+            return Err(StopFailure::WatchdogIneligible);
+        }
+        result => result?,
     };
     let ending = RunTermination {
         intent,
@@ -268,21 +326,85 @@ async fn execute(
         sandbox_violations: None,
         held_terminals: execution.held_terminals,
     };
-    let (ended, _) = end_admitted_run(
-        execution.pool,
-        execution.sessions.clone(),
-        &ending,
-        &stopped,
-        None,
-        Some(&recorded.admitted),
-    )
-    .await?;
+    let ended = if request.idle_reason.is_some() {
+        let mut before_ending = async || dispatched || still_eligible().await;
+        match end_watchdog_run(
+            execution.pool,
+            execution.sessions.clone(),
+            &ending,
+            &stopped,
+            EndAdmission {
+                run: Some(&recorded.admitted),
+                binding: recorded
+                    .host
+                    .as_ref()
+                    .map_or(EndBinding::Run, EndBinding::Terminal),
+                classified_provider_error: provider.is_some()
+                    && request.action == TerminalAction::Fail,
+            },
+            &mut before_ending,
+        )
+        .await
+        {
+            Err(StopFailure::WatchdogIneligible) => {
+                withdraw_idle_intent(execution.pool, run.id, &recorded.admitted).await?;
+                return Err(StopFailure::WatchdogIneligible);
+            }
+            result => result?,
+        }
+    } else {
+        end_admitted_run(
+            execution.pool,
+            execution.sessions.clone(),
+            &ending,
+            &stopped,
+            None,
+            Some(&recorded.admitted),
+        )
+        .await?
+        .0
+    };
     // A run still active was not ended because it changed since the intent was recorded.
     if matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Err(StopFailure::CaptureConflict);
     }
     deliver(execution, run.id, request).await;
     Ok(Ok(ended))
+}
+
+/// Only a watchdog intent that received a definitive pre-dispatch refusal can be withdrawn.
+async fn withdraw_idle_intent(
+    pool: &Pool,
+    run_id: Uuid,
+    admitted: &Admitted,
+) -> Result<(), StopFailure> {
+    let cleared = pool
+        .fenced_transaction(None, async |tx| -> Result<_, RunReadError> {
+            let changed = tx
+                .execute(
+                    "UPDATE agent_runs
+             SET pending_terminal_action = NULL, pending_terminal_reason = NULL,
+                 termination_requested_at = NULL, updated_at = statement_timestamp()
+             WHERE id = $1 AND status IN ('pending', 'running')
+               AND terminal_id IS NOT DISTINCT FROM $2 AND started_at IS NOT DISTINCT FROM $3
+               AND child_session_id IS NOT DISTINCT FROM $4 AND termination_requested_at = $5",
+                    &[
+                        &run_id,
+                        &admitted.terminal_id,
+                        &admitted.started_at,
+                        &admitted.child_session.flatten(),
+                        &admitted.requested_at.flatten(),
+                    ],
+                )
+                .await?;
+            Ok(changed == 1)
+        })
+        .await
+        .map_err(StopFailure::Storage)?;
+    if !cleared {
+        return Err(StopFailure::CaptureConflict);
+    }
+    Ok(())
 }
 
 /// Holds the run and its terminal, checks them against the admitted row, decides the
@@ -294,6 +416,7 @@ async fn lock(
     caller: Option<Uuid>,
     run: &AgentRunRow,
     request: Request,
+    startup: Option<&TerminalIncarnation>,
     intent: &TerminationIntent<'_>,
 ) -> Result<Locked, RunReadError> {
     // Every statement from here ends within the budget, the two lock waits and the
@@ -306,7 +429,8 @@ async fn lock(
     let Some(row) = tx
         .query_opt(
             "SELECT status, terminal_id, started_at, child_session_id, parent_session_id,
-                    machine_id, terminal_reason, resume_metadata_json, tool_calls_count, turns_used
+                    machine_id, terminal_reason, resume_metadata_json, tool_calls_count, turns_used,
+                    termination_requested_at, pending_terminal_action
              FROM agent_runs WHERE id = $1 FOR UPDATE",
             &[&run.id],
         )
@@ -336,8 +460,32 @@ async fn lock(
         return Ok(Locked::Conflict);
     }
     let status = status_from_stored(row.get("status"))?;
-    if request.idle_reason.is_some() && status != RunStatus::Running {
-        return Ok(Locked::Refused(Refusal::NotActive { status }));
+    if request.idle_reason.is_some() {
+        let expected_status = if startup.is_some() {
+            RunStatus::Pending
+        } else {
+            RunStatus::Running
+        };
+        if status != expected_status {
+            return Ok(Locked::Refused(Refusal::NotActive { status }));
+        }
+        if row
+            .get::<_, Option<SystemTime>>("termination_requested_at")
+            .is_some()
+            || row
+                .get::<_, Option<&str>>("pending_terminal_action")
+                .is_some()
+        {
+            return Ok(Locked::Conflict);
+        }
+        if parked(
+            status,
+            row.get("terminal_reason"),
+            row.get("resume_metadata_json"),
+        ) && !request.allow_parked
+        {
+            return Ok(Locked::Refused(Refusal::NotPorted(NotPorted::ParkedRun)));
+        }
     }
     let active = matches!(status, RunStatus::Pending | RunStatus::Running);
     if !active && !request.kill {
@@ -359,13 +507,20 @@ async fn lock(
             {
                 return Ok(Locked::Conflict);
             }
+            if let Some(startup) = startup
+                && (TerminalIncarnation::from(&terminal) != *startup
+                    || terminal.session_id != child
+                    || !matches!(terminal.state, State::Live | State::Pending))
+            {
+                return Ok(Locked::Conflict);
+            }
             match terminal.state {
                 State::Exited => None,
                 State::Pending | State::Live => Some(TerminalIncarnation::from(&terminal)),
                 State::Orphaned => return Ok(signal),
             }
         }
-        (None, None) if request.idle_reason.is_some() => None,
+        (None, None) if request.idle_reason.is_some() && startup.is_none() => None,
         _ => return Ok(signal),
     };
     if !active {

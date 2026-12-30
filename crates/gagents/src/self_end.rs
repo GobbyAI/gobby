@@ -445,9 +445,9 @@ fn stop_failure(run_id: Uuid, failed: &StopFailure) -> Value {
             "termination intent could not be stored".to_owned(),
             "capture_persist_failed",
         ),
-        StopFailure::CaptureConflict | StopFailure::OtherAttempt => {
-            (CHANGED.to_owned(), "capture_conflict")
-        }
+        StopFailure::CaptureConflict
+        | StopFailure::OtherAttempt
+        | StopFailure::WatchdogIneligible => (CHANGED.to_owned(), "capture_conflict"),
         StopFailure::NotDispatched => (
             "timed out acquiring capture lock".to_owned(),
             "capture_lock_timeout",

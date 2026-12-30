@@ -144,6 +144,7 @@ struct Pane {
     after_first_delete: StdMutex<Option<Interrupt>>,
     uncertain_delete: AtomicBool,
     uncertain_enter: AtomicBool,
+    edit_before_revision_check: AtomicBool,
     /// Fires once, on the first foreground read.
     on_foreground: StdMutex<Option<Interrupt>>,
     /// Fires once, on the first turn read.
@@ -313,10 +314,28 @@ impl Runtime for Pane {
         revision: u64,
     ) -> BoxFut<'a, Result<Delivery, WriteFailure>> {
         Box::pin(async move {
-            let current = ledger.lock().await.input_revision(
+            let mut ledger = ledger.lock().await;
+            if self
+                .edit_before_revision_check
+                .swap(false, Ordering::SeqCst)
+            {
+                ledger.observe_write(
+                    &terminal.id.to_string(),
+                    Origin::Operator,
+                    &Step {
+                        kind: Kind::Key,
+                        payload: "left".into(),
+                        submit: false,
+                    },
+                    true,
+                    1.0,
+                );
+            }
+            let current = ledger.input_revision(
                 &terminal.id.to_string(),
                 terminal.host_epoch.as_deref().unwrap_or_default(),
             );
+            drop(ledger);
             if current != Some(revision) {
                 return Err(WriteFailure {
                     stage: gobby_terminals::write::Stage::None,
@@ -513,6 +532,7 @@ impl Rig {
                 after_first_delete: StdMutex::default(),
                 uncertain_delete: AtomicBool::new(false),
                 uncertain_enter: AtomicBool::new(false),
+                edit_before_revision_check: AtomicBool::new(false),
                 on_foreground: StdMutex::default(),
                 on_turn: StdMutex::default(),
                 hold_turn: AtomicBool::new(false),
@@ -1293,6 +1313,180 @@ async fn an_idle_spawned_seat_wipes_an_opaque_composer_before_wake() -> Result<(
     expected.extend(wake_typed());
     assert_eq!(rig.pane.writes(), expected);
     assert!(rig.sent_at(session).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn watchdog_capacity_retry_uses_the_spawned_writer_and_refuses_changed_input() -> Result<()> {
+    use crate::periodic::idle_watchdog::{
+        Effect, IdleRetry, ObservationSet, Pane, Watchdog, WorkBinding,
+    };
+    use gobby_agents::runs::RunStatus;
+    use gobby_agents::watchdog_recovery::Applied;
+    use gobby_agents::watchdog_recovery::provider::{
+        ProviderAction, ProviderObservation, Seat, SpawnedCapacityRetry, SpawnedCapacityWriter,
+    };
+    use gobby_sessions::tail_cursor::read_watchdog;
+    use gobby_sessions::transcripts::paths::TranscriptFolders;
+    use gobby_terminals::write::verified_submit::spawned_wake_pending;
+
+    let home = tempfile::TempDir::new()?;
+    let folder = home.path().join(".codex/sessions");
+    std::fs::create_dir_all(&folder)?;
+    let path = folder.join("rollout-capacity.jsonl");
+    let now = Utc::now();
+    let line = |kind, payload: Value| {
+        let mut payload = payload;
+        payload["type"] = json!(kind);
+        json!({"type": "event_msg", "timestamp": now, "payload": payload}).to_string()
+    };
+    std::fs::write(
+        &path,
+        [
+            line("task_started", json!({})),
+            line(
+                "error",
+                json!({"message": "Selected model is at capacity. Please try a different model.",
+            "codex_error_info": "server_overloaded"}),
+            ),
+            line("task_complete", json!({})),
+        ]
+        .join("\n")
+            + "\n",
+    )?;
+    let snapshot = read_watchdog(&TranscriptFolders::new(home.path(), None), "codex", &path)
+        .await
+        .context("read the fixture transcript")?;
+    let mut expected = blind_wipe_keys();
+    expected.extend([
+        (Kind::Text, super::CAPACITY_RETRY_PROMPT.into()),
+        (Kind::Key, "enter".into()),
+    ]);
+
+    for uncertain in [false, true] {
+        let rig = Rig::new().await?;
+        let (session, terminal) = spawned_seat_with_opaque_composer(&rig).await?;
+        let run = id(630);
+        let composer = activity_of(&rig, session, terminal).await?;
+        assert_eq!(composer.state, ComposerState::Unknown);
+        let observed = ProviderObservation {
+            seat: Seat::Spawned {
+                status: RunStatus::Running,
+            },
+            source: "codex",
+            transcript: &path,
+            snapshot: Some(&snapshot),
+            pane_capacity: true,
+            pane_active: false,
+            parked: false,
+            focused: false,
+            live_turn: false,
+            composer: Some(&composer),
+            stale: true,
+            work_finished: false,
+            now,
+            attempt_not_before: now - TimeDelta::seconds(1),
+            max_reprompt_attempts: 2,
+            reasoning_settle: None,
+        };
+        let key = format!("watchdog-capacity:{run}");
+        let observation = |provider| ObservationSet {
+            enabled: true,
+            coordination_wait: false,
+            pane: Pane::Idle,
+            interactive_idle_ttl_expired: false,
+            recent: false,
+            live_transcript: false,
+            queued_prompt: false,
+            idle_retry: IdleRetry::Due,
+            completed: None,
+            work_binding: Some(WorkBinding {
+                run_task_id: None,
+                claimed_tasks: &[],
+                step: None,
+            }),
+            provider,
+        };
+        let mut recovery = Watchdog::new();
+        let retry = SpawnedCapacityRetry {
+            writer: rig.host(),
+            run,
+            session,
+            terminal,
+            action_key: &key,
+        };
+        rig.pane.uncertain_enter.store(uncertain, Ordering::SeqCst);
+        let first = recovery
+            .check_with_submit(observation(observed), Some(&retry), async |_| {
+                Applied::Refused
+            })
+            .await;
+        let expected_action =
+            (!uncertain).then_some(Effect::Provider(ProviderAction::RepromptCapacity));
+        assert_eq!(first, expected_action);
+        assert_eq!(rig.pane.writes(), expected);
+        if uncertain {
+            rig.pane.uncertain_enter.store(false, Ordering::SeqCst);
+            rig.pane
+                .edit_before_revision_check
+                .store(true, Ordering::SeqCst);
+            let second = recovery
+                .check_with_submit(observation(observed), Some(&retry), async |_| {
+                    Applied::Refused
+                })
+                .await;
+            assert_eq!(second, None);
+            assert!(!rig.pane.edit_before_revision_check.load(Ordering::SeqCst));
+            assert_eq!(rig.pane.writes(), expected);
+            let row = rig
+                .hub
+                .pool
+                .read_snapshot(async |tx| gobby_terminals::repository::get(tx, terminal).await)
+                .await?
+                .context("read the terminal latch")?;
+            assert!(spawned_wake_pending(&row, &key));
+        }
+        assert!(rig.sent_at(session).await?.is_none());
+        rig.pane
+            .execute(
+                "UPDATE agent_runs SET resume_metadata_json = $2 WHERE id = $1",
+                &[&run, &json!({"execution_mode": "interactive"})],
+            )
+            .await;
+        assert_eq!(
+            rig.host()
+                .submit_capacity(run, session, terminal, "interactive-capacity")
+                .await,
+            Applied::Refused
+        );
+        let (hand_started, terminal) = rig.seat(640).await?;
+        assert_eq!(
+            rig.host()
+                .submit_capacity(run, hand_started, terminal, &key)
+                .await,
+            Applied::Refused
+        );
+        let interactive = ProviderObservation {
+            seat: Seat::Interactive,
+            ..observed
+        };
+        let mut recovery = Watchdog::new();
+        assert_eq!(
+            recovery
+                .check_with_submit(observation(interactive), Some(&retry), async |action| {
+                    assert!(matches!(
+                        action,
+                        Effect::Provider(ProviderAction::WaitForInteractiveComposer { .. })
+                    ));
+                    Applied::Acknowledged
+                })
+                .await,
+            Some(Effect::Provider(
+                ProviderAction::WaitForInteractiveComposer { error_line: 2 }
+            ))
+        );
+        assert_eq!(rig.pane.writes(), expected);
+    }
     Ok(())
 }
 
