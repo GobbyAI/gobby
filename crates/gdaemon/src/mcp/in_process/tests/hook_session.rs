@@ -12,17 +12,19 @@ fn unasked(url: &str) -> InstalledScope {
     InstalledScope::fixture(Arc::new(hub_pool(url)))
 }
 
-/// `scope` with an ordinary policy deadline.
+/// `scope` with an ordinary policy deadline, for a caller held to no run.
 fn by_deadline(
     scope: &InstalledScope,
 ) -> (
     &InstalledScope,
     tokio::time::Instant,
+    Option<Option<Uuid>>,
     Option<HookProxyCall<'_>>,
 ) {
     (
         scope,
         tokio::time::Instant::now() + Duration::from_secs(10),
+        None,
         None,
     )
 }
@@ -225,6 +227,62 @@ async fn a_row_that_moved_or_cannot_be_read_makes_no_call() {
     assert!(answer.is_ok(), "{answer:?}");
 }
 
+/// The run a rule pass was decided for is compared with the row the call is minted from, so a
+/// session moved to another run in between makes no call as that run.
+#[tokio::test]
+async fn a_call_held_to_a_run_needs_its_row_to_name_that_run() {
+    let Some(hub) = Hub::open().await else {
+        return;
+    };
+    let rows = rows(&hub).await;
+    let db = hub_pool(hub.url());
+    let fixture = Fixture::new().await;
+    let slot = slot(&fixture);
+    let scope = unasked(hub.url());
+
+    let other = Uuid::new_v4();
+    let cases = [
+        ("another run", &rows.owned, Some(Some(other)), false),
+        ("no run where one is", &rows.owned, Some(None), false),
+        (
+            "a run where none is",
+            &rows.plain,
+            Some(Some(rows.run)),
+            false,
+        ),
+        ("the row's own run", &rows.owned, Some(Some(rows.run)), true),
+        ("no run where none is", &rows.plain, Some(None), true),
+        ("held to nothing", &rows.owned, None, true),
+    ];
+    for (case, session, expected_run, runs) in cases {
+        let before = seen(&fixture.seen).len();
+        let (installed, deadline, _, proxy) = by_deadline(&scope);
+        let answer = call_for_hook_session(
+            &db,
+            &slot,
+            session,
+            (INNER, "record"),
+            Map::new(),
+            (installed, deadline, expected_run, proxy),
+        )
+        .await;
+        if runs {
+            assert!(answer.is_ok(), "{case}: {answer:?}");
+        } else {
+            assert_eq!(
+                answer,
+                Err(InProcessDispatchError::Refused {
+                    status: 403,
+                    code: HOOK_NO_CALLER,
+                }),
+                "{case}"
+            );
+        }
+        let ran = seen(&fixture.seen).len() - before;
+        assert_eq!(ran, usize::from(runs), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn a_bound_hook_calls_the_python_backend_as_its_session() {
     let Some(hub) = Hub::open().await else {
@@ -244,6 +302,7 @@ async fn a_bound_hook_calls_the_python_backend_as_its_session() {
         (
             &scope,
             by_deadline(&scope).1,
+            None,
             Some(HookProxyCall::default()),
         ),
     )
@@ -329,6 +388,7 @@ async fn a_stale_or_mismatched_hook_has_no_proxy_caller() {
             (
                 &scope,
                 by_deadline(&scope).1,
+                None,
                 Some(HookProxyCall::default()),
             ),
         )

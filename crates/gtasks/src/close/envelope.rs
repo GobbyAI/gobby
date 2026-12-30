@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 pub(crate) use effects::archive_closed_plans;
 
-use super::envelope_git::Git;
+use super::envelope_git::{Git, extend_linked};
 use super::{
     CloseRefusal, CloseRequest, Closed, PreparedClosure, commit_close, prepare_with_git, row_error,
     rules,
@@ -52,13 +52,25 @@ pub trait ForeignClosePaths: Send + Sync {
     ) -> BoxFut<'a, Option<BTreeSet<String>>>;
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CloseCaller<'a> {
+    Candidate(Option<&'a dyn ForeignClosePaths>),
+    OperatorHttp,
+}
+
 /// Capture the candidate's close inputs with the daemon's ownership read seam.
 pub async fn prepare_close_envelope_with_ownership(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
     ownership: &dyn ForeignClosePaths,
 ) -> Result<PreparedClosure, CloseRefusal> {
-    let observed = hydrate(pool, envelope, Some(ownership), None).await?;
+    let observed = hydrate(
+        pool,
+        envelope,
+        CloseCaller::Candidate(Some(ownership)),
+        None,
+    )
+    .await?;
     prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
 }
 
@@ -67,7 +79,7 @@ pub async fn prepare_close_envelope(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
 ) -> Result<PreparedClosure, CloseRefusal> {
-    let observed = hydrate(pool, envelope, None, None).await?;
+    let observed = hydrate(pool, envelope, CloseCaller::Candidate(None), None).await?;
     prepare_with_git(pool, &observed.request, observed.evidence.as_ref()).await
 }
 
@@ -104,19 +116,15 @@ pub(crate) async fn finalize(
     ownership: Option<&dyn ForeignClosePaths>,
     changes_summary: &str,
 ) -> Result<Option<(Closed, String)>, CloseRefusal> {
-    let observed = hydrate(pool, envelope, ownership, None).await?;
+    let caller = CloseCaller::Candidate(ownership);
+    let observed = hydrate(pool, envelope, caller, None).await?;
     let request = &observed.request;
     let closed = commit_close(
         pool,
         request,
         evaluator,
         observed.evidence.as_ref(),
-        async || {
-            if observed != hydrate(pool, envelope, ownership, observed.evidence.as_ref()).await? {
-                return Err(CloseRefusal::Stale(request.task_id.clone()));
-            }
-            Ok(())
-        },
+        async || observed.recheck(pool, envelope, caller).await,
     )
     .await?;
     let Some((closed, stamp)) = closed else {
@@ -197,7 +205,11 @@ struct Inputs {
     revision: Option<String>,
 }
 
-async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, CloseRefusal> {
+async fn inputs(
+    pool: &Pool,
+    envelope: &CloseEnvelope<'_>,
+    caller: CloseCaller<'_>,
+) -> Result<Inputs, CloseRefusal> {
     let client = pool.get().await.map_err(TransactionError::from)?;
     let task = Uuid::parse_str(envelope.task_id)
         .map_err(|_| CloseRefusal::NotFound(envelope.task_id.into()))?;
@@ -246,7 +258,11 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
     {
         return Err(CloseRefusal::CrossProject);
     }
-    let machine: Option<String> = row.try_get(3).map_err(row_error)?;
+    // HTTP already admitted the operator and uses the body session for attribution.
+    let machine: Option<String> = match caller {
+        CloseCaller::Candidate(_) => row.try_get(3).map_err(row_error)?,
+        CloseCaller::OperatorHttp => None,
+    };
     if machine
         .as_deref()
         .is_some_and(|value| value != envelope.machine_id)
@@ -420,13 +436,17 @@ async fn inputs(pool: &Pool, envelope: &CloseEnvelope<'_>) -> Result<Inputs, Clo
     })
 }
 
-async fn hydrate(
+pub(super) async fn hydrate(
     pool: &Pool,
     envelope: &CloseEnvelope<'_>,
-    ownership: Option<&dyn ForeignClosePaths>,
+    caller: CloseCaller<'_>,
     expected: Option<&GitEvidence>,
 ) -> Result<Observation, CloseRefusal> {
-    let input = inputs(pool, envelope).await?;
+    let input = inputs(pool, envelope, caller).await?;
+    let ownership = match caller {
+        CloseCaller::Candidate(ownership) => ownership,
+        CloseCaller::OperatorHttp => None,
+    };
     if expected.is_some_and(|evidence| evidence.branch_policy != input.branch_policy) {
         return Err(CloseRefusal::Stale(envelope.task_id.to_owned()));
     }
@@ -578,36 +598,6 @@ async fn hydrate(
             branch_policy: input.branch_policy,
         }),
     })
-}
-
-/// `close_task_with_commit`'s proposed links: `full` is appended, or moved to the tip when it
-/// descends from every other link.
-pub(super) async fn extend_linked(
-    repo: &Git<'_>,
-    linked: &mut Vec<String>,
-    full: &str,
-) -> Result<(), CloseRefusal> {
-    let same = |sha: &String| full.starts_with(sha.as_str()) || sha.starts_with(full);
-    if !linked.iter().any(same) {
-        let short = repo
-            .text(&["rev-parse", "--short", full])
-            .await
-            .ok_or(CloseRefusal::InvalidCommit)?;
-        linked.push(short);
-        return Ok(());
-    }
-    if linked.last().is_some_and(|last| !same(last)) {
-        for other in linked.iter().filter(|sha| !same(sha)) {
-            let Some(other) = repo.commit(other).await else {
-                return Ok(());
-            };
-            if !repo.ancestor(&other, full).await {
-                return Ok(());
-            }
-        }
-        linked.sort_by_key(same);
-    }
-    Ok(())
 }
 
 async fn all_ancestors(repo: &Git<'_>, linked: &[String], tip: &str) -> bool {
@@ -904,9 +894,23 @@ fn paths_overlap(left: &str, right: &str) -> bool {
 }
 
 #[derive(PartialEq)]
-struct Observation {
-    request: CloseRequest,
-    evidence: Option<GitEvidence>,
+pub(super) struct Observation {
+    pub(super) request: CloseRequest,
+    pub(super) evidence: Option<GitEvidence>,
+}
+
+impl Observation {
+    pub(super) async fn recheck(
+        &self,
+        pool: &Pool,
+        envelope: &CloseEnvelope<'_>,
+        caller: CloseCaller<'_>,
+    ) -> Result<(), CloseRefusal> {
+        if *self != hydrate(pool, envelope, caller, self.evidence.as_ref()).await? {
+            return Err(CloseRefusal::Stale(self.request.task_id.clone()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, PartialEq)]

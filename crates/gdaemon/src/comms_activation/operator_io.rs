@@ -28,7 +28,7 @@ use gobby_comms::telegram_fallback::{
 use gobby_comms::telegram_press::{Press, sender_admitted};
 use gobby_comms::telegram_questions::QUESTION_ACTION;
 use gobby_core::admission::Caller;
-use gobby_core::family::ConfigEpoch;
+use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::events::StatusEffects;
@@ -65,6 +65,8 @@ pub struct OperatorIoInputs {
     pub telegram_adapter: Option<Arc<TelegramAdapterBuilder>>,
     /// The chat behind comms sessions. Without one, no press answers a decision.
     pub chat_backend: Option<Arc<ChatRuntime>>,
+    /// Where the browser hears that messages changed. Without one, nobody is told.
+    pub publisher: Option<Arc<dyn FramePublisher>>,
 }
 
 pub(super) struct NativeOperator {
@@ -79,6 +81,10 @@ pub(super) struct NativeOperator {
 }
 
 impl NativeOperator {
+    pub(super) fn transcript_bindings(&self) -> Arc<ConversationBindings> {
+        Arc::clone(&self.bindings)
+    }
+
     pub(super) fn new(
         inputs: &NativeCommsInputs,
         view: Arc<RuntimeView>,

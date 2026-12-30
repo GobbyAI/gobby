@@ -346,6 +346,7 @@ struct SessionsHubOptions {
     extensions: Extensions,
     publisher: Option<Arc<dyn gobby_core::family::FramePublisher>>,
     repair: bool,
+    machine_key: bool,
 }
 
 fn with_sessions_hub_and_repair(
@@ -398,10 +399,15 @@ fn with_sessions_hub_options(
                     acquire_timeout: Duration::from_secs(5),
                 },
             )?);
+            let bootstrap_path = home.path().join("bootstrap.yaml");
+            if options.machine_key {
+                let token = API_KEY.strip_prefix("Bearer ").expect("fixture bearer");
+                std::fs::write(&bootstrap_path, format!("api_key: {token}\n"))?;
+            }
             let auth = AuthState::new(
                 "fixture-backend-proof".into(),
                 Some(Arc::new(FixtureKey)),
-                home.path().join("bootstrap.yaml"),
+                bootstrap_path,
             )?;
             let (claims, agent) = fixture_agent(home.path());
             let browser_testing = Arc::new(BrowserTestingRegistry::new());
@@ -420,6 +426,7 @@ fn with_sessions_hub_options(
                 mut extensions,
                 publisher,
                 repair,
+                ..
             } = options;
             let credential = if repair {
                 gobby_core::break_glass::ensure_credential(home.path())?;
@@ -1368,6 +1375,127 @@ async fn seed_variable_caller(client: &tokio_postgres::Client, role: &str) -> an
         ))
         .await?;
     Ok(())
+}
+
+#[test]
+fn variables_set_requires_proven_machine_key_for_operator_write() -> anyhow::Result<()> {
+    with_sessions_hub_options(
+        SessionsHubOptions {
+            machine_key: true,
+            ..Default::default()
+        },
+        async |door, pool, _, _, _| {
+            let client = pool.get().await?;
+            seed_variable_caller(&client, "fixture-variable-writer").await?;
+            drop(client);
+            let request = async |reference: &str, verb: &str, headers: Value, body: Value| {
+                let case = json!({"request": {
+                    "method": "POST",
+                    "path": format!("/api/sessions/{reference}/variables/{verb}"),
+                    "headers": headers,
+                    "body": body,
+                }});
+                elected_request(door, &case, Some(("authorization", API_KEY))).await
+            };
+            let read = async |scope: &str| {
+                let (status, body) = request(
+                    SESSION,
+                    "get",
+                    json!({}),
+                    json!({"brief": false, "scope": scope}),
+                )
+                .await;
+                assert_eq!(status, 200);
+                assert_eq!(body["success"], true);
+                body["variables"].clone()
+            };
+            let before_session = read("session").await;
+            let before_step = read("step").await;
+            assert_eq!(before_session, json!({}));
+            assert_eq!(before_step, json!({"phase": "wait"}));
+
+            for (name, diagnostic) in [
+                ("project_policy", "reserved variable"),
+                ("enforce_synthetic", "reserved variable"),
+                ("_agent_workspace_dir", "agent workspace"),
+            ] {
+                let (status, body) = request(
+                    SESSION,
+                    "set",
+                    json!({}),
+                    json!({"name": name, "value": "refused"}),
+                )
+                .await;
+                assert_eq!(status, 200);
+                assert_eq!(body["success"], false);
+                assert!(
+                    body["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(diagnostic),
+                    "{name}: {body}"
+                );
+            }
+
+            for (reference, expected) in [
+                ("32000000-0000-4000-8000-0000000000ff", "not found"),
+                ("32000000-0000", "ambiguous"),
+            ] {
+                let (status, body) = request(
+                    reference,
+                    "set",
+                    json!({"x-gobby-project-id": PROJECT}),
+                    json!({"name": "synthetic_flag", "value": "refused"}),
+                )
+                .await;
+                assert_eq!(status, 200);
+                assert_eq!(body["success"], false);
+                assert!(
+                    body["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains(expected),
+                    "{reference}: {body}"
+                );
+            }
+
+            let (status, body) = request(
+                SESSION,
+                "set",
+                json!({}),
+                json!({"name": "phase", "scope": "step", "value": "refused"}),
+            )
+            .await;
+            assert!(status >= 400 || body["success"] == false, "{body}");
+            let (status, body) = request(
+                SESSION,
+                "set",
+                json!({"x-gobby-mcp-wrapper-protocol-version": "1"}),
+                json!({"name": "synthetic_flag", "value": "refused"}),
+            )
+            .await;
+            assert_eq!(status, 409, "{body}");
+            assert_eq!(read("session").await, before_session);
+            assert_eq!(read("step").await, before_step);
+
+            let (status, body) = request(
+                SESSION,
+                "set",
+                json!({}),
+                json!({"name": "synthetic_flag", "value": true}),
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                body,
+                json!({"success": true, "value": true, "scope": "session"})
+            );
+            assert_eq!(read("session").await, json!({"synthetic_flag": true}));
+            assert_eq!(read("step").await, before_step);
+            Ok(())
+        },
+    )
 }
 
 #[test]

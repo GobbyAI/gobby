@@ -30,7 +30,10 @@ pub fn graph_boost(ctx: &Context, conn: Option<&mut postgres::Client>, query: &s
         match fts::search_symbols_exact_first_visible(conn, query, ctx, None, None, &[], 1) {
             Ok(results) => results,
             Err(error) => {
-                log::warn!("graph boost symbol resolution failed: {error:#}");
+                tracing::warn!(
+                    "graph boost symbol resolution failed: {}",
+                    gobby_core::postgres::error_class(error.as_ref())
+                );
                 return vec![];
             }
         };

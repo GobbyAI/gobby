@@ -52,7 +52,8 @@ pub fn run_git_without_fetching(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, GitChildError> {
-    let overlay = [(OsString::from("GIT_NO_LAZY_FETCH"), OsString::from("1"))]
+    let overlay = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_TERMINAL_PROMPT", "0")]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
         .into_iter()
         .collect();
     run_git_with_overlay(root, args, stdin, timeout, overlay)

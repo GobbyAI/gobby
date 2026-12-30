@@ -13,7 +13,7 @@ impl Pool {
     /// Reserve a runtime-role session that will never be recycled.
     pub async fn dedicated_session(&self) -> Result<DedicatedSession, PoolError> {
         Ok(DedicatedSession {
-            client: Some(self.get().await?),
+            client: Some(self.checkout().await?),
         })
     }
 

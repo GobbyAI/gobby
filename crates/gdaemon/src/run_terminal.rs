@@ -57,9 +57,9 @@ pub use gterm_host::GtermRunHost;
 
 /// `snapshot_full`'s mode and line limit (`native_runtime.py:482-483`).
 const SNAPSHOT_MODE: &str = "text";
-const SNAPSHOT_MAX_LINES: usize = 10_000;
+pub(crate) const SNAPSHOT_MAX_LINES: usize = 10_000;
 /// The byte limit `snapshot` sends when its caller names none (`host_client.py:693`).
-const SNAPSHOT_MAX_BYTES: usize = 262_144;
+pub(crate) const SNAPSHOT_MAX_BYTES: usize = 262_144;
 /// `SNAPSHOT_CAPTURE_ATTEMPTS`, `SNAPSHOT_CAPTURE_RETRY_SECONDS` and
 /// `_TRANSIENT_CAPTURE_ERRORS` (`native_runtime.py:71-73`).
 const SNAPSHOT_ATTEMPTS: usize = 5;
@@ -266,29 +266,39 @@ struct Record {
 
 impl Record {
     fn of(row: &Terminal) -> Self {
-        let process = row.process.as_ref();
-        let pgid = process.and_then(|process| process.get("pgid")?.as_i64());
-        let born = process.and_then(|process| Birth::durable(process.get("start_time")?));
-        let slot = (|| {
-            Some(SlotIdentity {
-                epoch: row.host_epoch.clone()?,
-                slot: row
-                    .locator
-                    .as_ref()?
-                    .get("host_terminal_id")?
-                    .as_str()?
-                    .to_owned(),
-                terminal: row.id.to_string(),
-                pgid: pgid?,
-                born: born?,
-            })
-        })();
+        let slot = recorded_slot(row);
         Self {
             generation: row.attempt_generation,
+            group: slot
+                .as_ref()
+                .map(|slot| (slot.pgid, slot.born))
+                .or_else(|| recorded_group_identity(row)),
             slot,
-            group: pgid.zip(born),
         }
     }
+}
+
+pub(crate) fn recorded_group_identity(row: &Terminal) -> Option<(i64, Birth)> {
+    let process = row.process.as_ref()?;
+    let pgid = process.get("pgid")?.as_i64()?;
+    let born = Birth::durable(process.get("start_time")?)?;
+    Some((pgid, born))
+}
+
+pub(crate) fn recorded_slot(row: &Terminal) -> Option<SlotIdentity> {
+    let (pgid, born) = recorded_group_identity(row)?;
+    Some(SlotIdentity {
+        epoch: row.host_epoch.clone()?,
+        slot: row
+            .locator
+            .as_ref()?
+            .get("host_terminal_id")?
+            .as_str()?
+            .to_owned(),
+        terminal: row.id.to_string(),
+        pgid,
+        born,
+    })
 }
 
 /// The row, read again for one call.
@@ -549,18 +559,14 @@ impl RunTerminalPort {
         };
         // The answer proves nothing: the inventory and the group decide.
         let _ = timeout_at(end, control.kill_reporting(&slot.slot, grace_ms(deadline))).await;
-        loop {
-            if self.group_state(record.group) == GroupState::Dead
-                && matches!(
-                    timeout_at(end, control.list()).await,
-                    Ok(Ok(inventory)) if slot.proven_absent(&inventory)
-                )
-            {
-                return Held::Attempt(StopOutcome::Confirmed);
-            }
-            if !wait_poll(end).await {
-                return Held::Attempt(StopOutcome::Uncertain);
-            }
+        let proven = wait_for_host_absence(control.as_mut(), slot, end, || {
+            self.group_state(record.group) == GroupState::Dead
+        })
+        .await;
+        if proven {
+            Held::Attempt(StopOutcome::Confirmed)
+        } else {
+            Held::Attempt(StopOutcome::Uncertain)
         }
     }
 
@@ -624,6 +630,28 @@ impl RunTerminalPort {
             tracing::warn!(run_id = %self.run_id, stage = ?failed.stage, "run terminal effect not proven");
         }
         result
+    }
+}
+
+/// Confirms that both the recorded process group and the in-epoch slot are gone.
+pub(crate) async fn wait_for_host_absence(
+    control: &mut dyn RunHostControl,
+    slot: &SlotIdentity,
+    end: Instant,
+    group_dead: impl Fn() -> bool,
+) -> bool {
+    loop {
+        if group_dead()
+            && matches!(
+                timeout_at(end, control.list()).await,
+                Ok(Ok(inventory)) if slot.proven_absent(&inventory)
+            )
+        {
+            return true;
+        }
+        if !wait_poll(end).await {
+            return false;
+        }
     }
 }
 

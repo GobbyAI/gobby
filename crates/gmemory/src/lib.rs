@@ -21,6 +21,8 @@ pub mod session_reads;
 mod store;
 mod write;
 
+pub use mcp::write_tools::BeforeMemoryWrite;
+
 use std::sync::{Arc, OnceLock};
 
 use axum::{
@@ -142,7 +144,12 @@ impl MemoryFamily {
 
     /// The one gate for dream routes and tools: a bound service and this spawn's recovery.
     fn admits_dreams(&self) -> bool {
-        self.dream_binding().get().is_some() && self.gate().get().is_some_and(Gate::admits_dreams)
+        let admits = if self.serves_native_http() {
+            Gate::admits_served_dreams
+        } else {
+            Gate::admits_dreams
+        };
+        self.dream_binding().get().is_some() && self.gate().get().is_some_and(admits)
     }
 
     #[doc(hidden)]
@@ -172,6 +179,11 @@ impl MemoryFamily {
             startup_directory: std::env::current_dir().ok(),
             ..Self::with_records(Records::Serve { http_native })
         }
+    }
+
+    /// Whether the serve composition selected native Memory HTTP.
+    pub fn serves_native_http(&self) -> bool {
+        matches!(self.records, Records::Serve { http_native: true })
     }
 
     const fn with_records(records: Records) -> Self {
@@ -257,7 +269,10 @@ impl MemoryFamily {
             .record_store()
             .ok_or(RestoreFixtureError::Unavailable)?;
         store.restore_records(records).await.map_err(|error| {
-            log::error!("Memory restore failed: {error}");
+            tracing::error!(
+                error_class = mcp::surface::class(&error),
+                "Memory restore failed"
+            );
             RestoreFixtureError::Failed
         })
     }
@@ -293,7 +308,7 @@ impl MemoryFamily {
         mcp::reads::invoke(store, tool, project_id, arguments).await
     }
 
-    /// Serve memory cross-references for the gateway's verified caller and dispatch project.
+    /// Serve memory cross-references within the caller's verified scope.
     pub async fn dispatch_related_memories(
         &self,
         context: &ToolContext,
@@ -304,15 +319,20 @@ impl MemoryFamily {
             message: "Memory cross-references require the caller's verified project".into(),
         };
         let scope = mcp::scope::ToolScope::of(context).map_err(|_| denied())?;
-        let dispatch_project = context
-            .project_id
-            .as_deref()
-            .map(uuid::Uuid::parse_str)
-            .transpose()
-            .map_err(|_| denied())?;
-        if scope.confined && scope.current_project != dispatch_project {
-            return Err(denied());
-        }
+        let confined_context;
+        let context = if scope.confined {
+            let project = scope.current_project.ok_or_else(denied)?;
+            confined_context = ToolContext {
+                project_id: Some(project.to_string()),
+                ..context.clone()
+            };
+            &confined_context
+        } else {
+            if let Some(project) = context.project_id.as_deref() {
+                uuid::Uuid::parse_str(project).map_err(|_| denied())?;
+            }
+            context
+        };
         let store = self.record_store().ok_or_else(|| ToolError::Failed {
             code: gobby_core::domain_error::DomainErrorClass::Unavailable
                 .as_str()
@@ -378,9 +398,22 @@ impl MemoryFamily {
         arguments: serde_json::Value,
         policy: MemoryWritePolicy,
     ) -> Option<serde_json::Value> {
+        self.write_tool_before_effect(tool, context, arguments, policy, None)
+            .await
+    }
+
+    /// Run the same checked write, naming its resolved target before any effect.
+    pub async fn write_tool_before_effect(
+        &self,
+        tool: &str,
+        context: &gobby_core::mcp::ToolContext,
+        arguments: serde_json::Value,
+        policy: MemoryWritePolicy,
+        before_write: Option<&BeforeMemoryWrite<'_>>,
+    ) -> Option<serde_json::Value> {
         let tool = mcp::write_tools::WriteTool::from_name(tool)?;
         let store = self.record_store()?;
-        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy).await)
+        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy, before_write).await)
     }
 
     /// Resolve a memory reference in an isolated record fixture.
@@ -448,6 +481,36 @@ impl MemoryFamily {
         self.gate.get_or_init(Arc::default)
     }
 
+    /// Serve related memories and graph search through the admitted memory family.
+    pub async fn dispatch_mem2_read(
+        &self,
+        tool: &str,
+        context: &ToolContext,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let store = self.record_store().ok_or_else(|| ToolError::Failed {
+            code: gobby_core::domain_error::DomainErrorClass::Unavailable
+                .as_str()
+                .into(),
+            message: "Memory tools are not active".into(),
+        })?;
+        // Related-memory reads with no project can span projects. Require the gateway's
+        // verified dispatch project before invoking either search.
+        if !context
+            .project_id
+            .as_deref()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        {
+            return Err(ToolError::Failed {
+                code: "PROJECT_REQUIRED".into(),
+                message: "Memory reads require a verified project".into(),
+            });
+        }
+        mcp::mem2_tools::Mem2Tools::new(store.family_context().clone())
+            .invoke(tool, context, arguments)
+            .await
+    }
+
     fn record_store(&self) -> Option<&MemoryStore> {
         let admitted = match self.records {
             Records::Dormant => false,
@@ -471,7 +534,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
         if let Records::Serve { http_native } = self.records {
             return http_native
                 && (http::record_request(&parts.method, &parts.uri)
-                    || graph::invalidate_claims(&parts.method, parts.uri.path()));
+                    || http::graph_read_request(&parts.method, parts.uri.path())
+                    || graph::maintenance_claims(&parts.method, parts.uri.path())
+                    || dream_http::claims(&parts.method, parts.uri.path()));
         }
         if dream_http::claims(&parts.method, parts.uri.path()) {
             return self.admits_dreams();
@@ -486,7 +551,8 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
     }
 
     fn router(&self) -> Router<S> {
-        let router = dream_http::router(Arc::clone(self.dream_binding()));
+        let dream_gate = self.serves_native_http().then(|| Arc::clone(self.gate()));
+        let router = dream_http::router(Arc::clone(self.dream_binding()), dream_gate);
         match self.records {
             Records::Dormant => router,
             Records::Fixture => router.merge(http::router(Arc::clone(self.state()), None)),
@@ -496,7 +562,7 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
                     Some(Arc::clone(self.gate())),
                 ));
                 if http_native {
-                    router.merge(graph::invalidate_router(
+                    router.merge(graph::maintenance_router(
                         Arc::clone(self.maintenance()),
                         Some((Arc::clone(self.state()), Arc::clone(self.gate()))),
                     ))
@@ -513,12 +579,25 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
     fn start<'a>(&'a self, context: &'a FamilyContext) -> BoxFut<'a, Result<(), HookError>> {
         Box::pin(async {
+            let pool = context.serve_pool();
             if self.records != Records::Dormant && self.gate().get().is_none() {
-                let dream = (self.records == Records::Fixture).then(|| self.dream_binding());
+                if self.serves_native_http()
+                    && self.dream_binding().get().is_none()
+                    && let Some(pool) = &pool
+                {
+                    let planner = dream::ServiceDreamPlanner::new(context.clone());
+                    let config = dream::DreamServiceConfig::from_epoch(&context.config_epoch());
+                    let service = dream::MemoryDreamService::new(Arc::clone(pool), planner, config)
+                        .with_context(context.clone());
+                    self.bind_dream_http(Arc::new(service));
+                }
+                let dream = (self.records == Records::Fixture
+                    || (self.serves_native_http() && self.dream_binding().get().is_some()))
+                .then(|| self.dream_binding());
                 let gate = Gate::start(RouteFamily::<S>::name(self), context, dream)?;
                 let _ = self.gate().set(gate);
             }
-            if let Some(pool) = context.serve_pool() {
+            if let Some(pool) = pool {
                 self.state()
                     .get_or_init(|| MemoryStore::new(pool, context.clone()));
                 if let Records::Serve { http_native: true } = self.records
@@ -563,23 +642,14 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
 impl BrowserScope for MemoryFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        // A managed browser reads the record rows with its own project selector, or none, as
-        // Python allows; its writes have no scope and are refused at the door.
+        if graph::status_claims(method, path) || dream_http::status_request(method, path) {
+            return Some(ObjectScope::ProjectSelector);
+        }
         let record_read = !matches!(
             http::record_row(method, path),
             None | Some(http::Row::Write)
         );
-        // The graph and rebuild-status reads take the same selector, as Python serves them.
-        let graph_read = *method == Method::GET
-            && match path.strip_prefix("/api/memories/graph") {
-                Some("" | "/counts" | "/entities" | "/rebuild/status") => true,
-                Some(rest) => rest
-                    .strip_prefix("/entities/")
-                    .and_then(|tail| tail.strip_suffix("/neighbors"))
-                    .is_some_and(|key| !key.is_empty() && !key.contains('/')),
-                None => false,
-            };
-        (record_read || graph_read || dream_http::status_request(method, path))
-            .then_some(ObjectScope::ProjectSelector)
+        let graph_read = http::graph_read_request(method, path);
+        (record_read || graph_read).then_some(ObjectScope::ProjectSelector)
     }
 }

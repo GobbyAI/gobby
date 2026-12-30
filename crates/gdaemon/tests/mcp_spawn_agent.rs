@@ -2,22 +2,23 @@
 
 use anyhow::Result;
 use gobby_agents::capture::TerminalIncarnation;
+use gobby_ai::providers::capabilities::CapabilityCoordinator;
 use gobby_core::family::Extensions;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
-use gobby_daemon::agent_spawn::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth};
+use gobby_daemon::agent_spawn::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth};
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
-use gobby_daemon::node_commands::{Sandbox, SpawnPayload};
+use gobby_daemon::node_commands::{PromptTransport, Sandbox, SpawnPayload};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -27,8 +28,14 @@ use crate::fixture_database::migrated_database;
 #[cfg(unix)]
 #[path = "mcp_spawn_checkout_admission.rs"]
 mod checkout_admission;
+#[path = "mcp_spawn_endpoints.rs"]
+mod endpoints;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
+#[path = "mcp_spawn_model_refresh.rs"]
+mod model_refresh;
+#[path = "mcp_spawn_relaunch.rs"]
+mod relaunch;
 #[path = "mcp_spawn_task_state.rs"]
 mod task_state;
 
@@ -83,11 +90,33 @@ pub(crate) struct FakeIo {
     received_sandbox: Mutex<Option<Sandbox>>,
     received_prompt_transport: Mutex<Option<Value>>,
     received_nonempty_prompt: AtomicBool,
+    prepared_hub_prompt: Mutex<Option<PreparedHubPrompt>>,
     node_prompt_contract_missing: bool,
     compensation_finished: tokio::sync::Notify,
     credentials: Option<Arc<gobby_runtime::managed::ManagedCredentials>>,
     last_launch: Mutex<Option<LaunchIdentity>>,
+    capabilities: OnceLock<CapabilityCoordinator>,
+    recollections: AtomicUsize,
+    /// The definition's model after a recollection.
+    model_switch: OnceLock<(Arc<Pool>, &'static str)>,
     preflight_modes: Mutex<Vec<Option<String>>>,
+    /// The answer for every `endpoint:` model. A plain model has none.
+    endpoint: Mutex<Option<Result<SpawnEndpoint, &'static str>>>,
+    endpoint_requests: Mutex<Vec<(String, String)>>,
+    endpoint_pause: Option<Arc<Pause>>,
+    /// One stored secret, its name and its value.
+    secret: Option<(&'static str, &'static str)>,
+    secret_pause: Option<Arc<Pause>>,
+    /// What each launch was to start, on the hub or on a node.
+    payloads: Mutex<Vec<SpawnPayload>>,
+    prepare_refuses: bool,
+    prepare_pause: Option<Arc<Pause>>,
+    /// The only run whose credential can be revoked. `None` limits nothing.
+    revoke_only: Mutex<Option<Uuid>>,
+    /// Every preparation, launch, stop and completed revoke, in order.
+    effects: Mutex<Vec<(&'static str, Uuid)>>,
+    /// The provider session and prompt of the last hub preparation.
+    prepared_resume: Mutex<Option<(Option<String>, String)>>,
 }
 
 #[cfg(unix)]
@@ -118,6 +147,12 @@ impl FakeIo {
     }
 }
 
+struct PreparedHubPrompt {
+    transport: Option<PromptTransport>,
+    empty: bool,
+    resume_session_id: Option<String>,
+}
+
 impl SpawnIo for FakeIo {
     fn prepare_hub<'a>(
         &'a self,
@@ -129,6 +164,18 @@ impl SpawnIo for FakeIo {
                 .lock()
                 .unwrap()
                 .push(payload.code_index_preflight.clone());
+            self.payloads.lock().unwrap().push(payload.clone());
+            let run = payload.run_id.parse().expect("fixture run id");
+            self.effects.lock().unwrap().push(("prepare", run));
+            *self.prepared_resume.lock().unwrap() =
+                Some((payload.resume_session_id.clone(), payload.prompt.clone()));
+            if let Some(pause) = &self.prepare_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            if self.prepare_refuses {
+                return None;
+            }
             Some(LaunchPlan::new(
                 Vec::new(),
                 Default::default(),
@@ -153,6 +200,62 @@ impl SpawnIo for FakeIo {
         self.sandbox_settings.clone()
     }
 
+    fn recollect_capabilities<'a>(&'a self, provider: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async move {
+            self.recollections.fetch_add(1, Ordering::SeqCst);
+            let Some(coordinator) = self.capabilities.get() else {
+                return false;
+            };
+            let refreshed = coordinator.refresh_provider(provider).await;
+            if let Some((pool, model)) = self.model_switch.get() {
+                pool.get()
+                    .await
+                    .expect("definition connection")
+                    .execute(
+                        "UPDATE agent_definitions SET definition_json = definition_json || $1
+                         WHERE name = 'synthetic-open-recipient'",
+                        &[&json!({"model": model})],
+                    )
+                    .await
+                    .expect("switch the definition's model");
+            }
+            refreshed
+        })
+    }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        Box::pin(async move {
+            if !model.starts_with("endpoint:") {
+                return Ok(None);
+            }
+            self.endpoint_requests
+                .lock()
+                .unwrap()
+                .push((provider.to_owned(), model.to_owned()));
+            if let Some(pause) = &self.endpoint_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            self.endpoint.lock().unwrap().clone().transpose()
+        })
+    }
+
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            if let Some(pause) = &self.secret_pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+            self.secret
+                .filter(|(stored, _)| *stored == name)
+                .map(|(_, value)| value.to_owned())
+        })
+    }
+
     fn launch<'a>(
         &'a self,
         launch: AdmittedLaunch<'a>,
@@ -161,6 +264,10 @@ impl SpawnIo for FakeIo {
         Box::pin(async move {
             let identity = launch.identity;
             *self.last_launch.lock().expect("launch log") = Some(identity.clone());
+            self.effects
+                .lock()
+                .unwrap()
+                .push(("launch", identity.run_id));
             *self.launch_budget.lock().unwrap() =
                 Some(deadline.saturating_duration_since(Instant::now()));
             if let Some(pause) = &self.launch_pause {
@@ -220,6 +327,7 @@ impl SpawnIo for FakeIo {
                     *self.received_credential_roots.lock().unwrap() =
                         payload.credential_authority_roots.clone();
                     *self.received_sandbox.lock().unwrap() = Some(payload.sandbox.clone());
+                    self.payloads.lock().unwrap().push((*payload).clone());
                     self.node.fetch_add(1, Ordering::SeqCst);
                     if self.lose_node_reply {
                         LaunchOutcome::InDoubt
@@ -238,7 +346,8 @@ impl SpawnIo for FakeIo {
     fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
         Box::pin(async move {
             *self.stop_seen_at_compensation.lock().unwrap() = *self.confirmed_stop.lock().unwrap();
-            if self.revoke_unavailable {
+            let only = *self.revoke_only.lock().unwrap();
+            if self.revoke_unavailable || only.is_some_and(|only| only != run) {
                 self.revoke_needs_retry.store(true, Ordering::SeqCst);
                 self.compensation_finished.notify_one();
                 return false;
@@ -254,6 +363,7 @@ impl SpawnIo for FakeIo {
                     return false;
                 }
             }
+            self.effects.lock().unwrap().push(("revoke", run));
             *self.compensated_run.lock().unwrap() = Some((run, clean_isolation));
             if clean_isolation {
                 self.cleanup_count.fetch_add(1, Ordering::SeqCst);
@@ -263,12 +373,13 @@ impl SpawnIo for FakeIo {
         })
     }
 
-    fn stop_unsettled_launch(&self, _: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
+    fn stop_unsettled_launch(&self, run: Uuid, terminal: TerminalIncarnation) -> BoxFut<'_, bool> {
         Box::pin(async move {
             *self.stopped_terminal.lock().unwrap() = Some(terminal.terminal_id);
             if self.stop_unconfirmed || self.refuse_next_stop.swap(false, Ordering::SeqCst) {
                 return false;
             }
+            self.effects.lock().unwrap().push(("stop", run));
             *self.confirmed_stop.lock().unwrap() = Some(terminal.terminal_id);
             true
         })
@@ -328,6 +439,11 @@ impl SpawnIo for PausedPreparation {
         cwd: &'a str,
     ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
         Box::pin(async move {
+            *self.effects.prepared_hub_prompt.lock().unwrap() = Some(PreparedHubPrompt {
+                transport: payload.prompt_transport,
+                empty: payload.prompt.is_empty(),
+                resume_session_id: payload.resume_session_id.clone(),
+            });
             self.pause.entered.notify_one();
             self.pause.release.notified().await;
             self.pause.returned.notify_one();
@@ -373,6 +489,14 @@ impl SpawnIo for PausedPreparation {
 
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
         self.effects.sandbox_settings()
+    }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        self.effects.local_endpoint(provider, model)
     }
 }
 
@@ -534,6 +658,131 @@ fn native_spawn_marks_an_interactive_suffix_without_a_raw_prompt() -> Result<()>
         );
         Ok(())
     })
+}
+
+#[test]
+fn native_spawn_marks_an_empty_fresh_prompt() -> Result<()> {
+    assert_eq!(
+        native_local_empty_prompt_transport(false)?,
+        Some(PromptTransport::PrivateV1),
+        "native fresh launch must mark an empty final prompt"
+    );
+    Ok(())
+}
+
+#[test]
+fn native_spawn_marks_an_empty_resume_prompt() -> Result<()> {
+    assert_eq!(
+        native_local_empty_prompt_transport(true)?,
+        Some(PromptTransport::PrivateV1),
+        "native resume must mark an empty final prompt"
+    );
+    Ok(())
+}
+
+fn native_local_empty_prompt_transport(resume: bool) -> Result<Option<PromptTransport>> {
+    fixture_with_binding(
+        FakeIo::default(),
+        async move |pool, registry, _, binding, _| {
+            let io = Arc::new(FakeIo::default());
+            let preparation = Arc::new(Pause::default());
+            preparation.release.notify_one();
+            let host = SpawnHost::new(
+                Arc::clone(pool),
+                MACHINE.parse()?,
+                Arc::new(PausedPreparation {
+                    effects: Arc::clone(&io),
+                    pause: Arc::clone(&preparation),
+                    succeeds: true,
+                }),
+                Duration::from_millis(10),
+            )?;
+            binding.send_replace(Some(Arc::new(host)));
+            let mut args = spawn_arguments();
+            args["provider"] = json!("claude");
+            args["execution_mode"] = json!("one_shot");
+            args["prompt"] = json!("");
+            if resume {
+                let client = pool.get().await?;
+                client
+                    .execute(
+                        "UPDATE sessions SET status = 'paused', source = 'claude',
+                             external_id = 'fixture-claude-thread'
+                         WHERE id = $1::text::uuid",
+                        &[&CALLER],
+                    )
+                    .await?;
+                client
+                    .execute(
+                        "UPDATE agent_runs SET status = 'completed', provider = 'claude'
+                         WHERE child_session_id = $1::text::uuid",
+                        &[&CALLER],
+                    )
+                    .await?;
+                args["resume_session_id"] = json!(CALLER);
+            }
+
+            let answer = call(registry, PARENT, args).await?;
+
+            assert_eq!(
+                answer["success"], true,
+                "the fixture must reach local launch"
+            );
+            tokio::time::timeout(Duration::from_secs(5), preparation.returned.notified()).await?;
+            let prepared = io.prepared_hub_prompt.lock().unwrap();
+            let prepared = prepared.as_ref().expect("local preparation was observed");
+            assert!(prepared.empty, "the final prompt must be empty");
+            assert_eq!(
+                prepared.resume_session_id.as_deref(),
+                resume.then_some("fixture-claude-thread")
+            );
+            Ok(prepared.transport)
+        },
+    )
+}
+
+#[test]
+fn native_spawn_refuses_an_empty_autonomous_prompt_to_an_unproved_node() -> Result<()> {
+    fixture(
+        FakeIo {
+            node_prompt_contract_missing: true,
+            ..FakeIo::default()
+        },
+        async |pool, registry, io| {
+            let before = launch_rows(pool).await?;
+            let answer = call(registry, PARENT, empty_autonomous_node_arguments()).await?;
+            assert_eq!(answer["error_code"], "remote_prompt_transport_unavailable");
+            assert_eq!(answer["success"], false);
+            assert_eq!(launch_rows(pool).await?, before);
+            assert_eq!(io.node.load(Ordering::SeqCst), 0);
+            assert_eq!(io.hub.load(Ordering::SeqCst), 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn native_spawn_marks_an_empty_autonomous_prompt_to_a_proved_node() -> Result<()> {
+    fixture(FakeIo::default(), async |_, registry, io| {
+        let answer = call(registry, PARENT, empty_autonomous_node_arguments()).await?;
+        assert_eq!(answer["success"], true);
+        assert_eq!(io.node.load(Ordering::SeqCst), 1);
+        assert!(!io.received_nonempty_prompt.load(Ordering::SeqCst));
+        assert_eq!(
+            *io.received_prompt_transport.lock().unwrap(),
+            Some(json!("private_v1")),
+            "a proved node receives the native marker even without a prompt"
+        );
+        Ok(())
+    })
+}
+
+fn empty_autonomous_node_arguments() -> Value {
+    let mut args = spawn_arguments();
+    args["machine"] = json!(NODE);
+    args["execution_mode"] = json!("one_shot");
+    args["prompt"] = json!("");
+    args
 }
 
 #[test]

@@ -41,6 +41,38 @@ async fn seed_record(world: &World, id: Uuid, url: &str) -> Result<()> {
 }
 
 #[tokio::test]
+async fn operator_refuses_legacy_websocket_before_oauth_or_connect() -> Result<()> {
+    let world = World::new().await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let stale_url = format!("https://{}/oauth-fixture", listener.local_addr()?);
+    let id = world.server(SERVER, "websocket", Some(&stale_url)).await?;
+    world
+        .db
+        .get()
+        .await?
+        .execute(
+            "UPDATE mcp_servers SET requires_oauth = true WHERE id = $1",
+            &[&id],
+        )
+        .await?;
+
+    let entry = world.entry(true);
+    let answer = operator_call(&entry).await;
+    let attempted_connection = tokio::time::timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_ok();
+    world.backend.shutdown().await;
+
+    // With no stored record, reaching the bearer lookup yields AUTHORIZATION_REQUIRED.
+    assert_eq!(answer.result["error_code"], "SERVER_UNAVAILABLE");
+    assert!(
+        !attempted_connection,
+        "unsupported transport reached the connector"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn oauth_uses_stored_consent_only_for_an_operator_and_the_bound_origin() -> Result<()> {
     let (captured, _logs) = capture_daemon_log();
     let world = World::new().await?;

@@ -265,6 +265,11 @@ async fn node_serve_derives_no_backend_ports() {
 
     let home = tempfile::tempdir().expect("standalone home");
     std::fs::write(
+        home.path().join("machine_id"),
+        "21000000-0000-4000-8000-000000000002",
+    )
+    .expect("standalone machine ID");
+    std::fs::write(
         home.path().join("bootstrap.yaml"),
         "datastore_mode: local\nbind_host: 127.0.0.1\ndaemon_port: 65500\n",
     )

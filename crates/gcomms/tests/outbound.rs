@@ -6,6 +6,8 @@
 mod captures;
 #[path = "common/hub.rs"]
 mod hub;
+#[path = "outbound/transcript.rs"]
+mod transcript;
 
 use std::sync::Arc;
 

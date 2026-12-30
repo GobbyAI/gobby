@@ -3,11 +3,13 @@
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsHandlerError, WsSender};
 
 use crate::ws_config::{ChatMode, ConfigTarget};
 use crate::ws_heartbeat::{ChatRuntime, caller_permits};
+use crate::ws_retirement::INTAKE_CLOSED;
 use crate::ws_turn::{
     PROVIDERS, TurnDelivery, TurnEnd, TurnHost, TurnIdentity, TurnRequest, error,
 };
@@ -32,6 +34,13 @@ pub enum CallerTurnEnd {
     Interrupted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallerReset {
+    NoLiveChat,
+    Reset,
+    ResetWithUnsavedPlan,
+}
+
 impl ChatRuntime {
     /// Runs one turn and waits for it; the sink receives the web chat frames.
     /// The turn is stopped and superseded like a web turn. Dropping the
@@ -47,6 +56,9 @@ impl ChatRuntime {
                 .await
                 .map(|()| CallerTurnEnd::Finished)
         };
+        if self.intake_is_closed() {
+            return refuse(INTAKE_CLOSED).await;
+        }
         let Some(host) = self.turn_host.clone() else {
             return refuse(UNAVAILABLE).await;
         };
@@ -119,18 +131,34 @@ impl ChatRuntime {
         caller: &Caller,
         conversation_id: &str,
     ) -> Result<bool, String> {
+        self.reset_caller_conversation_with_outcome(caller, conversation_id)
+            .await
+            .map(|outcome| outcome != CallerReset::NoLiveChat)
+    }
+
+    /// Returns whether reset left an unsaved Plan restriction for the caller's successor.
+    pub async fn reset_caller_conversation_with_outcome(
+        &self,
+        caller: &Caller,
+        conversation_id: &str,
+    ) -> Result<CallerReset, String> {
         let host = self.turn_host.clone().ok_or(UNAVAILABLE)?;
         let lock = self.configuration_lock(&ConfigTarget::Conversation(conversation_id.into()));
         let _guard = lock.lock().await;
         let Some(target) = self.live_target(conversation_id) else {
-            return Ok(false);
+            return Ok(CallerReset::NoLiveChat);
         };
         if !caller_permits(caller, Some(&target.project_id), Some(&target.session_id)) {
             return Err(UNAVAILABLE.into());
         }
-        self.end_live_session(host.as_ref(), conversation_id, &target)
+        let unsaved_plan = self
+            .end_live_session(host.as_ref(), conversation_id, &target)
             .await?;
-        Ok(true)
+        Ok(if unsaved_plan {
+            CallerReset::ResetWithUnsavedPlan
+        } else {
+            CallerReset::Reset
+        })
     }
 
     /// Applies mode, agent and project before the conversation's next turn. A
@@ -195,6 +223,7 @@ impl ChatRuntime {
         pending.reset_plan_target = None;
         pending.agent_name = Some(agent_name.into());
         pending.project_id = Some(project_id.into());
+        pending.updated_at = Some(Utc::now());
         Ok(())
     }
 
@@ -245,31 +274,49 @@ impl ChatRuntime {
         )
     }
 
-    async fn end_live_session(
+    pub(crate) async fn end_live_session(
         &self,
         host: &dyn TurnHost,
         conversation_id: &str,
         target: &TurnIdentity,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         // A caller reset stops the runtime without SessionEnd, as Python's
         // reset_chat_session does (_streaming.py:442-448); SessionEnd belongs to clear, delete
         // and idle cleanup (session_lifecycle.py:134, :180, :241).
         self.interrupt(target).await?;
-        host.end(target, TurnEnd::Reset).await?;
+        self.finish_live_session(host, conversation_id, target, None)
+            .await
+    }
+
+    pub(crate) async fn finish_live_session(
+        &self,
+        host: &dyn TurnHost,
+        conversation_id: &str,
+        target: &TurnIdentity,
+        serving_deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool, String> {
+        if let Some(deadline) = serving_deadline {
+            host.end_serving(target, deadline).await?;
+        } else {
+            host.end(target, TurnEnd::Reset).await?;
+        }
         let mut state = self.state();
         state.conversations.remove(conversation_id);
-        if state.unsettled_modes.remove(conversation_id) {
+        state.retirement_events.remove(conversation_id);
+        let unsaved_plan = state.unsettled_modes.remove(conversation_id);
+        if unsaved_plan {
             let pending = state
                 .pending_configuration
                 .entry(conversation_id.to_owned())
                 .or_default();
             pending.mode = Some(ChatMode::Plan.as_str().into());
             pending.reset_plan_target = Some(target.clone());
+            pending.updated_at = Some(Utc::now());
         }
         state.provider_modes.remove(conversation_id);
         state.tool_contexts.remove(conversation_id);
         state.revoke_turn_delivery(conversation_id);
-        Ok(())
+        Ok(unsaved_plan)
     }
 }
 

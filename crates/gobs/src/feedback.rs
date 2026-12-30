@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use gobby_core::postgres_pool::{FenceCapture, Pool, PoolError, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolError, Transaction, TransactionError};
 use gobby_templates::prompt_loader::load_prompt;
 use gobby_workflows::templates::{TemplateMode, Templates};
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use self::findings::Findings;
@@ -56,7 +57,7 @@ pub struct ReviewerIdentity {
 
 const LIVE_REVIEWER: &str = "SELECT a.id FROM agent_runs a
     JOIN sessions s ON s.id = a.child_session_id AND s.machine_id = a.machine_id
-    WHERE a.id = $1 AND s.id = $2 AND s.project_id = $3 AND a.machine_id = $4
+    WHERE a.id = $1 AND s.id = $2 AND s.project_id = $3
       AND a.status IN ('pending', 'running') AND a.completed_at IS NULL
       AND s.status IN ('active', 'paused', 'waiting', 'idle')";
 
@@ -104,6 +105,11 @@ impl ReviewerError {
 
 /// Port used by the dormant service. Launch and transport belong to the caller.
 pub trait Reviewer {
+    /// Reviewers with separate launch, completion, and readback deadlines own their timeout.
+    fn manages_deadlines(&self) -> bool {
+        false
+    }
+
     fn review(
         &self,
         prompt: &str,
@@ -207,17 +213,113 @@ impl FeedbackReviewService {
     /// Bind the reviewer run to a frozen batch with a daemon-derived report destination.
     pub async fn assign_reviewer(&self, id: Uuid, agent_run_id: Uuid) -> Result<(), FeedbackError> {
         let capture = crate::authority::admit(&self.pool)?;
-        capture.scope(self.pool.fenced_transaction(None, async |tx| {
-            let run = store::locked_run(tx, id).await?;
-            run.require_running()?;
-            let path = report::destination(&self.config.project_root, &run);
-            let assignment = json!({"reviewer_agent_run_id": agent_run_id, "report_path": report_path(&path)?});
-            tx.execute(
-                "UPDATE feedback_review_runs SET actions = COALESCE(actions, '{}'::jsonb) || $2 WHERE id = $1",
-                &[&id, &assignment],
-            ).await?;
-            Ok(())
-        })).await
+        capture
+            .scope(self.pool.fenced_transaction(None, async |tx| {
+                let run = store::locked_run(tx, id).await?;
+                run.require_running()?;
+                self.write_assignment(tx, &run, agent_run_id).await
+            }))
+            .await
+    }
+
+    /// Record the committed reservation under the caller's captured lease before dispatch.
+    pub async fn assign_reserved_reviewer(
+        &self,
+        id: Uuid,
+        agent_run_id: Uuid,
+        child_session_id: Uuid,
+        project_id: Uuid,
+        capture: &FenceCapture,
+        deadline: Instant,
+    ) -> Result<(), FeedbackError> {
+        capture.with_current_binding(&self.pool, || ())?;
+        capture
+            .clone()
+            .scope(
+                self.pool
+                    .fenced_transaction_until(deadline, None, async |tx| {
+                        let run = store::locked_run(tx, id).await?;
+                        run.require_running()?;
+                        if assigned_reviewer(&run)?.is_some() {
+                            return Err(FeedbackError::Invalid(
+                                "Feedback review already has a reviewer".into(),
+                            ));
+                        }
+                        let reserved = tx
+                            .query_opt(
+                                &format!("{LIVE_REVIEWER} FOR SHARE OF a, s NOWAIT"),
+                                &[&agent_run_id, &child_session_id, &project_id],
+                            )
+                            .await?;
+                        if reserved.is_none() {
+                            return Err(FeedbackError::Invalid(
+                                "Feedback reviewer reservation does not match its child session"
+                                    .into(),
+                            ));
+                        }
+                        self.write_assignment(tx, &run, agent_run_id).await
+                    }),
+            )
+            .await?;
+        capture.with_current_binding(&self.pool, || ())?;
+        Ok(())
+    }
+
+    async fn write_assignment(
+        &self,
+        tx: &Transaction<'_>,
+        run: &Run,
+        agent_run_id: Uuid,
+    ) -> Result<(), FeedbackError> {
+        let path = report::destination(&self.config.project_root, run);
+        let assignment =
+            json!({"reviewer_agent_run_id": agent_run_id, "report_path": report_path(&path)?});
+        tx.execute(
+            "UPDATE feedback_review_runs SET actions = COALESCE(actions, '{}'::jsonb) || $2 WHERE id = $1",
+            &[&run.id, &assignment],
+        ).await?;
+        Ok(())
+    }
+
+    /// Resolve the destination fixed by the review's frozen date and input mode.
+    pub async fn frozen_report_destination(&self, id: Uuid) -> Result<String, FeedbackError> {
+        let run = store::current_run(&self.pool, id).await?;
+        run.require_running()?;
+        if !self.config.project_root.is_absolute() {
+            return Err(FeedbackError::Invalid(
+                "Feedback project checkout is unavailable".into(),
+            ));
+        }
+        let path = report::destination(&self.config.project_root, &run);
+        Ok(report_path(&path)?.to_owned())
+    }
+
+    /// Read the validated, independently submitted report for the assigned run.
+    pub async fn submitted_review(
+        &self,
+        id: Uuid,
+        agent_run_id: Uuid,
+    ) -> Result<Option<ReviewerResult>, FeedbackError> {
+        let run = store::current_run(&self.pool, id).await?;
+        if assigned_reviewer(&run)? != Some(agent_run_id) {
+            return Err(FeedbackError::Invalid(
+                "Feedback reviewer assignment does not match the completed run".into(),
+            ));
+        }
+        let (Some(findings), Some(summary)) = (run.findings, run.digest) else {
+            return Ok(None);
+        };
+        if summary.trim().is_empty() {
+            return Err(FeedbackError::Invalid(
+                "Feedback review summary is blank".into(),
+            ));
+        }
+        Findings::validate(&findings, &run.observations)?;
+        Ok(Some(ReviewerResult {
+            agent_run_id: Some(agent_run_id),
+            findings,
+            summary_md: Some(summary),
+        }))
     }
 
     /// The caller identity is supplied by request admission. It is absent from reviewer data.
@@ -275,7 +377,9 @@ impl FeedbackReviewService {
                     owner == Some(reviewer.agent_run_id)
                         && tx
                             .query_opt(
-                                &format!("{LIVE_REVIEWER} FOR SHARE OF a, s NOWAIT"),
+                                &format!(
+                                    "{LIVE_REVIEWER} AND a.machine_id = $4 FOR SHARE OF a, s NOWAIT"
+                                ),
                                 &[
                                     &reviewer.agent_run_id,
                                     &reviewer.session_id,
@@ -481,13 +585,16 @@ impl FeedbackReviewService {
             );
             store::attempts(&self.pool, run.id, attempts).await?;
             let timeout = self.config.reviewer_timeout;
-            let result =
-                tokio::time::timeout(timeout, reviewer.review(&prompt, run.id, timeout)).await;
-            capture.with_current_binding(&self.pool, || ())?;
-            let result = match result {
-                Ok(result) => result.map_err(FeedbackError::from),
-                Err(_) => Err(FeedbackError::Timeout),
+            let review = reviewer.review(&prompt, run.id, timeout);
+            let result = if reviewer.manages_deadlines() {
+                review.await.map_err(FeedbackError::from)
+            } else {
+                match tokio::time::timeout(timeout, review).await {
+                    Ok(result) => result.map_err(FeedbackError::from),
+                    Err(_) => Err(FeedbackError::Timeout),
+                }
             };
+            capture.with_current_binding(&self.pool, || ())?;
             let current = store::current_run(&self.pool, run.id).await?;
             let outcome =
                 if let (Some(findings), Some(summary)) = (&current.findings, &current.digest) {

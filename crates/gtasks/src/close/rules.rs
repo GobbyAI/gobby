@@ -196,6 +196,18 @@ pub(super) fn installed_project_policy(
     }
 }
 
+/// Read the installed project policy with the same provenance and precedence as close evidence.
+pub async fn read_installed_project_policy(
+    tx: &Transaction<'_>,
+    project: Uuid,
+) -> Result<Option<Map<String, Value>>, CloseRefusal> {
+    let rows = all(tx, project).await?;
+    Ok(installed_project_policy(
+        &effective(&rows, &project.to_string()),
+        &rows,
+    ))
+}
+
 /// `_admitted_landing_receipts`. A receipt carrying `version_bump_commit` is admitted only
 /// after its Git trees reproduce; that verification is a Git surface not ported here, so such
 /// a receipt is withheld (fail closed).

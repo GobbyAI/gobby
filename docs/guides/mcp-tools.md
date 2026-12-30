@@ -95,7 +95,7 @@ fields directly on an instance.
 
 Use native `add_mcp_server` with `name`, `template`, `values`, and explicit
 `scope="project"` or `"global"`. For manual servers, provide transport plus a
-URL for HTTP/SSE/WebSocket or a command for stdio. Native signatures do not
+URL for HTTP or SSE, or a command for stdio. Native signatures do not
 expose all HTTP configuration fields; OAuth setup is described below.
 
 Operator examples:

@@ -2,9 +2,10 @@
 //! (`docs/guides/configuration.md`, "First activation: the runtime family").
 //!
 //! The profile is data the cut reads: the `tasks` family, its backend, and the owned HTTP and
-//! MCP read keys. No production code reads it, so a daemon with no test selection keeps every
-//! owned read on Proxy. These tests select backends in the parent module's isolated harness
-//! only: a seeded run database, a fake Python and in-process front doors.
+//! MCP read keys. No production code reads it: the compiled `tasks` family serves its HTTP reads
+//! on Native, and the MCP reads compose on Proxy. These tests select backends in the parent
+//! module's isolated harness only: a seeded run database, a fake Python and in-process front
+//! doors.
 
 use std::collections::BTreeSet;
 
@@ -160,12 +161,11 @@ fn production_registry_over(pool: &Arc<Pool>) -> ToolRegistry {
     .expect("the production registry composes")
 }
 
-/// With no selection, every owned read stays with Python: no compiled `tasks` family defaults
-/// to anything but Proxy, an unselected door relays each owned GET with no native read, and the
-/// production registry composes each owned MCP read on Proxy. The profile names exactly the
-/// owned rows and stays on `proxy`.
+/// The compiled `tasks` family defaults to Native. A door with `tasks` explicitly Proxy relays
+/// each owned GET with no native read, and the production registry composes each owned MCP read
+/// on Proxy. The profile names exactly the owned rows and stays on `proxy`.
 #[test]
-fn task_read_flip_is_dormant_until_selected() {
+fn task_reads_default_to_native_and_an_explicit_proxy_route_relays() {
     let mut failures = Vec::new();
     check(
         &mut failures,
@@ -173,10 +173,15 @@ fn task_read_flip_is_dormant_until_selected() {
         profile_names_the_owned_reads().map(drop),
     );
 
-    for family in FAMILIES {
-        if family.name() == PROFILE_FAMILY && family.default_backend() != RouteBackend::Proxy {
-            failures.push("the compiled tasks family is not Proxy by default".to_owned());
-        }
+    let defaults: Vec<RouteBackend> = FAMILIES
+        .iter()
+        .filter(|family| family.name() == PROFILE_FAMILY)
+        .map(|family| family.default_backend())
+        .collect();
+    if defaults != [RouteBackend::Native] {
+        failures.push(format!(
+            "the compiled tasks family defaults to {defaults:?} where it is Native once"
+        ));
     }
 
     for (key, case) in http_cases() {
@@ -185,10 +190,12 @@ fn task_read_flip_is_dormant_until_selected() {
             let harness = Harness::new(&run).await;
             let exchange = Exchange::recorded(&case);
             harness.python.answer_exchange(&exchange);
-            let door = harness.door(None, GatewayMount::Proxy).await;
+            let door = harness
+                .door(Some(RouteBackend::Proxy), GatewayMount::Proxy)
+                .await;
             proxy_leg(&harness, &door, &exchange, &harness.operator()).await;
             if door.native_reads() != 0 || !door.records().is_empty() {
-                failures.push(format!("{key}: an unselected door ran a native read"));
+                failures.push(format!("{key}: a Proxy door ran a native read"));
             }
         });
         run.teardown().expect("drop the run database");
@@ -213,7 +220,10 @@ fn task_read_flip_is_dormant_until_selected() {
     });
     run.teardown().expect("drop the run database");
 
-    report(&failures, "the task read flip is dormant until selected");
+    report(
+        &failures,
+        "task reads default to Native and an explicit Proxy route relays",
+    );
 }
 
 /// Stops the fake Python and waits until its listener is gone, so a fresh door's connect fails.

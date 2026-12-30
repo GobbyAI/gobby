@@ -131,7 +131,7 @@ impl MarkDue {
             let handle = &guard.0;
             let _permit = handle.permits.acquire().await;
             if let Err(failure) = handle.wake(&wake).await {
-                log::warn!("{}", failure_line(wake.id, &failure));
+                tracing::warn!("{}", failure_line(wake.id, &failure));
             }
         })))
     }
@@ -198,12 +198,10 @@ enum Failure {
 fn failure_line(id: Uuid, failure: &Failure) -> String {
     match failure {
         Failure::Related(RelatedFailure::Channel {
-            channel,
-            attempts,
-            detail,
+            channel, attempts, ..
         }) => format!(
             "Background related-memory mark-due failed for {id}: channel={channel} \
-             attempts={attempts} detail={detail}"
+             attempts={attempts}"
         ),
         // One wake gathers one unit, which Python numbers 1.
         Failure::Related(RelatedFailure::PhaseTimeout { seconds }) => format!(
@@ -236,7 +234,7 @@ mod tests {
     const ID: &str = "3a4d0e00-0000-4000-8000-0000000000d1";
 
     #[test]
-    fn failure_lines_match_python() {
+    fn failure_lines_omit_channel_details() {
         let id = Uuid::parse_str(ID).expect("id");
         let line = |failure| failure_line(id, &failure);
         assert_eq!(
@@ -246,8 +244,7 @@ mod tests {
                 detail: "no vector store configured".into(),
             })),
             format!(
-                "Background related-memory mark-due failed for {ID}: channel=vector attempts=0 \
-                 detail=no vector store configured"
+                "Background related-memory mark-due failed for {ID}: channel=vector attempts=0"
             )
         );
         assert_eq!(

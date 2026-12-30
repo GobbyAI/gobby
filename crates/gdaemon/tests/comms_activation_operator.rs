@@ -3,6 +3,7 @@
 mod agent_menu;
 mod answer_mailbox;
 mod approvals;
+mod browser_events;
 mod chat_replies;
 mod chat_turn;
 mod native_actions;
@@ -41,6 +42,7 @@ use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolFamily, ToolRegistry, ToolServer};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
+use gobby_core::write_fence::WriteFence;
 use gobby_daemon::comms_activation::{
     CommsActions, CommsActivation, NativeCommsInputs, OperatorIo, OperatorIoInputs,
 };
@@ -69,6 +71,9 @@ struct Rig {
     database: RunDatabase,
 }
 
+#[path = "comms_activation_operator/transcript_delivery.rs"]
+mod transcript_delivery;
+
 impl Rig {
     async fn new(
         adapters: impl IntoIterator<Item = Arc<dyn ChannelAdapter>>,
@@ -81,6 +86,7 @@ impl Rig {
             OperatorIoInputs {
                 stt_engine: engine,
                 chat_backend: None,
+                publisher: None,
                 transcript_roots: Vec::new(),
                 telegram_adapter: None,
             },
@@ -133,7 +139,16 @@ impl Rig {
                 &[&machine, &machine.to_string(), &owner],
             )
             .await?;
+        let deployment = "native-comms-operator-fixture";
+        connection
+            .execute(
+                "INSERT INTO deployment_runtime \
+                 (deployment_token, fencing_epoch, grant_signing_secret) VALUES ($1, 1, 'synthetic')",
+                &[&deployment],
+            )
+            .await?;
         drop(connection);
+        pool.rebind_fence(WriteFence::new(deployment, 1));
         let actions = Arc::new(Actions::new(pool.clone()));
         let adapters = Arc::new(Adapters(Mutex::new(adapters.into_iter().collect())));
         let mut active_values =
@@ -1229,6 +1244,8 @@ struct TelegramRequests {
     calls: Vec<(String, Value)>,
     updates: VecDeque<Value>,
     rate_limit_next_send: bool,
+    rate_limit_after: Option<usize>,
+    lose_next_send_ack: bool,
     refuse_sends: bool,
     refuse_edits: bool,
 }
@@ -1287,20 +1304,37 @@ async fn telegram_request(
     let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     let mut requests = requests.lock().unwrap();
     requests.calls.push((name.into(), body));
-    let result = match name {
-        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
-        "getUpdates" => json!(requests.updates.drain(..).collect::<Vec<_>>()),
-        "sendMessage" if std::mem::take(&mut requests.rate_limit_next_send) => {
+    if name == "sendMessage" {
+        if std::mem::take(&mut requests.lose_next_send_ack) {
+            return axum::http::StatusCode::OK.into_response();
+        }
+        let retry_after = if std::mem::take(&mut requests.rate_limit_next_send) {
+            Some(0)
+        } else {
+            match requests.rate_limit_after.take() {
+                Some(0) => Some(30),
+                Some(remaining) => {
+                    requests.rate_limit_after = Some(remaining - 1);
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(retry_after) = retry_after {
             return (
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 axum::Json(json!({
                     "ok": false,
                     "description": TOKEN,
-                    "parameters": {"retry_after": 0},
+                    "parameters": {"retry_after": retry_after},
                 })),
             )
                 .into_response();
         }
+    }
+    let result = match name {
+        "getMe" => json!({"id": 42, "username": "fixture_bot"}),
+        "getUpdates" => json!(requests.updates.drain(..).collect::<Vec<_>>()),
         "sendMessage" | "editMessageText"
             if (name == "sendMessage" && requests.refuse_sends)
                 || (name == "editMessageText" && requests.refuse_edits) =>
@@ -1565,6 +1599,7 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -1784,6 +1819,7 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 *factory_writer.lock().unwrap() = Some(writer.clone());
@@ -2063,6 +2099,7 @@ async fn agent_menu_refuses_a_channel_replaced_after_approval() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2774,6 +2811,7 @@ async fn reconnect_after_approval_refuses_the_old_press() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2905,6 +2943,7 @@ async fn reconnect_during_the_insert_refuses_the_settled_press() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -3018,6 +3057,7 @@ async fn one_batch_of_forty_presses_commits_every_switch() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)

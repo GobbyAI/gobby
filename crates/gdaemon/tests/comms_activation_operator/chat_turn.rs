@@ -2,6 +2,9 @@
 //! run through the chat runtime. Python: `ChatSessionCommsBackend` in
 //! `src/gobby/communications/chat_backend.py`.
 
+#[path = "chat_turn/native_channels.rs"]
+mod native_channels;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -19,6 +22,9 @@ use gobby_chat::ws_turn::{
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::responder::{CommunicationsResponder, ResponderBackend, ResponderContext};
 use gobby_core::admission::Caller;
+use gobby_core::family::websocket::{
+    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
@@ -61,6 +67,7 @@ struct Ran {
 /// whose content holds "wait" lasts until `finish`, and one with "fail" fails.
 #[derive(Default)]
 struct Host {
+    refuses_mode_save: AtomicBool,
     pool: OnceLock<Arc<Pool>>,
     ran: Mutex<Vec<Ran>>,
     /// The session and mode of every stored mode.
@@ -284,9 +291,15 @@ impl ConfigHost for Host {
         effect: ConfigEffect<'a>,
     ) -> BoxFut<'a, Result<(), ConfigError>> {
         Box::pin(async move {
+            if matches!(effect, ConfigEffect::SyncLiveMode { .. }) {
+                return Ok(());
+            }
             let ConfigEffect::PersistModeVariables { session_id, mode } = effect else {
                 return Err(not_in_fixture());
             };
+            if self.refuses_mode_save.load(Ordering::SeqCst) {
+                return Err(not_in_fixture());
+            }
             let stored = (session_id.to_owned(), mode.as_str());
             self.modes.lock().unwrap().push(stored);
             Ok(())
@@ -762,11 +775,20 @@ async fn a_lost_lease_stores_no_chat_and_sends_no_reply() -> Result<()> {
 /// The daemon's composition with a chat host, and a channel whose private chats and group
 /// admit the member.
 async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
+    let (native, host, channel, _) = composed_with_runtime(name).await?;
+    Ok((native, host, channel))
+}
+
+async fn composed_with_runtime(
+    name: &str,
+) -> Result<(Native, Arc<Host>, ChannelConfig, Arc<ChatRuntime>)> {
     let host = Arc::new(Host::default());
-    let runtime = ChatRuntime::with_config_host(host.clone())
-        .with_turn_host(host.clone())
-        .with_decision_host(host.clone());
-    let native = chatting_with(Arc::new(runtime)).await?;
+    let runtime = Arc::new(
+        ChatRuntime::with_config_host(host.clone())
+            .with_turn_host(host.clone())
+            .with_decision_host(host.clone()),
+    );
+    let native = chatting_with(runtime.clone()).await?;
     let _ = host.pool.set(native.rig.pool.clone());
     let mut channel = telegram_channel(name, native.project);
     let group = json!({"allow_from": ["4200", "4999"], "require_mention": true});
@@ -781,7 +803,93 @@ async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
     native.rig.seed_channel(&channel).await?;
     native.start(&channel).await?;
     native.lease(1).await?;
-    Ok((native, host, channel))
+    Ok((native, host, channel, runtime))
+}
+
+#[derive(Default)]
+struct ConfigFrames(Mutex<Vec<Value>>);
+
+impl WsSender for ConfigFrames {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let result = match frame {
+            WsFrame::Text(text) => serde_json::from_str(&text)
+                .map(|value| self.0.lock().unwrap().push(value))
+                .map_err(|_| WsSendRefused),
+            WsFrame::Binary(_) => Err(WsSendRefused),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn telegram_reset_after_an_unsaved_plan_never_runs_the_next_message_in_normal() -> Result<()>
+{
+    let (native, host, channel, runtime) = composed_with_runtime("chat-reset-plan").await?;
+    stored_session(&native, &channel, 901).await?;
+    drained(&native).await?;
+    let initial = host.ran();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].mode, "normal");
+    let id = &initial[0].session;
+
+    let frames = Arc::new(ConfigFrames::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(1),
+        caller: Caller::BreakGlass,
+        sender: frames.clone(),
+    };
+    host.refuses_mode_save.store(true, Ordering::SeqCst);
+    runtime
+        .handle(
+            &connection,
+            "set_mode",
+            json!({"type": "set_mode", "conversation_id": id, "mode": "plan"}),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("set_mode frame failed"))?;
+    assert_eq!(frames.0.lock().unwrap()[0]["type"], "error");
+    assert_eq!(
+        runtime.live_configuration(id).context("live mode")?.mode,
+        ChatMode::Normal
+    );
+    host.refuses_mode_save.store(false, Ordering::SeqCst);
+
+    deliver_telegram_update(&native.rig, &channel, &message_of(MEMBER, 902, "/reset")).await?;
+    drained(&native).await?;
+    assert_eq!(native.sent("Conversation reset."), 1);
+    assert_eq!(host.ended().as_slice(), std::slice::from_ref(id));
+    assert_eq!(
+        runtime
+            .pending_configuration(id)
+            .and_then(|pending| pending.mode)
+            .as_deref(),
+        Some("plan")
+    );
+
+    deliver_telegram_update(
+        &native.rig,
+        &channel,
+        &message_of(MEMBER, 903, "after reset"),
+    )
+    .await?;
+    drained(&native).await?;
+    native.rig.activation.runtime().stop().await;
+    let ran = host.ran();
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    let next = &ran[1];
+    assert_ne!(&next.session, id);
+    assert!(
+        next.content == "after reset" || next.content.ends_with("\n\nafter reset"),
+        "{:?}",
+        next.content
+    );
+    assert_eq!(next.mode, "plan");
+    assert_eq!(native.sent("after reset"), 1);
+    Ok(())
 }
 
 fn responder(native: &Native) -> Result<&CommunicationsResponder> {

@@ -187,6 +187,9 @@ pub async fn while_typing<T>(
     context: &ResponderContext,
     turn: impl Future<Output = T>,
 ) -> T {
+    if context.channel.channel_type != "telegram" {
+        return turn.await;
+    }
     let typing = async {
         while comms.send_typing(context).await.is_ok() {
             tokio::time::sleep(TYPING_REFRESH).await;

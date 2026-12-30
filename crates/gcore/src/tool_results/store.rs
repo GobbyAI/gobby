@@ -1,14 +1,13 @@
-//! Persistence and intent search for offloaded tool results: Python's
+//! Persistence, scoped retrieval and intent search for offloaded tool results: Python's
 //! `gobby.storage.tool_results.ToolResultStore.save`, `_chunk_content`, the offloader's
 //! `_bounded_intent`, and the `tool_result_chunks` BM25 query of `gobby.search.keyword`.
 //!
-//! Every statement binds its inputs as `$n` parameters. The rows stay shared with Python:
-//! Python's reader pages and Python's cleaner removes the rows written here.
+//! Every statement binds its inputs as `$n` parameters. The rows stay shared with Python.
 
 use std::collections::BTreeMap;
 
 use thiserror::Error;
-use tokio_postgres::GenericClient;
+use tokio_postgres::{Client, GenericClient, IsolationLevel};
 use uuid::Uuid;
 
 use crate::postgres_pool::{Pool, TransactionError};
@@ -56,6 +55,13 @@ pub struct StoredResult {
     pub result_id: String,
     /// The stored content's length in characters.
     pub stored_chars: usize,
+}
+
+/// A bounded page and the original and retained lengths, all in characters.
+pub struct ResultPage {
+    pub content: String,
+    pub total_chars: i64,
+    pub stored_chars: i32,
 }
 
 /// Why a store operation failed; the caller then answers the store-failure envelope.
@@ -289,6 +295,81 @@ fn normalize_positive_scores(raw: &[f64]) -> Vec<f64> {
 fn offset(value: i32, column: &str) -> Result<usize, StoreError> {
     usize::try_from(value)
         .map_err(|_| StoreError::Database(format!("{column} {value} is negative")))
+}
+
+/// Read a page only while the result belongs to the caller's project and is retained.
+pub async fn result_page(
+    client: &impl GenericClient,
+    id: Uuid,
+    project: Uuid,
+    retention_days: i32,
+    offset: u64,
+    limit: i32,
+) -> Result<Option<ResultPage>, StoreError> {
+    // A very large offset is already past the largest possible `stored_chars`.
+    let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+    let row = client
+        .query_opt(
+            "SELECT CASE WHEN $3 >= stored_chars::bigint THEN '' \
+                 ELSE SUBSTRING(content FROM ($3 + 1)::integer FOR $4) END, \
+                 total_chars, stored_chars FROM tool_results \
+             WHERE id = $1 AND project_id = $2 \
+               AND created_at >= NOW() - make_interval(days => $5)",
+            &[&id, &project, &offset, &limit, &retention_days],
+        )
+        .await?;
+    Ok(row.map(|row| ResultPage {
+        content: row.get(0),
+        total_chars: row.get(1),
+        stored_chars: row.get(2),
+    }))
+}
+
+/// Search a retained result and its chunks in one project-scoped read view.
+pub async fn result_search(
+    client: &mut Client,
+    id: Uuid,
+    project: Uuid,
+    retention_days: i32,
+    query: &str,
+    limit: usize,
+) -> Result<Option<(i64, Vec<IntentMatch>)>, StoreError> {
+    let txn = client
+        .build_transaction()
+        .read_only(true)
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .start()
+        .await?;
+    let row = txn
+        .query_opt(
+            "SELECT total_chars FROM tool_results WHERE id = $1 AND project_id = $2 \
+             AND created_at >= NOW() - make_interval(days => $3)",
+            &[&id, &project, &retention_days],
+        )
+        .await?;
+    let Some(row) = row else {
+        txn.commit().await?;
+        return Ok(None);
+    };
+    // Keep pg_search execution in this transaction's leader, as in Python's keyword backend.
+    txn.batch_execute("SET LOCAL max_parallel_workers_per_gather = 0")
+        .await?;
+    let matches = intent_matches(&txn, &id.to_string(), query, limit).await?;
+    txn.commit().await?;
+    Ok(Some((row.get(0), matches)))
+}
+
+/// Delete expired results under the active write fence. The foreign key removes their chunks.
+pub async fn cleanup_expired(pool: &Pool, retention_days: i32) -> Result<u64, StoreError> {
+    pool.fenced_transaction(None, async |txn| {
+        Ok(txn
+            .execute(
+                "DELETE FROM tool_results WHERE created_at < NOW() - make_interval(days => $1)",
+                &[&retention_days],
+            )
+            .await?)
+    })
+    .await
 }
 
 /// The BM25 matches of `intent` among the chunks of `result_id`, best first, with scores

@@ -16,6 +16,18 @@ fn stat(pid: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// The second number of the `Uid:` line of `status` is the effective user id.
+pub(super) fn effective_uid(pid: u32) -> Option<u32> {
+    let bytes = fs::read(format!("/proc/{pid}/status")).ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
 /// The boot time as this process first read it, in seconds since the Unix epoch.
 ///
 /// The kernel derives it from the wall clock, so after a clock step it reads differently.

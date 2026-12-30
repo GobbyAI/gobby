@@ -87,8 +87,8 @@ impl AiContext {
         #[cfg(feature = "ai")]
         let tool_loop_limits = match ToolLoopLimits::resolve(source) {
             Ok(limits) => limits,
-            Err(error) if !strict_tool_loop_limits => {
-                log::warn!("failed to resolve tool-loop limits; using defaults: {error}");
+            Err(_) if !strict_tool_loop_limits => {
+                tracing::warn!("failed to resolve tool-loop limits; using defaults");
                 ToolLoopLimits::default()
             }
             Err(error) => return Err(error.into()),
@@ -392,8 +392,8 @@ where
         if self.config_store_available.is_none() {
             match crate::postgres::can_read_config_value(self.conn) {
                 Ok(readable) => self.config_store_available = Some(readable),
-                Err(error) => {
-                    log::warn!("failed to check AI config read privileges: {error}");
+                Err(_) => {
+                    tracing::warn!("failed to check AI config read privileges");
                     return None;
                 }
             }
@@ -407,8 +407,8 @@ where
                 self.config_store_available = Some(false);
                 None
             }
-            Err(error) => {
-                log::warn!("failed to read AI config key {key:?}: {error}");
+            Err(_) => {
+                tracing::warn!("failed to read AI config key {key:?}");
                 None
             }
         }

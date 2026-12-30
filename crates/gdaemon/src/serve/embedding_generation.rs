@@ -1,7 +1,10 @@
 //! R4-owned embedding serving lease for a native consumer.
 
 pub(super) mod production;
+pub(super) mod switch;
+pub(super) mod tool_fill;
 mod tool_rebuild;
+pub(super) mod tool_writer;
 
 use std::{
     sync::{Arc, Mutex, OnceLock, Weak},

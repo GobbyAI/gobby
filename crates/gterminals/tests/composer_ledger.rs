@@ -11,6 +11,75 @@ const TERMINAL: &str = "terminal-a";
 const EPOCH: &str = "epoch-a";
 const WRITER: &str = "writer-a";
 
+#[test]
+fn daemon_submit_receipt_time_survives_snapshot_roundtrip() -> anyhow::Result<()> {
+    let mut ledger = ledger();
+    let received_at = 12.5;
+    ledger.observe_write(
+        TERMINAL,
+        Origin::Daemon,
+        &step(Kind::Key, "enter"),
+        true,
+        received_at,
+    );
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("composer_ledger.json");
+    ledger.save(&path)?;
+    let mut restored = ComposerLedger::load(&path)?;
+    restored.save(&path)?;
+
+    let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(
+        written["terminals"][TERMINAL]["daemon_enter_at"].as_f64(),
+        Some(received_at)
+    );
+
+    let operator_at = 13.5;
+    restored.observe_write(
+        TERMINAL,
+        Origin::Operator,
+        &step(Kind::Key, "enter"),
+        true,
+        operator_at,
+    );
+    restored.save(&path)?;
+    let written: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert!(written["terminals"][TERMINAL]["daemon_enter_at"].is_null());
+    assert_eq!(
+        written["terminals"][TERMINAL]["flagged_at"].as_f64(),
+        Some(operator_at)
+    );
+    Ok(())
+}
+
+#[test]
+fn submitting_daemon_writes_keep_their_receipt_time_for_delayed_settlement() {
+    let text = Step {
+        submit: true,
+        ..step(Kind::Text, "first prompt")
+    };
+    for submit in [text, step(Kind::Input, "first prompt\r")] {
+        let mut ledger = ledger();
+        ledger.observe_write(TERMINAL, Origin::Daemon, &submit, true, 12.5);
+        ledger.record_late_submit(TERMINAL, 12.0);
+        assert_eq!(ledger.has_pending_submit(TERMINAL), Some(true));
+
+        ledger.observe_write(
+            TERMINAL,
+            Origin::Operator,
+            &step(Kind::Text, "draft"),
+            true,
+            13.0,
+        );
+        ledger.record_late_submit(TERMINAL, 12.5);
+        assert_eq!(ledger.has_pending_submit(TERMINAL), Some(false));
+        assert_eq!(
+            ledger.read(TERMINAL),
+            ComposerRead::Draft { cursor_only: false }
+        );
+    }
+}
+
 fn ledger() -> ComposerLedger {
     let mut ledger = ComposerLedger::default();
     ledger.record_spawn(TERMINAL, EPOCH);
@@ -331,6 +400,13 @@ fn current_python_state_round_trips_without_reversible_edit_history() -> anyhow:
     assert_eq!(written["host"], state["host"]);
     assert_eq!(written["terminals"][TERMINAL]["human_seq"], 3);
     assert!(written["terminals"][TERMINAL]["edit_count"].is_null());
+
+    let mut timestamped = state;
+    timestamped["terminals"][TERMINAL]["daemon_enter_at"] = json!(12.5);
+    std::fs::write(&path, serde_json::to_vec(&timestamped)?)?;
+    ComposerLedger::load(&path)?.save(&path)?;
+    let written: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(written["terminals"][TERMINAL]["daemon_enter_at"], 12.5);
 
     host_input(
         &mut ledger,

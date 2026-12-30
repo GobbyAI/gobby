@@ -142,6 +142,9 @@ pub fn check_manifest_gate(
         Ok(created) if now.signed_duration_since(created) > max_age => {
             reasons.push("manifest exceeds maximum age".into());
         }
+        Ok(created) if created.signed_duration_since(now) > TimeDelta::seconds(300) => {
+            reasons.push("manifest creation timestamp is too far in the future".into());
+        }
         Err(_) => reasons.push("manifest has an invalid creation timestamp".into()),
         Ok(_) => {}
     }

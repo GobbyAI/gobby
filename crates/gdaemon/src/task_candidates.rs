@@ -1,6 +1,5 @@
-//! The dormant native Tasks candidate assembly: the claim and create candidates over the
-//! daemon's session activity, frame publisher, checkout probe and live configuration. Nothing in
-//! serve calls it until Tasks activation.
+//! Native Tasks writes over the daemon's shared evaluator, session activity, frame publisher,
+//! checkout probe and live configuration.
 //!
 //! The registry is composed before the daemon's start context exists, so the session activity,
 //! the frame publisher and the configuration reach the candidates through seams shared in the
@@ -14,8 +13,12 @@ use gobby_core::daemon_git::DaemonGit;
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext, FramePublisher, PublishRefused};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_tasks::closure::ClosureEvaluator;
 use gobby_tasks::mcp::{
-    Fragment, Slot, claim_candidate_fragments, create_candidate_fragment, write_fragments,
+    Fragment, Slot, annotation_candidate_fragments, backup_candidate_fragment,
+    claim_candidate_fragments, create_candidate_fragment, delete_candidate_fragment,
+    observed_files_candidate_fragments, operator_fragments, reindex_candidate_fragments,
+    update_candidate_fragment, write_fragments,
 };
 use gobby_tasks::write::claim_transfer::CheckoutProbe;
 use gobby_tasks::write::claims::SessionActivity;
@@ -79,6 +82,24 @@ pub fn task_write_fragments(
     current_machine: Uuid,
     services: &mut Extensions,
 ) -> Vec<Fragment> {
+    write_candidates(pool, current_machine, services, None)
+}
+
+pub(crate) fn production_write_fragments(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    services: &mut Extensions,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Vec<Fragment> {
+    write_candidates(pool, current_machine, services, Some(evaluator))
+}
+
+fn write_candidates(
+    pool: Arc<Pool>,
+    current_machine: Uuid,
+    services: &mut Extensions,
+    evaluator: Option<Arc<dyn ClosureEvaluator>>,
+) -> Vec<Fragment> {
     let (config, receiver) = watch::channel(ConfigEpoch::unpublished());
     let seams = Arc::new(TaskCandidateSeams {
         pool: Arc::clone(&pool),
@@ -114,10 +135,37 @@ pub fn task_write_fragments(
     .into_iter();
     fragments.extend(claims.next());
     fragments.extend(
-        write_fragments(pool)
+        write_fragments(Arc::clone(&pool))
             .into_iter()
-            .filter(|fragment| fragment.slot != Slot::TasksCrud),
+            .filter(|fragment| {
+                fragment.slot != Slot::TasksCrud
+                    && (evaluator.is_none() || fragment.slot != Slot::TasksLifecycle)
+            }),
     );
+    if let Some(evaluator) = evaluator {
+        fragments.push(delete_candidate_fragment(
+            Arc::clone(&pool),
+            current_machine,
+            Arc::clone(&evaluator),
+        ));
+        fragments.push(update_candidate_fragment(
+            Arc::clone(&pool),
+            current_machine,
+            evaluator,
+        ));
+        fragments.push(backup_candidate_fragment(Arc::clone(&pool)));
+        fragments.extend(observed_files_candidate_fragments(
+            Arc::clone(&pool),
+            Arc::new(DaemonGit::new()),
+            current_machine.to_string(),
+        ));
+        fragments.extend(annotation_candidate_fragments(
+            Arc::clone(&pool),
+            current_machine,
+        ));
+        fragments.extend(reindex_candidate_fragments(Arc::clone(&pool)));
+        fragments.extend(operator_fragments(pool));
+    }
     fragments.extend(claims);
     fragments
 }

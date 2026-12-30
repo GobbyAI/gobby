@@ -18,6 +18,7 @@ use gobby_terminals::workspace_placement::PlacementTarget;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::SpawnEndpoint;
 use super::authority::{Authority, parse_uuid, resolve_authority};
 use super::checkout::{self, Checkout, CheckoutScope};
 use super::request::{SpawnArgs, refusal};
@@ -38,9 +39,19 @@ pub(super) struct Selection {
     pub network: Option<String>,
     pub placement: Option<PlacementTarget>,
     pub resume: Option<ResolvedResume>,
+    /// What `model` selects, once it is ready.
+    pub endpoint: Option<SpawnEndpoint>,
 }
 
 impl Selection {
+    /// The model the provider runs. `model` keeps the selector.
+    pub(super) fn launch_model(&self) -> Option<&str> {
+        self.endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.launch.model.as_str())
+            .or(self.model.as_deref())
+    }
+
     pub(super) fn execution_mode<'a>(&'a self, args: &'a SpawnArgs) -> &'a str {
         args.execution_mode.as_deref().unwrap_or_else(|| {
             if self.resume.is_some() {
@@ -75,7 +86,7 @@ impl Selection {
     }
 }
 
-async fn definition(
+pub(super) async fn definition(
     tx: &Transaction<'_>,
     name: &str,
     project: Option<Uuid>,
@@ -402,6 +413,7 @@ pub(super) async fn select(
         network: args.network.clone(),
         placement,
         resume,
+        endpoint: None,
     }))
 }
 

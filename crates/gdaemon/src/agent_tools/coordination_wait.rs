@@ -23,6 +23,15 @@ use uuid::Uuid;
 
 use crate::family_start::FAMILY_STOP_BUDGET;
 
+/// The one switch of the tools, the delivery worker and its ownership key.
+pub(crate) const NATIVE_CUT: bool = false;
+
+/// Absence is the worker baseline. Only a started delivery worker owns the waits.
+pub(crate) enum WaitsOwner {
+    Native,
+    Unavailable(&'static str),
+}
+
 const WAIT_DESCRIPTION: &str = concat!(
     "Register a durable wait on another owner session, then yield the turn. Provide ",
     "exactly one condition: a unique coordination_key released by that owner's durable ",

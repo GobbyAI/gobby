@@ -71,6 +71,7 @@ struct MockState {
     token: String,
     responses: VecDeque<QueuedResponse>,
     requests: Vec<RequestRecord>,
+    rejected_http_requests: usize,
     request_recorded: Arc<Notify>,
     spawn_refusal: Option<String>,
     spawn_events_before_reply: VecDeque<Vec<Value>>,
@@ -139,6 +140,7 @@ impl MockDaemon {
             token: token.to_string(),
             responses: VecDeque::new(),
             requests: Vec::new(),
+            rejected_http_requests: 0,
             request_recorded: Arc::new(Notify::new()),
             spawn_refusal: None,
             spawn_events_before_reply: VecDeque::new(),
@@ -399,6 +401,16 @@ impl MockDaemon {
 
     pub fn requests(&self) -> Vec<RequestRecord> {
         self.state.lock().expect("mock state").requests.clone()
+    }
+
+    pub fn http_request_count(&self) -> usize {
+        let state = self.state.lock().expect("mock state");
+        state.rejected_http_requests
+            + state
+                .requests
+                .iter()
+                .filter(|row| row.method != "WS")
+                .count()
     }
 
     /// Count the websocket requests of `kind` that name a terminal, in place,
@@ -809,6 +821,7 @@ async fn serve_connection(
     };
     let expected = format!("Bearer {}", state.lock().expect("mock state").token);
     if authorization.as_deref() != Some(expected.as_str()) {
+        state.lock().expect("mock state").rejected_http_requests += 1;
         write_response(&mut stream, 401, json!({"detail": "unauthorized"}), None).await?;
         return Ok(());
     }

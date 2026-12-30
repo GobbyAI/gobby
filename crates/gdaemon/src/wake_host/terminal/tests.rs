@@ -13,6 +13,10 @@ mod restart_reconciliation;
 #[path = "tests/composer_feed.rs"]
 mod composer_feed;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "tests/host_settle.rs"]
+mod host_settle;
+
 #[path = "tests/launch_prompt.rs"]
 mod launch_prompt;
 

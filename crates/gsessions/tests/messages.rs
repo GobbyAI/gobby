@@ -33,6 +33,7 @@ use gobby_sessions::owner::{
     OwnerUnavailable, owner_unavailable_message,
 };
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead};
+use gobby_sessions::register::{Registration, register_session_in};
 use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_sessions::{SESSIONS, SessionServices, SessionsHost};
 use serde_json::{Value, json};
@@ -264,6 +265,68 @@ fn message_windows_match_corpus() -> Result<()> {
         assert_eq!(actual, expected, "{name}");
     }
     Ok(())
+}
+
+#[test]
+fn flat_messages_filter_role_before_paging() -> Result<()> {
+    with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let live = home.transcript("flat.jsonl");
+        write_lines(
+            &live,
+            [
+                user_line(0, TIMESTAMP, "First question."),
+                json!({"type": "assistant", "uuid": "synthetic-2", "timestamp": TIMESTAMP,
+                       "message": {"role": "assistant", "id": "synthetic-reply",
+                                   "content": [{"type": "text", "text": "A reply."}]}}),
+                user_line(2, TIMESTAMP, "Second question."),
+            ],
+        )?;
+        let registration = Registration {
+            external_id: "synthetic-flat",
+            source: "claude",
+            machine_id: MACHINE,
+            project_id: PROJECT,
+            transcript_path: Some(live.to_str().expect("UTF-8 fixture path")),
+            git_branch: None,
+            parent_session_id: None,
+            agent_run_id: None,
+            agent_depth: 0,
+            sandbox_enabled: None,
+            sandbox_policy_hash: None,
+        };
+        let row = pool
+            .transaction(None, async |tx| -> Result<_> {
+                Ok(register_session_in(tx, &registration).await?)
+            })
+            .await?;
+        let id = row.id.to_string();
+        let router = router(services(Arc::new(pool), &home));
+        let (status, reply) =
+            rendered(&router, &id, "?flat=true&role=user&offset=1&limit=1").await?;
+        assert_eq!(status, 200);
+        assert_eq!(reply["format"], "flat");
+        assert_eq!(reply["status"], "success");
+        assert_eq!(reply["total_count"], 3);
+        let messages = reply["messages"].as_array().expect("flat message rows");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0]["session_id"], id);
+        assert_eq!(messages[0]["message_index"], 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "Second question.");
+        Ok(())
+    })
+}
+
+#[test]
+fn flat_messages_reject_an_unrecognized_role() -> Result<()> {
+    with_session("active", async |pool| {
+        let home = FixtureHome::new()?;
+        let router = router(services(Arc::new(pool), &home));
+        let (status, _) = rendered(&router, HTTP_ID, "?flat=true&role=unknown").await?;
+        assert_eq!(status, 422);
+        Ok(())
+    })
 }
 
 struct NoCheckouts;

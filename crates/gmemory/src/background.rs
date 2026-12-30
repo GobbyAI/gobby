@@ -41,7 +41,7 @@ pub async fn run_reconcile(
             .as_str()
             .is_some_and(|error| !error.is_empty()),
         Err(_) => {
-            log::warn!("Memory reconciliation pass failed");
+            tracing::warn!("Memory reconciliation pass failed");
             true
         }
     };

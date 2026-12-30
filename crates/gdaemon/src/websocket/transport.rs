@@ -359,7 +359,7 @@ impl NativeWs {
         self.inner.credential_changes.send_replace(());
     }
 
-    fn lifetime(&self, credential: Option<Credential>) -> Option<Lifetime> {
+    pub(super) fn lifetime(&self, credential: Option<Credential>) -> Option<Lifetime> {
         let changed = self.inner.credential_changes.subscribe();
         credential.map(|credential| Lifetime::new(credential, self.lifetime_timing, changed))
     }

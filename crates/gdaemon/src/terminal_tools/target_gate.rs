@@ -20,6 +20,8 @@ use crate::state::TerminalRouteSlot;
 #[cfg(unix)]
 pub(super) mod foreground;
 #[cfg(unix)]
+mod host_effects;
+#[cfg(unix)]
 pub(super) mod input;
 
 pub(crate) struct NativeTargetGate {
@@ -64,7 +66,7 @@ impl NativeTargetGate {
         ComposerReleasePort(self.clone())
     }
 
-    fn route(&self) -> Option<Arc<Route>> {
+    pub(crate) fn route(&self) -> Option<Arc<Route>> {
         self.routes.read().ok()?.clone()
     }
 
@@ -81,7 +83,7 @@ impl NativeTargetGate {
     }
 }
 
-pub(super) fn same_binding(before: &Terminal, after: &Terminal) -> bool {
+pub(crate) fn same_binding(before: &Terminal, after: &Terminal) -> bool {
     before.id == after.id
         && before.session_id == after.session_id
         && before.project_id == after.project_id
@@ -187,7 +189,10 @@ impl NativeTargetGate {
         self.pool
             .transaction(None, async |tx| {
                 if let Err(refused) =
-                    lock_binding(tx, target, caller.map(BindingCaller::from), &bound).await?
+                    lock_binding(tx, target, caller.map(BindingCaller::from), &bound, async {
+                        Ok(false)
+                    })
+                    .await?
                 {
                     return Ok::<_, repository::RepositoryError>(Err(refused));
                 }
@@ -238,14 +243,31 @@ struct LockedBinding {
     caller: Option<CallerBinding>,
 }
 
-/// Take sorted session locks, then the terminal row. Ledger and dispatch callers
-/// hold the terminal writer lease first. The policy precheck takes only SQL locks.
+pub(crate) async fn lock_hook_binding(
+    tx: &Transaction<'_>,
+    target: Uuid,
+    bound: &Terminal,
+) -> Result<bool, repository::RepositoryError> {
+    lock_binding(tx, target, None, bound, async { Ok(false) })
+        .await
+        .map(|result| result.is_ok())
+}
+
+/// Run termination locks its pane before sessions. An unowned pane follows seat
+/// binding and locks after sessions. Ancestry also takes sorted session locks.
+/// Ledger and dispatch callers hold the terminal writer lease first.
 async fn lock_binding(
     tx: &Transaction<'_>,
     target: Uuid,
     caller: Option<BindingCaller>,
     bound: &Terminal,
-) -> Result<Result<LockedBinding, DomainError>, repository::RepositoryError> {
+    ancestry: impl Future<Output = Result<bool, repository::RepositoryError>>,
+) -> Result<Result<(LockedBinding, bool), DomainError>, repository::RepositoryError> {
+    let run_owned = bound.agent_run_id.is_some();
+    if run_owned && !lock_expected_pane(tx, bound).await? {
+        return Ok(Err(unavailable()));
+    }
+    let related = ancestry.await?;
     let caller_id = caller.as_ref().map(|principal| principal.session);
     let caller_project = caller.as_ref().and_then(|principal| principal.project);
     let sessions = tx
@@ -288,24 +310,29 @@ async fn lock_binding(
     }) else {
         return Ok(Err(no_live_terminal(&target.to_string())));
     };
-    let locked = tx
-        .query_opt(
-            "SELECT id FROM terminals WHERE id = $1 FOR UPDATE",
-            &[&bound.id],
-        )
-        .await?;
-    if locked.is_none()
+    if (!run_owned && !lock_expected_pane(tx, bound).await?)
         || repository::session_binding::live_for_session(tx, target).await? != Some(bound.id)
-        || !repository::get(tx, bound.id)
-            .await?
-            .is_some_and(|row| same_binding(bound, &row))
     {
         return Ok(Err(unavailable()));
     }
-    Ok(Ok(LockedBinding {
-        context: session.try_get(3).map_err(TransactionError::from)?,
-        caller,
-    }))
+    Ok(Ok((
+        LockedBinding {
+            context: session.try_get(3).map_err(TransactionError::from)?,
+            caller,
+        },
+        related,
+    )))
+}
+
+async fn lock_expected_pane(
+    tx: &Transaction<'_>,
+    expected: &Terminal,
+) -> Result<bool, repository::RepositoryError> {
+    Ok(repository::get_for_update(tx, expected.id)
+        .await?
+        .is_some_and(|row| {
+            row.agent_run_id == expected.agent_run_id && same_binding(expected, &row)
+        }))
 }
 
 fn no_live_terminal(session_id: &str) -> DomainError {

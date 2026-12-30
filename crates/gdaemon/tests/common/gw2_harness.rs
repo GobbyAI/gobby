@@ -11,12 +11,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::session_credential::{self, SessionCredential, cli_pid_key};
 use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
 use gobby_daemon::mcp::routing::ToolKey;
 use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp_client::PoolConfig;
 use gobby_daemon::startup::StartForm;
 use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
+use gobby_templates::sync::mcp_templates::{McpTemplateScan, sync_bundled_mcp_templates};
 use gobby_test_support::credentials::{
     AgentTokenClaims, CAPABILITY_SIGNING_KEY_FILENAME, mint_agent_token, mint_session_token,
     write_capability_signing_key,
@@ -32,6 +35,7 @@ const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 const RUNNER_TEST: &str = "mcp_gw2_harness::lists_tools_from_a_seeded_stdio_server";
 /// The echo fixture stdio server every harness seeds unless told not to.
 pub const FIXTURE_NAME: &str = "fixture-echo";
+pub const NATIVE_EXTERNAL_FIXTURE: &str = "native-external-fixture";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 /// The project and machine the seed's operator key and runtime rows use.
 pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
@@ -64,6 +68,8 @@ const SESSION_TOKEN_TTL: i64 = 3600;
 /// The recording stdio server and its one tool.
 pub const RECORDING_SERVER: &str = "fixture-recording";
 pub const RECORDING_TOOL: &str = "record_payload";
+/// The template that adds the recording server under another name.
+pub const RECORDING_TEMPLATE: &str = "fixture-recording-template";
 /// The variable that makes this binary serve the recording server, naming its directory.
 const RECORDING_VARIABLE: &str = "GOBBY_FIXTURE_RECORDING_DIR";
 /// The recording server's calls, one line of arguments each, and the file that holds its tool.
@@ -718,6 +724,13 @@ impl GatewayHarness {
         self.daemon.home().join("home")
     }
 
+    pub fn recording_server_pid(&self) -> u32 {
+        fs::read_to_string(recording_dir(&self.gobby_home()).join("pid"))
+            .expect("the recording server wrote its PID")
+            .parse()
+            .expect("the recorded PID is numeric")
+    }
+
     /// Seeds one project named `name` under a fresh id, as the contract recorder seeds a
     /// case's project: its row, and a checkout under the home whose `.gobby/project.json`
     /// names it. Answers the project.
@@ -749,7 +762,7 @@ impl GatewayHarness {
 
     /// Seeds one active session in `project_id` on the seed's machine and answers its
     /// session-bound credential.
-    fn session_credential(&self, project_id: &str) -> SessionCredential {
+    pub(crate) fn session_credential(&self, project_id: &str) -> SessionCredential {
         let session_id = self.active_session(project_id);
         SessionCredential {
             token: mint_session_token(
@@ -1625,8 +1638,57 @@ pub fn seed_recording_server(context: &SeedContext<'_>) -> Result<(), String> {
         .map_err(|error| format!("seed the recording server: {error}"))
 }
 
+/// Publishes [`RECORDING_TEMPLATE`] through the template sync, after [`seed_recording_server`]
+/// wrote the launcher. The description it gives a server keeps the daemon from asking a model
+/// for one.
+pub fn seed_recording_template(context: &SeedContext<'_>) -> Result<(), String> {
+    let root = tempfile::tempdir().map_err(|error| format!("create the template root: {error}"))?;
+    let launcher = recording_dir(context.home).join("serve");
+    fs::write(
+        root.path().join("recording.yaml"),
+        format!(
+            "name: {RECORDING_TEMPLATE}\ndescription: Records its calls.\nversion: 1\n\
+             transport: stdio\ncommand: /bin/sh\nargs: {}\n",
+            json!([launcher])
+        ),
+    )
+    .map_err(|error| format!("write the recording template: {error}"))?;
+    let report = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|error| format!("build the template sync's runtime: {error}"))?
+        .block_on(async {
+            let settings = PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-gw2-template".into(),
+                acquire_timeout: Duration::from_secs(5),
+            };
+            let pool = Pool::build(context.database_url, settings)
+                .map_err(|error| format!("build the template sync's pool: {error}"))?;
+            Ok::<_, String>(
+                sync_bundled_mcp_templates(
+                    &pool,
+                    McpTemplateScan {
+                        roots: &[root.path().to_path_buf()],
+                        tag: "fixture",
+                        project_id: None,
+                        project_root: None,
+                    },
+                )
+                .await,
+            )
+        })?;
+    if report.synced == 1 && report.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("publish the recording template: {report:?}"))
+    }
+}
+
 /// Serves the recording server over stdio from `dir`, until its client closes standard input.
 fn run_recording_server(dir: &Path) -> ! {
+    fs::write(dir.join("pid"), std::process::id().to_string()).expect("record the server PID");
     let mut replies = std::io::stderr();
     let worker = parent_id();
     for line in std::io::stdin().lock().lines() {
@@ -1699,15 +1761,38 @@ fn run_rust_daemon() -> ! {
     } else {
         GatewayMount::Proxy
     };
-    let native_tools: Vec<ToolKey> = std::env::var(NATIVE_TOOLS_VARIABLE)
-        .unwrap_or_default()
+    let selection = std::env::var(NATIVE_TOOLS_VARIABLE).unwrap_or_default();
+    let native_tools: Vec<ToolKey> = selection
         .split(',')
-        .filter(|key| !key.is_empty())
+        .filter(|key| !key.is_empty() && *key != NATIVE_EXTERNAL_FIXTURE)
         .map(|key| {
             let (server, tool) = key.split_once(':').expect("a server:tool key");
             ToolKey::new(server, tool)
         })
         .collect();
+    if selection
+        .split(',')
+        .any(|key| key == NATIVE_EXTERNAL_FIXTURE)
+    {
+        assert_eq!(mount, GatewayMount::Native);
+        // This binary hosts no child watchdog, and a launch refuses a server log behind a link,
+        // as the system temporary directory is on macOS.
+        let home = gobby_core::gobby_home().expect("the fixture's Gobby home");
+        let home = fs::canonicalize(home).expect("resolve the fixture's Gobby home");
+        let config = PoolConfig {
+            watchdog_host: GDAEMON.into(),
+            server_log: home.join("logs").join("mcp-servers.log"),
+            ..PoolConfig::default()
+        };
+        gobby_daemon::serve::run_form_with_native_external_mcp(
+            StartForm::Worker,
+            &native_tools,
+            config,
+            |_| FixtureProbes,
+        )
+        .expect("serve the isolated Rust runner with native external MCP");
+        std::process::exit(0);
+    }
     gobby_daemon::serve::run_form_with_native_tools(
         StartForm::Worker,
         RunnerMode::Rust,

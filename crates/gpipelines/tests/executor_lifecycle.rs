@@ -37,7 +37,12 @@ fn two_steps() -> Value {
 }
 
 fn request(definition: Value) -> ExecuteRequest {
-    ExecuteRequest::new(definition, object(json!({})), PROJECT)
+    ExecuteRequest::new(
+        definition,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    )
 }
 
 /// pipeline_executor.py:331-332: raised before the `try`, so no row and no event.
@@ -204,6 +209,7 @@ fn new_run_records_snapshot_inputs_and_completion() {
         definition.clone(),
         object(json!({"label": "label-x"})),
         PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
     );
     call.session_id = Some(CALLER);
     let result = fx.run(executor.execute(call));
@@ -244,7 +250,12 @@ fn step_rows_carry_the_public_context() {
     }));
     let runner = Runner::with(&[("tool one", exit(0, "done", ""))]);
     let executor = fx.executor(runner, Gate::open());
-    let mut call = ExecuteRequest::new(definition, object(json!({"label": "label-x"})), PROJECT);
+    let mut call = ExecuteRequest::new(
+        definition,
+        object(json!({"label": "label-x"})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    );
     call.session_id = Some(CALLER);
     let result = fx.run(executor.execute(call));
     assert_eq!(outcome(&result), "ok:completed");
@@ -419,7 +430,12 @@ fn success_emits_events_with_python_payloads() {
     let executor = fx
         .executor(runner, Gate::open())
         .with_events(events.clone());
-    let call = ExecuteRequest::new(definition, object(json!({"label": "label-x"})), PROJECT);
+    let call = ExecuteRequest::new(
+        definition,
+        object(json!({"label": "label-x"})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    );
     let result = fx.run(executor.execute(call));
     assert_eq!(outcome(&result), "ok:completed");
     let output = json!({"stdout": "done", "stderr": "", "exit_code": 0});

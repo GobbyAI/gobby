@@ -52,6 +52,7 @@ fn a_non_local_mailbox_prepare_is_refused() -> Result<()> {
             agy_turn_budget: None,
             staged_effects: &effects,
             skip_empty_receipt: false,
+            finished_start: None,
         },
         (
             Uuid::parse_str(SESSION)?,
@@ -204,6 +205,7 @@ impl Fixture {
             agy_turn_budget,
             staged_effects,
             skip_empty_receipt,
+            finished_start: None,
         }))
     }
 
@@ -524,6 +526,7 @@ fn an_unbound_delivery_with_verified_session_authority_prepares_a_receipt() -> R
         agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: &staged,
         skip_empty_receipt: false,
+        finished_start: None,
     };
     let prepared = store
         .runtime
@@ -567,6 +570,7 @@ fn unbound_receipt_refusals_leave_existing_receipt_and_budget_intact() -> Result
         agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: &staged,
         skip_empty_receipt: false,
+        finished_start: None,
     };
     let cases = [
         (
@@ -663,6 +667,7 @@ fn a_verified_unbound_delivery_can_carry_its_sessions_released_receipt() -> Resu
         agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: &staged,
         skip_empty_receipt: true,
+        finished_start: None,
     };
     let prepared = store
         .runtime
@@ -720,6 +725,7 @@ fn an_unbound_receipt_rechecks_session_ownership_after_verification() -> Result<
             agy_turn_budget: Some(AgyTurnBudget::Continue),
             staged_effects: &staged,
             skip_empty_receipt: false,
+            finished_start: None,
         },
         Some(&identity),
     ));

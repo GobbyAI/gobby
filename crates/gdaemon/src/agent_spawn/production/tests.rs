@@ -259,6 +259,53 @@ async fn exercise_socket_root(url: &str) -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn only_unfinished_local_runs_of_this_machine_hold_the_local_model() -> Result<()> {
+    let database = tokio::task::spawn_blocking(test_database).await??;
+    let result = exercise_local_model_use(database.url()).await;
+    tokio::task::spawn_blocking(move || database.teardown()).await??;
+    result
+}
+
+async fn exercise_local_model_use(url: &str) -> Result<()> {
+    let pool = test_pool(url)?;
+    let [machine, project, user, run, child] = [(); 5].map(|()| Uuid::new_v4());
+    let client = pool.get().await?;
+    seed_pending_run(&client, machine, project, user, run, child).await?;
+    for (status, local, held) in [
+        ("pending", false, false),
+        ("pending", true, true),
+        ("queued", true, true),
+        ("running", true, true),
+        ("success", true, false),
+        ("error", true, false),
+        ("cancelled", true, false),
+    ] {
+        client
+            .execute(
+                "UPDATE agent_runs SET status = $2, is_local = $3 WHERE id = $1",
+                &[&run, &status, &local],
+            )
+            .await?;
+        // The product's reader accepts the seeded row.
+        gobby_agents::run_outcome::get_run_outcome(&pool, run).await?;
+        assert_eq!(
+            local_model_in_use(&pool, machine).await,
+            held,
+            "{status} {local}"
+        );
+        assert!(!local_model_in_use(&pool, Uuid::new_v4()).await);
+    }
+    // Without an answer no model may be taken away.
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let blind = test_pool(&format!(
+        "{url}{separator}options=-csearch_path%3Dpg_catalog"
+    ))?;
+    drop(blind.get().await?);
+    assert!(local_model_in_use(&blind, machine).await);
+    Ok(())
+}
+
 async fn socket_root(pool: &Pool, session: Uuid) -> Result<Option<String>> {
     Ok(pool
         .get()
@@ -297,6 +344,115 @@ fn test_pool(url: &str) -> Result<Arc<Pool>> {
             acquire_timeout: Duration::from_secs(3),
         },
     )?))
+}
+
+/// #27386: an old agent may still work in a checkout until its exact stop is proven, so no launch
+/// gets that checkout, by its ID or by its path.
+#[tokio::test]
+async fn a_launch_waits_for_the_proven_stop_in_its_checkout() -> Result<()> {
+    use crate::agent_spawn::{checkout, request::SpawnArgs};
+
+    const HELD: &str = "Checkout waits for the proven stop of an earlier run";
+    let database = tokio::task::spawn_blocking(test_database).await??;
+    let pool = test_pool(database.url())?;
+    let [owner, machine, project, session] = [(); 4].map(|()| Uuid::new_v4());
+    let client = pool.get().await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO users (id, email, name, password_hash)
+                VALUES ('{owner}', 'held-launch@example.test', 'Fixture', 'fixture');
+             INSERT INTO machines (id, hostname, owner_user_id)
+                VALUES ('{machine}', 'held-launch', '{owner}');
+             INSERT INTO projects (id, name) VALUES ('{project}', 'held-launch');
+             INSERT INTO sessions (id, external_id, machine_id, source, project_id)
+                VALUES ('{session}', 'held-launch', '{machine}', 'codex', '{project}');"
+        ))
+        .await?;
+
+    for (table, column) in [("worktree", "worktree_id"), ("clone", "clone_id")] {
+        let [checkout, neighbour, run] = [(); 3].map(|()| Uuid::new_v4());
+        for id in [checkout, neighbour] {
+            client
+                .batch_execute(&format!(
+                    "INSERT INTO {table}s (id, project_id, machine_id, branch_name, {table}_path, status)
+                     VALUES ('{id}', '{project}', '{machine}', '{id}', '/held/{id}', 'active')"
+                ))
+                .await?;
+        }
+        client
+            .batch_execute(&format!(
+                "INSERT INTO agent_runs (id, machine_id, parent_session_id, provider, prompt,
+                    status, {column})
+                 VALUES ('{run}', '{machine}', '{session}', 'codex', 'fixture', 'error', '{checkout}')"
+            ))
+            .await?;
+        for (held, stop_pending, refused) in [
+            (true, true, true),
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mut marker = json!({
+                "run_id": run,
+                "machine_id": machine,
+                "terminal_id": Uuid::new_v4(),
+                "attempt_generation": 1,
+                "expected_host_epoch": "held-host",
+                "workspace_held": held,
+                "terminal_stop_pending": stop_pending,
+            });
+            if !held {
+                marker["released"] = json!({
+                    "by": "fixture", "at": "2026-12-27T00:00:00Z", "reason": "fixture",
+                });
+            }
+            client
+                .execute(
+                    "UPDATE agent_runs
+                     SET resume_metadata_json = jsonb_build_object('remote_stop', $2::jsonb)
+                     WHERE id = $1",
+                    &[&run, &marker],
+                )
+                .await?;
+            for (target, refused) in [(checkout, refused), (neighbour, false)] {
+                let path = format!("/held/{target}");
+                let by_id = json!({ "prompt": "fixture", column: target });
+                let by_path = json!({ "prompt": "fixture", "project_path": path });
+                for args in [by_id, by_path] {
+                    let label = format!("{args} held={held} stop_pending={stop_pending}");
+                    let args: SpawnArgs = serde_json::from_value(args)?;
+                    let resolved = pool
+                        .transaction(None, async |tx| {
+                            checkout::resolve(
+                                tx,
+                                &args,
+                                None,
+                                &path,
+                                checkout::CheckoutScope {
+                                    project,
+                                    machine,
+                                    actor: session,
+                                },
+                                None,
+                            )
+                            .await
+                        })
+                        .await?;
+                    match resolved {
+                        Ok(found) => {
+                            ensure!(!refused, "launched into a held checkout: {label}");
+                            assert_eq!(found.cwd, path, "{label}");
+                        }
+                        Err(reason) => {
+                            ensure!(refused, "refused a free checkout: {label}: {reason}");
+                            assert_eq!(reason, HELD, "{label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn exercise_worktree_retirement(url: &str) -> Result<()> {

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use postgres::{Client, Row};
+use postgres::Client;
 use uuid::Uuid;
 
 use crate::config::Context;
@@ -67,21 +67,12 @@ fn exact_symbol_matches_result(
     for row in &rows {
         match Symbol::from_row(row) {
             Ok(symbol) => symbols.push(symbol),
-            Err(error) => log::warn!(
-                "discarding malformed graph symbol row during exact {column} lookup \
-                 for project_id={project_id} input={input:?}: id={} name={} file_path={}: {error}",
-                row_string(row, "id"),
-                row_string(row, "name"),
-                row_string(row, "file_path"),
-            ),
+            Err(_) => {
+                tracing::warn!("discarding malformed graph symbol row during exact {column} lookup")
+            }
         }
     }
     Ok(symbols)
-}
-
-fn row_string(row: &Row, column: &str) -> String {
-    row.try_get::<_, String>(column)
-        .unwrap_or_else(|_| "<unavailable>".to_string())
 }
 
 fn suggestion_label(symbol: &Symbol) -> String {

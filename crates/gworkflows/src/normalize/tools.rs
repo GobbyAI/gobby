@@ -381,6 +381,7 @@ fn normalize<B: NodeCheckoutBackend>(
     // already replaced; any sender-supplied marker is re-derived or dropped below.
     let prior_error = tool_input_error(data);
     data.shift_remove(TOOL_INPUT_ERROR_FIELD);
+    data.shift_remove("canonical_mixed_formatter_mutation");
     let source = tool_input_source(data);
 
     alias_key(data, "function_name", "tool_name");

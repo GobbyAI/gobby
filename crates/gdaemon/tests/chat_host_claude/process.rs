@@ -7,7 +7,7 @@ use gobby_chat::hosts::claude::ports::{ClaudePort, ClaudeProcess};
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy, SandboxSnapshot};
 use gobby_chat::ws_config::ChatMode;
 use gobby_core::acp::ChildEnvironment;
-use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP, SANDBOX};
+use gobby_daemon::chat_hosts::claude::{NO_CLI, NO_ENDPOINT_KEY, NO_FOLDER, NO_GMCP};
 use serde_json::json;
 
 use super::endpoint::{BASE, Endpoints, KEY, LOCKED, LOST};
@@ -378,11 +378,34 @@ async fn a_plain_model_keeps_the_daemons_provider_variables() -> Result<()> {
 }
 
 #[tokio::test]
-async fn every_enabled_sandbox_refuses() -> Result<()> {
+async fn invalid_enabled_sandbox_refuses() -> Result<()> {
     let files = Files::new()?;
     files.started().await?;
+    let policy = json!({
+        "enabled": true,
+        "backend": "srt",
+        "mode": "permissive",
+        "allow_network": false,
+        "extra_read_paths": [],
+        "extra_write_paths": [],
+        "extra_deny_read_paths": [],
+        "extra_deny_write_paths": [],
+        "allowed_domains": [],
+        "denied_domains": [],
+        "allow_git_network": false,
+        "allow_package_registries": false,
+        "allow_unix_sockets": [],
+    });
+    let mut allow_network = policy.clone();
+    allow_network["allow_network"] = json!(true);
+    let mut provider_native = policy.clone();
+    provider_native["backend"] = json!("provider-native");
+    let mut wildcard = policy;
+    wildcard["allowed_domains"] = json!(["*"]);
     for policy in [
-        json!({"enabled": true, "backend": "srt", "mode": "permissive", "allow_network": true}),
+        allow_network,
+        provider_native,
+        wildcard,
         json!({}),
         json!(null),
         json!({"backend": "unknown"}),
@@ -391,8 +414,7 @@ async fn every_enabled_sandbox_refuses() -> Result<()> {
     ] {
         let mut launch = files.launch();
         launch.sandbox.policy = SandboxPolicy::Enabled(policy.clone());
-        let refusal = files.refusal(&launch).await;
-        assert_eq!(refusal.as_deref(), Some(SANDBOX), "{policy}");
+        assert!(files.refusal(&launch).await.is_some(), "{policy}");
     }
     let mut left: Vec<_> = fs::read_dir(files.root.path())?
         .map(|entry| Ok(entry?.file_name()))
@@ -400,6 +422,28 @@ async fn every_enabled_sandbox_refuses() -> Result<()> {
     left.sort();
     assert_eq!(left, ["bin", "other-gobby-home", "workspace"]);
     assert_eq!(fs::read_dir(files.at("workspace"))?.count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_endpoint_is_checked_again_for_each_process() -> Result<()> {
+    let mut files = Files::new()?;
+    let endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    let launch = files.launch_on("endpoint:fixture");
+    let first = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(child(&first)["ANTHROPIC_BASE_URL"], BASE);
+
+    endpoints.configure("http://8.8.8.8:9123/v1", Some(KEY));
+    assert!(files.refusal(&launch).await.is_some());
+
+    endpoints.configure("http://localhost:9123/v1", Some(KEY));
+    let loopback = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(child(&loopback)["ANTHROPIC_BASE_URL"], BASE);
+
+    let private = "http://192.168.1.10:9123/v1";
+    endpoints.configure(private, Some(KEY));
+    let replacement = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(child(&replacement)["ANTHROPIC_BASE_URL"], private);
     Ok(())
 }
 

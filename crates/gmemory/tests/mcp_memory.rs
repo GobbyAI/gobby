@@ -8,7 +8,7 @@
 //! no session, where Python resolves it.
 
 use gobby_core::{
-    mcp::{LauncherScope, ToolCaller, ToolContext, ToolError},
+    mcp::{LauncherScope, ToolCaller, ToolContext},
     postgres::connect_readwrite_without_grant,
     route_family::RouteFamily,
 };
@@ -142,7 +142,7 @@ async fn seeded() -> (RunDatabase, MemoryFamily) {
 }
 
 #[tokio::test]
-async fn related_memories_requires_confined_dispatch_to_match_the_verified_project() {
+async fn related_memories_uses_the_verified_project_for_confined_callers() {
     let (_db, family) = seeded().await;
     let operator = ToolContext {
         caller: Some(ToolCaller::ApiKey {
@@ -155,21 +155,26 @@ async fn related_memories_requires_confined_dispatch_to_match_the_verified_proje
         .await
         .expect("unbound operator can read the foreign record");
     assert_eq!(reply["memory_id"], FOREIGN);
+    let reply = family
+        .dispatch_related_memories(&operator, json!({"memory_id": MEMORY}))
+        .await
+        .expect("unbound operator can read the local fixture record");
+    assert_eq!(reply["memory_id"], MEMORY);
 
     for mut caller in [session_caller(), agent_caller()] {
-        for project in [None, Some("invalid"), Some(ELSEWHERE)] {
+        for project in [None, Some("invalid"), Some(ELSEWHERE), Some(PROJECT)] {
             caller.project_id = project.map(str::to_owned);
             let reply = family
+                .dispatch_related_memories(&caller, json!({"memory_id": MEMORY}))
+                .await
+                .unwrap_or_else(|error| panic!("dispatch project {project:?}: {error:?}"));
+            assert_eq!(reply["memory_id"], MEMORY, "dispatch project {project:?}");
+            let unavailable = family
                 .dispatch_related_memories(&caller, json!({"memory_id": FOREIGN}))
-                .await;
-            assert!(matches!(reply, Err(ToolError::Failed { code, .. }) if code == "FORBIDDEN"));
+                .await
+                .expect("a lookup outside the verified project answers as missing");
+            assert_eq!(unavailable, refused(&format!("Memory {FOREIGN} not found")));
         }
-        caller.project_id = Some(PROJECT.into());
-        let reply = family
-            .dispatch_related_memories(&caller, json!({"memory_id": MEMORY}))
-            .await
-            .expect("confined caller can read in its verified project");
-        assert_eq!(reply["memory_id"], MEMORY);
     }
 }
 

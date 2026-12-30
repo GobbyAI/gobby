@@ -5,7 +5,7 @@
 //! binds no records, so every tool answers unavailable before reaching a store.
 
 use gobby_core::domain_error::DomainErrorClass;
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::mcp::{ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
 use gobby_memory::MemoryFamily;
 use gobby_memory::mcp::descriptors::MemoryToolDescriptor;
 use gobby_memory::mcp::review_context::recall_context_descriptor;
@@ -13,7 +13,7 @@ use gobby_memory::mcp::review_files::recall_for_files_descriptor;
 use gobby_memory::mcp::review_record::record_lesson_descriptor;
 use gobby_memory::mcp::review_retire::retire_lesson_descriptor;
 use gobby_memory::mcp::review_tools::{list_check_keys_descriptor, recall_by_class_descriptor};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Python's server description (review_learning.py).
 const DESCRIPTION: &str = "Review signal learning - recall lessons and record confirmed findings";
@@ -46,6 +46,16 @@ impl ReviewLearningFamily {
             descriptor.description,
             descriptor.input_schema,
             move |context: ToolContext, arguments: Value| async move {
+                if matches!(context.caller, Some(ToolCaller::ApiKey { .. }))
+                    && context.project_id.is_none()
+                    && context.session_id.is_none()
+                    && arguments["session_id"].as_str().is_none_or(str::is_empty)
+                {
+                    return Ok(json!({
+                        "success": false,
+                        "error": "Review-learning requires a project context or resolvable session_id",
+                    }));
+                }
                 let reply = match entry {
                     Entry::Read => {
                         memory

@@ -46,7 +46,7 @@ use gobby_daemon::mcp::session::{
     DeleteAnswer, EffectBarrier, EntryState, OwnerKey, PROBE_ID_PREFIX, PendingInitialize,
     ProbeOutcome, SessionTable, Settlement, Stale, Ticket, session_not_found,
 };
-use gobby_daemon::mcp::surface::GatewayMount;
+use gobby_daemon::mcp::surface::{GatewayMount, McpTransport};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -59,6 +59,9 @@ use tokio::sync::{Notify, watch};
 
 use crate::mcp_mount::{CLASS_A_USER, class_a_database};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
+
+#[path = "mcp_session/native_transport.rs"]
+mod native_transport;
 
 /// The session id every fixture entry and the stub backend's `initialize` use.
 const SESSION: &str = "stub-session-1";
@@ -1699,6 +1702,14 @@ struct Doors {
 
 impl Doors {
     async fn new() -> Self {
+        Self::with_transport(None).await
+    }
+
+    async fn native_transport() -> Self {
+        Self::with_transport(Some(McpTransport::Native)).await
+    }
+
+    async fn with_transport(transport: Option<McpTransport>) -> Self {
         let script = Arc::new(Mutex::new(Script {
             delete: 200,
             session_post: 200,
@@ -1714,6 +1725,9 @@ impl Doors {
         ));
         let mut extensions = ContextExtensions::new();
         extensions.insert(Arc::new(internal) as Arc<dyn InternalCall>);
+        if let Some(transport) = transport {
+            extensions.insert(transport);
+        }
         let context = Arc::new(
             ContextHandles::new(Some(receiver), ConfigEpoch::unpublished())
                 .install(extensions, GatewayMount::Native, no_node_name())
@@ -1763,6 +1777,11 @@ impl Doors {
         .with_credential_home(self.home.path().to_owned());
         if let Some(cookies) = cookies {
             state = state.with_session_cookies(cookies);
+        }
+        if self.context.extension::<McpTransport>().as_deref() == Some(&McpTransport::Native) {
+            state.native_ws = state
+                .native_ws
+                .with_lifetime_timing(crate::common::channel::channel_timing());
         }
         let table = RouteTable::new(&mount.families(FAMILIES), &BTreeMap::new(), &state);
         FrontDoor::new(state, table)

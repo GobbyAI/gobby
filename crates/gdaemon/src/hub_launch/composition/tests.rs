@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::sync::Mutex;
 use std::time::Duration;
 
+use gobby_core::route_family::BoxFut;
+use gobby_terminals::local_spawn::{LocalSpawn, SpawnOutcome, ThemeSource};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use super::*;
+use crate::hub_launch::native::{NativeRuntime, Surroundings, launch_natively};
 use crate::lifecycle::worker_ops::tests::{Answer, rig};
 use crate::node_commands::{CONTRACT_VERSION, CommandFrame, ReplyFrame, SpawnCommand};
 use crate::nodes::registry::CommandReceiver;
@@ -280,4 +284,149 @@ async fn crossed_scope_and_expired_deadline_are_refused_before_dispatch() {
     }
     assert!(worker.worker.frames().is_empty());
     assert!(timeout(WINDOW, node.recv()).await.is_err());
+}
+
+/// A native host that answers every launch with `outcome`.
+struct ScriptedHost {
+    outcome: SpawnOutcome,
+    launched: Mutex<Vec<LocalSpawn>>,
+}
+
+impl NativeRuntime for ScriptedHost {
+    fn launch(&self, spawn: LocalSpawn) -> BoxFut<'_, SpawnOutcome> {
+        self.launched.lock().unwrap().push(spawn);
+        Box::pin(async { self.outcome.clone() })
+    }
+}
+
+fn spawner_pane() -> ThemeSource {
+    ThemeSource {
+        host_epoch: "epoch-E".into(),
+        host_terminal_id: "slot-0".into(),
+    }
+}
+
+async fn native_receipt(
+    outcome: SpawnOutcome,
+    machine: Uuid,
+    deadline: Instant,
+) -> (LaunchOutcome, Vec<LocalSpawn>) {
+    let frame = spawn_frame();
+    let host = ScriptedHost {
+        outcome,
+        launched: Mutex::default(),
+    };
+    let argv = ["/fixture/sandbox".to_owned()];
+    let env = BTreeMap::from([("FIXTURE_ENV".to_owned(), "literal value".to_owned())]);
+    let hub = HUB.to_string();
+    let ambient = BTreeMap::from([
+        ("HOME".to_owned(), "/fixture/home".to_owned()),
+        ("UNRELATED".to_owned(), "stays here".to_owned()),
+    ]);
+    let receipt = launch_natively(
+        &host,
+        HUB,
+        AdmittedLaunch {
+            identity: identity(machine, &frame),
+            route: LaunchRoute::Hub(local_request(&frame.payload, &hub, &argv, &env)),
+        },
+        Surroundings {
+            ambient: &ambient,
+            theme_from: Some(spawner_pane()),
+        },
+        deadline,
+    )
+    .await;
+    assert_eq!(receipt.identity, identity(machine, &frame));
+    (receipt.outcome, host.launched.into_inner().unwrap())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_native_launch_answers_like_the_worker() {
+    let payload = spawn_frame().payload;
+    let live = SpawnOutcome::Live {
+        host_terminal_id: "slot-1".into(),
+        host_epoch: "epoch-E".into(),
+        pid: 321,
+    };
+
+    let (outcome, launched) = native_receipt(live, HUB, Instant::now() + WINDOW).await;
+
+    let LaunchOutcome::HubReply(reply) = outcome else {
+        panic!("expected a hub reply, got {outcome:?}");
+    };
+    assert!(reply.success);
+    assert_eq!(reply.run_id, payload.run_id);
+    assert_eq!(
+        reply.child_session_id.as_deref(),
+        Some(payload.session_id.as_str())
+    );
+    assert_eq!(
+        reply.terminal_id.as_deref(),
+        Some(payload.terminal_id.as_str())
+    );
+    assert_eq!(reply.pid, Some(321));
+    assert_eq!(
+        launched,
+        [LocalSpawn {
+            terminal_id: payload.terminal_id.parse().unwrap(),
+            argv: [
+                "/usr/bin/env",
+                "-u",
+                "CARGO_INCREMENTAL",
+                "-u",
+                "RUSTC_WRAPPER",
+                "-u",
+                "SCCACHE_DIR",
+                "-u",
+                "SCCACHE_SERVER_UDS",
+                "--",
+                "/fixture/sandbox",
+            ]
+            .map(String::from)
+            .to_vec(),
+            cwd: "/fixture/checkout".into(),
+            env: BTreeMap::from([
+                ("FIXTURE_ENV".into(), "literal value".into()),
+                ("HOME".into(), "/fixture/home".into()),
+                ("VIRTUAL_ENV".into(), String::new()),
+                ("VIRTUAL_ENV_PROMPT".into(), String::new()),
+            ]),
+            clear_env: true,
+            cols: 80,
+            rows: 24,
+            theme_from: Some(spawner_pane()),
+        }]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_native_launch_keeps_a_refusal_apart_from_doubt() {
+    let refused = SpawnOutcome::Refused("spawn_failed".into());
+    let (outcome, launched) = native_receipt(refused, HUB, Instant::now() + WINDOW).await;
+    let LaunchOutcome::HubReply(reply) = outcome else {
+        panic!("expected a hub reply, got {outcome:?}");
+    };
+    assert!(!reply.success);
+    assert_eq!(reply.error.as_deref(), Some("spawn_failed"));
+    assert_eq!(launched.len(), 1);
+
+    let doubt = SpawnOutcome::InDoubt("no answer".into());
+    let (outcome, launched) = native_receipt(doubt, HUB, Instant::now() + WINDOW).await;
+    assert_eq!(outcome, LaunchOutcome::InDoubt);
+    assert_eq!(launched.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_native_launch_out_of_scope_or_time_never_starts() {
+    let live = SpawnOutcome::Live {
+        host_terminal_id: "slot-1".into(),
+        host_epoch: "epoch-E".into(),
+        pid: 321,
+    };
+    for (machine, deadline) in [(NODE, Instant::now() + WINDOW), (HUB, Instant::now())] {
+        let (outcome, launched) = native_receipt(live.clone(), machine, deadline).await;
+        assert_eq!(outcome, LaunchOutcome::NotDispatched);
+        assert!(launched.is_empty());
+    }
 }

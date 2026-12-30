@@ -27,7 +27,10 @@ use crate::git::{
 };
 use crate::targets::CheckoutRefusal;
 
+mod claim_manager;
 mod edit_provenance;
+
+pub(crate) use claim_manager::ClaimManager;
 
 /// `TaskToolErrorCode.SESSION_REQUIRED`.
 pub(crate) const SESSION_REQUIRED: &str = "SESSION_REQUIRED";
@@ -66,6 +69,8 @@ pub(crate) enum Actor<'a> {
     HookSessionEnd,
     /// A dispatched tool call with the gateway's verified caller.
     External(&'a ToolContext),
+    /// The same call, admitted over another session's claim by its caller's grant.
+    Manager(&'a ToolContext, ClaimManager),
 }
 
 /// Whose claim authority each per-task link revalidates in its transaction.
@@ -79,6 +84,8 @@ pub(crate) enum ClaimActor {
     Operator,
     /// A verified caller, with its session when it has one.
     Caller(Option<String>),
+    /// A verified caller whose `manage_task_claims` grant stands in for the claim.
+    Manager(ClaimManager),
 }
 
 /// A task filter resolved in the request's project.
@@ -176,7 +183,8 @@ async fn project_name(client: &Client, project: &str) -> Result<String, CommitEr
     }
 }
 
-/// The claim decision of `require_claim_authority`, once owner and delegation are known.
+/// The claim decision of `require_claim_authority`, once owner and delegation are known. A
+/// [`ClaimManager`]'s grant counts as a delegation.
 fn claim_decision(
     action: &str,
     task_ref: &str,
@@ -200,7 +208,6 @@ fn claim_decision(
     if caller == owner || delegated {
         return Ok(());
     }
-    // `can_manage_task_claims` has no native resolver: the bypass fails closed.
     Err(CommitError::Refused {
         code: TASK_CLAIM_CONFLICT,
         message: format!("Cannot {action}: task {task_ref} is claimed by session '{owner}'."),
@@ -349,7 +356,7 @@ pub(crate) async fn authorize_auto_link(
     if request.cwd.is_some() && cwd.is_none() {
         return Err(refused(REPO_PATH, "project_path is not valid UTF-8"));
     }
-    let ctx = match actor {
+    let (ctx, manager) = match actor {
         Actor::HookSessionEnd => {
             let session = request.session_id;
             if request.task_id.is_some() {
@@ -384,7 +391,8 @@ pub(crate) async fn authorize_auto_link(
             )
             .await;
         }
-        Actor::External(ctx) => ctx,
+        Actor::External(ctx) => (ctx, None),
+        Actor::Manager(ctx, manager) => (ctx, Some(manager)),
     };
     let principal = verified(ctx, AUTO_LINK)?;
     let (session, verified_project) = match principal {
@@ -448,7 +456,7 @@ pub(crate) async fn authorize_auto_link(
     let claim_actor = if operator {
         ClaimActor::Operator
     } else {
-        caller_claim(client, &task, session, AUTO_LINK).await?
+        caller_claim(client, &task, session, manager, AUTO_LINK).await?
     };
     let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), task.id.clone()].into();
     if let Some(seq) = task.seq {
@@ -535,15 +543,19 @@ async fn named_task(
     })
 }
 
-/// The caller's claim standing on `task` for `tool`: a session needs the claim, no claim, or a
-/// delegation from the holder; a call without a session needs no claim. The service rechecks
-/// the returned actor under the task row lock.
+/// The caller's claim standing on `task` for `tool`: a session needs the claim, no claim, a
+/// delegation from the holder or a grant already admitted as `manager`; a call without a
+/// session needs no claim. The service rechecks the returned actor under the task row lock.
 async fn caller_claim(
     client: &Client,
     task: &NamedTask,
     session: Option<&str>,
+    manager: Option<ClaimManager>,
     tool: &str,
 ) -> Result<ClaimActor, CommitError> {
+    if let Some(manager) = manager {
+        return Ok(ClaimActor::Manager(manager));
+    }
     let owner = task.owner.as_deref();
     let delegated = match (owner, session) {
         (Some(owner), Some(session)) if owner != session => client
@@ -588,6 +600,8 @@ async fn project_scan(
 }
 
 /// Refuse a mutation of a task claimed by another session, inside the writer's transaction.
+/// A [`ClaimManager`]'s grant is read again here and held until that transaction ends, so the
+/// writer takes [`ClaimActor::lock_transition`] before any other lock.
 pub(crate) async fn require_claim_authority(
     tx: &Transaction<'_>,
     task_id: &str,
@@ -610,15 +624,22 @@ pub(crate) async fn require_claim_authority(
     };
     let caller = match actor {
         ClaimActor::DaemonLane | ClaimActor::Operator => return Ok(()),
-        ClaimActor::Caller(caller) => caller.as_deref(),
+        ClaimActor::Caller(caller) => caller.clone(),
+        ClaimActor::Manager(manager) => Some(manager.session.to_string()),
     };
+    let caller = caller.as_deref();
     let seq: Option<i32> = row.try_get(0)?;
     let owner: Option<String> = row.try_get(1)?;
     let delegated = match (owner.as_deref(), caller) {
-        (Some(owner), Some(caller)) if owner != caller => tx
-            .query_opt(DELEGATED, &[&task_id, &caller, &owner])
-            .await?
-            .is_some(),
+        (Some(owner), Some(caller)) if owner != caller => {
+            tx.query_opt(DELEGATED, &[&task_id, &caller, &owner])
+                .await?
+                .is_some()
+                || match actor {
+                    ClaimActor::Manager(manager) => manager.holds_grant(tx).await,
+                    _ => false,
+                }
+        }
         _ => false,
     };
     claim_decision(
@@ -930,6 +951,16 @@ pub async fn auto_link_session_commits(
     auto_link(pool, Actor::External(ctx), request, &DaemonGit::new()).await
 }
 
+/// Admit the request on a pooled connection, returned before the service takes its own.
+async fn admit_auto_link(
+    pool: &Pool,
+    actor: Actor<'_>,
+    request: &AutoLinkRequest<'_>,
+) -> Result<AuthorizedAutoLink, CommitError> {
+    let client = pool.get().await.map_err(TransactionError::from)?;
+    authorize_auto_link(&client, actor, request).await
+}
+
 /// Admit the request, then scan and link through the private service with `git`.
 async fn auto_link(
     pool: &Pool,
@@ -937,10 +968,14 @@ async fn auto_link(
     request: &AutoLinkRequest<'_>,
     git: &DaemonGit,
 ) -> Result<AutoLinkResult, CommitError> {
-    let admitted = {
-        let client = pool.get().await.map_err(TransactionError::from)?;
-        authorize_auto_link(&client, actor, request).await?
-    }; // The connection returns to the pool before the service takes its own.
+    let admitted = match (admit_auto_link(pool, actor, request).await, actor) {
+        (Err(refusal), Actor::External(ctx)) => {
+            let machine = request.machine_id;
+            let manager = ClaimManager::admit(pool, ctx, AUTO_LINK, machine, refusal).await?;
+            admit_auto_link(pool, Actor::Manager(ctx, manager), request).await?
+        }
+        (admitted, _) => admitted?,
+    };
     super::service::auto_link_authorized(pool, &admitted, request.since, git).await
 }
 

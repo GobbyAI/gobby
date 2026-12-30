@@ -21,6 +21,7 @@ use gobby_terminals::frames::{
     ThemeDeclaration,
 };
 use gobby_terminals::inventory::InventoryQuery;
+use gobby_terminals::leases::Registry;
 use gobby_terminals::repository::{self, State, Terminal};
 use gobby_terminals::turn_observer::{OperatorWriteOutcome, TerminalTurnObserver};
 use gobby_terminals::write::{BoxFuture, Kind};
@@ -30,7 +31,7 @@ use gobby_terminals::ws::{
     TerminalLease, TerminalWs,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, OwnedMutexGuard, mpsc};
 use uuid::Uuid;
 
 use super::common::{Hub, terminal};
@@ -169,6 +170,11 @@ struct WriteProbe {
     gate: Option<WriteGate>,
 }
 
+/// A lease whose effects no test reaches.
+pub(super) fn idle_lease() -> Arc<TerminalLease> {
+    TerminalLease::new(Arc::new(Effects::new([], 0).0))
+}
+
 #[derive(Default)]
 struct WriteGate {
     started: Notify,
@@ -215,6 +221,7 @@ impl Effects {
 impl TerminalEffects for Effects {
     fn operator_write<'a>(
         &'a self,
+        _: &'a OwnedMutexGuard<()>,
         terminal: &'a Terminal,
         request: &'a OperatorWrite,
     ) -> BoxFuture<'a, Result<OperatorWriteOutcome, EffectUnavailable>> {
@@ -349,7 +356,8 @@ impl TerminalEffects for Effects {
     }
 }
 
-struct Published(mpsc::UnboundedSender<Value>);
+/// Refuses every broadcast once its receiver is gone.
+pub(super) struct Published(pub(super) mpsc::UnboundedSender<Value>);
 
 impl FramePublisher for Published {
     fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
@@ -1209,4 +1217,13 @@ async fn terminal_turn_observer_receives_one_write_then_ordered_relay_frames() {
             Some(TurnEvent::Frame(TERMINAL, id_uuid, frame.into()))
         );
     }
+}
+
+#[tokio::test]
+async fn a_lease_over_a_registry_shares_its_locks_and_viewers() {
+    let (effects, _) = Effects::new([], 0);
+    let (registry, _events) = Registry::new(16);
+    let registry = Arc::new(registry);
+    let lease = TerminalLease::over_registry(Arc::new(effects), Arc::clone(&registry));
+    assert!(Arc::ptr_eq(lease.registry(), &registry));
 }

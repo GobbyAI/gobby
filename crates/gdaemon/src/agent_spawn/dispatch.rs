@@ -1,6 +1,9 @@
 use std::num::NonZeroU32;
+use std::time::Duration;
 
 use gobby_agents::spawn_eligibility::MAX_AGENT_DEPTH;
+use gobby_ai::llm::endpoint_prepare::LaunchEndpoint;
+use gobby_runtime::secret_write::normalize_secret_name;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
@@ -12,10 +15,13 @@ use crate::node_commands::{
 };
 use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 
-use super::SpawnHost;
 use super::admission::Attempt;
 use super::preflight::Selection;
 use super::request::SpawnArgs;
+use super::{SpawnHost, SpawnIo};
+
+const SECRET_REFERENCE: &str = "$secret:";
+const NO_SECRET: &str = "The secret that the agent definition's api_token names is unavailable";
 
 const STANDING_SEAT_SUFFIX: &str = concat!(
     "\n\nThis is an interactive standing seat. Remain available between turns and tasks. ",
@@ -202,13 +208,75 @@ pub(super) fn payload(
     }
 }
 
+/// Whether an agent definition names a variable or a secret that is reserved for the daemon's own
+/// credentials. It also chooses the address, so it could send them anywhere. Nothing is read.
+pub(super) fn names_daemon_credentials(body: &Value) -> bool {
+    let fields = ["api_base", "api_token"].map(|field| body[field].as_str().unwrap_or_default());
+    let variable = fields
+        .iter()
+        .flat_map(|text| text.split("${").skip(1))
+        .filter_map(|reference| reference.split('}').next())
+        .any(|name| name == "DATABASE_URL" || name.starts_with("GOBBY_"));
+    // The secret store ignores the case of a name.
+    let secret = fields
+        .iter()
+        .flat_map(|text| text.split(SECRET_REFERENCE).skip(1))
+        .map(normalize_secret_name)
+        .any(|name| name == "database_url" || name.starts_with("gobby_"));
+    variable || secret
+}
+
+/// The key of an agent definition: the secret `$secret:NAME`, the daemon's variable `${NAME}`
+/// when that is the whole text, as in Python, or the text itself.
+pub(super) async fn own_key(
+    io: &dyn SpawnIo,
+    body: &Value,
+) -> Result<Option<String>, &'static str> {
+    let Some(token) = body["api_token"].as_str() else {
+        return Ok(None);
+    };
+    if let Some(name) = token.strip_prefix(SECRET_REFERENCE) {
+        let key = io.secret(name).await.filter(|key| !key.is_empty());
+        return key.map(Some).ok_or(NO_SECRET);
+    }
+    Ok(
+        match token
+            .strip_prefix("${")
+            .and_then(|name| name.strip_suffix('}'))
+        {
+            Some(name) => std::env::var(name).ok(),
+            None => Some(token.to_owned()),
+        },
+    )
+}
+
+/// Give a launch on this machine the address of its agent definition and the key read for it.
+pub(super) fn use_own_endpoint(payload: &mut SpawnPayload, body: &Value, key: Option<String>) {
+    payload.api_base = body["api_base"].as_str().map(str::to_owned);
+    payload.api_token = key;
+}
+
+/// Run a launch on a generation endpoint. Its address and key are replaced together, so that no
+/// other key reaches its server.
+pub(super) fn use_endpoint(payload: &mut SpawnPayload, endpoint: &LaunchEndpoint) {
+    payload.model = Some(endpoint.model.clone());
+    if endpoint.api_base.is_some() {
+        payload.api_base = endpoint.api_base.clone();
+        payload.api_token = endpoint.api_token.clone();
+    }
+    payload.codex_oss_provider = endpoint.codex_oss_provider.clone();
+    payload.codex_config_overrides = endpoint.codex_config_overrides.clone();
+    payload.extra_env.extend(endpoint.child_env.clone());
+}
+
 pub(super) async fn run(
     host: &SpawnHost,
     attempt: &Attempt,
     payload: SpawnPayload,
+    budget: Duration,
     prompt: Option<&mut crate::wake_host::LaunchRegistration<'_>>,
 ) -> LaunchOutcome {
-    let deadline = Instant::now() + PREPARE_TIMEOUT;
+    let deadline = Instant::now() + budget;
     let plan;
     let machine = attempt.identity.machine_id.to_string();
     let route = if attempt.identity.machine_id == host.machine {

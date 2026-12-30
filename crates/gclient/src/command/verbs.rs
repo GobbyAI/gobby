@@ -645,7 +645,7 @@ fn created_ref(result: &Value, key: &str) -> Result<String, CommandError> {
         .ok_or_else(|| CommandError::connection(format!("missing {key} in reply")))
 }
 
-fn output(result: Value, kind: OutputKind) -> Result<CommandOutput, CommandError> {
+pub(super) fn output(result: Value, kind: OutputKind) -> Result<CommandOutput, CommandError> {
     let status = if matches!(kind, OutputKind::Wait) {
         match result.get("reason").and_then(Value::as_str) {
             Some("matched") => 0,

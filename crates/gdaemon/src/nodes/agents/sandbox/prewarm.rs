@@ -102,6 +102,7 @@ fn apfs_clone(source: &Path, destination: &Path) -> bool {
         .args(["-c", "-R"])
         .arg(source)
         .arg(destination)
+        .env_clear()
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()

@@ -407,6 +407,61 @@ async fn refreshes_once_for_concurrent_sends() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_teams_chat_reply_requires_its_originating_verified_route_after_reload() -> Result<()> {
+    let auth = FakeHttp::serve(vec![token(), token()]);
+    let connector = FakeHttp::serve(vec![sent("same-route"), sent("unexpected")]);
+    let adapter = adapter(&auth, &connector)?;
+    let channel = config(1);
+    adapter.connect(&channel, &Secrets).await?;
+    let ingress = Ingress::new(channel.clone(), Arc::clone(&adapter));
+    let header = signed_header()?;
+    let activity = fixture()["input"].clone();
+    assert_eq!(ingress.deliver(&header, &activity).await?, 1);
+
+    let mut reply = outbound(DESTINATION, "Reply after reload");
+    reply.platform_thread_id = Some("root-17".into());
+    reply
+        .metadata
+        .insert("teams_reply_service_url".into(), json!(SERVICE));
+    adapter.disconnect().await?;
+    adapter.connect(&channel, &Secrets).await?;
+    assert_safe(
+        &adapter
+            .outbound(&reply)
+            .await
+            .expect_err("route lost on reload"),
+    );
+    assert_eq!(ingress.deliver(&header, &activity).await?, 1);
+    assert_eq!(
+        adapter.outbound(&reply).await?.as_deref(),
+        Some("same-route")
+    );
+
+    reply.metadata.insert(
+        "teams_reply_service_url".into(),
+        json!("https://smba.trafficmanager.net/emea/"),
+    );
+    assert_safe(&adapter.outbound(&reply).await.expect_err("route changed"));
+    reply
+        .metadata
+        .insert("teams_reply_service_url".into(), Value::Null);
+    assert_safe(
+        &adapter
+            .outbound(&reply)
+            .await
+            .expect_err("no originating route"),
+    );
+
+    assert_eq!(auth.finish().len(), 2);
+    let wires = connector.finish();
+    assert_eq!(wires.len(), 1);
+    assert_eq!(wires[0].path, ACTIVITY_PATH);
+    let body: Value = serde_json::from_slice(&wires[0].body)?;
+    assert_eq!(body["replyToId"], "root-17");
+    Ok(())
+}
+
+#[tokio::test]
 async fn sends_text_cards_and_proactive_activities() -> Result<()> {
     let auth = FakeHttp::serve(vec![token()]);
     let redirect = FakeHttp::serve(vec![sent("redirected")]);

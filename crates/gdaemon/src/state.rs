@@ -314,6 +314,12 @@ impl RuntimeState {
         }
         // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
         let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
+        if let Some(runtime) = families
+            .ctx
+            .extension::<gobby_chat::ws_heartbeat::ChatRuntime>()
+        {
+            supervisor.bind_chat(runtime, serve_pool.clone());
+        }
         #[cfg(unix)]
         let spawn_binding = families
             .ctx
@@ -354,6 +360,7 @@ impl RuntimeState {
             };
             // The lease's services start inside the lifetime, under the fence it admitted with.
             let mut services = None;
+            let owners = supervisor.owner_snapshot();
             let outcome = supervisor
                 .run_admitting(shutdown.clone(), async |fence| {
                     if let (Some(pool), Some(fence)) = (&serve_pool, &fence) {
@@ -366,7 +373,7 @@ impl RuntimeState {
                         &terminals,
                         &home,
                         self.write_token.clone(),
-                        &families,
+                        (&families, owners.as_deref()),
                         &native_routes,
                         fence,
                     )

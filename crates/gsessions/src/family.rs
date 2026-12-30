@@ -273,6 +273,11 @@ pub trait SessionsHost: Clone + Send + Sync + 'static {
     /// The installed agent definitions, `None` without a serve pool.
     fn definitions(&self) -> Option<Arc<dyn DefinitionCapabilities>>;
 
+    /// Verify the configured machine bearer of an admitted API-key caller.
+    fn proves_operator_variable_write<'a>(&'a self, _parts: &'a Parts) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
     /// Whether the request carries the operator's recovery key from this machine, whatever
     /// other credential it also carries.
     fn presents_recovery_key(&self, parts: &Parts) -> bool;

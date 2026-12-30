@@ -3,17 +3,17 @@ use std::io;
 use std::path::Path;
 use std::process::Output;
 
+use gobby_core::service_manager::{SYSTEMCTL, SYSTEMD_UNIT as UNIT};
+
 use super::unit_text::{invalid_value, is_home_setting, UnitHome};
 use super::{Manager, Verb};
-
-const UNIT: &str = "gobby-daemon.service";
 
 fn run(manager: &mut Manager<'_>, args: &[&str]) -> io::Result<Output> {
     let args: Vec<_> = std::iter::once("--user")
         .chain(args.iter().copied())
         .map(OsStr::new)
         .collect();
-    manager(Path::new("/usr/bin/systemctl"), &args)
+    manager(Path::new(SYSTEMCTL), &args)
 }
 
 fn checked(output: Output) -> io::Result<()> {

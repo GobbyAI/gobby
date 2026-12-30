@@ -177,14 +177,16 @@ async fn lock_input_authority(
             caller.user,
         ),
     };
-    // Cross-project authority comes from the agent tree, so its locks precede the terminal row.
-    let related = match caller {
-        InputCaller::ApiKey(caller) if caller.project != Some(bound.project_id) => {
-            lock_ancestry(tx, caller.session, target).await?
+    let ancestry = async {
+        match caller {
+            InputCaller::ApiKey(caller) if caller.project != Some(bound.project_id) => {
+                lock_ancestry(tx, caller.session, target).await
+            }
+            _ => Ok(false),
         }
-        _ => false,
     };
-    let Ok(binding) = lock_binding(tx, target, Some(principal), bound).await? else {
+    let Ok((binding, related)) = lock_binding(tx, target, Some(principal), bound, ancestry).await?
+    else {
         return Ok(None);
     };
     let mut machines = vec![bound.machine_id];

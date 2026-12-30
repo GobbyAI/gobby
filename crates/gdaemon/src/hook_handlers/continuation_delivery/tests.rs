@@ -26,6 +26,8 @@ use uuid::Uuid;
 use super::super::compact_continuation::ContinuationError;
 use super::*;
 
+mod compact_controls;
+
 const SESSION: Uuid = Uuid::from_u128(1);
 const PROMPT: &str = "Read your compact handoff and continue.";
 const COMMAND: &str = "/compact exact fixture guidance";
@@ -474,6 +476,23 @@ async fn uncertain_enter_preserves_the_pending_prompt() {
         host.script().operations,
         [Operation::Enter, Operation::Enter, Operation::Enter]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn owned_continuation_does_not_repeat_an_uncertain_enter() {
+    let host = TestHost::new(Script {
+        composer: held(PROMPT),
+        enter_result: TerminalWrite::Uncertain,
+        ..Script::default()
+    });
+    let delivery = ContinuationDelivery::new(&host);
+
+    assert_eq!(
+        delivery.submit_once(&target(), PROMPT).await.unwrap(),
+        TypedDelivery::SubmittedUnconfirmed
+    );
+    assert_eq!(host.script().composer, held(PROMPT));
+    assert_eq!(host.script().operations, [Operation::Enter]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1293,6 +1312,8 @@ fn run_native_held_by(
             _ => None,
         };
         let delivery = ContinuationDelivery::new(NativeContinuationHost {
+            compact_claim: None,
+            handoff_attempt: None,
             pool: &pool,
             writer: &writer,
             action_hold: hold.as_ref(),

@@ -374,14 +374,25 @@ async fn get_prefix_distinguishes_absence_and_ambiguity() {
         &format!("/api/memories/a1c532a9-bbbb?project_id={PROJECT}"),
     )
     .await;
-    execute(
-        &db,
-        format!(
-            "INSERT INTO memories (id, project_id, memory_type, content)
-             VALUES ('a1c532a9-cccc-4000-8000-000000000003', '{PROJECT}', 'fact', 'Visible collision')"
-        ),
-    )
-    .await;
+    let collisions = [
+        "a1c532a9-cccc-4000-8000-000000000003",
+        "a1c532a9-cccc-4000-8000-000000000004",
+        "a1c532a9-cccc-4000-8000-000000000005",
+        "a1c532a9-cccc-4000-8000-000000000006",
+        "a1c532a9-cccc-4000-8000-000000000007",
+    ];
+    for id in collisions {
+        execute(
+            &db,
+            format!(
+                "INSERT INTO memories (id, project_id, memory_type, content)
+                 VALUES ('{id}', '{PROJECT}', 'fact', 'Visible collision')"
+            ),
+        )
+        .await;
+        let (status, body) = get(family, &format!("/api/memories/{id}?project_id={PROJECT}")).await;
+        assert_eq!((status, &body["id"]), (StatusCode::OK, &json!(id)));
+    }
     let ambiguous = get(family, &scoped).await;
     assert_eq!(
         (
@@ -398,7 +409,10 @@ async fn get_prefix_distinguishes_absence_and_ambiguity() {
             (StatusCode::NOT_FOUND, json!({"detail": "Memory not found"})),
             (
                 StatusCode::CONFLICT,
-                json!({"detail": "Memory reference is ambiguous"})
+                json!({
+                    "detail": "Memory reference is ambiguous",
+                    "candidates": [MEMORY, collisions[0], collisions[1], collisions[2], collisions[3]],
+                })
             ),
         ),
     );

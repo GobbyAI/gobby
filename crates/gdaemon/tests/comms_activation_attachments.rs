@@ -7,6 +7,8 @@
 //! a known count: an admission refusal calls the adapter 0 times and writes no row, and a
 //! provider refusal calls it exactly once and leaves a failed message and its attachment row.
 
+#[path = "comms_activation_attachments/operator_reports.rs"]
+mod operator_reports;
 mod recorded_sends;
 
 #[path = "../../gcomms/tests/common/fake_http.rs"]
@@ -468,12 +470,33 @@ struct Operator {
     lookups: AtomicUsize,
     project: String,
     channel: ChannelConfig,
+    pause: Mutex<Option<LookupPause>>,
+}
+
+struct LookupPause {
+    at: usize,
+    started: Arc<tokio::sync::Notify>,
+    resume: Arc<tokio::sync::Notify>,
 }
 
 impl Operator {
     fn answer<T: Send + 'static>(&self, value: T) -> DirectoryCall<'_, T> {
-        self.lookups.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async move { Ok(value) })
+        let index = self.lookups.fetch_add(1, Ordering::SeqCst);
+        let pause = {
+            let mut slot = self.pause.lock().unwrap();
+            if slot.as_ref().is_some_and(|pause| pause.at == index) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        Box::pin(async move {
+            if let Some(pause) = pause {
+                pause.started.notify_one();
+                pause.resume.notified().await;
+            }
+            Ok(value)
+        })
     }
 }
 
@@ -657,13 +680,29 @@ impl Rig {
             lookups: AtomicUsize::new(0),
             project: project.to_string(),
             channel: channel(OPERATOR_CHANNEL, "telegram", operator_config),
+            pause: Mutex::default(),
         });
-        let tools = ToolRegistry::new(vec![Box::new(SendAttachmentTools::new(
-            pool.clone(),
-            Arc::new(DeliverySend::new(delivery.clone())),
-            directory.clone(),
-            machine.to_string(),
-        ))])?;
+        let sender = Arc::new(DeliverySend::new(delivery.clone()));
+        let reports = Arc::new(
+            gobby_daemon::comms_activation::operator_reports::OperatorReports::new(
+                pool.clone(),
+                directory.clone(),
+                sender.clone(),
+                machine,
+            ),
+        );
+        let tools = ToolRegistry::new(vec![
+            Box::new(
+                SendAttachmentTools::new(
+                    pool.clone(),
+                    sender,
+                    directory.clone(),
+                    machine.to_string(),
+                )
+                .with_reports(reports.clone()),
+            ),
+            Box::new(reports.as_ref().clone()),
+        ])?;
         let rig = Self {
             activation,
             adapter: adapter.clone(),
@@ -684,7 +723,7 @@ impl Rig {
             _dir: dir,
             _database: database,
         };
-        for channel in [&rig.a, &rig.b, &rig.c] {
+        for channel in [&rig.a, &rig.b, &rig.c, &rig.directory.channel] {
             rig.connect(channel, adapter.on(&channel.name)).await?;
         }
         rig.activation.runtime().activate(&rig.a).await?;
