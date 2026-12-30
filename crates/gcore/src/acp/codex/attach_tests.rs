@@ -426,6 +426,19 @@ impl CodexClient {
     ) -> Result<Self, ClientError> {
         Self::connect(options, CodexCallbacks::default()).await
     }
+
+    // Tests-first adapter: the existing RPC forwards a refusal as a protocol
+    // error. The passive read will translate only the matching readiness error.
+    async fn passive_active_turn_id(&self, thread_id: &str) -> Result<Option<String>, ClientError> {
+        let response = self
+            .shared
+            .request(
+                "thread/turns/list",
+                json!({"threadId": thread_id, "limit": 1, "itemsView": "summary"}),
+            )
+            .await?;
+        Ok(response["data"][0]["id"].as_str().map(str::to_owned))
+    }
 }
 
 #[tokio::test]
@@ -501,6 +514,64 @@ async fn passive_attachment_never_answers_provider_approval_or_input() {
     let (response, ()) = tokio::join!(client.account_status(), server);
     assert_eq!(response.unwrap(), json!({"ok": true}));
     client.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn passive_turn_read_keeps_unmaterialized_history_unknown_and_connection_open() {
+    let mut daemon = Daemon::start();
+    let connecting = tokio::spawn(CodexClient::connect_passive(
+        attach(&daemon.socket, daemon.dir.path()),
+        std::process::id(),
+    ));
+    let mut peer = daemon.peer().await;
+    let init = frame(&mut peer).await;
+    assert_eq!(init["method"], "initialize");
+    send(&mut peer, json!({"id": init["id"], "result": {}})).await;
+    assert_eq!(frame(&mut peer).await["method"], "initialized");
+    let client = timeout(WAIT, connecting).await.unwrap().unwrap().unwrap();
+
+    let server = async {
+        let refusal = |thread: &str| {
+            json!({
+                "code": -32600,
+                "message": format!("thread {thread} is not materialized yet; thread/turns/list is unavailable before first user message")
+            })
+        };
+        for reply in [
+            json!({"error": refusal("owned-thread")}),
+            json!({"error": refusal("different-thread")}),
+            json!({"result": {"data": [{"id": "active-turn", "status": "inProgress"}]}}),
+        ] {
+            let request = frame(&mut peer).await;
+            assert_eq!(request["method"], "thread/turns/list");
+            assert_eq!(
+                request["params"],
+                json!({"threadId": "owned-thread", "limit": 1, "itemsView": "summary"})
+            );
+            let mut reply = reply;
+            reply["id"] = request["id"].clone();
+            send(&mut peer, reply).await;
+        }
+    };
+    let reader = async {
+        let not_ready = client.passive_active_turn_id("owned-thread").await;
+        let unrelated = client.passive_active_turn_id("owned-thread").await;
+        let ready = client.passive_active_turn_id("owned-thread").await;
+        (not_ready, unrelated, ready)
+    };
+    let ((not_ready, unrelated, ready), ()) = timeout(WAIT, async { tokio::join!(reader, server) })
+        .await
+        .unwrap();
+    client.stop().await.unwrap();
+    assert!(
+        matches!(not_ready, Ok(None)),
+        "unmaterialized history must leave the turn unknown"
+    );
+    assert!(
+        unrelated.is_err(),
+        "a different thread's refusal is an error"
+    );
+    assert_eq!(ready.unwrap().as_deref(), Some("active-turn"));
 }
 
 #[tokio::test]
