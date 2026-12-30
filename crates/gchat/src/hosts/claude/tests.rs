@@ -403,6 +403,12 @@ impl ClaudePort for Fake {
             };
             Ok(ClaudeProcess {
                 cli_path: self.root.join("claude"),
+                supervisor: gobby_core::acp::SupervisorCommand {
+                    executable: std::env::var_os("GOBBY_TEST_ACP_SUPERVISOR")
+                        .expect("nextest gcore-child-fixtures provides the ACP supervisor")
+                        .into(),
+                    dispatch_arg: "--acp-supervisor".into(),
+                },
                 model,
                 sandbox_prepare,
                 parent_env: [("PATH".into(), path)].into(),

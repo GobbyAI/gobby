@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use super::super::launch::ProtocolChild;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 
@@ -548,7 +548,7 @@ fn closed() -> ClientError {
 pub(super) async fn run<R: AsyncRead + Unpin>(
     shared: Arc<Shared>,
     mut frames: FrameReader<R>,
-    child: Arc<tokio::sync::Mutex<Child>>,
+    child: Arc<tokio::sync::Mutex<ProtocolChild>>,
     events: EventSender,
 ) {
     let mut last_error_result: Option<Value> = None;
@@ -622,7 +622,7 @@ pub(super) async fn run<R: AsyncRead + Unpin>(
 /// `ProcessError`, or the `ResultError` that replaces it after an error result
 /// (`subprocess_cli.py:1129-1142`, `query.py:405-431`).
 async fn exit_failure(
-    child: &tokio::sync::Mutex<Child>,
+    child: &tokio::sync::Mutex<ProtocolChild>,
     last_error_result: Option<&Value>,
     credentials: &[String],
 ) -> Option<Failure> {

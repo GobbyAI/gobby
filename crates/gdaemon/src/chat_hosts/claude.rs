@@ -13,9 +13,10 @@ use gobby_chat::hosts::claude::ports::{
 };
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::ws_turn::TurnIdentity;
-use gobby_core::acp::ChildEnvironment;
 #[cfg(unix)]
 use gobby_core::acp::SandboxRequest;
+use gobby_core::acp::{ChildEnvironment, SupervisorCommand};
+use gobby_core::child::WATCHDOG_ARG;
 use gobby_core::config::context_delivery::page_room;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -252,6 +253,10 @@ impl ClaudeChatPort {
         ];
         Ok(ClaudeProcess {
             cli_path,
+            supervisor: SupervisorCommand {
+                executable: std::env::current_exe().map_err(|_| NO_CLI)?,
+                dispatch_arg: WATCHDOG_ARG.into(),
+            },
             model: None,
             sandbox_prepare: None,
             parent_env: child(env),
