@@ -24,7 +24,7 @@ pub mod platform;
 mod record;
 mod stop_hold;
 
-pub use checked_daemon::{CheckedDaemonIdentity, read_checked_daemon};
+pub use checked_daemon::{CheckedDaemonIdentity, read_checked_daemon, recorded_daemon_generation};
 pub use inheritance::{
     InheritedClaimError, InheritedClaimInput, LOCK_FD_ENV, LOCK_GENERATION_ENV, LOCK_ROLE_ENV,
     adopt_inherited_claim,

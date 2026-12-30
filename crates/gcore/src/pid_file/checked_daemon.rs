@@ -71,6 +71,30 @@ pub fn read_checked_daemon(pid_file: &Path) -> io::Result<Option<CheckedDaemonId
     }))
 }
 
+/// Reads the decimal generation of the recorded live daemon without touching the singleton lock,
+/// so it never refuses a daemon that is claiming the singleton at that moment.
+///
+/// This proves no lock holder. Confirm the result with [`read_checked_daemon`].
+///
+/// # Errors
+///
+/// Returns an I/O error if the singleton record cannot be read.
+pub fn recorded_daemon_generation(pid_file: &Path) -> io::Result<Option<String>> {
+    let mut file = match File::open(suffixed(pid_file, ".lock")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let raw = read_lock_bytes(&mut file)?;
+    // The checksum rejects a half-written record.
+    let Some((_, generation)) =
+        decode_record(&raw).and_then(|record| daemon_record_identity(pid_file, &record))
+    else {
+        return Ok(None);
+    };
+    Ok((read_lock_bytes(&mut file)? == raw).then(|| generation.to_string()))
+}
+
 pub(super) fn live_birth_time_bits(pid: u32) -> Option<u64> {
     let birth = process_birth_identity(pid)?.created_at;
     (birth.is_finite() && birth > 0.0).then_some(birth.to_bits())

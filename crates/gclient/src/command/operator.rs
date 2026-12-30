@@ -235,11 +235,15 @@ impl OperatorClient {
         identity: HeaderValue,
         force: bool,
         terminals: bool,
+        restart: bool,
     ) -> Result<OperatorReply, CommandError> {
-        let query = [
+        let mut query = vec![
             ("force", if force { "true" } else { "false" }),
             ("terminals", if terminals { "true" } else { "false" }),
         ];
+        if restart {
+            query.push(("restart_supervisor", "true"));
+        }
         let response = self
             .request_builder(
                 Method::POST,
@@ -259,6 +263,35 @@ impl OperatorClient {
         } else {
             Self::read_body(response, MAX_ERROR_BODY).await?
         };
+        Ok(OperatorReply {
+            status,
+            body: serde_json::from_slice(&bytes).ok(),
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        })
+    }
+
+    /// Ask the daemon to restart itself.
+    pub(super) async fn restart(
+        &self,
+        force: bool,
+        terminals: bool,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
+        let query = [
+            ("force", if force { "true" } else { "false" }),
+            ("terminals", if terminals { "true" } else { "false" }),
+        ];
+        let path = ["api", "admin", "restart"];
+        let response = self
+            .send(Method::POST, &path, &query, None, None, deadline)
+            .await?;
+        Self::bounded_reply(response).await
+    }
+
+    /// Read a bounded body for any status. A 503 on restart names a running shutdown there.
+    pub(super) async fn bounded_reply(response: Response) -> Result<OperatorReply, CommandError> {
+        let status = response.status();
+        let bytes = Self::read_body(response, MAX_ERROR_BODY).await?;
         Ok(OperatorReply {
             status,
             body: serde_json::from_slice(&bytes).ok(),

@@ -7,6 +7,7 @@ use std::time::Duration;
 use gobby_core::pid_file::{
     claim_pid_file, read_checked_daemon, CheckedDaemonIdentity, PidFileClaim, Role,
 };
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -14,7 +15,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use super::seat::send_restart;
-use super::{run, run_with_admission, OperatorContext, OperatorOutput};
+use super::{
+    answer, await_exit, is_newer, request, run, run_seat, run_with_admission, seat_address, Answer,
+    Halt, OperatorContext, OperatorOutput, LEFT_ALONE, WHOLE_DAEMON,
+};
 
 const PAYLOAD: &str = "eyJraW5kIjoiYWdlbnQifQ";
 const SIGNATURE: &str = "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI";
@@ -410,9 +414,214 @@ async fn a_failed_proof_stops_nothing() -> anyhow::Result<()> {
         "{}",
         output.stderr
     );
+    assert!(output.stdout.contains(LEFT_ALONE), "{}", output.stdout);
     assert_eq!(fixture.sent("/api/admin/restart"), 0);
     fixture.assert_left_running();
     Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_foreign_listener_never_gets_a_request() -> anyhow::Result<()> {
+    const CHILD: &str = "GOBBY_TEST_RESTART_FOREIGN_LISTENER";
+    if let Some(directory) = std::env::var_os(CHILD) {
+        // Another process listens on the daemon's port and reports any connection.
+        let directory = Path::new(&directory);
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port().to_string();
+        std::fs::write(directory.join("port.part"), port)?;
+        std::fs::rename(directory.join("port.part"), directory.join("port"))?;
+        listener.accept()?;
+        std::fs::write(directory.join("connected"), "")?;
+        return Ok(());
+    }
+    let fixture = Fixture::new(("200 OK", RESTARTING), false).await?;
+    let home = fixture.home.path();
+    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "command::restart::tests::a_foreign_listener_never_gets_a_request",
+        ])
+        .env(CHILD, home)
+        .kill_on_drop(true)
+        .spawn()?;
+    let port = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(port) = std::fs::read_to_string(home.join("port")) {
+                return port;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    std::fs::write(
+        home.join("bootstrap.yaml"),
+        format!("daemon_port: {port}\nbind_host: 127.0.0.1\n"),
+    )?;
+    let output = fixture.restart(READINESS).await?;
+    assert_eq!(output.exit, 1, "{}{}", output.stdout, output.stderr);
+    assert!(
+        output.stderr.contains("does not belong exclusively"),
+        "{}",
+        output.stderr
+    );
+    assert!(!home.join("connected").exists(), "the listener was dialled");
+    assert!(child.try_wait()?.is_none(), "the listener ended early");
+    fixture.assert_left_running();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_restart_stops_first_and_records_a_restart() -> anyhow::Result<()> {
+    // The fixture has no shutdown route, so the stop is refused and no start may follow.
+    let fixture = Fixture::new(("200 OK", RESTARTING), false).await?;
+    let output =
+        run_with_admission(&["--full".to_owned()], &fixture.context, READINESS, || None).await;
+    assert_eq!(output.exit, 1, "{}{}", output.stdout, output.stderr);
+    assert_eq!(fixture.sent("/api/admin/shutdown/checked"), 1);
+    assert_eq!(fixture.sent("restart_supervisor=true"), 1);
+    assert_eq!(fixture.sent("/api/admin/restart?"), 0);
+    let calls = std::fs::read_to_string(fixture.home.path().join("gdaemon-calls"))?;
+    assert_eq!(calls, "start-proof\n", "a start followed a refused stop");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn without_a_daemon_the_start_is_proved_again() -> anyhow::Result<()> {
+    let mut fixture = Fixture::new(("200 OK", RESTARTING), false).await?;
+    fixture.server.abort();
+    let _ = (&mut fixture.server).await;
+    let output = fixture.restart(READINESS).await?;
+    // The fixture's gdaemon only proves a start, so the start half cannot finish.
+    assert_eq!(output.exit, 1, "{}{}", output.stdout, output.stderr);
+    assert!(
+        output.stdout.contains("Daemon is not running"),
+        "{}",
+        output.stdout
+    );
+    assert_eq!(fixture.sent("/api/admin"), 0);
+    let calls = std::fs::read_to_string(fixture.home.path().join("gdaemon-calls"))?;
+    assert!(
+        calls.starts_with("start-proof\nstart-proof\nstart-proof\n"),
+        "two proofs before the stop and the start's own: {calls}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pending_handoff_refuses_without_wait() -> anyhow::Result<()> {
+    let held = r#"{"status":"handoff_pending","message":"A handoff is pending"}"#;
+    let fixture = Fixture::new(("409 Conflict", held), false).await?;
+    let output = fixture.restart(READINESS).await?;
+    assert_eq!(output.exit, 1, "{}{}", output.stdout, output.stderr);
+    assert!(output.stderr.contains("use --wait"), "{}", output.stderr);
+    assert_eq!(fixture.sent("/api/admin/restart"), 1);
+    fixture.assert_left_running();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_asks_again_until_the_route_accepts() {
+    let mut output = OperatorOutput::default();
+    let mut attempts = 0;
+    let accepted = request(true, &mut output, async || {
+        attempts += 1;
+        Ok(if attempts < 3 {
+            Answer::Held("A handoff is pending".into())
+        } else {
+            Answer::Accepted {
+                backend_pid: Some(7),
+            }
+        })
+    })
+    .await;
+    assert!(matches!(accepted, Ok(Some(7))));
+    assert_eq!(attempts, 3);
+    assert_eq!(output.stdout.matches("Waiting: ").count(), 1);
+}
+
+#[test]
+fn only_an_explicit_null_means_no_worker() {
+    let accepted = |body: serde_json::Value| match answer(StatusCode::OK, Some(&body)) {
+        Answer::Accepted { backend_pid } => Some(backend_pid),
+        Answer::Held(_) | Answer::Refused(_) => None,
+    };
+    assert_eq!(
+        accepted(json!({"status": "restarting", "backend_pid": null})),
+        Some(None)
+    );
+    assert_eq!(
+        accepted(json!({"status": "restarting", "backend_pid": 7})),
+        Some(Some(7))
+    );
+    for body in [
+        json!({"status": "restarting"}),
+        json!({"status": "restarting", "backend_pid": 0}),
+        json!({"status": "restarting", "backend_pid": "7"}),
+    ] {
+        assert_eq!(accepted(body.clone()), None, "{body}");
+    }
+}
+
+#[test]
+fn generations_compare_as_numbers() {
+    assert!(is_newer("10", "9"));
+    assert!(is_newer("18446744073709551617", "18446744073709551616"));
+    assert!(!is_newer("9", "9"));
+    assert!(!is_newer("9", "10"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_named_worker_must_exit() -> anyhow::Result<()> {
+    let mut worker = tokio::process::Command::new("/bin/sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = worker.id().expect("worker PID");
+    let soon = || tokio::time::Instant::now() + Duration::from_millis(300);
+    let running = await_exit(pid, soon()).await;
+    assert!(matches!(running, Err(Halt::Unconfirmed(_))));
+    worker.kill().await?;
+    assert!(await_exit(pid, soon()).await.is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_seat_cannot_restart_the_whole_daemon() {
+    // The home is absent and the refusal comes before any address or credential is read.
+    let home = Path::new("/nonexistent-gobby-home");
+    for option in ["--full", "--docker"] {
+        let output = run_seat(&[option.to_owned()], home).await;
+        assert_eq!(output.exit, 1, "{option}");
+        assert!(output.stderr.contains(WHOLE_DAEMON), "{}", output.stderr);
+    }
+    let both = run_seat(&["--force".to_owned(), "--wait".to_owned()], home).await;
+    assert_eq!(both.exit, 2);
+}
+
+#[test]
+fn a_seat_dials_only_plain_loopback() {
+    let address = |url: &str| seat_address(url).map(|address| address.to_string());
+    assert_eq!(
+        address("http://localhost:60887").as_deref(),
+        Some("127.0.0.1:60887")
+    );
+    assert_eq!(
+        address("http://[::1]:60887").as_deref(),
+        Some("[::1]:60887")
+    );
+    for url in [
+        "https://127.0.0.1:60887",
+        "http://192.0.2.1:60887",
+        "http://example.test:60887",
+        "127.0.0.1:60887",
+    ] {
+        assert_eq!(address(url), None, "{url}");
+    }
 }
 
 #[cfg(unix)]

@@ -12105,3 +12105,13 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
 - The vector is written again under the target project. For the graph, only the pending mark is proven.
+
+### Native `gobby restart` (#27373, dormant)
+
+Differences from Python:
+
+- Every 503 on the restart route refuses. Python falls through to a full stop and start.
+- Before the operator key is sent, the client proves that the daemon holding the singleton is the only listener on its port.
+- When the daemon names no worker to retire, a restart counts as done only under a higher singleton generation and after readiness. Without one it exits 1, requested but unconfirmed. The old daemon can still answer as ready right after it accepted.
+- The operator's real `--force` value reaches the route. Python's CLI always sends true, because it holds the handoff guard itself.
+- When the protected-run list cannot be read, `--force` says so and goes on, for stop and restart alike, as in Python. Without it, also with `--wait`, both refuse (Josh, December 29, 2026).

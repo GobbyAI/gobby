@@ -18,6 +18,11 @@ pub fn refusal(operation: &str, inherited_agent_token: bool) -> Option<&'static 
     refusal_with(operation, spawned, account_home)
 }
 
+/// Whether this CLI, still in its original environment, runs inside a spawned seat.
+pub fn caller_is_spawned() -> bool {
+    is_spawned(false, |name| std::env::var_os(name))
+}
+
 /// Checks admission for an unmarked test caller against a fixture-owned account home.
 #[cfg(feature = "activation-test-support")]
 pub fn refusal_for_test(
