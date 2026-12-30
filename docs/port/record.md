@@ -12223,3 +12223,11 @@ Native memory reads over REST still depend on Python for verified Session caller
 - `open_panes_outlive_the_daemon_that_started_them` stops the daemon's services and starts them again over one real gterm host, with the next lease epoch. The new services adopt the same host. The open pane keeps its process and its terminal row, and the new services read it, write to it and settle its end. A pane that exited in between is settled as exited after the start.
 - The test does not cover a pane that Python started. That is proven once in the isolated activation run.
 - Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
+
+### #27603 Terminal binding after a refused session start
+
+- A pane can be orphaned while its shell and CLI still run, for example after its terminal host was lost. A session start from that CLI kept no binding: native released it without comparing the terminals. Now native compares them. The binding stays when the pane is still the CLI's own, or when its shell cannot be read. It is released when the CLI runs on another terminal or the shell's process ID was reused.
+- An orphaned pane never takes a new binding. An exited pane releases as before.
+- A CLI on a different terminal than its pane's shell, such as one nested in another terminal program, stays refused as in Python. It gets no binding and no typed delivery, and its start still releases an earlier one.
+- This does not cover the binding that session gobby#23464 lost. That session ran in the nested layout.
+- Source only. It takes effect with the native session start.
