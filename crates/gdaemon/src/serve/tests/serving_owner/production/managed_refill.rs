@@ -142,7 +142,8 @@ async fn start(
             },
             &activation,
         )
-        .await,
+        .await
+        .expect("memory runtime installation"),
     );
     let consumer = context.extension::<ServingConsumer>().unwrap();
     let fence = arm_fence(pool, lease).await;

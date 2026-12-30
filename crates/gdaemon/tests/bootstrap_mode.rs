@@ -14,7 +14,7 @@ use assert_cmd::Command;
 use gobby_daemon::lifecycle::pid_file::{
     SERVICE_LAUNCH_ENV, SERVICE_NONCE_ENV, reserve_service_start,
 };
-use gobby_test_support::full_daemon::{checkout_python, test_hub_url_or_skip};
+use gobby_test_support::full_daemon::{checkout_python, required_test_hub_url};
 use gobby_test_support::hub_guard::check_test_hub;
 use gobby_test_support::ports::daemon_ports;
 use serde_json::{Value, json};
@@ -206,9 +206,7 @@ async fn serve_node_with_installed_bootstrap() -> Result<tempfile::TempDir> {
 #[test]
 fn supported_starts_pass() -> Result<()> {
     let env = |name: &str| std::env::var(name).ok();
-    let Some(hub) = test_hub_url_or_skip(&env) else {
-        return Ok(());
-    };
+    let hub = required_test_hub_url();
     ensure!(
         env("GOBBY_TEST_PROTECT").as_deref() == Some("1"),
         "test protection required"
