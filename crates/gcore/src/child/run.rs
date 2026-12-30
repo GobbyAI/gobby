@@ -255,7 +255,7 @@ pub struct Captured {
 pub enum Cleanup {
     /// The leader is reaped and the owned tree is gone.
     Confirmed,
-    /// The leader is reaped; its tree was not signalled (a successful `Return`).
+    /// The leader is reaped. The caller relies on it to manage its descendants.
     LeaderOnly,
     /// A budget expired; the reap duty continues on a detached thread.
     Unconfirmed,
@@ -292,7 +292,16 @@ pub enum RunOutcome {
 /// Run `spec` to its end, its deadline or its cancellation. A cancel already set, or a deadline
 /// already past, launches nothing.
 pub async fn run(spec: RunSpec<'_>, deadline: Instant, cancel: CancelSignal) -> RunOutcome {
-    run_shared(spec, None, deadline, cancel, None).await
+    run_shared(spec, None, Some(deadline), cancel, None).await
+}
+
+/// Run a Unix child that owns its cleanup. On cancellation send TERM to the
+/// child and wait for it to exit. The child remains responsible for its own
+/// subprocesses and for bounding individual operations.
+#[cfg(unix)]
+pub async fn run_cooperative(mut spec: RunSpec<'_>, cancel: CancelSignal) -> RunOutcome {
+    spec.leader_exit = LeaderExit::Return;
+    run_shared(spec, None, None, cancel, None).await
 }
 
 /// Require the full stdin write to succeed before reporting a zero exit as success.
@@ -303,7 +312,7 @@ pub async fn run_with_checked_stdin(
     cancel: CancelSignal,
 ) -> Result<RunOutcome, std::io::ErrorKind> {
     let (sent, received) = tokio::sync::oneshot::channel();
-    let outcome = run_shared(spec, None, deadline, cancel.clone(), Some(sent)).await;
+    let outcome = run_shared(spec, None, Some(deadline), cancel.clone(), Some(sent)).await;
     let RunOutcome::Exited {
         code: 0,
         capture,

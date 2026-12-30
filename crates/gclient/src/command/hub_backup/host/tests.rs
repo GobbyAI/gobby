@@ -44,7 +44,7 @@ while :; do sleep 0.1; done
             }
         })
         .await;
-        host.cancel.cancel();
+        host.interrupt.token().cancel();
         ready
     };
     let (output, ready) = tokio::join!(host.one_shot(&mut child), interrupt);

@@ -1,18 +1,18 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gobby_core::bootstrap::{self, HubDatabaseBootstrap};
 use gobby_core::child::{
-    CancelSignal, Capture, Captured, ChildSpec, EnvPolicy, LeaderExit, RunOutcome, RunSpec,
+    Capture, Captured, ChildSpec, Cleanup, EnvPolicy, LeaderExit, RunOutcome, RunSpec,
 };
-use gobby_core::pid_file::{probe_daemon_lock, CheckedDaemonIdentity, ProbeState, ProcessPresence};
-use tokio::signal::unix::{signal, SignalKind};
-use tokio::task::JoinHandle;
+use gobby_core::pid_file::{probe_daemon_lock, CheckedDaemonIdentity, ProbeState};
 
 use crate::command::comms::Console;
+use crate::command::offline_operation::{self, Interrupt};
 use crate::command::operator::{escape_terminal_multiline, OperatorClient};
 use crate::command::protected_runs::clear_proved_runs;
 use crate::command::restart::host::{prove_start, serving_daemon};
@@ -25,38 +25,24 @@ use super::{OperatorContext, OperatorOutput};
 mod tests;
 
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(120);
-const BACKUP_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
 pub(super) struct LiveHost<'a> {
     context: &'a OperatorContext,
     identity: OnceLock<CheckedDaemonIdentity>,
     bootstrap: OnceLock<HubDatabaseBootstrap>,
-    cancel: CancelSignal,
-    signals: Vec<JoinHandle<()>>,
+    interrupt: Interrupt,
+    cleanup_unconfirmed: AtomicBool,
 }
 
 impl<'a> LiveHost<'a> {
     pub(super) fn new(context: &'a OperatorContext) -> Self {
-        let cancel = CancelSignal::new();
-        let signals = [SignalKind::interrupt(), SignalKind::terminate()]
-            .into_iter()
-            .filter_map(|kind| signal(kind).ok())
-            .map(|mut incoming| {
-                let cancel = cancel.clone();
-                tokio::spawn(async move {
-                    if incoming.recv().await.is_some() {
-                        cancel.cancel();
-                    }
-                })
-            })
-            .collect();
         Self {
             context,
             identity: OnceLock::new(),
             bootstrap: OnceLock::new(),
-            cancel,
-            signals,
+            interrupt: Interrupt::default(),
+            cleanup_unconfirmed: AtomicBool::new(false),
         }
     }
 
@@ -99,14 +85,6 @@ impl<'a> LiveHost<'a> {
             .await
             .map_err(|error| error.to_string())?
             .map_err(|error| format!("Cannot inspect the daemon singleton: {error}"))
-    }
-}
-
-impl Drop for LiveHost<'_> {
-    fn drop(&mut self) {
-        for signal in &self.signals {
-            signal.abort();
-        }
     }
 }
 
@@ -192,7 +170,7 @@ impl Host for LiveHost<'_> {
     }
 
     async fn stop(&self, force: bool, wait: bool) -> Result<(), String> {
-        if self.cancel.is_cancelled() {
+        if self.interrupt.token().is_cancelled() {
             return Err("Hub backup was interrupted before shutdown".into());
         }
         self.admission()?;
@@ -204,20 +182,7 @@ impl Host for LiveHost<'_> {
     }
 
     async fn original_daemon_gone(&self) -> Result<bool, String> {
-        let original = self.original()?.clone();
-        let presence = tokio::task::spawn_blocking(move || original.presence())
-            .await
-            .map_err(|error| error.to_string())?;
-        match presence {
-            ProcessPresence::Same => Ok(false),
-            ProcessPresence::Unknown => {
-                Err("the original daemon PID and birth could not be checked".into())
-            }
-            ProcessPresence::Gone if self.state().await? == ProbeState::Absent => Ok(true),
-            ProcessPresence::Gone => {
-                Err("another generation or reservation holds the singleton".into())
-            }
-        }
+        offline_operation::original_daemon_gone(self.pid_file(), self.original()?.clone()).await
     }
 
     async fn one_shot(&self, command: &mut Command) -> OperatorOutput {
@@ -246,11 +211,6 @@ impl Host for LiveHost<'_> {
                     overlay: environment,
                 },
             );
-        let limit = if command.get_args().nth(1) == Some(OsStr::new("preflight")) {
-            PREFLIGHT_LIMIT
-        } else {
-            BACKUP_LIMIT
-        };
         let spec = RunSpec {
             child,
             stdin: None,
@@ -258,8 +218,19 @@ impl Host for LiveHost<'_> {
             stderr: Capture::Head(OUTPUT_LIMIT),
             leader_exit: LeaderExit::Return,
         };
-        let result =
-            gobby_core::child::run(spec, Instant::now() + limit, self.cancel.clone()).await;
+        let result = if command.get_args().nth(1) == Some(OsStr::new("preflight")) {
+            gobby_core::child::run(
+                spec,
+                Instant::now() + PREFLIGHT_LIMIT,
+                self.interrupt.token().clone(),
+            )
+            .await
+        } else {
+            if let Err(reason) = self.interrupt.arm() {
+                return failed(&reason);
+            }
+            gobby_core::child::run_cooperative(spec, self.interrupt.token().clone()).await
+        };
         let bootstrap =
             bootstrap::private::read(&self.context.gobby_home.join("bootstrap.yaml")).ok();
         match result {
@@ -269,16 +240,25 @@ impl Host for LiveHost<'_> {
             RunOutcome::Signaled {
                 signal, capture, ..
             } => child_output(signal.saturating_add(128), capture, bootstrap.as_ref()),
-            RunOutcome::Cancelled { .. } => OperatorOutput {
-                exit: 130,
-                ..failed("Hub backup was interrupted")
-            },
+            RunOutcome::Cancelled { capture, cleanup } => {
+                if cleanup == Cleanup::Unconfirmed {
+                    self.cleanup_unconfirmed.store(true, Ordering::Relaxed);
+                }
+                let mut output = failed("Hub backup was interrupted");
+                output.exit = 130;
+                let stderr = child_stderr(&capture.stderr, bootstrap.as_ref());
+                output.stderr.push_str(&stderr);
+                output
+            }
             RunOutcome::TimedOut { .. } => failed("The hub-backup child timed out"),
             _ => failed("The hub-backup child could not complete"),
         }
     }
 
     async fn start(&self) -> Result<(), String> {
+        if self.cleanup_unconfirmed.load(Ordering::Relaxed) {
+            return Err("the hub-backup child did not confirm exit".into());
+        }
         match self.state().await? {
             ProbeState::Absent => {}
             _ => return Err("a daemon or reservation already owns the singleton".into()),
@@ -320,14 +300,17 @@ fn child_output(
     let Ok(stdout) = String::from_utf8(capture.stdout) else {
         return failed("The hub-backup child gave invalid output");
     };
-    let stderr = String::from_utf8_lossy(&capture.stderr);
-    let stderr = match bootstrap {
-        Some(bootstrap) => start::startup_text(&stderr, bootstrap),
-        None => escape_terminal_multiline(&stderr).into_owned(),
-    };
     OperatorOutput {
         exit: code,
         stdout,
-        stderr,
+        stderr: child_stderr(&capture.stderr, bootstrap),
+    }
+}
+
+fn child_stderr(bytes: &[u8], bootstrap: Option<&HubDatabaseBootstrap>) -> String {
+    let stderr = String::from_utf8_lossy(bytes);
+    match bootstrap {
+        Some(bootstrap) => start::startup_text(&stderr, bootstrap),
+        None => escape_terminal_multiline(&stderr).into_owned(),
     }
 }
