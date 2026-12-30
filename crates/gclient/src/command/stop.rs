@@ -17,7 +17,7 @@ use super::daemon_probe::serving_daemon;
 use super::install_assets::managed_services_assets;
 use super::operator::{escape_terminal_text, status_error, OperatorClient, OperatorOutput};
 use super::operator_dispatch::OperatorContext;
-use super::protected_runs::clear_proved_runs;
+use super::protected_runs::{clear_proved_runs, unknown_runs};
 use super::restart::seat_address;
 use super::service::{recover_service_stop, service_stop_hold_refusal, ServiceStopRecovery};
 
@@ -175,22 +175,33 @@ async fn stop(
     if let Some(identity) = identity {
         let (port, client) = local_daemon(context)?;
         let prove = async || prove_serving(&pid_file, port, &identity).await;
-        if !clear_proved_runs(
-            &client,
-            prove,
-            options.force,
-            options.wait,
-            |message, error| step(output, message, error),
-        )
-        .await
-        {
-            output.exit = 1;
-            return Ok(());
+        // No route can take this stop. `gdaemon` proves the missing listener again.
+        let unheard = options.force
+            && !options.terminals
+            && matches!(serving_daemon(&pid_file, port).await, Ok(None));
+        if unheard {
+            step(output, &unknown_runs("the daemon has no listener"), false);
+            if !signal_stop(context, &identity, options, output).await? {
+                return Err("a handoff is pending".into());
+            }
+        } else {
+            if !clear_proved_runs(
+                &client,
+                prove,
+                options.force,
+                options.wait,
+                |message, error| step(output, message, error),
+            )
+            .await
+            {
+                output.exit = 1;
+                return Ok(());
+            }
+            request_stop(
+                context, &client, &pid_file, &identity, options, output, prove,
+            )
+            .await?;
         }
-        request_stop(
-            context, &client, &pid_file, &identity, options, output, prove,
-        )
-        .await?;
         finish_stop(&identity, || remove_service(context, &identity)).await?;
         step(output, "Daemon stopped", false);
     } else {
@@ -361,7 +372,7 @@ async fn request_stop(
                 );
             }
             (StatusCode::SERVICE_UNAVAILABLE, _) => {
-                if signal_stop(context, identity, options.force, output).await? {
+                if signal_stop(context, identity, options, output).await? {
                     return Ok(());
                 }
             }
@@ -392,7 +403,7 @@ async fn request_stop(
 async fn signal_stop(
     context: &OperatorContext,
     identity: &CheckedDaemonIdentity,
-    force: bool,
+    options: &Options,
     output: &mut OperatorOutput,
 ) -> Result<bool, String> {
     let gdaemon = context.gdaemon().map_err(|error| error.message)?;
@@ -402,8 +413,11 @@ async fn signal_stop(
         .ok_or("invalid Gobby home path")?;
     let identity = serde_json::to_string(identity).map_err(|error| error.to_string())?;
     let mut arguments = vec!["stop-signal", "--identity", &identity];
-    if force {
+    if options.force {
         arguments.push("--force");
+    }
+    if options.restart {
+        arguments.push("--restart");
     }
     let reply = gdaemon
         .read(arguments, &[("GOBBY_HOME", home)])

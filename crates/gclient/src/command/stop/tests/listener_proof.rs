@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 
 use tokio::process::Child;
+use tokio::sync::oneshot;
 
 use super::super::super::protected_runs::clear_proved_runs;
 use super::*;
@@ -81,6 +82,71 @@ async fn assert_no_request(listener: &MockListener, case: &str) {
     );
 }
 
+fn block_worker() -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+    let (release, released) = oneshot::channel();
+    let (started, entered) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = started.send(());
+        let _ = released.blocking_recv();
+    });
+    (release, entered)
+}
+
+#[test]
+fn an_identity_change_during_listener_inspection_gets_no_shutdown() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let home = tempfile::tempdir()?;
+            let (claim, identity) = holder(home.path())?;
+            let (listener, context, port) = daemon(home.path()).await?;
+            let pid_file = home.path().join("gobby.pid");
+            let (_, client) = local_daemon(&context).map_err(anyhow::Error::msg)?;
+            let mut output = OperatorOutput::default();
+            let options = Options::default();
+            let mut request = std::pin::pin!(request_stop(
+                &context,
+                &client,
+                &pid_file,
+                &identity,
+                &options,
+                &mut output,
+                async || prove_serving(&pid_file, port, &identity).await,
+            ));
+
+            let (mut release, entered) = block_worker();
+            entered.await?;
+            // Drain the request's identity check and then the proof's first read.
+            // A queued blocker follows each read on the single blocking worker.
+            for _ in 0..2 {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                let (next, entered) = block_worker();
+                drop(release);
+                entered.await?;
+                release = next;
+            }
+            // Start the listener inspection, then replace the claim before it can finish.
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+            drop(claim);
+            let (_replacement, current) = holder(home.path())?;
+            assert_ne!(current, identity);
+            drop(release);
+
+            let result = tokio::select! {
+                result = &mut request => result,
+                accepted = listener.accept() => anyhow::bail!("shutdown dialled the listener: {accepted:?}"),
+            };
+            assert_eq!(
+                result.as_ref().map_err(String::as_str),
+                Err("the daemon identity changed during the listener check"),
+            );
+            assert_no_request(&listener, "identity changed during listener inspection").await;
+            Ok(())
+        })
+}
+
 /// Receives a request to `path` that carries the operator key.
 async fn receive_keyed(listener: &MockListener, path: &str) -> anyhow::Result<TcpStream> {
     let (request, socket) = receive(listener).await?;
@@ -122,10 +188,12 @@ async fn a_foreign_or_shared_listener_is_never_polled() -> anyhow::Result<()> {
                 (child.id().context("fixture holder ended")?, None, child)
             };
 
+            refusing_gdaemon(&context)?;
             let output = stop(flag, &context).await;
             assert_no_request(&listener, &case).await;
             let expected = format!("Refusing to stop the daemon: {}", not_exclusive(port, pid));
             assert_refused(&output, &expected, &case);
+            assert_no_signal(home.path(), &case);
         }
     }
     Ok(())
@@ -254,22 +322,77 @@ async fn an_outside_address_is_never_dialled() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A `gdaemon` that records its arguments and refuses. A confirmed signal would end in the
+/// user's own service manager.
+fn refusing_gdaemon(context: &OperatorContext) -> anyhow::Result<()> {
+    fs::create_dir(&context.bin_dir)?;
+    let gdaemon = context.bin_dir.join("gdaemon");
+    fs::write(
+        &gdaemon,
+        br#"#!/bin/sh
+printf '%s\n' "$@" >> "$GOBBY_HOME/arguments"
+printf '%s\n' '{"status":"refused","reason":"fixture"}'
+"#,
+    )?;
+    fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn assert_no_signal(home: &Path, case: &str) {
+    assert!(
+        !home.join("arguments").exists(),
+        "{case}: gdaemon was asked for a signal"
+    );
+}
+
+/// Stops a recorded daemon whose configured port has no listener.
+async fn stop_without_listener(
+    home: &Path,
+    flag: &str,
+) -> anyhow::Result<(OperatorOutput, CheckedDaemonIdentity)> {
+    let (_claim, identity) = holder(home)?;
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    bootstrap(
+        home,
+        Ipv4Addr::LOCALHOST.into(),
+        closed.local_addr()?.port(),
+    )?;
+    drop(closed);
+    let (configured, context) = outside(home).await?;
+    refusing_gdaemon(&context)?;
+    let output = stop(flag, &context).await;
+    assert_no_request(&configured, flag).await;
+    Ok((output, identity))
+}
+
 #[tokio::test]
 async fn a_daemon_without_a_listener_gets_no_request() -> anyhow::Result<()> {
-    for flag in ["", "--force"] {
+    for flag in ["", "--wait", "--force --terminals"] {
         let home = tempfile::tempdir()?;
-        let (_claim, _) = holder(home.path())?;
-        let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        bootstrap(
-            home.path(),
-            Ipv4Addr::LOCALHOST.into(),
-            closed.local_addr()?.port(),
-        )?;
-        drop(closed);
-        let (configured, context) = outside(home.path()).await?;
-        let output = stop(flag, &context).await;
-        assert_no_request(&configured, flag).await;
+        let (output, _) = stop_without_listener(home.path(), flag).await?;
         assert_refused(&output, "Refusing to stop", flag);
+        assert_no_signal(home.path(), flag);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_forced_stop_without_a_listener_asks_for_the_signal() -> anyhow::Result<()> {
+    let flag = "--force";
+    let home = tempfile::tempdir()?;
+    let (output, identity) = stop_without_listener(home.path(), flag).await?;
+    assert_refused(&output, "was not signalled (fixture)", flag);
+    let unknown = "proceeding without knowing whether a cron run is active";
+    assert!(output.stdout.contains(unknown), "{}", output.stdout);
+
+    let arguments = fs::read_to_string(home.path().join("arguments"))?;
+    let arguments: Vec<&str> = arguments.lines().collect();
+    assert_eq!(arguments.len(), 4, "{arguments:?}");
+    assert_eq!(arguments[..2], ["stop-signal", "--identity"]);
+    assert_eq!(
+        serde_json::from_str::<CheckedDaemonIdentity>(arguments[2])?,
+        identity
+    );
+    assert_eq!(arguments[3], flag);
     Ok(())
 }

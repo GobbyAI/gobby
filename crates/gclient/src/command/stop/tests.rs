@@ -352,7 +352,16 @@ async fn answer_unavailable(
 ) -> anyhow::Result<()> {
     loop {
         let (request, socket) = receive(listener).await?;
-        assert_checked(&request, identity, options.force, options.terminals);
+        if options.restart {
+            let query = format!(
+                "?force={}&terminals=false&restart_supervisor=true ",
+                options.force
+            );
+            let line = request.lines().next().unwrap_or_default();
+            anyhow::ensure!(line.contains(&query), "{line}");
+        } else {
+            assert_checked(&request, identity, options.force, options.terminals);
+        }
         reply(socket, "503 Service Unavailable", body).await?;
     }
 }
@@ -485,6 +494,25 @@ async fn an_unavailable_daemon_is_stopped_by_the_proven_signal() -> anyhow::Resu
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restart_reaches_the_proven_signal() -> anyhow::Result<()> {
+    for (force, rest) in [
+        (false, &["--restart"][..]),
+        (true, &["--force", "--restart"][..]),
+    ] {
+        let options = Options {
+            force,
+            restart: true,
+            ..Options::default()
+        };
+        let seen = unavailable_shutdown(true, options, &[r#"{"status":"signalled"}"#]).await?;
+        assert_eq!(seen.result, Ok(()), "force={force}");
+        assert_eq!(seen.arguments[3..], *rest, "force={force}");
     }
     Ok(())
 }

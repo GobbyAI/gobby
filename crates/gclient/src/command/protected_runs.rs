@@ -237,13 +237,7 @@ fn checked_runs(
         ),
     };
     if force {
-        step(
-            &format!(
-                "The daemon's protected-run answer is unknown ({reason}); \
-                 proceeding without knowing whether a cron run is active"
-            ),
-            false,
-        );
+        step(&unknown_runs(&reason), false);
         return Some(Vec::new());
     }
     step(
@@ -251,6 +245,14 @@ fn checked_runs(
         true,
     );
     None
+}
+
+/// What a forced stop says when it cannot learn the protected runs.
+pub(super) fn unknown_runs(reason: &str) -> String {
+    format!(
+        "The daemon's protected-run answer is unknown ({reason}); \
+         proceeding without knowing whether a cron run is active"
+    )
 }
 
 #[cfg(test)]
