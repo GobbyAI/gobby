@@ -324,20 +324,27 @@ fn path_fact(checkout: &RegisteredCheckout, entry: FileEntry) -> Result<PathFact
             return Err(invalid_reply());
         }
     }
+    let mut nested_project = false;
+    if let Some(root) = entry.project_root.as_deref().map(Path::new) {
+        let normalized_root = lexical_normal(root);
+        if !root.is_absolute()
+            || !normalized_root.starts_with(&checkout.root)
+            || !normalized.starts_with(&normalized_root)
+        {
+            return Err(invalid_reply());
+        }
+        nested_project = normalized_root != checkout.root;
+    }
     // Linked worktrees can share a common dir outside the admitted root. Hooks compare
     // this path as a repository fact; every read still goes through the registered checkout.
     if entry
         .git_common_dir
         .as_deref()
         .is_some_and(|dir| entry.checkout_root.is_none() || !Path::new(dir).is_absolute())
-        || entry.project_root.as_deref().is_some_and(|root| {
-            let root = Path::new(root);
-            !root.is_absolute() || lexical_normal(root) != checkout.root
+        || entry.project_id.as_deref().is_some_and(|id| {
+            !id.parse::<Uuid>()
+                .is_ok_and(|id| nested_project || id == checkout.project)
         })
-        || entry
-            .project_id
-            .as_deref()
-            .is_some_and(|id| id.parse::<Uuid>().ok() != Some(checkout.project))
     {
         return Err(invalid_reply());
     }

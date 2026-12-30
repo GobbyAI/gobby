@@ -32,6 +32,8 @@ use crate::hook_execution::{
 const ROOT: &str = "/srv/node-app";
 const HOME: &str = "/srv/node-home";
 const TEMP: &str = "/srv/node-temp";
+const NESTED_ROOT: &str = "/srv/node-app/nested";
+const NESTED_PROJECT: &str = "93000000-0000-0000-0000-000000000001";
 
 #[derive(Default)]
 struct Node {
@@ -126,6 +128,7 @@ fn file_fact(path: String, checkout: &str) -> FileEntry {
         format!("{ROOT}/{}", path.trim_start_matches("./"))
     };
     let inside = Path::new(&resolved).starts_with(ROOT);
+    let nested = Path::new(&resolved).starts_with(NESTED_ROOT);
     FileEntry {
         path,
         resolved,
@@ -136,8 +139,8 @@ fn file_fact(path: String, checkout: &str) -> FileEntry {
         },
         checkout_root: inside.then(|| checkout.to_owned()),
         git_common_dir: inside.then(|| "/srv/main-app/.git".to_owned()),
-        project_root: inside.then(|| ROOT.to_owned()),
-        project_id: inside.then(|| NODE_PROJECT.to_owned()),
+        project_root: inside.then(|| if nested { NESTED_ROOT } else { ROOT }.to_owned()),
+        project_id: inside.then(|| if nested { NESTED_PROJECT } else { NODE_PROJECT }.to_owned()),
         data: None,
         truncated: false,
     }
@@ -223,14 +226,14 @@ fn remote_shell_path_facts_reach_the_admitted_checkout() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
     let node = Arc::new(Node::default());
-    let delivery = remote_shell("bash ./deploy.sh")?;
+    let delivery = remote_shell("bash ./nested/deploy.sh")?;
     let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
     let requests = node.requests.lock().unwrap();
     let machine = uuid(NODE)?;
     assert!(
         requests.iter().any(|(_, read)| matches!(&read.query,
             CheckoutQuery::Files { paths, read_limit: None }
-            if paths.iter().any(|path| path.ends_with("deploy.sh"))
+            if paths.iter().any(|path| path.ends_with("nested/deploy.sh"))
         )),
         "shell path facts were never requested: {requests:?}"
     );
