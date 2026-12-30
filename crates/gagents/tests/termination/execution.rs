@@ -449,6 +449,10 @@ fn finish_from_watchdog(
 #[test]
 fn watchdog_withdraws_its_unissued_stop_if_eligibility_changes_during_capture() {
     let (fixture, run) = seeded("running", "live");
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET result = NULL WHERE id = '{}'",
+        run.id
+    ));
     let terminal = FakeTerminal::live();
     let (outcome, deliveries) =
         finish_from_watchdog(&fixture, &run, &terminal, false, async || {
@@ -489,6 +493,10 @@ fn watchdog_withdraws_its_unissued_stop_if_eligibility_changes_during_capture() 
 #[test]
 fn watchdog_owns_its_intent_through_the_dispatch_deadline_then_withdraws_it() {
     let (fixture, run) = seeded("running", "live");
+    fixture.change_binding(&format!(
+        "UPDATE agent_runs SET result = NULL WHERE id = '{}'",
+        run.id
+    ));
     let terminal = FakeTerminal::live();
     let reconciliation = fixture.armed_pool("gobby-gdaemon-watchdog-rival");
     let recorder = Recorder::new(&fixture, run.id, false);
