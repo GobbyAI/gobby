@@ -14,6 +14,7 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use gobby_core::{
+    embedding_generation::ServingGeneration,
     falkor::GraphClient,
     family::{FamilyContext, LeaseState, lifecycle::HookError},
     postgres_pool::{FenceCapture, Pool, TransactionError},
@@ -34,7 +35,7 @@ use crate::{
     mcp::surface::class,
     search::{open_graph, run_cypher},
     store::{MemoryStore, RECORD, Result, StoreError, decode},
-    write::projection::reconcile_vector,
+    write::projection::reconcile_vector_for,
 };
 
 /// The recovery slot this repair serves.
@@ -177,13 +178,16 @@ impl NativeRecoveryStep for Repair {
     }
 }
 
-/// One retry-safe pass. Fails when PostgreSQL, the configured graph or the lease is unavailable.
-async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
+async fn repair_pending_vectors(
+    store: &MemoryStore,
+    generation: Option<&ServingGeneration>,
+    check: impl Fn() -> Result<()>,
+) -> Result<(usize, usize)> {
     let mut vectors_repaired = 0;
     let mut failures = 0;
     for row in pending_vectors(store).await? {
-        ensure_lease(ctx)?;
-        match reconcile_vector(store, &row).await {
+        check()?;
+        match reconcile_vector_for(store, &row, generation).await {
             Ok(true) => vectors_repaired += 1,
             Ok(false) => {}
             Err(error) => {
@@ -195,6 +199,35 @@ async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
             }
         }
     }
+    Ok((vectors_repaired, failures))
+}
+
+/// Refill flagged memory vectors after the managed generation is serving.
+pub async fn refill_pending_vectors(
+    pool: Arc<Pool>,
+    ctx: FamilyContext,
+    generation: &ServingGeneration,
+) {
+    let store = MemoryStore::new(pool, ctx);
+    if let Err(error) = repair_pending_vectors(&store, Some(generation), || {
+        generation
+            .lease
+            .assert_serving()
+            .map_err(|_| StoreError::Projection("memory serving lease is not active"))
+    })
+    .await
+    {
+        tracing::warn!(
+            error_class = class(&error),
+            "Managed memory vector refill stopped"
+        );
+    }
+}
+
+/// One retry-safe pass. Fails when PostgreSQL, the configured graph or the lease is unavailable.
+async fn repair(store: &MemoryStore, ctx: &FamilyContext) -> Result<()> {
+    let (vectors_repaired, mut failures) =
+        repair_pending_vectors(store, None, || ensure_lease(ctx)).await?;
     let graph = match store.settings().graph_store() {
         Some(graph) => match graph.resolve(ctx).await {
             Ok(graph) => repair_graph(store, ctx, graph).await,
