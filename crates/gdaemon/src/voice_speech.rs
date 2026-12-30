@@ -10,6 +10,7 @@ use gobby_voice::attached::{AttachedSpeech, ReplySpeech};
 use gobby_voice::engine::SpeechEngine;
 use gobby_voice::reply_speech::EngineSpeech;
 use gobby_voice::stream::{FrameReceipt, Listener, ListenerOutcome, ListenerWire};
+use gobby_voice::ws_models::VoiceModelRuntime;
 use serde_json::json;
 
 use crate::websocket::broker::{BroadcastBroker, ConnectionId};
@@ -18,11 +19,14 @@ use crate::websocket::broker::{BroadcastBroker, ConnectionId};
 pub const DEFAULT_CHUNK_CHARS: usize = 180;
 
 /// Adapts admitted web turns to the shared session listener and speech worker.
-pub struct WebChatSpeech(Arc<AttachedSpeech>);
+pub struct WebChatSpeech {
+    attached: Arc<AttachedSpeech>,
+    models: Arc<VoiceModelRuntime>,
+}
 
 impl WebChatSpeech {
-    pub fn new(speech: Arc<AttachedSpeech>) -> Self {
-        Self(speech)
+    pub fn new(attached: Arc<AttachedSpeech>, models: Arc<VoiceModelRuntime>) -> Self {
+        Self { attached, models }
     }
 }
 
@@ -33,7 +37,7 @@ impl ChatSpeech for WebChatSpeech {
         session_id: &'a str,
         enabled: bool,
     ) -> BoxFut<'a, ()> {
-        Box::pin(self.0.set_speech(connection, session_id, enabled))
+        Box::pin(self.attached.set_speech(connection, session_id, enabled))
     }
 
     fn final_reply<'a>(
@@ -43,13 +47,21 @@ impl ChatSpeech for WebChatSpeech {
         text: &'a str,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            self.0
-                .queue_chat_reply(&target.session_id, &target.conversation_id, reply_id, text);
+            self.attached.queue_chat_reply(
+                &target.session_id,
+                &target.conversation_id,
+                reply_id,
+                text,
+            );
         })
     }
 
     fn stop<'a>(&'a self, session_id: &'a str) -> BoxFut<'a, ()> {
-        Box::pin(self.0.stop(session_id))
+        Box::pin(self.attached.stop(session_id))
+    }
+
+    fn last_web_chat_released(&self) {
+        self.models.unload();
     }
 }
 
