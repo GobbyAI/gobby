@@ -226,11 +226,15 @@ fn ordinary_browser_creates_memory_natively_through_rest_without_a_logical_sessi
         "the Python worker handled the browser Memory write"
     );
     let rows = harness.query(
-        "SELECT source_session_id::text FROM memories WHERE content = $1",
+        "SELECT project_id::text, source_session_id::text FROM memories WHERE content = $1",
         &[&content],
     );
     assert_eq!(rows.len(), 1, "one browser Memory write persisted");
-    assert_eq!(rows[0].get::<_, Option<String>>(0), None);
+    assert_eq!(
+        rows[0].get::<_, String>(0),
+        gobby_core::project::PERSONAL_PROJECT_ID
+    );
+    assert_eq!(rows[0].get::<_, Option<String>>(1), None);
     harness.teardown();
     Ok(())
 }
