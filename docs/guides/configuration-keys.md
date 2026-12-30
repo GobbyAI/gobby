@@ -550,6 +550,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `metrics.list_limit` | `integer` | `10000` | — | live | public | Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list). |
 
+### node_checkouts
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `node_checkouts.marker_max_bytes` | `integer` | `1048576` | ≥ `1`, ≤ `8388608` | live | public | Maximum project marker bytes read when admitting a node checkout. |
+
 ### node_reports
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |

@@ -2,6 +2,8 @@
 pub mod admission_api;
 pub mod agents;
 pub mod channel;
+#[cfg(all(test, unix))]
+mod checkout_read;
 pub mod checkouts;
 pub mod code_index_warning;
 pub mod detection_manifests;

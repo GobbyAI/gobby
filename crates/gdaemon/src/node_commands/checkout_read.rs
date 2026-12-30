@@ -11,7 +11,7 @@ use super::{CommandTag, positive_u64};
 literal_string!(CheckoutReadName, "checkout.read");
 
 /// The reply budget: the most `data` or git `stdout` bytes a reply carries.
-const REPLY_BUDGET: u64 = 8 * 1024 * 1024;
+pub(crate) const REPLY_BUDGET: u64 = 8 * 1024 * 1024;
 /// The longest git command `timeout_ms` the node accepts.
 const GIT_TIMEOUT_LIMIT: u64 = 600_000;
 
