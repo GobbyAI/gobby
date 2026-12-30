@@ -21,6 +21,9 @@ use crate::command::{start, stop};
 use super::workflow::{failed, Host, DATABASE_ENV};
 use super::{OperatorContext, OperatorOutput};
 
+#[cfg(test)]
+mod tests;
+
 const PREFLIGHT_LIMIT: Duration = Duration::from_secs(120);
 const BACKUP_LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
 const OUTPUT_LIMIT: usize = 64 * 1024;
