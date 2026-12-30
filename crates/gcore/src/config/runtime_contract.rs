@@ -13,6 +13,10 @@ use serde_json::{Map, Value};
 use thiserror::Error;
 
 const CONTRACT_JSON: &str = include_str!("../../assets/config/runtime_config_contract.json");
+
+/// Upper bound for a node release manifest prior to signature verification.
+pub const NODE_RELEASE_MANIFEST_MAX_BYTES_KEY: &str =
+    "gobby-daemon.node_release_manifest_max_bytes";
 const SAFE_SEGMENT_BYTES: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_~";
 const JSON_SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -448,10 +452,28 @@ impl PatternSpec {
 fn contract() -> &'static RuntimeConfigContract {
     CONTRACT.get_or_init(|| {
         // The asset is generated from the Python registry and byte-checked in CI.
-        match serde_json::from_str(CONTRACT_JSON) {
-            Ok(contract) => contract,
-            Err(error) => panic!("invalid embedded runtime configuration contract: {error}"),
-        }
+        let mut contract: RuntimeConfigContract = serde_json::from_str(CONTRACT_JSON)
+            .unwrap_or_else(|error| {
+                panic!("invalid embedded runtime configuration contract: {error}")
+            });
+        // This key is consumed by the native node installer. The Python contract stays generated.
+        contract.exact_keys.push(ExactKeySpec {
+            key: NODE_RELEASE_MANIFEST_MAX_BYTES_KEY.to_owned(),
+            meta: SpecMeta {
+                value_type: Value::String("integer".to_owned()),
+                namespace: "gobby-daemon".to_owned(),
+                secrecy: Secrecy::None,
+                visibility: Visibility::Public,
+                activation: Activation::Live,
+                machine_export: false,
+                default: Some(Value::from(1024 * 1024)),
+                description: Some("Maximum bytes accepted for a node release manifest".to_owned()),
+                fields: BTreeMap::new(),
+                daemon_key: true,
+                identity_field: None,
+            },
+        });
+        contract
     })
 }
 

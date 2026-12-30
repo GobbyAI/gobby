@@ -187,11 +187,13 @@ fn refuses_local_manifest_over_configured_metadata_limit() {
     let mut fixture = Fixture::new();
     let manifest = fixture.manifest_bytes();
     let length = manifest.len() as u64;
-    fixture.verifier.manifest_max_bytes = length;
+    fixture.verifier = fixture.verifier.with_manifest_config(Some(&json!(length)));
     assert!(fixture.verify().is_ok());
 
     fs::remove_file(fixture.directory.path().join("node-release.json.sig")).unwrap();
-    fixture.verifier.manifest_max_bytes = length - 1;
+    fixture.verifier = fixture
+        .verifier
+        .with_manifest_config(Some(&json!(length - 1)));
     assert!(matches!(
         fixture.verify(),
         Err(ReleaseError::ManifestTooLarge { limit }) if limit == length - 1

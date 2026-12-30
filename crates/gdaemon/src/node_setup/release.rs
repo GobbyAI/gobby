@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gobby_core::config::{NODE_RELEASE_MANIFEST_MAX_BYTES_KEY, exact_key_default};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -64,6 +65,8 @@ pub enum ReleaseError {
     Signature,
     #[error("invalid node release manifest: {0}")]
     Manifest(#[from] serde_json::Error),
+    #[error("node release manifest exceeds the configured limit of {limit} bytes")]
+    ManifestTooLarge { limit: u64 },
     #[error("node release manifest has no members for {target}")]
     MissingTarget { target: String },
     #[error("node release manifest has no {field} for {member}")]
@@ -84,11 +87,25 @@ pub enum ReleaseError {
 }
 
 /// Verifies detached Ed25519 release signatures with the release trust root.
-pub struct ReleaseVerifier([u8; 32]);
+pub struct ReleaseVerifier {
+    key: [u8; 32],
+    manifest_max_bytes: u64,
+}
 
 impl ReleaseVerifier {
     pub fn embedded() -> Result<Self, ReleaseError> {
         Self::from_pem(PUBLIC_KEY)
+    }
+
+    /// Use the node release manifest limit from an effective runtime configuration snapshot.
+    pub fn with_manifest_config(mut self, configured: Option<&serde_json::Value>) -> Self {
+        if let Some(limit) = configured
+            .and_then(serde_json::Value::as_u64)
+            .filter(|limit| *limit > 0)
+        {
+            self.manifest_max_bytes = limit;
+        }
+        self
     }
 
     fn from_pem(pem: &str) -> Result<Self, ReleaseError> {
@@ -105,11 +122,17 @@ impl ReleaseVerifier {
             .strip_prefix(ED25519_SPKI_PREFIX)
             .and_then(|key| key.try_into().ok())
             .ok_or(ReleaseError::PublicKey)?;
-        Ok(Self(key))
+        let manifest_max_bytes = exact_key_default(NODE_RELEASE_MANIFEST_MAX_BYTES_KEY)
+            .and_then(serde_json::Value::as_u64)
+            .expect("the node manifest limit has a registered unsigned default");
+        Ok(Self {
+            key,
+            manifest_max_bytes,
+        })
     }
 
     pub fn verify_signature(&self, message: &[u8], signature: &[u8]) -> Result<(), ReleaseError> {
-        UnparsedPublicKey::new(&ED25519, &self.0)
+        UnparsedPublicKey::new(&ED25519, &self.key)
             .verify(message, signature)
             .map_err(|_| ReleaseError::Signature)
     }
@@ -120,6 +143,7 @@ impl ReleaseVerifier {
         manifest: &[u8],
         signature: &[u8],
     ) -> Result<NodeRelease, ReleaseError> {
+        self.check_manifest_size(manifest.len())?;
         self.verify_signature(manifest, signature)?;
         Ok(serde_json::from_slice(manifest)?)
     }
@@ -130,8 +154,12 @@ impl ReleaseVerifier {
         directory: &Path,
         target: &str,
     ) -> Result<VerifiedBundle, ReleaseError> {
-        let manifest_bytes = read_file(&directory.join(MANIFEST_NAME), None)?;
-        let signature = read_file(&directory.join(SIGNATURE_NAME), Some(SIGNATURE_BYTES + 1))?;
+        let manifest_bytes = read_file(
+            &directory.join(MANIFEST_NAME),
+            self.manifest_max_bytes.saturating_add(1),
+        )?;
+        self.check_manifest_size(manifest_bytes.len())?;
+        let signature = read_file(&directory.join(SIGNATURE_NAME), SIGNATURE_BYTES + 1)?;
         let manifest = self.verify_manifest(&manifest_bytes, &signature)?;
         let digests = manifest
             .members
@@ -151,6 +179,15 @@ impl ReleaseVerifier {
             manifest,
             manifest_bytes,
         })
+    }
+
+    fn check_manifest_size(&self, length: usize) -> Result<(), ReleaseError> {
+        if length as u64 > self.manifest_max_bytes {
+            return Err(ReleaseError::ManifestTooLarge {
+                limit: self.manifest_max_bytes,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -193,14 +230,12 @@ fn file_sha256(path: &Path) -> io::Result<String> {
     }
 }
 
-fn read_file(path: &Path, length: Option<u64>) -> Result<Vec<u8>, ReleaseError> {
-    let mut file = open_regular(path).map_err(|source| read_error(path, source))?;
+fn read_file(path: &Path, length: u64) -> Result<Vec<u8>, ReleaseError> {
+    let file = open_regular(path).map_err(|source| read_error(path, source))?;
     let mut bytes = Vec::new();
-    match length {
-        Some(length) => file.take(length).read_to_end(&mut bytes),
-        None => file.read_to_end(&mut bytes),
-    }
-    .map_err(|source| read_error(path, source))?;
+    file.take(length)
+        .read_to_end(&mut bytes)
+        .map_err(|source| read_error(path, source))?;
     Ok(bytes)
 }
 
