@@ -3,8 +3,8 @@
 pub(crate) mod bm25_startup;
 
 mod embedding_generation;
-pub(crate) use embedding_generation::ServingRegistration;
-pub use embedding_generation::{ServingConsumer, ServingSource};
+pub use embedding_generation::{ServingConsumer, ServingSource, tool_fill::ToolEmbeddingFill};
+pub(crate) use embedding_generation::{ServingRegistration, tool_fill::SearchState};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -67,12 +67,12 @@ pub use entry::{
 };
 #[cfg(all(unix, feature = "memory-recovery-fixture"))]
 pub use entry::{run_memory_coordination_fixture, run_memory_recovery_fixture};
+#[cfg(any(unix, windows))]
+pub(crate) use mcp_runtime::install_mcp_runtime;
 #[cfg(all(test, unix))]
 use owned::{Doors, Owner, serve_owned};
 #[cfg(all(test, unix))]
 use routed::{RoutedActivation, routed_backend_command};
-#[cfg(any(unix, windows))]
-pub(crate) use start::install_mcp_runtime;
 #[cfg(any(unix, windows))]
 use start::run_adopting;
 #[cfg(all(test, unix))]
@@ -366,6 +366,8 @@ pub(crate) mod ending;
 mod entry;
 #[cfg(any(unix, windows))]
 mod hook_door;
+#[cfg(any(unix, windows))]
+mod mcp_runtime;
 pub mod native_reload;
 #[cfg(any(unix, windows))]
 mod native_templates;

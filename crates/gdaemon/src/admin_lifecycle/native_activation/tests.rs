@@ -125,7 +125,7 @@ impl Capability {
             &request_key(&self.signature),
             &MacFields {
                 operation: "restart",
-                method: &Method::POST,
+                method: Method::POST.as_str(),
                 path: RESTART_PATH,
                 query: "",
                 body: b"",

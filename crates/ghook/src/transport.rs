@@ -97,6 +97,7 @@ pub struct DeliveryReport {
     pub status_code: Option<u16>,
     pub response_body: Option<String>,
     pub transport_error: Option<String>,
+    pub(crate) connection_refused: bool,
 }
 
 impl DeliveryReport {
@@ -340,6 +341,7 @@ pub fn post_and_cleanup(
                 status_code: None,
                 response_body: None,
                 transport_error: Some(e.to_string()),
+                connection_refused: false,
             };
         }
     };
@@ -413,6 +415,7 @@ fn post_as(
                     status_code,
                     response_body: None,
                     transport_error: Some("daemon returned no evaluated verdict".into()),
+                    connection_refused: false,
                 };
             }
             // The session credential is recorded and removed from the body here, so
@@ -434,6 +437,7 @@ fn post_as(
                         status_code,
                         response_body: None,
                         transport_error: Some(err.to_string()),
+                        connection_refused: false,
                     };
                 }
                 Err(_) => None,
@@ -444,6 +448,7 @@ fn post_as(
                 status_code,
                 response_body,
                 transport_error: None,
+                connection_refused: false,
             }
         }
         Ok(resp) => http_failure_report(resp.status(), resp.into_string().ok()),
@@ -456,6 +461,7 @@ fn post_as(
                 status_code: None,
                 response_body: None,
                 transport_error: Some(transport_error),
+                connection_refused: is_connection_refused(&err),
             }
         }
     }
@@ -468,7 +474,22 @@ fn http_failure_report(status_code: u16, response_body: Option<String>) -> Deliv
         status_code: Some(status_code),
         response_body,
         transport_error: None,
+        connection_refused: false,
     }
+}
+
+fn is_connection_refused(error: &ureq::Transport) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(error) = source {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 /// The gdaemon front door answers `503 {"status":"unavailable",...}` while the Python

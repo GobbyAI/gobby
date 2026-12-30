@@ -376,6 +376,7 @@ impl RecoveryProgress {
     pub fn succeed(&self, spawn: u64, slot: RecoverySlot) {
         self.update(spawn, |reached| {
             reached.last = Some(slot);
+            reached.failed.retain(|failed| *failed != slot);
             if !reached.succeeded.contains(&slot) {
                 reached.succeeded.push(slot);
             }

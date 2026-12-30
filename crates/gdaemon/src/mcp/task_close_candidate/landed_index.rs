@@ -17,7 +17,7 @@ pub(super) struct WorkerLandedIndex(pub(super) WorkerOps);
 impl LandedIndex for WorkerLandedIndex {
     fn refresh<'a>(&'a self, landed: LandedPaths<'a>) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            if !self.refresh_batches(&landed).await {
+            if !self.queue_batches(&landed).await {
                 tracing::warn!(
                     target: "gobby.tasks",
                     commit = %landed.commit,
@@ -29,7 +29,7 @@ impl LandedIndex for WorkerLandedIndex {
 }
 
 impl WorkerLandedIndex {
-    async fn refresh_batches(&self, landed: &LandedPaths<'_>) -> bool {
+    async fn queue_batches(&self, landed: &LandedPaths<'_>) -> bool {
         let Some(paths): Option<Vec<_>> = landed
             .paths
             .iter()
@@ -39,12 +39,12 @@ impl WorkerLandedIndex {
             return false;
         };
 
-        let mut indexed = true;
+        let mut queued = true;
         let mut batch = Vec::with_capacity(paths.len().min(MAX_PATHS));
         let mut bytes = 2;
         for (path, path_bytes) in paths {
             if batch.len() == MAX_PATHS || bytes + path_bytes > MAX_PATH_BYTES {
-                indexed &= self.refresh_batch(landed, &batch).await;
+                queued &= self.queue_batch(landed, &batch).await;
                 batch.clear();
                 bytes = 2;
             }
@@ -52,18 +52,18 @@ impl WorkerLandedIndex {
             bytes += path_bytes;
         }
         if !batch.is_empty() {
-            indexed &= self.refresh_batch(landed, &batch).await;
+            queued &= self.queue_batch(landed, &batch).await;
         }
-        indexed
+        queued
     }
 
-    async fn refresh_batch(&self, landed: &LandedPaths<'_>, paths: &[&str]) -> bool {
+    async fn queue_batch(&self, landed: &LandedPaths<'_>, paths: &[&str]) -> bool {
         let params = json!({
             "project_id": landed.project,
             "commit": landed.commit,
             "paths": paths,
         });
-        // A lost reply can hide a successful refresh or retry handoff. Send each batch once.
+        // A lost reply can hide an accepted batch. Send each batch once.
         self.0
             .invoke(
                 "refresh_landed_index",
@@ -71,7 +71,7 @@ impl WorkerLandedIndex {
                 Instant::now() + INVOKE_DEADLINE,
             )
             .await
-            .is_ok_and(|reply| reply.get("indexed").and_then(Value::as_bool) == Some(true))
+            .is_ok_and(|reply| reply.get("queued").and_then(Value::as_bool) == Some(true))
     }
 }
 

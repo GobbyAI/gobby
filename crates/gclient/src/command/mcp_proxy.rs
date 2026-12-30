@@ -1,4 +1,4 @@
-//! Dormant operator mcp-proxy read verbs, as `gobby mcp-proxy` prints them
+//! Dormant operator mcp-proxy verbs, as `gobby mcp-proxy` prints them
 //! (`src/gobby/cli/mcp_proxy.py` and `src/gobby/cli/mcp_proxy_templates.py`).
 
 use std::fmt::Write as _;
@@ -8,11 +8,13 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use super::click::{Arguments, Click, ValueOption};
 use super::operator::{
     escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply,
 };
-use super::option_suggestion::no_such_option;
 use super::CommandError;
+
+mod call;
 
 #[cfg(test)]
 #[path = "../../tests/mcp_proxy_verb.rs"]
@@ -52,6 +54,7 @@ enum Kind {
     ListServers,
     ListTools,
     GetSchema,
+    CallTool,
     Status,
     ListTemplates,
     ShowTemplate,
@@ -65,8 +68,8 @@ struct Verb {
     /// The help text after the usage line.
     help: &'static str,
     switches: &'static [&'static str],
-    /// Whether `--server` (and `-s`) takes a value.
-    server: bool,
+    /// Options that take a value.
+    values: &'static [ValueOption],
     arguments: &'static [&'static str],
 }
 
@@ -83,7 +86,7 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &["--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -99,7 +102,10 @@ Options:
   --help             Show this message and exit.
 ",
         switches: &["--json"],
-        server: true,
+        values: &[ValueOption {
+            long: "--server",
+            short: Some("-s"),
+        }],
         arguments: &[],
     },
     // Python's help adds an examples paragraph that names third-party servers.
@@ -114,7 +120,33 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &[],
-        server: false,
+        values: &[],
+        arguments: &["SERVER_NAME", "TOOL_NAME"],
+    },
+    Verb {
+        name: "call-tool",
+        kind: Kind::CallTool,
+        synopsis: "[OPTIONS] SERVER_NAME TOOL_NAME",
+        help: "
+  Execute a tool on an MCP server.
+
+Options:
+  -a, --arg TEXT        Tool argument in key=value format
+  -j, --json-args TEXT  Tool arguments as JSON string
+  --raw                 Output raw result without formatting
+  --help                Show this message and exit.
+",
+        switches: &["--raw"],
+        values: &[
+            ValueOption {
+                long: "--arg",
+                short: Some("-a"),
+            },
+            ValueOption {
+                long: "--json-args",
+                short: Some("-j"),
+            },
+        ],
         arguments: &["SERVER_NAME", "TOOL_NAME"],
     },
     Verb {
@@ -129,7 +161,7 @@ Options:
   --help  Show this message and exit.
 ",
         switches: &["--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -145,7 +177,7 @@ Options:
   --help    Show this message and exit.
 ",
         switches: &["--global", "--json"],
-        server: false,
+        values: &[],
         arguments: &[],
     },
     Verb {
@@ -160,106 +192,22 @@ Options:
   --help    Show this message and exit.
 ",
         switches: &["--global"],
-        server: false,
+        values: &[],
         arguments: &["NAME"],
     },
 ];
 
-/// A parsed subcommand: its switches, its last `--server` value and its arguments.
-#[derive(Default)]
-struct Call<'a> {
-    switches: Vec<&'a str>,
-    server: Option<&'a str>,
-    positions: Vec<&'a str>,
-}
-
-impl Call<'_> {
-    fn has(&self, switch: &str) -> bool {
-        self.switches.contains(&switch)
-    }
-}
-
 impl Verb {
-    fn usage(&self) -> String {
-        format!("Usage: gobby mcp-proxy {} {}\n", self.name, self.synopsis)
-    }
-
-    fn usage_error(&self, message: &str) -> OperatorOutput {
-        usage_error(&self.usage(), &format!(" {}", self.name), message)
-    }
-
-    /// Parse as Click does: an unknown option refuses before `--help` prints, and `--help`
-    /// prints before missing or extra arguments are refused. The error side is a finished
-    /// output.
-    fn parse<'a>(&self, arguments: &'a [String]) -> Result<Call<'a>, OperatorOutput> {
-        let mut call = Call::default();
-        let mut help = false;
-        let mut words = arguments.iter().map(String::as_str);
-        while let Some(word) = words.next() {
-            if word == "--" {
-                call.positions.extend(words.by_ref());
-                break;
-            }
-            if word == "-" || !word.starts_with('-') {
-                call.positions.push(word);
-                continue;
-            }
-            let attached_short = word
-                .strip_prefix("-s")
-                .filter(|value| self.server && !value.is_empty() && !word.starts_with("--"));
-            let (name, attached) = match (word.split_once('='), attached_short) {
-                (_, Some(value)) => ("-s", Some(value)),
-                (Some((name, value)), None) if name.starts_with("--") => (name, Some(value)),
-                _ if word.starts_with("--") => (word, None),
-                // Click reports a short cluster by its first letter.
-                _ => (
-                    word.char_indices()
-                        .nth(2)
-                        .map_or(word, |(end, _)| &word[..end]),
-                    None,
-                ),
-            };
-            if self.server && matches!(name, "--server" | "-s") {
-                let value = attached
-                    .or_else(|| words.next())
-                    .ok_or_else(|| option_value_error(name, "requires an argument"))?;
-                call.server = Some(value);
-            } else if name == "--help" || self.switches.contains(&name) {
-                if attached.is_some() {
-                    return Err(option_value_error(name, "does not take a value"));
-                }
-                if name == "--help" {
-                    help = true;
-                } else {
-                    call.switches.push(name);
-                }
-            } else {
-                let server = self.server.then_some("--server");
-                let long_options: Vec<&str> = std::iter::once("--help")
-                    .chain(self.switches.iter().copied())
-                    .chain(server)
-                    .collect();
-                return Err(self.usage_error(&no_such_option(name, &long_options)));
-            }
+    fn parse<'a>(&self, arguments: &'a [String]) -> Result<Arguments<'a>, OperatorOutput> {
+        let click = Click {
+            command: &format!("mcp-proxy {}", self.name),
+            usage: &format!("Usage: gobby mcp-proxy {} {}\n", self.name, self.synopsis),
+        };
+        let call = click.parse(arguments, self.switches, self.values)?;
+        if call.has("--help") {
+            return Err(click.help(self.help));
         }
-        if help {
-            return Err(printed(format!("{}{}", self.usage(), self.help)));
-        }
-        if let Some(missing) = self.arguments.get(call.positions.len()) {
-            return Err(self.usage_error(&format!("Missing argument '{missing}'.")));
-        }
-        let extra = &call.positions[self.arguments.len()..];
-        if !extra.is_empty() {
-            let noun = if extra.len() == 1 {
-                "argument"
-            } else {
-                "arguments"
-            };
-            return Err(self.usage_error(&format!(
-                "Got unexpected extra {noun} ({})",
-                extra.join(" ")
-            )));
-        }
+        click.exact_positions(&call.positions, self.arguments)?;
         Ok(call)
     }
 }
@@ -277,45 +225,23 @@ async fn dispatch(
     cwd: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, OperatorOutput> {
-    let Some((word, rest)) = arguments.split_first() else {
-        return Err(OperatorOutput {
-            exit: 2,
-            stderr: format!("{GROUP_USAGE}{GROUP_HELP}"),
-            ..OperatorOutput::default()
-        });
+    let click = Click {
+        command: "mcp-proxy",
+        usage: GROUP_USAGE,
     };
-    let verb = match word.as_str() {
-        "--help" => return Ok(printed(format!("{GROUP_USAGE}{GROUP_HELP}"))),
-        option if option.starts_with('-') && option != "-" => {
-            let name = if option.starts_with("--") {
-                option.split_once('=').map_or(option, |(name, _)| name)
-            } else {
-                option
-                    .char_indices()
-                    .nth(2)
-                    .map_or(option, |(end, _)| &option[..end])
-            };
-            if name == "--help" {
-                return Err(option_value_error(name, "does not take a value"));
-            }
-            return Err(usage_error(
-                GROUP_USAGE,
-                "",
-                &no_such_option(name, &["--help"]),
-            ));
-        }
-        name => VERBS
-            .iter()
-            .find(|verb| verb.name == name)
-            .ok_or_else(|| usage_error(GROUP_USAGE, "", &format!("No such command '{name}'.")))?,
-    };
+    let (name, rest) = click.subcommand(arguments, GROUP_HELP)?;
+    let verb = VERBS
+        .iter()
+        .find(|verb| verb.name == name)
+        .ok_or_else(|| click.unknown_command(name))?;
     let call = verb.parse(rest)?;
     let json = call.has("--json");
     let global = call.has("--global");
     let result = match verb.kind {
         Kind::ListServers => list_servers(cwd, client, json).await,
-        Kind::ListTools => list_tools(cwd, client, call.server, json).await,
+        Kind::ListTools => list_tools(cwd, client, call.value("--server"), json).await,
         Kind::GetSchema => get_schema(cwd, client, call.positions[0], call.positions[1]).await,
+        Kind::CallTool => call::run(cwd, client, &call).await,
         Kind::Status => status(client, json).await,
         Kind::ListTemplates => list_templates(cwd, client, global, json).await,
         Kind::ShowTemplate => show_template(cwd, client, global, call.positions[0]).await,
@@ -635,27 +561,6 @@ fn failure(error: CommandError) -> OperatorOutput {
     OperatorOutput {
         exit: error.code,
         stderr: format!("Error: {}\n", error.message),
-        ..OperatorOutput::default()
-    }
-}
-
-/// Python prints these errors without the usage block.
-fn option_value_error(option: &str, problem: &str) -> OperatorOutput {
-    OperatorOutput {
-        exit: 2,
-        stderr: format!("Error: Option '{option}' {problem}.\n"),
-        ..OperatorOutput::default()
-    }
-}
-
-/// The message may quote arguments, so it is escaped here.
-fn usage_error(usage: &str, verb: &str, message: &str) -> OperatorOutput {
-    let message = escape_terminal_text(message);
-    OperatorOutput {
-        exit: 2,
-        stderr: format!(
-            "{usage}Try 'gobby mcp-proxy{verb} --help' for help.\n\nError: {message}\n"
-        ),
         ..OperatorOutput::default()
     }
 }

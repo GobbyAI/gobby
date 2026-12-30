@@ -78,8 +78,13 @@ fn endpoint_to_url(endpoint: &DaemonEndpoint) -> String {
     if let Some(url) = endpoint.daemon_url.as_deref() {
         return url.trim_end_matches('/').to_string();
     }
-    let host = dial_host(&endpoint.host);
-    format!("http://{host}:{}", endpoint.port)
+    local_daemon_url(&endpoint.host, endpoint.port)
+}
+
+/// Dial the local daemon's bind address without applying client URL overrides.
+pub fn local_daemon_url(bind_host: &str, port: u16) -> String {
+    let host = dial_host(bind_host);
+    format!("http://{host}:{port}")
 }
 
 /// Map a listen host to a dial host, always loopback.

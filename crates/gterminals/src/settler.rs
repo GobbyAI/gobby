@@ -236,11 +236,14 @@ impl<E: HostEffects> Settler<E> {
         if let HostEventKind::TerminalExited {
             terminal_id,
             host_terminal_id,
-            ..
+            exit_code,
         } = &event.kind
             && let Ok(id) = Uuid::parse_str(terminal_id)
-            && !self.effects.holds(id)
         {
+            // Nothing else keeps a dead terminal's exit code, so the log is its record.
+            tracing::info!(target: "gobby.terminals", terminal_id = %id, ?exit_code, "Terminal exited");
+            // A running launch's row too: its exit is reported once, and the row lock orders
+            // it with the launch that makes the row live.
             self.settle(id, None, State::Exited, |row| {
                 let slot = row
                     .process

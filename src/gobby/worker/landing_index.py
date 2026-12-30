@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from gobby.releases.activation import project_checkout_root
-from gobby.tasks.land_commit import queue_landed_paths, refresh_landed_paths
+from gobby.tasks.land_commit import queue_landed_paths
 from gobby.worker.gate import current_owner
 
 if TYPE_CHECKING:
@@ -31,7 +31,7 @@ def _relative(path: str) -> bool:
 async def refresh_landed_index(
     *, project_id: str, commit: str, paths: tuple[str, ...]
 ) -> dict[str, bool]:
-    """Validate the daemon's batch and resolve the checkout from the local project registry."""
+    """Validate and queue the daemon's batch without waiting for indexing."""
     project = str(UUID(project_id))
     if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
         raise ValueError("invalid landed commit")
@@ -44,10 +44,6 @@ async def refresh_landed_index(
     runner = current_owner()
     code_index: CodeIndexContext | None = runner.code_indexer
     if code_index is None:
-        return {"indexed": False}
+        return {"queued": False}
     root = Path(await asyncio.to_thread(project_checkout_root, runner.database, project))
-    landed_paths = set(paths)
-    if code_index.launch_factory is None:
-        queue_landed_paths(code_index, root, project, landed_paths)
-        return {"indexed": False}
-    return {"indexed": await refresh_landed_paths(root, project, landed_paths, code_index)}
+    return {"queued": queue_landed_paths(code_index, root, project, set(paths))}

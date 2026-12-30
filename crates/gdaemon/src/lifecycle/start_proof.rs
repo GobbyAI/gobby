@@ -215,6 +215,61 @@ fn prepare_oneshot(
     {
         return Err(NODE_REFUSAL.to_owned());
     }
+    let binary = prepare_local(bin_dir, checkout, candidate_binary, expected_identity)?;
+
+    let url = bootstrap
+        .and_then(|bootstrap| bootstrap.database_url)
+        .filter(|url| !url.is_empty())
+        .ok_or(no_url)?;
+    let config = config::read(&url)?;
+    validate_build_root(config.build_root.as_deref())
+        .map_err(|error| format!("agent_build.build_root is invalid: {error}"))?;
+    if config.sandbox_enabled {
+        let home = bootstrap_path
+            .parent()
+            .ok_or("the Gobby home is unavailable")?;
+        restage_and_verify(home)
+            .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
+    }
+    Ok((binary, url))
+}
+
+pub(crate) fn prove_local_only(checkout: &Path) -> Result<(), String> {
+    let path = bootstrap_path().ok_or("the bootstrap path is unavailable")?;
+    let bin_dir = installed_set::native_bin_dir();
+    prove_local_at(&path, bin_dir.as_deref(), checkout)
+}
+
+fn prove_local_at(path: &Path, bin_dir: Option<&Path>, checkout: &Path) -> Result<(), String> {
+    let bootstrap = gobby_core::bootstrap::private::read(path)
+        .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    if bootstrap.mode == RunMode::Node {
+        return Err(NODE_REFUSAL.to_owned());
+    }
+    let checkout = checkout
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve startup checkout: {error}"))?;
+    let root = checkout
+        .ancestors()
+        .find(|directory| directory.join(".git").exists())
+        .unwrap_or(&checkout);
+    prepare_local(bin_dir, Some(root), None, None).map(|_| ())
+}
+
+pub(crate) fn verify_enabled_start_srt(home: &Path, url: &str) -> Result<(), String> {
+    if config::read(url)?.sandbox_enabled {
+        verify_srt_installation(home)
+            .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
+    }
+    Ok(())
+}
+
+fn prepare_local(
+    bin_dir: Option<&Path>,
+    checkout: Option<&Path>,
+    candidate_binary: Option<PathBuf>,
+    expected_identity: Option<&str>,
+) -> Result<PathBuf, String> {
     if let Some(checkout) = checkout {
         candidate::check_worktree(checkout)?;
     }
@@ -241,21 +296,7 @@ fn prepare_oneshot(
         candidate::check_checkout_pin(checkout, identity.as_ref())?;
     }
 
-    let url = bootstrap
-        .and_then(|bootstrap| bootstrap.database_url)
-        .filter(|url| !url.is_empty())
-        .ok_or(no_url)?;
-    let config = config::read(&url)?;
-    validate_build_root(config.build_root.as_deref())
-        .map_err(|error| format!("agent_build.build_root is invalid: {error}"))?;
-    if config.sandbox_enabled {
-        let home = bootstrap_path
-            .parent()
-            .ok_or("the Gobby home is unavailable")?;
-        restage_and_verify(home)
-            .map_err(|error| format!("Managed SRT sandbox preflight failed: {error}"))?;
-    }
-    Ok((binary, url))
+    Ok(binary)
 }
 
 fn restage_and_verify(
@@ -411,6 +452,60 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn local_proof_refuses_a_nested_linked_checkout() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let checkout = fixture.path().join("main");
+        fs::create_dir(&checkout)?;
+        let worktree = fixture.path().join("linked");
+        let git = |arguments: &[&str]| -> Result<()> {
+            let output = std::process::Command::new("git")
+                .current_dir(&checkout)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(arguments)
+                .output()?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        git(&["init"])?;
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "fixture",
+        ])?;
+        git(&["worktree", "add", "--detach", "../linked"])?;
+        let nested = worktree.join("crates/gdaemon");
+        fs::create_dir_all(&nested)?;
+        let bootstrap = fixture.path().join("bootstrap.yaml");
+        fs::write(&bootstrap, "{}\n")?;
+        fs::set_permissions(&bootstrap, Permissions::from_mode(0o600))?;
+        let refusal = super::prove_local_at(&bootstrap, None, &nested)
+            .expect_err("nested linked checkout must be refused");
+        assert!(
+            refusal.contains("Refusing to start the Gobby daemon from linked worktree"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains(&*checkout.canonicalize()?.to_string_lossy()),
+            "{refusal}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn refusals_match_python() -> Result<()> {
         let Some(binary) = std::env::var_os("GOBBY_TEST_START_PROOF_BINARY") else {
@@ -452,6 +547,25 @@ mod tests {
             }
         }
         let bootstrap = fixture.path().join("bootstrap.yaml");
+        let hub_sentinel = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        hub_sentinel.set_nonblocking(true)?;
+        fs::write(
+            &bootstrap,
+            format!(
+                "database_url: postgresql://{}/fixture\n",
+                hub_sentinel.local_addr()?
+            ),
+        )?;
+        fs::set_permissions(&bootstrap, Permissions::from_mode(0o600))?;
+        assert_eq!(
+            super::prove_local_at(&bootstrap, Some(&bin_dir), fixture.path()),
+            Ok(())
+        );
+        assert_eq!(
+            hub_sentinel.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
         fs::write(
             &bootstrap,
             format!("database_url: {}\n", serde_json::to_string(database.url())?),
@@ -466,6 +580,27 @@ mod tests {
             )
         };
         assert_eq!(proof().await, Ok(()));
+        let fixture_home = fixture.path().to_path_buf();
+        let url = database.url().to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            assert_eq!(super::verify_enabled_start_srt(&fixture_home, &url), Ok(()));
+            let mut client = connect_readwrite_without_grant(&url)?;
+            client.execute(
+                "UPDATE config_store SET value = 'true' WHERE key = 'agent_sandbox.enabled'",
+                &[],
+            )?;
+            assert!(
+                super::config::read(&url)
+                    .map_err(anyhow::Error::msg)?
+                    .sandbox_enabled
+            );
+            let refusal = super::verify_enabled_start_srt(&fixture_home, &url);
+            assert!(
+                matches!(refusal, Err(reason) if reason.starts_with("Managed SRT sandbox preflight failed:"))
+            );
+            Ok(())
+        })
+        .await??;
 
         fs::write(
             &bootstrap,

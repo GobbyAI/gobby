@@ -6,8 +6,8 @@ use gobby_core::acp::AcpClient;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::configured::SessionLaunch;
-use crate::hosts::StopOutcome;
 use crate::hosts::state::{INTERRUPT_LIMIT, STOP_LIMIT};
+use crate::hosts::{StopOutcome, UNAVAILABLE};
 use crate::ws_turn::TurnIdentity;
 
 pub(super) type ClientSlot = Arc<AsyncMutex<Option<RunningClient>>>;
@@ -49,6 +49,17 @@ impl RunningClients {
 
     pub(super) fn get(&self, target: &TurnIdentity) -> Option<ClientSlot> {
         self.registry().slots.get(target).cloned()
+    }
+
+    pub(super) fn get_for_turn(
+        &self,
+        target: &TurnIdentity,
+    ) -> Result<Option<ClientSlot>, &'static str> {
+        let registry = self.registry();
+        if registry.lifecycle.contains(&target.session_id) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(registry.slots.get(target).cloned())
     }
 
     pub(super) fn allows_turn(&self, target: &TurnIdentity, slot: &ClientSlot) -> bool {
@@ -182,6 +193,32 @@ impl RunningClients {
             return Ok(StopOutcome::AlreadyGone);
         };
         self.stop_existing(target, slot).await
+    }
+
+    pub(super) async fn stop_serving(
+        &self,
+        target: &TurnIdentity,
+        deadline: tokio::time::Instant,
+    ) -> Result<StopOutcome, String> {
+        let Some(slot) = self.get(target) else {
+            return Ok(StopOutcome::AlreadyGone);
+        };
+        let mut running = slot.lock().await;
+        if !self
+            .get(target)
+            .is_some_and(|current| Arc::ptr_eq(&current, &slot))
+        {
+            return Ok(StopOutcome::AlreadyGone);
+        }
+        if let Some(mut client) = running.take() {
+            client.retiring = true;
+            // If the final owner is dropped, the in-flight stop owns the client and its pipe.
+            if client.client.stop_serving(deadline).await.is_err() {
+                *running = Some(client);
+                return Err("ACP shutdown confirmation unavailable".to_owned());
+            }
+        }
+        Ok(self.retire(target, &slot))
     }
 
     pub(super) async fn stop_existing(

@@ -20,7 +20,7 @@ use gobby_tasks::git::{registered_overlay, require_root};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
-    AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver,
+    AdmissionRelease, DriverError, DriverInput, PassProject, RuleDriver, SessionBinding,
 };
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
 use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, SessionSource};
@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use super::helper_queries::HookRuleHelperQueries;
 use super::policy::{PendingToolContexts, RegisteredTools, SessionActivation, reconcile_ahead};
+use crate::front_door::hook_execution::lanes::{INLINE_CALLER, InlineCaller, claimed_run_matches};
 use crate::front_door::hook_execution::row_binding;
 use crate::hook_definition_reads::hook_definition_reads;
 use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
@@ -290,26 +291,42 @@ impl GatewayPolicy {
                     identity: ctx.failure_identity(call),
                 });
         }
-        let evaluated = self
-            .driver
-            .evaluate(DriverInput {
-                event: &mut event,
-                supports_model_context: false,
-                session_id: Some(session_id),
-                session_binding: row.as_ref().map(row_binding),
-                project: pass_project,
-                checkout_origin: EpochScope::Local,
-                tool_classes: &self.tools.tool_classes(),
-                deadline,
-                admission: &mut NoAdmission,
-                ownership: None,
-                session_queries: helpers
-                    .as_mut()
-                    .map(|helpers| helpers as &mut (dyn HelperQueries + Send)),
-                task_queries: tasks
-                    .as_mut()
-                    .map(|tasks| tasks as &mut (dyn TaskQueries + Send)),
-            })
+        let tool_classes = self.tools.tool_classes();
+        // The scope is this pass alone: it ends with the evaluation, however that ends.
+        let evaluated = INLINE_CALLER
+            .scope(
+                InlineCaller::of_gateway(
+                    ctx.effect_authority.as_ref(),
+                    row.as_ref().and_then(|row| row.agent_run_id),
+                ),
+                self.driver.evaluate(DriverInput {
+                    event: &mut event,
+                    supports_model_context: false,
+                    session_id: Some(session_id),
+                    session_binding: row.as_ref().map(|row| SessionBinding {
+                        agent_matches: speaks_for_row
+                            && claimed_run_matches(
+                                ctx.effect_authority
+                                    .as_ref()
+                                    .and_then(|authority| authority.claimed_run()),
+                                row.agent_run_id,
+                            ),
+                        ..row_binding(row)
+                    }),
+                    project: pass_project,
+                    checkout_origin: EpochScope::Local,
+                    tool_classes: &tool_classes,
+                    deadline,
+                    admission: &mut NoAdmission,
+                    ownership: None,
+                    session_queries: helpers
+                        .as_mut()
+                        .map(|helpers| helpers as &mut (dyn HelperQueries + Send)),
+                    task_queries: tasks
+                        .as_mut()
+                        .map(|tasks| tasks as &mut (dyn TaskQueries + Send)),
+                }),
+            )
             .await;
         let response = match evaluated {
             Ok(outcome) => outcome.response,

@@ -78,6 +78,15 @@ impl Vectors {
                     async move { AxumJson(json!({"result": hits, "status": "ok"})) }
                 }),
             );
+        Self::serving(app, embeddings, searches).await
+    }
+
+    /// The same context over another vector service.
+    pub(crate) async fn serving(
+        app: Router,
+        embeddings: Arc<Mutex<Vec<Value>>>,
+        searches: Arc<Mutex<Vec<Value>>>,
+    ) -> anyhow::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         let server = tokio::spawn(async move {
@@ -170,8 +179,18 @@ pub(crate) fn hit(
     })
 }
 
+pub(crate) fn checkout(project: &str) -> anyhow::Result<tempfile::TempDir> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join(".gobby"))?;
+    std::fs::write(
+        root.path().join(".gobby/project.json"),
+        json!({"id": project}).to_string(),
+    )?;
+    Ok(root)
+}
+
 #[test]
-fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> anyhow::Result<()> {
+fn discovery_search_uses_the_project_of_cwd_and_rechecks_returned_scope() -> anyhow::Result<()> {
     let hub = Hub::start();
     hub.runtime.block_on(async {
         catalog(&hub).await?;
@@ -184,13 +203,7 @@ fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> a
         .await?;
         let fixture = Fixture::new(&hub).await;
         let active = fixture.discovery_door_with_context(Some(vectors.context(&hub).await?));
-        let root = tempfile::tempdir()?;
-        let project_dir = root.path().join(".gobby");
-        std::fs::create_dir(&project_dir)?;
-        std::fs::write(
-            project_dir.join("project.json"),
-            json!({"id": CALLER_PROJECT}).to_string(),
-        )?;
+        let root = checkout(CALLER_PROJECT)?;
         let request = Req::post(
             SEARCH,
             &json!({
@@ -209,7 +222,7 @@ fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> a
                              "description": "Inspect a project", "similarity": 0.8123}]
             }))
         );
-        let searches = vectors.searches.lock().expect("observed searches");
+        let searches = std::mem::take(&mut *vectors.searches.lock().expect("observed searches"));
         assert_eq!(searches.len(), 1);
         assert_eq!(searches[0]["vector"], json!([1.0, 0.0, 0.0]));
         assert_eq!(searches[0]["limit"], 8);
@@ -225,6 +238,13 @@ fn discovery_search_uses_the_verified_project_and_rechecks_returned_scope() -> a
         assert!(ids.contains(&json!(LOCAL)));
         assert!(!ids.contains(&json!(SHADOWED)));
         assert!(!ids.contains(&json!(FOREIGN)));
+
+        // As in Python, the agent's cwd chooses the project.
+        let other = checkout(OTHER_PROJECT)?;
+        let elsewhere = json!({"query": "inspect", "cwd": other.path(), "server": "private"});
+        let response = send(&active, &Req::post(SEARCH, &elsewhere).agent()).await;
+        assert_eq!(response.body["total_results"], 1, "{response:?}");
+        assert_eq!(response.body["results"][0]["tool_name"], "foreign_tool");
         assert!(fixture.log.relays().is_empty());
         Ok(())
     })

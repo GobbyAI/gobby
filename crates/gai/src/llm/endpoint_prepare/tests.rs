@@ -18,6 +18,9 @@ use crate::host::{
     TransportError,
 };
 
+#[path = "tests/launch.rs"]
+mod launch;
+
 const ORIGIN: &str = "http://127.0.0.1:9123";
 const MOVED: &str = "http://127.0.0.1:9124";
 const KEY: &str = "synthetic-endpoint-key";

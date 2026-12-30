@@ -1,0 +1,51 @@
+//! A rule's inline call while the gateway decides an operator's own tool call.
+
+use gobby_core::admission::InProcessDispatchError;
+use gobby_core::postgres_pool::Pool;
+use gobby_workflows::engine::driver::SessionBinding;
+use serde_json::{Map, Value};
+
+use super::{BoundDispatch, Outbound, dispatch, retain_declared};
+use crate::mcp::authority::{AuthorityClass, AuthorizedScope, EffectAuthority};
+use crate::mcp::registry_hook::NativeToolsSlot;
+use crate::mcp::resolve;
+
+/// Runs one tool call a rule makes, under `operator`, the authority the gateway call was verified
+/// with, for the `session` and project that call was decided for (factory.py:451-474). The
+/// session's own identity is neither minted nor used. Only an API key or a browser user is an
+/// operator. The receipt carries no credential, so a tool Python still serves is refused, and a
+/// native memory write is refused as unclassified.
+pub(crate) async fn call_for_operator(
+    db: &Pool,
+    slot: &NativeToolsSlot,
+    operator: &EffectAuthority,
+    session: &SessionBinding,
+    (server, tool): (&str, &str),
+    mut args: Map<String, Value>,
+) -> Result<Value, InProcessDispatchError> {
+    if !matches!(
+        operator.class(),
+        AuthorityClass::ApiKey | AuthorityClass::Browser
+    ) {
+        return Err(InProcessDispatchError::Unauthorized);
+    }
+    let tools = slot.get().ok_or(InProcessDispatchError::SeamUnavailable)?;
+    let routed = resolve::routed(tools.table(), server, tool);
+    retain_declared(&tools, (&routed, tool), &mut args);
+    let project = Some(session.project_id.to_string());
+    let scope = AuthorizedScope::new(
+        operator.clone(),
+        Some(session.session_id.to_string()),
+        project.clone(),
+        project,
+    );
+    let bound = BoundDispatch::mint(&scope, operator.tool_caller(), Outbound::NativeOnly);
+    dispatch(
+        Some(tools),
+        Some(db),
+        (server, tool),
+        args,
+        bound.authority(),
+    )
+    .await
+}

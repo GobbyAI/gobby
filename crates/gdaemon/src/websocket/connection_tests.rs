@@ -672,6 +672,7 @@ mod leg_free {
     use crate::websocket::registry::WsRegistry;
     use crate::websocket::transport::{NativeWs, Op, SHUTDOWN, Settings, Site};
     use futures_util::{SinkExt, StreamExt};
+    use gobby_core::admission::{AgentClaims, Confinement};
     use gobby_core::family::websocket::WsFamilyPorts;
     use gobby_terminals::write_api::TokenSlot;
     use tokio::io::{AsyncReadExt, DuplexStream, duplex};
@@ -721,7 +722,25 @@ mod leg_free {
         )
     }
 
+    fn api_key() -> Caller {
+        Caller::ApiKey {
+            user_id: "fixture-user".into(),
+            machine_id: "fixture-machine".into(),
+            key_id: "fixture-key".into(),
+        }
+    }
+
     fn drive(native: &NativeWs, io: DuplexStream, ports: WsFamilyPorts) -> JoinHandle<()> {
+        drive_as(native, io, ports, api_key(), EntryMode::Browser)
+    }
+
+    fn drive_as(
+        native: &NativeWs,
+        io: DuplexStream,
+        ports: WsFamilyPorts,
+        caller: Caller,
+        entry: EntryMode,
+    ) -> JoinHandle<()> {
         let native = native.clone();
         tokio::spawn(async move {
             native
@@ -729,16 +748,110 @@ mod leg_free {
                     io,
                     settings(),
                     Arc::new(WsRegistry::new([("test-owner", ports)])),
-                    Caller::ApiKey {
-                        user_id: "fixture-user".into(),
-                        machine_id: "fixture-machine".into(),
-                        key_id: "fixture-key".into(),
-                    },
-                    EntryMode::Browser,
+                    caller,
+                    entry,
                     None,
                 )
                 .await;
         })
+    }
+
+    /// Python selects by subscription only, so every caller it lets in hears the whole event.
+    #[tokio::test]
+    async fn leg_free_socket_of_every_caller_hears_message_events() {
+        let agent = Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: "fixture-session".into(),
+            project_id: "fixture-project".into(),
+            machine_id: "fixture-machine".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 0,
+            exp: i64::MAX,
+        });
+        let login = Caller::Browser {
+            user_id: "fixture-user".into(),
+        };
+        let confined = Caller::BrowserConfined(Confinement {
+            user_id: "fixture-user".into(),
+            project_id: "fixture-project".into(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        });
+        let event = json!({
+            "type": "communications_event",
+            "event": "comms.message_received",
+            "message": {"content": "synthetic text"},
+        });
+        for (name, caller) in [
+            ("api key", api_key()),
+            ("login", login),
+            ("agent", agent),
+            ("confined browser", confined),
+        ] {
+            let broker = BroadcastBroker::default();
+            let native = NativeWs::new(
+                broker.clone(),
+                "fixture-secret".into(),
+                None,
+                ([127, 0, 0, 1], 1).into(),
+            );
+            let is_confined = matches!(caller, Caller::BrowserConfined(_));
+            let (mut client, io) = pair().await;
+            let _socket = drive_as(
+                &native,
+                io,
+                WsFamilyPorts::default(),
+                caller,
+                EntryMode::Browser,
+            );
+            welcome(&mut client).await;
+            if is_confined {
+                // A confined socket hears only what the server subscribes it to.
+                broker.add_subscriptions(
+                    ConnectionId::new(1),
+                    vec!["communications_event:type=communications_event".into()],
+                );
+            }
+            let batch = Batch::new(vec![event.to_string()]).expect("bounded batch");
+            broker.publish(&event, &batch);
+            assert_eq!(read_json(&mut client).await, event, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn leg_free_message_events_need_a_subscription() {
+        let broker = BroadcastBroker::default();
+        let native = NativeWs::new(
+            broker.clone(),
+            "fixture-secret".into(),
+            None,
+            ([127, 0, 0, 1], 1).into(),
+        );
+        let (mut client, io) = pair().await;
+        let _socket = drive_as(
+            &native,
+            io,
+            WsFamilyPorts::default(),
+            api_key(),
+            EntryMode::Direct,
+        );
+        welcome(&mut client).await;
+        let changed = json!({"type": "communications_event"});
+        let batch = Batch::new(vec![changed.to_string()]).expect("bounded batch");
+        broker.publish(&changed, &batch);
+        send(
+            &mut client,
+            Message::text(r#"{"type":"subscribe","events":["communications_event"]}"#),
+        )
+        .await;
+        assert_eq!(
+            read_json(&mut client).await,
+            json!({"type": "subscribe_success", "events": ["communications_event"]})
+        );
+        broker.publish(&changed, &batch);
+        assert_eq!(read_json(&mut client).await, changed);
     }
 
     async fn read(client: &mut Client) -> Message {

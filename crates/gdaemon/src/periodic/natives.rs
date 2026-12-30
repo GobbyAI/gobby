@@ -386,6 +386,8 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
         run_recovery::step,
     )
     .cut(claim_sweep::RUN_RECOVERY_CUT, run_recovery::cut_active),
+    #[cfg(unix)]
+    super::acknowledged_stale_sweep::ENTRY,
     NativeEntry::existing(
         agent_monitor::GROUP,
         ROTATION_STEP,

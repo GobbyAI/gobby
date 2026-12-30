@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{ExpansionApply, FILE_SOURCE, project_of, reference, set_artifact, uuids};
 use crate::write::annotations::set_source_files_in;
 use crate::write::create::{TaskSeqAllocation, lock_existing};
-use crate::write::crud::{DeleteMode, delete_in};
+use crate::write::crud::{DeleteMode, delete_in, lock_delete_holders};
 use crate::write::{WriteError, column};
 
 /// Output is looked for in this many runs of a task.
@@ -209,6 +209,7 @@ pub(crate) async fn reset_in(
             .await?;
         }
         refuse_started(tx, &targets).await?;
+        let checked = lock_delete_holders(tx, ids.into_iter().collect()).await?;
 
         let mode = DeleteMode {
             cascade: false,
@@ -216,7 +217,7 @@ pub(crate) async fn reset_in(
         };
         let mut vacated = BTreeSet::new();
         for id in ordered {
-            let deleted = delete_in(tx, &id.to_string(), mode, None).await?;
+            let deleted = delete_in(tx, &id.to_string(), mode, &checked).await?;
             if deleted.found {
                 result.deleted_task_ids.push(id);
             }

@@ -21,6 +21,8 @@ pub mod session_reads;
 mod store;
 mod write;
 
+pub use mcp::write_tools::BeforeMemoryWrite;
+
 use std::sync::{Arc, OnceLock};
 
 use axum::{
@@ -306,7 +308,7 @@ impl MemoryFamily {
         mcp::reads::invoke(store, tool, project_id, arguments).await
     }
 
-    /// Serve memory cross-references for the gateway's verified caller and dispatch project.
+    /// Serve memory cross-references within the caller's verified scope.
     pub async fn dispatch_related_memories(
         &self,
         context: &ToolContext,
@@ -317,15 +319,20 @@ impl MemoryFamily {
             message: "Memory cross-references require the caller's verified project".into(),
         };
         let scope = mcp::scope::ToolScope::of(context).map_err(|_| denied())?;
-        let dispatch_project = context
-            .project_id
-            .as_deref()
-            .map(uuid::Uuid::parse_str)
-            .transpose()
-            .map_err(|_| denied())?;
-        if scope.confined && scope.current_project != dispatch_project {
-            return Err(denied());
-        }
+        let confined_context;
+        let context = if scope.confined {
+            let project = scope.current_project.ok_or_else(denied)?;
+            confined_context = ToolContext {
+                project_id: Some(project.to_string()),
+                ..context.clone()
+            };
+            &confined_context
+        } else {
+            if let Some(project) = context.project_id.as_deref() {
+                uuid::Uuid::parse_str(project).map_err(|_| denied())?;
+            }
+            context
+        };
         let store = self.record_store().ok_or_else(|| ToolError::Failed {
             code: gobby_core::domain_error::DomainErrorClass::Unavailable
                 .as_str()
@@ -391,9 +398,22 @@ impl MemoryFamily {
         arguments: serde_json::Value,
         policy: MemoryWritePolicy,
     ) -> Option<serde_json::Value> {
+        self.write_tool_before_effect(tool, context, arguments, policy, None)
+            .await
+    }
+
+    /// Run the same checked write, naming its resolved target before any effect.
+    pub async fn write_tool_before_effect(
+        &self,
+        tool: &str,
+        context: &gobby_core::mcp::ToolContext,
+        arguments: serde_json::Value,
+        policy: MemoryWritePolicy,
+        before_write: Option<&BeforeMemoryWrite<'_>>,
+    ) -> Option<serde_json::Value> {
         let tool = mcp::write_tools::WriteTool::from_name(tool)?;
         let store = self.record_store()?;
-        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy).await)
+        Some(mcp::write_tools::invoke(store, tool, context, arguments, policy, before_write).await)
     }
 
     /// Resolve a memory reference in an isolated record fixture.
@@ -622,18 +642,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for MemoryFamily {
 
 impl BrowserScope for MemoryFamily {
     fn object_scope(&self, method: &Method, path: &str) -> Option<ObjectScope> {
-        if graph::status_claims(method, path) {
-            return Some(ObjectScope::Object {
-                kind: "memory_graph_rebuild",
-            });
+        if graph::status_claims(method, path) || dream_http::status_request(method, path) {
+            return Some(ObjectScope::ProjectSelector);
         }
-        if dream_http::status_request(method, path) {
-            return Some(ObjectScope::Object {
-                kind: "memory_dream_run",
-            });
-        }
-        // Record and graph selectors are screened by the door. Object status routes check
-        // the stored project in the handler.
         let record_read = !matches!(
             http::record_row(method, path),
             None | Some(http::Row::Write)

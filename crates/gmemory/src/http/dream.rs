@@ -4,14 +4,14 @@ use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
-    extract::{Path, Request, State, rejection::JsonRejection},
-    http::{Method, StatusCode, header},
+    body::Bytes,
+    extract::{Path, Request, State},
+    http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{MethodFilter, on, post},
 };
-use gobby_core::admission::{self, Admission, Caller};
-use serde::Deserialize;
+use gobby_core::admission::{Admission, Caller};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -20,7 +20,10 @@ use crate::dream::{
     service::{DreamBinding, DreamService, UNAVAILABLE, status_payload, trigger_payload},
 };
 
-use crate::http::admission::admit_operator;
+use crate::http::{
+    admission::admit_operator,
+    writes::{Failure, Fields},
+};
 use crate::projection_repair::Gate;
 
 pub(crate) const PREFIX: &str = "/memory/dream";
@@ -98,41 +101,30 @@ fn bound(state: &DreamBinding) -> Result<&Arc<dyn DreamService>, Reply> {
         .ok_or_else(|| detail(StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE))
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct TriggerRequest {
-    dry_run: bool,
-    skip_consolidation: bool,
-    memory_type: Option<String>,
-    project_id: Option<Uuid>,
-    full_sweep: bool,
-}
-
 async fn trigger(
     State(state): State<DreamBinding>,
-    input: Result<Json<TriggerRequest>, JsonRejection>,
-) -> Reply {
-    let service = match bound(&state) {
-        Ok(service) => service,
-        Err(reply) => return reply,
-    };
-    let input = match input {
-        Ok(Json(input)) => input,
-        Err(error) => {
-            let status = if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            return detail(status, "Invalid memory dream options");
-        }
-    };
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Reply, Failure> {
+    let mut fields = Fields::required(&headers, &body)?;
+    let dry_run = fields.defaulted("dry_run", false, Fields::boolean);
+    let skip_consolidation = fields.defaulted("skip_consolidation", false, Fields::boolean);
+    let memory_type = fields.optional_text("memory_type");
+    let project_id = fields.optional_text("project_id");
+    let full_sweep = fields.defaulted("full_sweep", false, Fields::boolean);
+    fields.finish()?;
+
+    let service = bound(&state)?;
+    let project_id = project_id
+        .map(|id| Uuid::parse_str(&id))
+        .transpose()
+        .map_err(|_| detail(StatusCode::BAD_REQUEST, "Invalid memory dream options"))?;
     let request = DreamRunRequest {
-        project_id: input.project_id,
-        dry_run: input.dry_run,
-        skip_consolidation: input.skip_consolidation,
-        memory_type: input.memory_type,
-        full_sweep: input.full_sweep,
+        project_id,
+        dry_run,
+        skip_consolidation,
+        memory_type,
+        full_sweep,
         ..DreamRunRequest::default()
     };
     let result = Arc::clone(service).trigger(request).await;
@@ -148,43 +140,22 @@ async fn trigger(
         Err(DreamServiceError::InvalidPlannerRouting(_)) => StatusCode::SERVICE_UNAVAILABLE,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    (status, Json(trigger_payload(result)))
+    Ok((status, Json(trigger_payload(result))))
 }
 
-async fn status(
-    State(state): State<DreamBinding>,
-    Path(raw_id): Path<String>,
-    request: Request,
-) -> Response {
+async fn status(State(state): State<DreamBinding>, Path(raw_id): Path<String>) -> Response {
     let (service, id) = match bound_run(&state, &raw_id) {
         Ok(bound) => bound,
         Err(reply) => return reply.into_response(),
     };
-    let (parts, _) = request.into_parts();
-    let confined = matches!(
-        admission::of(&parts),
-        Admission::Admitted(Caller::BrowserConfined(_))
-    );
-    let found = admission::scoped_get(&parts, || async {
-        let Some(run) = service.status(id).await? else {
-            return Ok(None);
-        };
-        let project = run.project_id.map(|id| id.to_string());
-        if confined && (project.is_none() || run.options["aggregate"] == true) {
-            return Ok(None);
-        }
-        Ok::<_, crate::dream::DreamStoreError>(Some((run, project)))
-    })
-    .await;
-    match found {
-        Ok(run) => (StatusCode::OK, Json(status_payload(run.into_inner()))).into_response(),
-        Err(refusal) if refusal.status == StatusCode::NOT_FOUND => missing_run(id).into_response(),
-        Err(refusal) if refusal.status == StatusCode::INTERNAL_SERVER_ERROR => detail(
+    match service.status(id).await {
+        Ok(Some(run)) => (StatusCode::OK, Json(status_payload(run, true))).into_response(),
+        Ok(None) => missing_run(id).into_response(),
+        Err(_) => detail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Could not read memory dream run",
         )
         .into_response(),
-        Err(refusal) => refusal.into_response(),
     }
 }
 

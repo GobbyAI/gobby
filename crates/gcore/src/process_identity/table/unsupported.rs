@@ -14,6 +14,11 @@ pub(super) fn start_time(_pid: u32) -> Option<f64> {
     None
 }
 
+#[cfg(unix)]
+pub(super) fn effective_uid(_pid: u32) -> Option<u32> {
+    None
+}
+
 pub(super) fn process_state(_pid: u32) -> super::ProcessState {
     super::ProcessState::Unreadable
 }

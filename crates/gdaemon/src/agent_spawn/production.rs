@@ -8,6 +8,8 @@ use std::time::Duration;
 use gobby_agents::capture::{Held, RunTerminal, StopOutcome, TerminalIncarnation};
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
+use gobby_ai::AiState;
+use gobby_ai::llm::endpoint_prepare::{UNKNOWN, prepare_launch};
 use gobby_ai::providers::capabilities::CapabilityCoordinator;
 use gobby_core::bootstrap::HubDatabaseBootstrap;
 use gobby_core::family::{ConfigEpoch, Extensions, FamilyContext};
@@ -18,9 +20,10 @@ use gobby_core::write_fence::WriteFence;
 use gobby_core::{break_glass, capability_signing_key::capability_signing_key_path};
 use gobby_runtime::managed::ManagedCredentials;
 use gobby_runtime::managed_credentials_for_home;
+use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::spawn_grant::{SpawnGrantRequest, issue_spawn_grant};
 use gobby_terminals::repository;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -42,7 +45,7 @@ use crate::nodes::code_index_warning::append_warning;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
 
-use super::{LaunchPlan, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
+use super::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
 
 #[derive(Clone)]
 pub(crate) struct Binding {
@@ -171,6 +174,7 @@ impl Binding {
             .with_sql_timeout(gobby_runtime::spawn_grant::SPAWN_GRANT_SQL_TIMEOUT),
             bootstrap_path: self.bootstrap_path.clone(),
             config: context.subscribe_config(),
+            ai: context.extension::<Arc<AiState>>().as_deref().cloned(),
             fence,
             capabilities: context.extension::<CapabilityCoordinator>(),
         };
@@ -219,6 +223,7 @@ struct HostIo {
     credentials: ManagedCredentials,
     bootstrap_path: PathBuf,
     config: watch::Receiver<ConfigEpoch>,
+    ai: Option<Arc<AiState>>,
     fence: WriteFence,
     capabilities: Option<Arc<CapabilityCoordinator>>,
 }
@@ -288,9 +293,59 @@ async fn compensate_spawn(
     !clean_isolation || isolation::compensate(pool, machine, run).await.is_ok()
 }
 
+/// Whether unfinished runs of `machine` use a local model: `count_active_local_agents`
+/// (agents/local_model.py). An unreadable answer counts as yes, so no model is taken away.
+async fn local_model_in_use(pool: &Pool, machine: Uuid) -> bool {
+    let Ok(client) = pool.get().await else {
+        return true;
+    };
+    client
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM agent_runs
+             WHERE machine_id = $1 AND is_local AND status IN ('queued', 'running', 'pending'))",
+            &[&machine],
+        )
+        .await
+        .map_or(true, |row| row.get(0))
+}
+
 impl SpawnIo for HostIo {
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
         Some(Arc::clone(&self.config.borrow().active_values))
+    }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
+        Box::pin(async move {
+            let Some(ai) = &self.ai else {
+                let selector = model.trim().starts_with("endpoint:");
+                return if selector { Err(UNKNOWN) } else { Ok(None) };
+            };
+            let busy = Box::pin(local_model_in_use(&self.pool, self.machine));
+            let Some(launch) = prepare_launch(ai, provider, model, busy).await? else {
+                return Ok(None);
+            };
+            let mut observed = None;
+            if let (Some(route), Some(service)) = (&launch.route, ai.local_context()) {
+                service.refresh(route.clone()).await;
+                observed = service.get_observation(route).await;
+            }
+            let local_context = launch.stored_route().map(|route| (route, json!(observed)));
+            Ok(Some(SpawnEndpoint {
+                launch,
+                local_context,
+            }))
+        })
+    }
+
+    fn secret<'a>(&'a self, name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async move {
+            let store = SecretStore::new(Arc::clone(&self.pool), self.home.clone());
+            store.secret(name).await.ok().flatten()
+        })
     }
 
     fn node_connected(&self, machine: Uuid) -> bool {

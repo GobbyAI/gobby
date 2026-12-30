@@ -304,7 +304,14 @@ async fn a_cut_door_without_its_inputs_reports_the_waits_unavailable() -> Result
         let mut parts = parts(home.path(), None, Some(&wakes));
         let idle = Arc::strong_count(&wakes);
 
-        install_with_processor(&FamilyContext::unconfigured(), &mut parts, false, requested).await;
+        install_with_processor(
+            &FamilyContext::unconfigured(),
+            &mut parts,
+            false,
+            requested,
+            false,
+        )
+        .await?;
 
         let refused = match parts.extensions.get::<WaitsOwner>().as_deref() {
             Some(WaitsOwner::Unavailable(reason)) => Some(*reason),

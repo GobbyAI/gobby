@@ -144,7 +144,7 @@
     {
       "id": "memory.http-crossrefs-rebuild.reported-failures",
       "surface": "HTTP POST /api/memories/crossrefs/rebuild",
-      "behaviour": "The response adds `crossrefs_failed`, the count of memories whose crossrefs failed, where Python logs each failure as a warning and reports success.",
+      "behaviour": "When at least one memory's crossrefs failed, the response adds `crossrefs_failed`, the count of those memories, where Python logs each failure as a warning and reports success.",
       "decision": ".gobby/plans/memory-family.md#2.3",
       "replacement": "The existing response fields keep their meaning."
     },
@@ -298,7 +298,7 @@
     {
       "id": "memory.mcp-rebuild-crossrefs.reported-failures",
       "surface": "MCP gobby-memory:rebuild_crossrefs",
-      "behaviour": "The tool result adds `crossrefs_failed`, the count of memories whose crossrefs failed, where Python logs each failure as a warning and reports success.",
+      "behaviour": "When at least one memory's crossrefs failed, the tool result adds `crossrefs_failed`, the count of those memories, where Python logs each failure as a warning and reports success.",
       "decision": ".gobby/plans/memory-family.md#6.2",
       "replacement": "The existing result fields keep their meaning."
     },

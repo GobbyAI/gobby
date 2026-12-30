@@ -46,6 +46,10 @@ pub(super) fn start_time(pid: u32) -> Option<f64> {
     }
 }
 
+pub(super) fn effective_uid(pid: u32) -> Option<u32> {
+    Some(basic_info(pid).ok()?.pbi_uid)
+}
+
 /// `SZOMB` of `sys/proc.h`, the status of an exited process its parent has not reaped.
 const ZOMBIE_STATUS: u32 = 5;
 

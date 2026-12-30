@@ -207,7 +207,7 @@ pub(super) fn managed_execution_root(gobby: &Path) -> PathBuf {
 }
 
 /// `sensitive_roots`: Gobby roots excluded from every managed allow surface.
-fn sensitive_roots(
+pub(super) fn sensitive_roots(
     gobby: &Path,
     home: &Path,
     env: &BTreeMap<String, String>,

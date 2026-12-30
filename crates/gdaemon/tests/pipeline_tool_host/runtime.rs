@@ -22,6 +22,8 @@ use super::{FIRST, Fixture, Gateway, LauncherScope, PROJECT, SERVER, Shared, Too
 use crate::pipeline_completions::{Dispatcher, Wake};
 use crate::pipeline_wait_host::{MACHINE, OTHER_PROJECT, USER};
 
+#[path = "runtime/memory_audit.rs"]
+mod memory_audit;
 #[path = "runtime/operator.rs"]
 mod operator;
 #[path = "runtime/recovery.rs"]
@@ -145,6 +147,16 @@ struct Harness {
 
 fn compose(fx: &Fixture, loader: Arc<Loader>, compat: Option<Arc<CompatClient>>) -> Harness {
     let (entry, shared) = Gateway::entry();
+    compose_with_entry(fx, loader, compat, entry, shared)
+}
+
+fn compose_with_entry(
+    fx: &Fixture,
+    loader: Arc<Loader>,
+    compat: Option<Arc<CompatClient>>,
+    entry: Arc<super::CallEntry>,
+    shared: Arc<Shared>,
+) -> Harness {
     let tools = PipelineToolHost::native(entry, Arc::clone(&fx.pool), MACHINE);
     let tools = match compat {
         Some(compat) => tools.with_compat(compat),

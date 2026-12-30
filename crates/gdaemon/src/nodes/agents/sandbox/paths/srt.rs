@@ -6,6 +6,7 @@ use super::{
     expand_user, non_empty, private_srt_socket_roots, resolve_nonstrict, sensitive_roots, text,
 };
 use crate::node_commands::Sandbox;
+use crate::nodes::agents::provider_env::endpoint_variables;
 use anyhow::{Context, Result, bail};
 use gobby_core::git_child::{GitExit, run_git};
 use std::{
@@ -284,12 +285,16 @@ fn toolchain_credential_paths(home: &Path) -> Vec<String> {
 fn provider_control_write_paths(
     workspace: &Path,
     env: &BTreeMap<String, String>,
+    explicit: &BTreeMap<String, String>,
     extra_roots: &[PathBuf],
     home: &Path,
 ) -> Vec<String> {
     let mut paths = vec![text(&home.join(".claude.json"))];
     let mut auth_files: Vec<PathBuf> = Vec::new();
-    if let Some(configured) = non_empty(env, "GROK_AUTH_PATH") {
+    for configured in [env, explicit]
+        .into_iter()
+        .filter_map(|values| non_empty(values, "GROK_AUTH_PATH"))
+    {
         let auth = resolve_nonstrict(&expand_user(configured, home));
         auth_files.push(auth.with_file_name("auth.json.lock"));
         auth_files.push(auth);
@@ -333,34 +338,37 @@ fn provider_control_write_paths(
         }
     }
 
-    for (variable, directory) in tables::CONFIG_HOME_ENV {
-        if let Some(configured) = non_empty(env, variable) {
-            let root = expand_user(configured, home);
-            for name in tables::lookup(tables::PROVIDER_CONTROLS, directory) {
-                paths.push(text(&root.join(name)));
-            }
-            if *variable == "CLAUDE_CONFIG_DIR" {
-                paths.push(text(&root.join(".claude.json")));
+    for values in [env, explicit] {
+        for (variable, directory) in tables::CONFIG_HOME_ENV {
+            if let Some(configured) = non_empty(values, variable) {
+                let root = expand_user(configured, home);
+                for name in tables::lookup(tables::PROVIDER_CONTROLS, directory) {
+                    paths.push(text(&root.join(name)));
+                }
+                if *variable == "CLAUDE_CONFIG_DIR" {
+                    paths.push(text(&root.join(".claude.json")));
+                }
             }
         }
-    }
-    if let Some(configured) = non_empty(env, "GOBBY_DROID_HOOKS_FILE") {
-        paths.push(configured.to_string());
-    }
-    if let Some(configured) = non_empty(env, "GOBBY_HOOKS_DIR") {
-        paths.push(text(&expand_user(configured, home).join("hooks.json")));
+        if let Some(configured) = non_empty(values, "GOBBY_DROID_HOOKS_FILE") {
+            paths.push(configured.to_string());
+        }
+        if let Some(configured) = non_empty(values, "GOBBY_HOOKS_DIR") {
+            paths.push(text(&expand_user(configured, home).join("hooks.json")));
+        }
     }
     dedupe(paths)
 }
 
-/// `allowed_domains`: provider, operator, Git, registry, and loopback domains.
-fn allowed_domains(config: &Sandbox, provider: &str) -> Vec<String> {
+/// `allowed_domains`: provider, operator, endpoint, Git, registry, and loopback domains.
+fn allowed_domains(config: &Sandbox, provider: &str, endpoint: Option<&str>) -> Vec<String> {
     let mut domains: Vec<String> = tables::provider_domains(provider)
         .iter()
         .chain(tables::provider_auth_domains(provider))
         .map(|domain| domain.to_string())
         .collect();
     domains.extend(config.allowed_domains.iter().cloned());
+    domains.extend(endpoint.map(str::to_owned));
     if config.allow_git_network {
         domains.extend(tables::GIT_DOMAINS.iter().map(|domain| domain.to_string()));
     }
@@ -380,19 +388,26 @@ fn allowed_domains(config: &Sandbox, provider: &str) -> Vec<String> {
     )
 }
 
-/// `credential_env_vars` filtered to the names the run environment actually carries.
-fn credential_env_vars(provider: &str, env: &BTreeMap<String, String>) -> Vec<CredentialEnv> {
-    let inject_hosts = dedupe(
-        tables::provider_domains(provider)
-            .iter()
-            .map(|host| host.to_string()),
-    );
+/// `credential_env_vars` filtered to the names the run environment actually carries. The key of
+/// the run's endpoint goes only to that host, and every other key only to the provider's hosts.
+fn credential_env_vars(
+    provider: &str,
+    env: &BTreeMap<String, String>,
+    endpoint: Option<&str>,
+) -> Vec<CredentialEnv> {
+    let endpoint_key = endpoint_variables(provider).map(|(_, key)| key);
     tables::credential_env(provider)
         .iter()
         .filter(|name| env.contains_key(**name))
         .map(|name| CredentialEnv {
             name: name.to_string(),
-            inject_hosts: inject_hosts.clone(),
+            inject_hosts: match endpoint {
+                Some(host) if endpoint_key == Some(*name) => vec![host.to_lowercase()],
+                _ => tables::provider_domains(provider)
+                    .iter()
+                    .map(|host| host.to_string())
+                    .collect(),
+            },
         })
         .collect()
 }
@@ -754,6 +769,7 @@ pub(in crate::nodes::agents::sandbox) fn compute(
             .chain(provider_control_write_paths(
                 &workspace,
                 env,
+                &inputs.explicit_provider_controls,
                 &control_roots,
                 home,
             ))
@@ -799,7 +815,7 @@ pub(in crate::nodes::agents::sandbox) fn compute(
         deny_read_paths,
         deny_write_paths,
         literal_deny_write_paths: git_paths.protected,
-        allowed_domains: allowed_domains(config, provider),
+        allowed_domains: allowed_domains(config, provider, inputs.endpoint_host.as_deref()),
         denied_domains: dedupe(
             config
                 .denied_domains
@@ -808,7 +824,7 @@ pub(in crate::nodes::agents::sandbox) fn compute(
                 .map(|domain| domain.to_lowercase()),
         ),
         allow_unix_sockets,
-        credential_env_vars: credential_env_vars(provider, env),
+        credential_env_vars: credential_env_vars(provider, env, inputs.endpoint_host.as_deref()),
         provider: provider.to_string(),
     })
 }

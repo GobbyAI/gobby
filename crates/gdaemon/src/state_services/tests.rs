@@ -234,6 +234,35 @@ pub(crate) async fn lose_terminal_host(
     settler.host_died().await
 }
 
+/// The settler of a daemon that launches on the native host itself, with the effects that the
+/// daemon uses.
+pub(crate) fn launching_settler(
+    pool: &Arc<gobby_core::postgres_pool::Pool>,
+    fence: gobby_core::write_fence::WriteFence,
+    spawn_in_doubt: Duration,
+    supervisor: Arc<gobby_terminals::host::HostSupervisor>,
+    options: HostOptions,
+    occupancy: Arc<gobby_agents::spawn_occupancy::SpawnOccupancy>,
+    launching: gobby_terminals::local_spawn::Launching,
+) -> Result<gobby_terminals::settler::Settler<impl gobby_terminals::settler::HostEffects>> {
+    let machine = Uuid::parse_str(&options.machine_id)?;
+    let effects = host_owner::OwnerEffects::fixture(
+        machine,
+        Arc::clone(pool),
+        supervisor,
+        Arc::new(|_| {}),
+        Arc::new(NoFrames),
+    )
+    .with_launches(options, occupancy, launching);
+    Ok(gobby_terminals::settler::Settler::new(
+        Arc::clone(pool),
+        machine,
+        fence,
+        spawn_in_doubt,
+        effects,
+    ))
+}
+
 /// Services that own only `terminals` and `retention`.
 pub(crate) fn services(
     terminals: Option<gobby_terminals::family::TerminalFamily>,
