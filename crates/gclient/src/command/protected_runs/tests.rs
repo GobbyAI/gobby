@@ -52,47 +52,118 @@ async fn serve(response: Option<(&'static str, &'static str)>) -> (OperatorClien
     (client, server)
 }
 
+/// Answers of a running daemon that do not say which protected runs are active.
+/// `None` never answers.
+const UNREADABLE: [Option<(&str, &str)>; 8] = [
+    Some(("401 Unauthorized", "")),
+    Some((
+        "500 Internal Server Error",
+        r#"{"detail":"private-fixture"}"#,
+    )),
+    Some(("503 Service Unavailable", "malformed")),
+    Some((
+        "503 Service Unavailable",
+        r#"{"backend":{"admission":{"state":"unbound","opened_worker_live":false}}}"#,
+    )),
+    Some((
+        "503 Service Unavailable",
+        r#"{"backend":{"admission":{"state":"sealed","opened_worker_live":false}}}"#,
+    )),
+    Some(("200 OK", "oops")),
+    Some(("200 OK", r#"{"runs":[42]}"#)),
+    None,
+];
+
+async fn check(
+    response: Option<(&'static str, &'static str)>,
+    force: bool,
+    wait: bool,
+) -> (bool, Vec<(String, bool)>) {
+    let (client, server) = serve(response).await;
+    let mut output = Vec::new();
+    let admitted = tokio::time::timeout(
+        Duration::from_secs(6),
+        clear_protected_runs(&client, force, wait, |line, error| {
+            output.push((line.to_owned(), error));
+        }),
+    )
+    .await
+    .expect("the check should finish within its own deadline");
+    if response.is_some() {
+        server.await.expect("fixture completed");
+    } else {
+        server.abort();
+    }
+    assert!(output
+        .iter()
+        .all(|(line, _)| !line.contains("private-fixture")));
+    (admitted, output)
+}
+
+fn assert_refused(output: &[(String, bool)], case: &str) {
+    let (line, error) = output.last().expect("a refusal message");
+    assert!(*error && line.contains("was not stopped"), "{case}: {line}");
+}
+
+#[tokio::test]
+async fn force_passes_an_unreadable_list_and_says_so() {
+    for response in UNREADABLE {
+        let (admitted, output) = check(response, true, false).await;
+        assert!(admitted, "{response:?}: {output:?}");
+        let [(line, error)] = output.as_slice() else {
+            panic!("{response:?}: expected one message, got {output:?}");
+        };
+        assert!(!error, "{response:?}");
+        assert!(
+            line.starts_with("The daemon's protected-run answer is unknown (")
+                && line.ends_with("); proceeding without knowing whether a cron run is active"),
+            "{response:?}: {line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wait_refuses_an_unreadable_list() {
+    for response in UNREADABLE {
+        let (admitted, output) = check(response, false, true).await;
+        assert!(!admitted, "{response:?}: {output:?}");
+        assert_refused(&output, &format!("{response:?}"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_refuses_a_list_that_becomes_unreadable() {
+    let mut probes = [
+        answered(active_run()),
+        Probe::Answered {
+            status: StatusCode::OK,
+            body: None,
+        },
+    ]
+    .into_iter();
+    let mut output = Vec::new();
+    assert!(
+        !clear_with_probe(
+            async |_| probes.next().expect("two protected-run probes"),
+            false,
+            true,
+            |line, error| output.push((line.to_owned(), error)),
+        )
+        .await
+    );
+    assert_refused(&output, "second answer");
+}
+
 #[tokio::test]
 async fn only_an_empty_list_admits_a_running_daemon() {
-    let cases = [
-        (("401 Unauthorized", ""), false),
-        (
-            (
-                "500 Internal Server Error",
-                r#"{"detail":"private-fixture"}"#,
-            ),
-            false,
-        ),
-        (("503 Service Unavailable", "malformed"), false),
-        (("200 OK", "oops"), false),
-        (("200 OK", r#"{"runs":[42]}"#), false),
-        (("200 OK", r#"{"runs":[]}"#), true),
-    ];
-    for force in [false, true] {
-        for (response, allowed) in cases {
-            let (client, server) = serve(Some(response)).await;
-            let mut output = Vec::new();
-            let actual = clear_protected_runs(&client, force, false, |line, error| {
-                output.push((line.to_owned(), error));
-            })
-            .await;
-            assert_eq!(actual, allowed, "response={response:?}, force={force}");
-            server.await.expect("fixture completed");
-            assert!(output
-                .iter()
-                .all(|(line, _)| !line.contains("private-fixture")));
-        }
+    for response in UNREADABLE {
+        let (admitted, output) = check(response, false, false).await;
+        assert!(!admitted, "{response:?}: {output:?}");
+        assert_refused(&output, &format!("{response:?}"));
     }
-
     for force in [false, true] {
-        let (client, server) = serve(None).await;
-        let result = tokio::time::timeout(
-            Duration::from_secs(6),
-            clear_protected_runs(&client, force, false, |_, _| {}),
-        )
-        .await;
-        server.abort();
-        assert!(!result.expect("probe should finish within its own deadline"));
+        let (admitted, output) = check(Some(("200 OK", r#"{"runs":[]}"#)), force, false).await;
+        assert!(admitted && output.is_empty(), "force={force}: {output:?}");
     }
 
     let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -110,20 +181,12 @@ async fn a_gated_worker_report_does_not_prove_native_runs_are_clear() {
         r#"{"backend":{"admission":{"state":"unbound","opened_worker_live":false}}}"#,
         r#"{"backend":{"admission":{"state":"sealed","opened_worker_live":false}}}"#,
     ] {
-        for force in [false, true] {
-            let (client, server) = serve(Some(("503 Service Unavailable", body))).await;
-            let mut output = Vec::new();
-            assert!(
-                !clear_protected_runs(&client, force, false, |line, error| {
-                    output.push((line.to_owned(), error));
-                })
-                .await
-            );
-            server.await.expect("fixture completed");
-            let (line, error) = output.last().expect("typed 503 refusal");
-            assert!(*error);
-            assert!(line.contains("503") && line.contains("was not stopped"));
-        }
+        let (admitted, output) = check(Some(("503 Service Unavailable", body)), false, false).await;
+        assert!(!admitted, "{output:?}");
+        assert_refused(&output, body);
+        assert!(output
+            .last()
+            .is_some_and(|(line, _)| line.contains("HTTP 503")));
     }
 }
 
