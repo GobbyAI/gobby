@@ -409,3 +409,47 @@ fn node_startup_reaps_only_stale_unowned_roots_and_retains_diagnostics() -> Test
     assert_eq!(retention["settings"], format!("{RUN}.settings.json"));
     Ok(())
 }
+
+#[test]
+fn node_startup_preserves_published_pair_when_second_copy_exceeds_budget() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let run: Uuid = RUN.parse()?;
+    let root = home.sandbox_root(RUN);
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    let stale = now - min_age - Duration::from_secs(1);
+    write(&root.join("logs/violations.jsonl"), "previous log\n")?;
+    write(&root.join("assets/settings.json"), "{}")?;
+    File::open(&root)?.set_modified(stale)?;
+    let limits = StartupReapLimits::from_settings(&BTreeMap::new());
+    let reaped =
+        home.reaper()
+            .reap_node_startup_roots(&BTreeSet::new(), now, min_age, limits, || true)?;
+    let retained_log = reaped[&run].retained_violation_log.as_ref().unwrap();
+    let retained_settings = reaped[&run].retained_settings.as_ref().unwrap();
+    let record = home.retention().join(format!("{RUN}.retention.json"));
+    let published = fs::read(&record)?;
+
+    let newer_log = "new diagnostic\n";
+    write(&root.join("logs/violations.jsonl"), newer_log)?;
+    write(&root.join("assets/settings.json"), "{\"updated\":true}")?;
+    File::open(&root)?.set_modified(stale)?;
+    let skipped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::new(),
+        now,
+        min_age,
+        StartupReapLimits {
+            artifact_bytes: newer_log.len().try_into()?,
+            ..limits
+        },
+        || true,
+    )?;
+    assert_eq!(skipped[&run].skipped_roots, 1);
+    assert!(root.is_dir());
+    assert_eq!(fs::read(record)?, published);
+    assert_eq!(fs::read_to_string(retained_log)?, "previous log\n");
+    assert_eq!(fs::read_to_string(retained_settings)?, "{}");
+    Ok(())
+}
