@@ -15,6 +15,22 @@ mod source;
 
 use source::{JsonExt, REGENERATE, Registry, key};
 
+#[test]
+fn codex_thread_action_timeout_is_registered_with_bounds() -> Result<()> {
+    let registry = Registry::load()?;
+    let entry = registry
+        .entries()
+        .iter()
+        .find(|entry| key(entry) == "hooks.codex_thread_action_timeout_ms")
+        .context("missing Codex thread action timeout")?;
+    assert_eq!(entry.at("default").index(), 5_000);
+    let schema = entry.at("schema");
+    assert_eq!(schema.at("type").text(), "int");
+    assert_eq!(schema.at("ge").index(), 500);
+    assert_eq!(schema.at("le").index(), 30_000);
+    Ok(())
+}
+
 fn check_artifact(path: &Path, generated: &str) -> Result<()> {
     if std::env::var("UPDATE_GCORE_CONFIG_REGISTRY").as_deref() == Ok("1") {
         let directory = path.parent().context("artifact directory")?;

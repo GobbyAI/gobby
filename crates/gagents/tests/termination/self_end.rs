@@ -341,6 +341,72 @@ fn a_clean_end_stages_the_handoff_succeeds_and_releases_before_delivering() {
     fixture.teardown();
 }
 
+#[test]
+fn a_cancelled_call_still_ends_the_run() {
+    let fixture = seeded();
+    let terminal = FakeTerminal {
+        stop_gate: Some((tokio::sync::Notify::new(), tokio::sync::Notify::new())),
+        ..FakeTerminal::live()
+    };
+    runtime().block_on(async {
+        let (entered, release) = terminal.stop_gate.as_ref().expect("test gate");
+        let pool = fixture.armed_pool(CANDIDATE);
+        let tail = Tail {
+            observer: fixture.pool("gobby-gdaemon-self-end-observer"),
+            run_id: RUN,
+            steps: Mutex::new(Vec::new()),
+            release_fails: false,
+            admission_closed: false,
+        };
+        let sessions = ignore_transitions();
+        let execution = SelfEnd {
+            pool: &pool,
+            terminal: &terminal,
+            delivery: &tail,
+            claims: &tail,
+            sessions: &sessions,
+            machine_id: MACHINE,
+            held_terminals: &[],
+        };
+        let (exit, _) = clean_exit(RUN);
+        let facts = EndFacts {
+            exit,
+            close_details: None,
+            counters: [7, 3],
+            sandbox_violations: None,
+        };
+        let arguments = handoff();
+        let mut request = Box::pin(end_agent_run(execution, own_session(), &arguments, &facts));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                () = entered.notified() => {},
+                result = &mut request => panic!("self-end returned before pane stop: {result}"),
+            }
+        })
+        .await
+        .expect("self-end reached pane stop");
+        drop(request);
+        release.notify_one();
+
+        let committed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let run = read_row(&tail.observer, RUN).await.expect("seeded run");
+                if run["status"] == json!("success") {
+                    break run;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("self-end must finish after the caller disconnects");
+        assert_eq!(committed["tool_calls_count"], json!(7));
+        assert!(!terminal.present.load(std::sync::atomic::Ordering::SeqCst));
+    });
+    assert_eq!(handoff_rows(&fixture), [1, 1]);
+    assert_eq!(without_id(staged(&fixture)), the_staged_handoff());
+    fixture.teardown();
+}
+
 /// The trusted run id alone names the run.
 #[test]
 fn a_trusted_run_ends_without_a_session() {
