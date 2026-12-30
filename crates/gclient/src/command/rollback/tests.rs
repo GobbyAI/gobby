@@ -1175,3 +1175,6 @@ fn burn_refuses_a_binary_outside_the_managed_set() {
         ),
     );
 }
+
+#[path = "restore_tests.rs"]
+mod restore_tests;
