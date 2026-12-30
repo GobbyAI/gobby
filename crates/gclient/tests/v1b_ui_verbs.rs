@@ -436,7 +436,8 @@ fn a_start_that_cannot_serve_says_so() {
         .is(1, "", "Error: Web UI directory not found\n");
 
     let machine = Machine::with_web(json!({}));
-    let taken = TcpListener::bind("127.0.0.1:0").expect("taken port");
+    // The start looks at this address, as Python does; macOS lets it share a loopback port.
+    let taken = TcpListener::bind("0.0.0.0:0").expect("taken port");
     let port = taken.local_addr().expect("address").port();
     machine.set(json!({"port": port, "web_dir": machine.web()}));
     machine.run(&["start"]).is(

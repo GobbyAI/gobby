@@ -298,12 +298,10 @@ fn the_ui_route_is_served_moved_and_removed() {
         "Web UI exposed at https://node.example.ts.net/\n",
     );
     assert_eq!(world.routes(), rows(&[("443", UI_ROUTE)]));
+    // Port 443 is the default, and the writer stores no row for an unchanged value.
     assert_eq!(
         world.recorded(),
-        rows(&[
-            ("ui_exposure.mode", "\"tailnet\""),
-            ("ui_exposure.port", "443")
-        ])
+        rows(&[("ui_exposure.mode", "\"tailnet\"")])
     );
 
     world.succeeds(
