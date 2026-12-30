@@ -153,6 +153,10 @@ name = "transcript_check"
 path = "tests/transcript_check/main.rs"
 
 [[test]]
+name = "release_scripts"
+path = "tests/release_scripts.rs"
+
+[[test]]
 name = "mcp_external_dispatch"
 path = "tests/mcp_external_dispatch.rs"
 required-features = ["mcp-fixture"]

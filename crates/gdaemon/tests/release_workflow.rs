@@ -119,3 +119,19 @@ fn unpinned_actions_are_refused_in_the_workflow_and_in_local_actions() {
         assert!(check(workflow, definition).is_err(), "{case} was accepted");
     }
 }
+
+#[test]
+fn release_workflow_publishes_node_bundles() {
+    let workflow = include_str!("../../../.github/workflows/release-gdaemon.yml");
+    let (_, job) = workflow.split_once("\n  release:\n").unwrap();
+    let (checksums, assemble) = job.split_once("- name: Assemble node bundles").unwrap();
+    let (assemble, signing) = assemble.split_once("- name: Sign checksums").unwrap();
+    let (signing, upload) = signing.split_once("- name: Create GitHub Release").unwrap();
+    assert!(checksums.contains("- name: Generate SHA-256 checksums"));
+    assert!(assemble.contains("node_bundle.sh\" --tag \"$tag\""));
+    assert!(assemble.contains("GH_TOKEN: ${{ github.token }}"));
+    for step in [signing, upload] {
+        assert!(step.contains("gobby-node-*.tar.gz"));
+        assert!(step.contains("node-release.json node-release.json.sig"));
+    }
+}
