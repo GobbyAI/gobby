@@ -199,8 +199,7 @@ impl LocalCheckout {
         probes::resolve_lenient(path)
     }
 
-    /// The nearest enclosing checkout, including for a missing path within it.
-    pub fn checkout_root(&self, path: &Path) -> Option<PathBuf> {
+    pub(super) fn checkout_root(&self, path: &Path) -> Option<PathBuf> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(reads) = &self.apply_reads {
             return (reads.checkout_root)(path);
@@ -212,8 +211,7 @@ impl LocalCheckout {
         probes::project_root(cwd)
     }
 
-    /// Resolve the checkout's common Git metadata directory without running Git.
-    pub fn git_common_dir(&self, path: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
+    pub(super) fn git_common_dir(&self, path: &Path) -> Result<Option<PathBuf>, LinkUnresolved> {
         probes::git_common_dir(path)
     }
 

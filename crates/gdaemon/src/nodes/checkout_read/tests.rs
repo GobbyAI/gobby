@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::RegisteredCheckout;
+use super::encode_reply;
 use super::read_files;
 use crate::node_commands::checkout_read::{CheckoutReadResult, EntryKind, FilesQuery};
 use crate::nodes::agents::checkouts::hold_registered_root;
@@ -219,5 +220,30 @@ fn expands_node_home_and_preserves_requested_path() -> Result<()> {
     assert_eq!(Path::new(&entries[0].resolved), home_file);
     assert_eq!(entries[0].kind, EntryKind::Outside);
     assert_eq!(entries[0].data, None);
+    Ok(())
+}
+
+#[test]
+fn wire_budget_counts_the_complete_encoded_reply() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let file = fixture.root.join("quoted\"file");
+    fs::write(&file, [255, 0, 128])?;
+    let result = fixture
+        .read(&fixture.root, &[&file], Some(3))
+        .expect("read file facts");
+    let request_id = "request\"id";
+    let encoded = encode_reply(result.clone(), request_id.into(), 4096).expect("encode frame");
+    let frame: serde_json::Value = serde_json::from_slice(&encoded)?;
+    assert_eq!(frame["type"], "reply");
+    assert_eq!(frame["request_id"], request_id);
+    assert_eq!(frame["result"]["files"][0]["data"], "/wCA");
+    assert_eq!(
+        encode_reply(result.clone(), request_id.into(), encoded.len()),
+        Ok(encoded.clone())
+    );
+    assert_eq!(
+        encode_reply(result, request_id.into(), encoded.len() - 1),
+        Err("invalid_payload")
+    );
     Ok(())
 }
