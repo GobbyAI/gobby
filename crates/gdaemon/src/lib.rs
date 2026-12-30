@@ -25,6 +25,8 @@ pub mod ai_transport;
 #[path = "ai_transport/tests.rs"]
 mod ai_transport_tests;
 pub mod auth_family;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod blocked_run_host;
 mod casefold;
 #[cfg(unix)]
 pub mod chat_hosts;
