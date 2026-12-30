@@ -356,3 +356,51 @@ async fn refuses_a_redirected_launch_agent_log() {
     assert!(!service.unit_path().exists());
     assert_eq!(fs::read_to_string(other_file).unwrap(), "keep this content");
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn refuses_an_extended_acl_that_allows_writing_a_unit_ancestor() {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use super::control::{BackendProgram, ServiceInstallError, install_with};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let home = temporary.path().canonicalize().unwrap();
+    let library = home.join("Library");
+    fs::create_dir(&library).unwrap();
+    assert!(
+        Command::new("/bin/chmod")
+            .arg("+a")
+            .arg("everyone allow add_file,delete_child")
+            .arg(&library)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(fs::metadata(&library).unwrap().mode() & 0o022, 0);
+
+    let service = NodeService::render(
+        ServiceBackend::Launchd,
+        &home,
+        &home.join(".gobby"),
+        OsStr::new("/usr/bin"),
+        None,
+    )
+    .unwrap();
+    let error = install_with(
+        &service,
+        BackendProgram::Launchd {
+            launchctl: &home.join("unused-manager"),
+            domain: "gui/502",
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, ServiceInstallError::Write { .. }));
+    assert!(error.to_string().contains(&*library.to_string_lossy()));
+    assert!(!service.unit_path().exists());
+}
