@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
-use gobby_sessions::model::TERMINAL_OWNER_STATUSES;
+use gobby_sessions::model::{SessionRow, TERMINAL_OWNER_STATUSES};
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_workflows::engine::FactReads;
 use gobby_workflows::engine::observers::task_bindings::{complete_archived, complete_denied};
@@ -319,20 +319,27 @@ async fn mutate_hub_entries(
     deadline: Instant,
     change: OperationChange<'_>,
 ) -> Result<(), GitOperationError> {
-    mutate_hub_variables(pool, scope, deadline, &[OPERATIONS_VARIABLE], |variables| {
-        let mut entries = match variables.remove(OPERATIONS_VARIABLE) {
-            Some(Value::Object(entries)) => entries,
-            _ => Map::new(),
-        };
-        match change(&mut entries) {
-            Ok(true) => {
-                variables.insert(OPERATIONS_VARIABLE.to_owned(), Value::Object(entries));
-                (Ok(()), true)
+    mutate_hub_variables(
+        pool,
+        scope,
+        deadline,
+        &[OPERATIONS_VARIABLE],
+        |_| true,
+        |variables| {
+            let mut entries = match variables.remove(OPERATIONS_VARIABLE) {
+                Some(Value::Object(entries)) => entries,
+                _ => Map::new(),
+            };
+            match change(&mut entries) {
+                Ok(true) => {
+                    variables.insert(OPERATIONS_VARIABLE.to_owned(), Value::Object(entries));
+                    (Ok(()), true)
+                }
+                Ok(false) => (Ok(()), false),
+                Err(error) => (Err(error), false),
             }
-            Ok(false) => (Ok(()), false),
-            Err(error) => (Err(error), false),
-        }
-    })
+        },
+    )
     .await
 }
 
@@ -342,6 +349,7 @@ async fn mutate_hub_variables(
     scope: GitOperationScope,
     deadline: Instant,
     keys: &[&str],
+    owns_row: impl FnOnce(&SessionRow) -> bool + Send,
     change: impl FnOnce(&mut Map<String, Value>) -> (Result<(), GitOperationError>, bool) + Send,
 ) -> Result<(), GitOperationError> {
     let lock = SessionVariableMutation {
@@ -358,7 +366,7 @@ async fn mutate_hub_variables(
             .await?;
             if !rows
                 .first()
-                .is_some_and(|row| row.machine_id == scope.machine_id)
+                .is_some_and(|row| row.machine_id == scope.machine_id && owns_row(row))
             {
                 return Ok::<_, SessionVariableError>(Err(GitOperationError::Unavailable));
             }
@@ -646,17 +654,24 @@ pub async fn settle_hub_denied_call(
     call_id: &str,
 ) -> Result<(), GitOperationError> {
     let keys = [OPERATIONS_VARIABLE, BINDINGS_VARIABLE, CALLS_VARIABLE];
-    mutate_hub_variables(pool, scope, deadline, &keys, |variables| {
-        let mut changed = variables
-            .get_mut(OPERATIONS_VARIABLE)
-            .and_then(Value::as_object_mut)
-            .is_some_and(|entries| {
-                cancel_entries(entries, |_, entry| pending_call(entry, call_id))
-            });
-        changed |= complete_denied(variables, source, call_id);
-        changed |= remove_worktree_calls(variables, call_id);
-        (Ok(()), changed)
-    })
+    mutate_hub_variables(
+        pool,
+        scope,
+        deadline,
+        &keys,
+        |_| true,
+        |variables| {
+            let mut changed = variables
+                .get_mut(OPERATIONS_VARIABLE)
+                .and_then(Value::as_object_mut)
+                .is_some_and(|entries| {
+                    cancel_entries(entries, |_, entry| pending_call(entry, call_id))
+                });
+            changed |= complete_denied(variables, source, call_id);
+            changed |= remove_worktree_calls(variables, call_id);
+            (Ok(()), changed)
+        },
+    )
     .await
 }
 
@@ -666,30 +681,45 @@ pub async fn settle_hub_denied_call(
 pub async fn settle_hub_archived_call(
     pool: &Pool,
     scope: GitOperationScope,
+    project: Uuid,
     deadline: Instant,
     event: &HookEvent,
-    call_id: &str,
+    previously_matched: Option<&str>,
 ) -> Result<(), GitOperationError> {
     let keys = [OPERATIONS_VARIABLE, BINDINGS_VARIABLE, SNAPSHOTS_VARIABLE];
-    mutate_hub_variables(pool, scope, deadline, &keys, |variables| {
-        // Only the call that was read first may end here. `false` writes nothing back.
-        if !matches!(complete_archived(variables, event), Ok(Some(id)) if id == call_id) {
-            return (Ok(()), false);
-        }
-        if let Some(entries) = variables
-            .get_mut(OPERATIONS_VARIABLE)
-            .and_then(Value::as_object_mut)
-        {
-            cancel_entries(entries, |_, entry| pending_call(entry, call_id));
-        }
-        if let Some(snapshots) = variables
-            .get_mut(SNAPSHOTS_VARIABLE)
-            .and_then(Value::as_object_mut)
-        {
-            snapshots.remove(call_id);
-        }
-        (Ok(()), true)
-    })
+    mutate_hub_variables(
+        pool,
+        scope,
+        deadline,
+        &keys,
+        |row| {
+            row.project_id == project
+                && (previously_matched.is_some()
+                    || (row.source == event.source.as_str() && row.external_id == event.session_id))
+        },
+        |variables| {
+            let Ok(Some(call_id)) = complete_archived(variables, event) else {
+                return (Ok(()), false);
+            };
+            // Local settlement may already have released resources for one specific call.
+            if previously_matched.is_some_and(|id| id != call_id) {
+                return (Ok(()), false);
+            }
+            if let Some(entries) = variables
+                .get_mut(OPERATIONS_VARIABLE)
+                .and_then(Value::as_object_mut)
+            {
+                cancel_entries(entries, |_, entry| pending_call(entry, &call_id));
+            }
+            if let Some(snapshots) = variables
+                .get_mut(SNAPSHOTS_VARIABLE)
+                .and_then(Value::as_object_mut)
+            {
+                snapshots.remove(&call_id);
+            }
+            (Ok(()), true)
+        },
+    )
     .await
 }
 

@@ -89,18 +89,38 @@ pub(in crate::mcp) async fn bind_native_dispatch(
     };
     let caller = native_caller(inbound, context, scope, pool).await?;
     let mut bound = BoundDispatch::mint(scope, caller, outbound);
+    let admission = admission::of(inbound);
     if requires_scope
-        && let Admission::Admitted(Caller::ApiKey { machine_id, .. }) = admission::of(inbound)
+        && matches!(
+            &admission,
+            Admission::Admitted(Caller::ApiKey { .. } | Caller::Browser { .. })
+        )
     {
         if context.effect_authority.as_ref() != Some(scope.authority()) {
             return Err(PolicyError::Refused);
         }
-        let tool_scope = match (policy, scope.session_id(), scope.project_id()) {
-            (None, None, _) => ToolScopeEvaluation::NoMatch,
-            (Some(policy), Some(session_id), Some(project_id))
-                if scope.dispatch_project_id() == Some(project_id)
-                    && context.session_id == session_id
-                    && context.project_id.as_deref() == Some(project_id) =>
+        let tool_scope = match (policy, scope.session_id(), scope.project_id(), &admission) {
+            (None, None, _, _) => ToolScopeEvaluation::NoMatch,
+            // A signed-in browser may name a target project other than its session's.
+            (
+                None,
+                Some(session_id),
+                Some(project_id),
+                Admission::Admitted(Caller::Browser { .. }),
+            ) if scope.dispatch_project_id().is_some()
+                && context.session_id == session_id
+                && context.project_id.as_deref() == Some(project_id) =>
+            {
+                ToolScopeEvaluation::NoMatch
+            }
+            (
+                Some(policy),
+                Some(session_id),
+                Some(project_id),
+                Admission::Admitted(Caller::ApiKey { machine_id, .. }),
+            ) if scope.dispatch_project_id() == Some(project_id)
+                && context.session_id == session_id
+                && context.project_id.as_deref() == Some(project_id) =>
             {
                 let caller = VerifiedScopeCaller {
                     session_id,
@@ -122,12 +142,10 @@ pub(in crate::mcp) async fn bind_native_dispatch(
         ));
         return Ok(Some(bound));
     }
-    if let (Some(policy), Some(deadline), Admission::Admitted(Caller::Agent(claims))) = (
-        policy,
-        context.policy_not_after.get(),
-        admission::of(inbound),
-    ) && let ToolCaller::Session { session_id, .. } | ToolCaller::Agent { session_id, .. } =
-        &bound.receipt.caller
+    if let (Some(policy), Some(deadline), Admission::Admitted(Caller::Agent(claims))) =
+        (policy, context.policy_not_after.get(), admission)
+        && let ToolCaller::Session { session_id, .. } | ToolCaller::Agent { session_id, .. } =
+            &bound.receipt.caller
         && context.effect_authority.as_ref() == Some(scope.authority())
         && context.session_id == *session_id
         && context.project_id.as_deref() == Some(claims.project_id.as_str())
