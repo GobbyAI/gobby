@@ -556,6 +556,23 @@ pub(crate) struct EndAdmission<'a> {
     pub(crate) run: Option<&'a Admitted>,
     pub(crate) binding: EndBinding<'a>,
     pub(crate) classified_provider_error: bool,
+    pub(crate) check_eligibility: bool,
+}
+
+enum EndResult {
+    Missing,
+    Ineligible,
+    Stored(RunStatus, bool, StoredEnding),
+}
+
+impl EndResult {
+    fn into_stored(self) -> Result<(RunStatus, bool, StoredEnding), StopFailure> {
+        match self {
+            Self::Missing => Err(StopFailure::NotFound),
+            Self::Ineligible => Err(StopFailure::WatchdogIneligible),
+            Self::Stored(status, ended_here, stored) => Ok((status, ended_here, stored)),
+        }
+    }
 }
 
 /// [`end_admitted_run`], which with a terminal binding also leaves the run as it is once its terminal
@@ -582,6 +599,7 @@ pub(crate) async fn end_bound_run(
                     run: admitted,
                     binding,
                     classified_provider_error: false,
+                    check_eligibility: false,
                 },
                 &mut async || true,
             )
@@ -589,7 +607,7 @@ pub(crate) async fn end_bound_run(
         })
         .await
         .map_err(StopFailure::Ending)?
-        .ok_or(StopFailure::NotFound)?;
+        .into_stored()?;
     let ended = EndedRun {
         status,
         ended_here,
@@ -613,21 +631,22 @@ pub(crate) async fn end_watchdog_run(
         stopped.captured.as_deref()
     };
     let error = error_text(request.intent.reason, captured);
-    let mut ineligible = false;
-    let mut guard = async || {
-        ineligible = !still_eligible().await;
-        !ineligible
-    };
-    let result = pool
-        .fenced_transaction(None, async |tx| {
-            end_run(tx, sessions, request, &error, None, admission, &mut guard).await
+    let (status, ended_here, _) = pool
+        .fenced_transaction(None, async move |tx| {
+            end_run(
+                tx,
+                sessions,
+                request,
+                &error,
+                None,
+                admission,
+                still_eligible,
+            )
+            .await
         })
         .await
-        .map_err(StopFailure::Ending)?;
-    if ineligible {
-        return Err(StopFailure::WatchdogIneligible);
-    }
-    let (status, ended_here, _) = result.ok_or(StopFailure::NotFound)?;
+        .map_err(StopFailure::Ending)?
+        .into_stored()?;
     Ok(EndedRun {
         status,
         ended_here,
@@ -645,7 +664,7 @@ async fn end_run(
     composed: Option<&ComposedResult>,
     admission: EndAdmission<'_>,
     still_eligible: &mut impl AsyncFnMut() -> bool,
-) -> Result<Option<(RunStatus, bool, StoredEnding)>, RunReadError> {
+) -> Result<EndResult, RunReadError> {
     let intent = &request.intent;
     let Some(row) = tx
         .query_opt(
@@ -656,7 +675,7 @@ async fn end_run(
         )
         .await?
     else {
-        return Ok(None);
+        return Ok(EndResult::Missing);
     };
     let status = status_from_stored(row.get(0))?;
     let stored = StoredEnding {
@@ -666,7 +685,7 @@ async fn end_run(
         child_session_id: row.get(6),
     };
     if !matches!(status, RunStatus::Pending | RunStatus::Running) {
-        return Ok(Some((status, false, stored)));
+        return Ok(EndResult::Stored(status, false, stored));
     }
     let terminal_id: Option<Uuid> = row.get(1);
     if let Some(admitted) = admission.run {
@@ -681,7 +700,7 @@ async fn end_run(
                 .requested_at
                 .is_some_and(|admitted| requested_at != admitted)
         {
-            return Ok(Some((status, false, stored)));
+            return Ok(EndResult::Stored(status, false, stored));
         }
     }
     let locked = match terminal_id {
@@ -699,10 +718,10 @@ async fn end_run(
                 || terminal.attempt_generation != expected.attempt_generation
         })
     {
-        return Ok(Some((status, false, stored)));
+        return Ok(EndResult::Stored(status, false, stored));
     }
-    if !still_eligible().await {
-        return Ok(Some((status, false, stored)));
+    if admission.check_eligibility && !still_eligible().await {
+        return Ok(EndResult::Ineligible);
     }
     let cancelled = intent.action == TerminalAction::Cancel;
     let (status, error, terminal_reason) = match intent.action {
@@ -752,7 +771,7 @@ async fn end_run(
         terminal_reason: terminal_reason.map(str::to_owned),
         ..stored
     };
-    Ok(Some((status, true, stored)))
+    Ok(EndResult::Stored(status, true, stored))
 }
 
 /// The stored result with the closed task's details at its end, once.

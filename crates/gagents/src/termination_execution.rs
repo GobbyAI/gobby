@@ -329,7 +329,6 @@ async fn execute(
         held_terminals: execution.held_terminals,
     };
     let ended = if request.idle_reason.is_some() {
-        let mut before_ending = async || dispatched || still_eligible().await;
         match end_watchdog_run(
             execution.pool,
             execution.sessions.clone(),
@@ -343,8 +342,9 @@ async fn execute(
                     .map_or(EndBinding::Run, EndBinding::Terminal),
                 classified_provider_error: provider.is_some()
                     && request.action == TerminalAction::Fail,
+                check_eligibility: !dispatched,
             },
-            &mut before_ending,
+            still_eligible,
         )
         .await
         {
