@@ -1008,6 +1008,7 @@ async fn found_work_project_metadata_distinguishes_absence_from_admission_refusa
         EpochScope::Local,
         Instant::now() + BUDGET,
     );
+    let expired = host(Arc::clone(&pool), EpochScope::Local, Instant::now());
     let remote = host(pool, EpochScope::Remote(REMOTE), Instant::now() + BUDGET);
     let absent = reads.found_work_project_metadata(checkout_path).await;
     let metadata = serde_json::json!({"id": PROJECT, "verification": {"test": "fixture verify"}});
@@ -1017,19 +1018,139 @@ async fn found_work_project_metadata_distinguishes_absence_from_admission_refusa
     std::fs::write(foreign.join(".gobby/project.json"), &encoded)?;
     let admitted = reads.found_work_project_metadata(checkout_path).await;
     let remote = remote.found_work_project_metadata(checkout_path).await;
+    let expired = expired.found_work_project_metadata(checkout_path).await;
     let unregistered = reads.found_work_project_metadata(foreign_path).await;
+    std::fs::write(&marker, json!({"id": OTHER_PROJECT}).to_string())?;
+    let wrong_id = reads.found_work_project_metadata(checkout_path).await;
     std::fs::write(&marker, b"{")?;
     let invalid = reads.found_work_project_metadata(checkout_path).await;
     assert_eq!(
-        [absent, admitted, remote, unregistered, invalid],
+        [absent, admitted, remote, expired],
         [
             Read::Missing,
             Read::Available(metadata.as_object().expect("object fixture").clone()),
             Read::Unavailable,
-            Read::Unavailable,
             Read::Unavailable
         ]
     );
+    assert_eq!(
+        [unregistered, wrong_id, invalid],
+        [Read::Missing, Read::Missing, Read::Missing],
+        "a certain answer without usable settings means the defaults, as in Python"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn found_work_project_metadata_waits_for_a_trusted_read() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    let (_database, pool) = checkout_database().await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.to_str().expect("UTF-8 fixture");
+    let gobby = root.join(".gobby");
+    std::fs::create_dir(&gobby)?;
+    let metadata = json!({"id": PROJECT});
+    std::fs::write(gobby.join("project.json"), metadata.to_string())?;
+    pool.get()
+        .await?
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            &[&MACHINE, &PROJECT, &path],
+        )
+        .await?;
+    let reads = host(pool, EpochScope::Local, Instant::now() + BUDGET);
+
+    let lock = gobby.join(".project.json.lock");
+    symlink(root.join("elsewhere"), &lock)?;
+    let lock_invalid = reads.found_work_project_metadata(path).await;
+    std::fs::remove_file(&lock)?;
+
+    let recovery = gobby.join(".project-update-recovery");
+    std::fs::write(&recovery, "")?;
+    let recovery_invalid = reads.found_work_project_metadata(path).await;
+    std::fs::remove_file(&recovery)?;
+
+    std::fs::DirBuilder::new().mode(0o700).create(&recovery)?;
+    std::fs::write(recovery.join("interrupted"), "")?;
+    let pending_recovery = reads.found_work_project_metadata(path).await;
+    std::fs::remove_dir_all(&recovery)?;
+
+    assert_eq!(
+        [lock_invalid, recovery_invalid, pending_recovery],
+        [Read::Unavailable, Read::Unavailable, Read::Unavailable]
+    );
+    assert_eq!(
+        reads.found_work_project_metadata(path).await,
+        Read::Available(metadata.as_object().expect("object fixture").clone()),
+        "the repaired folder is read again"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn found_work_project_metadata_reads_registered_worktrees_and_clones() -> Result<()> {
+    let (_database, pool) = checkout_database().await?;
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let metadata = json!({"id": PROJECT, "verification": {"test": "fixture verify"}});
+    let encoded = serde_json::to_vec(&metadata)?;
+    let folder = |name: &str| -> Result<String> {
+        let root = base.join(name);
+        std::fs::create_dir_all(root.join(".gobby"))?;
+        std::fs::write(root.join(".gobby/project.json"), &encoded)?;
+        Ok(root.to_str().expect("UTF-8 fixture").to_owned())
+    };
+    let worktree = folder("worktree")?;
+    let clone = folder("clone")?;
+    let other_machine = folder("other-machine")?;
+    let other_project = folder("other-project")?;
+    let client = pool.get().await?;
+    for (path, machine, project, status) in [
+        // Python reads the folder of a worktree in any state.
+        (&worktree, MACHINE, PROJECT, "stale"),
+        (&other_machine, REMOTE, PROJECT, "active"),
+        (&other_project, MACHINE, OTHER_PROJECT, "active"),
+    ] {
+        client
+            .execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                        base_branch, status, last_activity_at, workspace_role)
+                 VALUES ($1, $2, $3, $4, $4, 'main', $5, now(), 'task')",
+                &[&Uuid::new_v4(), &project, &machine, path, &status],
+            )
+            .await?;
+    }
+    client
+        .execute(
+            "INSERT INTO clones (id, project_id, machine_id, branch_name, clone_path,
+                                 base_branch, remote_url, status, workspace_role)
+             VALUES ($1, $2, $3, 'fixture', $4, 'main', 'fixture-remote', 'active', 'task')",
+            &[&Uuid::new_v4(), &PROJECT, &MACHINE, &clone],
+        )
+        .await?;
+    drop(client);
+    let deadline = Instant::now() + BUDGET;
+    let reads = host(Arc::clone(&pool), EpochScope::Local, deadline);
+    let remote = host(pool, EpochScope::Remote(REMOTE), deadline);
+    let expected = Read::Available(metadata.as_object().expect("object fixture").clone());
+    assert_eq!(
+        [
+            reads.found_work_project_metadata(&worktree).await,
+            reads.found_work_project_metadata(&clone).await,
+        ],
+        [expected.clone(), expected.clone()],
+        "a registered worktree and clone of this machine and project",
+    );
+    for refused in [
+        reads.found_work_project_metadata(&other_machine).await,
+        reads.found_work_project_metadata(&other_project).await,
+        remote.found_work_project_metadata(&worktree).await,
+    ] {
+        assert_ne!(refused, expected);
+    }
     Ok(())
 }
 

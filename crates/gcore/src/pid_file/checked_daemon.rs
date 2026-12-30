@@ -11,6 +11,7 @@ use super::{
     record_value, suffixed, try_lock,
 };
 use crate::process_identity::process_birth_identity;
+use crate::process_identity::table::{ProcessState, process_ids, process_state};
 
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,38 @@ pub struct CheckedDaemonIdentity {
     pub generation: String,
     /// Exact bits of the process birth time in Unix seconds, as observed by the platform.
     pub birth_time_bits: u64,
+}
+
+/// Whether the process of a [`CheckedDaemonIdentity`] still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessPresence {
+    Same,
+    /// It exited, or its PID belongs to a process with another birth time.
+    Gone,
+    /// The platform reported too little to decide.
+    Unknown,
+}
+
+impl CheckedDaemonIdentity {
+    /// Observes the process itself. Its singleton can be released while it still runs.
+    pub fn presence(&self) -> ProcessPresence {
+        match process_state(self.pid) {
+            ProcessState::Absent | ProcessState::Zombie => ProcessPresence::Gone,
+            // Use the same birth reader as the singleton. The timestamps
+            // returned by the generic process table can round differently.
+            ProcessState::Running(_) => match process_birth_identity(self.pid) {
+                Some(current) if current.created_at.to_bits() == self.birth_time_bits => {
+                    ProcessPresence::Same
+                }
+                Some(_) => ProcessPresence::Gone,
+                None => ProcessPresence::Unknown,
+            },
+            ProcessState::Unreadable => match process_ids() {
+                Some(pids) if !pids.contains(&self.pid) => ProcessPresence::Gone,
+                _ => ProcessPresence::Unknown,
+            },
+        }
+    }
 }
 
 /// Reads a live daemon identity from an unchanged, held singleton record.
@@ -69,6 +102,30 @@ pub fn read_checked_daemon(pid_file: &Path) -> io::Result<Option<CheckedDaemonId
         generation: generation.to_string(),
         birth_time_bits,
     }))
+}
+
+/// Reads the decimal generation of the recorded live daemon without touching the singleton lock,
+/// so it never refuses a daemon that is claiming the singleton at that moment.
+///
+/// This proves no lock holder. Confirm the result with [`read_checked_daemon`].
+///
+/// # Errors
+///
+/// Returns an I/O error if the singleton record cannot be read.
+pub fn recorded_daemon_generation(pid_file: &Path) -> io::Result<Option<String>> {
+    let mut file = match File::open(suffixed(pid_file, ".lock")) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let raw = read_lock_bytes(&mut file)?;
+    // The checksum rejects a half-written record.
+    let Some((_, generation)) =
+        decode_record(&raw).and_then(|record| daemon_record_identity(pid_file, &record))
+    else {
+        return Ok(None);
+    };
+    Ok((read_lock_bytes(&mut file)? == raw).then(|| generation.to_string()))
 }
 
 pub(super) fn live_birth_time_bits(pid: u32) -> Option<u64> {

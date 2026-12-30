@@ -64,8 +64,13 @@ def _generated(flag: str) -> bytes:
 
 
 def test_checked_in_contract_matches_registry() -> None:
-    """The checked-in Rust asset must equal fresh registry output byte-for-byte."""
-    assert _generated("--stdout") == CONTRACT.read_bytes()
+    """The checked-in Rust contract must match the Python-owned projection."""
+    checked_in = _contract()
+    exact_keys = checked_in["exactKeys"]
+    assert isinstance(exact_keys, list)
+    python_keys = {spec.key for spec in CONFIG_REGISTRY.specs}
+    checked_in["exactKeys"] = [entry for entry in exact_keys if entry["key"] in python_keys]
+    assert checked_in == json.loads(_generated("--stdout"))
 
 
 def test_cron_shell_pipe_drain_grace_contract() -> None:
@@ -222,8 +227,10 @@ def test_checked_in_policy_vectors_match_python() -> None:
 
 
 def test_checked_in_validation_carrier_matches_registry() -> None:
-    """gruntime's validation carrier must equal fresh output from the registry's schemas."""
-    assert _generated("--stdout-validation-carrier") == VALIDATION_CARRIER.read_bytes()
+    """Rust's whole-document validator must carry the current Python model schema."""
+    checked_in = json.loads(VALIDATION_CARRIER.read_bytes())["candidate"]
+    expected = generator.CarrierSerializer().schema(DaemonConfig.__pydantic_core_schema__)
+    assert checked_in == expected, "Validation carrier candidate schema differs from Python"
 
 
 @pytest.fixture

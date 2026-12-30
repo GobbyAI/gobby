@@ -463,6 +463,7 @@ pub(crate) fn pool_error_class(error: &PoolError) -> &'static str {
         PoolError::Unavailable { .. } => "pool unavailable",
         PoolError::RuntimeRoleUnavailable { .. } => "runtime role unavailable",
         PoolError::AcquireTimeout => "pool timeout",
+        PoolError::CheckoutCutoff { .. } => "hook cutoff expired",
         _ => "pool error",
     }
 }

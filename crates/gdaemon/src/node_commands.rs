@@ -16,7 +16,7 @@ use checkout_read::{CheckoutReadCommand, CheckoutReadResult};
 /// The contract version every frame and node body carries as `v`.
 pub const CONTRACT_VERSION: u64 = 5;
 
-const LIST_LIMIT: usize = 1000;
+pub(crate) const LIST_LIMIT: usize = 1000;
 const EVENT_LIMIT: usize = 100;
 const VIOLATION_COUNT_LIMIT: u64 = 10_000;
 

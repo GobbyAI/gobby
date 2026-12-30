@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:8cf2ec75bc8d0d7a1546d9fa48b4c5a16dd19319"
+    "head:3d9f620eceabb705bb5e767d56e69f670c344383"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -1978,6 +1978,26 @@
           "machineExport": false,
           "default": ""
         },
+        "communications.retention_batch_limit": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 500,
+          "description": "Maximum messages and maximum orphan attachments removed per native retention pass"
+        },
+        "communications.retention_days": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Days the native retention pass keeps communications messages and attachments"
+        },
         "communications.webhook_base_url": {
           "type": "string",
           "namespace": "communications",
@@ -2275,6 +2295,16 @@
           "default": 1000,
           "description": "Milliseconds a returned pool connection may spend resetting before discard."
         },
+        "database_concurrency.serve_pool_acquire_timeout_ms": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Milliseconds the native serve pool may spend acquiring a connection."
+        },
         "databases.falkordb.graph_min_score": {
           "type": "number",
           "namespace": "databases",
@@ -2480,6 +2510,26 @@
           "machineExport": false,
           "default": null,
           "description": "Path to custom user prompt template (e.g., 'expansion/user')"
+        },
+        "gobby-tasks.expansion.repository_context_file_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16384,
+          "description": "Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt"
+        },
+        "gobby-tasks.expansion.repository_context_total_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 65536,
+          "description": "Maximum combined source bytes contributed by repository files to an expansion prompt"
         },
         "gobby-tasks.expansion.system_prompt_path": {
           "type": [
@@ -2776,6 +2826,16 @@
           ],
           "description": "Common path prefixes that indicate a file path"
         },
+        "gobby-tasks.plan_file_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 8388608,
+          "description": "Maximum bytes the native plan reader accepts for one plan file"
+        },
         "gobby-tasks.show_result_on_create": {
           "type": "boolean",
           "namespace": "gobby-tasks",
@@ -3060,7 +3120,7 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 2.0,
+          "default": 8.0,
           "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it."
         },
         "hooks.compact_ghost_wait_seconds": {
@@ -3082,6 +3142,16 @@
           "machineExport": false,
           "default": 120.0,
           "description": "Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item."
+        },
+        "hooks.edit_claim_wait_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 250,
+          "description": "Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff."
         },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
@@ -3612,6 +3682,26 @@
           "machineExport": false,
           "default": 10,
           "description": "Default number of results to return for semantic search"
+        },
+        "mcp_discovery.failure_suggestion_timeout_ms": {
+          "type": "integer",
+          "namespace": "mcp_discovery",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Maximum time in milliseconds to produce a failure suggestion in native MCP discovery."
+        },
+        "mcp_discovery.vector_page_size": {
+          "type": "integer",
+          "namespace": "mcp_discovery",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 100,
+          "description": "Number of upstream vector results requested per page in native MCP discovery."
         },
         "mcp_exposure.mode": {
           "type": "string",
@@ -4259,6 +4349,16 @@
           "default": 10000,
           "description": "Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list)."
         },
+        "node_checkouts.marker_max_bytes": {
+          "type": "integer",
+          "namespace": "node_checkouts",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum project marker bytes read when admitting a node checkout."
+        },
         "node_reports.max_pending_bytes_per_machine": {
           "type": "integer",
           "namespace": "node_reports",
@@ -4278,6 +4378,36 @@
           "machineExport": false,
           "default": 8388608,
           "description": "Largest node request body the hub reads, for run reports and checkout registrations; larger bodies get 413."
+        },
+        "node_reports.reconcile_initial_delay_seconds": {
+          "type": "integer",
+          "namespace": "node_reports",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5,
+          "description": "Seconds before the hub's first native remote reconciliation pass."
+        },
+        "node_reports.reconcile_interval_seconds": {
+          "type": "integer",
+          "namespace": "node_reports",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Seconds between native remote reconciliation passes on the hub."
+        },
+        "node_reports.reconcile_stop_timeout_seconds": {
+          "type": "integer",
+          "namespace": "node_reports",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5,
+          "description": "Seconds the hub waits for an exact stop reply during native reconciliation."
         },
         "pipelines.nesting_depth_limit": {
           "type": "integer",
@@ -4790,6 +4920,24 @@
           "machineExport": false,
           "default": 5,
           "description": "How often to process pending transcripts (minutes)"
+        },
+        "session_lifecycle.wake_replay_delay.max_seconds": {
+          "type": "integer",
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 240
+        },
+        "session_lifecycle.wake_replay_delay.min_seconds": {
+          "type": "integer",
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 15
         },
         "session_lifecycle.workflow_audit_retention_days": {
           "type": "integer",
@@ -6546,6 +6694,16 @@
           "machineExport": false,
           "default": "permissive",
           "description": "Sandbox strictness level for daemon-owned runtimes."
+        },
+        "websocket.broadcast_queue_max_bytes": {
+          "type": "integer",
+          "namespace": "websocket",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 67108864,
+          "description": "Charged byte budget for each native WebSocket queue, including queue overhead. An empty queue accepts one item within the ingress limit."
         },
         "websocket.enabled": {
           "type": "boolean",

@@ -5,6 +5,7 @@ use std::sync::{
     Arc, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use anyhow::Context as _;
 use gobby_core::{
@@ -46,6 +47,67 @@ use crate::hook_inbox_drain::{
 };
 
 pub(crate) type ExecutionSlot = Arc<OnceLock<Weak<HookExecution>>>;
+
+pub(crate) async fn close_archived(
+    slot: &ExecutionSlot,
+    envelope: &Value,
+    binding: ReplayBinding,
+    scope: EpochScope,
+    budget: Duration,
+) -> anyhow::Result<()> {
+    let Some(session) = binding.session else {
+        return Ok(());
+    };
+    let Ok(envelope) = Envelope::parse(envelope) else {
+        log_unproven("envelope");
+        return Ok(());
+    };
+    // Adapters fill in absent time with the present, which cannot prove a stored call match.
+    if envelope
+        .enqueued_at
+        .as_deref()
+        .and_then(parse_enqueued_at)
+        .is_none()
+    {
+        log_unproven("event_time");
+        return Ok(());
+    }
+    let execution = slot
+        .get()
+        .and_then(Weak::upgrade)
+        .context("no hook execution is bound")?;
+    let pool = execution
+        .context
+        .serve_pool()
+        .context("no hook pool is bound")?;
+    let deadline = std::time::Instant::now() + budget;
+    let delivery = AdmittedDelivery {
+        envelope,
+        admitted_header: None,
+        live_decision_id: None,
+        platform_session_id: Some(session.id.to_string()),
+        verified_agent: None,
+        key_machine: None,
+        agent_run: false,
+        replayed: true,
+        interaction_authority: None,
+        peer: None,
+        scope,
+        hub: Some(binding.hub_machine),
+        deadline,
+        admission: Box::new(Held),
+    };
+    let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+    let mut proven = None;
+    let close = execution.adapt(
+        delivery,
+        SweepMode::Replay,
+        &mut proven,
+        Some(Detached::CloseArchived(binding, scope)),
+    );
+    tokio::time::timeout_at(deadline.into(), capture.scope(close)).await??;
+    Ok(())
+}
 
 const BINDING_CHANGED: &str = "hook_replay_binding_changed";
 
@@ -229,14 +291,22 @@ impl InboxReplay {
 pub(super) enum Detached {
     Run(ReplayBinding),
     /// Only to close the call it ended.
-    CloseArchived(ReplayBinding),
+    CloseArchived(ReplayBinding, EpochScope),
 }
 
 impl Detached {
     pub(super) fn binding(self) -> ReplayBinding {
         match self {
-            Self::Run(binding) | Self::CloseArchived(binding) => binding,
+            Self::Run(binding) | Self::CloseArchived(binding, _) => binding,
         }
+    }
+
+    pub(super) fn mutation_scope(self) -> Option<(Uuid, HookMutationScope)> {
+        let (session, mut scope) = self.binding().mutation_scope()?;
+        if let Self::CloseArchived(_, EpochScope::Remote(machine)) = self {
+            scope.machine_id = machine;
+        }
+        Some((session, scope))
     }
 }
 
@@ -310,57 +380,18 @@ impl ReplayDispatch for InboxReplay {
         binding: ReplayBinding,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let Some(session) = binding.session else {
-                return Ok(());
-            };
-            let Ok(envelope) = Envelope::parse(envelope) else {
-                log_unproven("envelope");
-                return Ok(());
-            };
-            // The adapters give a hook without a time the present one, which would make every
-            // later call look older than the hook.
-            let time = envelope.enqueued_at.as_deref().and_then(parse_enqueued_at);
-            if time.is_none() {
-                log_unproven("event_time");
-                return Ok(());
-            }
-            let execution = self
-                .execution
-                .get()
-                .and_then(Weak::upgrade)
-                .context("no hook execution is bound")?;
             #[cfg(not(test))]
             let budget = BARRIER_BUDGET;
             #[cfg(test)]
             let budget = self.test_budget;
-            let deadline = std::time::Instant::now() + budget;
-            let delivery = AdmittedDelivery {
+            close_archived(
+                &self.execution,
                 envelope,
-                admitted_header: None,
-                live_decision_id: None,
-                platform_session_id: Some(session.id.to_string()),
-                verified_agent: None,
-                key_machine: None,
-                agent_run: false,
-                replayed: true,
-                interaction_authority: None,
-                peer: None,
-                scope: EpochScope::Local,
-                hub: Some(binding.hub_machine),
-                deadline,
-                admission: Box::new(Held),
-            };
-            let capture =
-                FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
-            let mut proven = None;
-            let close = execution.adapt(
-                delivery,
-                SweepMode::Replay,
-                &mut proven,
-                Some(Detached::CloseArchived(binding)),
-            );
-            tokio::time::timeout_at(deadline.into(), capture.scope(close)).await??;
-            Ok(())
+                binding,
+                EpochScope::Local,
+                budget,
+            )
+            .await
         })
     }
 }

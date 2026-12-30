@@ -89,6 +89,8 @@ pub enum PoolError {
     },
     #[error("timed out acquiring a pooled PostgreSQL connection")]
     AcquireTimeout,
+    #[error("hook cutoff expired before PostgreSQL checkout completed")]
+    CheckoutCutoff { attempted: bool },
     #[error("the PostgreSQL pool is closed")]
     Closed,
 }
@@ -105,6 +107,7 @@ pub struct Pool {
     project_fence_slots: Arc<Semaphore>,
     tls: Option<postgres_openssl::MakeTlsConnector>,
     acquire_timeout: Duration,
+    acquire_override_ms: AtomicU64,
     endpoint: String,
     listen_config: Arc<tokio_postgres::Config>,
     listen_session: SessionHook,
@@ -182,6 +185,7 @@ impl Pool {
             project_fence_slots: Arc::new(Semaphore::new(settings.max_size - 1)),
             tls,
             acquire_timeout: settings.acquire_timeout,
+            acquire_override_ms: AtomicU64::new(0),
             endpoint: target.endpoint,
             listen_config: Arc::new(target.config),
             listen_session: SessionHook::new(name),
@@ -233,7 +237,16 @@ impl Pool {
 
     /// The configured time budget for acquiring a pool connection.
     pub fn acquire_timeout(&self) -> Duration {
-        self.acquire_timeout
+        match self.acquire_override_ms.load(Ordering::Relaxed) {
+            0 => self.acquire_timeout,
+            millis => Duration::from_millis(millis),
+        }
+    }
+
+    /// Set the startup-configured acquisition bound in milliseconds.
+    pub fn set_acquire_timeout_ms(&self, millis: std::num::NonZeroU64) {
+        self.acquire_override_ms
+            .store(millis.get(), Ordering::Relaxed);
     }
 
     pub(crate) async fn cancel_project_fence_query(&self, token: tokio_postgres::CancelToken) {
@@ -255,7 +268,7 @@ impl Pool {
     pub(crate) async fn project_fence_session(
         &self,
     ) -> Result<(DedicatedSession, OwnedSemaphorePermit), PoolError> {
-        tokio::time::timeout(self.acquire_timeout, async {
+        tokio::time::timeout(self.acquire_timeout(), async {
             let slot = self.project_fence_permit().await?;
             let session = self.dedicated_session().await?;
             Ok((session, slot))
@@ -267,7 +280,7 @@ impl Pool {
     /// The checkout behind [`Pool::get`], for an owner that ends its wait and
     /// settles the connection itself.
     async fn checkout(&self) -> Result<deadpool_postgres::Client, PoolError> {
-        let checkout = tokio::time::timeout(self.acquire_timeout, self.inner.get()).await;
+        let checkout = tokio::time::timeout(self.acquire_timeout(), self.inner.get()).await;
         match checkout.map_err(|_| PoolError::AcquireTimeout)? {
             Ok(client) => Ok(client),
             Err(deadpool_postgres::PoolError::Backend(source)) => Err(PoolError::Unavailable {

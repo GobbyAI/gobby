@@ -137,28 +137,34 @@ async fn start_on_host(
         fail(&mut output, &format!("Refusing to start: {reason}"));
         return output;
     }
-    if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
-        fail(&mut output, reason);
-        return output;
-    }
-    let bootstrap =
-        match gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml")) {
-            Ok(bootstrap) => bootstrap,
-            Err(error) => {
-                fail(&mut output, &format!("Invalid bootstrap.yaml: {error}"));
-                return output;
-            }
-        };
-    if bootstrap.mode == RunMode::Node {
-        fail(&mut output, NODE_REFUSAL);
-        return output;
-    }
+    let bootstrap = match host_bootstrap(context) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => {
+            fail(&mut output, &error);
+            return output;
+        }
+    };
     if let Err(error) =
         start_checked(context, &bootstrap, verbose, dependency_errors, &mut output).await
     {
         fail(&mut output, &error);
     }
     output
+}
+
+/// The private bootstrap of a host that may run the daemon.
+#[cfg(unix)]
+pub(super) fn host_bootstrap(context: &OperatorContext) -> Result<HubDatabaseBootstrap, String> {
+    if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
+        return Err(reason.into());
+    }
+    let bootstrap =
+        gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml"))
+            .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    if bootstrap.mode == RunMode::Node {
+        return Err(NODE_REFUSAL.into());
+    }
+    Ok(bootstrap)
 }
 
 #[cfg(unix)]
