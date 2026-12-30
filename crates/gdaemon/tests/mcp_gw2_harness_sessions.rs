@@ -8,6 +8,7 @@ use gobby_daemon::front_door::admission::cookie::BROWSER_COOKIE_PREFIX;
 use super::*;
 use crate::common::gw2_harness::{RECORDING_SERVER, RECORDING_TOOL, seed_recording_server};
 use crate::mcp_gw2_agent::poll_fixture;
+use crate::memory_native::{MemoryDependencies, publish_memory_config};
 
 /// How long one answer may take. No call here is held longer than [`HELD`].
 const WAIT: Duration = Duration::from_secs(30);
@@ -155,12 +156,7 @@ fn each_caller_and_method_in_an_open_session() {
     assert!(differing.is_empty(), "{}", differing.join("\n"));
 }
 
-#[test]
-fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow::Result<()> {
-    use anyhow::Context as _;
-
-    use crate::memory_native::{MemoryDependencies, publish_memory_config};
-
+fn native_memory_harness() -> anyhow::Result<(GatewayHarness, Arc<MemoryDependencies>)> {
     let dependencies = Arc::new(MemoryDependencies::start()?);
     let settings = Arc::clone(&dependencies);
     let harness = GatewayHarness::start_with_native_tools(
@@ -188,6 +184,66 @@ fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow:
     );
     let (_, _, home, _, _) = harness.replay_target();
     dependencies.verify_active_config(harness.database_url(), &home)?;
+    Ok((harness, dependencies))
+}
+
+#[test]
+fn ordinary_browser_creates_memory_natively_through_rest_without_a_logical_session()
+-> anyhow::Result<()> {
+    use gobby_daemon::front_door::admission::cookie::{SESSION_COOKIE, token_hash};
+
+    let (harness, _dependencies) = native_memory_harness()?;
+    let user = operator_identity(&harness).user_id;
+    let cookie = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    harness.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+        &[&user, &token_hash(&cookie)],
+    );
+    let headers = [("cookie", format!("{SESSION_COOKIE}={cookie}"))];
+    let content = "Memory created by an ordinary browser with no logical session";
+    let (status, answer) = harness.post_with(
+        "/api/mcp/gobby-memory/tools/create_memory",
+        &headers,
+        &json!({"content": content, "rationale": "Synthetic browser gateway row"}),
+    );
+    let reply: Value = serde_json::from_str(&answer)?;
+    assert_eq!(status, 200, "browser Memory REST response: {reply}");
+    assert_eq!(
+        reply["success"], true,
+        "browser Memory REST response: {reply}"
+    );
+    assert!(
+        !harness.backend_log().iter().any(|entry| {
+            entry["event"] == "internal_call"
+                && entry["server_name"] == "gobby-memory"
+                && entry["tool_name"] == "create_memory"
+        }),
+        "the Python worker handled the browser Memory write"
+    );
+    let rows = harness.query(
+        "SELECT project_id::text, source_session_id::text FROM memories WHERE content = $1",
+        &[&content],
+    );
+    assert_eq!(rows.len(), 1, "one browser Memory write persisted");
+    assert_eq!(
+        rows[0].get::<_, String>(0),
+        gobby_core::project::PERSONAL_PROJECT_ID
+    );
+    assert_eq!(rows[0].get::<_, Option<String>>(1), None);
+    harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    let (harness, _dependencies) = native_memory_harness()?;
     seed_other_user(&harness);
     let foreign = plant_key(&harness, OTHER_USER, OTHER_MACHINE);
     let session = harness.mcp_session();

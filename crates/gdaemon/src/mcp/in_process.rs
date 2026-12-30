@@ -189,13 +189,24 @@ pub(crate) fn memory_write_policy(
         .dispatch_authority
         .as_ref()
         .ok_or(PolicyError::Refused)?;
-    if matches!(caller, ToolCaller::ApiKey { .. }) {
+    if matches!(
+        caller,
+        ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }
+    ) {
         let (receipt, scope) =
             classified_invocation(authority, call).ok_or(PolicyError::Refused)?;
         if &receipt.caller != caller
             || !matches!(
-                &receipt.outbound,
-                Outbound::Credential(VerifiedCredential::ApiKey(_))
+                (caller, &receipt.outbound, receipt.session_id.as_deref()),
+                (
+                    ToolCaller::ApiKey { .. },
+                    Outbound::Credential(VerifiedCredential::ApiKey(_)),
+                    _
+                ) | (
+                    ToolCaller::Browser { .. },
+                    Outbound::Credential(VerifiedCredential::BrowserCookie(_)),
+                    None
+                )
             )
             || receipt.session_id != context.session_id
             || receipt.dispatch_project_id != context.project_id
