@@ -12105,3 +12105,17 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
 - The vector is written again under the target project. For the graph, only the pending mark is proven.
+
+### Spawned terminal composer wakes (#27592)
+
+Dec 29, 2026, 7:25 PM Central, Josh, Telegram `8d7baf6a`:
+
+> Q3. Why can’t we constantly tell when the input line has text? For spawned agents, we should just erase their composer. We may do that for all agents, or create a way to specify a pane that doesn’t get wakes.
+
+Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
+
+> Q7. Add the switch. Would this be on the right-click menu of a pane? Would we make it only store one pane at a time for blocking wakes?
+
+- The ordinary native wake of an idle spawned seat may use the existing bounded handoff wipe key sequence. The running spawn must own both the session and the local terminal. The same terminal lock and write-ahead latches cover the wipe and submit. Every physical write rechecks terminal identity, the foreground CLI, idle and wait state, and human focus. A failed guard or uncertain write stops the sequence. The wipe receipt says `wiped, emptiness not proven`. Hand-started panes retain draft protection. The switch is tracked in #27593.
+- At 6:58:33 PM Central, #23499 deferred wake `80726359` with `composer_unconfirmed` (`daemon.log` lines 39638–39639). Its fresh `composer.close_wait` refusals followed at 6:59:45–46 PM (39721 and 39727). The gterm cutover log records the same host epoch and checkpoint with `resume_gap=false` (`gterm.log` line 7675). Later ordinary wake `724a1395` delivered at 7:07:54 PM after manual input (`daemon.log` line 40273).
+- `composer.close_wait` makes one worker admission attempt and keeps an owed close for a later hook when admission fails. Transcript recovery uses the same serial worker and can report `seam_unavailable` for its own unwritten request. At 6:59:38 PM the logs show close-wait queue pressure alongside transcript recovery failures (`daemon.log` lines 39702–39708). The earlier wake refusal precedes the observed close refusals, so the logs leave the cause of that individual wake unresolved.

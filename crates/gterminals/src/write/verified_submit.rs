@@ -297,7 +297,20 @@ impl VerifiedSubmitLease<'_> {
         probe: &dyn ComposerProbe,
         guard: Option<&dyn VerifiedWriteGuard>,
     ) -> Result<VerifiedSubmitOutcome, Refusal> {
-        self.submit_sequence(request, probe, guard, false).await
+        self.submit_sequence(request, Some(probe), guard, false)
+            .await
+    }
+
+    /// Wipe under the caller's spawn guard, then submit without composer readback.
+    /// Success acknowledges the writes only. It does not establish composer emptiness.
+    pub async fn submit_after_wipe(
+        &self,
+        request: VerifiedSubmitRequest,
+        guard: &dyn VerifiedWriteGuard,
+    ) -> Result<bool, Refusal> {
+        self.submit_sequence(request, None, Some(guard), false)
+            .await
+            .map(|outcome| outcome == VerifiedSubmitOutcome::Verified)
     }
 
     /// Send one launch paste and Enter. `Verified` acknowledges both physical writes.
@@ -308,14 +321,14 @@ impl VerifiedSubmitLease<'_> {
         probe: &dyn ComposerProbe,
         guard: &dyn VerifiedWriteGuard,
     ) -> Result<VerifiedSubmitOutcome, Refusal> {
-        self.submit_sequence(request, probe, Some(guard), true)
+        self.submit_sequence(request, Some(probe), Some(guard), true)
             .await
     }
 
     async fn submit_sequence(
         &self,
         mut request: VerifiedSubmitRequest,
-        probe: &dyn ComposerProbe,
+        probe: Option<&dyn ComposerProbe>,
         guard: Option<&dyn VerifiedWriteGuard>,
         launch: bool,
     ) -> Result<VerifiedSubmitOutcome, Refusal> {
@@ -357,9 +370,12 @@ impl VerifiedSubmitLease<'_> {
             }
             launch_prompt_digest(&request.text)
         } else {
-            fingerprint(
-                &json!(["verified-submit", request.idempotency_key, request.text]).to_string(),
-            )
+            let action = if probe.is_some() {
+                "verified-submit"
+            } else {
+                "blind-wake"
+            };
+            fingerprint(&json!([action, request.idempotency_key, request.text]).to_string())
         };
         let target = coordinator.verified_submit_target(&terminal);
         let held = if let Some(entry) = terminal.unresolved_writes.get(key).filter(|_| !launch) {
@@ -375,16 +391,35 @@ impl VerifiedSubmitLease<'_> {
         };
         let runtime = coordinator.runtime_for(&terminal)?;
         if held {
+            let Some(probe) = probe else {
+                return Ok(VerifiedSubmitOutcome::Unverified);
+            };
             if !matches!(read_composer(probe, &terminal).await, ComposerState::Draft(draft) if draft == request.text)
             {
                 return Ok(VerifiedSubmitOutcome::Unverified);
             }
         } else {
-            match read_composer(probe, &terminal).await {
-                ComposerState::Empty => {}
-                ComposerState::Draft(_) => return Ok(VerifiedSubmitOutcome::ComposerOccupied),
-                ComposerState::Unreadable => return Ok(VerifiedSubmitOutcome::ComposerUnknown),
-            }
+            let current;
+            let paste_target = if let Some(probe) = probe {
+                match read_composer(probe, &terminal).await {
+                    ComposerState::Empty => {}
+                    ComposerState::Draft(_) => return Ok(VerifiedSubmitOutcome::ComposerOccupied),
+                    ComposerState::Unreadable => return Ok(VerifiedSubmitOutcome::ComposerUnknown),
+                }
+                &terminal
+            } else {
+                let Some(guard) = guard else {
+                    return Ok(VerifiedSubmitOutcome::ComposerUnknown);
+                };
+                if !self.wipe(&request, None, guard).await? {
+                    return Ok(VerifiedSubmitOutcome::ComposerUnknown);
+                }
+                current = coordinator.require(id).await?;
+                if coordinator.verified_submit_target(&current) != target {
+                    return Ok(VerifiedSubmitOutcome::Unverified);
+                }
+                &current
+            };
             let text = Step {
                 kind: if launch { Kind::Paste } else { Kind::Text },
                 // The guarded path submits only through its separately admitted Enter.
@@ -417,7 +452,7 @@ impl VerifiedSubmitLease<'_> {
                     &terminal,
                     text,
                     VerifiedWrite::Paste,
-                    guard.map(|guard| (guard, &terminal)),
+                    guard.map(|guard| (guard, paste_target)),
                     launch,
                 )
                 .await
@@ -494,11 +529,13 @@ impl VerifiedSubmitLease<'_> {
                 VerifiedSubmitOutcome::Unverified
             });
         }
-        if matches!(final_composer(probe, &terminal).await, ComposerState::Empty) {
-            coordinator.clear(id, key).await?;
-            return Ok(VerifiedSubmitOutcome::Verified);
+        if let Some(probe) = probe
+            && !matches!(final_composer(probe, &terminal).await, ComposerState::Empty)
+        {
+            return Ok(VerifiedSubmitOutcome::Unverified);
         }
-        Ok(VerifiedSubmitOutcome::Unverified)
+        coordinator.clear(id, key).await?;
+        Ok(VerifiedSubmitOutcome::Verified)
     }
 }
 
@@ -774,6 +811,16 @@ impl VerifiedSubmitLease<'_> {
         proof_window: Duration,
         proof_poll: Duration,
     ) -> Result<bool, Refusal> {
+        self.wipe(request, Some((probe, proof_window, proof_poll)), guard)
+            .await
+    }
+
+    async fn wipe(
+        &self,
+        request: &VerifiedSubmitRequest,
+        proof: Option<(&dyn ComposerProbe, Duration, Duration)>,
+        guard: &dyn VerifiedWriteGuard,
+    ) -> Result<bool, Refusal> {
         if request.terminal_id != self.terminal_id {
             return Err(Refusal::IdempotencyConflict);
         }
@@ -791,12 +838,15 @@ impl VerifiedSubmitLease<'_> {
             let digest = fingerprint(
                 &json!(["verified-submit", request.idempotency_key, request.text]).to_string(),
             );
-            if !allows_enter(entry, &digest, &target) {
+            if proof.is_none() || !allows_enter(entry, &digest, &target) {
                 return Ok(false);
             }
         }
-        if !guard.allows(&terminal, VerifiedWrite::Drain).await
-            || !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
+        if !guard.allows(&terminal, VerifiedWrite::Drain).await {
+            return Ok(false);
+        }
+        if let Some((probe, window, poll)) = proof
+            && !wait_for_composer(probe, &terminal, window, poll, |state| {
                 !matches!(state, ComposerState::Unreadable)
             })
             .await
@@ -819,18 +869,28 @@ impl VerifiedSubmitLease<'_> {
 
         // Keep the compact wipe's bound of 128 pairs in each direction. A
         // redraw may be unreadable, so only a readable empty frame ends rounds.
-        const ROUNDS: usize = 16;
-        for round in 0..ROUNDS {
+        let (rounds, pairs) = if proof.is_some() { (16, 8) } else { (1, 128) };
+        for round in 0..rounds {
             let keys = (round == 0)
                 .then_some("insert")
                 .into_iter()
-                .chain((0..8).flat_map(|_| ["delete", "ctrl_k"]))
-                .chain((0..8).flat_map(|_| ["backspace", "ctrl_u"]));
+                .chain((0..pairs).flat_map(|_| ["delete", "ctrl_k"]))
+                .chain((0..pairs).flat_map(|_| ["backspace", "ctrl_u"]));
             for key in keys {
                 let step = Step {
                     kind: Kind::Key,
                     payload: key.into(),
                     submit: false,
+                };
+                let current;
+                let observed = if proof.is_none() {
+                    current = coordinator.require(id).await?;
+                    if coordinator.verified_submit_target(&current) != target {
+                        return Ok(false);
+                    }
+                    &current
+                } else {
+                    &terminal
                 };
                 let result = self
                     .dispatch(
@@ -838,7 +898,7 @@ impl VerifiedSubmitLease<'_> {
                         &terminal,
                         step,
                         VerifiedWrite::Drain,
-                        Some((guard, &terminal)),
+                        Some((guard, observed)),
                         false,
                     )
                     .await;
@@ -857,18 +917,20 @@ impl VerifiedSubmitLease<'_> {
                     Some(Ok(_)) => return Ok(false),
                 }
             }
-            if round + 1 < ROUNDS
+            if let Some((probe, ..)) = proof
+                && round + 1 < rounds
                 && matches!(read_composer(probe, &terminal).await, ComposerState::Empty)
             {
                 break;
             }
         }
 
-        if !wait_for_composer(probe, &terminal, proof_window, proof_poll, |state| {
-            matches!(state, ComposerState::Empty)
-        })
-        .await
-            || !guard.allows(&terminal, VerifiedWrite::Drain).await
+        if let Some((probe, window, poll)) = proof
+            && (!wait_for_composer(probe, &terminal, window, poll, |state| {
+                matches!(state, ComposerState::Empty)
+            })
+            .await
+                || !guard.allows(&terminal, VerifiedWrite::Drain).await)
         {
             coordinator.clear(id, &action).await?;
             return Ok(false);
@@ -877,6 +939,9 @@ impl VerifiedSubmitLease<'_> {
             coordinator.clear(id, &request.action_key).await?;
         }
         coordinator.clear(id, &action).await?;
+        if proof.is_none() {
+            tracing::info!(terminal_id = %id, "wiped, emptiness not proven");
+        }
         Ok(true)
     }
 }

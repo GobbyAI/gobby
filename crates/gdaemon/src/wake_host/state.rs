@@ -5,7 +5,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use gobby_agents::host::{WakeRoute, WakeState};
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
-use gobby_terminals::repository::{self, RepositoryError, Terminal, session_binding};
+use gobby_terminals::repository::{self, RepositoryError, State, Terminal, session_binding};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -21,7 +21,7 @@ const SELECT_SESSION: &str = "SELECT s.status, s.agent_depth, s.session_type, \
      (v.variables -> 'live_wake_sent_at')::text, \
      (v.variables -> '_handoff_turn_end_pending')::text, \
      (v.variables -> 'set_handoff_pending')::text, \
-     s.source, s.updated_at, s.last_activity \
+     s.source, s.updated_at, s.last_activity, s.agent_run_id \
      FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id \
      WHERE s.id = $1";
 
@@ -46,6 +46,7 @@ struct Session {
     source: String,
     updated_at: DateTime<Utc>,
     last_activity: DateTime<Utc>,
+    agent_run_id: Option<Uuid>,
 }
 
 /// What a reconcile reads of a session: its row's clocks, and the local terminal it is
@@ -109,7 +110,7 @@ async fn read(
     };
     let debounced = debounced(tx, &session).await?;
     let handoff_attempt = handoff_attempt(tx, &session).await?;
-    let route = route(tx, machine_id, &session).await?;
+    let (route, spawned_run_id) = route(tx, machine_id, &session).await?;
     let handoff_pending = session.turn_end_pending == Some(Value::Bool(true))
         && session
             .handoff_marker
@@ -118,6 +119,7 @@ async fn read(
     Ok(Some(WakeState {
         status: session.status,
         route,
+        spawned_run_id,
         unread: session.unread,
         debounced,
         handoff_pending,
@@ -147,6 +149,7 @@ async fn session(tx: &Transaction<'_>, id: Uuid) -> Result<Option<Session>, Repo
         source: row.try_get(7).map_err(TransactionError::from)?,
         updated_at: row.try_get(8).map_err(TransactionError::from)?,
         last_activity: row.try_get(9).map_err(TransactionError::from)?,
+        agent_run_id: row.try_get(10).map_err(TransactionError::from)?,
     }))
 }
 
@@ -210,25 +213,47 @@ async fn route(
     tx: &Transaction<'_>,
     machine_id: Uuid,
     session: &Session,
-) -> Result<WakeRoute, RepositoryError> {
+) -> Result<(WakeRoute, Option<Uuid>), RepositoryError> {
     if session.session_type == "web_chat" {
-        return Ok(WakeRoute::WebChat);
+        return Ok((WakeRoute::WebChat, None));
     }
     if let Some(terminal) = managed_terminal(tx, session).await? {
-        return Ok(if terminal.machine_id == machine_id {
-            WakeRoute::LocalTerminal(terminal.id.to_string())
-        } else {
-            WakeRoute::NodeTerminal {
-                id: terminal.id.to_string(),
-                machine_id: terminal.machine_id.to_string(),
-            }
-        });
+        if terminal.machine_id != machine_id {
+            return Ok((
+                WakeRoute::NodeTerminal {
+                    id: terminal.id.to_string(),
+                    machine_id: terminal.machine_id.to_string(),
+                },
+                None,
+            ));
+        }
+        let mut spawned_run_id = None;
+        if let Some(run_id) = session.agent_run_id
+            && terminal.state == State::Live
+            && terminal.session_id == Some(session.id)
+            && terminal.agent_run_id == Some(run_id)
+            && tx
+                .query_opt(
+                    "SELECT 1 FROM agent_runs WHERE id = $1 AND child_session_id = $2
+                     AND terminal_id = $3 AND machine_id = $4 AND status = 'running'",
+                    &[&run_id, &session.id, &terminal.id, &machine_id],
+                )
+                .await?
+                .is_some()
+        {
+            spawned_run_id = Some(run_id);
+        }
+        return Ok((
+            WakeRoute::LocalTerminal(terminal.id.to_string()),
+            spawned_run_id,
+        ));
     }
-    Ok(if session.agent_depth == 0 {
+    let route = if session.agent_depth == 0 {
         WakeRoute::Unavailable
     } else {
         WakeRoute::Sdk
-    })
+    };
+    Ok((route, None))
 }
 
 /// The pending or live row bound to the session. Python's `resolve_live_for_session`

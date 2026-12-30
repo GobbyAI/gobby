@@ -296,9 +296,10 @@ impl WakeTerminal for LocalWake<'_> {
 
     fn write<'a>(&'a mut self, request: GuardedWake<'a>) -> BoxFut<'a, WakeEffect> {
         Box::pin(async move {
-            let text = match request.effect() {
-                WakeWrite::Prompt(prompt) => prompt,
-                WakeWrite::EnterOnly => WAKE_PROMPT,
+            let (text, wipe) = match request.effect() {
+                WakeWrite::Prompt(prompt) => (prompt, false),
+                WakeWrite::WipeThenPrompt { prompt, .. } => (prompt, true),
+                WakeWrite::EnterOnly => (WAKE_PROMPT, false),
             };
             let action_key = format!("{ACTION}:{}", request.session());
             let guard = WakeGuard {
@@ -313,21 +314,22 @@ impl WakeTerminal for LocalWake<'_> {
                 admitted: AtomicBool::new(false),
                 refusal: StdMutex::new(None),
             };
-            let submitted = self
-                .lease
-                .submit(
-                    VerifiedSubmitRequest {
-                        terminal_id: self.terminal.id,
-                        action_key: action_key.clone(),
-                        idempotency_key: action_key.clone(),
-                        text: text.to_owned(),
-                    },
-                    &*self.handles.probe,
-                    Some(&guard),
-                )
-                .await;
+            let submit = VerifiedSubmitRequest {
+                terminal_id: self.terminal.id,
+                action_key: action_key.clone(),
+                idempotency_key: action_key.clone(),
+                text: text.to_owned(),
+            };
+            let submitted = if wipe {
+                self.lease.submit_after_wipe(submit, &guard).await
+            } else {
+                self.lease
+                    .submit(submit, &*self.handles.probe, Some(&guard))
+                    .await
+                    .map(|outcome| outcome == VerifiedSubmitOutcome::Verified)
+            };
             match submitted {
-                Ok(VerifiedSubmitOutcome::Verified) => WakeEffect::Delivered(Utc::now()),
+                Ok(true) => WakeEffect::Delivered(Utc::now()),
                 // The first write failed before reaching the pane and its entry was cleared.
                 Err(Refusal::Write(failure)) if failure.stage == Stage::None => {
                     WakeEffect::Failed("terminal_write_failed")
@@ -372,7 +374,8 @@ impl WakeGuard<'_, '_> {
             .read_state(session)
             .await
             .map_err(|_| UNCONFIRMED)?;
-        self.wake
+        let effect = self
+            .wake
             .revalidate(current.as_ref(), self.wake.activity())?;
         // Write authority is the row's own binding: a terminal-context route only names it.
         if !self.locked.is_live(terminal)
@@ -396,24 +399,32 @@ impl WakeGuard<'_, '_> {
         if self.handles.turn.turn_open(session).await != Some(false) {
             return Err("composer_unconfirmed");
         }
-        let composer = self.handles.composer(terminal.id).await;
-        let proven = match write {
-            // Only the empty composer the dispatcher saw takes the text.
-            VerifiedWrite::Paste => {
-                composer.state == ComposerState::Empty && composer == *self.wake.activity()
+        let admitted = if let WakeWrite::WipeThenPrompt { run_id, .. } = effect {
+            terminal.agent_run_id == Some(run_id)
+                && matches!(
+                    write,
+                    VerifiedWrite::Drain | VerifiedWrite::Paste | VerifiedWrite::Enter
+                )
+        } else {
+            let composer = self.handles.composer(terminal.id).await;
+            match write {
+                // Only the empty composer the dispatcher saw takes the text.
+                VerifiedWrite::Paste => {
+                    composer.state == ComposerState::Empty && composer == *self.wake.activity()
+                }
+                // Only this wake's own held, unsubmitted text takes its Enter.
+                VerifiedWrite::Enter | VerifiedWrite::ResumeEnter => {
+                    composer.blocked_reason.is_none()
+                        && matches!(
+                            &composer.state,
+                            ComposerState::Held { text, unsubmitted: true } if text == self.text
+                        )
+                        && terminal.unresolved_writes.get(self.action_key).is_some()
+                }
+                VerifiedWrite::Drain | VerifiedWrite::Control => false,
             }
-            // Only this wake's own held, unsubmitted text takes its Enter.
-            VerifiedWrite::Enter | VerifiedWrite::ResumeEnter => {
-                composer.blocked_reason.is_none()
-                    && matches!(
-                        &composer.state,
-                        ComposerState::Held { text, unsubmitted: true } if text == self.text
-                    )
-                    && terminal.unresolved_writes.get(self.action_key).is_some()
-            }
-            VerifiedWrite::Drain | VerifiedWrite::Control => false,
         };
-        if !proven {
+        if !admitted {
             return Err("composer_unconfirmed");
         }
         // Replay scopes its original lease through the dispatcher. Verify it again after
