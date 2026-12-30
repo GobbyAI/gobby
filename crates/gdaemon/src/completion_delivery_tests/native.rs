@@ -524,7 +524,7 @@ async fn native_delivery_recovers_after_a_locked_run_times_out() -> Result<()> {
 
     let delivery = hub.delivery();
     let deadline = Instant::now() + Duration::from_millis(750);
-    assert!(delivery.recover_before(&[], deadline).await.is_err());
+    assert!(delivery.recover_before(deadline).await.is_err());
     assert!(Instant::now() >= deadline);
     assert_eq!(hub.subscribers(RUN).await?, [FIRST]);
     assert!(hub.notices(RUN).await?.is_empty());
