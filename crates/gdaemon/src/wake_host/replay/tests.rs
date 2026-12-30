@@ -110,6 +110,79 @@ fn recorder(hub: &Hub) -> (WakeReplay, Arc<Mutex<Vec<Uuid>>>) {
     )
 }
 
+fn web_chat_recheck_config() -> Arc<gobby_core::family::ConfigEpochPublisher> {
+    config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "session_lifecycle.wake_replay_delay.min_seconds".to_owned(),
+            Value::from(1),
+        )])),
+    })
+    .0
+}
+
+#[tokio::test]
+async fn web_chat_recheck_delivers_after_the_session_becomes_live() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(40);
+    hub.session(session, "idle", 0, "web_chat", None).await?;
+    let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let live = Arc::clone(&live);
+        move |recipient| {
+            let attempted = attempted.clone();
+            let live = Arc::clone(&live);
+            Box::pin(async move {
+                assert_eq!(recipient, session);
+                let connected = live.load(Ordering::SeqCst);
+                attempted.send(connected).map_err(DomainError::internal)?;
+                if connected {
+                    Ok(LiveWake::Delivered(WakeMethod::WebChat))
+                } else {
+                    Ok(LiveWake::Failed(
+                        Some(WakeMethod::WebChat),
+                        "no_live_web_chat_session",
+                    ))
+                }
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
+        .with_web_chat_recheck(web_chat_recheck_config());
+    replay.open(fence).await?;
+    let row = notice(&hub, session).await?;
+
+    let first = replay.dispatch(std::slice::from_ref(&row)).await?;
+    assert!(!first[0].delivered);
+    assert_eq!(attempts.try_recv(), Ok(false));
+    let unread: bool = hub
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT delivered_at IS NULL FROM inter_session_messages WHERE id = $1",
+            &[&row.id],
+        )
+        .await?
+        .try_get(0)?;
+    assert!(unread);
+
+    live.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), attempts.recv()).await?,
+        Some(true)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1100), attempts.recv())
+            .await
+            .is_err(),
+        "a successful web-chat wake must retire the timed retry"
+    );
+    replay.close().await?;
+    Ok(())
+}
+
 async fn notice(hub: &Hub, session: Uuid) -> Result<Message> {
     let sent_at = Utc::now();
     Ok(Message {

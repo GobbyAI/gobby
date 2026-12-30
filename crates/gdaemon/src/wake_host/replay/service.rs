@@ -95,6 +95,10 @@ impl WakeReplay {
         }
     }
 
+    pub(crate) fn with_web_chat_recheck(self, _config: Arc<ConfigEpochPublisher>) -> Self {
+        self
+    }
+
     pub(crate) fn with_transcript_refresh(
         mut self,
         refresh: impl Fn(Uuid) -> BoxFut<'static, Result<(), DomainError>> + Send + Sync + 'static,
