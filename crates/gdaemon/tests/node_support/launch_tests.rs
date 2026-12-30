@@ -35,6 +35,10 @@ mod codex_prompt_tests;
 mod model_lookup_tests;
 
 #[cfg(unix)]
+#[path = "reservation_tests.rs"]
+mod reservation_tests;
+
+#[cfg(unix)]
 #[test]
 fn private_stdin_entry_preserves_pid_and_environment_and_closes_extra_fds() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -1362,6 +1366,8 @@ async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() ->
 #[cfg(unix)]
 async fn start_reservation_test_host(home: PathBuf) -> Result<tokio::process::Child> {
     use gobby_daemon::nodes::agents::host::HostControl;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::process::Stdio;
 
     let gterm = Path::new(env!("CARGO_BIN_EXE_gdaemon")).with_file_name("gterm");
@@ -1369,6 +1375,12 @@ async fn start_reservation_test_host(home: PathBuf) -> Result<tokio::process::Ch
         home.join("bootstrap.yaml"),
         "api_key: reservation-fixture\n",
     )?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(home.join("gterm-control.token"))?
+        .write_all(b"reservation-host-fixture-token\n")?;
     let mut host = tokio::process::Command::new(gterm)
         .args(["host", "--socket-dir"])
         .arg(&home)
@@ -1397,13 +1409,7 @@ async fn start_reservation_test_host(home: PathBuf) -> Result<tokio::process::Ch
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn node_launch_reserves_and_commits_on_real_gterm() -> Result<()> {
-    use gobby_daemon::nodes::agents::host::HostControl;
-
-    let fixture =
-        LaunchFixture::build_case_with_host(false, "claude-fresh", start_reservation_test_host)
-            .await?;
+fn install_child_witness<H>(fixture: &LaunchFixture<H>) -> Result<PathBuf> {
     let marker = fixture.agents.home.join("child-started");
     monitor_node(
         &fixture.tree,
@@ -1412,6 +1418,18 @@ async fn node_launch_reserves_and_commits_on_real_gterm() -> Result<()> {
             marker.display()
         ),
     )?;
+    Ok(marker)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_launch_reserves_and_commits_on_real_gterm() -> Result<()> {
+    use gobby_daemon::nodes::agents::host::HostControl;
+
+    let fixture =
+        LaunchFixture::build_case_with_host(false, "claude-fresh", start_reservation_test_host)
+            .await?;
+    let marker = install_child_witness(&fixture)?;
     fixture.launch().await.context("real node launch")?;
     let mut client = HostControl::new(&fixture.agents.home).connect().await?;
     let info = client.list().await?;

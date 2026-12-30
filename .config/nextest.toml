@@ -322,7 +322,7 @@ filter = '''package(gobby-daemon) & binary(suite) & (
 setup = 'gdaemon-test-ghook'
 
 [[profile.default.scripts]]
-filter = 'package(gobby-daemon) & binary(suite) & test(node_launch_reserves_and_commits_on_real_gterm)'
+filter = 'package(gobby-daemon) & binary(suite) & test(/_on_real_gterm$/)'
 setup = 'gdaemon-test-gterm'
 
 # Build gmcp before the stdio tests start their timeout or take the target lock.
