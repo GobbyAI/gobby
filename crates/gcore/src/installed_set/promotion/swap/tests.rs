@@ -503,9 +503,13 @@ fn client_alias_freshness_checks_bytes_and_file_permissions() {
     let (staged, identity) = stage_companion(&install, "gclient");
     let artifact_sha256 = &identity.artifact_sha256;
     let alias = install.binary("gobby");
+    let client = install.binary("gclient");
     let stamp = install.bin.join(".gobby-source-sha256");
-    fs::write(install.binary("gclient"), b"signed").unwrap();
+    fs::write(&client, b"signed").unwrap();
     fs::write(&alias, b"replacement").unwrap();
+    for path in [&alias, &client] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     fs::write(&stamp, format!("{artifact_sha256}\n")).unwrap();
 
     assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
@@ -520,10 +524,13 @@ fn client_alias_freshness_checks_bytes_and_file_permissions() {
 
     fs::remove_file(&alias).unwrap();
     fs::write(&alias, b"signed").unwrap();
-    fs::set_permissions(&alias, fs::Permissions::from_mode(0o666)).unwrap();
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
 
-    fs::set_permissions(&alias, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
+
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&stamp, fs::Permissions::from_mode(0o666)).unwrap();
     assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
 }
