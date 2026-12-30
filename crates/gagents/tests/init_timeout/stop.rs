@@ -11,7 +11,9 @@ use gobby_agents::capture::{
 };
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::init_timeout::{UninitializedRun, stop_uninitialized_run};
+use gobby_agents::retry::{TerminationRetry, retry_termination, termination_candidates};
 use gobby_agents::runs::RunStatus;
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_core::route_family::BoxFut;
 
 use super::*;
@@ -835,6 +837,93 @@ fn an_init_timeout_stop_binds_every_host_call_to_the_attempt_it_requalified() {
             matches!(ended, Ok(Some(ended)) if ended == killed()),
             "{ended:?}"
         );
+    });
+}
+
+/// Refuses every hand-off: a withdrawn intent has none.
+struct NoDelivery;
+
+impl CompletionDelivery for NoDelivery {
+    fn deliver_completion(
+        &self,
+        handoff: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        panic!("a replacement's completion was handed off: {handoff:?}");
+    }
+}
+
+/// The intent of a stop that was cut short is for the attempt that never initialized.
+#[test]
+fn a_retry_of_a_cut_short_init_timeout_stop_leaves_a_replacement() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        set_attempt(pool, terminal, 3).await;
+        let run = selection_of(pool, run_id(1)).await;
+        let cut_short = stop(pool, &Pane::failing_to_stop(), &run).await;
+        let kept = intent(pool, run_id(1)).await;
+        set_attempt(pool, terminal, 4).await;
+        let candidates = termination_candidates(pool, MACHINE, 10)
+            .await
+            .expect("read candidates");
+        let pane = Pane::live();
+
+        let retried = retry_termination(
+            pool,
+            &pane,
+            &NoDelivery,
+            ignore_transitions(),
+            &TerminationRetry {
+                candidate: &candidates[0],
+                counters: [0, 0],
+                close_details: None,
+                sandbox_violations: None,
+                held_terminals: &[],
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(cut_short, Err(StopFailure::Stop(_))),
+            "{cut_short:?}"
+        );
+        assert_eq!(kept, (Some("fail".to_owned()), true));
+        assert!(matches!(retried, Ok(None)), "{retried:?}");
+        assert!(pane.calls().is_empty(), "{:?}", pane.calls());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+        assert_eq!(terminal_state(pool, terminal).await, "live");
+    });
+}
+
+/// The ending is bound to the attempt that was stopped, not to one that takes its place.
+#[test]
+fn an_attempt_that_appears_during_an_init_timeout_stop_is_not_ended() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let respawn = format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1
+             WHERE id = '{terminal}'"
+        );
+        let pane = Pane::meanwhile("stop", pool, respawn);
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(
+            matches!(
+                outcome,
+                Ok(Some(EndedRun {
+                    status: RunStatus::Running,
+                    ended_here: false,
+                    effect: StopEffect::Killed,
+                }))
+            ),
+            "{outcome:?}"
+        );
+        assert!(pane.refused().is_empty(), "{:?}", pane.refused());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+        assert_eq!(terminal_state(pool, terminal).await, "live");
     });
 }
 

@@ -460,6 +460,20 @@ fn a_run_whose_host_fails_the_stop_is_not_ended() {
     fixture.teardown();
 }
 
+/// The intent of an end that was cut short is for the attempt the run ended itself on.
+#[test]
+fn a_retry_of_a_cut_short_end_leaves_a_replacement() {
+    let fixture = seeded();
+    let terminal = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let (answer, _) = end(&fixture, &terminal, own_session());
+    assert_eq!(answer, failure(&host_failure().code, "kill_failed"));
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Complete);
+    fixture.teardown();
+}
+
 /// A terminal that is not bound to the run is not stopped.
 #[test]
 fn a_terminal_of_another_run_is_not_stopped() {

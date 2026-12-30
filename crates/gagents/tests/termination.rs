@@ -3152,6 +3152,29 @@ fn retry(
     })
 }
 
+/// Replaces the terminal attempt [`RUN`] was on when its intent was stored, then retries. The
+/// intent must be withdrawn, and the replacement neither asked nor ended.
+#[track_caller]
+fn assert_a_retry_leaves_a_replacement(fixture: &Fixture, stored: TerminalAction) {
+    fixture.change_binding(&format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+        terminal_for(RUN)
+    ));
+    let selected = candidates(fixture, 10);
+    assert_eq!(
+        selected.iter().map(|run| run.action).collect::<Vec<_>>(),
+        [Some(stored)]
+    );
+    let terminal = FakeTerminal::live();
+    let (outcome, deliveries) = retry(fixture, &terminal, &selected[0], [0, 0], false);
+    let run = stored_run(fixture, RUN);
+    assert_done(&outcome, &None);
+    assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
+    assert!(deliveries.is_empty(), "{deliveries:?}");
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], Value::Null);
+}
+
 fn existing_delivery(run_id: Uuid, status: &str, verb: &str) -> Delivery {
     Delivery {
         handoff: CompletionHandoff::Existing {
