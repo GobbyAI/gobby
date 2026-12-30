@@ -13,16 +13,50 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-use super::download::{DownloadError, fetch_limited};
+use super::download::{
+    DownloadError, fetch_limited, publisher_redirect_allowed, publisher_redirect_policy,
+};
 use super::{ReleaseError, ReleaseVerifier, VerifiedBundle};
 
 const TARGET: &str = "Linux-x86_64";
 const MEMBERS: [&str; 6] = ["gobby", "gdaemon", "gcode", "ghook", "gmcp", "gterm"];
 
+#[test]
+fn release_redirects_only_allow_one_https_asset_cdn_hop() -> anyhow::Result<()> {
+    let origin = reqwest::Url::parse(
+        "https://github.com/GobbyAI/gobby/releases/download/gdaemon-v1.2.3/SHA256SUMS",
+    )?;
+    let cdn =
+        reqwest::Url::parse("https://release-assets.githubusercontent.com/asset?sig=fixture")?;
+    assert!(publisher_redirect_allowed(
+        std::slice::from_ref(&origin),
+        &cdn
+    ));
+
+    for destination in [
+        "https://unrelated.example/asset",
+        "https://release-assets.githubusercontent.com.unrelated.example/asset",
+        "http://release-assets.githubusercontent.com/asset",
+        "https://release-assets.githubusercontent.com:8443/asset",
+        "https://user@release-assets.githubusercontent.com/asset",
+    ] {
+        let destination = reqwest::Url::parse(destination)?;
+        assert!(!publisher_redirect_allowed(
+            std::slice::from_ref(&origin),
+            &destination
+        ));
+    }
+    let listing = reqwest::Url::parse("https://api.github.com/repos/GobbyAI/gobby/releases")?;
+    assert!(!publisher_redirect_allowed(&[listing], &cdn));
+    assert!(!publisher_redirect_allowed(&[origin, cdn.clone()], &cdn));
+    Ok(())
+}
+
 #[tokio::test]
 async fn release_download_enforces_status_and_body_limit() -> anyhow::Result<()> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(publisher_redirect_policy())
         .timeout(Duration::from_secs(5))
         .build()?;
     let limit = NonZeroU64::new(4).unwrap();
@@ -45,6 +79,14 @@ async fn release_download_enforces_status_and_body_limit() -> anyhow::Result<()>
     )
     .await?;
     assert!(matches!(unavailable, Err(DownloadError::HttpStatus { .. })));
+
+    let redirect = serve_release_body(
+        &client,
+        b"302 Found\r\nLocation: http://127.0.0.1:1/refused\r\nContent-Length: 0\r\n\r\n",
+        limit,
+    )
+    .await?;
+    assert!(matches!(redirect, Err(DownloadError::Request(error)) if error.is_redirect()));
     Ok(())
 }
 
