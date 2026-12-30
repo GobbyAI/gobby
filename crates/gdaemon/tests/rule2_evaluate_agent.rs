@@ -10,13 +10,14 @@ use axum::routing::post;
 use bytes::Bytes;
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::mcp::routing::{Backend, BackendTable, Dispatch};
 use gobby_workflows::registry::{AgentMcpInventory, AgentMcpInventoryReader};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tracing::instrument::WithSubscriber;
 
-use super::rule2_support::Fixture;
+use super::rule2_support::{Fixture, InventoryPolicy};
 use crate::mcp_intercept::CALLER_PROJECT;
 
 const SERVER: &str = "gobby-workflows";
@@ -780,9 +781,8 @@ fn inventory_findings(result: &Value) -> Result<Vec<(&str, &str)>> {
 }
 
 #[tokio::test]
-#[ignore = "waits for the MUX-1 read-only inventory source"]
 async fn native_inventory_is_scoped_to_verified_project_and_global() -> Result<()> {
-    let fixture = Fixture::open().await?;
+    let fixture = Fixture::open_with_external_inventory().await?;
     let global = ExternalInventory::serve(Some("known")).await?;
     let project = ExternalInventory::serve(Some("known")).await?;
     let foreign = ExternalInventory::serve(Some("known")).await?;
@@ -818,9 +818,8 @@ async fn native_inventory_is_scoped_to_verified_project_and_global() -> Result<(
 }
 
 #[tokio::test]
-#[ignore = "waits for the MUX-1 read-only inventory source"]
 async fn native_inventory_discovers_cold_external_tools_and_reuses_cache() -> Result<()> {
-    let fixture = Fixture::open().await?;
+    let fixture = Fixture::open_with_external_inventory().await?;
     let external = ExternalInventory::serve(Some("known")).await?;
     external
         .register(&fixture, "synthetic-cache", CALLER_PROJECT)
@@ -843,9 +842,8 @@ async fn native_inventory_discovers_cold_external_tools_and_reuses_cache() -> Re
 }
 
 #[tokio::test]
-#[ignore = "waits for the MUX-1 read-only inventory source"]
 async fn native_inventory_prefers_internal_tools_at_a_server_name_collision() -> Result<()> {
-    let fixture = Fixture::open().await?;
+    let fixture = Fixture::open_with_external_inventory().await?;
     let external = ExternalInventory::serve(Some("synthetic-external-only")).await?;
     external.register(&fixture, SERVER, CALLER_PROJECT).await?;
     let internal_ref = format!("{SERVER}:{TOOL}");
@@ -862,9 +860,8 @@ async fn native_inventory_prefers_internal_tools_at_a_server_name_collision() ->
 }
 
 #[tokio::test]
-#[ignore = "waits for the MUX-1 read-only inventory source"]
 async fn native_inventory_redacts_external_discovery_errors() -> Result<()> {
-    let fixture = Fixture::open().await?;
+    let fixture = Fixture::open_with_external_inventory().await?;
     let external = ExternalInventory::serve(None).await?;
     external
         .register(&fixture, "synthetic-broken", CALLER_PROJECT)
@@ -898,5 +895,34 @@ async fn native_inventory_redacts_external_discovery_errors() -> Result<()> {
         }))
     );
     assert!(external.lists() > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn evaluation_can_select_native_alongside_a_proxied_workflow_tool() -> Result<()> {
+    let fixture = Fixture::open_with_external_inventory().await?;
+    let defaults = BackendTable::compiled_default(&fixture.registry);
+    assert_eq!(defaults.backend(SERVER, TOOL), Backend::Proxy);
+    let sibling = fixture
+        .registry
+        .tools(SERVER)
+        .find(|tool| tool.name() != TOOL)
+        .context("another tool on the workflows server")?;
+    let table = BackendTable::new(
+        defaults.entries().map(|(key, backend)| {
+            let selected = if key.server == SERVER && key.tool == TOOL {
+                Backend::Native
+            } else {
+                backend
+            };
+            (key.clone(), selected)
+        }),
+        Some(Arc::new(InventoryPolicy)),
+    )?;
+    assert!(matches!(table.dispatch(SERVER, TOOL), Dispatch::Native(_)));
+    assert!(matches!(
+        table.dispatch(SERVER, sibling.name()),
+        Dispatch::Proxy
+    ));
     Ok(())
 }

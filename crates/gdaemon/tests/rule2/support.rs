@@ -27,6 +27,10 @@ use gobby_daemon::front_door::auth::{AuthState, KeyIdentity, KeyResolver, Resolv
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::{FAMILIES, RouteTable};
 use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
+use gobby_daemon::mcp::dispatch::{
+    CallContext, CanonicalCall, PolicyError, PolicyOutcome, PreDispatch,
+};
+use gobby_daemon::mcp::external::ExternalBackend;
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_test_support::credentials::write_capability_signing_key;
 use gobby_test_support::database::RunDatabase;
@@ -168,6 +172,22 @@ impl Drop for RevisionWatch {
     }
 }
 
+pub(super) struct InventoryPolicy;
+
+impl PreDispatch for InventoryPolicy {
+    fn deadline(&self) -> Duration {
+        Duration::from_secs(5)
+    }
+
+    fn before<'a>(
+        &'a self,
+        _: &'a CallContext,
+        _: &'a CanonicalCall,
+    ) -> BoxFut<'a, Result<PolicyOutcome, PolicyError>> {
+        panic!("agent evaluation fixture must not dispatch an external tool")
+    }
+}
+
 pub struct Fixture {
     pub pool: Arc<Pool>,
     pub registry: ToolRegistry,
@@ -177,6 +197,7 @@ pub struct Fixture {
     backend_attempts: Arc<AtomicUsize>,
     frames: Arc<PublishedFrames>,
     backend: tokio::task::JoinHandle<()>,
+    _inventory_owner: Option<Client>,
     _home: tempfile::TempDir,
     _run: RunDatabase,
 }
@@ -188,6 +209,17 @@ impl Fixture {
 
     pub async fn open_with_agent_inventory(
         inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
+    ) -> Result<Self> {
+        Self::open_with_inventory_mode(inventory, false).await
+    }
+
+    pub async fn open_with_external_inventory() -> Result<Self> {
+        Self::open_with_inventory_mode(None, true).await
+    }
+
+    async fn open_with_inventory_mode(
+        inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
+        external_inventory: bool,
     ) -> Result<Self> {
         let run = tokio::task::spawn_blocking(fixture_database::ready_database)
             .await?
@@ -254,6 +286,18 @@ impl Fixture {
         });
         let frames = Arc::new(PublishedFrames::default());
         let mut services = Extensions::new();
+        let inventory_owner = if external_inventory {
+            let owner = crate::ag4_checkouts_fence::arm(&run, &pool).await?;
+            services.insert(ExternalBackend::new(
+                Arc::clone(&pool),
+                &export_home,
+                Default::default(),
+                Arc::new(InventoryPolicy),
+            ));
+            Some(owner)
+        } else {
+            None
+        };
         let mut deps = ServeDeps {
             composer_release: None,
             pool: pool.clone(),
@@ -307,6 +351,7 @@ impl Fixture {
             backend_attempts,
             frames,
             backend,
+            _inventory_owner: inventory_owner,
             _home: home,
             _run: run,
         })
