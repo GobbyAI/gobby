@@ -98,6 +98,13 @@ def _with_native_config_answer(case: dict[str, Any]) -> dict[str, Any]:
 
     case = copy.deepcopy(case)
     response = case["response"]
+    if "recorded_yaml" in waiver:
+        content = response["body"]["content"]
+        recorded = waiver["recorded_yaml"]
+        assert content.count(recorded) == 1, f"{case['name']} export recording changed"
+        response["body"]["content"] = content.replace(recorded, waiver["native_yaml"], 1)
+        return case
+
     if "message" in waiver:
         response["body"]["error"]["message"] = waiver["message"]
         return case

@@ -3201,6 +3201,7 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:A1-CONFIG -->
+- D18 export replay (#27615). `a1_config_export_d18_strings` keeps the Python recording and expects native export to quote `0o17`, `1e5`, `1.5e5`, `1E+5`, and `.5e3` in `cors_origins`. Both readers returned the five original strings from the exact native YAML in the synthetic round-trip proof (`5a92330617d26b70941517a3a6d6d324983264357912b71e04d3fa2f9d797851`). Python exports those strings bare, and native import reads those bare scalars as numbers under the YAML 1.2 reader in `crates/gruntime/src/yaml.rs`. `tests/contracts/config_known_bad.json` tracks the YAML reader difference. The replay substitutes only the exact `cors_origins` fragment and compares the rest of the response and its database observations.
 <!-- gport:end debt:A1-CONFIG -->
 
 ### A1-SECRETS: A1-SECRETS: secrets, prompts, generation endpoints and the first family's activation, landed dormant (#21559 P5b, P6)

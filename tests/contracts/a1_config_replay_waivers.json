@@ -1,4 +1,9 @@
 {
+  "a1_config_export_d18_strings": {
+    "decision": "#27615 D18 YAML scalar round trip",
+    "recorded_yaml": "cors_origins:\n- 0o17\n- 1e5\n- 1.5e5\n- 1E+5\n- .5e3\n",
+    "native_yaml": "cors_origins:\n- '0o17'\n- '1e5'\n- '1.5e5'\n- '1E+5'\n- '.5e3'\n"
+  },
   "a1_config_import_candidate_422": {
     "decision": "#25968 a1-config.import.validation-detail",
     "message": "Complete configuration candidate is invalid: code_index.enabled: Input should be a valid boolean"
