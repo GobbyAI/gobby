@@ -16,6 +16,9 @@ use super::{restart::prove_start, start, stop};
 const HELD: &str = "Native archives are not active yet. Use the Python gobby command.";
 #[cfg(unix)]
 const OVERWRITE_REFUSAL: i32 = 3;
+// gdaemon uses this status when unpack may have modified the installation.
+#[cfg(unix)]
+const UNPACK_MAY_HAVE_WRITTEN: i32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verb {
@@ -231,7 +234,16 @@ async fn transact(
         }
         return output;
     }
-    append(&mut output, launch(verb, &arguments, context, false).await);
+    let archive = launch(verb, &arguments, context, false).await;
+    let unpack_may_have_written = verb == Verb::Unpack && archive.exit == UNPACK_MAY_HAVE_WRITTEN;
+    append(&mut output, archive);
+    if unpack_may_have_written {
+        let _ = writeln!(
+            output.stderr,
+            "Unpack may have changed the installation. After checking the restore, run `gobby start`."
+        );
+        return output;
+    }
     let restarted = start().await;
     if restarted.exit != 0 {
         let _ = writeln!(output.stderr, "Run `gobby start` to recover the daemon.");

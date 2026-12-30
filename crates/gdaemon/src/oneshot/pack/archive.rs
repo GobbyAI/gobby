@@ -7,7 +7,7 @@ use std::{
 use chrono::{SecondsFormat, Utc};
 use gobby_core::{bootstrap::read_files_home_view_at, child::CancelSignal};
 use gobby_maintenance::{
-    files_archive::{KEY_FILE_NAMES, maintenance_claim},
+    files_archive::{HomeClaim, KEY_FILE_NAMES, maintenance_claim},
     pack::{ArchiveSummary, Locations, PackArchive, UnpackPlan},
     postgres_backup::{
         DUMP_NAME, HubDatabase, METADATA_NAME, PostgresBackup, RestoreOptions, SUMS_NAME,
@@ -33,6 +33,8 @@ const DIRECTORIES: [&str; 6] = [
     "scripts",
 ];
 const OVERWRITE_REFUSAL: i32 = 3;
+// The client leaves the daemon stopped when unpack may have modified it.
+const UNPACK_MAY_HAVE_WRITTEN: i32 = 4;
 
 pub(super) fn run(action: ArchiveCommand) -> i32 {
     match perform(action) {
@@ -216,16 +218,34 @@ async fn unpack(
     let Some(claim) = claim else {
         return Ok(0);
     };
+    if cancel.is_cancelled() {
+        return Err("Unpack was interrupted before restore began".into());
+    }
 
     println!("Unpacking {}...", options.archive.display());
     show_manifest(&summary, false);
+    if let Err(error) = apply_unpack(&options, &claim, &plan, &summary, cancel).await {
+        eprintln!("Error: {}.", error.trim_end_matches('.'));
+        return Ok(UNPACK_MAY_HAVE_WRITTEN);
+    }
+    println!("\nUnpack complete.");
+    Ok(0)
+}
+
+async fn apply_unpack(
+    options: &UnpackOptions,
+    claim: &HomeClaim,
+    plan: &UnpackPlan,
+    summary: &ArchiveSummary,
+    cancel: &CancelSignal,
+) -> Result<(), String> {
     if !options.no_postgres {
         let postgres = PostgresBackup::new(
             claim.gobby_home().to_path_buf(),
             std::env::vars_os().collect(),
         );
         plan.restore_postgres(
-            &claim,
+            claim,
             &postgres,
             &HubDatabase,
             RestoreOptions {
@@ -236,8 +256,11 @@ async fn unpack(
         )
         .await
         .map_err(|error| error.to_string())?;
+        if cancel.is_cancelled() {
+            return Err("Unpack was interrupted after PostgreSQL restore was attempted".into());
+        }
     }
-    plan.apply(&claim).map_err(|error| error.to_string())?;
+    plan.apply(claim).map_err(|error| error.to_string())?;
     for member in plan.restored_home_files() {
         println!("  Restored: {}", terminal_text(member));
     }
@@ -251,14 +274,13 @@ async fn unpack(
         }
     }
     if plan
-        .restore_bootstrap(&claim, Duration::from_secs(30), cancel)
+        .restore_bootstrap(claim, Duration::from_secs(30), cancel)
         .await
         .map_err(|error| error.to_string())?
     {
         println!("  The remote hub API key must be enrolled before this installation can connect.");
     }
-    println!("\nUnpack complete.");
-    Ok(0)
+    Ok(())
 }
 
 fn show_manifest(summary: &ArchiveSummary, dry_run: bool) {
