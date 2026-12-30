@@ -36,6 +36,7 @@ use crate::sessions_windows::AiModelWindows;
 
 const ENDPOINT_HOST: &str = "192.168.1.10";
 const ENDPOINT_KEY: &str = "synthetic-endpoint-key";
+const CLIENT_PASSPHRASE: &str = "synthetic-srt-client-passphrase";
 
 struct NoIo;
 
@@ -147,6 +148,10 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         ambient: BTreeMap::from([
             ("PATH".into(), paths::text(&bin)),
             ("HOME".into(), paths::text(&home)),
+            (
+                "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE".into(),
+                CLIENT_PASSPHRASE.into(),
+            ),
         ]),
         windows: Arc::new(AiModelWindows::new(pool.clone(), None)),
         overrides: Arc::new(PoolContextOverridesRead::new(pool)),
@@ -211,6 +216,13 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
     assert!(
         process.settings.is_none(),
         "enabled SRT must not depend on Claude settings"
+    );
+    assert!(
+        process
+            .parent_env
+            .get(std::ffi::OsStr::new("CLAUDE_CODE_CLIENT_KEY_PASSPHRASE"))
+            .is_some_and(|value| value == CLIENT_PASSPHRASE),
+        "the passphrase is present in the Claude process environment"
     );
     drop(process);
     let host = Host::new(Arc::new(port));
@@ -302,7 +314,9 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         .context("masked endpoint key")?;
     assert_eq!(token["injectHosts"], json!([ENDPOINT_HOST]));
     assert_eq!(settings["credentials"]["allowPlaintextInject"], false);
-    assert!(!settings.to_string().contains(ENDPOINT_KEY));
+    let rendered = settings.to_string();
+    assert!(!rendered.contains(ENDPOINT_KEY));
+    assert!(!rendered.contains(CLIENT_PASSPHRASE));
 
     fs::remove_file(&output)?;
     let mut unsafe_grant = policy.clone();

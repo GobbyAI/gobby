@@ -474,7 +474,7 @@ async fn marked_daemon_secrets_never_reach_the_child() -> Result<()> {
         "XAI_API_KEY",
         "FACTORY_API_KEY",
         "GEMINI_API_KEY",
-        "HTTPS_PROXY",
+        "CLAUDE_CODE_UNLISTED_SECRET",
         "UNLISTED",
     ] {
         files.ambient(name, MARK);
@@ -502,6 +502,56 @@ async fn marked_daemon_secrets_never_reach_the_child() -> Result<()> {
     assert_eq!(env["ANTHROPIC_API_KEY"], "for-claude");
     assert_eq!(env["CLAUDE_CODE_OAUTH_TOKEN"], "sign-in");
     assert_eq!(env["MCP_TIMEOUT"], "120000");
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_and_endpoint_chats_keep_only_named_proxy_and_certificate_inputs() -> Result<()> {
+    const PASSPHRASE: &str = "synthetic-client-passphrase";
+    let inputs = [
+        ("HTTP_PROXY", "http://upper-http.fixture.test"),
+        ("HTTPS_PROXY", "http://upper-https.fixture.test"),
+        ("ALL_PROXY", "http://upper-all.fixture.test"),
+        ("NO_PROXY", "upper-bypass.fixture.test"),
+        ("http_proxy", "http://lower-http.fixture.test"),
+        ("https_proxy", "http://lower-https.fixture.test"),
+        ("all_proxy", "http://lower-all.fixture.test"),
+        ("no_proxy", "lower-bypass.fixture.test"),
+        ("NODE_EXTRA_CA_CERTS", "/fixture/node-ca.pem"),
+        ("SSL_CERT_FILE", "/fixture/ca.pem"),
+        ("SSL_CERT_DIR", "/fixture/certificates"),
+        ("CLAUDE_CODE_CLIENT_CERT", "/fixture/client.pem"),
+        ("CLAUDE_CODE_CLIENT_KEY", "/fixture/client-key.pem"),
+        ("CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", PASSPHRASE),
+    ];
+    let mut files = Files::new()?;
+    for (name, value) in inputs {
+        files.ambient(name, value);
+    }
+    files.ambient("CLAUDE_CODE_UNLISTED_SECRET", "unlisted-fixture");
+    let _endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    for launch in [files.launch(), files.launch_on("endpoint:fixture")] {
+        let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+        let env = child(&process);
+        for (name, value) in inputs {
+            assert!(
+                env.get(name).is_some_and(|actual| actual == value),
+                "{name}"
+            );
+        }
+        assert!(!env.contains_key("CLAUDE_CODE_UNLISTED_SECRET"));
+        let arguments = format!(
+            "{:?} {} {:?}",
+            process.cli_path, process.mcp_servers, process.settings
+        );
+        assert!(!arguments.contains(PASSPHRASE));
+    }
+
+    let mut files = Files::new()?;
+    files.ambient("SSL_CERT_FILE", "");
+    let env = child(&files.started().await?);
+    assert!(!env.contains_key("SSL_CERT_FILE"));
+    assert!(!env.contains_key("SSL_CERT_DIR"));
     Ok(())
 }
 
