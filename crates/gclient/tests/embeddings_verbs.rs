@@ -221,3 +221,78 @@ async fn switch_distinguishes_http_errors_from_a_failed_run() {
     assert!(failed.stderr.is_empty());
     assert_eq!(daemon.http_request_count(), 2);
 }
+
+#[tokio::test]
+async fn switch_preserves_gateway_error_details() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    let operator = OperatorProgram::new();
+    for status in [502, 503] {
+        daemon.enqueue(
+            "GET",
+            "/api/embeddings/switch/status",
+            status,
+            json!({"detail": {"status": "unavailable", "retry": true}}),
+        );
+        let output = operator
+            .run(
+                daemon.url(),
+                Some(TOKEN),
+                &["embeddings", "switch", "--status"],
+            )
+            .await;
+        assert_exit(&output, 1);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            text(&output.stderr),
+            "Error: {'status': 'unavailable', 'retry': True}\n"
+        );
+    }
+    assert_eq!(daemon.http_request_count(), 2);
+}
+
+#[tokio::test]
+async fn switch_preserves_empty_http_error_detail() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind empty response fixture");
+    let url = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    let serve = async {
+        let (stream, _) = listener.accept().await.expect("accept switch request");
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream
+            .read_line(&mut line)
+            .await
+            .expect("read request line");
+        assert_eq!(line, "GET /api/embeddings/switch/status HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            let count = stream.read_line(&mut line).await.expect("read header");
+            assert!(count > 0, "request ended before the header terminator");
+            if line == "\r\n" {
+                break;
+            }
+        }
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write empty error response");
+    };
+    let operator = OperatorProgram::new();
+    let run = operator.run(&url, Some(TOKEN), &["embeddings", "switch", "--status"]);
+    tokio::pin!(run);
+    let output = tokio::select! {
+        biased;
+        () = serve => run.await,
+        output = &mut run => output,
+    };
+    assert_exit(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(text(&output.stderr), "Error: \n");
+}
