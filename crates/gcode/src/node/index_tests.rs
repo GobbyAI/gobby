@@ -517,6 +517,7 @@ impl Harness {
             machine_id: self.machine_id.clone(),
             project_id: project.id.clone(),
             overlay_project_id: None,
+            overlay_index_roots: None,
         }
     }
 

@@ -1,6 +1,8 @@
 //! Database half of overlay indexing. File discovery and parsing belong to the node.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::path::Path;
 use std::time::Instant;
 
 use postgres::Client;
@@ -9,7 +11,8 @@ use crate::cli_error::CliError;
 use crate::config::{Context, ProjectIndexScope, parent_code_index_exists};
 use crate::index::api;
 use crate::node::{
-    FileApplyOutcome, FileFacts, FileHash, IndexApplyRequest, IndexPlanResponse, ParsedFileFacts,
+    FileApplyOutcome, FileFacts, FileHash, IndexApplyProgress, IndexApplyRequest,
+    IndexPlanResponse, ParsedFileFacts,
 };
 
 use super::super::lifecycle::{refresh_communities, refresh_project_stats};
@@ -24,6 +27,32 @@ use super::{
     IndexedFileState, OverlayReconcileAction, indexed_file_states, overlay_reconcile_action,
     pinned_base_states, write_tombstone,
 };
+
+#[derive(Debug)]
+pub(crate) struct InvalidBatch;
+
+impl fmt::Display for InvalidBatch {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid overlay index batch")
+    }
+}
+
+impl std::error::Error for InvalidBatch {}
+
+fn validate_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), InvalidBatch> {
+    let mut seen = HashSet::new();
+    for path in paths {
+        if path.len() > 4096
+            || path.contains(['\\', '\0'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || !Path::new(path).is_relative()
+            || !seen.insert(path)
+        {
+            return Err(InvalidBatch);
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 struct Selectors {
@@ -63,6 +92,7 @@ pub(crate) fn plan_overlay(
     full: bool,
     present: &[FileHash],
 ) -> anyhow::Result<IndexPlanResponse> {
+    validate_paths(present.iter().map(|file| file.path.as_str()))?;
     let ProjectIndexScope::Overlay {
         parent_project_id, ..
     } = &ctx.index_scope
@@ -115,6 +145,31 @@ pub(crate) fn apply_overlay(
         );
     }
     let batch = request.final_batch.as_ref();
+    let root = ctx.project_root.as_path();
+    let filter = request.path_filter.as_deref().map(Path::new);
+    let relative_filter = filter
+        .map(|filter| {
+            if filter.is_absolute() {
+                filter.strip_prefix(root).map_err(|_| InvalidBatch)
+            } else {
+                Ok(filter)
+            }
+        })
+        .transpose()?;
+    if let Some(filter) = relative_filter
+        && filter != Path::new("")
+        && filter != Path::new(".")
+    {
+        validate_paths([filter.to_str().ok_or(InvalidBatch)?])?;
+    }
+    let in_scope = |path: &str| {
+        relative_filter
+            .is_none_or(|filter| Path::new(path).starts_with(filter) || filter == Path::new("."))
+    };
+    validate_paths(request.files.iter().map(|file| file.path.as_str()))?;
+    if request.files.iter().any(|file| !in_scope(&file.path)) {
+        return Err(InvalidBatch.into());
+    }
     let listed: HashSet<&str> = batch
         .into_iter()
         .flat_map(|batch| batch.indexed_paths.iter().map(String::as_str))
@@ -123,25 +178,25 @@ pub(crate) fn apply_overlay(
         .into_iter()
         .flat_map(|batch| batch.present.iter().map(|file| (file.path.as_str(), file)))
         .collect();
-    if batch.is_some() {
-        for path in &listed {
-            anyhow::ensure!(
-                present.contains_key(path),
-                "final batch lists indexed path {path} that is not present"
-            );
-        }
-        for file in &request.files {
-            if facts_hash(&file.facts).is_some() {
-                anyhow::ensure!(
-                    listed.contains(file.path.as_str()),
-                    "final batch sent facts for unlisted path {}",
-                    file.path
-                );
-            }
+    if let Some(batch) = batch {
+        validate_paths(batch.present.iter().map(|file| file.path.as_str()))?;
+        validate_paths(batch.indexed_paths.iter().map(String::as_str))?;
+        if present.keys().any(|path| !in_scope(path))
+            || listed.iter().any(|path| !present.contains_key(path))
+            || request.files.iter().any(|file| {
+                let path = file.path.as_str();
+                facts_hash(&file.facts).is_some_and(|hash| {
+                    !listed.contains(path)
+                        || !present
+                            .get(path)
+                            .is_some_and(|announced| announced.content_hash == hash)
+                })
+            })
+        {
+            return Err(InvalidBatch.into());
         }
     }
 
-    let root = ctx.project_root.as_path();
     let machine_id = ctx.machine_id.as_str();
     let project_id = ctx.project_id.as_str();
     let selectors = Selectors::load(conn, ctx)?;
@@ -154,9 +209,9 @@ pub(crate) fn apply_overlay(
             api::IndexWriteMode::Overlay,
         )
     })?;
-    let mut progress = batch
-        .and_then(|batch| batch.prior.clone())
-        .unwrap_or_default();
+    // Partial outcomes are useful to the node for reporting. A replay of those counters
+    // carries no authority to retain selectors or schedule follow-up writes on the hub.
+    let mut progress = IndexApplyProgress::new();
     for file in &request.files {
         let result = apply_input(conn, ctx, &selectors, file, request.full)?;
         progress.insert(file.path.clone(), result);
@@ -181,14 +236,23 @@ pub(crate) fn apply_overlay(
             .owned
             .get(path)
             .is_some_and(|state| state.content_hash == hash);
-        if progress
-            .get(path)
-            .is_some_and(|result| result.retain_state || (result.indexed_files > 0 && current))
-        {
+        if progress.get(path).is_some_and(|result| result.retain_state) {
             continue;
         }
-        if listed.contains(path) && current && request.full {
-            continue;
+        if action != OverlayReconcileAction::Inherit && current && listed.contains(path) {
+            progress
+                .entry(file.path.clone())
+                .or_insert_with(|| FileApplyOutcome {
+                    indexed_files: 1,
+                    ..Default::default()
+                });
+            if request.full
+                || progress
+                    .get(path)
+                    .is_some_and(|result| result.indexed_files > 0)
+            {
+                continue;
+            }
         }
         if action == OverlayReconcileAction::Index
             && (request.full || !api::file_state::facts_adoptable(conn, project_id, path, hash)?)
@@ -208,22 +272,27 @@ pub(crate) fn apply_overlay(
 
     let reconciles_project =
         RunScope::from_path_filter(request.path_filter.as_deref()).reconciles_project();
-    if reconciles_project {
-        let absent: BTreeSet<_> = selectors
-            .pinned
-            .keys()
-            .chain(selectors.owned.keys())
-            .filter(|path| {
-                !present.contains_key(path.as_str()) && !progress.contains_key(path.as_str())
-            })
-            .collect();
-        for path in absent {
-            let action = selectors.action(path, None, request.full);
-            progress.insert(
-                path.clone(),
-                apply_selector(conn, ctx, &selectors, path, action)?,
-            );
-        }
+    let handled_now: HashSet<_> = request
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    let absent: BTreeSet<_> = selectors
+        .pinned
+        .keys()
+        .chain(selectors.owned.keys())
+        .filter(|path| {
+            !present.contains_key(path.as_str())
+                && !handled_now.contains(path.as_str())
+                && in_scope(path)
+        })
+        .collect();
+    for path in absent {
+        let action = selectors.action(path, None, request.full);
+        progress.insert(
+            path.clone(),
+            apply_selector(conn, ctx, &selectors, path, action)?,
+        );
     }
     let mut adopted = Vec::new();
     for (file, action) in finish {

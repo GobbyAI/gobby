@@ -2,7 +2,7 @@ use super::{FIXTURE_PATHS, Harness, Project, final_batch, route_error};
 use crate::db;
 use crate::index::hasher::content_hash;
 use crate::index::indexer::{IndexOptions, index_files};
-use crate::node::hub::{HubScope, apply_index, plan_index};
+use crate::node::hub::{HubScope, OverlayIndexRoots, apply_index, plan_index};
 use crate::node::split::parse_facts;
 use crate::node::{FileHash, IndexApplyRequest, IndexPlanRequest, IndexPlanResponse, NodeScope};
 use crate::visibility::TOMBSTONE_LANGUAGE;
@@ -16,8 +16,8 @@ use crate::visibility::TOMBSTONE_LANGUAGE;
 fn overlay_plan_and_apply_match_a_local_index() -> anyhow::Result<()> {
     let mut h = Harness::new()?;
     let parent = h.register("overlay-base")?;
-    let local = h.unregistered("local-overlay");
-    let split = h.unregistered("split-overlay");
+    let local = new_overlay(&mut h, "local-overlay");
+    let split = new_overlay(&mut h, "split-overlay");
     let (local_hub, local_scope) = overlay_scope(&h, &parent, &local);
     let (split_hub, split_scope) = overlay_scope(&h, &parent, &split);
 
@@ -66,7 +66,7 @@ fn overlay_plan_and_apply_match_a_local_index() -> anyhow::Result<()> {
 fn overlay_plan_reports_a_missing_parent() -> anyhow::Result<()> {
     let mut h = Harness::new()?;
     let parent = h.register("unindexed-overlay-base")?;
-    let overlay = h.unregistered("overlay-with-unindexed-base");
+    let overlay = new_overlay(&mut h, "overlay-with-unindexed-base");
     overlay.write("src/lib.rs", "pub fn overlay_only() -> u8 { 2 }\n");
     let (hub, scope) = overlay_scope(&h, &parent, &overlay);
     let overlay_files = overlay.hashes();
@@ -260,7 +260,7 @@ fn indexed_parent_and_overlay() -> anyhow::Result<(Harness, Project, Project, Hu
 {
     let mut h = Harness::new()?;
     let parent = h.register("batch-overlay-base")?;
-    let overlay = h.unregistered("batch-overlay");
+    let overlay = new_overlay(&mut h, "batch-overlay");
     index_files(
         parent.request(true),
         &h.ctx(&parent),
@@ -295,9 +295,20 @@ fn send_overlay_partial(
     Ok(batch)
 }
 
+fn new_overlay(h: &mut Harness, label: &str) -> Project {
+    let mut project = h.unregistered(label);
+    project.id = gobby_core::project::code_index_id_for_canonical_root(project.root.path());
+    h.projects.push(project.id.clone());
+    project
+}
+
 fn overlay_scope(h: &Harness, parent: &Project, overlay: &Project) -> (HubScope, NodeScope) {
     let mut hub = h.hub(parent);
     hub.overlay_project_id = Some(overlay.id.clone());
+    hub.overlay_index_roots = Some(OverlayIndexRoots {
+        overlay: overlay.root.path().to_path_buf(),
+        parent: parent.root.path().to_path_buf(),
+    });
     let mut scope = Harness::node_scope(overlay);
     scope.parent_root = Some(parent.root.path().to_string_lossy().into_owned());
     (hub, scope)

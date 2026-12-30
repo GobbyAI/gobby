@@ -206,6 +206,8 @@ pub struct FinalBatch {
     pub unsupported_file_types: Vec<UnsupportedFileType>,
     /// Per-path results from earlier requests. Merge each response's `partial` by extending
     /// this map: later entries replace earlier entries for the same path, including on retry.
+    /// Overlay finalization verifies earlier writes against active selectors. Include current
+    /// hashless markers in the final request's `files`, even if sent in an earlier request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<IndexApplyProgress>,
 }
