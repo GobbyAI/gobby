@@ -71,6 +71,7 @@ pub enum ListToolsOutcome {
 pub struct ServerHealth {
     pub connected: bool,
     pub full_tool_schemas: Vec<Value>,
+    pub missing_secrets: Vec<String>,
     pub needs_configuration: bool,
     pub configure: Vec<String>,
 }
@@ -85,13 +86,17 @@ impl From<ListToolsOutcome> for ServerHealth {
             },
             ListToolsOutcome::MissingSecrets { names, global } => {
                 let scope = if global { " --global" } else { "" };
+                let missing_secrets: Vec<_> = names
+                    .into_iter()
+                    .filter(|name| secret_reference_name(name))
+                    .collect();
                 Self {
                     needs_configuration: true,
-                    configure: names
-                        .into_iter()
-                        .filter(|name| secret_reference_name(name))
+                    configure: missing_secrets
+                        .iter()
                         .map(|name| format!("gobby secrets set {name}{scope}"))
                         .collect(),
+                    missing_secrets,
                     ..Self::default()
                 }
             }

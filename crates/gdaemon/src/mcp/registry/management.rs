@@ -318,6 +318,7 @@ impl Service {
                     };
                     if operation == Operation::Add {
                         commit.reply.body["connected"] = json!(health.connected);
+                        commit.reply.body["missing_secrets"] = json!(health.missing_secrets);
                         commit.reply.body["needs_configuration"] =
                             json!(health.needs_configuration);
                         commit.reply.body["configure"] = json!(health.configure);
