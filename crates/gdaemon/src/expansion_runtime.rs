@@ -1,6 +1,7 @@
 //! Dormant expansion runtime API.
 
 mod store;
+pub mod tools;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
