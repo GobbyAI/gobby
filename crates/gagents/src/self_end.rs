@@ -34,7 +34,7 @@ use crate::runs::store::HubRuns;
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus, TerminalAction};
 use crate::structured_end::{ClaimRelease, settle};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent,
+    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
     status_from_stored, store_intent, stored_text,
 };
 
@@ -307,13 +307,7 @@ async fn lock(
             )));
         }
     };
-    let requested_at: Option<SystemTime> = tx
-        .query_one(
-            "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-            &[&run.id],
-        )
-        .await?
-        .get(0);
+    let requested_at = bind_intent(tx, run.id).await?;
     Ok(Locked::Recorded(Box::new(Recorded {
         state,
         admitted: Admitted {

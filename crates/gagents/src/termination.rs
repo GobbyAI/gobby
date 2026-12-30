@@ -538,8 +538,9 @@ pub(crate) async fn bind_intent(
 }
 
 /// Clears the run's stored intent when [`bind_intent`] named another attempt for it than the
-/// one the run is on now, and returns whether it did. An intent that names no attempt stays.
-/// The caller holds the run's and the terminal's locks.
+/// one the run is on now, and returns whether it did. An intent that names no attempt stays,
+/// and a start or terminal the run did not have yet when it was named matches any: gaining one
+/// does not replace the attempt. The caller holds the run's and the terminal's locks.
 pub(crate) async fn withdraw_replaced_intent(
     tx: &Transaction<'_>,
     run_id: Uuid,
@@ -556,8 +557,8 @@ pub(crate) async fn withdraw_replaced_intent(
                    AND run.status IN ('pending', 'running')
                    AND run.resume_metadata_json -> 'terminal_intent_attempt' -> 'requested_at'
                        = to_jsonb(EXTRACT(EPOCH FROM run.termination_requested_at))
-                   AND run.resume_metadata_json -> 'terminal_intent_attempt'
-                       <> {INTENT_ATTEMPT}"
+                   AND NOT {INTENT_ATTEMPT} @> jsonb_strip_nulls(
+                       run.resume_metadata_json -> 'terminal_intent_attempt')"
             ),
             &[&run_id],
         )

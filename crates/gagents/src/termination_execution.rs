@@ -14,15 +14,15 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
-    TerminalIncarnation, end_admitted_run, stop_recorded,
+    EndBinding, EndedRun, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
+    TerminalIncarnation, end_bound_run, stop_recorded,
 };
 use crate::messaging::admission::DefinitionSource;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, TerminationIntent, status_from_stored, store_intent,
-    stored_text,
+    Admitted, CaptureState, IntentOutcome, TerminationIntent, bind_intent, status_from_stored,
+    store_intent, stored_text,
 };
 use crate::termination_authority::{caller_may_terminate_in, not_owned_refusal};
 use crate::termination_requests::{AdmittedKill, KillStatus};
@@ -268,16 +268,21 @@ async fn execute(
         sandbox_violations: None,
         held_terminals: execution.held_terminals,
     };
-    let (ended, _) = end_admitted_run(
+    let (ended, _) = end_bound_run(
         execution.pool,
         execution.sessions.clone(),
         &ending,
         &stopped,
         None,
         Some(&recorded.admitted),
+        recorded
+            .host
+            .as_ref()
+            .map_or(EndBinding::Run, EndBinding::Terminal),
     )
     .await?;
-    // A run still active was not ended because it changed since the intent was recorded.
+    // A run still active was not ended because it, or its terminal's attempt, changed since
+    // the intent was recorded.
     if matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         return Err(StopFailure::CaptureConflict);
     }
@@ -378,13 +383,7 @@ async fn lock(
     let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
         return Ok(Locked::Conflict);
     };
-    let requested_at: Option<SystemTime> = tx
-        .query_one(
-            "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-            &[&run.id],
-        )
-        .await?
-        .get(0);
+    let requested_at = bind_intent(tx, run.id).await?;
     Ok(Locked::Recorded(Box::new(Recorded {
         state,
         admitted: Admitted {

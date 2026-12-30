@@ -21,13 +21,13 @@ use gobby_terminals::repository::get_for_update;
 use uuid::Uuid;
 
 use crate::capture::{
-    EndedRun, RunTerminal, RunTermination, StopFailure, TerminalIncarnation, end_admitted_run,
-    stop_recorded,
+    EndBinding, EndedRun, RunTerminal, RunTermination, StopFailure, TerminalIncarnation,
+    end_bound_run, stop_recorded,
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, IntentOutcome, RunEnding, TerminationIntent, release_intent, store_ending,
-    store_intent, superseded,
+    Admitted, IntentOutcome, RunEnding, TerminationIntent, bind_intent, release_intent,
+    store_ending, store_intent, superseded,
 };
 
 /// How the caller can stop a run that never initialized.
@@ -262,13 +262,10 @@ pub async fn stop_uninitialized_run(
                 _ => return Ok(None),
             };
             let outcome = store_intent(tx, &intent).await?;
-            let requested_at: Option<SystemTime> = tx
-                .query_one(
-                    "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-                    &[&run.id],
-                )
-                .await?
-                .get(0);
+            let requested_at = match outcome {
+                IntentOutcome::Recorded(_) => bind_intent(tx, run.id).await?,
+                IntentOutcome::NotActive { .. } | IntentOutcome::NotFound => None,
+            };
             Ok::<_, RunReadError>(Some((outcome, requested_at, incarnation)))
         })
         .await
@@ -323,10 +320,19 @@ pub async fn stop_uninitialized_run(
         sandbox_violations: None,
         held_terminals,
     };
-    let (ended, _) =
-        end_admitted_run(pool, sessions, &request, &stopped, None, Some(&admitted)).await?;
+    let (ended, _) = end_bound_run(
+        pool,
+        sessions,
+        &request,
+        &stopped,
+        None,
+        Some(&admitted),
+        bound.map_or(EndBinding::Run, EndBinding::Terminal),
+    )
+    .await?;
+    // Still active: the run or its terminal's attempt was replaced.
     if !ended.ended_here && matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
-        release(true).await.map_err(StopFailure::Ending)?;
+        release(false).await.map_err(StopFailure::Ending)?;
     }
     Ok(Some(ended))
 }
