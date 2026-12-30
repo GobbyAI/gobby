@@ -146,7 +146,11 @@ fn transcript_commands_round_trip() {
         });
         let result = match name {
             "transcript.window" => json!({"transcript_window": window}),
-            "transcript.search" => json!({"transcript_matches": matches}),
+            "transcript.search" => {
+                let mut result = case["result"].clone();
+                result["transcript_matches"] = json!(matches);
+                result
+            }
             "transcript.process" => {
                 let mut result = case["result"].clone();
                 let page = &mut result["transcript_page"];
@@ -182,6 +186,29 @@ fn transcript_commands_round_trip() {
                 .unwrap_or_else(|error| panic!("{name} {kind} rejected: {error}"));
             let decoded: Value = serde_json::from_str(&encoded).expect("encoded frame");
             assert_eq!(&decoded, frame, "{name} {kind}");
+        }
+        if name == "transcript.search" {
+            let mut exhausted = reply.clone();
+            exhausted["result"]["resume_group"] = Value::Null;
+            let encoded = round_trip_json("reply", &exhausted.to_string())
+                .expect("an exhausted owner has no resume group");
+            assert_eq!(
+                serde_json::from_str::<Value>(&encoded).expect("encoded exhausted reply"),
+                exhausted
+            );
+        }
+        if name == "transcript.status" {
+            let mut no_archive = reply.clone();
+            let status = &mut no_archive["result"]["transcript_status"];
+            status["archive_exists"] = json!(false);
+            status["compressed_size"] = Value::Null;
+            status["archive_path"] = Value::Null;
+            let encoded = round_trip_json("reply", &no_archive.to_string())
+                .expect("a live-only transcript has no archive metadata");
+            assert_eq!(
+                serde_json::from_str::<Value>(&encoded).expect("encoded live-only status"),
+                no_archive
+            );
         }
         command["payload"]["machine_id"] = json!("11111111-1111-4111-8111-111111111111");
         assert!(

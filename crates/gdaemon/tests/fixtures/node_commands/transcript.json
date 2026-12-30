@@ -58,7 +58,13 @@
       "query": {
         "query": "fixture",
         "limit": 5,
-        "full_content": false
+        "full_content": false,
+        "group_start": 2,
+        "group_budget": 20
+      },
+      "result": {
+        "groups_scanned": 20,
+        "resume_group": 22
       }
     },
     {
@@ -66,9 +72,14 @@
       "query": {},
       "result": {
         "transcript_status": {
-          "exists": true,
-          "size_bytes": 3,
-          "archived": false
+          "live_exists": true,
+          "archive_exists": true,
+          "raw_record_count": 1,
+          "parsed_message_count": 1,
+          "detected_source": "claude",
+          "parse_failed": false,
+          "compressed_size": 42,
+          "archive_path": "/node/home/.gobby/session_transcripts/fixture-run.jsonl.gz"
         }
       }
     },
