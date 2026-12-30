@@ -518,7 +518,7 @@ fn apply_files(
 ) -> anyhow::Result<()> {
     for file in files {
         let mut outcome = IndexOutcome::new(ctx.project_id.as_str());
-        apply_file(conn, ctx, file, &mut outcome)?;
+        apply_file(conn, ctx, file, api::IndexWriteMode::Primary, &mut outcome)?;
         progress.insert(
             file.path.clone(),
             FileApplyOutcome {
@@ -530,6 +530,7 @@ fn apply_files(
                 calls_indexed: outcome.calls_indexed,
                 unresolved_targets_indexed: outcome.unresolved_targets_indexed,
                 chunks_indexed: outcome.chunks_indexed,
+                ..Default::default()
             },
         );
     }
@@ -537,10 +538,11 @@ fn apply_files(
 }
 
 /// Writes one file's outcome in its own transaction. Facts and their state row commit together.
-fn apply_file(
+pub(super) fn apply_file(
     conn: &mut Client,
     ctx: &Context,
     file: &ParsedFileFacts,
+    mode: api::IndexWriteMode,
     outcome: &mut IndexOutcome,
 ) -> anyhow::Result<()> {
     let project_id = ctx.project_id.as_str();
@@ -558,13 +560,7 @@ fn apply_file(
             let mut tx = ctx
                 .index_transaction(conn)
                 .context("start indexed file transaction")?;
-            let mut sink = PostgresCodeFactSink::new(
-                &mut tx,
-                project_id,
-                root,
-                api::IndexWriteMode::Primary,
-                machine_id,
-            )?;
+            let mut sink = PostgresCodeFactSink::new(&mut tx, project_id, root, mode, machine_id)?;
             let counts = write_parsed_file_facts(
                 &mut sink,
                 project_id,
@@ -595,13 +591,7 @@ fn apply_file(
             let mut tx = ctx
                 .index_transaction(conn)
                 .context("start content-only file transaction")?;
-            let mut sink = PostgresCodeFactSink::new(
-                &mut tx,
-                project_id,
-                root,
-                api::IndexWriteMode::Primary,
-                machine_id,
-            )?;
+            let mut sink = PostgresCodeFactSink::new(&mut tx, project_id, root, mode, machine_id)?;
             let counts = write_content_only_file_facts(
                 &mut sink,
                 project_id,
@@ -626,14 +616,7 @@ fn apply_file(
         FileFacts::Skipped => outcome.skipped_files += 1,
         FileFacts::Removed => {
             ctx.write_index(conn, |tx| {
-                api::file_state::delete_file_state(
-                    tx,
-                    machine_id,
-                    project_id,
-                    rel,
-                    root,
-                    api::IndexWriteMode::Primary,
-                )
+                api::file_state::delete_file_state(tx, machine_id, project_id, rel, root, mode)
             })?;
             outcome.skipped_files += 1;
         }
@@ -641,14 +624,7 @@ fn apply_file(
         FileFacts::Unhashed => {}
         FileFacts::Absent => {
             ctx.write_index(conn, |tx| {
-                api::file_state::delete_file_state(
-                    tx,
-                    machine_id,
-                    project_id,
-                    rel,
-                    root,
-                    api::IndexWriteMode::Primary,
-                )
+                api::file_state::delete_file_state(tx, machine_id, project_id, rel, root, mode)
             })?;
         }
     }
