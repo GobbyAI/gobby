@@ -9,6 +9,7 @@ use regex::Regex;
 use uuid::Uuid;
 
 use crate::pystr::{lower, strip};
+use crate::reserved_names::{RESERVED, is_reserved};
 use crate::secrets::{SecretError, SecretStore};
 
 /// The encrypted value of `$1` for the nullable project `$2`: the project's own row
@@ -144,6 +145,11 @@ async fn validated_ciphertext(
         )));
     }
     let name = normalize_and_validate_secret_name(name)?;
+    if is_reserved(&name) {
+        return Err(SecretWriteError::Invalid(format!(
+            "Invalid secret name: {RESERVED}"
+        )));
+    }
     let encrypted = store.encrypt_in(tx, plaintext).await?;
     Ok((name, encrypted))
 }

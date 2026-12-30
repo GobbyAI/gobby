@@ -1,5 +1,6 @@
 //! What a failed external MCP call answers, with no text from the peer.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use gobby_core::mcp::ToolError;
@@ -11,13 +12,13 @@ use uuid::Uuid;
 use crate::mcp::dispatch::CanonicalCall;
 use crate::mcp::oauth::OAuthTarget;
 use crate::mcp::registry::ServerRow;
-use crate::mcp::registry::spec::parse_transport;
+use crate::mcp::registry::spec::{SpecError, parse_transport};
 use crate::mcp_client::McpErrorCode;
 
 #[derive(Debug)]
 pub(in crate::mcp) struct Failure {
     code: &'static str,
-    pub(super) message: &'static str,
+    pub(super) message: Cow<'static, str>,
     pub(super) auth_command: Option<String>,
     pub(super) connect_failed: bool,
     /// The project that has no server of the called name.
@@ -26,7 +27,7 @@ pub(in crate::mcp) struct Failure {
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message)
+        f.write_str(&self.message)
     }
 }
 
@@ -58,7 +59,7 @@ impl Failure {
     pub(super) const fn new(code: &'static str, message: &'static str) -> Self {
         Self {
             code,
-            message,
+            message: Cow::Borrowed(message),
             auth_command: None,
             connect_failed: false,
             not_found_in: None,
@@ -79,10 +80,18 @@ impl Failure {
         }
     }
 
+    /// Passes the refusal's own text on: it names the server and the setting to change, no value.
+    pub(super) fn reserved_secret_value(refusal: &SpecError) -> Self {
+        Self {
+            message: refusal.to_string().into(),
+            ..Self::new("NEEDS_CONFIGURATION", "")
+        }
+    }
+
     fn public_message(&self) -> String {
         match &self.auth_command {
             Some(command) => format!("{}; run {command}", self.message),
-            None => self.message.to_owned(),
+            None => self.message.to_string(),
         }
     }
 

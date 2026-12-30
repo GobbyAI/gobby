@@ -344,6 +344,7 @@ impl SpawnIo for HostIo {
 
     fn local_endpoint<'a>(
         &'a self,
+        machine: Uuid,
         provider: &'a str,
         model: &'a str,
     ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
@@ -353,7 +354,8 @@ impl SpawnIo for HostIo {
                 return if selector { Err(UNKNOWN) } else { Ok(None) };
             };
             let busy = Box::pin(local_model_in_use(&self.pool, self.machine));
-            let Some(launch) = prepare_launch(ai, provider, model, busy).await? else {
+            let elsewhere = machine != self.machine;
+            let Some(launch) = prepare_launch(ai, provider, model, elsewhere, busy).await? else {
                 return Ok(None);
             };
             let mut observed = None;

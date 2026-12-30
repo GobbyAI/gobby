@@ -31,6 +31,10 @@ mod command_tests;
 mod codex_prompt_tests;
 
 #[cfg(unix)]
+#[path = "model_lookup_tests.rs"]
+mod model_lookup_tests;
+
+#[cfg(unix)]
 #[test]
 fn private_stdin_entry_preserves_pid_and_environment_and_closes_extra_fds() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;

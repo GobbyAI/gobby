@@ -489,7 +489,9 @@ impl ExternalBackend {
             row.id,
             matches!(
                 spec,
-                Err(SpecError::NeedsConfiguration { .. } | SpecError::AuthorizationRequired { .. })
+                Err(SpecError::NeedsConfiguration { .. }
+                    | SpecError::ReservedSecretValue { .. }
+                    | SpecError::AuthorizationRequired { .. })
             ),
         );
         let spec = match spec {
@@ -501,6 +503,7 @@ impl ExternalBackend {
                         "NEEDS_CONFIGURATION",
                         "External MCP server has a missing secret",
                     ),
+                    SpecError::ReservedSecretValue { .. } => Failure::reserved_secret_value(&error),
                     SpecError::AuthorizationRequired { .. } => {
                         Failure::authorization_required(&row)
                     }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::Context as _;
-use gobby_ai::llm::endpoint_prepare::LaunchEndpoint;
+use gobby_ai::llm::endpoint_prepare::{LaunchEndpoint, ModelLookup};
 
 use super::*;
 
@@ -90,7 +90,7 @@ fn an_endpoint_launch_runs_the_resolved_model_and_stores_no_key() -> Result<()> 
         let (answer, payload) = launched(pool, registry, io, arguments(SELECTOR)).await?;
         assert_eq!(
             *io.endpoint_requests.lock().unwrap(),
-            [("droid".to_owned(), SELECTOR.to_owned())]
+            [(MACHINE.parse()?, "droid".to_owned(), SELECTOR.to_owned())]
         );
         assert_eq!(payload.model.as_deref(), Some("wanted"));
         uses(&payload, Some(BASE), Some(KEY));
@@ -146,6 +146,103 @@ fn a_node_launch_keeps_a_loopback_address() -> Result<()> {
         assert_eq!(io.node.load(Ordering::SeqCst), 1);
         assert_eq!(payload.model.as_deref(), Some("wanted"));
         uses(&payload, Some(BASE), Some(KEY));
+        // The endpoint is prepared for the node, whose server the hub cannot ask.
+        assert_eq!(
+            *io.endpoint_requests.lock().unwrap(),
+            [(NODE.parse()?, "droid".to_owned(), SELECTOR.to_owned())]
+        );
+        Ok(())
+    })
+}
+
+fn lookup() -> ModelLookup {
+    ModelLookup {
+        protocol: "lmstudio".into(),
+        api_base: BASE.into(),
+        api_key: Some(KEY.into()),
+    }
+}
+
+/// An `auto` endpoint on the agent's own machine.
+fn unnamed() -> SpawnEndpoint {
+    let mut endpoint = served();
+    endpoint.launch.model = "auto".into();
+    endpoint.launch.lookup = Some(lookup());
+    endpoint.local_context = None;
+    endpoint
+}
+
+/// The run's model, status and error.
+async fn stored(pool: &Pool, run: Uuid) -> Result<(Option<String>, String, Option<String>)> {
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT model, status, error FROM agent_runs WHERE id = $1",
+            &[&run],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))
+}
+
+#[test]
+fn a_node_names_the_loaded_model_of_its_own_server() -> Result<()> {
+    fixture(answering(unnamed()), async |pool, registry, io| {
+        let mut args = arguments(SELECTOR);
+        args["machine"] = json!(NODE);
+        let answers = |name: &str| {
+            let outcome = LaunchOutcome::NodeAccepted(Some(name.into()));
+            *io.node_outcome.lock().unwrap() = Some(outcome);
+        };
+
+        answers("loaded/model");
+        let (answer, payload) = launched(pool, registry, io, args.clone()).await?;
+        assert_eq!(payload.model.as_deref(), Some("auto"));
+        assert_eq!(payload.model_lookup, Some(lookup()));
+        assert!(!format!("{:?}", payload.model_lookup).contains(KEY));
+        // LM Studio alone may take 15 seconds to answer.
+        let budget = io.launch_budget.lock().unwrap().context("a deadline")?;
+        assert!(budget > Duration::from_secs(60));
+        let (model, ..) = stored(pool, read_id(&answer, "run_id")).await?;
+        assert_eq!(model.as_deref(), Some("loaded/model"));
+        assert!(!answer.to_string().contains(KEY));
+
+        // A name that a CLI could take for an option is not stored.
+        answers("--config");
+        let (answer, _) = launched(pool, registry, io, args.clone()).await?;
+        let (model, ..) = stored(pool, read_id(&answer, "run_id")).await?;
+        assert_eq!(model.as_deref(), Some("auto"));
+
+        // A named model is not looked up, and no answer replaces it.
+        *io.endpoint.lock().unwrap() = Some(Ok(served()));
+        answers("loaded/model");
+        let (answer, payload) = launched(pool, registry, io, args).await?;
+        assert_eq!(payload.model_lookup, None);
+        let (model, ..) = stored(pool, read_id(&answer, "run_id")).await?;
+        assert_eq!(model.as_deref(), Some("wanted"));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_node_without_a_loaded_model_fails_the_run_with_its_reason() -> Result<()> {
+    const REASON: &str = "The agent's machine: model: auto requires a loaded model";
+    let io = FakeIo {
+        node_outcome: Mutex::new(Some(LaunchOutcome::NodeRefused(REASON.into()))),
+        ..answering(unnamed())
+    };
+    fixture(io, async |pool, registry, io| {
+        let mut args = arguments(SELECTOR);
+        args["machine"] = json!(NODE);
+        let answer = call(registry, PARENT, args).await?;
+        assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "spawn_not_dispatched");
+        assert_eq!(answer["error"], REASON);
+        let run = io.last_launch().context("a launch")?.run_id;
+        let (model, status, error) = stored(pool, run).await?;
+        assert_eq!(model.as_deref(), Some("auto"));
+        assert_eq!((status.as_str(), error.as_deref()), ("error", Some(REASON)));
+        assert_eq!(io.hub.load(Ordering::SeqCst), 0);
         Ok(())
     })
 }
@@ -158,32 +255,36 @@ fn codex_gets_its_overrides_and_its_own_key_variable() -> Result<()> {
         launch,
         local_context: None,
     };
-    let vllm = endpoint(LaunchEndpoint {
+    let keyed = endpoint(LaunchEndpoint {
         model: "wanted".into(),
         codex_config_overrides: overrides.clone(),
         child_env: BTreeMap::from([(variable.to_owned(), KEY.to_owned())]),
+        sandbox_host: Some("models.example.test".into()),
         ..LaunchEndpoint::default()
     });
-    let ollama = endpoint(LaunchEndpoint {
+    let keyless = endpoint(LaunchEndpoint {
         model: "wanted".into(),
-        codex_oss_provider: Some("ollama".into()),
+        codex_config_overrides: overrides.clone(),
         ..LaunchEndpoint::default()
     });
-    fixture(answering(vllm), async |pool, registry, io| {
+    fixture(answering(keyless), async |pool, registry, io| {
         let mut args = arguments(SELECTOR);
         args["provider"] = json!("codex");
         let (_, payload) = launched(pool, registry, io, args.clone()).await?;
+        assert_eq!(payload.codex_config_overrides, overrides);
+        assert!(!payload.extra_env.contains_key(variable));
+        let mut allowed = payload.sandbox.allowed_domains;
+
+        *io.endpoint.lock().unwrap() = Some(Ok(keyed));
+        let (_, payload) = launched(pool, registry, io, args).await?;
         assert_eq!(payload.model.as_deref(), Some("wanted"));
         assert_eq!(payload.codex_config_overrides, overrides);
         assert!(payload.extra_env.get(variable).map(String::as_str) == Some(KEY));
         assert_eq!(payload.codex_oss_provider, None);
         uses(&payload, None, None);
-
-        *io.endpoint.lock().unwrap() = Some(Ok(ollama));
-        let (_, payload) = launched(pool, registry, io, args).await?;
-        assert_eq!(payload.codex_oss_provider.as_deref(), Some("ollama"));
-        assert!(payload.codex_config_overrides.is_empty());
-        assert!(!payload.extra_env.contains_key(variable));
+        // The address stands in the overrides alone, so the sandbox learns its host this way.
+        allowed.push("models.example.test".to_owned());
+        assert_eq!(payload.sandbox.allowed_domains, allowed);
         Ok(())
     })
 }
@@ -249,6 +350,8 @@ fn a_definition_cannot_name_the_daemons_own_credentials() -> Result<()> {
         for name in [
             "${DATABASE_URL}",
             "${GOBBY_FIXTURE_CREDENTIAL}",
+            "${database_url}",
+            "${gobby_fixture_credential}",
             "$secret:database_url",
             "$secret:Gobby_Fixture_Credential",
         ] {

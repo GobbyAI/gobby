@@ -85,6 +85,7 @@ async fn exercise_spawn_base(url: &str) -> Result<()> {
         workflow_name: None,
         provider: "claude".to_owned(),
         model: None,
+        model_lookup: None,
         prompt: "Synthetic".to_owned(),
         prompt_transport: None,
         provider_args: Vec::new(),

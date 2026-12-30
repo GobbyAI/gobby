@@ -148,11 +148,6 @@
   },
   "cannot_record": [
     {
-      "code": "remote_loopback_endpoint",
-      "citation": "docs/contracts/node-commands.md:109-118",
-      "reason": "Python has no emitter for this hub-flow code: a remote spawn whose generation endpoint is a loopback address is sent to its node as one agent.spawn frame and the run is marked local, so the corpus records that frame (remote-loopback-endpoint-frame) and no refusal."
-    },
-    {
       "code": "pending_recovery_refusal",
       "citation": ".gobby/plans/gdaemon-projects-files-docs-family.md:1011",
       "reason": "Python has no emitter for this launch refusal: no Python launch path reads the project metadata recovery directory, so the refusal exists only in the native project metadata plan and no case records it."
