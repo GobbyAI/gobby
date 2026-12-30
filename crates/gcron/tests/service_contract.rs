@@ -226,6 +226,66 @@ async fn recorded_mcp_successes_and_agent_refusals() -> Result<()> {
 }
 
 #[tokio::test]
+async fn manual_mcp_refusals_keep_their_cron_codes() -> Result<()> {
+    use gobby_cron::admission::ManualAdmission;
+    use gobby_cron::family::ManualRunner;
+
+    let Some(db) = TestDb::open().await? else {
+        return Ok(());
+    };
+    type Refusal = Option<fn() -> ManualAdmission>;
+    let cases: [(Refusal, &str); 5] = [
+        (None, "cron_scheduler_unavailable"),
+        (Some(|| ManualAdmission::Missing), "cron_job_not_found"),
+        (Some(|| ManualAdmission::Active), "cron_job_already_running"),
+        (
+            Some(|| ManualAdmission::AtCapacity {
+                running: 3,
+                maximum: 3,
+            }),
+            "cron_max_concurrent_jobs",
+        ),
+        (
+            Some(|| ManualAdmission::Retired {
+                name: "retired-fixture".into(),
+            }),
+            "cron_job_retired",
+        ),
+    ];
+    let arguments = json!({"job_id": Uuid::new_v4()});
+    let mut outcomes = Vec::new();
+    for (refusal, expected) in cases {
+        let manual = refusal.map(|outcome| {
+            let runner: Arc<ManualRunner> =
+                Arc::new(move |_, _| Box::pin(async move { Ok(outcome()) }));
+            runner
+        });
+        let error = mcp::call_with_runtime(
+            &db.pool,
+            db.project,
+            &Caller::BreakGlass,
+            "run_cron_job",
+            &arguments,
+            mcp::Runtime {
+                manual: manual.as_deref(),
+                files: None,
+            },
+        )
+        .await
+        .expect_err("manual admission was refused");
+        let code = error.detail().and_then(|detail| detail["code"].as_str());
+        outcomes.push((expected, code.map(str::to_owned)));
+    }
+    assert!(
+        outcomes
+            .iter()
+            .all(|(expected, actual)| actual.as_deref() == Some(*expected)),
+        "manual refusal codes (expected, actual): {outcomes:?}"
+    );
+    db.close().await
+}
+
+#[tokio::test]
 async fn confined_browser_cannot_use_cron_mcp() -> Result<()> {
     let Some(db) = TestDb::open().await? else {
         return Ok(());
