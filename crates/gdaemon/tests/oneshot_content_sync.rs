@@ -150,9 +150,14 @@ fn table(kind: &str) -> &'static str {
 
 pub(super) fn write_bootstrap(home: &Path, url: &str) -> anyhow::Result<()> {
     let bootstrap = home.join("bootstrap.yaml");
+    let files_home = home.join("files");
+    std::fs::create_dir_all(&files_home)?;
     std::fs::write(
         &bootstrap,
-        format!("mode: standalone\ndatabase_url: {url}\n"),
+        format!(
+            "mode: standalone\nfiles_home: {}\ndatabase_url: {url}\n",
+            json!(files_home)
+        ),
     )?;
     #[cfg(unix)]
     {
