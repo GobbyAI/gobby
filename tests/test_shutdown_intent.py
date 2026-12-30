@@ -25,6 +25,7 @@ from gobby.shutdown_intent import (
     recover_stale_restart_intent,
     write_shutdown_intent,
 )
+from gobby.utils.durable_file import exclusive_file_lock
 
 pytestmark = pytest.mark.unit
 
@@ -401,6 +402,27 @@ def test_write_shutdown_intent_preserves_existing_active_marker_on_replace_failu
     assert json.loads(active_path.read_text(encoding="utf-8")) == old_active
     assert json.loads(source_path.read_text(encoding="utf-8"))["source"] == "cli_restart"
     assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("filename", ["shutdown_source.json", "shutdown_intent_active.json"])
+def test_writer_replaces_nothing_while_the_writers_lock_is_held(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+) -> None:
+    """gdaemon checks and removes its own record under this lock."""
+    monkeypatch.setattr("gobby.shutdown_intent._WRITER_LOCK_SECONDS", 0.05)
+    marker = tmp_path / filename
+    marker.write_text("before", encoding="utf-8")
+
+    with exclusive_file_lock(get_active_shutdown_marker_path(tmp_path)):
+        with pytest.raises(TimeoutError):
+            _write_marker_atomically(marker, {"source": "new"})
+    assert marker.read_text(encoding="utf-8") == "before"
+    assert not list(tmp_path.glob("*.tmp"))
+
+    _write_marker_atomically(marker, {"source": "new"})
+    assert json.loads(marker.read_text(encoding="utf-8")) == {"source": "new"}
 
 
 def test_read_active_shutdown_intent_returns_none_after_consuming_marker(

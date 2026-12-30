@@ -12259,6 +12259,7 @@ Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
 - SIGKILL follows only after 75 seconds. It checks PID and birth again and leaves out the singleton, because a stopping daemon may already have released it.
 - Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
 - Before SIGTERM, `gdaemon stop-signal` writes the stop record, `cli_stop` or for a restart `cli_restart`, as Python's CLI does. **Named difference:** when the signal is then refused, it removes its own record again (#27373). Python leaves it, so a later plain stop could count as a restart.
+- Every writer of the stop record, in Rust and in Python, puts it in place under the lock `.shutdown_intent_active.json.lock`. The removal checks and deletes under the same lock, so it never touches another writer's record. A writer that cannot get the lock in time (gdaemon 0.3 seconds, Python 2 seconds) fails as any failed record write does. A removal that cannot get it leaves the record.
 
 ### Native `gobby restart` (#27373, dormant)
 
