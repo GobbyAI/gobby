@@ -1,0 +1,302 @@
+use std::path::Path;
+
+use crate::command::operator::cli_golden::CliGolden;
+use crate::command::operator_dispatch::{self, OperatorContext};
+
+#[path = "../../../tests/support/pack_goldens.rs"]
+mod pack_goldens;
+
+#[tokio::test]
+async fn goldens_replay() -> anyhow::Result<()> {
+    pack_goldens::assert_all_cases_assigned(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let root = tempfile::tempdir().expect("isolated command directory");
+    let context = OperatorContext {
+        cwd: root.path().to_path_buf(),
+        gobby_home: root.path().join("home"),
+        bin_dir: root.path().join("bin"),
+        search_path: Some(root.path().join("empty-path").into_os_string()),
+        session: None,
+        daemon_url: Some("http://127.0.0.1:0".into()),
+        cargo_target_dir: None,
+    };
+
+    for name in pack_goldens::CLIENT_REFUSALS {
+        let golden = CliGolden::load(name).expect(name);
+        let cwd = context.cwd.to_str().expect("UTF-8 fixture directory");
+        let arguments = golden
+            .invocation
+            .argv
+            .iter()
+            .map(|argument| argument.replace("@root:cwd@", cwd))
+            .collect::<Vec<_>>();
+        let output = operator_dispatch::run(&arguments, &context).await;
+        golden.assert_output(
+            output.exit,
+            &output.stdout,
+            &output.stderr.replace(cwd, "@root:cwd@"),
+        );
+        assert!(!context.gobby_home.exists(), "{name} touched Gobby home");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod lifecycle {
+    use std::fs;
+    use std::net::Ipv4Addr;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
+
+    use anyhow::{Context as _, Result};
+    use gobby_core::activation;
+    use gobby_core::pid_file::{Role, claim_pid_file};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::TcpListener;
+
+    use super::OperatorContext;
+    use crate::command::operator::OperatorOutput;
+    use crate::command::pack::{pack_with_admission, unpack_with_admission, unpack_with_lifecycle};
+
+    const REQUEST_LIMIT: Duration = Duration::from_secs(4);
+    const PROTECTED: &str = "/api/admin/cron/protected-runs";
+    const SHUTDOWN: &str = "/api/admin/shutdown/checked";
+
+    fn archive(root: &Path) -> Result<String> {
+        let src = root.join("archive-source");
+        fs::create_dir_all(src.join("gobby/session_summaries"))?;
+        fs::write(
+            src.join("gobby/session_summaries/fixture.md"),
+            b"restore fixture\n",
+        )?;
+        let archive = root.join("unpack-fixture.tar.gz");
+        let output = Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .args(["-C"])
+            .arg(src)
+            .arg("gobby/session_summaries/fixture.md")
+            .output()?;
+        anyhow::ensure!(output.status.success(), "fixture archive creation failed");
+        Ok(archive
+            .to_str()
+            .context("fixture archive path is not UTF-8")?
+            .into())
+    }
+
+    async fn answer(
+        listener: &TcpListener,
+        request_line: &str,
+        status: &str,
+        body: &str,
+    ) -> Result<()> {
+        let (socket, _) = tokio::time::timeout(REQUEST_LIMIT, listener.accept()).await??;
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        tokio::time::timeout(REQUEST_LIMIT, async {
+            socket.read_line(&mut line).await?;
+            anyhow::ensure!(line.trim_end() == request_line, "unexpected fixture request: {line:?}");
+            loop {
+                line.clear();
+                anyhow::ensure!(socket.read_line(&mut line).await? > 0, "incomplete fixture request");
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut stream = socket.into_inner();
+            stream
+                .write_all(format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes())
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refusals_come_before_the_stop() -> Result<()> {
+        for (seat, protected, expected) in [
+            (true, false, "spawned_agent_refused"),
+            (false, true, "fixture protected run"),
+            (false, false, "a handoff is pending"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let home = root.path().join("home");
+            fs::create_dir(&home)?;
+            let pid_file = home.join("gobby.pid");
+            let _claim = claim_pid_file(&pid_file, Role::Daemon)?.context("fixture daemon lock")?;
+            let before = fs::read(&pid_file)?;
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let context = OperatorContext {
+                cwd: root.path().to_path_buf(),
+                gobby_home: home.clone(),
+                bin_dir: root.path().join("bin"),
+                search_path: Some(root.path().join("empty-path").into_os_string()),
+                session: None,
+                daemon_url: Some(format!("http://{}", listener.local_addr()?)),
+                cargo_target_dir: None,
+            };
+            let arguments = [archive(root.path())?, "--no-postgres".to_owned()];
+            let server = async {
+                if !seat {
+                    let runs = if protected {
+                        r#"{"runs":[{"job_name":"fixture protected run","elapsed_seconds":2.0,"remaining_seconds":4.0}]}"#
+                    } else {
+                        r#"{"runs":[]}"#
+                    };
+                    answer(
+                        &listener,
+                        &format!("GET {PROTECTED} HTTP/1.1"),
+                        "200 OK",
+                        runs,
+                    )
+                    .await?;
+                    if !protected {
+                        answer(
+                            &listener,
+                            &format!("POST {SHUTDOWN}?force=false&terminals=false HTTP/1.1"),
+                            "409 Conflict",
+                            r#"{"status":"handoff_pending"}"#,
+                        )
+                        .await?;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (output, served) = tokio::join!(
+                unpack_with_admission(&arguments, &context, || {
+                    if seat {
+                        activation::refusal("unpack", true)
+                    } else {
+                        None
+                    }
+                }),
+                server,
+            );
+            assert_eq!(output.exit, 1, "{expected}: {output:?}");
+            assert!(output.stderr.contains(expected), "{expected}: {output:?}");
+            served?;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fs::read(pid_file)?, before, "the daemon was stopped");
+            assert!(
+                !home.join("session_summaries").exists(),
+                "archive was applied"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_daemon_returns_after_a_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let home = root.path().join("home");
+        let bin = root.path().join("bin");
+        fs::create_dir(&home)?;
+        fs::create_dir(&bin)?;
+        let trace = bin.join("trace");
+        let gdaemon = bin.join("gdaemon");
+        fs::write(
+            &gdaemon,
+            r#"#!/bin/sh
+case " $* " in
+    *' --dry-run '*) exit 0 ;;
+esac
+[ "$1" = unpack ] || exit 98
+printf 'unpack began\n' >> "${0%/*}/trace"
+printf 'fixture unpack failure\n' >&2
+printf 'unpack ended\n' >> "${0%/*}/trace"
+exit 1
+"#,
+        )?;
+        fs::set_permissions(&gdaemon, fs::Permissions::from_mode(0o755))?;
+        let context = OperatorContext {
+            cwd: root.path().to_path_buf(),
+            gobby_home: home,
+            bin_dir: bin,
+            search_path: Some(root.path().join("empty-path").into_os_string()),
+            session: None,
+            daemon_url: Some("http://127.0.0.1:0".into()),
+            cargo_target_dir: None,
+        };
+        let arguments = [archive(root.path())?, "--no-postgres".to_owned()];
+        let output = unpack_with_lifecycle(
+            &arguments,
+            &context,
+            async || {
+                fs::write(&trace, "daemon stopped\n").expect("record fixture stop");
+                OperatorOutput::default()
+            },
+            async || {
+                let before_start = fs::read_to_string(&trace).expect("recorded unpack");
+                assert_eq!(before_start, "daemon stopped\nunpack began\nunpack ended\n");
+                fs::write(&trace, format!("{before_start}daemon started\n"))
+                    .expect("record restart");
+                OperatorOutput::default()
+            },
+        )
+        .await;
+        assert_eq!(output.exit, 1);
+        assert!(
+            output.stderr.contains("fixture unpack failure"),
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(trace)?,
+            "daemon stopped\nunpack began\nunpack ended\ndaemon started\n"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dry_runs_forward_arguments_and_child_output() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let input = archive(root.path())?;
+        let output = root.path().join("destination.tar.gz").display().to_string();
+        let bin = root.path().join("bin");
+        fs::create_dir(&bin)?;
+        let gdaemon = bin.join("gdaemon");
+        let calls = bin.join("calls");
+        fs::write(
+            &gdaemon,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"${0%/*}/calls\"\nprintf 'fixture stdout\\n'\nprintf 'fixture stderr\\n' >&2\nexit 17\n",
+        )?;
+        fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o755))?;
+        let context = OperatorContext {
+            cwd: root.path().to_path_buf(),
+            gobby_home: root.path().join("home"),
+            bin_dir: bin,
+            search_path: Some(root.path().join("empty-path").into_os_string()),
+            session: None,
+            daemon_url: Some("http://127.0.0.1:0".into()),
+            cargo_target_dir: None,
+        };
+        let pack = [output, "--no-docker".to_owned(), "--dry-run".to_owned()];
+        let unpack = [input, "--no-postgres".to_owned(), "--dry-run".to_owned()];
+        let result = pack_with_admission(&pack, &context, || None).await;
+        let expected = OperatorOutput {
+            exit: 17,
+            stdout: "fixture stdout\n".to_owned(),
+            stderr: "fixture stderr\n".to_owned(),
+        };
+        assert_eq!(result, expected);
+        assert_eq!(
+            fs::read_to_string(&calls)?,
+            format!("pack\n{}\n", pack.join("\n"))
+        );
+        let result = unpack_with_admission(&unpack, &context, || None).await;
+        assert_eq!(result, expected);
+        assert_eq!(
+            fs::read_to_string(calls)?,
+            format!("unpack\n{}\n", unpack.join("\n"))
+        );
+        Ok(())
+    }
+}

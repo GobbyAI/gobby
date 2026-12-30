@@ -1,1 +1,270 @@
 //! `gdaemon pack` and `gdaemon unpack`.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use assert_cmd::Command;
+use clap::Parser as _;
+use gobby_core::activation;
+use gobby_daemon::oneshot::pack::{ArchiveCommand, run_admitted};
+use serde_json::json;
+
+use crate::http_replay::text_alias::{alias_response, run_text, with_run_database};
+
+#[path = "../../gclient/tests/support/cli_golden.rs"]
+mod cli_golden;
+#[path = "../../gclient/tests/support/pack_goldens.rs"]
+mod pack_goldens;
+
+const AGENT_MARKERS: [&str; 4] = [
+    "GOBBY_AGENT_RUN_ID",
+    "GOBBY_MANAGED_EXECUTION_ID",
+    "GOBBY_MANAGED_EXECUTION_BOOTSTRAP",
+    "GOBBY_AGENT_API_TOKEN",
+];
+const ACCOUNT_FIXTURE: &str = "GOBBY_TEST_PACK_ACCOUNT_FIXTURE";
+const ARGV_FIXTURE: &str = "GOBBY_TEST_PACK_ARGV_FIXTURE";
+const FIXTURE_DATABASE: &str =
+    "postgresql://archive_fixture_user@127.0.0.1:60892/archive_fixture_database";
+
+#[derive(clap::Parser)]
+struct FixtureCommand {
+    #[command(subcommand)]
+    action: ArchiveCommand,
+}
+
+#[test]
+fn one_shot_fixture() -> anyhow::Result<()> {
+    let Some(account) = std::env::var_os(ACCOUNT_FIXTURE) else {
+        return Ok(());
+    };
+    let arguments: Vec<String> = serde_json::from_str(&std::env::var(ARGV_FIXTURE)?)?;
+    let fixture =
+        FixtureCommand::try_parse_from(std::iter::once("gdaemon".to_owned()).chain(arguments))?;
+    std::process::exit(run_admitted(fixture.action, |operation| {
+        activation::refusal_for_test(operation, Path::new(&account))
+    }));
+}
+
+fn fixture_process(
+    account: &Path,
+    home: &Path,
+    cwd: &Path,
+    arguments: &[String],
+) -> anyhow::Result<Command> {
+    let (_, module) = module_path!().split_once("::").expect("suite test module");
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", "--nocapture", "--quiet"])
+        .arg(format!("{module}::one_shot_fixture"))
+        .env_clear()
+        .env(ACCOUNT_FIXTURE, account)
+        .env(ARGV_FIXTURE, serde_json::to_string(arguments)?)
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("PATH", cwd.join("empty-path"))
+        .current_dir(cwd)
+        .timeout(Duration::from_secs(30));
+    Ok(command)
+}
+
+#[test]
+fn callers_are_admitted_first() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    fs::create_dir(&home)?;
+    let account = root.path().join("account-without-credential");
+    fs::create_dir(&account)?;
+
+    for verb in ["pack", "unpack"] {
+        let mut arguments = vec![verb.to_owned()];
+        if verb == "unpack" {
+            arguments.push("fixture-missing.tar.gz".to_owned());
+        }
+        for marker in AGENT_MARKERS {
+            let result = Command::cargo_bin("gdaemon")?
+                .args(&arguments)
+                .env_clear()
+                .env("GOBBY_HOME", &home)
+                .env("GOBBY_TEST_PROTECT", "1")
+                .env(marker, "fixture-marker")
+                .current_dir(root.path())
+                .timeout(Duration::from_secs(30))
+                .output()?;
+            let stderr = String::from_utf8(result.stderr)?;
+            assert_eq!(result.status.code(), Some(1), "{verb} {marker}: {stderr}");
+            assert!(
+                stderr.contains("spawned_agent_refused: spawned agents may not stop or start"),
+                "{verb} {marker}: {stderr}"
+            );
+            assert!(result.stdout.is_empty(), "{verb} {marker}");
+            assert_eq!(fs::read_dir(&home)?.count(), 0, "{verb} touched Gobby home");
+        }
+        let result = fixture_process(&account, &home, root.path(), &arguments)?.output()?;
+        let stderr = String::from_utf8(result.stderr)?;
+        assert_eq!(result.status.code(), Some(1), "{verb}: {stderr}");
+        assert!(
+            stderr.contains("no spawn marker and no readable operator credential"),
+            "{verb}: {stderr}"
+        );
+        assert_eq!(fs::read_dir(&home)?.count(), 0, "{verb} touched Gobby home");
+    }
+    Ok(())
+}
+
+fn corpus_archive(directory: &Path, variant: &str) -> anyhow::Result<()> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let code = "import sys\nfrom pathlib import Path\nfrom tests.contracts.recorder_v3_cli_fixtures import build_archive_fixture\nbuild_archive_fixture(Path(sys.argv[1]), sys.argv[2])";
+    let fixture = std::process::Command::new("uv")
+        .args(["run", "--no-sync", "--offline", "python", "-B", "-c", code])
+        .arg(directory)
+        .arg(variant)
+        .current_dir(repo)
+        .env_remove("DATABASE_URL")
+        .env_remove("GOBBY_SCHEMA_TEST_DATABASE_URL")
+        .env_remove("VIRTUAL_ENV")
+        .env("GOBBY_TEST_PROTECT", "1")
+        .output()?;
+    anyhow::ensure!(
+        fixture.status.success(),
+        "corpus archive fixture: {}",
+        String::from_utf8_lossy(&fixture.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn archive_goldens_replay() -> anyhow::Result<()> {
+    pack_goldens::assert_all_cases_assigned(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    for name in pack_goldens::ONE_SHOT_CASES {
+        let golden = cli_golden::CliGolden::load(name)?;
+        assert!(
+            golden.invocation.stdin.is_none(),
+            "{name} requires a stdin fixture"
+        );
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        let account = root.join("operator");
+        fs::create_dir(&cwd)?;
+        fs::create_dir(&home)?;
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(account.join(".gobby"))?;
+        fs::write(account.join(".gobby/bootstrap.yaml"), b"{}\n")?;
+
+        let archive = cwd.join("gobby-pack-fixture.tar.gz");
+        if golden.invocation.cwd.as_deref() == Some("archive") {
+            let variant = if name == "cli_v1a_unpack_without_manifest" {
+                "without_manifest"
+            } else {
+                "with_manifest"
+            };
+            corpus_archive(&cwd, variant)?;
+        } else {
+            let bootstrap = home.join("bootstrap.yaml");
+            fs::write(&bootstrap, format!("database_url: {FIXTURE_DATABASE}\n"))?;
+            fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o600))?;
+            fs::write(
+                home.join("machine_id"),
+                b"00000000-0000-4000-8000-000000000001",
+            )?;
+            fs::write(
+                home.join(".secret_kek"),
+                b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            )?;
+            fs::create_dir(home.join("files"))?;
+        }
+        let arguments = golden
+            .invocation
+            .argv
+            .iter()
+            .map(|argument| argument.replace("@root:cwd@", &cwd.to_string_lossy()))
+            .collect::<Vec<_>>();
+        let child = fixture_process(&account, &home, &cwd, &arguments)?.output()?;
+        let stdout = String::from_utf8(child.stdout)?;
+        // The child exits inside the test function, so the only harness text is its opening line.
+        let stdout = stdout
+            .strip_prefix("\nrunning 1 test\n")
+            .context("one-shot fixture did not enter its test function")?;
+        let stderr = String::from_utf8(child.stderr)?;
+        let mut roots = json!({"home": home, "cwd": cwd});
+        if golden.response.stdout.contains("@root:archive@") {
+            roots["archive"] = json!(archive);
+        }
+        let aliases = with_run_database(run_text(&roots, &json!({}))?, FIXTURE_DATABASE)?;
+        let actual = alias_response(
+            &json!({"exit": child.status.code(), "stdout": stdout, "stderr": stderr}),
+            &aliases,
+        );
+        assert_eq!(actual["exit"], golden.response.exit, "{name} exit");
+        assert_eq!(actual["stdout"], golden.response.stdout, "{name} stdout");
+        assert_eq!(actual["stderr"], golden.response.stderr, "{name} stderr");
+        if name == "cli_v1a_unpack_no_postgres" {
+            assert_eq!(
+                fs::read(home.join("session_summaries/cli-fixture.md"))?,
+                b"# CLI fixture summary\n"
+            );
+        } else {
+            assert!(
+                !home.join("session_summaries").exists(),
+                "{name} wrote archive contents"
+            );
+        }
+        assert!(
+            !cwd.join("cli-v1a-pack.tar.gz").exists(),
+            "{name} published an archive"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unpack_disposes_of_docker_volume_members_explicitly() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let account = root.path().join("operator");
+    fs::create_dir(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(account.join(".gobby"))?;
+    fs::write(account.join(".gobby/bootstrap.yaml"), b"{}\n")?;
+
+    let fixture = root.path().join("fixture");
+    let member = "gobby/docker-volumes/fixture-volume.tar.gz";
+    fs::create_dir_all(fixture.join("gobby/docker-volumes"))?;
+    fs::write(fixture.join(member), b"isolated volume fixture\n")?;
+    let archive = root.path().join("with-volume.tar.gz");
+    let tar = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&fixture)
+        .arg(member)
+        .output()?;
+    anyhow::ensure!(tar.status.success(), "volume archive fixture failed");
+    let arguments = [
+        "unpack".to_owned(),
+        archive.display().to_string(),
+        "--no-postgres".to_owned(),
+    ];
+    let child = fixture_process(&account, &home, root.path(), &arguments)?.output()?;
+    if child.status.success() {
+        let stdout = String::from_utf8(child.stdout)?;
+        assert!(
+            stdout.contains("fixture-volume") && stdout.to_ascii_lowercase().contains("skip"),
+            "unreported skipped volume: {stdout}"
+        );
+    } else {
+        let stderr = String::from_utf8(child.stderr)?;
+        assert!(
+            stderr.to_ascii_lowercase().contains("docker volume"),
+            "volume refusal did not explain the unsupported operation: {stderr}"
+        );
+    }
+    assert!(!home.join("docker-volumes").exists());
+    Ok(())
+}

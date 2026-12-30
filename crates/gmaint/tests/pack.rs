@@ -950,3 +950,81 @@ fn archives_are_created_private() -> TestResult {
     assert_ne!(fs::read(&output)?, b"old output");
     Ok(())
 }
+
+#[tokio::test]
+async fn archived_key_waits_for_ordinary_restore_and_matching_machine_id() -> TestResult {
+    for (apply_ordinary_files, machine_id) in [
+        (false, Some(ARCHIVED_MACHINE_ID)),
+        (
+            true,
+            Some(b"00000000-0000-4000-8000-000000000002\n".as_slice()),
+        ),
+        (true, None),
+        (true, Some(ARCHIVED_MACHINE_ID)),
+    ] {
+        let target = Installation::new()?;
+        let output = target.output();
+        let bootstrap = target.home.join("bootstrap.yaml");
+        let identity = target.home.join("machine_id");
+        let ordinary = target.home.join("session_summaries/fixture.md");
+        fs::write(&bootstrap, DESTINATION_BOOTSTRAP)?;
+        fs::write(&identity, ARCHIVED_MACHINE_ID)?;
+        archive(
+            &output,
+            &[
+                (
+                    EntryType::Regular,
+                    "gobby/bootstrap.yaml",
+                    0o600,
+                    ARCHIVED_BOOTSTRAP,
+                ),
+                (
+                    EntryType::Regular,
+                    "gobby/machine_id",
+                    0o600,
+                    ARCHIVED_MACHINE_ID,
+                ),
+                (
+                    EntryType::Regular,
+                    "gobby/session_summaries/fixture.md",
+                    0o600,
+                    b"ordinary fixture\n",
+                ),
+            ],
+        )?;
+        let plan = UnpackPlan::prepare(&target.locations(), &output, true)?;
+        let claim = maintenance_claim(&target.home)?;
+        if apply_ordinary_files {
+            plan.apply(&claim)?;
+            assert_eq!(fs::read(&ordinary)?, b"ordinary fixture\n");
+        } else {
+            fs::create_dir_all(&ordinary)?;
+            assert!(
+                plan.apply(&claim).is_err(),
+                "fixture ordinary restore must fail"
+            );
+        }
+        if let Some(machine_id) = machine_id {
+            fs::write(&identity, machine_id)?;
+        } else {
+            fs::remove_file(&identity)?;
+        }
+
+        let result = plan
+            .restore_bootstrap(&claim, Duration::from_secs(1), &CancelSignal::new())
+            .await;
+
+        if apply_ordinary_files && machine_id == Some(ARCHIVED_MACHINE_ID) {
+            result?;
+            let published: serde_yaml::Value = serde_yaml::from_slice(&fs::read(&bootstrap)?)?;
+            assert!(published["api_key"].as_str() == Some("archive-fixture-key"));
+        } else {
+            assert!(result.is_err(), "archived key was eligible for publication");
+            assert!(
+                fs::read(&bootstrap)? == DESTINATION_BOOTSTRAP,
+                "bootstrap changed on refusal"
+            );
+        }
+    }
+    Ok(())
+}
