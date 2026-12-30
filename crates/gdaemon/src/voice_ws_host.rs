@@ -4,6 +4,7 @@ use std::time::Duration;
 use gobby_chat::voice_admission::VoiceChatAdmission;
 use gobby_chat::ws_heartbeat::{ChatRuntime, caller_permits};
 use gobby_chat::ws_observe::{ObserveHost, ObservedSessionType};
+use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::family::websocket::{WsClaimPort, WsConnection, WsConversationIds, WsHandlerError};
 use gobby_core::route_family::BoxFut;
@@ -101,7 +102,11 @@ impl VoiceWsHost for NativeVoiceWsHost {
             if conversation_id.is_none() {
                 return self.resolve_attached(connection, None).await;
             }
-            None
+            let requested = conversation_id.filter(|conversation| !conversation.is_empty())?;
+            self.chat
+                .bind_voice_chat(connection, requested)
+                .await
+                .map(chat_voice_target)
         })
     }
 
@@ -118,12 +123,7 @@ impl VoiceWsHost for NativeVoiceWsHost {
             let admission = self
                 .chat
                 .capture_voice_admission(connection, Some(&target.conversation_id))?;
-            let bound = admission.target();
-            let target = VoiceTarget {
-                conversation_id: bound.conversation_id.clone(),
-                session_id: bound.session_id.clone(),
-                attached_session_id: None,
-            };
+            let target = chat_voice_target(admission.target().clone());
             Some(VoiceAudioTarget::with_owner(target, admission))
         })
     }
@@ -244,12 +244,16 @@ fn resolve_chat_target(
     connection: &WsConnection,
     requested: Option<&str>,
 ) -> Option<VoiceTarget> {
-    let conversation = chat.voice_chat_target(connection, requested)?;
-    Some(VoiceTarget {
+    chat.voice_chat_target(connection, requested)
+        .map(chat_voice_target)
+}
+
+fn chat_voice_target(conversation: TurnIdentity) -> VoiceTarget {
+    VoiceTarget {
         conversation_id: conversation.conversation_id,
         session_id: conversation.session_id,
         attached_session_id: None,
-    })
+    }
 }
 
 async fn forward_transcript(

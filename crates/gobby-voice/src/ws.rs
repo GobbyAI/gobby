@@ -1,7 +1,8 @@
 //! The dormant Voice WebSocket port.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -9,8 +10,8 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use gobby_core::admission::Caller;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::family::websocket::{
-    WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFamilyPorts, WsFrame, WsHandlerError,
-    WsLifecyclePort, WsSchedule,
+    WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsDisconnectReason, WsFamilyPorts, WsFrame,
+    WsHandlerError, WsLifecyclePort, WsSchedule,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -193,6 +194,8 @@ pub struct VoiceWs {
     attached: Arc<AttachedSpeech>,
     service: Option<VoiceService>,
     config: Option<watch::Receiver<ConfigEpoch>>,
+    /// An authenticated client can opt into speech before its first chat exists.
+    pending_speech: Mutex<HashSet<WsConnectionId>>,
 }
 
 impl VoiceWs {
@@ -216,6 +219,7 @@ impl VoiceWs {
             attached,
             service,
             config: None,
+            pending_speech: Mutex::new(HashSet::new()),
         }
     }
 
@@ -233,8 +237,15 @@ impl VoiceWs {
 
     /// Release all reply scopes during family deactivation.
     pub fn drain(&self) {
+        self.pending_speech().clear();
         self.attached.drain();
         self.host.unload_if_idle();
+    }
+
+    fn pending_speech(&self) -> MutexGuard<'_, HashSet<WsConnectionId>> {
+        self.pending_speech
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Tell the whole conversation that speech stopped, after cancelling it.
@@ -262,9 +273,24 @@ impl VoiceWs {
                 .resolve_audio(connection, requested)
                 .await
                 .ok_or(WsHandlerError)?;
+            let enable = self.pending_speech().remove(&connection.id);
+            if enable {
+                self.attached
+                    .set_speech(connection.id, &admission.target().session_id, true)
+                    .await;
+            }
             return self.audio(connection, &admission, frame).await;
         }
-        let target = self.host.resolve(connection, requested).await;
+        let resolve_target = match message_type {
+            "voice_status_request" => false,
+            "voice_prepare" => frame.get("tts_enabled").and_then(Value::as_bool) == Some(true),
+            _ => true,
+        };
+        let target = if resolve_target {
+            self.host.resolve(connection, requested).await
+        } else {
+            None
+        };
         let (status, want_stt, want_tts) = match message_type {
             "tts_stop" => {
                 let target = target.as_ref().ok_or(WsHandlerError)?;
@@ -282,12 +308,15 @@ impl VoiceWs {
                 let want_tts = frame.get("tts_enabled").and_then(Value::as_bool);
                 // Model preparation is daemon-wide. Only an admitted target
                 // can subscribe this connection to that session's speech.
-                if want_tts == Some(true)
-                    && let Some(target) = &target
-                {
-                    self.attached
-                        .set_speech(connection.id, &target.session_id, true)
-                        .await;
+                if want_tts == Some(true) {
+                    if let Some(target) = &target {
+                        self.pending_speech().remove(&connection.id);
+                        self.attached
+                            .set_speech(connection.id, &target.session_id, true)
+                            .await;
+                    } else {
+                        self.pending_speech().insert(connection.id);
+                    }
                 }
                 self.host.prepare(want_stt, want_tts);
                 ("preparing", want_stt, want_tts)
@@ -302,14 +331,23 @@ impl VoiceWs {
                 return Ok(());
             }
             "voice_mode_toggle" => {
-                let target = target.as_ref().ok_or(WsHandlerError)?;
+                if target.is_none() && requested.is_some_and(|id| !id.is_empty()) {
+                    return Err(WsHandlerError);
+                }
                 let enabled = frame
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.attached
-                    .set_speech(connection.id, &target.session_id, enabled)
-                    .await;
+                self.pending_speech().remove(&connection.id);
+                if let Some(target) = &target {
+                    self.attached
+                        .set_speech(connection.id, &target.session_id, enabled)
+                        .await;
+                } else if enabled {
+                    self.pending_speech().insert(connection.id);
+                } else {
+                    self.attached.disconnect(connection.id).await;
+                }
                 if enabled {
                     self.host.prepare(Some(false), Some(true));
                 } else {
@@ -317,7 +355,7 @@ impl VoiceWs {
                     // listening, so only it hears idle (named difference).
                     let idle = json!({
                         "type": "tts_status",
-                        "conversation_id": target.conversation_id,
+                        "conversation_id": target.as_ref().map(|target| target.conversation_id.as_str()).or(requested).unwrap_or_default(),
                         "status": "idle",
                     });
                     send(connection, idle).await?;
@@ -333,11 +371,14 @@ impl VoiceWs {
         };
         let mut response = self.host.status(want_stt, want_tts);
         response.insert("type".into(), json!("voice_status"));
-        let conversation = target
-            .as_ref()
-            .map(|target| target.conversation_id.as_str())
-            .or(requested)
-            .unwrap_or_default();
+        let conversation = match message_type {
+            "voice_status_request" | "voice_prepare" => requested.unwrap_or_default(),
+            _ => target
+                .as_ref()
+                .map(|target| target.conversation_id.as_str())
+                .or(requested)
+                .unwrap_or_default(),
+        };
         response.insert("conversation_id".into(), json!(conversation));
         response.insert("status".into(), json!(status));
         if message_type == "voice_status_request" {
@@ -562,6 +603,7 @@ impl WsLifecyclePort for VoiceWs {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
+            self.pending_speech().remove(&connection.id);
             // Only this connection's listener leaves; a session that lost its last
             // listener has its speech retired first.
             if !matches!(connection.caller, Caller::BrowserConfined(_))

@@ -252,7 +252,6 @@ async fn six_voice_claims_replay_python() {
     assert_eq!(
         *host.events.lock().unwrap(),
         [
-            "resolve",
             "status",
             "resolve",
             "prepare",

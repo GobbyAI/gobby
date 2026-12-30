@@ -5,7 +5,8 @@ use std::sync::{Arc, Weak};
 use gobby_core::family::websocket::{WsConnection, WsConnectionId, WsHandlerError};
 use serde_json::{Value, json};
 
-use crate::ws_heartbeat::{ChatRuntime, ChatState, caller_permits};
+use crate::ws_config::ConfigTarget;
+use crate::ws_heartbeat::{ChatBinding, ChatRuntime, ChatState, caller_permits};
 use crate::ws_turn::TurnIdentity;
 
 /// The verified chat binding that a voice recording began against.
@@ -27,7 +28,60 @@ impl ChatRuntime {
         connection: &WsConnection,
         conversation: &str,
     ) -> Option<TurnIdentity> {
-        self.voice_chat_target(connection, Some(conversation))
+        if !self.state().voice_connection_is_open(connection) {
+            return None;
+        }
+        let _guard = self
+            .configuration_lock(&ConfigTarget::Conversation(conversation.to_owned()))
+            .lock_owned()
+            .await;
+        if let Some(target) = self.voice_chat_target(connection, Some(conversation)) {
+            return Some(target);
+        }
+        let target = self
+            .turn_host
+            .as_ref()?
+            .resolve(conversation, None)
+            .await
+            .ok()??;
+        if target.conversation_id != conversation
+            || !caller_permits(
+                &connection.caller,
+                Some(&target.project_id),
+                Some(&target.session_id),
+            )
+            || !self.active_target_matches(&target)
+            || !self.pending_target_matches(conversation, Some(&target))
+        {
+            return None;
+        }
+
+        let mut state = self.state();
+        if !state.voice_connection_is_open(connection) || *state.intake_closed.borrow() {
+            return None;
+        }
+        let live = state.conversations.get(conversation).map(|(live, _)| live);
+        if live.is_some_and(|live| {
+            live.project_id != target.project_id || live.session_id != target.session_id
+        }) || (live.is_some()
+            && state
+                .connections
+                .get(&connection.id)
+                .is_some_and(|binding| binding.conversation_id != conversation))
+        {
+            return None;
+        }
+        let mut binding = ChatBinding::for_connection(
+            target.conversation_id.clone(),
+            Some(target.project_id.clone()),
+            Some(target.session_id.clone()),
+            &connection.caller,
+            &connection.sender,
+        );
+        binding.voice_prefill = live.is_none();
+        state.forget_voice_admission(connection.id);
+        state.connections.insert(connection.id, binding);
+        Some(target)
     }
 
     /// Read the socket's current live chat without replacing an audio admission.
@@ -85,23 +139,23 @@ impl ChatState {
         if conversation.is_some_and(|conversation| conversation != id.as_str()) {
             return None;
         }
-        let (live, _) = self.conversations.get(id)?;
         let delivery = binding.delivery.as_ref()?;
-        if binding.project_id.as_deref() != Some(live.project_id.as_str())
-            || delivery.session_id != live.session_id
+        let project = binding.project_id.as_deref()?;
+        let session = delivery.session_id.as_str();
+        let verified = match self.conversations.get(id) {
+            Some((live, _)) => live.project_id == project && live.session_id == session,
+            None => binding.voice_prefill && self.voice_connection_is_open(connection),
+        };
+        if !verified
             || !Arc::ptr_eq(&delivery.sender, &connection.sender)
-            || !caller_permits(
-                &connection.caller,
-                Some(&live.project_id),
-                Some(&live.session_id),
-            )
+            || !caller_permits(&connection.caller, Some(project), Some(session))
         {
             return None;
         }
         Some(TurnIdentity {
             conversation_id: id.clone(),
-            project_id: live.project_id.clone(),
-            session_id: live.session_id.clone(),
+            project_id: project.to_owned(),
+            session_id: session.to_owned(),
         })
     }
 

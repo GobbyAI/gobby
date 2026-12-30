@@ -74,6 +74,10 @@ pub(crate) struct ChatState {
 }
 
 impl ChatState {
+    pub(crate) fn voice_connection_is_open(&self, connection: &WsConnection) -> bool {
+        self.callers.get(&connection.id) == Some(&connection.caller)
+    }
+
     pub(crate) fn revoke_turn_delivery(&mut self, conversation_id: &str) {
         self.forget_voice_admissions_for(conversation_id);
         for binding in self.connections.values_mut() {
@@ -97,6 +101,7 @@ pub(crate) struct ChatBinding {
     pub(crate) conversation_id: String,
     pub(crate) project_id: Option<String>,
     pub(crate) delivery: Option<ChatDelivery>,
+    pub(crate) voice_prefill: bool,
 }
 
 pub(crate) struct ChatDelivery {
@@ -121,6 +126,7 @@ impl ChatBinding {
                 caller: caller.clone(),
                 sender: sender.clone(),
             }),
+            voice_prefill: false,
         }
     }
 }

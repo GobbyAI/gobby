@@ -74,6 +74,17 @@ impl ChatRuntime {
             {
                 return error(sender, request_id, "Chat target is unavailable").await;
             }
+            if self.live_target(&id).is_none()
+                && host
+                    .resolve(&id, Some(&admission.target().session_id))
+                    .await
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    != Some(admission.target())
+            {
+                return error(sender, request_id, "Chat target is unavailable").await;
+            }
             Some(admission.target().clone())
         } else {
             match self.live_target(&id) {
