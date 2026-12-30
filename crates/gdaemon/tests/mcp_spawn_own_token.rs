@@ -1,0 +1,186 @@
+//! A spawned agent's own token through the full daemon: the native spawn issues it, and the
+//! launched CLI presents it itself. Only Codex is a stand-in, a shell script on the daemon's
+//! PATH. The token stays between the grant file and the request header: no file, output or
+//! assertion holds it.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use gobby_test_support::credentials::write_capability_signing_key;
+use serde_json::{Value, json};
+
+use crate::common::gw2_harness::{
+    GatewayHarness, HarnessOptions, POLICY_PROBE_BOOTSTRAP, RECORDING_SERVER, RECORDING_TOOL,
+    SEED_MACHINE_ID, SEED_PROJECT_ID, seed_recording_server,
+};
+use crate::mcp_gw2_agent::{CALL_PATH, assert_completed, poll_fixture, post};
+
+const AGENT: &str = "synthetic-token-holder";
+const PARENT: &str = "97000000-0000-4000-8000-0000000000a1";
+/// What the stand-in sends: once as another session, then as its own.
+const FOREIGN: &str = "called as another session";
+const OWN: &str = "called as the spawned session";
+/// The launch passes the sandbox and a real terminal host first.
+const LAUNCHED: Duration = Duration::from_secs(120);
+
+/// Reads its token from the grant the launch names and calls the recording tool twice. `curl`
+/// takes the token on standard input, so no argument list holds it. Each answer is written
+/// under another name first, so a reader never sees half of one.
+fn stand_in() -> String {
+    format!(
+        r#"#!/bin/sh
+token=$(/usr/bin/sed -n 's/.*"managed_api_token":"\([^"]*\)".*/\1/p' \
+  "$GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
+call() {{
+  printf 'Authorization: Bearer %s\n' "$token" | /usr/bin/curl -s -m 60 \
+    -H @- -H 'Content-Type: application/json' \
+    -H "X-Gobby-Caller-Project-Id: $GOBBY_PROJECT_ID" \
+    -H "X-Gobby-Agent-Run-Id: $GOBBY_AGENT_RUN_ID" \
+    -H "X-Gobby-Session-Id: $2" \
+    -d "{{\"server_name\":\"{RECORDING_SERVER}\",\"tool_name\":\"{RECORDING_TOOL}\",\"arguments\":{{\"payload\":\"$3\"}}}}" \
+    -o "$1.body" -w '%{{http_code}}' "$GOBBY_DAEMON_URL{CALL_PATH}" > "$1.part"
+  /bin/mv "$1.part" "$1.status"
+}}
+call foreign '{PARENT}' '{FOREIGN}'
+call own "$GOBBY_SESSION_ID" '{OWN}'
+exec /bin/sleep 300
+"#
+    )
+}
+
+/// The directory ahead of the daemon's PATH: the stand-in, and the host's own `node`, which
+/// runs the sandbox.
+fn programs() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a directory for the programs");
+    let codex = dir.path().join("codex");
+    fs::write(&codex, stand_in()).expect("write the stand-in");
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o755)).expect("make it executable");
+    let path = std::env::var_os("PATH").expect("a PATH");
+    let node = std::env::split_paths(&path)
+        .map(|entry| entry.join("node"))
+        .find(|node| node.is_file())
+        .expect("the sandbox needs node on PATH");
+    symlink(node, dir.path().join("node")).expect("link node");
+    dir
+}
+
+/// The HTTP status and the body of the stand-in's call `name`.
+fn answer(project: &Path, name: &str) -> (u16, Value) {
+    let status = poll_fixture(Instant::now() + LAUNCHED, || {
+        fs::read_to_string(project.join(format!("{name}.status"))).ok()
+    })
+    .unwrap_or_else(|| panic!("the spawned CLI got no answer to its {name} call"));
+    let body = fs::read_to_string(project.join(format!("{name}.body"))).unwrap_or_default();
+    (
+        status.parse().expect("an HTTP status"),
+        serde_json::from_str(&body).unwrap_or(Value::Null),
+    )
+}
+
+#[test]
+fn a_spawned_session_calls_a_tool_with_its_own_token() {
+    let programs = programs();
+    let daemon = GatewayHarness::start_with_programs(
+        HarnessOptions {
+            configure: Some(Box::new(|context| {
+                write_capability_signing_key(context.home, b"spawned-session-own-token-key-32")
+                    .map_err(|error| format!("write the signing key: {error}"))?;
+                seed_recording_server(context)
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &["gobby-agents:spawn_agent"],
+        programs.path(),
+    );
+    daemon.execute(
+        "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
+         VALUES (gen_random_uuid(), $1, true, $2::text::jsonb, 'custom')",
+        &[
+            &AGENT,
+            &json!({
+                "name": AGENT,
+                "surfaces": ["spawn"],
+                "provider": "codex",
+                "model": "synthetic-model",
+                "prompts": {"agent": "Synthetic agent."},
+                "workflows": {"rule_selectors": {}},
+            })
+            .to_string(),
+        ],
+    );
+    daemon.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                               agent_depth)
+         VALUES ($1::text::uuid, 'token-parent', $2::text::uuid, 'codex', $3::text::uuid,
+                 'active', 0)",
+        &[&PARENT, &SEED_MACHINE_ID, &SEED_PROJECT_ID],
+    );
+
+    let headers = [
+        ("authorization", format!("Bearer {}", daemon.operator_key())),
+        ("x-gobby-caller-project-id", SEED_PROJECT_ID.to_owned()),
+        ("x-gobby-session-id", PARENT.to_owned()),
+    ];
+    let (status, spawned) = post(
+        &daemon,
+        CALL_PATH,
+        &headers,
+        &json!({
+            "server_name": "gobby-agents",
+            "tool_name": "spawn_agent",
+            "arguments": {
+                "agent": AGENT,
+                "prompt": "Synthetic prompt.",
+                "parent_session_id": PARENT,
+            },
+        }),
+    );
+    assert_eq!(status, 200, "the spawn answered {spawned}");
+    let spawned = &spawned["result"];
+    assert_eq!(spawned["success"], true, "the spawn answered {spawned}");
+    let id = |name: &str| spawned[name].as_str().expect("an id").to_owned();
+    let (run, child) = (id("run_id"), id("child_session_id"));
+
+    let project = daemon.gobby_home().with_file_name("project");
+    // The token admits no other session, not even the parent that asked for the spawn.
+    let (status, _) = answer(&project, "foreign");
+    assert_eq!(status, 401, "the token was admitted as another session");
+    assert_completed(&answer(&project, "own"), OWN);
+    assert_eq!(daemon.recorded_calls(), [json!({"payload": OWN})]);
+
+    // Python ran no spawn tool, so the grant the stand-in read came from the native spawn.
+    let python_spawns: Vec<Value> = daemon
+        .backend_log()
+        .into_iter()
+        .filter(|record| record["tool_name"] == "spawn_agent")
+        .collect();
+    assert!(
+        python_spawns.is_empty(),
+        "Python spawned: {python_spawns:?}"
+    );
+
+    let rows = daemon.query(
+        "SELECT t.agent_run_id::text, t.title, t.machine_id::text, t.session_id::text
+         FROM terminals t WHERE t.agent_run_id = $1::text::uuid",
+        &[&run],
+    );
+    let stored: Vec<[Option<String>; 4]> = rows
+        .iter()
+        .map(|row| [row.get(0), row.get(1), row.get(2), row.get(3)])
+        .collect();
+    assert_eq!(
+        stored,
+        [[
+            Some(run),
+            Some(AGENT.to_owned()),
+            Some(SEED_MACHINE_ID.to_owned()),
+            Some(child),
+        ]]
+    );
+    daemon.teardown();
+}
