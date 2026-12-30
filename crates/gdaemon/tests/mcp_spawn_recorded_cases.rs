@@ -327,6 +327,8 @@ fn a_resume_on_a_machine_of_another_owner_is_refused() -> Result<()> {
         let before = launch_rows(pool).await?;
         let answer = call(registry, PARENT, resume_arguments(CALLER)).await?;
         assert_eq!(answer["success"], false);
+        assert_eq!(answer["error_code"], "machine_not_owned");
+        assert_eq!(answer["stage"], "none");
         assert_eq!(launch_rows(pool).await?, before);
         assert_eq!(io.dispatches(), 0);
         Ok(())
@@ -386,18 +388,33 @@ fn a_retype_needs_the_destination_definitions_capability() -> Result<()> {
 /// A resume that names no task keeps the last run's open task and its claim choice.
 #[test]
 fn a_resume_inherits_the_last_runs_open_task_and_claim_choice() -> Result<()> {
-    for (closed, stored_claim) in [(false, true), (false, false), (true, true)] {
+    for (closed, stored_claim, still_held) in [
+        (false, true, false),
+        (false, true, true),
+        (false, false, false),
+        (true, true, false),
+    ] {
         fixture(FakeIo::default(), async |pool, registry, _| {
             end_seat(pool, MACHINE).await?;
             set_task(pool, closed).await?;
-            pool.get()
-                .await?
+            let client = pool.get().await?;
+            if still_held {
+                client
+                    .execute(
+                        "UPDATE tasks SET claimed_by_session_id = $2::text::uuid
+                         WHERE id = $1::text::uuid",
+                        &[&TASK, &CALLER],
+                    )
+                    .await?;
+            }
+            client
                 .execute(
                     "UPDATE agent_runs SET task_id = $2::text::uuid, resume_metadata_json = $3
                      WHERE child_session_id = $1::text::uuid",
                     &[&CALLER, &TASK, &json!({"claim": stored_claim})],
                 )
                 .await?;
+            drop(client);
             let answer = call(registry, PARENT, resume_arguments(CALLER)).await?;
             assert_eq!(answer["success"], true, "{answer}");
             assert_eq!(answer["claim"], stored_claim);
@@ -407,11 +424,14 @@ fn a_resume_inherits_the_last_runs_open_task_and_claim_choice() -> Result<()> {
                 .get()
                 .await?
                 .query_one(
-                    "SELECT r.task_id::text, t.claimed_by_session_id::text FROM agent_runs r
+                    "SELECT r.task_id::text, t.claimed_by_session_id::text,
+                        r.resume_metadata_json -> 'claim' FROM agent_runs r
                      JOIN tasks t ON t.id = $2::text::uuid WHERE r.id = $1",
                     &[&run, &TASK],
                 )
                 .await?;
+            // The next resume reads the choice from this run.
+            assert_eq!(row.get::<_, Option<Value>>(2), Some(json!(stored_claim)));
             let (task, holder): (Option<String>, Option<String>) = (row.get(0), row.get(1));
             assert_eq!(task.as_deref(), (!closed).then_some(TASK));
             assert_eq!(
