@@ -478,6 +478,24 @@ fn git_hooks_skip_an_unchanged_windows_hook_with_an_alternate_stream() {
 }
 
 #[cfg(windows)]
+#[test]
+fn git_hooks_leave_a_windows_hook_with_an_alternate_stream_on_full_removal() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let stream = hook_stream(&hook);
+    let managed = wrap_section("echo managed");
+    fs::write(&hook, &managed).unwrap();
+    fs::write(&stream, "attribute data\n").unwrap();
+
+    let report = uninstall_git_hooks(repo.path());
+    assert!(report.error.unwrap().contains("pre-commit"));
+    assert_eq!(fs::read_to_string(hook).unwrap(), managed);
+    assert_eq!(fs::read_to_string(stream).unwrap(), "attribute data\n");
+}
+
+#[cfg(windows)]
 fn hook_stream(path: &Path) -> PathBuf {
     let mut stream = path.as_os_str().to_os_string();
     stream.push(":gobby-fixture");
