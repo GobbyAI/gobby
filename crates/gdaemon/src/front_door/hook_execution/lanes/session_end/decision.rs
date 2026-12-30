@@ -54,7 +54,6 @@ const FACTS: &str = "SELECT s.summary_markdown, s.last_assistant_content,
     JOIN agent_runs AS r ON r.id = s.agent_run_id AND r.machine_id = s.machine_id
     LEFT JOIN session_variables AS v ON v.session_id = s.id
     LEFT JOIN tasks AS t ON t.id = r.task_id AND t.closed_at IS NOT NULL
-        AND t.project_id = s.project_id
     WHERE s.id = $1 AND s.machine_id = $2 AND s.project_id = $3 AND r.id = $4";
 
 pub(super) async fn decide<S: SpawnOwners>(

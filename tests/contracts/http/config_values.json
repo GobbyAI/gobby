@@ -341,7 +341,8 @@
           "executor_max_workers": "auto",
           "native_pool_share": 2,
           "pool_max_size": "auto",
-          "pool_recycle_timeout_ms": 1000
+          "pool_recycle_timeout_ms": 1000,
+          "serve_pool_acquire_timeout_ms": 5000
         },
         "databases": {
           "published_host": null,
@@ -380,6 +381,8 @@
             "enabled": false,
             "profile": "feature_high",
             "prompt_path": null,
+            "repository_context_file_max_bytes": 16384,
+            "repository_context_total_max_bytes": 65536,
             "system_prompt_path": null,
             "timeout": 300.0
           },
@@ -655,7 +658,7 @@
           "codex_window_failed_proofs": 3,
           "codex_window_panes_at_once": 4,
           "codex_window_screen_lines": 400,
-          "codex_window_search_seconds": 2.0,
+          "codex_window_search_seconds": 8.0,
           "compact_ghost_wait_seconds": 5.0,
           "composer_submit_wait_seconds": 120.0,
           "edit_claim_wait_ms": 250,
@@ -830,6 +833,9 @@
         },
         "metrics": {
           "list_limit": 10000
+        },
+        "node_checkouts": {
+          "marker_max_bytes": 1048576
         },
         "node_reports": {
           "max_pending_bytes_per_machine": 16777216,
@@ -1562,7 +1568,8 @@
           "executor_max_workers": "auto",
           "native_pool_share": 2,
           "pool_max_size": "auto",
-          "pool_recycle_timeout_ms": 1000
+          "pool_recycle_timeout_ms": 1000,
+          "serve_pool_acquire_timeout_ms": 5000
         },
         "databases": {
           "published_host": null,
@@ -1601,6 +1608,8 @@
             "enabled": false,
             "profile": "feature_high",
             "prompt_path": null,
+            "repository_context_file_max_bytes": 16384,
+            "repository_context_total_max_bytes": 65536,
             "system_prompt_path": null,
             "timeout": 300.0
           },
@@ -1876,7 +1885,7 @@
           "codex_window_failed_proofs": 3,
           "codex_window_panes_at_once": 4,
           "codex_window_screen_lines": 400,
-          "codex_window_search_seconds": 2.0,
+          "codex_window_search_seconds": 8.0,
           "compact_ghost_wait_seconds": 5.0,
           "composer_submit_wait_seconds": 120.0,
           "edit_claim_wait_ms": 250,
@@ -2051,6 +2060,9 @@
         },
         "metrics": {
           "list_limit": 10000
+        },
+        "node_checkouts": {
+          "marker_max_bytes": 1048576
         },
         "node_reports": {
           "max_pending_bytes_per_machine": 16777216,

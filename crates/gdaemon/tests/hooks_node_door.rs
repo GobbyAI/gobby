@@ -33,16 +33,19 @@ use serde_json::{Value, json};
 
 use crate::fixture_database::migrated_database;
 use crate::hooks_ingress::{
-    DoorParts, Home, PEER, PROJECT_ID, RemoteKey, SIGNING_KEY, context, door_with, known_key,
-    observe,
+    DoorParts, HUB_MACHINE_ID, Home, PEER, PROJECT_ID, RemoteKey, SIGNING_KEY, composed_door,
+    context, door_with, known_key, observe,
 };
+
+#[path = "hooks_node_door/archived_call.rs"]
+mod archived_call;
 
 const REPLAY: &str = "/api/nodes/hooks/replay";
 const RECEIPTS: &str = "/api/nodes/receipts";
 const HOST: &str = "127.0.0.1:60887";
 const MACHINE_HEADER: &str = "x-gobby-machine-id";
 const OWNER: &str = "00000000-0000-4000-8000-00000000c501";
-const HUB: &str = "00000000-0000-4000-8000-00000000c511";
+const HUB: &str = HUB_MACHINE_ID;
 /// The node whose key the requests present.
 const NODE_A: &str = "00000000-0000-4000-8000-00000000c512";
 /// Another node, whose rows node A must never reach.

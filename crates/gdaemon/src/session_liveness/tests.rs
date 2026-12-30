@@ -22,6 +22,7 @@ use serde_json::json;
 use super::*;
 use crate::lifecycle::ownership::{OWNER_TABLE, OwnerKey};
 use crate::lifecycle::services::LifespanEntry;
+use crate::logging::classify::{Surface, surface_for_target};
 
 const MACHINE: Uuid = Uuid::from_u128(10);
 const OTHER_MACHINE: Uuid = Uuid::from_u128(11);
@@ -757,6 +758,90 @@ async fn liveness_loop_waits_for_startup_and_stops_with_the_lease() {
     task.await.unwrap();
     tokio::time::advance(interval).await;
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+/// One recorded event: its level, its target and its message.
+type LogLine = (tracing::Level, String, String);
+
+/// Records every event of the current thread.
+#[derive(Clone, Default)]
+struct LogLines(Arc<Mutex<Vec<LogLine>>>);
+
+struct Message<'a>(&'a mut String);
+
+impl tracing::field::Visit for Message<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogLines {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let mut message = String::new();
+        event.record(&mut Message(&mut message));
+        let metadata = event.metadata();
+        self.0
+            .lock()
+            .unwrap()
+            .push((*metadata.level(), metadata.target().to_owned(), message));
+    }
+}
+
+/// The contract recorder dates the first poll from this line in `daemon.log`, so it has to be
+/// written before the first wait starts, to a target that the file records at INFO.
+#[tokio::test(start_paused = true)]
+async fn liveness_loop_logs_its_start_once_before_the_first_wait() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let lines = LogLines::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::Registry::default().with(lines.clone()),
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let interval = Duration::from_secs(30);
+    let (stop, stopping) = watch::channel(false);
+    let task = {
+        let calls = calls.clone();
+        tokio::spawn(async move {
+            poll_loop(
+                interval,
+                || true,
+                stopping,
+                || async {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .await;
+        })
+    };
+    tokio::task::yield_now().await;
+    let started = lines.0.lock().unwrap().clone();
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "no poll has run yet");
+    let [(level, target, message)] = started.as_slice() else {
+        panic!("the loop must log exactly one start line before its first wait: {started:?}");
+    };
+    assert_eq!(*level, tracing::Level::INFO);
+    assert_eq!(message, "session liveness monitor started");
+    assert_eq!(
+        surface_for_target(target),
+        Some(Surface::Daemon),
+        "an INFO line reaches daemon.log only through a routed target, not {target}"
+    );
+
+    for polls in 1..=2 {
+        tokio::time::advance(interval).await;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(Ordering::Relaxed), polls);
+    }
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(
+        *lines.0.lock().unwrap(),
+        started,
+        "later polls and the stop must not log another start"
+    );
 }
 
 #[test]
