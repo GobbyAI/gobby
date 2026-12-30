@@ -1,16 +1,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_chat::ws_observe::ObserveHost;
 use gobby_chat::ws_heartbeat::{ChatRuntime, caller_permits};
+use gobby_chat::ws_observe::{ObserveHost, ObservedSessionType};
 use gobby_core::family::ConfigEpoch;
-use gobby_core::family::websocket::{WsClaimPort, WsConnection, WsHandlerError};
+use gobby_core::family::websocket::{WsClaimPort, WsConnection, WsConversationIds, WsHandlerError};
 use gobby_core::route_family::BoxFut;
 use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWsHost};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
-use crate::websocket::broker::BroadcastBroker;
+use crate::websocket::broker::{Batch, BroadcastBroker};
 
 /// Daemon-owned engine controls shared across the voice connections.
 pub trait VoiceModels: Send + Sync {
@@ -47,50 +47,139 @@ impl NativeVoiceWsHost {
             max_message_bytes,
         }
     }
+
+    async fn resolve_attached(
+        &self,
+        connection: &WsConnection,
+        requested: Option<&str>,
+    ) -> Option<VoiceTarget> {
+        let binding = self.chat.observed_session(connection.id)?;
+        if requested.is_some_and(|id| id != binding.session_id) {
+            return None;
+        }
+        let session = self
+            .observe
+            .as_ref()?
+            .session(&connection.caller, &binding.session_id)
+            .await
+            .ok()??;
+        if session.session_type != ObservedSessionType::Terminal
+            || session.project_id != binding.project_id
+            || !caller_permits(
+                &connection.caller,
+                Some(&session.project_id),
+                Some(&binding.session_id),
+            )
+            || self.chat.observed_session(connection.id).as_ref() != Some(&binding)
+        {
+            return None;
+        }
+        Some(VoiceTarget {
+            conversation_id: binding.session_id.clone(),
+            session_id: binding.session_id.clone(),
+            attached_session_id: Some(binding.session_id),
+        })
+    }
 }
 
 impl VoiceWsHost for NativeVoiceWsHost {
     fn resolve<'a>(
         &'a self,
-        _connection: &'a WsConnection,
-        _conversation_id: Option<&'a str>,
+        connection: &'a WsConnection,
+        conversation_id: Option<&'a str>,
     ) -> BoxFut<'a, Option<VoiceTarget>> {
-        Box::pin(async { None })
+        Box::pin(async move {
+            if conversation_id.is_some()
+                && let Some(target) = self.resolve_attached(connection, conversation_id).await
+            {
+                return Some(target);
+            }
+            if let Some(target) = resolve_chat_target(&self.chat, connection, conversation_id) {
+                return Some(target);
+            }
+            if conversation_id.is_none() {
+                return self.resolve_attached(connection, None).await;
+            }
+            None
+        })
     }
 
-    fn status(&self, _want_stt: Option<bool>, _want_tts: Option<bool>) -> Map<String, Value> {
-        Map::new()
+    fn status(&self, want_stt: Option<bool>, want_tts: Option<bool>) -> Map<String, Value> {
+        self.models.status(want_stt, want_tts)
     }
 
-    fn prepare(&self, _want_stt: Option<bool>, _want_tts: Option<bool>) {}
+    fn prepare(&self, want_stt: Option<bool>, want_tts: Option<bool>) {
+        self.models.prepare(want_stt, want_tts);
+    }
 
     fn max_message_bytes(&self) -> usize {
         self.max_message_bytes
     }
 
     fn transcription_timeout(&self) -> Duration {
-        Duration::from_secs(120)
+        self.config
+            .borrow()
+            .active_values
+            .get("voice.transcription_timeout_seconds")
+            .and_then(Value::as_f64)
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .filter(|duration| !duration.is_zero())
+            .unwrap_or(Duration::from_secs(120))
     }
 
     fn submit_transcript<'a>(
         &'a self,
-        _connection: &'a WsConnection,
-        _target: &'a VoiceTarget,
-        _destination: VoiceDestination<'a>,
-        _request_id: &'a str,
-        _text: &'a str,
+        connection: &'a WsConnection,
+        target: &'a VoiceTarget,
+        destination: VoiceDestination<'a>,
+        request_id: &'a str,
+        text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
-        Box::pin(async { Err(WsHandlerError) })
+        Box::pin(async move {
+            if self
+                .resolve(connection, Some(&target.conversation_id))
+                .await
+                .as_ref()
+                != Some(target)
+            {
+                return Err(WsHandlerError);
+            }
+            forward_transcript(
+                self.chat.as_ref(),
+                connection,
+                target,
+                destination,
+                request_id,
+                text,
+            )
+            .await
+        })
     }
 
-    fn unload_if_idle(&self) {}
+    fn unload_if_idle(&self) {
+        if self.chat.conversation_ids().is_empty() {
+            self.models.unload();
+        }
+    }
 
     fn broadcast_to_conversation<'a>(
         &'a self,
-        _conversation_id: &'a str,
-        _frame: Value,
+        conversation_id: &'a str,
+        frame: Value,
     ) -> BoxFut<'a, ()> {
-        Box::pin(async {})
+        Box::pin(async move {
+            if let Ok(batch) = Batch::text(frame.to_string().into()) {
+                self.broker.publish_where(&batch, &|connection| {
+                    self.chat
+                        .connection_conversation(connection)
+                        .is_some_and(|(id, _)| id == conversation_id)
+                        || self
+                            .chat
+                            .observed_session(connection)
+                            .is_some_and(|binding| binding.session_id == conversation_id)
+                });
+            }
+        })
     }
 }
 

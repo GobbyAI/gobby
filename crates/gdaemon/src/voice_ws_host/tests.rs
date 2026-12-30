@@ -297,7 +297,10 @@ async fn native_voice_websocket_uses_scripted_models_and_preserves_the_cli_error
         )
         .await
         .expect("prepared");
-    assert_eq!(*models.prepares.lock().expect("prepare log"), [(Some(true), Some(false))]);
+    assert_eq!(
+        *models.prepares.lock().expect("prepare log"),
+        [(Some(true), Some(false))]
+    );
 
     voice
         .handle(
@@ -312,7 +315,10 @@ async fn native_voice_websocket_uses_scripted_models_and_preserves_the_cli_error
         )
         .await
         .expect("normal observation error sent on the socket");
-    assert_eq!(*transcriber.0.lock().expect("transcriber log"), [b"a".to_vec()]);
+    assert_eq!(
+        *transcriber.0.lock().expect("transcriber log"),
+        [b"a".to_vec()]
+    );
 
     let frames = socket.0.lock().expect("socket frame log");
     assert_eq!(frames.len(), 4);

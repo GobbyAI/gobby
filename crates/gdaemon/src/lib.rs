@@ -37,8 +37,6 @@ pub mod codex_thread_hosts;
 pub mod codex_thread_seat;
 pub mod codex_window_code;
 pub mod comms_activation;
-#[cfg(test)]
-mod voice_ws_host;
 #[cfg(unix)]
 pub mod comms_send_ops;
 pub mod completion_delivery;
@@ -130,6 +128,7 @@ pub mod ui_serving;
 pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
 pub mod voice_speech;
+pub mod voice_ws_host;
 pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;
