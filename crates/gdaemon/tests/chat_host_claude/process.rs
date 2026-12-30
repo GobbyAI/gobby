@@ -448,6 +448,85 @@ async fn configured_endpoint_is_checked_again_for_each_process() -> Result<()> {
 }
 
 #[tokio::test]
+async fn checked_http_endpoints_bypass_the_proxy_at_the_numeric_host() -> Result<()> {
+    const HTTP: &str = "http://localhost:9123/v1";
+    const PROXY: &str = "http://forwarder.fixture.test";
+    let cases = [
+        (
+            Some(HTTP),
+            [Some("localhost,internal.test"), Some("other.test")],
+            [
+                Some("localhost,internal.test,127.0.0.1"),
+                Some("other.test,127.0.0.1"),
+            ],
+        ),
+        (
+            Some(HTTP),
+            [Some("localhost"), None],
+            [Some("localhost,127.0.0.1"), Some("localhost,127.0.0.1")],
+        ),
+        (
+            Some(HTTP),
+            [None, Some("localhost")],
+            [Some("localhost,127.0.0.1"), Some("localhost,127.0.0.1")],
+        ),
+        (
+            Some(HTTP),
+            [None, None],
+            [Some("127.0.0.1"), Some("127.0.0.1")],
+        ),
+        (
+            Some("http://[::1]:9123/v1"),
+            [None, None],
+            [Some("::1"), Some("::1")],
+        ),
+        (Some(HTTP), [None, Some("*")], [Some("*"), Some("*")]),
+        (
+            Some("https://127.0.0.1:9123/v1"),
+            [Some("localhost"), None],
+            [Some("localhost"), None],
+        ),
+        (None, [None, Some("localhost")], [None, Some("localhost")]),
+    ];
+    let mut files = Files::new()?;
+    files.ambient("HTTP_PROXY", PROXY);
+    let endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    for (base, exclusions, expected) in cases {
+        let names = ["NO_PROXY", "no_proxy"];
+        for (name, value) in names.into_iter().zip(exclusions) {
+            match value {
+                Some(value) => files.ambient(name, value),
+                None => {
+                    files.port.ambient.remove(name);
+                }
+            }
+        }
+        let launch = match base {
+            Some(base) => {
+                endpoints.configure(base, Some(KEY));
+                files.launch_on("endpoint:fixture")
+            }
+            None => files.launch(),
+        };
+        let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+        let env = child(&process);
+        if base == Some(HTTP) {
+            assert_eq!(
+                env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+                Some(BASE)
+            );
+        }
+        assert_eq!(env.get("HTTP_PROXY").map(String::as_str), Some(PROXY));
+        assert_eq!(
+            names.map(|name| env.get(name).map(String::as_str)),
+            expected,
+            "{base:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_disabled_policy_names_no_settings_file() -> Result<()> {
     let files = Files::new()?;
     let headless = files.at("other-gobby-home/settings/headless.json");
