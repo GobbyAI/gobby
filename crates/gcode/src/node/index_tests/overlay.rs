@@ -194,6 +194,75 @@ fn overlay_final_batch_tombstones_a_file_removed_after_a_partial_write() -> anyh
     ignore = "requires the PostgreSQL test database"
 )]
 #[serial_test::serial(serial_db)]
+fn overlay_selector_removal_preserves_cleanup_until_finalization() -> anyhow::Result<()> {
+    let (mut h, _parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
+    let path = "src/lib.rs";
+    overlay.write(path, "pub fn temporary_overlay_lib() {}\n");
+    let mut batch = send_overlay_partial(&hub, &scope, &overlay, path)?;
+    std::fs::remove_file(overlay.root.path().join(path))?;
+    let removed = crate::node::ParsedFileFacts {
+        path: path.to_owned(),
+        facts: crate::node::FileFacts::Absent,
+    };
+    let partial = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope: scope.clone(),
+            full: true,
+            path_filter: None,
+            files: vec![removed.clone()],
+            final_batch: None,
+        },
+    )
+    .map_err(route_error)?;
+    assert!(partial.outcome.is_none());
+    let tombstone = format!("{path}|{TOMBSTONE_LANGUAGE}|");
+    assert!(
+        !h.rows(&overlay)?
+            .files
+            .iter()
+            .any(|row| row.starts_with(&tombstone))
+    );
+
+    batch.present.retain(|file| file.path != path);
+    batch.indexed_paths.clear();
+    batch.prior.get_or_insert_default().insert(
+        path.to_owned(),
+        crate::node::FileApplyOutcome {
+            retain_state: true,
+            tombstones_indexed: 50,
+            ..Default::default()
+        },
+    );
+    let response = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope,
+            full: true,
+            path_filter: None,
+            files: vec![removed],
+            final_batch: Some(batch),
+        },
+    )
+    .map_err(route_error)?;
+    let outcome = response.outcome.expect("completed overlay");
+    assert_eq!(outcome.deselected_paths, [path]);
+    assert_eq!(outcome.tombstones_indexed, 1);
+    assert!(
+        h.rows(&overlay)?
+            .files
+            .iter()
+            .any(|row| row.starts_with(&tombstone))
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires the PostgreSQL test database"
+)]
+#[serial_test::serial(serial_db)]
 fn overlay_filtered_final_batch_tombstones_only_in_scope() -> anyhow::Result<()> {
     let (mut h, _parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
     for path in FIXTURE_PATHS {
