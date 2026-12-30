@@ -286,7 +286,14 @@ fn ordinary_browser_runs_native_task_reads_without_a_logical_session() -> anyhow
 
     let harness = harness(true);
     seed_tasks(&harness);
-    let user = operator_identity(&harness).user_id;
+    let users = harness.query(
+        "SELECT user_id::text FROM api_keys ORDER BY created_at LIMIT 1",
+        &[],
+    );
+    let user: String = users
+        .first()
+        .context("the fixture has an operator key")?
+        .get(0);
     let cookie = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
