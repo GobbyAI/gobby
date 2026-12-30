@@ -67,6 +67,11 @@ impl OperatorContext {
             cargo_target_dir: ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
                 .into_iter()
                 .filter_map(std::env::var_os)
+                // Only spaces count as unset. A name that is not UTF-8 is taken as it is.
+                .map(|value| match value.to_str() {
+                    Some(text) => text.trim().into(),
+                    None => value,
+                })
                 .find(|value| !value.is_empty()),
         })
     }

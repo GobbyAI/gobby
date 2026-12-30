@@ -12105,3 +12105,12 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
 - The vector is written again under the target project. For the graph, only the pending mark is proven.
+
+### Native `gobby cutover` (#27375)
+
+- The verb is dormant: Python's `gobby cutover` stays the live path until the coordinator switches it. It builds, proves, stops, promotes and starts in the order of `src/gobby/cli/cutover.py`.
+- Every refusal prints `Error: <message>` with exit 1. Python 0.9.0 at the recorded head let `CutoverError` escape as a traceback.
+- The candidate `gdaemon` runs its own `start-proof` and `handoff-guard`. A failed gmcp, gterm or gclient promotion after the start exits 0 and names `gobby install <name>`.
+- Cargo gets the resolved target directory explicitly: `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, relative to the working directory, else `target` in the workspace. Python's sandbox route is left out, because a spawned agent may not cut over.
+- An invalid `bootstrap.yaml` refuses before the build. Python goes on and is refused later.
+- A gmcp, gterm or gclient that already came from the built artifact is left alone. Python also writes its hash and version stamps again.
