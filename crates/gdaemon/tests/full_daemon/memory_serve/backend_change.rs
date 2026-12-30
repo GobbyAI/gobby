@@ -15,6 +15,13 @@ const GET: &str = "get_memory";
 const WRITER: &str = "fixture-backend-change-writer";
 /// The fields a `get_memory` call itself changes.
 const CHANGED_BY_READS: [&str; 2] = ["access_count", "last_accessed_at"];
+/// The state of the vector and graph projections, which background work moves at any time.
+const PROJECTION_STATE: [&str; 4] = [
+    "graph_attempts",
+    "graph_processed",
+    "graph_status",
+    "vector_needs_reindex",
+];
 
 /// Installs the writer's definition through the definition route and answers its id.
 fn install_writer(daemon: &GatewayHarness) -> String {
@@ -135,7 +142,7 @@ fn read(
         let fields = record
             .as_object_mut()
             .unwrap_or_else(|| panic!("no memory {memory} in {reply}"));
-        for field in CHANGED_BY_READS {
+        for field in CHANGED_BY_READS.into_iter().chain(PROJECTION_STATE) {
             fields.remove(field);
         }
         record
