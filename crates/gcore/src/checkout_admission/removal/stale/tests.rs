@@ -263,11 +263,57 @@ fn reappearing_path_prevents_targeted_registration_removal() -> Result<()> {
     assert!(matches!(
         case.prepare(BranchDeletion::MergedInto("main"), || {
             fs::create_dir_all(&case.selected).expect("restore fixture path");
+            fs::write(case.selected.join("untracked"), b"keep me").expect("write fixture file");
             true
         }),
         Err(StaleWorktreeError::Changed)
     ));
-    assert!(case.selected.is_dir());
+    assert_eq!(fs::read(case.selected.join("untracked"))?, b"keep me");
+    case.assert_registration(&case.selected, true)?;
+    case.assert_registration(&case.unrelated, true)?;
+    case.assert_branch(true)
+}
+
+#[test]
+fn replacement_registration_with_identical_listing_is_preserved() -> Result<()> {
+    let case = Fixture::new()?;
+    case.add("topic", &case.selected)?;
+    fs::remove_dir_all(&case.selected)?;
+    let admin = case.source.join(".git/worktrees/selected");
+    let moved = case.source.join(".git/previous-selected");
+    let selected = case.selected.to_str().context("selected path")?;
+    assert!(matches!(
+        case.prepare(BranchDeletion::MergedInto("main"), || {
+            fs::rename(&admin, &moved).expect("move fixture registration");
+            case.git(&["worktree", "add", selected, "topic"])
+                .expect("re-register the same worktree");
+            fs::remove_dir_all(&case.selected).expect("make replacement stale");
+            true
+        }),
+        Err(StaleWorktreeError::Changed)
+    ));
+    assert!(admin.is_dir());
+    assert!(moved.is_dir());
+    case.assert_registration(&case.selected, true)?;
+    case.assert_registration(&case.unrelated, true)?;
+    case.assert_branch(true)
+}
+
+#[test]
+fn locking_registration_before_the_effect_preserves_it() -> Result<()> {
+    let case = Fixture::new()?;
+    case.add("topic", &case.selected)?;
+    fs::remove_dir_all(&case.selected)?;
+    let selected = case.selected.to_str().context("selected path")?;
+    assert!(
+        case.prepare(BranchDeletion::MergedInto("main"), || {
+            case.git(&["worktree", "lock", selected])
+                .expect("lock the fixture registration");
+            true
+        })
+        .is_err()
+    );
+    assert!(case.source.join(".git/worktrees/selected/locked").is_file());
     case.assert_registration(&case.selected, true)?;
     case.assert_registration(&case.unrelated, true)?;
     case.assert_branch(true)
