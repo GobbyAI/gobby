@@ -50,6 +50,9 @@ pub struct Options {
     /// Interrupt a pending handoff. The daemon's identity is proven all the same.
     #[arg(long)]
     force: bool,
+    /// A start follows, so the stop is recorded as a restart.
+    #[arg(long)]
+    restart: bool,
 }
 
 fn parse_identity(value: &str) -> Result<CheckedDaemonIdentity, String> {
@@ -117,11 +120,13 @@ fn perform(options: &Options) -> Outcome {
             machine: machine.as_deref().unwrap_or_default(),
             identity: &options.identity,
             force: options.force,
+            restart: options.restart,
         },
         &Ports {
             table: &SystemTable,
             guard: &HubGuard(guard),
             process: &SystemTarget,
+            marker: &HomeMarker(&home),
             exit_limit: TERM_LIMIT,
         },
     ))
@@ -181,6 +186,8 @@ pub(crate) struct Request<'a> {
     pub machine: &'a str,
     pub identity: &'a CheckedDaemonIdentity,
     pub force: bool,
+    /// A start follows, so the daemon must record a restart.
+    pub restart: bool,
 }
 
 /// What the attempt reads and acts on outside its connection.
@@ -188,6 +195,7 @@ pub(crate) struct Ports<'a> {
     pub table: &'a dyn ProcessTable,
     pub guard: &'a dyn HandoffGuardPort,
     pub process: &'a dyn TargetProcess,
+    pub marker: &'a dyn RestartMarker,
     /// How long the signalled process may take to exit.
     pub exit_limit: Duration,
 }
@@ -196,6 +204,25 @@ pub(crate) trait TargetProcess: Send + Sync {
     /// Sends SIGTERM, or SIGKILL with `kill`, only if `verify` holds immediately before.
     fn signal(&self, pid: u32, kill: bool, verify: &dyn Fn() -> bool) -> bool;
     fn presence(&self, identity: &CheckedDaemonIdentity) -> ProcessPresence;
+}
+
+/// The restart record that a signalled daemon reads while it stops.
+pub(crate) trait RestartMarker {
+    /// Whether the record was written.
+    fn publish(&self) -> bool;
+    /// Removes the record that this process wrote. Another writer's record stays.
+    fn withdraw(&self);
+}
+
+/// The record in the Gobby home.
+struct HomeMarker<'a>(&'a Path);
+
+impl RestartMarker for HomeMarker<'_> {
+    fn publish(&self) -> bool {
+        false
+    }
+
+    fn withdraw(&self) {}
 }
 
 /// The one line that the caller reads.
