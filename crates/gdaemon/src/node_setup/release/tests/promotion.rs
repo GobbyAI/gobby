@@ -21,11 +21,12 @@ fn executable_fixture(ghook_version: u64) -> Fixture {
     let mut fixture = Fixture::new();
     for member in MEMBERS {
         let version = if member == "ghook" { ghook_version } else { 2 };
-        let script = if ["gdaemon", "gcode", "ghook"].contains(&member) {
-            format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", identity(version))
-        } else {
-            "#!/bin/sh\nexit 0\n".to_owned()
-        };
+        let mut script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo '{member} 1.2.3'\n  exit 0\nfi\n"
+        );
+        if ["gdaemon", "gcode", "ghook"].contains(&member) {
+            script.push_str(&format!("printf '%s\\n' '{}'\n", identity(version)));
+        }
         fs::write(fixture.directory.path().join(member), &script).unwrap();
         let digest = Sha256::digest(script.as_bytes());
         fixture.manifest["members"][TARGET][member] = json!(format!("{digest:x}"));
@@ -112,4 +113,8 @@ fn reports_partial_promotion_when_a_member_lock_is_busy() {
     assert!(!bin.join("gcode").exists());
     assert!(!bin.join(".gdaemon-schema-identity.json").exists());
     assert!(!bin.join(".node-release.json").exists());
+    assert!(matches!(
+        install_bundle(&fixture.verifier, &bin, TARGET, &bin),
+        Err(BundleInstallError::InstalledIncomplete { .. })
+    ));
 }
