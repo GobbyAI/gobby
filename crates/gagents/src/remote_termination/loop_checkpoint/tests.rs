@@ -152,7 +152,7 @@ fn index_snapshot_is_owner_only_and_retains_source_mtime() -> Result<()> {
     source
         .as_file()
         .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
-    let snapshot = snapshot_index(source.path())?;
+    let snapshot = snapshot_index(open_index(source.path())?)?;
     let contents = snapshot.path().join("index").metadata()?;
     assert_eq!(
         snapshot.path().metadata()?.permissions().mode() & 0o777,
@@ -163,6 +163,25 @@ fn index_snapshot_is_owner_only_and_retains_source_mtime() -> Result<()> {
         contents.modified()?,
         source.as_file().metadata()?.modified()?
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn index_snapshot_requires_regular_source_without_following_symlinks() -> Result<()> {
+    let checkout = tempfile::tempdir()?;
+    let index = checkout.path().join("index");
+    assert!(open_index(&index)?.is_none());
+    fs::create_dir(&index)?;
+    let source = open_index(&index)?;
+    assert_eq!(
+        snapshot_index(source).unwrap_err().to_string(),
+        "checkpoint index is not a regular file"
+    );
+    fs::remove_dir(&index)?;
+    let regular_index = tempfile::NamedTempFile::new_in(checkout.path())?;
+    std::os::unix::fs::symlink(regular_index.path(), &index)?;
+    assert!(open_index(&index).is_err());
     Ok(())
 }
 

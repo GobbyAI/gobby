@@ -154,7 +154,7 @@ async fn create_git_commit(
     let index = Path::new(std::str::from_utf8(index).context("decode Git index path")?);
     ensure!(index.is_absolute(), "Git returned a relative index path");
     let index = index.to_owned();
-    let temp = tokio::task::spawn_blocking(move || snapshot_index(&index))
+    let temp = tokio::task::spawn_blocking(move || snapshot_index(open_index(&index)?))
         .await
         .context("join index snapshot worker")??;
     let git = runner.with_index_file(&temp.path().join("index"));
@@ -188,19 +188,41 @@ async fn create_git_commit(
     }))
 }
 
-fn snapshot_index(index: &Path) -> Result<tempfile::TempDir> {
+fn open_index(index: &Path) -> Result<Option<File>> {
+    #[cfg(unix)]
+    let opened = {
+        use rustix::fs::{Mode, OFlags, open};
+
+        open(
+            index,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(std::io::Error::from)
+    };
+    #[cfg(not(unix))]
+    let opened = File::open(index);
+    match opened {
+        Ok(source) => Ok(Some(source)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("open checkpoint index"),
+    }
+}
+
+fn snapshot_index(source: Option<File>) -> Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     builder.permissions(std::fs::Permissions::from_mode(0o700));
     let temp = builder
         .tempdir()
         .context("create private checkpoint directory")?;
-    let mut source = match File::open(index) {
-        Ok(source) => source,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(temp),
-        Err(error) => return Err(error).context("open checkpoint index"),
+    let Some(mut source) = source else {
+        return Ok(temp);
     };
-    let modified = source.metadata()?.modified()?;
+    let metadata = source.metadata()?;
+    ensure!(metadata.is_file(), "checkpoint index is not a regular file");
+    let modified = metadata.modified()?;
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
