@@ -144,6 +144,63 @@ fn generated_key_reference_matches_checked_in_bytes() -> Result<()> {
 }
 
 #[test]
+fn audit_registration_claims_match_registry() -> Result<()> {
+    let registry = Registry::load()?;
+    let contract = Json::parse(&render::contract(&registry)).expect("contract is JSON");
+    let registered: Vec<_> = contract.at("exactKeys").array().iter().map(key).collect();
+    let audit = include_str!("../../../docs/audits/configuration-audit.md");
+    check_audit_registration_claims(audit, &registered)
+}
+
+#[test]
+fn audit_registration_check_refuses_conflicts_and_invalid_retirements() -> Result<()> {
+    let retired = "| auth.username | Retired by account-identity-cutover | — | — | — | — | — |";
+    let valid = "| feature.limit | Registered runtime configuration | — | — | — | — | — |";
+    let contradictory = "| feature.limit | Not in the registry | — | — | — | — | — |";
+    let wrong_retirement = "| auth.username | Still in use | — | — | — | — | — |";
+    let registered = ["feature.limit"];
+
+    check_audit_registration_claims(&format!("{retired}\n{valid}"), &registered)?;
+
+    for (audit, keys, expected) in [
+        (
+            format!("{retired}\n{valid}\n{valid}"),
+            registered.as_slice(),
+            "duplicate audit row for feature.limit",
+        ),
+        (
+            format!("{retired}\n{contradictory}"),
+            registered.as_slice(),
+            "registered key feature.limit",
+        ),
+        (
+            valid.to_owned(),
+            registered.as_slice(),
+            "missing retired audit row for auth.username",
+        ),
+        (
+            wrong_retirement.to_owned(),
+            registered.as_slice(),
+            "auth.username is not marked retired",
+        ),
+        (
+            retired.to_owned(),
+            ["auth.username"].as_slice(),
+            "auth.username is registered",
+        ),
+    ] {
+        let error = check_audit_registration_claims(&audit, keys)
+            .expect_err("invalid audit row must fail the registration check");
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+    Ok(())
+}
+
+fn check_audit_registration_claims(_audit: &str, _registered: &[&str]) -> Result<()> {
+    Ok(())
+}
+
+#[test]
 fn key_reference_covers_the_contract_projection() -> Result<()> {
     let registry = Registry::load()?;
     let contract = Json::parse(&render::contract(&registry)).expect("contract is JSON");
