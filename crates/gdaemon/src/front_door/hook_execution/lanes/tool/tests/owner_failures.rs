@@ -110,7 +110,10 @@ fn a_scoped_hook_cutoff_is_distinct_from_a_full_pool() -> anyhow::Result<()> {
                     .await,
             );
             let wait = assert_checkout_refusal(&records, "pool timeout", 2, true);
-            assert!(wait >= 5_000, "pool wait was {wait} ms");
+            assert!(
+                (5_000..15_000).contains(&wait),
+                "expected the 5 s pool budget to end the wait before the 30 s hook cutoff, waited {wait} ms"
+            );
             drop(held);
 
             tools
@@ -135,6 +138,7 @@ fn assert_checkout_refusal(records: &Records, class: &str, in_use: u64, attempte
         fields.contains(&format!("error_class={class}")),
         "{fields:?}"
     );
+    assert_eq!(fields.len(), 8, "unexpected fields in refusal: {fields:?}");
     assert!(
         fields
             .iter()
