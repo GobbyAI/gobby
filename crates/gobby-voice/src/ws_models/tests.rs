@@ -204,6 +204,48 @@ async fn forced_engine_replacement_closes_the_old_handle_during_retirement() {
     assert_eq!(probe.unloaded.load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn websocket_prepare_shares_the_selected_engines_readiness_backoff() {
+    let (_publisher, config) = watch::channel(config());
+    let tts = Arc::new(Probe::default());
+    tts.fails.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    assert_eq!(engine.ready().await, Err(EngineError::Unavailable));
+    let models = VoiceModelRuntime::new(config, None, move |_| Some(engine.clone()));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["tts_warmup_status"] == "error").await;
+    assert_eq!(tts.warmed.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tts.fails.store(false, Ordering::SeqCst);
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["voice_ready"] == true).await;
+    assert_eq!(tts.warmed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn returning_web_prepare_cancels_pending_tts_retirement() {
+    let (_publisher, config) = watch::channel(config());
+    let stt = Arc::new(Probe::default());
+    let tts = Arc::new(Probe::default());
+    tts.hold_stream.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    let reply = engine
+        .synthesize("Active non-web reply")
+        .await
+        .expect("stream");
+    let models = VoiceModelRuntime::new(config, Some(stt.clone()), move |_| Some(engine.clone()));
+    models.unload();
+    until(|| stt.unloaded.load(Ordering::SeqCst) == 1).await;
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["voice_ready"] == true).await;
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    drop(reply);
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    models.unload();
+    until(|| tts.unloaded.load(Ordering::SeqCst) == 1).await;
+}
+
 async fn until(predicate: impl Fn() -> bool) {
     tokio::time::timeout(Duration::from_secs(2), async {
         // A paused clock may not advance while a task keeps yielding.

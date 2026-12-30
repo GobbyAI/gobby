@@ -86,6 +86,10 @@ pub trait SpeechEngine: Send + Sync {
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>>;
     /// Releases the engine's connections and cancels its live replies.
     fn unload(&self) -> BoxFut<'_, ()>;
+    /// Closes an engine that has been replaced or whose owner is shutting down.
+    fn close(&self) -> BoxFut<'_, ()> {
+        self.unload()
+    }
     /// Retires a cached model so the same selected engine can serve again.
     fn retire_idle(&self) -> BoxFut<'_, ()> {
         self.unload()
