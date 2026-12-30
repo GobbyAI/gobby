@@ -78,6 +78,7 @@ enum Event {
 #[derive(Default)]
 struct FakeHost {
     events: Mutex<Vec<Event>>,
+    unavailable: Mutex<Option<String>>,
     started: Notify,
     ended: Notify,
     finish: Notify,
@@ -108,7 +109,10 @@ impl TurnHost for FakeHost {
         conversation: &'a str,
         _session_hint: Option<&'a str>,
     ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
-        Box::pin(async move { Ok(Some(target(conversation))) })
+        Box::pin(async move {
+            let unavailable = self.unavailable.lock().expect("owner availability");
+            Ok((unavailable.as_deref() != Some(conversation)).then(|| target(conversation)))
+        })
     }
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
@@ -715,6 +719,50 @@ async fn a_verified_socket_can_start_a_stored_chat_with_its_first_voice_turn() {
         .await
         .expect("completed voice admission");
     output.wait_for_done().await;
+}
+
+#[tokio::test]
+async fn a_stored_voice_prefill_does_not_authorize_controls_or_rebind_the_socket() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, _) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    assert_eq!(
+        runtime.bind_voice_chat(&connection, SHARED).await,
+        Some(target(SHARED))
+    );
+    assert!(
+        runtime
+            .bind_voice_chat(&connection, "other")
+            .await
+            .is_none()
+    );
+    assert!(
+        runtime
+            .voice_chat_target(&connection, Some(SHARED))
+            .is_none()
+    );
+    assert!(
+        runtime
+            .capture_voice_admission(&connection, Some(SHARED))
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_owner_refusal_retires_a_cached_voice_prefill() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, _) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    assert!(runtime.bind_voice_chat(&connection, SHARED).await.is_some());
+    *host.unavailable.lock().expect("owner availability") = Some(SHARED.into());
+    assert!(runtime.bind_voice_chat(&connection, SHARED).await.is_none());
+    assert!(
+        runtime
+            .capture_voice_admission(&connection, Some(SHARED))
+            .is_none()
+    );
 }
 
 #[tokio::test]
