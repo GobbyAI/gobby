@@ -11,7 +11,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use gobby_agents::CheckoutsFamily;
 use gobby_agents::checkout_tools::families;
-use gobby_agents::effects::CreateEffects;
+use gobby_agents::effects::{CreateEffects, IsolationMetadata};
 use gobby_agents::mcp::{VerifiedCurrentSession, call_with_session};
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::domain_error::DomainError;
@@ -158,6 +158,7 @@ impl CreateEffects for Recorder {
         source_root: &Path,
         checkout: &Path,
         base_commit: &str,
+        _metadata: IsolationMetadata,
     ) -> BoxFut<'_, Result<(), String>> {
         self.calls
             .lock()
