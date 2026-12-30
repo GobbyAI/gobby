@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -206,6 +206,17 @@ async fn codex_enables_native_hooks_without_changing_the_users_mcp_entry() -> Re
     let installed: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
     assert_eq!(installed["features"]["hooks"].as_bool(), Some(true));
     assert_codex_trust_entry(&hooks, &installed)?;
+    let settings = read_settings(&hooks)?;
+    for event in ["Interrupt", "SessionEnd"] {
+        let handlers: Vec<_> = grouped_handlers(&settings["hooks"][event]).collect();
+        assert!(!handlers.is_empty(), "missing Codex {event} handlers");
+        assert!(
+            handlers
+                .iter()
+                .all(|handler| handler["timeout"].as_u64() == Some(3)),
+            "Codex {event} must keep the three-second shutdown timeout"
+        );
+    }
     assert_eq!(
         installed["mcp_servers"]["custom"]["command"].as_str(),
         Some("user-tool")
@@ -213,6 +224,71 @@ async fn codex_enables_native_hooks_without_changing_the_users_mcp_entry() -> Re
     assert_shared_hooks_round_trip(&fixture, "codex", &hooks, "/hooks/SessionStart", &hook).await?;
     let removed: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
     assert_eq!(removed["mcp_servers"], installed["mcp_servers"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_preserves_unusable_hook_files_before_installing_fresh() -> Result<()> {
+    for original in [b"{broken".as_slice(), b"[]".as_slice()] {
+        let fixture = Fixture::installed()?;
+        let hooks = fixture.write(".codex/hooks.json", original)?;
+        fixture.install("codex").await?;
+
+        let settings = read_settings(&hooks)?;
+        assert_owned_command(
+            grouped_handlers(&settings["hooks"]["SessionStart"]),
+            "codex",
+        );
+        let codex_dir = hooks.parent().context("fixture Codex directory")?;
+        let mut preserved = Vec::new();
+        for entry in fs::read_dir(codex_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("hooks.json.") && name.ends_with(".corrupt") {
+                preserved.push(fs::read(entry.path())?);
+            }
+        }
+        assert_eq!(preserved, [original.to_vec()]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_removes_only_stale_generated_hook_trust() -> Result<()> {
+    let fixture = Fixture::installed()?;
+    let existing = fixture.write(".gobby/worktrees/kept/.codex/hooks.json", "{}")?;
+    let worktrees = fixture.home().canonicalize()?.join(".gobby/worktrees");
+    let deleted = worktrees.join("deleted/.codex/hooks.json");
+    let stale_key = format!("{}:session_start:0:0", deleted.display());
+    let unknown_key = format!("{}:custom_event:0:0", deleted.display());
+    let existing_key = format!("{}:session_start:0:0", existing.canonicalize()?.display());
+    let mut config = String::new();
+    for key in [&stale_key, &unknown_key, &existing_key] {
+        use std::fmt::Write as _;
+        writeln!(
+            config,
+            "[hooks.state.{}]\ntrusted_hash = 'sha256:fixture'",
+            serde_json::to_string(key)?
+        )?;
+    }
+    let config_file = fixture.write(".codex/config.toml", config)?;
+
+    fixture.install("codex").await?;
+
+    let installed: toml::Value = toml::from_str(&fs::read_to_string(config_file)?)?;
+    let state = installed["hooks"]["state"]
+        .as_table()
+        .context("Codex hook state")?;
+    assert!(!state.contains_key(&stale_key));
+    assert_eq!(
+        state[&unknown_key]["trusted_hash"].as_str(),
+        Some("sha256:fixture")
+    );
+    assert_eq!(
+        state[&existing_key]["trusted_hash"].as_str(),
+        Some("sha256:fixture")
+    );
     Ok(())
 }
 
