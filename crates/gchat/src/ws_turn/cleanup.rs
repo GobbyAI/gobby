@@ -39,7 +39,20 @@ impl ChatRuntime {
                 }
             },
         };
-        let authorized = self.pending_target_matches(id, target.as_ref())
+        // A reset's queued Plan belongs to the old row. Teardown discards it
+        // only for a caller authorized for that row as well as the resolved one.
+        let pending_authorized = match self
+            .pending_configuration(id)
+            .and_then(|pending| pending.reset_plan_target)
+        {
+            Some(original) => caller_permits(
+                &connection.caller,
+                Some(&original.project_id),
+                Some(&original.session_id),
+            ),
+            None => self.pending_target_matches(id, target.as_ref()),
+        };
+        let authorized = pending_authorized
             && match &target {
                 Some(target) => {
                     permits(connection, frame, id, target) && self.active_target_matches(target)
@@ -73,6 +86,7 @@ impl ChatRuntime {
             let id = &conversation;
             let mut state = runtime.state();
             state.conversations.remove(id);
+            state.retirement_events.remove(id);
             state.provider_modes.remove(id);
             state.tool_contexts.remove(id);
             state.pending_configuration.remove(id);

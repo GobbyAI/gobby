@@ -182,9 +182,12 @@ async fn write_corpus(db: RunDatabase, source: &str) -> (WriteReply, WriteReply)
             } else {
                 assert!(
                     transport.writes.lock().unwrap().iter().any(|write| {
-                        write.action == "upsert" && write.body["points"][0]["id"] == id
+                        let point = &write.body["points"][0];
+                        write.action == "upsert"
+                            && point["id"] == id
+                            && point["payload"]["project_id"] == body["project_id"]
                     }),
-                    "successful memory reconciliation must write the vector for {id}"
+                    "successful memory reconciliation must write the vector for {id} under its project"
                 );
             }
         }

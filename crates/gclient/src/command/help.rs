@@ -52,21 +52,25 @@ const VERBS: &[Verb] = &[
     },
     Verb {
         name: "send-keys",
-        usage: "send-keys [REF] TEXT [--enter]",
+        usage: "send-keys [REF] TEXT [--enter] [--direct]",
         summary: "Send pane text",
         detail: "Types TEXT into the pane; --enter presses Enter after it.\n\
                  With --enter the daemon reads the composer back before it answers, \
                  which can take tens of seconds. A command_not_submitted error means \
                  the CLI kept the text; other errors do not confirm submission.\n\
                  Put TEXT after -- when it starts with a dash.\n\
+                 --direct uses the local terminal host and requires a full pane REF \
+                 or terminal UUID. With --enter the host sends text and Enter together.\n\
                  On a timeout the text may already be in the pane: check it with \
                  capture-pane before retrying.",
     },
     Verb {
         name: "capture-pane",
-        usage: "capture-pane [REF] [--lines N]",
+        usage: "capture-pane [REF] [--lines N] [--direct]",
         summary: "Read pane text",
-        detail: "--lines N reads the last N lines.",
+        detail: "--lines N reads the last N lines.\n\
+                 --direct uses the local terminal host and requires a full pane REF \
+                 or terminal UUID.",
     },
     Verb {
         name: "wait-for-output",

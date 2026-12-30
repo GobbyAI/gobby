@@ -50,13 +50,15 @@ use crate::hook_execution::{
 
 #[path = "inline_mcp/held_tool.rs"]
 mod held_tool;
+#[path = "inline_mcp/operator.rs"]
+mod operator;
 
 /// Dispatched in-process.
-const NATIVE_TOOL: &str = "fixture-inline-tool";
+pub(super) const NATIVE_TOOL: &str = "fixture-inline-tool";
 /// Registered here and still served by Python.
 const PYTHON_TOOL: &str = "fixture-python-tool";
 /// The variable the rule sets when its call succeeds.
-const SUCCEEDED: &str = "fixture_inline_ok";
+pub(super) const SUCCEEDED: &str = "fixture_inline_ok";
 /// The variable the rule sets before its call, so a failed call still shows that the rule ran.
 const RAN: &str = "fixture_inline_ran";
 const RUN: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
@@ -64,13 +66,13 @@ const OTHER: &str = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
 
 /// One call a tool handler received.
 #[derive(Clone, Debug)]
-struct Seen {
+pub(super) struct Seen {
     tool: &'static str,
-    context: ToolContext,
+    pub(super) context: ToolContext,
     arguments: Value,
 }
 
-type SeenLog = Arc<Mutex<Vec<Seen>>>;
+pub(super) type SeenLog = Arc<Mutex<Vec<Seen>>>;
 
 /// Two synthetic tools that record the calls they receive.
 struct RecordedTools(SeenLog);
@@ -198,11 +200,8 @@ fn recorded_passes(hub: &Hub, log: &SeenLog) -> Result<(RulePasses, Arc<NativeTo
     passes_with_proxy(hub, log, None)
 }
 
-fn passes_with_proxy(
-    hub: &Hub,
-    log: &SeenLog,
-    proxy: Option<Arc<ProxyBackend>>,
-) -> Result<(RulePasses, Arc<NativeTools>)> {
+/// The recorded tools a rule's inline call reaches.
+pub(super) fn recorded_tools(log: &SeenLog) -> Result<NativeTools> {
     let registry = ToolRegistry::new(vec![Box::new(RecordedTools(Arc::clone(log)))])?;
     let table = BackendTable::new(
         [
@@ -211,7 +210,15 @@ fn passes_with_proxy(
         ],
         Some(Arc::new(ClosedGateway)),
     )?;
-    let tools = NativeTools::new(registry, table, Arc::new(NoCallers));
+    Ok(NativeTools::new(registry, table, Arc::new(NoCallers)))
+}
+
+fn passes_with_proxy(
+    hub: &Hub,
+    log: &SeenLog,
+    proxy: Option<Arc<ProxyBackend>>,
+) -> Result<(RulePasses, Arc<NativeTools>)> {
+    let tools = recorded_tools(log)?;
     let tools = Arc::new(match proxy {
         Some(proxy) => tools.with_proxy(proxy),
         None => tools,

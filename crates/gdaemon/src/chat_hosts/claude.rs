@@ -14,6 +14,8 @@ use gobby_chat::hosts::claude::ports::{
 use gobby_chat::hosts::launch::{LaunchHistory, ProviderLaunch, SandboxPolicy};
 use gobby_chat::ws_turn::TurnIdentity;
 use gobby_core::acp::ChildEnvironment;
+#[cfg(unix)]
+use gobby_core::acp::SandboxRequest;
 use gobby_core::config::context_delivery::page_room;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
@@ -31,17 +33,19 @@ use gobby_sessions::variables::stored_or_default;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::context_route::{self, ChatOwner};
+use crate::ai_transport::configured_model_cli_base;
 use crate::chat_launch::load_launch_history;
 use crate::nodes::agents::executable::find_on_path;
+pub use crate::nodes::agents::provider_env::NO_ENDPOINT_KEY;
 use crate::nodes::agents::provider_env::allowed_ambient;
+#[cfg(unix)]
+use crate::nodes::agents::sandbox::chat::{ChatSandbox, checked_policy};
 
 pub const NO_CLI: &str = "The Claude CLI was not found";
 pub const NO_GMCP: &str = "The managed gmcp helper was not found";
 pub const NO_FOLDER: &str = "The chat's working directory is not an existing absolute folder";
-/// Given to the CLI as the key of an endpoint without one, so that it does not use the user's
-/// own sign-in there. It is no secret.
-pub const NO_ENDPOINT_KEY: &str = "gobby-endpoint-without-key";
-pub const SANDBOX: &str = "Claude chats cannot start with an enabled sandbox yet";
+pub const SANDBOX: &str = "Claude chat sandbox policy is unavailable";
 pub const NO_LEASE: &str = "The daemon does not hold its write lease";
 pub const QUEUE_UNREADABLE: &str = "The chat's waiting context could not be read";
 pub const QUEUE_CHANGED: &str = "The chat's waiting context changed meanwhile";
@@ -52,22 +56,25 @@ pub const NOT_PAGED: &str = "The chat's context could not be split into pages";
 const PROMPT: &str = "You are Gobby, a helpful AI coding assistant.";
 /// The label of every context part. Python names some of them.
 const PART: &str = "response.context";
-/// Where the session keeps the local endpoint its model runs on, and what was observed there.
-const LOCAL_ROUTE: &str = "_local_context_route";
-const LOCAL_OBSERVATION: &str = "_local_context_observation";
-
 pub struct ClaudeChatPort {
     pub pool: Arc<Pool>,
     pub status: StatusSink,
     pub machine_id: Uuid,
     /// The daemon's own Gobby home. It holds the managed gmcp helper.
     pub gobby_home: PathBuf,
+    #[cfg(unix)]
+    pub sandbox: Arc<ChatSandbox>,
     /// The daemon's environment. Only listed names reach the CLI.
     pub ambient: BTreeMap<String, String>,
     pub windows: Arc<dyn ModelWindows>,
     pub overrides: Arc<dyn ContextOverridesRead>,
     /// Prepares the model of a generation endpoint and observes its context limit.
     pub ai: Arc<AiState>,
+}
+
+struct EndpointLaunch {
+    endpoint: endpoint_prepare::PreparedEndpoint,
+    child_base: String,
 }
 
 /// Every refusal is a fixed text, so neither a log nor the caller gets a path or an entry.
@@ -196,10 +203,7 @@ impl ClaudeChatPort {
 
     /// The CLI's variables from the daemon. On an endpoint it gets that endpoint's address and
     /// key, and nothing of the daemon's own provider settings or sign-in.
-    fn environment(
-        &self,
-        endpoint: Option<&endpoint_prepare::PreparedEndpoint>,
-    ) -> BTreeMap<String, String> {
+    fn environment(&self, endpoint: Option<&EndpointLaunch>) -> BTreeMap<String, String> {
         let provider = if endpoint.is_some() { "" } else { "claude" };
         let mut env = allowed_ambient(provider, &self.ambient);
         // A relative entry would be looked up in the chat's folder.
@@ -216,9 +220,9 @@ impl ClaudeChatPort {
         if let Some(value) = self.ambient.get(own).filter(|value| !value.is_empty()) {
             env.insert(own.into(), value.clone());
         }
-        if let Some(endpoint) = endpoint {
-            let key = endpoint.key.as_deref().unwrap_or(NO_ENDPOINT_KEY);
-            env.insert("ANTHROPIC_BASE_URL".into(), endpoint.api_base.clone());
+        if let Some(launch) = endpoint {
+            let key = launch.endpoint.key.as_deref().unwrap_or(NO_ENDPOINT_KEY);
+            env.insert("ANTHROPIC_BASE_URL".into(), launch.child_base.clone());
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), key.into());
         }
         env
@@ -230,9 +234,6 @@ impl ClaudeChatPort {
         target: &TurnIdentity,
         launch: &ProviderLaunch,
     ) -> Result<ClaudeProcess, &'static str> {
-        if !matches!(launch.sandbox.policy, SandboxPolicy::Disabled) {
-            return Err(SANDBOX);
-        }
         if !launch.cwd.is_absolute() || !launch.cwd.is_dir() {
             return Err(NO_FOLDER);
         }
@@ -269,14 +270,38 @@ impl ClaudeChatPort {
         launch: &ProviderLaunch,
     ) -> Result<ClaudeProcess, &'static str> {
         let mut inputs = self.inputs(target, launch)?;
-        let Some(model) = launch.model.as_deref() else {
+        if let SandboxPolicy::Enabled(policy) = &launch.sandbox.policy {
+            #[cfg(unix)]
+            {
+                checked_policy(policy).map_err(|_| SANDBOX)?;
+                inputs.sandbox_prepare = Some(self.sandbox.prepare());
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = policy;
+                return Err(SANDBOX);
+            }
+        }
+        if let Some(model) = launch.model.as_deref() {
+            let (model, endpoint) = self.prepared(target, model).await?;
+            inputs.model = Some(model);
+            if let Some(endpoint) = endpoint {
+                inputs.parent_env = child(self.environment(Some(&endpoint)));
+                #[cfg(unix)]
+                if let Some(prepare) = inputs.sandbox_prepare.take() {
+                    if endpoint.endpoint.key.is_some() && endpoint.child_base.starts_with("http://")
+                    {
+                        tracing::warn!(target: "gobby.chat", "The chat sandbox keeps the configured HTTP endpoint key masked");
+                    }
+                    let base = endpoint.child_base;
+                    inputs.sandbox_prepare = Some(Arc::new(move |mut request: SandboxRequest| {
+                        request.api_base = Some(base.clone());
+                        prepare(request)
+                    }));
+                }
+            }
+        } else {
             self.store_route(target, None).await;
-            return Ok(inputs);
-        };
-        let (model, endpoint) = self.prepared(target, model).await?;
-        inputs.model = Some(model);
-        if endpoint.is_some() {
-            inputs.parent_env = child(self.environment(endpoint.as_ref()));
         }
         Ok(inputs)
     }
@@ -287,7 +312,7 @@ impl ClaudeChatPort {
         &self,
         target: &TurnIdentity,
         model: &str,
-    ) -> Result<(PreparedModel, Option<endpoint_prepare::PreparedEndpoint>), &'static str> {
+    ) -> Result<(PreparedModel, Option<EndpointLaunch>), &'static str> {
         let Some(endpoint) = endpoint_prepare::prepare(&self.ai, model).await? else {
             self.store_route(target, None).await;
             let plain = PreparedModel {
@@ -296,6 +321,9 @@ impl ClaudeChatPort {
             };
             return Ok((plain, None));
         };
+        let child_base = configured_model_cli_base(&endpoint.api_base)
+            .await
+            .map_err(|_| endpoint_prepare::ADDRESS)?;
         let mut observed = None;
         if let (Some(route), Some(service)) = (&endpoint.route, self.ai.local_context()) {
             service.refresh(route.clone()).await;
@@ -313,40 +341,25 @@ impl ClaudeChatPort {
                 limit: limit.and_then(|limit| u64::try_from(limit).ok()),
             }),
         };
-        Ok((prepared, Some(endpoint)))
+        Ok((
+            prepared,
+            Some(EndpointLaunch {
+                endpoint,
+                child_base,
+            }),
+        ))
     }
 
     /// Stores the local route and its observation, or removes both. The chat runs without them,
     /// so a failure is only logged.
     async fn store_route(&self, target: &TurnIdentity, context: Option<(Value, Value)>) {
-        let lease = self.pool.capture_fence();
-        // The pool would run an unarmed transaction without its fence.
-        if !lease.is_armed_for(&self.pool) {
-            return;
-        }
-        let Some((session, scope)) = self.session(target) else {
+        let Some(owner) = ChatOwner::from_turn(target, self.machine_id) else {
             return;
         };
-        let change = self.pool.fenced_transaction(None, async |tx| {
-            if !owns(tx, session, scope).await? {
-                return Ok::<_, SessionVariableError>(());
-            }
-            let keys = [LOCAL_ROUTE, LOCAL_OBSERVATION];
-            mutate_in(tx, session, &keys, false, |variables| match &context {
-                Some((route, observation)) => {
-                    variables.insert(LOCAL_ROUTE.into(), route.clone());
-                    variables.insert(LOCAL_OBSERVATION.into(), observation.clone());
-                    ((), true)
-                }
-                None => {
-                    let route = variables.remove(LOCAL_ROUTE);
-                    let observation = variables.remove(LOCAL_OBSERVATION);
-                    ((), route.is_some() || observation.is_some())
-                }
-            })
+        if context_route::settle(&self.pool, owner, "claude", context)
             .await
-        });
-        if lease.scope(change).await.is_err() {
+            .is_err()
+        {
             tracing::warn!("The chat's local model route could not be stored");
         }
     }
@@ -536,7 +549,12 @@ impl ClaudePort for ClaudeChatPort {
         target: &'a TurnIdentity,
         source_session_id: Option<&'a str>,
     ) -> BoxFut<'a, LaunchHistory> {
-        Box::pin(load_launch_history(&self.pool, target, source_session_id))
+        Box::pin(load_launch_history(
+            &self.pool,
+            self.machine_id,
+            target,
+            source_session_id,
+        ))
     }
 
     fn deliverable(&self, text: &str) -> bool {

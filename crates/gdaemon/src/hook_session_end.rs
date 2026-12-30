@@ -440,7 +440,10 @@ pub(crate) fn terminated_releases(run_id: Uuid, session_id: Uuid) -> [SessionEnd
 }
 
 /// Attempt each release in order; a failed step is logged and the next still runs.
-async fn release_in_order(releases: &dyn SessionEndReleases, requests: &[SessionEndRelease]) {
+pub(crate) async fn release_in_order(
+    releases: &dyn SessionEndReleases,
+    requests: &[SessionEndRelease],
+) {
     for &release in requests {
         if releases.release(release).await.is_err() {
             tracing::warn!(?release, "SessionEnd resource release failed");

@@ -40,6 +40,7 @@ use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_exchange::INVOKE_DEADLINE;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOps};
+use crate::run_cleanup::RunCleanup;
 use crate::workspace_effects::owners::CoexistingOwners;
 
 /// The loop-list step the sweep replaces.
@@ -74,8 +75,9 @@ pub(crate) fn cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
 }
 
 /// Builds the step from the lease's context: its write fence, the serve pool that fence
-/// arms, the [`SweepHost`] extension and the machine id under the daemon's home. The worker
-/// ops extension is optional. Refuses when any other input is missing.
+/// arms, the [`SweepHost`] and [`RunCleanup`] extensions and the machine id under the
+/// daemon's home. The worker ops extension is optional. Refuses when any other input is
+/// missing.
 pub(crate) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let refused = |what: &str| io::Error::other(format!("the unhealthy-run sweep requires {what}"));
     let fence = context.fence.ok_or_else(|| refused("a lease fence"))?;
@@ -88,6 +90,9 @@ pub(crate) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
     let host = family
         .extension::<SweepHost>()
         .ok_or_else(|| refused("the daemon's sweep host"))?;
+    let cleanup = family
+        .extension::<RunCleanup>()
+        .ok_or_else(|| refused("the daemon's run cleanup"))?;
     let machine_id = read_machine_id_from_home(context.home)
         .ok()
         .and_then(|id| id.parse().ok())
@@ -101,6 +106,7 @@ pub(crate) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
     Ok(Arc::new(SweepStep {
         lease,
         host,
+        cleanup,
         machine_id,
         ops,
         owners,
@@ -113,6 +119,7 @@ pub(crate) fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep
 struct SweepStep {
     lease: RunLease,
     host: Arc<SweepHost>,
+    cleanup: Arc<RunCleanup>,
     machine_id: Uuid,
     ops: Option<Arc<WorkerOps<WorkerLink>>>,
     owners: Option<Arc<SweepOwners<WorkerOps<WorkerLink>>>>,
@@ -123,6 +130,7 @@ impl NativeStep for SweepStep {
     fn run(&self, _stop: NativeStop) -> NativeFuture {
         let lease = self.lease.clone();
         let host = Arc::clone(&self.host);
+        let cleanup = Arc::clone(&self.cleanup);
         let machine_id = self.machine_id;
         let ops = self.ops.clone();
         let owners = self.owners.clone();
@@ -131,6 +139,7 @@ impl NativeStep for SweepStep {
             let mut sweep = sweep.lock().await;
             let pass = async {
                 let pool = lease.pool();
+                cleanup.reap_orphans(machine_id).await;
                 let terminals = active_terminals(pool, machine_id).await?;
                 let held = held_terminals(owners.as_deref(), &terminals).await;
                 let swept = sweep
@@ -144,6 +153,7 @@ impl NativeStep for SweepStep {
                         checked_terminals: &terminals,
                     })
                     .await?;
+                cleanup.clean(&swept).await;
                 // The pass ends with this check and awaits nothing after it, so nothing comes
                 // between it and the op `monitor_pass` then calls.
                 match lease.capture() {
@@ -157,7 +167,10 @@ impl NativeStep for SweepStep {
 }
 
 /// The terminals of this machine's active runs, which the pass then reads as its own.
-async fn active_terminals(pool: &Pool, machine_id: Uuid) -> Result<Vec<Uuid>, RunReadError> {
+pub(crate) async fn active_terminals(
+    pool: &Pool,
+    machine_id: Uuid,
+) -> Result<Vec<Uuid>, RunReadError> {
     pool.read_snapshot(async |tx| {
         let rows = tx
             .query(

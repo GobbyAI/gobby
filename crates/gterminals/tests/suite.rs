@@ -22,6 +22,9 @@ mod host_lifecycle;
 #[path = "leases.rs"]
 mod leases;
 
+#[path = "local_spawn.rs"]
+mod local_spawn;
+
 #[path = "protocol_contract.rs"]
 mod protocol_contract;
 

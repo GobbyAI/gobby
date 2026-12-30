@@ -1,9 +1,9 @@
 //! The single SRT launch chokepoint (plan 2.5, ROADMAP decision 6).
 //!
-//! Every managed SRT launch goes through `prepare_launch_with`: the refusals run
-//! first, then the run directories, the private provider home, the compiled policy,
-//! the shared monitor, the policy files, and the preflight. `SandboxLaunch::wrap` is
-//! the only place a provider argv gets wrapped.
+//! `prepare_launch_assets` handles refusals, run directories, private provider homes,
+//! policy compilation, monitors, and policy files. Callers run `preflight` with the
+//! final environment before starting a child. `prepare_launch_with` does both steps
+//! for callers that use the sandbox environment and the ambient allowlist.
 
 #[cfg(unix)]
 pub(crate) use super::verify::restage::restage_srt_installation;
@@ -86,7 +86,7 @@ pub struct SandboxLaunch {
     pub provider_executable: PathBuf,
     /// Provider arguments the sandbox adds: codex only, `[]` for every other provider.
     pub provider_args: Vec<String>,
-    /// The complete run environment.
+    /// The run-owned environment values. The caller composes the rest of the launch environment.
     pub env: BTreeMap<String, String>,
     pub read_paths: Vec<PathBuf>,
     pub write_paths: Vec<PathBuf>,
@@ -150,6 +150,31 @@ pub fn prepare_launch_with(
     prompt_file: &Path,
     installation: &SrtInstallation,
 ) -> Result<SandboxLaunch, SandboxError> {
+    let launch = prepare_launch_assets(inputs, prompt_file, installation)?;
+    let mut env = launch.env.clone();
+    super::super::provider_env::apply_ambient(&mut env, &inputs.provider, &inputs.env);
+    preflight(&launch, &inputs.workspace, &env)?;
+    Ok(launch)
+}
+
+/// Builds a launch's assets and sandbox additions before the caller composes its environment.
+/// The caller must run `preflight` with that final environment before starting a child.
+#[cfg(unix)]
+pub(in crate::nodes::agents) fn prepare_launch_assets(
+    inputs: &PolicyInputs,
+    prompt_file: &Path,
+    installation: &SrtInstallation,
+) -> Result<SandboxLaunch, SandboxError> {
+    prepare_launch_assets_with_endpoint(inputs, prompt_file, installation, None)
+}
+
+#[cfg(unix)]
+pub(super) fn prepare_launch_assets_with_endpoint(
+    inputs: &PolicyInputs,
+    prompt_file: &Path,
+    installation: &SrtInstallation,
+    endpoint_host: Option<&str>,
+) -> Result<SandboxLaunch, SandboxError> {
     require_managed_srt(&inputs.sandbox)?;
     if inputs.provider == "grok" && inputs.platform == "linux" {
         return Err(SandboxError::new(
@@ -200,7 +225,7 @@ pub fn prepare_launch_with(
     }
 
     let mut run_inputs = inputs.clone();
-    run_inputs.env.extend(run_env);
+    run_inputs.env.extend(run_env.clone());
     let compiled = compile_policy(&run_inputs, &home_writes, &home_denies).map_err(lift)?;
     caches::recheck_cache_grants(&layout, &compiled.resolved.write_paths).map_err(lift)?;
     let gobby = inputs.gobby_home.as_path();
@@ -226,6 +251,14 @@ pub fn prepare_launch_with(
     }
 
     let mut resolved = compiled.resolved;
+    if let Some(host) = endpoint_host {
+        if !resolved.allowed_domains.iter().any(|domain| domain == host) {
+            resolved.allowed_domains.push(host.to_owned());
+        }
+        for credential in &mut resolved.credential_env_vars {
+            credential.inject_hosts = vec![host.to_owned()];
+        }
+    }
     // Resolved like every compiled grant, as Python resolves them before rendering.
     resolved
         .read_paths
@@ -252,7 +285,8 @@ pub fn prepare_launch_with(
     )
     .map_err(lift)?;
 
-    let mut env = compiled.env;
+    let mut env = run_env;
+    env.extend(compiled.launch_env);
     if let Some(dir) = &shim_dir {
         let existing = env.get("PATH").cloned().unwrap_or_default();
         let joined = if existing.is_empty() {
@@ -288,7 +322,7 @@ pub fn prepare_launch_with(
             gobby,
             &installation.node,
             &installation.runner,
-            &env,
+            &run_inputs.env,
             &run_key,
         )
         .map_err(|error| {
@@ -307,11 +341,11 @@ pub fn prepare_launch_with(
     let mux_tmpdir = if inputs.platform == "linux" {
         layout.tmp.clone()
     } else {
-        monitor::mux_tmpdir(gobby, &env).map_err(lift)?
+        monitor::mux_tmpdir(gobby, &run_inputs.env).map_err(lift)?
     };
     env.insert("GOBBY_SRT_TMPDIR".to_string(), paths::text(&mux_tmpdir));
 
-    let launch = SandboxLaunch {
+    Ok(SandboxLaunch {
         policy_hash: format!("{:x}", Sha256::digest(&settings_bytes)),
         node: installation.node.clone(),
         runner: installation.runner.clone(),
@@ -338,9 +372,7 @@ pub fn prepare_launch_with(
             .map(PathBuf::from)
             .collect(),
         run_socket_root: caches::native_cargo_grants(inputs, &layout).0,
-    };
-    preflight(&launch, &inputs.workspace)?;
-    Ok(launch)
+    })
 }
 
 /// Creates the run's directories, each private to the daemon user.
@@ -369,7 +401,11 @@ fn create_run_directories(layout: &caches::RunLayout, assets: &Path) -> Result<(
 
 /// `_preflight_srt`: the runner's `--preflight` must exit 0 within the bound.
 #[cfg(unix)]
-fn preflight(launch: &SandboxLaunch, workspace: &Path) -> Result<(), SandboxError> {
+pub(in crate::nodes::agents) fn preflight(
+    launch: &SandboxLaunch,
+    workspace: &Path,
+    env: &BTreeMap<String, String>,
+) -> Result<(), SandboxError> {
     if !launch.node.is_absolute() {
         return Err(SandboxError::new(
             "Node.js executable must have an absolute PATH spelling",
@@ -378,7 +414,7 @@ fn preflight(launch: &SandboxLaunch, workspace: &Path) -> Result<(), SandboxErro
     let mut command = launch.wrap(&[]);
     command.pop();
     command.push("--preflight".to_string());
-    run_preflight(&command, workspace, &launch.env, PREFLIGHT_TIMEOUT)
+    run_preflight(&command, workspace, env, PREFLIGHT_TIMEOUT)
 }
 
 /// Stderr kept from a preflight run: enough for a diagnostic line, never unbounded.
@@ -428,6 +464,7 @@ fn run_preflight(
     let mut child = Command::new(&command[0])
         .args(&command[1..])
         .current_dir(workspace)
+        .env_clear()
         .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -266,6 +266,14 @@ impl EffectAuthority {
         is(session_id, session) && is(project_id, project) && is(machine_id, machine)
     }
 
+    /// The agent run the verified claims name, if any.
+    pub(crate) fn claimed_run(&self) -> Option<&str> {
+        match &self.0 {
+            Kind::Agent { agent_run_id, .. } => agent_run_id.as_deref(),
+            Kind::ApiKey { .. } | Kind::Browser { .. } | Kind::DaemonOwned(_) => None,
+        }
+    }
+
     /// Whether this agent bearer speaks for the stored `(session, project, machine)` row as
     /// its run's recorded successor, after a `/clear` gave the run a new session while the
     /// pane kept its token. Consulted only where [`EffectAuthority::binds`] fails.

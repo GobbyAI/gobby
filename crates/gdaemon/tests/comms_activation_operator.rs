@@ -3,6 +3,7 @@
 mod agent_menu;
 mod answer_mailbox;
 mod approvals;
+mod browser_events;
 mod chat_replies;
 mod chat_turn;
 mod native_actions;
@@ -85,6 +86,7 @@ impl Rig {
             OperatorIoInputs {
                 stt_engine: engine,
                 chat_backend: None,
+                publisher: None,
                 transcript_roots: Vec::new(),
                 telegram_adapter: None,
             },
@@ -1597,6 +1599,7 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -1816,6 +1819,7 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 *factory_writer.lock().unwrap() = Some(writer.clone());
@@ -2095,6 +2099,7 @@ async fn agent_menu_refuses_a_channel_replaced_after_approval() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2806,6 +2811,7 @@ async fn reconnect_after_approval_refuses_the_old_press() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -2937,6 +2943,7 @@ async fn reconnect_during_the_insert_refuses_the_settled_press() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)
@@ -3050,6 +3057,7 @@ async fn one_batch_of_forty_presses_commits_every_switch() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
                 TelegramAdapter::with_api_root(&root, writer)

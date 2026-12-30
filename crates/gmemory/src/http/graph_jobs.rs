@@ -11,7 +11,12 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{GraphClearMode, Maintenance, jobs::Reservation, rebuild::GraphRun};
+use super::{
+    GraphClearMode, Maintenance,
+    http::query_flag,
+    jobs::Reservation,
+    rebuild::{GraphRun, empty_run},
+};
 use crate::{graph::prompts::PromptError, mcp::surface::class, store::StoreError};
 
 const REBUILD: &str = "/api/memories/graph/rebuild";
@@ -20,8 +25,7 @@ const CLEAR: &str = "/api/memories/graph/clear";
 #[derive(Deserialize)]
 struct RebuildQuery {
     project_id: Option<String>,
-    #[serde(default)]
-    background: bool,
+    background: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -43,21 +47,42 @@ async fn rebuild(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<RebuildQuery>,
 ) -> Response {
+    let background = match query_flag("background", query.background.as_deref()) {
+        Ok(background) => background,
+        Err(refusal) => return refusal.into_response(),
+    };
     if let Some(running) = service.jobs.coalesced() {
         return (StatusCode::ACCEPTED, Json(running)).into_response();
     }
     let project = match resolve_project(&service, query.project_id.as_deref()).await {
-        Ok(project) => project,
+        Ok(Lookup::All) => None,
+        Ok(Lookup::Found(project)) => Some(project),
+        Ok(Lookup::Absent) => return detail(StatusCode::NOT_FOUND, "Project not found"),
         Err(response) => return *response,
     };
-    let run = match service.prepare_graph().await {
-        Ok(Some(run)) => run.for_http(),
-        Ok(None) => {
+    if service.store.settings().graph_store().is_none() {
+        return uninitialized();
+    }
+    // Python loads the prompts per memory, so a rebuild without memories needs none.
+    let prepared = match service.has_graph_memories(project, false).await {
+        Ok(true) => match service.prepare_graph().await {
+            Ok(None) => return uninitialized(),
+            prepared => prepared,
+        },
+        Ok(false) => Ok(None),
+        Err(error) => {
+            tracing::warn!(
+                error_class = class(&error),
+                "Knowledge graph rebuild failed"
+            );
             return detail(
-                StatusCode::BAD_REQUEST,
-                "KnowledgeGraphService not initialized",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Knowledge graph rebuild failed",
             );
         }
+    };
+    let run = match prepared {
+        Ok(run) => run.map(GraphRun::for_http),
         Err(PromptError::Syntax { path }) => {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -83,7 +108,7 @@ async fn rebuild(
             return (StatusCode::ACCEPTED, Json(running)).into_response();
         }
     };
-    if query.background {
+    if background {
         let mut snapshot = service.jobs.snapshot();
         snapshot["started"] = json!(true);
         tokio::spawn(gobby_core::postgres_pool::FenceCapture::carry(async move {
@@ -97,10 +122,14 @@ async fn rebuild(
 async fn execute(
     service: Arc<Maintenance>,
     reservation: Reservation,
-    run: GraphRun,
+    run: Option<GraphRun>,
     project: Option<Uuid>,
 ) -> Response {
-    match service.run_graph(run, project, Some(&reservation)).await {
+    let result = match run {
+        Some(run) => service.run_graph(run, project, Some(&reservation)).await,
+        None => Ok(empty_run(&reservation)),
+    };
+    match result {
         Ok(result) => {
             reservation.finish(Some(result.clone()));
             Json(result).into_response()
@@ -123,15 +152,24 @@ async fn clear(
     Extension(service): Extension<Arc<Maintenance>>,
     Query(query): Query<ClearQuery>,
 ) -> Response {
-    let project = match resolve_project(&service, query.project_id.as_deref()).await {
-        Ok(project) => project,
+    let lookup = match resolve_project(&service, query.project_id.as_deref()).await {
+        Ok(lookup) => lookup,
         Err(response) => return *response,
     };
     let Some(graph) = service.store.settings().graph_store() else {
-        return detail(
-            StatusCode::BAD_REQUEST,
-            "KnowledgeGraphService not initialized",
-        );
+        return uninitialized();
+    };
+    let project = match lookup {
+        Lookup::All => None,
+        Lookup::Found(project) => Some(project),
+        // Python's report for a project that does not exist: there is nothing to clear.
+        Lookup::Absent => {
+            return Json(json!({
+                "success": true, "memories_marked_pending": 0,
+                "memories_deleted": 0, "entities_deleted": 0,
+            }))
+            .into_response();
+        }
     };
     let result = match graph.resolve(&service.context).await {
         Ok(graph) => {
@@ -157,15 +195,22 @@ async fn clear(
     }
 }
 
+/// The project a request names.
+enum Lookup {
+    All,
+    Found(Uuid),
+    Absent,
+}
+
 async fn resolve_project(
     service: &Maintenance,
     reference: Option<&str>,
-) -> Result<Option<Uuid>, Box<Response>> {
+) -> Result<Lookup, Box<Response>> {
     let Some(reference) = reference else {
-        return Ok(None);
+        return Ok(Lookup::All);
     };
-    match service.project(reference).await {
-        Ok(project) => Ok(Some(project)),
+    match service.existing_project(reference).await {
+        Ok(project) => Ok(project.map_or(Lookup::Absent, Lookup::Found)),
         Err(StoreError::NotFound | StoreError::Rejected(_)) => {
             Err(Box::new(detail(StatusCode::NOT_FOUND, "Project not found")))
         }
@@ -180,6 +225,13 @@ async fn resolve_project(
             )))
         }
     }
+}
+
+fn uninitialized() -> Response {
+    detail(
+        StatusCode::BAD_REQUEST,
+        "KnowledgeGraphService not initialized",
+    )
 }
 
 fn detail(status: StatusCode, message: &str) -> Response {

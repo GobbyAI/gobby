@@ -25,7 +25,7 @@ pub struct LaunchIdentity {
 }
 
 impl LaunchIdentity {
-    fn matches_payload(
+    pub(super) fn matches_payload(
         &self,
         project: &str,
         run: &str,

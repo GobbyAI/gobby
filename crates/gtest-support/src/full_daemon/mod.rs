@@ -37,10 +37,10 @@ mod terminal_host;
 use launch::{DEFAULT_BACKEND_SCRIPT, LaunchSpec, backend_command};
 pub use process::{GroupWatch, pid_alive};
 use process::{Identity, stop_daemon, stop_worker};
-pub use terminal_host::processes_in_run;
+pub use terminal_host::{ensure_gterm, processes_in_run};
 use terminal_host::{
-    ensure_gterm, group_snapshot, host_is_live, install_gterm, live_terminal_hosts, read_host_pid,
-    stop_strays, stop_terminal_host, terminal_host_children, worker_of,
+    group_snapshot, host_is_live, install_gterm, live_terminal_hosts, read_host_pid, stop_strays,
+    stop_terminal_host, terminal_host_children, worker_of,
 };
 
 /// The readiness URL path the daemon must answer 200 on.

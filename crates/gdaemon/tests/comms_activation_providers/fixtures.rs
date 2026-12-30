@@ -105,6 +105,7 @@ impl Rig {
         let operator = options.operator.unwrap_or(OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: None,
         });

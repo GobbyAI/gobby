@@ -164,6 +164,70 @@ fn nonzero_node_probe_is_refused_even_when_a_version_prints() -> Result<()> {
 }
 
 #[test]
+fn node_version_probe_does_not_inherit_the_parent_environment() -> Result<()> {
+    assert!(
+        ["CARGO_MANIFEST_DIR", "NEXTEST", "GOBBY_TEST_PROTECT"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some()),
+        "the test runner must supply an inherited-environment witness"
+    );
+    let dir = tempfile::tempdir()?;
+    let node = node_script(
+        dir.path(),
+        concat!(
+            "[ \"$1\" = --version ] || exit 1\n",
+            "if [ -n \"${CARGO_MANIFEST_DIR+x}${NEXTEST+x}${GOBBY_TEST_PROTECT+x}\" ]; then\n",
+            "    : > \"$0.inherited\"\n",
+            "    exit 1\n",
+            "fi\n",
+            "echo v22.12.0\n",
+        ),
+    )?;
+    let result = check_node_version(&node, HANG_GUARD);
+    assert!(
+        !node.with_extension("inherited").exists(),
+        "Node --version inherited a test runner marker"
+    );
+    result?;
+    Ok(())
+}
+
+#[test]
+fn node_version_probe_preserves_home_and_path_for_shims() -> Result<()> {
+    const FIXTURE_ROOT: &str = "GOBBY_TEST_NODE_VERSION_SHIM_ROOT";
+    if let Some(root) = std::env::var_os(FIXTURE_ROOT) {
+        let root = PathBuf::from(root);
+        let node = node_script(
+            &root,
+            concat!(
+                "[ \"$1\" = --version ] || exit 1\n",
+                "[ \"${HOME-}\" = /fixture-home ] || exit 1\n",
+                "[ \"${PATH-}\" = /fixture-bin ] || exit 1\n",
+                "[ -z \"${NODE_OPTIONS+x}\" ] || exit 1\n",
+                "echo v22.12.0\n",
+            ),
+        )?;
+        check_node_version(&node, HANG_GUARD)?;
+        fs::write(root.join("shim-verified"), "")?;
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let result = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "nodes::agents::sandbox::verify::tests::node_version_probe_preserves_home_and_path_for_shims",
+        ])
+        .env(FIXTURE_ROOT, root.path())
+        .env("HOME", "/fixture-home")
+        .env("PATH", "/fixture-bin")
+        .env("NODE_OPTIONS", "fixture-node-options")
+        .output()?;
+    assert!(result.status.success(), "shim verification failed");
+    assert!(root.path().join("shim-verified").try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn current_node_version_passes_and_old_version_is_refused() -> Result<()> {
     let current_dir = tempfile::tempdir()?;
     let current = node_script(current_dir.path(), "echo v22.12.0")?;

@@ -1,4 +1,4 @@
-//! Attachment of the final recovery outcome to the lease's periodic driver.
+//! Attachment of workerless recovery to the lease's periodic driver.
 
 use gobby_core::recovery_step::{Reached, RecoverySlot};
 use tokio::sync::watch;
@@ -29,7 +29,7 @@ impl BackendSupervisor {
                 generation: outcome.generation(),
                 lease_epoch: outcome.lease_epoch(),
                 succeeded: outcome.succeeded(),
-                retryable: outcome.retryable(),
+                retryable: outcome.retryable() && !outcome.retrying_dream_only(),
             },
             recovery.progress_watch(),
             loss.watch(),

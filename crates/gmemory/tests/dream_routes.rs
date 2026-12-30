@@ -159,6 +159,8 @@ async fn mcp_dream_status_matches_python() {
     assert_eq!(body["success"], true);
     assert_eq!(body["run"]["id"], json!(COMPLETED));
     assert_eq!(body["run"]["status"], "completed");
+    let created_at = body["run"]["created_at"].as_str().expect("creation time");
+    assert!(created_at.ends_with("+00:00"), "{created_at}");
     assert!(body["run"].get("checkpoint").is_some());
     assert!(body["run"].get("summary").is_some());
     let missing = family
@@ -387,6 +389,19 @@ async fn dream_trigger_matches_python() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let recording: Value = serde_json::from_str(include_str!(
+        "../../../tests/contracts/v3/memory_dream_dry_run_invalid.json"
+    ))
+    .expect("parse Python capture");
+    let (status, body) = request(
+        &router,
+        Method::POST,
+        ROOT,
+        recording["request"]["body"].clone(),
+    )
+    .await;
+    assert_eq!(json!(status.as_u16()), recording["response"]["status"]);
+    assert_eq!(body, recording["response"]["body"]);
 }
 
 #[tokio::test]
@@ -490,6 +505,10 @@ async fn dream_status_matches_python() {
     assert_eq!(body["run"]["project_id"], json!(PROJECT));
     assert_eq!(body["run"]["status"], "completed");
     assert_eq!(body["run"]["dry_run"], false);
+    for field in ["created_at", "updated_at"] {
+        let time = body["run"][field].as_str().expect("recorded time");
+        assert!(time.ends_with('Z'), "{field}: {time}");
+    }
     let (status, body) = request(
         &router,
         Method::GET,
@@ -764,22 +783,32 @@ async fn dream_confined_browser_can_read_status_but_cannot_trigger_or_revert() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["run"]["id"], json!(COMPLETED));
-    for id in [foreign, global, aggregate, UNKNOWN] {
-        let path = format!("{ROOT}/{id}?project_id={PROJECT}");
-        let (status, body) =
-            request_as(&router, Method::GET, &path, Value::Null, browser.clone()).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(
-            body,
-            json!({"detail": format!("Dream run not found: {id}")})
-        );
+    for id in [COMPLETED, foreign, global, aggregate] {
+        let path = format!("{ROOT}/{id}");
+        let operator = request(&router, Method::GET, &path, Value::Null).await;
+        assert_eq!(operator.0, StatusCode::OK);
+        assert_eq!(operator.1["run"]["id"], json!(id));
     }
     for id in [COMPLETED, foreign, global, aggregate] {
+        let path = format!("{ROOT}/{id}");
         let (status, body) =
-            request(&router, Method::GET, &format!("{ROOT}/{id}"), Value::Null).await;
+            request_as(&router, Method::GET, &path, Value::Null, browser.clone()).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["run"]["id"], json!(id));
     }
+    let (status, body) = request_as(
+        &router,
+        Method::GET,
+        &format!("{ROOT}/{UNKNOWN}"),
+        Value::Null,
+        browser.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        json!({"detail": format!("Dream run not found: {UNKNOWN}")})
+    );
     let (status, _) = request_as(&router, Method::POST, ROOT, json!({}), browser.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = request_as(

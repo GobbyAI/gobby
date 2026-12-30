@@ -1,11 +1,10 @@
 use axum::{
-    Extension, Json, Router,
+    Json, Router,
     extract::{Path, Query, State},
     http::StatusCode,
     middleware,
     routing::get,
 };
-use gobby_core::admission::Admission;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -22,8 +21,7 @@ use crate::{
     store::MemoryStore,
 };
 
-/// Graph reads preserve the caller gates. Graph and counts default an omitted selector
-/// to a confined browser's project.
+/// Graph reads preserve the caller gates and honor the project selector from the request.
 pub(super) fn router(ready: Option<ReadyState>) -> Router<StoreState> {
     let reads = Router::new()
         .route("/api/memories/graph", get(memory_graph))
@@ -59,7 +57,6 @@ struct EntityGraphQuery {
 
 async fn memory_graph(
     State(state): State<StoreState>,
-    Extension(caller): Extension<Admission>,
     Query(query): Query<MemoryGraphQuery>,
 ) -> Reply {
     let limit = integer(
@@ -72,30 +69,21 @@ async fn memory_graph(
     .map_err(|detail| invalid_query(vec![detail]))?;
     let store = state.get().ok_or_else(unavailable)?;
     let project = query.project_id.filter(|id| !id.is_empty());
-    crossrefs::memory_graph(
-        store,
-        admission::read_project(&caller, project.as_deref()),
-        limit,
-    )
-    .await
-    .map(Json)
-    .map_err(|cause| {
-        tracing::warn!(error_class = class(&cause), "Memory graph read failed");
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Memory graph lookup failed",
-        )
-    })
+    crossrefs::memory_graph(store, project.as_deref(), limit)
+        .await
+        .map(Json)
+        .map_err(|cause| {
+            tracing::warn!(error_class = class(&cause), "Memory graph read failed");
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Memory graph lookup failed",
+            )
+        })
 }
 
-async fn counts(
-    State(state): State<StoreState>,
-    Extension(caller): Extension<Admission>,
-    Query(query): Query<ProjectQuery>,
-) -> Reply {
+async fn counts(State(state): State<StoreState>, Query(query): Query<ProjectQuery>) -> Reply {
     let (_, config) = graph_store(&state).await?;
-    let project = admission::read_project(&caller, query.project_id.as_deref()).map(str::to_owned);
-    reads::counts(config, project)
+    reads::counts(config, query.project_id)
         .await
         .map(Json)
         .map_err(|failure| {

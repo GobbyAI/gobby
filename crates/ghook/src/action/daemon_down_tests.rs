@@ -165,14 +165,14 @@ fn spawned_outage_admits_recheck_and_hold_calls_for_every_cli() {
         let kind = DeliveryFailureKind::Connect;
         for input in &admitted {
             for hook in [pre, post] {
-                let action = crate::daemon_down::action_for(hook, &cfg, kind, input);
+                let action = crate::daemon_down::action_for(hook, &cfg, kind, input, false);
                 if action.as_ref().is_none_or(|a| a.exit_code != 0) {
                     failures.push(format!("{cli} {hook} {input}: {action:?}"));
                 }
             }
         }
         let prompt_action =
-            crate::daemon_down::action_for(prompt, &cfg, kind, &serde_json::Value::Null);
+            crate::daemon_down::action_for(prompt, &cfg, kind, &serde_json::Value::Null, false);
         if prompt_action.as_ref().is_none_or(|a| a.exit_code != 0) {
             failures.push(format!("{cli} {prompt}: {prompt_action:?}"));
         }
@@ -182,7 +182,7 @@ fn spawned_outage_admits_recheck_and_hold_calls_for_every_cli() {
             hold_call("gobby-agents", "spawn_agent"),
             serde_json::Value::Null,
         ] {
-            let action = crate::daemon_down::action_for(pre, &cfg, kind, &input);
+            let action = crate::daemon_down::action_for(pre, &cfg, kind, &input, false);
             if action.as_ref().is_none_or(|a| a.exit_code != 2) {
                 failures.push(format!("{cli} {pre} {input} should pause: {action:?}"));
             }
@@ -205,6 +205,7 @@ fn spawned_outage_admits_a_batch_of_admitted_calls() {
         &cfg,
         DeliveryFailureKind::Connect,
         &admitted,
+        false,
     );
     assert_eq!(action.map(|a| a.exit_code), Some(0));
 }

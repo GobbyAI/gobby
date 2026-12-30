@@ -8,6 +8,8 @@
 
 use super::common;
 
+#[path = "native_ws_transport/message_events.rs"]
+mod message_events;
 #[path = "native_ws_transport/restamping.rs"]
 mod restamping;
 
@@ -33,6 +35,7 @@ use gobby_daemon::front_door::{FrontDoor, FrontDoorState};
 use gobby_daemon::lifecycle::backend::BackendStatus;
 use gobby_daemon::websocket::broker::BroadcastBroker;
 use gobby_daemon::websocket::publish;
+use gobby_daemon::websocket::registry::WsRegistry;
 use gobby_daemon::websocket::subscriptions::EntryMode;
 use gobby_daemon::websocket::transport::{NativeWs, Site};
 use gobby_terminals::write_api::{TokenLease, TokenSlot};
@@ -324,22 +327,35 @@ impl KeyResolver for AnyKey {
 }
 
 async fn serve_public(native: NativeWs) -> SocketAddr {
+    serve_public_as(native, Some(caller()), None).await
+}
+
+/// Serves upgrades of `caller`, with the native socket families of `registry`.
+async fn serve_public_as(
+    native: NativeWs,
+    caller: Option<Caller>,
+    registry: Option<Arc<WsRegistry>>,
+) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind public listener");
     let addr = listener.local_addr().expect("public addr");
     tokio::spawn(async move {
         while let Ok((stream, peer)) = listener.accept().await {
-            let native = native.clone();
+            let (native, caller, registry) = (native.clone(), caller.clone(), registry.clone());
             tokio::spawn(async move {
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
-                    let native = native.clone();
+                    let (native, caller, registry) =
+                        (native.clone(), caller.clone(), registry.clone());
                     async move {
                         let mut request = request.map(Body::new);
                         // What the front door attaches to an admitted upgrade.
-                        request
-                            .extensions_mut()
-                            .insert(Admission::Admitted(caller()));
+                        if let Some(caller) = caller {
+                            request.extensions_mut().insert(Admission::Admitted(caller));
+                        }
+                        if let Some(registry) = registry {
+                            request.extensions_mut().insert(registry);
+                        }
                         let entry = if request.uri().path() == BROWSER {
                             EntryMode::Browser
                         } else {

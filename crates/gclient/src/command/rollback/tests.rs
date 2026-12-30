@@ -1051,12 +1051,31 @@ fn hold_status_escapes_the_stored_values() {
         now(),
     )
     .unwrap();
+    let mut stored = state(bin.path());
+    stored["hold"]["set_at"] = json!(format!("{NOW_TEXT}\r"));
+    stored["hold"]["expires_at"] = json!(format!("{FUTURE_TEXT}\n"));
+    fs::write(
+        bin.path().join("generations/state.json"),
+        serde_json::to_vec(&stored).unwrap(),
+    )
+    .unwrap();
 
     assert_eq!(
         rollback(bin.path(), &["hold", "status"]),
         printed(&format!(
-            "Hold (active) for task t\\u{{1b}}1 by session s\\u{{7}}1, set {NOW_TEXT}, expires {FUTURE_TEXT}.\n"
+            "Hold (active) for task t\\u{{1b}}1 by session s\\u{{7}}1, \
+             set {NOW_TEXT}\\r, expires {FUTURE_TEXT}\\n.\n"
         )),
+    );
+    assert_eq!(
+        rollback(
+            bin.path(),
+            &["hold", "set", "--task", "t-2", "--until", FUTURE_TEXT]
+        ),
+        failed(
+            1,
+            &format!("Error: hold is already set by task t\\u{{1b}}1 until {FUTURE_TEXT}\\n\n")
+        ),
     );
 }
 

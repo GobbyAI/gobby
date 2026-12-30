@@ -24,6 +24,8 @@ pub struct ReceiptRequest<'a> {
     pub agy_turn_budget: Option<AgyTurnBudget>,
     pub staged_effects: &'a StagedEffects,
     pub skip_empty_receipt: bool,
+    /// The mark of the start this delivery finished, removed with the receipt that carries it.
+    pub finished_start: Option<&'a str>,
 }
 
 /// Durable identity and optional budget count returned by the receipt owner.

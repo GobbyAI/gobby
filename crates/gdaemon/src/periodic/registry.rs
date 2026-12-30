@@ -17,12 +17,21 @@ pub use gobby_core::periodic::{
 /// Native steps that, once bound, carry their own error rule instead of the Python step's:
 /// `(group, step, skip_rest_on_error, error_scope)`. Keys use the same constants that
 /// [`super::natives::NATIVE_STEPS`] registers, so a rename fails to compile.
-pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[(
-    super::agent_monitor::GROUP,
-    super::run_recovery::RUN_RECOVERY_STEP,
-    false,
-    super::run_recovery::RUN_RECOVERY_SCOPE,
-)];
+pub(crate) const OWN_SCOPES: &[(&str, &str, bool, &str)] = &[
+    (
+        super::agent_monitor::GROUP,
+        super::run_recovery::RUN_RECOVERY_STEP,
+        false,
+        super::run_recovery::RUN_RECOVERY_SCOPE,
+    ),
+    #[cfg(unix)]
+    (
+        super::agent_monitor::GROUP,
+        super::acknowledged_stale_sweep::STEP,
+        false,
+        super::acknowledged_stale_sweep::STEP,
+    ),
+];
 
 /// A group's cadence when the driver times it itself: a native-only group, or the fallback
 /// for an op group whose iteration ended with no Python result.
@@ -94,7 +103,11 @@ impl GroupSpec {
         let first_run = if rule.first_run_from_interval {
             rule.interval(epoch).unwrap_or(self.cadence.first_run)
         } else {
-            self.cadence.first_run
+            rule.initial_delay_key
+                .and_then(|key| epoch.active_values.get(key))
+                .and_then(serde_json::Value::as_u64)
+                .map(Duration::from_secs)
+                .unwrap_or(self.cadence.first_run)
         };
         Some(first_run)
     }

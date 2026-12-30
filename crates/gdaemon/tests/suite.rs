@@ -11,6 +11,8 @@
 mod common;
 
 #[cfg(unix)]
+mod acknowledged_stale_sweep;
+#[cfg(unix)]
 mod admin_lifecycle;
 #[cfg(unix)]
 #[path = "agent_workspace_maintenance.rs"]

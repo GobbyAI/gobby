@@ -470,7 +470,13 @@ impl HostPorts for Ports {
         None
     }
 
-    fn set_context_route(&self, _: &TurnIdentity, _: &str) {}
+    fn set_context_route<'a>(
+        &'a self,
+        _: &'a TurnIdentity,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 
     fn plan_timed_out<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })

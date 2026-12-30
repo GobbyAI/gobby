@@ -21,7 +21,7 @@ use gobby_tasks::write::claim_transfer::{
 use serde_json::{Value, json};
 use tokio_postgres::Client;
 
-use support::{CHILD, PROJECT, ROOT, with_database_url};
+use support::{CHILD, FOREIGN_PROJECT, PROJECT, ROOT, with_database_url};
 
 const MACHINE: &str = "30000000-0000-4000-8000-000000000001";
 const FIRST: &str = "40000000-0000-4000-8000-000000000001";
@@ -98,6 +98,7 @@ struct Scripted {
     unavailable: Vec<String>,
     drift: Option<Drift>,
     interference: Option<(Arc<Client>, String)>,
+    interference_root: Option<&'static str>,
     asked: Mutex<Vec<(String, Vec<String>)>>,
     after_drift: Mutex<Option<Value>>,
 }
@@ -112,6 +113,7 @@ fn scripted(answers: &[(&str, Fingerprint)]) -> Scripted {
         unavailable: Vec::new(),
         drift: None,
         interference: None,
+        interference_root: None,
         asked: Mutex::new(Vec::new()),
         after_drift: Mutex::new(None),
     }
@@ -159,7 +161,11 @@ impl CheckoutProbe for Scripted {
                     *slot = after;
                 }
             }
-            if let Some((client, statements)) = &self.interference {
+            if let Some((client, statements)) = &self.interference
+                && self
+                    .interference_root
+                    .is_none_or(|expected| expected == root)
+            {
                 let applied = client
                     .batch_execute(&format!("SET lock_timeout = '2s'; {statements}"))
                     .await;
@@ -862,6 +868,156 @@ fn hand_off_adopts_only_the_trusted_root() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn hand_off_adopts_registered_sibling_checkouts() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        register_sibling_worktree(&client).await?;
+        client
+            .execute(
+                "INSERT INTO clones (id, project_id, machine_id, clone_path)
+                 VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3)",
+                &[&PROJECT, &MACHINE, &CLONE],
+            )
+            .await?;
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {
+                    CHECKOUT: {"main.rs": record(Some("main-digest"), 1.0)},
+                    WORKTREE: {
+                        "sibling.rs": record(Some("sibling-digest"), 2.0),
+                        "held.rs": record(None, 3.0),
+                        "changed.rs": record(Some("old-digest"), 4.0),
+                    },
+                    CLONE: {"clone.rs": record(Some("clone-digest"), 5.0)},
+                },
+                "session_dirty_file_checkouts": {
+                    CHECKOUT: ["main.rs"], WORKTREE: ["sibling.rs", "held.rs", "changed.rs"],
+                    CLONE: ["clone.rs"],
+                },
+                "task_live_edit_starts": {CHILD: {WORKTREE: {"held.rs": 3.0}}},
+            }),
+        )
+        .await?;
+        let probe = scripted(&[
+            ("main.rs", Fingerprint::Present("main-digest".into())),
+            ("sibling.rs", Fingerprint::Present("sibling-digest".into())),
+            ("held.rs", Fingerprint::Absent),
+            ("changed.rs", Fingerprint::Present("new-digest".into())),
+            ("clone.rs", Fingerprint::Present("clone-digest".into())),
+        ]);
+        let result = hand_off(&pool, &probe).await;
+        let recipient = assert_handed(&client, &result).await?;
+        assert_eq!(
+            recipient["task_edited_file_checkouts"][ROOT],
+            json!({CHECKOUT: ["main.rs"], WORKTREE: ["sibling.rs"], CLONE: ["clone.rs"]})
+        );
+        let mut asked = probe.asked();
+        asked.sort();
+        assert_eq!(
+            asked,
+            vec![
+                (CHECKOUT.to_owned(), vec!["main.rs".to_owned()]),
+                (CLONE.to_owned(), vec!["clone.rs".to_owned()]),
+                (
+                    WORKTREE.to_owned(),
+                    vec!["changed.rs".to_owned(), "sibling.rs".to_owned()],
+                ),
+            ]
+        );
+        assert_eq!(
+            recipient["task_live_edit_starts"][CHILD][WORKTREE],
+            json!({"held.rs": 3.0})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hand_off_skips_foreign_and_deleted_checkouts() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        const FOREIGN_ROOT: &str = "/synthetic/foreign-project";
+        const REMOTE_ROOT: &str = "/synthetic/remote-machine";
+        register_sibling_worktree(&client).await?;
+        client
+            .batch_execute(&format!(
+                "DELETE FROM worktrees WHERE worktree_path = '{WORKTREE}';
+                 WITH remote_machine AS (
+                     INSERT INTO machines (id, owner_user_id)
+                     SELECT gen_random_uuid(), owner_user_id FROM machines WHERE id = '{MACHINE}'
+                     RETURNING id
+                 )
+                 INSERT INTO worktrees (id, project_id, machine_id, worktree_path)
+                 SELECT gen_random_uuid(), '{PROJECT}'::uuid, id, '{REMOTE_ROOT}' FROM remote_machine
+                 UNION ALL SELECT gen_random_uuid(), '{FOREIGN_PROJECT}'::uuid, '{MACHINE}'::uuid, '{FOREIGN_ROOT}';"
+            ))
+            .await?;
+        let probe = scripted(&[("stale.rs", Fingerprint::Present("same-digest".into()))]);
+        let seeded = json!({
+            "session_unclaimed_edits": {
+                FOREIGN_ROOT: {"stale.rs": record(Some("same-digest"), 1.0)},
+                REMOTE_ROOT: {"stale.rs": record(Some("same-digest"), 2.0)},
+                WORKTREE: {"stale.rs": record(Some("same-digest"), 3.0)},
+            },
+            "session_dirty_file_checkouts": {
+                FOREIGN_ROOT: ["stale.rs"], REMOTE_ROOT: ["stale.rs"], WORKTREE: ["stale.rs"],
+            },
+        });
+        settles_unobserved(&client, &pool, &probe, seeded).await?;
+        assert!(probe.asked().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_sibling_worktree_deleted_during_the_read_refuses_without_writes() -> Result<()> {
+    with_hand_offs(async |client, pool| {
+        register_sibling_worktree(&client).await?;
+        seed_recipient(
+            &client,
+            json!({
+                "session_unclaimed_edits": {WORKTREE: {"sibling.rs": record(None, 1.0)}},
+                "session_dirty_file_checkouts": {WORKTREE: ["sibling.rs"]},
+            }),
+        )
+        .await?;
+        let before = snapshot(&client).await?;
+        let mut probe = scripted(&[("sibling.rs", Fingerprint::Absent)]);
+        probe.interference = Some((
+            client.clone(),
+            format!("DELETE FROM worktrees WHERE worktree_path = '{WORKTREE}'"),
+        ));
+        probe.interference_root = Some(WORKTREE);
+        let result = hand_off(&pool, &probe).await;
+        ensure!(
+            matches!(
+                result,
+                Err(TransferError::Refused(
+                    TransferRefusal::RecipientEditsChanged
+                ))
+            ),
+            "expected a recipient-edits conflict after deleting the sibling: {result:?}"
+        );
+        assert_eq!(
+            probe.asked(),
+            vec![(WORKTREE.to_owned(), vec!["sibling.rs".to_owned()])]
+        );
+        assert_eq!(snapshot(&client).await?, before);
+        Ok(())
+    })
+}
+
+async fn register_sibling_worktree(client: &Client) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, worktree_path)
+             VALUES (gen_random_uuid(), $1::text::uuid, $2::text::uuid, $3)",
+            &[&PROJECT, &MACHINE, &WORKTREE],
+        )
+        .await?;
+    Ok(())
 }
 
 /// A missing observation settles pending records and preserves dirty ownership.

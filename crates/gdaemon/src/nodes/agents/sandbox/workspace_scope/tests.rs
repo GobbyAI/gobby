@@ -125,6 +125,7 @@ fn write_grants_never_cover_shared_workspace_folders() -> Result<()> {
         operator_bootstrap: None,
         credential_authority_roots: Vec::new(),
         env: Default::default(),
+        explicit_provider_controls: Default::default(),
         provider_executable: None,
         allow_run_unix_sockets: false,
         daemon_port: 1,
@@ -139,6 +140,7 @@ fn write_grants_never_cover_shared_workspace_folders() -> Result<()> {
         persistent_workspace: false,
         read_all_agent_workspaces: false,
         predecessor_workspace_folders: Vec::new(),
+        endpoint_host: None,
     };
     let mut inputs = inputs;
     let root = gobby_home.join("agents_workspaces");

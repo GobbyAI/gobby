@@ -8,6 +8,8 @@ use super::cli_golden::CliGolden;
 use super::{projects, OperatorClient, OperatorOutput};
 use crate::mock_daemon::MockDaemon;
 
+#[path = "projects_refresh_verb.rs"]
+mod refresh;
 #[path = "projects_repair_verb.rs"]
 mod repair;
 

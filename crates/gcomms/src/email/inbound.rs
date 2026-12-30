@@ -6,7 +6,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use mail_parser::{DecodeProblems, HeaderName, HeaderValue, MessageParser, PartFlags, PartKind};
+use mail_parser::{
+    DecodeProblems, HeaderName, HeaderValue, MessageParser, MessagePart, PartFlags, PartKind,
+};
 use serde_json::{Map, Value, json};
 use tokio::time::{Instant, timeout_at};
 
@@ -19,8 +21,6 @@ use crate::attachment_send::attachment_cap;
 
 /// Limit work in a cycle while allowing rotation to progress past rejected mail.
 const MAX_UIDS_PER_POLL: usize = 16;
-/// Bound MIME tree storage and processing even when the wire bytes fit the fetch budget.
-const MAX_MIME_PARTS: usize = 128;
 /// Bound diagnostic state for a mailbox regardless of how long it stays connected.
 const MAX_REJECTION_DIAGNOSTIC_UIDS: usize = 256;
 
@@ -385,20 +385,16 @@ fn admit(
     file_budget: &mut usize,
 ) -> Result<(InboundMessage, BTreeMap<usize, RetainedFile>), &'static str> {
     let parsed = MessageParser::default()
-        .max_parts(MAX_MIME_PARTS)
         .parse(raw)
         .ok_or("malformed_mime")?;
-    if parsed.parts().any(|part| {
-        part.flags().intersects(
-            PartFlags::FALLBACK_DELIMITER
-                | PartFlags::MISSING_DELIMITER
-                | PartFlags::NO_BLANK_LINE
-                | PartFlags::UNTERMINATED
-                | PartFlags::LIMIT_REACHED
-                | PartFlags::NESTING_LIMIT
-                | PartFlags::HEADER_LIMIT,
-        )
-    }) {
+    // Structural recovery can still produce usable parts. A parser limit leaves
+    // content unparsed, so acknowledging that message could lose its body or files.
+    let parser_limits =
+        PartFlags::LIMIT_REACHED | PartFlags::NESTING_LIMIT | PartFlags::HEADER_LIMIT;
+    if parsed
+        .parts()
+        .any(|part| part.flags().intersects(parser_limits))
+    {
         return Err("malformed_mime");
     }
     let from = parsed.from().ok_or("invalid_sender")?;
@@ -515,21 +511,27 @@ fn admit(
 }
 
 fn body(parsed: &mail_parser::Message<'_>) -> Result<(String, &'static str), &'static str> {
-    let plain = parsed
+    if let Some(part) = parsed
         .text_body()
-        .find(|part| matches!(part.kind(), PartKind::Text) && !part.is_attachment());
-    let html = || {
-        parsed
-            .html_body()
-            .find(|part| matches!(part.kind(), PartKind::Html) && !part.is_attachment())
-    };
-    let (part, content_type) = match plain {
-        Some(part) => (Some(part), "text/plain"),
-        None => (html(), "text/html"),
-    };
-    let Some(part) = part else {
-        return Ok((String::new(), "text/plain"));
-    };
+        .find(|part| matches!(part.kind(), PartKind::Text) && !part.is_attachment())
+    {
+        return Ok((decode_body(part)?, "text/plain"));
+    }
+    let mut content_type = "text/plain";
+    for part in parsed
+        .html_body()
+        .filter(|part| matches!(part.kind(), PartKind::Html) && !part.is_attachment())
+    {
+        content_type = "text/html";
+        let text = decode_body(part)?;
+        if !text.is_empty() {
+            return Ok((text, content_type));
+        }
+    }
+    Ok((String::new(), content_type))
+}
+
+fn decode_body(part: MessagePart<'_>) -> Result<String, &'static str> {
     let (text, problems) = part.text_checked().ok_or("malformed_body")?;
     if problems.intersects(
         DecodeProblems::MALFORMED_TRANSFER_ENCODING | DecodeProblems::UNKNOWN_TRANSFER_ENCODING,
@@ -537,7 +539,7 @@ fn body(parsed: &mail_parser::Message<'_>) -> Result<(String, &'static str), &'s
         return Err("malformed_body");
     }
     mime::validate_body(&text).map_err(|_| "oversize_body")?;
-    Ok((text.into_owned(), content_type))
+    Ok(text.into_owned())
 }
 
 pub(super) fn valid_id(value: &str) -> Option<&str> {

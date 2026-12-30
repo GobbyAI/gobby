@@ -15,12 +15,15 @@
 
 pub mod composer_ledger;
 pub mod control;
+#[cfg(unix)]
+pub mod direct_pane_refs;
 pub mod family;
 pub mod frames;
 pub mod hold;
 pub mod host;
 pub mod inventory;
 pub mod leases;
+pub mod local_spawn;
 pub mod native_seat;
 pub mod native_write;
 pub mod reconcile;
