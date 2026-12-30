@@ -37,6 +37,7 @@ use crate::hooks_ingress::{
     context, door_with, known_key, observe,
 };
 
+#[path = "hooks_node_door/archived_call.rs"]
 mod archived_call;
 
 const REPLAY: &str = "/api/nodes/hooks/replay";
