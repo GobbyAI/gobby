@@ -4,14 +4,27 @@
 use std::fmt::Write;
 use std::path::Path;
 
-#[cfg(unix)]
-use gobby_core::pid_file::{probe_daemon_lock, ProbeState};
 use gobby_core::{activation, local_token::AGENT_API_TOKEN_ENV};
+#[cfg(unix)]
+use gobby_core::{
+    bootstrap::HubDatabaseBootstrap,
+    child::{
+        self, Capture, Captured, ChildSpec, Cleanup, EnvPolicy, LeaderExit, RunOutcome, RunSpec,
+    },
+    pid_file::{probe_daemon_lock, CheckedDaemonIdentity, ProbeState},
+};
 
 use super::operator::OperatorOutput;
 use super::operator_dispatch::OperatorContext;
 #[cfg(unix)]
-use super::{restart::host::prove_start, start, stop};
+use super::{
+    daemon_probe::serving_daemon,
+    offline_operation::{original_daemon_gone, Interrupt},
+    operator::OperatorClient,
+    protected_runs::clear_proved_runs,
+    restart::host::prove_start,
+    start, stop,
+};
 
 const HELD: &str = "Native archives are not active yet. Use the Python gobby command.";
 #[cfg(unix)]
@@ -159,7 +172,9 @@ async fn execute_admitted(
             verb,
             arguments,
             context,
-            async || stop::run_with_admission(&[], context, || None).await,
+            async |original, bootstrap, interrupt| {
+                stop_for_archive(context, original, bootstrap, interrupt).await
+            },
             async || start::start(&[], context, true).await,
         )
         .await
@@ -177,7 +192,19 @@ async fn unpack_with_lifecycle(
     stop: impl AsyncFnOnce() -> OperatorOutput,
     start: impl AsyncFnOnce() -> OperatorOutput,
 ) -> OperatorOutput {
-    transact(Verb::Unpack, arguments, context, stop, start).await
+    transact(
+        Verb::Unpack,
+        arguments,
+        context,
+        async move |_, _, interrupt| {
+            if let Err(reason) = interrupt.arm() {
+                return error(&reason);
+            }
+            stop().await
+        },
+        start,
+    )
+    .await
 }
 
 #[cfg(unix)]
@@ -185,23 +212,32 @@ async fn transact(
     verb: Verb,
     arguments: &[String],
     context: &OperatorContext,
-    stop: impl AsyncFnOnce() -> OperatorOutput,
+    stop: impl AsyncFnOnce(&CheckedDaemonIdentity, &HubDatabaseBootstrap, &Interrupt) -> OperatorOutput,
     start: impl AsyncFnOnce() -> OperatorOutput,
 ) -> OperatorOutput {
     let pid_file = context.gobby_home.join("gobby.pid");
-    let was_running = match probe_daemon_lock(&pid_file) {
-        Ok(ProbeState::Daemon) => true,
-        Ok(ProbeState::Absent) => false,
+    let original = match probe_daemon_lock(&pid_file) {
+        Ok(ProbeState::Daemon) => match stop::checked_identity(pid_file.clone()).await {
+            Ok(Some(original)) => Some(original),
+            Ok(None) => {
+                return error("Cannot prove the daemon identity before archive maintenance.")
+            }
+            Err(reason) => return error(&reason),
+        },
+        Ok(ProbeState::Absent) => None,
         Ok(_) | Err(_) => {
             return error("Cannot prove the daemon state before archive maintenance.")
         }
     };
     let mut output = OperatorOutput::default();
-    if was_running {
-        if let Err(reason) = prove_start(context, false, &mut output).await {
-            return error(&reason);
+    let bootstrap = if original.is_some() {
+        match prove_start(context, false, &mut output).await {
+            Ok(bootstrap) => Some(bootstrap),
+            Err(reason) => return error(&reason),
         }
-    }
+    } else {
+        None
+    };
     let mut arguments = arguments.to_vec();
     let mut preview = launch(verb, &arguments, context, true).await;
     if preview.exit == OVERWRITE_REFUSAL && verb == Verb::Unpack {
@@ -219,29 +255,31 @@ async fn transact(
     if preview.exit != 0 {
         return preview;
     }
-    if !was_running {
-        return launch(verb, &arguments, context, false).await;
-    }
-
-    let stopped = stop().await;
-    let stop_failed = stopped.exit != 0;
-    append(&mut output, stopped);
-    if stop_failed {
-        if matches!(probe_daemon_lock(&pid_file), Ok(ProbeState::Absent)) {
-            append(&mut output, start().await);
-        } else {
+    let interrupt = Interrupt::default();
+    let daemon_was_stopped = if let (Some(original), Some(bootstrap)) = (original, bootstrap) {
+        let stopped = stop(&original, &bootstrap, &interrupt).await;
+        let stop_failed = stopped.exit != 0;
+        append(&mut output, stopped);
+        if stop_failed && !matches!(original_daemon_gone(pid_file, original).await, Ok(true)) {
             let _ = writeln!(output.stderr, "Run `gobby stop --wait` or `gobby stop --force` explicitly before retrying {}. Use `gobby start` to recover an interrupted stop.", verb.name());
+            return output;
         }
-        return output;
+        true
+    } else {
+        false
+    };
+    if output.exit == 0 {
+        let (archive, keep_stopped) = launch_offline(verb, &arguments, context, &interrupt).await;
+        append(&mut output, archive);
+        if keep_stopped {
+            let _ = writeln!(
+                output.stderr,
+                "Check the archive operation before running `gobby start`."
+            );
+            return output;
+        }
     }
-    let archive = launch(verb, &arguments, context, false).await;
-    let unpack_may_have_written = verb == Verb::Unpack && archive.exit == UNPACK_MAY_HAVE_WRITTEN;
-    append(&mut output, archive);
-    if unpack_may_have_written {
-        let _ = writeln!(
-            output.stderr,
-            "Unpack may have changed the installation. After checking the restore, run `gobby start`."
-        );
+    if !daemon_was_stopped {
         return output;
     }
     let restarted = start().await;
@@ -249,6 +287,156 @@ async fn transact(
         let _ = writeln!(output.stderr, "Run `gobby start` to recover the daemon.");
     }
     append(&mut output, restarted);
+    output
+}
+
+#[cfg(unix)]
+async fn stop_for_archive(
+    context: &OperatorContext,
+    original: &CheckedDaemonIdentity,
+    bootstrap: &HubDatabaseBootstrap,
+    interrupt: &Interrupt,
+) -> OperatorOutput {
+    let configured = match context.daemon_url() {
+        Ok(configured) => configured,
+        Err(failure) => return error(&failure.message),
+    };
+    let port = super::restart::seat_address(&configured)
+        .map_or(bootstrap.daemon_port, |address| address.port());
+    let pid_file = context.gobby_home.join("gobby.pid");
+    let prove_original = async || match serving_daemon(&pid_file, port).await? {
+        Some(current) if current == *original => Ok(()),
+        _ => {
+            Err("Cannot prove the original daemon and its listener before archive shutdown".into())
+        }
+    };
+    if let Err(reason) = prove_original().await {
+        return error(&reason);
+    }
+    let url = gobby_core::daemon_url::local_daemon_url(&bootstrap.bind_host, port);
+    let client = match OperatorClient::for_local_listener(&url, &context.gobby_home) {
+        Ok(client) => client,
+        Err(failure) => return error(&failure.message),
+    };
+    let mut output = OperatorOutput::default();
+    if !clear_proved_runs(
+        &client,
+        async || prove_original().await,
+        false,
+        false,
+        |message, failed| stop::step(&mut output, message, failed),
+    )
+    .await
+    {
+        output.exit = 1;
+        return output;
+    }
+    if let Err(reason) = stop::stop_checked(context, &client, original, false, false, async || {
+        prove_original().await?;
+        interrupt.arm()?;
+        if interrupt.token().is_cancelled() {
+            return Err("Archive maintenance was interrupted before shutdown".into());
+        }
+        Ok(())
+    })
+    .await
+    {
+        append(&mut output, error(&reason));
+        return output;
+    }
+    stop::step(&mut output, "Daemon stopped", false);
+    output
+}
+
+#[cfg(unix)]
+async fn launch_offline(
+    verb: Verb,
+    arguments: &[String],
+    context: &OperatorContext,
+    interrupt: &Interrupt,
+) -> (OperatorOutput, bool) {
+    let daemon = match context.gdaemon() {
+        Ok(daemon) => daemon,
+        Err(failure) => return (error(&failure.message), false),
+    };
+    if let Err(reason) = interrupt.arm() {
+        return (error(&reason), false);
+    }
+    let words = std::iter::once(verb.name()).chain(arguments.iter().map(String::as_str));
+    let child = ChildSpec::new(daemon.path().as_os_str(), &context.cwd)
+        .args(words)
+        .env(
+            std::env::vars_os().collect(),
+            EnvPolicy::Inherit {
+                remove: &["GOBBY_ARCHIVE_PREFLIGHT"],
+                overlay: start::launch_environment(context),
+            },
+        );
+    let spec = RunSpec {
+        child,
+        stdin: None,
+        stdout: Capture::Uncapped,
+        stderr: Capture::Uncapped,
+        leader_exit: LeaderExit::Return,
+    };
+    let (code, capture, cleanup, unpack_may_have_written) =
+        match child::run_cooperative(spec, interrupt.token().clone()).await {
+            RunOutcome::Exited {
+                code,
+                capture,
+                cleanup,
+            } => (code, capture, cleanup, code == UNPACK_MAY_HAVE_WRITTEN),
+            RunOutcome::Signaled {
+                signal,
+                capture,
+                cleanup,
+            } => (signal.saturating_add(128), capture, cleanup, true),
+            RunOutcome::Cancelled { capture, cleanup } => {
+                let mut output = archive_output(1, capture);
+                if cleanup == Cleanup::Unconfirmed {
+                    append(
+                        &mut output,
+                        error("Archive child cleanup could not be confirmed"),
+                    );
+                    return (output, true);
+                }
+                append(
+                    &mut output,
+                    error("Archive maintenance was interrupted before launch"),
+                );
+                return (output, false);
+            }
+            RunOutcome::SpawnFailed(failure) => {
+                return (
+                    error(&format!("Could not run gdaemon {}: {failure}", verb.name())),
+                    false,
+                );
+            }
+            RunOutcome::TimedOut { .. } | RunOutcome::StageUnmet { .. } => {
+                return (error("Archive child cleanup could not be confirmed"), true);
+            }
+        };
+    let mut output = archive_output(code, capture);
+    if cleanup == Cleanup::Unconfirmed {
+        append(
+            &mut output,
+            error("Archive child cleanup could not be confirmed"),
+        );
+        return (output, true);
+    }
+    (output, verb == Verb::Unpack && unpack_may_have_written)
+}
+
+#[cfg(unix)]
+fn archive_output(code: i32, capture: Captured) -> OperatorOutput {
+    let mut output = OperatorOutput {
+        exit: code,
+        stdout: String::from_utf8_lossy(&capture.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&capture.stderr).into_owned(),
+    };
+    if let Some(failure) = capture.io {
+        append(&mut output, error(&failure.to_string()));
+    }
     output
 }
 
