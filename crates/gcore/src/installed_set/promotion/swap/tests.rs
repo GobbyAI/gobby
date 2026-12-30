@@ -446,6 +446,7 @@ fn companion_swap_uses_signed_inode_and_records_unsigned_receipt() {
         assert_eq!(report.promoted, [name], "{report:?}");
         assert!(report.failure.is_none(), "{report:?}");
         assert_eq!(fs::read(install.binary(name)).unwrap(), b"signed");
+        assert!(!install.binary("gobby").exists());
         assert_eq!(
             fs::metadata(install.binary(name)).unwrap().ino(),
             staged_inode
@@ -461,6 +462,36 @@ fn companion_swap_uses_signed_inode_and_records_unsigned_receipt() {
             super::super::release::file_digest(&install.binary(name)).unwrap()
         );
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn client_swap_refreshes_the_activated_alias() {
+    use std::os::unix::fs::MetadataExt;
+
+    let install = Install::new();
+    let (staged, identity) = stage_companion(&install, "gclient");
+    let alias = install.binary("gobby");
+    let stamp = install.bin.join(".gobby-source-sha256");
+    fs::write(&alias, b"outgoing alias").unwrap();
+    fs::write(&stamp, format!("{}\n", "a".repeat(64))).unwrap();
+    let outgoing = fs::File::open(&alias).unwrap();
+
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+
+    assert_eq!(report.promoted, ["gclient"], "{report:?}");
+    assert!(report.failure.is_none(), "{report:?}");
+    assert_eq!(fs::read(&alias).unwrap(), b"signed");
+    assert_ne!(
+        fs::metadata(&alias).unwrap().ino(),
+        outgoing.metadata().unwrap().ino()
+    );
+    assert_eq!(
+        fs::read_to_string(stamp).unwrap().trim(),
+        identity.artifact_sha256
+    );
 }
 
 #[test]
