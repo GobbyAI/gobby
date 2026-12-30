@@ -39,6 +39,8 @@ const GMCP_BUILD: &str = "cargo build --release --locked -p gobby-mcp";
 const GTERM_BUILD: &str = "cargo build --release --locked -p gobby-terminal --features vt-engine";
 const CATALOG_TEST: &str = "cargo test --locked -p gobby-core --features postgres \
      --test catalog_manifest_freshness catalog_manifest_is_fresh_for_embedded_assets -- --exact";
+/// Stands in for the isolated hub's address. Nothing connects to it.
+const SCHEMA_TEST_DATABASE: &str = "bench-schema-test-database";
 
 /// A workspace whose `cargo` installs ready-made stubs, and an older installed set.
 struct Bench {
@@ -69,6 +71,7 @@ impl Bench {
             search_path: Some(format!("{}:/usr/bin:/bin", base.join("tools").display()).into()),
             session: None,
             daemon_url: Some("http://127.0.0.1:0".into()),
+            cargo_target_dir: None,
         };
         let bench = Self { root, context };
         bench.bootstrap("bind_host: 127.0.0.1\n", 0o600);
@@ -124,11 +127,17 @@ esac
     }
 
     fn cargo(&self) {
+        let configured = self.context.cargo_target_dir.as_deref();
+        let target = self
+            .context
+            .cwd
+            .join(configured.unwrap_or("target".as_ref()));
         let script = format!(
             r#"#!/bin/sh
 printf 'cargo %s\n' "$*" >> '{trace}'
 if test "$1" = test; then
     test -n "$GOBBY_EXPECTED_SCHEMA_IDENTITY" && test -z "${{UPDATE_GCORE_SCHEMA_MANIFEST+x}}" || exit 92
+    test "$DATABASE_URL" = '{SCHEMA_TEST_DATABASE}' || {{ echo 'foreign catalog database' >&2; exit 95; }}
     if test -f '{control}/catalog-fails'; then echo 'stale catalog manifest' >&2; exit 1; fi
     if test -f '{control}/catalog-runs-nothing'; then
         echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured'
@@ -140,8 +149,8 @@ if test "$1" = test; then
 fi
 test "$1" = build || exit 93
 # Never write into the target directory of the test run itself.
-test "$CARGO_TARGET_DIR" = '{root}/target' || {{ echo 'foreign target directory' >&2; exit 94; }}
-/bin/mkdir -p '{root}/target/release'
+test "$CARGO_TARGET_DIR" = '{target}' || {{ echo 'foreign target directory' >&2; exit 94; }}
+/bin/mkdir -p '{target}/release'
 for argument in "$@"; do
     if test -f '{control}'/"fail-$argument"; then echo "synthetic $argument failure" >&2; exit 101; fi
     case "$argument" in
@@ -153,9 +162,10 @@ for argument in "$@"; do
     gobby-terminal) name=gterm ;;
     *) continue ;;
     esac
-    test -f '{root}/target/release'/"$name" || /bin/cp -p '{stubs}'/"$name" '{root}/target/release'/"$name"
+    test -f '{target}/release'/"$name" || /bin/cp -p '{stubs}'/"$name" '{target}/release'/"$name"
 done
 "#,
+            target = target.display(),
             trace = self.path("trace").display(),
             control = self.path("control").display(),
             root = self.context.cwd.display(),
@@ -327,6 +337,11 @@ impl<'a> BenchHost<'a> {
 }
 
 impl Host for BenchHost<'_> {
+    /// `DATABASE_URL` is not set, so the catalog test must get the schema-test one.
+    fn variable(&self, name: &str) -> Option<OsString> {
+        (name == "GOBBY_SCHEMA_TEST_DATABASE_URL").then(|| SCHEMA_TEST_DATABASE.into())
+    }
+
     fn admission(&self) -> Option<&'static str> {
         let Some(left) = self.admitted.get().checked_sub(1) else {
             return Some("spawned_agent_refused: bench seat");
@@ -612,10 +627,15 @@ fn every_early_refusal_changes_nothing() {
 
     // The catalog proof, then the sources it was built from.
     for (control, expected) in [
-        ("catalog-fails", "stale catalog manifest"),
+        (
+            "catalog-fails",
+            "stale catalog manifest. Start the isolated test hub or set \
+             GOBBY_SCHEMA_TEST_DATABASE_URL; regenerate stale catalog/identity carriers",
+        ),
         (
             "catalog-runs-nothing",
-            "mandatory catalog manifest freshness test did not run",
+            "mandatory catalog manifest freshness test did not run. Start the isolated test hub or \
+             set GOBBY_SCHEMA_TEST_DATABASE_URL",
         ),
         (
             "source-changes",
@@ -768,8 +788,11 @@ fn a_cutover_promotes_the_whole_set() {
 
 #[test]
 fn a_failed_companion_keeps_the_daemon() {
-    // gterm changes under the cutover's feet once the new daemon runs.
-    let bench = Bench::open();
+    // gterm changes under the cutover's feet once the new daemon runs. This set is built into, and
+    // promoted from, a configured directory.
+    let mut bench = Bench::open();
+    bench.context.cargo_target_dir = Some("configured".into());
+    bench.cargo();
     let change_gterm = || {
         bench.foreign_receipt("gterm");
         Ok(())
@@ -808,6 +831,12 @@ fn a_failed_companion_keeps_the_daemon() {
     for name in ["gcode", "gdaemon", "ghook", "gmcp", "gclient"] {
         assert_eq!(bench.installed(name), bench.built(name), "{name}");
     }
+    let candidate = bench.context.cwd.join("configured/release/gdaemon");
+    assert!(
+        trace[3].contains(&format!("--candidate {}", candidate.display())),
+        "{trace:?}"
+    );
+    assert!(!bench.context.cwd.join("target").exists());
 
     // An unbuilt gclient costs only gclient.
     let bench = Bench::open();

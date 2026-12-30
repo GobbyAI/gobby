@@ -12,6 +12,7 @@ fn context(home: &Path) -> OperatorContext {
         search_path: Some(home.join("bin").into_os_string()),
         session: None,
         daemon_url: None,
+        cargo_target_dir: None,
     }
 }
 

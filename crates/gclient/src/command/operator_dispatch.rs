@@ -46,6 +46,8 @@ pub struct OperatorContext {
     pub session: Option<String>,
     /// The daemon to ask, instead of the one that the environment and bootstrap file name.
     pub daemon_url: Option<String>,
+    /// Where Cargo is told to build, as Python's `cargo_release_dir`. Relative to `cwd`.
+    pub cargo_target_dir: Option<OsString>,
 }
 
 impl OperatorContext {
@@ -62,6 +64,10 @@ impl OperatorContext {
             search_path: std::env::var_os("PATH"),
             session: std::env::var("GOBBY_SESSION_ID").ok(),
             daemon_url: None,
+            cargo_target_dir: ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .find(|value| !value.is_empty()),
         })
     }
 

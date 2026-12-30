@@ -12,6 +12,8 @@ mod tests;
 /// What a cutover asks of the daemon that is running now.
 #[cfg(all(test, unix))]
 trait Host {
+    /// A database variable of this process. Kept out of the context, whose `Debug` would print it.
+    fn variable(&self, name: &str) -> Option<std::ffi::OsString>;
     /// Why this caller may not activate a daemon.
     fn admission(&self) -> Option<&'static str>;
     /// Refuses while a restart-protected run is active, or waits for it.
