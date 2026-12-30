@@ -76,24 +76,28 @@ fn a_cut_short_stop_leaves_a_replacement() {
     });
 }
 
-/// Neither the sweep's own verdict nor a stored intent stops a terminal that is not proven to
-/// be the run's own.
+/// The sweep asks the host nothing about a terminal that is not proven to be the run's own, so
+/// one that becomes its own meanwhile adds no output to the run. One that leaves the run while
+/// it is captured is not stopped.
 #[test]
 fn a_terminal_of_another_owner_is_not_stopped() {
     fixture(async |world| {
         let own = world.run(1, expired()).await;
         let found = world.run(2, healthy()).await;
-        let mut panes = Vec::new();
+        let lost = world.run(3, expired()).await;
+        let owned_by = |run: Uuid, owner: &str| {
+            let terminal = terminal_of(run);
+            format!("UPDATE terminals SET agent_run_id = {owner} WHERE id = '{terminal}'")
+        };
+        let gained = Pane::new(Presence::Here).meanwhile(owned_by(own, &format!("'{own}'")));
+        let taken = Pane::new(Presence::Here).meanwhile(owned_by(lost, "NULL"));
+        let panes = [
+            world.terminal(own, gained).await,
+            world.terminal(found, Pane::new(Presence::Here)).await,
+            world.terminal(lost, taken).await,
+        ];
         for run in [own, found] {
-            panes.push(world.terminal(run, Pane::new(Presence::Here)).await);
-            execute(
-                world.pool,
-                &format!(
-                    "UPDATE terminals SET agent_run_id = NULL WHERE id = '{}'",
-                    terminal_of(run)
-                ),
-            )
-            .await;
+            execute(world.pool, &owned_by(run, "NULL")).await;
         }
         intend(world, found, Some("cancel")).await;
         let mut sweep = UnhealthySweep::default();
@@ -102,9 +106,12 @@ fn a_terminal_of_another_owner_is_not_stopped() {
         let second = world.pass(&mut sweep).await;
 
         assert!(first.ended.is_empty() && second.ended.is_empty());
-        assert_eq!([panes[0].stops(), panes[1].stops()], [0, 0]);
+        assert_eq!(
+            panes.map(|pane| pane.effects()),
+            [vec![], vec![], vec!["capture"]]
+        );
         let mut left = Vec::new();
-        for run in [own, found] {
+        for run in [own, found, lost] {
             let stored = world.stored(run).await;
             left.push((stored.status, stored.action));
         }
@@ -112,7 +119,8 @@ fn a_terminal_of_another_owner_is_not_stopped() {
             left,
             [
                 ("running".to_owned(), None),
-                ("running".to_owned(), Some("cancel".to_owned()))
+                ("running".to_owned(), Some("cancel".to_owned())),
+                ("running".to_owned(), None)
             ]
         );
     });

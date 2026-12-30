@@ -3203,6 +3203,71 @@ fn a_retry_of_a_cut_short_retry_leaves_a_replacement() {
     fixture.teardown();
 }
 
+/// An intent names its attempt beside whatever metadata an older release stored, read as
+/// `normalize_resume_metadata` in `src/gobby/agents/resume_metadata.py` reads it.
+#[test]
+fn an_intent_beside_old_metadata_leaves_a_replacement() {
+    let fixture = Fixture::new();
+    let kept = json!({"provider_cli_mode": "synthetic"});
+    let cases = [
+        (json!(kept.to_string()), kept.clone()),
+        (kept.clone(), kept),
+        (json!("synthetic"), json!({})),
+        (json!(["synthetic"]), json!({})),
+        (json!(7), json!({})),
+        (json!(null), json!({})),
+    ];
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let mut named = Vec::new();
+    for (id, (metadata, expected)) in (751..).zip(cases) {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET resume_metadata_json = '{metadata}' WHERE id = '{run_id}'"
+        ));
+        let outcome = terminate(
+            &fixture,
+            &stuck,
+            &termination(run_id, TerminalAction::Cancel),
+        );
+        assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+        let mut stored = stored_run(&fixture, run_id)["resume_metadata_json"].take();
+        let marker = stored
+            .as_object_mut()
+            .and_then(|stored| stored.remove("terminal_intent_attempt"));
+        named.push((metadata, marker.is_some(), stored, expected));
+        fixture.change_binding(&format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+            terminal_for(run_id)
+        ));
+    }
+    let mut retried = Vec::new();
+    for candidate in candidates(&fixture, 10) {
+        let terminal = FakeTerminal::live();
+        let (outcome, _) = retry(&fixture, &terminal, &candidate, [0, 0], false);
+        let run = stored_run(&fixture, candidate.run_id);
+        retried.push((
+            matches!(outcome, Ok(None)),
+            terminal.calls().is_empty(),
+            run["status"].clone(),
+            run["pending_terminal_action"].clone(),
+        ));
+    }
+    fixture.teardown();
+    for (metadata, marked, stored, expected) in &named {
+        assert!(marked, "{metadata}");
+        assert_eq!(stored, expected, "{metadata}");
+    }
+    assert_eq!(
+        retried,
+        vec![(true, true, json!("running"), Value::Null); named.len()]
+    );
+}
+
 /// Replaces the terminal attempt [`RUN`] was on when its intent was stored, then retries.
 #[track_caller]
 fn assert_a_retry_leaves_a_replacement(fixture: &Fixture, stored: TerminalAction) {
