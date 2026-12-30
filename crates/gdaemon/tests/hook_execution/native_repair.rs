@@ -1,6 +1,4 @@
-//! Row 23 of plan 27005 (addendum 5244a): through the production door, a Codex terminal hook
-//! runs the lanes' automatic terminal repair on its saved native seat. A Claude terminal hook
-//! and a Codex SessionEnd run none.
+//! Automatic terminal repair through the production hook door.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -24,6 +22,8 @@ const CODEX_SEAT: &str = "61616161-2222-4333-8444-555555555555";
 const CODEX_EXTERNAL: &str = "codex-seat-external";
 const CLAUDE_SEAT: &str = "62626262-2222-4333-8444-555555555555";
 const CLAUDE_EXTERNAL: &str = "claude-seat-external";
+const BOUND_CLAUDE_SEAT: &str = "63636363-2222-4333-8444-555555555555";
+const BOUND_CLAUDE_EXTERNAL: &str = "bound-claude-seat-external";
 
 /// Records the id of each session the door asks it to repair.
 #[derive(Default)]
@@ -87,18 +87,23 @@ fn hook(
         .header(session)
 }
 
-/// Row 23 (FAIL at RED: the lanes attach no automatic terminal repair, so the Codex prompt
-/// repairs nothing). Each case runs on its own door, whose lanes carry a recording repair and
-/// whose Codex observations port is the fixture's, so a Codex hook takes the Codex step. A
-/// Codex terminal prompt asks it once, for its own session. A Claude terminal prompt and a
-/// Codex SessionEnd never ask it. Every delivery is accepted.
+/// Terminal prompts ask the repair service for their own session when eligible. A Claude
+/// session with a durable holder and a Codex SessionEnd skip that service.
 #[test]
-fn door_runs_native_repair_for_codex_terminal_only() -> Result<()> {
+fn door_routes_native_repair_for_codex_and_unbound_claude() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     terminal_seat(&hub, CODEX_SEAT, CODEX_EXTERNAL, "codex")?;
     terminal_seat(&hub, CLAUDE_SEAT, CLAUDE_EXTERNAL, "claude")?;
+    terminal_seat(&hub, BOUND_CLAUDE_SEAT, BOUND_CLAUDE_EXTERNAL, "claude")?;
+    connect_readwrite_without_grant(hub.database.url())?.batch_execute(&format!(
+        "INSERT INTO terminals
+             (id, backend, ownership, state, spawn_key, machine_id, project_id, session_id)
+         VALUES ('64646464-2222-4333-8444-555555555555', 'native', 'gobby', 'pending',
+                 'bound-claude', '{HUB}', '{PROJECT}', '{BOUND_CLAUDE_SEAT}');"
+    ))?;
     let codex = (CODEX_SEAT, CODEX_EXTERNAL);
     let claude = (CLAUDE_SEAT, CLAUDE_EXTERNAL);
+    let bound_claude = (BOUND_CLAUDE_SEAT, BOUND_CLAUDE_EXTERNAL);
     let cases = [
         (
             "codex prompt",
@@ -112,6 +117,16 @@ fn door_runs_native_repair_for_codex_terminal_only() -> Result<()> {
                 "user-prompt-submit",
                 "UserPromptSubmit",
                 claude,
+            ),
+        ),
+        (
+            "bound claude prompt",
+            hook(
+                &hub,
+                "claude",
+                "user-prompt-submit",
+                "UserPromptSubmit",
+                bound_claude,
             ),
         ),
         (
@@ -139,7 +154,8 @@ fn door_runs_native_repair_for_codex_terminal_only() -> Result<()> {
         seen,
         [
             ("codex prompt", true, vec![uuid(CODEX_SEAT)?]),
-            ("claude prompt", true, Vec::new()),
+            ("claude prompt", true, vec![uuid(CLAUDE_SEAT)?]),
+            ("bound claude prompt", true, Vec::new()),
             ("codex end", true, Vec::new()),
         ]
     );

@@ -4,10 +4,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_core::periodic::NativeStop;
+use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::telemetry::{Sample, SampleValue, Telemetry};
 use gobby_core::write_fence::WriteFence;
-use gobby_pipelines::executions::{ExecutionStore, StepStatus};
+use gobby_pipelines::executions::{ExecutionStatus, ExecutionStore, StepStatus};
 use gobby_test_support::database::RunDatabase;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -17,6 +18,8 @@ use crate::periodic::registry::SegmentSpec;
 
 const DEPLOYMENT: &str = "pipeline-maintenance-fixture";
 const PROJECT: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000001);
+const MACHINE: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000003);
+const OTHER_MACHINE: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000004);
 const STOPPED_OWNER: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000005);
 const STOPPED_CLAIM: Uuid = Uuid::from_u128(0xd0274470_0000_4000_8000_000000000007);
 
@@ -113,9 +116,9 @@ impl Fixture {
         let client = self.pool.get().await?;
         client
             .execute(
-                "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status)
-                 VALUES ($1, $2, $3, 'waiting_approval')",
-                &[&id, &name, &PROJECT],
+                "INSERT INTO pipeline_executions (id, pipeline_name, project_id, status, created_at)
+                 VALUES ($1, $2, $3, 'waiting_approval', $4)",
+                &[&id, &name, &PROJECT, &started],
             )
             .await?;
         client
@@ -157,8 +160,8 @@ impl Fixture {
         client
             .execute(
                 "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status)
-                 VALUES ($1, $2, 'd0274470-0000-4000-8000-000000000003', 'pipeline', $3, 'active')",
-                &[&child, &external_id, &PROJECT],
+                 VALUES ($1, $2, $3, 'pipeline', $4, 'active')",
+                &[&child, &external_id, &MACHINE, &PROJECT],
             )
             .await?;
         client
@@ -170,13 +173,29 @@ impl Fixture {
         Ok(child)
     }
 
-    async fn seed_claim_owners(&self) -> Result<()> {
+    async fn seed_machine(&self) -> Result<()> {
         self.pool.get().await?.batch_execute(
             "INSERT INTO users (id, email, name, password_hash) VALUES
                  ('d0274470-0000-4000-8000-000000000002', 'pipeline-maintenance@example.test', 'Fixture', 'fixture');
              INSERT INTO machines (id, hostname, owner_user_id) VALUES
-                 ('d0274470-0000-4000-8000-000000000003', 'pipeline-maintenance-test', 'd0274470-0000-4000-8000-000000000002');
-             INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES
+                 ('d0274470-0000-4000-8000-000000000003', 'pipeline-maintenance-test', 'd0274470-0000-4000-8000-000000000002');",
+        ).await?;
+        Ok(())
+    }
+
+    async fn owner_batch(&self, sql: &'static str) -> Result<()> {
+        let url = self.database.url().to_owned();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            connect_readwrite_without_grant(&url)?.batch_execute(sql)?;
+            Ok(())
+        })
+        .await?
+    }
+
+    async fn seed_claim_owners(&self) -> Result<()> {
+        self.seed_machine().await?;
+        self.pool.get().await?.batch_execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status) VALUES
                  ('d0274470-0000-4000-8000-000000000004', 'live', 'd0274470-0000-4000-8000-000000000003', 'codex', 'd0274470-0000-4000-8000-000000000001', 'active'),
                  ('d0274470-0000-4000-8000-000000000005', 'stopped', 'd0274470-0000-4000-8000-000000000003', 'codex', 'd0274470-0000-4000-8000-000000000001', 'stopped');
              INSERT INTO tasks (id, project_id, title, seq_num, path_cache, claimed_by_session_id) VALUES
@@ -270,6 +289,27 @@ async fn approval_expiry_replays_python_cutoff_and_continues_after_row_failure()
     Ok(())
 }
 
+async fn wait_for_row_lock_waiter(fixture: &Fixture, blocker: i32) -> Result<()> {
+    let monitor = fixture.pool.get().await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked: bool = monitor
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                     WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
+                    &[&blocker],
+                )
+                .await?
+                .try_get(0)?;
+            if blocked {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await
+    .context("no transaction reached the held row lock")?
+}
+
 #[tokio::test]
 async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row() -> Result<()> {
     let fixture = Fixture::open().await?;
@@ -294,25 +334,9 @@ async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row()
     let (pass, drain) = tokio::join!(
         fixture.maintenance.expire(fixture.at, Some(&stop), &sink),
         async {
-            let monitor = fixture.pool.get().await?;
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    let blocked: bool = monitor
-                        .query_one(
-                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid)))",
-                            &[&blocker],
-                        )
-                        .await?
-                        .try_get(0)?;
-                    if blocked {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .context("expiry did not reach the held step row")??;
+            wait_for_row_lock_waiter(&fixture, blocker)
+                .await
+                .context("expiry did not reach the held step row")?;
             signal.send(true)?;
             held.commit().await?;
             Ok::<_, anyhow::Error>(())
@@ -330,6 +354,233 @@ async fn stop_during_expiry_closes_the_committed_child_and_leaves_the_next_row()
         .await?
         .try_get(0)?;
     assert_eq!(status, "deleted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_closes_the_child_after_a_crash_between_expiry_and_close() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_machine().await?;
+    let execution = fixture.seed_expiry("crash-before-child-close", 61).await?;
+    let child = fixture.seed_pipeline_child(execution).await?;
+    let client = fixture.pool.get().await?;
+    let step: i32 = client
+        .query_one(
+            "SELECT id FROM step_executions WHERE execution_id = $1",
+            &[&execution],
+        )
+        .await?
+        .try_get(0)?;
+    drop(client);
+    let store = ExecutionStore::new(Arc::clone(&fixture.pool), Some(PROJECT));
+    // Leave the durable state at the boundary between expiry and session closure.
+    store.expire_approval_timeout(step, execution).await?;
+    assert_expired_child_recovers(&fixture, execution, child).await?;
+
+    let interrupted = fixture.seed_expiry("interrupted-child", 61).await?;
+    let interrupted_child = fixture.seed_pipeline_child(interrupted).await?;
+    store
+        .update_execution_status(interrupted, ExecutionStatus::Interrupted, None, None)
+        .await?;
+    assert_eq!(
+        fixture.expiry_row(interrupted).await?["execution"],
+        "interrupted"
+    );
+    assert_eq!(child_status(&fixture, interrupted_child).await?, "active");
+    let fence = WriteFence::new(DEPLOYMENT, 2);
+    let restarted = Maintenance::new(Arc::clone(&fixture.pool), &fence).context("restart lease")?;
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    assert_eq!(
+        restarted
+            .recover_closed_children(fixture.at, MACHINE, &sink)
+            .await?,
+        1
+    );
+    assert_eq!(child_status(&fixture, interrupted_child).await?, "deleted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_closes_the_child_after_lease_loss_before_close_admission() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_machine().await?;
+    let execution = fixture.seed_expiry("lease-lost-before-close", 61).await?;
+    let child = fixture.seed_pipeline_child(execution).await?;
+    let client = fixture.pool.get().await?;
+    let step: i32 = client
+        .query_one(
+            "SELECT id FROM step_executions WHERE execution_id = $1",
+            &[&execution],
+        )
+        .await?
+        .try_get(0)?;
+    drop(client);
+    let store = ExecutionStore::new(Arc::clone(&fixture.pool), Some(PROJECT));
+    store.expire_approval_timeout(step, execution).await?;
+    assert_eq!(
+        fixture.expiry_row(execution).await?["execution"],
+        "cancelled"
+    );
+    fixture.pool.revoke_fence();
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    assert!(
+        fixture
+            .maintenance
+            .close_child(execution, fixture.at, &sink)
+            .await
+            .is_err()
+    );
+    assert!(
+        fixture
+            .maintenance
+            .recover_closed_children(fixture.at, MACHINE, &sink)
+            .await
+            .is_err()
+    );
+    assert_eq!(child_status(&fixture, child).await?, "active");
+    assert_expired_child_recovers(&fixture, execution, child).await
+}
+
+#[tokio::test]
+async fn restart_preserves_a_child_that_becomes_active_during_the_lock_wait() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_machine().await?;
+    let execution = fixture
+        .seed_expiry("activity-before-recovery-close", 61)
+        .await?;
+    let child = fixture.seed_pipeline_child(execution).await?;
+    let mut client = fixture.pool.get().await?;
+    let step: i32 = client
+        .query_one(
+            "SELECT id FROM step_executions WHERE execution_id = $1",
+            &[&execution],
+        )
+        .await?
+        .try_get(0)?;
+    let store = ExecutionStore::new(Arc::clone(&fixture.pool), Some(PROJECT));
+    store.expire_approval_timeout(step, execution).await?;
+    assert_eq!(
+        fixture.expiry_row(execution).await?["execution"],
+        "cancelled"
+    );
+    assert_eq!(child_status(&fixture, child).await?, "active");
+
+    let held = client.transaction().await?;
+    let blocker: i32 = held
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await?
+        .try_get(0)?;
+    held.query_one(
+        "SELECT id FROM sessions WHERE id = $1 FOR NO KEY UPDATE",
+        &[&child],
+    )
+    .await?;
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    let (recovery, refresh) = tokio::join!(
+        fixture
+            .maintenance
+            .recover_closed_children(fixture.at, MACHINE, &sink),
+        async {
+            wait_for_row_lock_waiter(&fixture, blocker)
+                .await
+                .context("recovery did not reach the held session row")?;
+            held.execute(
+                "UPDATE sessions SET last_activity = $2 WHERE id = $1",
+                &[&child, &fixture.at],
+            )
+            .await?;
+            held.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        },
+    );
+    refresh?;
+    assert_eq!(recovery?, 0);
+    assert_eq!(child_status(&fixture, child).await?, "active");
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_retries_closing_an_expired_child_after_a_failed_close_write() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed_machine().await?;
+    let execution = fixture.seed_expiry("failed-child-close", 61).await?;
+    let child = fixture.seed_pipeline_child(execution).await?;
+    fixture
+        .owner_batch(
+            "CREATE FUNCTION fixture_refuse_child_close() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'synthetic child close write failure'; END;
+             $$;
+             CREATE TRIGGER fixture_refuse_child_close BEFORE UPDATE OF status ON sessions
+             FOR EACH ROW WHEN (NEW.status = 'deleted')
+             EXECUTE FUNCTION fixture_refuse_child_close();",
+        )
+        .await?;
+    assert_eq!(run_expiry(&fixture.maintenance, fixture.at).await?, 1);
+    assert_eq!(child_status(&fixture, child).await?, "active");
+    fixture
+        .owner_batch(
+            "DROP TRIGGER fixture_refuse_child_close ON sessions;
+             DROP FUNCTION fixture_refuse_child_close();",
+        )
+        .await?;
+    assert_expired_child_recovers(&fixture, execution, child).await
+}
+
+async fn child_status(fixture: &Fixture, child: Uuid) -> Result<String> {
+    Ok(fixture
+        .pool
+        .get()
+        .await?
+        .query_one("SELECT status FROM sessions WHERE id = $1", &[&child])
+        .await?
+        .try_get(0)?)
+}
+
+async fn assert_expired_child_recovers(
+    fixture: &Fixture,
+    execution: Uuid,
+    child: Uuid,
+) -> Result<()> {
+    assert_eq!(
+        fixture.expiry_row(execution).await?["execution"],
+        "cancelled"
+    );
+    assert_eq!(child_status(fixture, child).await?, "active");
+    fixture
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE deployment_runtime SET fencing_epoch = 2 WHERE deployment_token = $1",
+            &[&DEPLOYMENT],
+        )
+        .await?;
+    let fence = WriteFence::new(DEPLOYMENT, 2);
+    fixture.pool.rebind_fence(fence.clone());
+    let restarted = Maintenance::new(Arc::clone(&fixture.pool), &fence).context("restart lease")?;
+    assert_eq!(run_expiry(&restarted, fixture.at).await?, 0);
+    assert_eq!(child_status(fixture, child).await?, "active");
+    let sink: gobby_sessions::mutate::StatusSink = Arc::new(|_| {});
+    assert_eq!(
+        restarted
+            .recover_closed_children(fixture.at, OTHER_MACHINE, &sink)
+            .await?,
+        0
+    );
+    assert_eq!(child_status(fixture, child).await?, "active");
+    assert_eq!(
+        restarted
+            .recover_closed_children(fixture.at, MACHINE, &sink)
+            .await?,
+        1
+    );
+    assert_eq!(child_status(fixture, child).await?, "deleted");
+    assert_eq!(
+        restarted
+            .recover_closed_children(fixture.at, MACHINE, &sink)
+            .await?,
+        0
+    );
     Ok(())
 }
 

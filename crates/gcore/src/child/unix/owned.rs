@@ -144,6 +144,34 @@ impl Watched {
         self.stop_inner(ladder, false).await
     }
 
+    pub(in crate::child) async fn finish_stop(
+        &mut self,
+        _ladder: StopLadder,
+    ) -> Result<(), ChildError> {
+        if matches!(self.stop, StopState::Confirmed) {
+            return Ok(());
+        }
+        let channel = self.channel.as_mut().ok_or(ChildError::CleanupFailed)?;
+        // Signal owner loss without giving up the read end that proves the group is gone.
+        // On macOS an exited peer can make shutdown fail even with a buffered receipt.
+        let _ = channel.shutdown().await;
+        if !matches!(self.stop, StopState::Reading(_) | StopState::Unconfirmed(_)) {
+            self.stop = StopState::Reading(Vec::new());
+        }
+        let (StopState::Reading(reply) | StopState::Unconfirmed(reply)) = &mut self.stop else {
+            return Err(ChildError::CleanupFailed);
+        };
+        while let LaunchReply::Stopped { confirmed } = read_reply(channel, reply).await? {
+            if confirmed {
+                self.stop = StopState::Confirmed;
+                self.channel = None;
+                return Ok(());
+            }
+            reply.clear();
+        }
+        Err(ChildError::CleanupFailed)
+    }
+
     pub(in crate::child) async fn stop_checked(
         &mut self,
         ladder: StopLadder,

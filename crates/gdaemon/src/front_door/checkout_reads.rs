@@ -68,9 +68,12 @@ pub(super) async fn serve(
     else {
         return node_checkout_missing();
     };
+    let Some(marker_limit) = binding.marker_limit() else {
+        return node_checkout_missing();
+    };
     let root = binding.root_path;
     let verified = tokio::task::spawn_blocking(move || {
-        let held = hold_registered_root(&home, &root, project)?;
+        let held = hold_registered_root(&home, &root, project, marker_limit)?;
         Some((root, held))
     })
     .await;

@@ -369,7 +369,9 @@ impl CompareBackend {
                 None
             };
             let result = native.map(|invoked| match invoked {
-                Invoked::Dispatched(value) | Invoked::Refused(value) => value,
+                Invoked::Dispatched(value) | Invoked::Panicked(value) | Invoked::Refused(value) => {
+                    value
+                }
             });
             // The record ends in a write to the ledger file, so it runs on the blocking pool.
             compare.detach(move |compare| compare.record(ledger, result.as_ref(), Some(&python)));

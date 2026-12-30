@@ -10,6 +10,7 @@ pub mod classifier;
 pub mod config;
 mod config_documents;
 mod config_patch;
+pub mod config_publication;
 pub mod config_write;
 mod conninfo;
 pub mod embedding_switch;
@@ -28,6 +29,7 @@ mod prompt_variables;
 pub mod prompts;
 pub mod pystr;
 pub mod pyyaml;
+pub mod reserved_names;
 mod secret_routes;
 pub mod secret_write;
 pub mod secrets;
@@ -44,6 +46,7 @@ pub use config_patch::invalid_value_body;
 pub use config_patch::{ConfigPatchAuthority, ConfigPatchDecision, ConfigPatcher};
 pub use grant::{Fence as GrantFence, read_fence as read_grant_fence};
 pub use presentation::{GrantRevocationLookupError, grant_principal_revoked};
+pub use secret_routes::{OfflineSecretDeletion, delete_offline_secret, save_offline_secret};
 pub use signed_family::{RUNTIME_SIGNED, RuntimeSignedFamily};
 
 use std::future::Future;
@@ -73,6 +76,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode};
 use axum::routing::{MethodFilter, MethodRouter, on, post};
 use gobby_core::admission::{self, Admission, CallerClass};
+use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{FamilyContext, lifecycle::HookError};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, ForwardScreen, ProxiedCheck, RouteFamily};
@@ -421,6 +425,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for RuntimeFamily {
 
     fn name(&self) -> &'static str {
         "runtime"
+    }
+    fn default_backend(&self) -> RouteBackend {
+        RouteBackend::Native
     }
     fn prefixes(&self) -> &'static [&'static str] {
         &["/api/runtime", "/api/config"]

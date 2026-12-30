@@ -11,11 +11,13 @@ pub(crate) mod agent_spawn_facts;
 pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
+pub mod feedback_reviewer;
 pub mod feedback_tools;
 pub use agent_tools::coordination_wait;
 #[cfg(unix)]
 pub mod agy_activation;
 pub use agent_tools::install_assignment_notifier;
+mod active_config;
 pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
 pub mod ai_transport;
@@ -96,8 +98,11 @@ mod plans_registry;
 pub mod provider_project_hooks;
 mod retention;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod run_cleanup;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run_terminal;
 pub mod serve;
+mod session_liveness;
 #[cfg(unix)]
 pub mod session_terminals;
 pub mod sessions_jobs;

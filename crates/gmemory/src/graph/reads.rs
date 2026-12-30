@@ -3,13 +3,14 @@ use std::{
     time::Duration,
 };
 
-use gobby_core::falkor::GraphClient;
+use gobby_core::{falkor::GraphClient, project::GLOBAL_PROJECT_ID};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{GraphQueryError, VECTOR_QUERY, nonempty};
 use crate::{
     config::GraphRead,
+    mcp::surface::class,
     search::{embed, open_graph, run_cypher},
     store::{MemoryStore, Result as StoreResult},
 };
@@ -21,6 +22,10 @@ const BACKING: &str = "UNWIND $keys AS entity_key
     WHERE ((e.project_id = $project_id AND e.is_global = false) OR e.is_global = true)
       AND ((m.project_id = $project_id AND m.is_global = false) OR m.is_global = true)
     RETURN e.entity_key AS entity_key, collect(DISTINCT m.memory_id) AS memory_ids";
+/// Every memory link of the entities, whatever scope the graph stores: PostgreSQL decides.
+const MEMORY_LINKS: &str = "UNWIND $keys AS entity_key
+    MATCH (:_Entity {entity_key: entity_key})-[:MENTIONED_IN]->(m:Memory)
+    RETURN entity_key, collect(DISTINCT m.memory_id) AS memory_ids";
 const SUBSTRING: &str = "MATCH (n:_Entity) WHERE toLower(n.name) CONTAINS toLower($query)
     AND ((n.project_id = $project_id AND n.is_global = false) OR n.is_global = true)
     RETURN n.entity_key AS entity_key, n.name AS name, n.entity_type AS entity_type,
@@ -238,26 +243,23 @@ async fn visualize(
             if let Err(error) =
                 filter_active(store, project_id.as_deref(), &mut graph, &backing).await
             {
-                log::warn!("Active backing lookup failed for memory graph: {error}");
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Active backing lookup failed for memory graph"
+                );
                 return Err(ReadError::Backing);
             }
         }
-        Err(failure) => {
-            log::warn!("Graph backing lookup failed for memory graph: {failure:?}");
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Graph backing lookup failed for memory graph");
             return Err(ReadError::Backing);
         }
     }
     Ok(json!({"entities": graph.entities, "relationships": graph.relationships}))
 }
 
-async fn filter_active(
-    store: &MemoryStore,
-    project_id: Option<&str>,
-    graph: &mut EntityGraph,
-    backing: &[Value],
-) -> StoreResult<()> {
-    let links: HashMap<&str, Vec<Uuid>> = backing
-        .iter()
+fn memory_links(rows: &[Value]) -> HashMap<&str, Vec<Uuid>> {
+    rows.iter()
         .filter_map(|row| {
             let key = nonempty(row, "entity_key")?;
             let ids = row["memory_ids"]
@@ -267,7 +269,16 @@ async fn filter_active(
                 .collect();
             Some((key, ids))
         })
-        .collect();
+        .collect()
+}
+
+async fn filter_active(
+    store: &MemoryStore,
+    project_id: Option<&str>,
+    graph: &mut EntityGraph,
+    backing: &[Value],
+) -> StoreResult<()> {
+    let links = memory_links(backing);
     let ids: Vec<Uuid> = links
         .values()
         .flatten()
@@ -416,8 +427,8 @@ pub(super) async fn search(
     search_in(store, Some(project_id), query, limit).await
 }
 
-/// Entities in `project_id` plus global ones. No project keeps global entities only, as
-/// Python's `search_graph` does (reader.py:197-203).
+/// Entities in `project_id` plus global ones; without a project, global ones only. Python asks
+/// for global entities too, but its filter drops them (reader.py:957-962).
 pub(crate) async fn search_in(
     store: &MemoryStore,
     project_id: Option<&str>,
@@ -429,23 +440,29 @@ pub(crate) async fn search_in(
         return json!({"success": true, "results": []});
     };
     let Ok(config) = config.resolve(store.family_context()).await else {
-        log::warn!("Knowledge graph search credential unavailable");
+        tracing::warn!("Knowledge graph search credential unavailable");
         return json!({"success": true, "results": []});
     };
     let vector = settings
         .vector(store.pool())
         .await
         .and_then(|vector| vector.embedding);
+    let caller = project_id;
     let project_id = project_id.map(str::to_owned);
     let query = query.to_owned();
-    let result = blocking(move || {
+    let found = blocking(move || {
         let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
+        // Beside the caller's entities both queries return global ones, which the writers store
+        // under the fixed global project.
         let allowed = |row: &Value| {
-            row["project_id"].is_null() || row["project_id"].as_str() == project_id.as_deref()
+            row["project_id"].is_null()
+                || row["project_id"] == GLOBAL_PROJECT_ID
+                || row["project_id"].as_str() == project_id.as_deref()
         };
+        let mut rows = Vec::new();
         if let Some(embedding) =
             vector.and_then(|binding| embed(&binding.config, &query, binding.dim))
-            && let Ok(mut rows) = run_cypher(
+            && let Ok(similar) = run_cypher(
                 &mut client,
                 VECTOR_QUERY,
                 &json!({
@@ -455,44 +472,95 @@ pub(crate) async fn search_in(
                 None,
             )
         {
+            rows = similar;
             rows.retain(|row| {
                 allowed(row)
                     && nonempty(row, "entity_key").is_some()
                     && nonempty(row, "name").is_some()
             });
-            if !rows.is_empty() {
-                for row in &mut rows {
-                    if nonempty(row, "entity_type").is_none() {
-                        row["entity_type"] = json!("entity");
-                    }
+            for row in &mut rows {
+                if nonempty(row, "entity_type").is_none() {
+                    row["entity_type"] = json!("entity");
                 }
-                return Ok(rows);
             }
         }
-        let mut rows = run_cypher(
-            &mut client,
-            SUBSTRING,
-            &json!({
-                "query": query, "project_id": project_id, "limit": limit,
-            }),
-            None,
-        )?;
-        rows.retain(allowed);
-        Ok(rows)
+        if rows.is_empty() {
+            rows = run_cypher(
+                &mut client,
+                SUBSTRING,
+                &json!({
+                    "query": query, "project_id": project_id, "limit": limit,
+                }),
+                None,
+            )?;
+            rows.retain(allowed);
+        }
+        let keys: Vec<_> = rows
+            .iter()
+            .filter_map(|row| nonempty(row, "entity_key"))
+            .collect();
+        let links = if keys.is_empty() {
+            Vec::new()
+        } else {
+            run_cypher(&mut client, MEMORY_LINKS, &json!({"keys": keys}), None)?
+        };
+        Ok((rows, links))
     })
     .await;
-    match result {
-        Ok(results) => json!({"success": true, "results": results}),
-        // An unreachable graph store keeps its existing empty answer.
-        Err(error @ ReadError::Unreachable(_)) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
-            json!({"success": true, "results": []})
+    let (mut rows, links) = match found {
+        Ok(found) => found,
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
+            return json!({"success": true, "results": []});
         }
-        Err(error) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
-            json!({"success": false, "error": "Knowledge graph search failed"})
+    };
+    if let Err(error) = keep_visible(store, caller, &mut rows, &links).await {
+        tracing::warn!(
+            error_class = class(&error),
+            "Memory scope lookup failed for knowledge graph search"
+        );
+        return json!({"success": true, "results": []});
+    }
+    json!({"success": true, "results": rows})
+}
+
+/// Keeps the entities PostgreSQL lets the caller see. An entity with memory links needs a
+/// current memory the caller may see, a global entity one that is global. The caller's own
+/// entity without a link stays, as in Python.
+async fn keep_visible(
+    store: &MemoryStore,
+    project_id: Option<&str>,
+    rows: &mut Vec<Value>,
+    links: &[Value],
+) -> StoreResult<()> {
+    let links = memory_links(links);
+    let ids: Vec<Uuid> = links.values().flatten().copied().collect();
+    // The current memories the caller may see, and whether each is global.
+    let mut visible: HashMap<Uuid, bool> = HashMap::new();
+    if !ids.is_empty() {
+        let connection = store.pool().get().await?;
+        for row in connection
+            .query(
+                "SELECT id, is_global FROM memories
+                 WHERE id = ANY($1) AND deleted_at IS NULL
+                   AND (is_global OR project_id = $2::text::uuid)",
+                &[&ids, &project_id],
+            )
+            .await?
+        {
+            visible.insert(row.try_get("id")?, row.try_get("is_global")?);
         }
     }
+    rows.retain(|row| {
+        let own = project_id.is_some() && row["project_id"].as_str() == project_id;
+        match nonempty(row, "entity_key").and_then(|key| links.get(key)) {
+            Some(ids) => ids
+                .iter()
+                .any(|id| visible.get(id).is_some_and(|global| own || *global)),
+            None => own,
+        }
+    });
+    Ok(())
 }
 
 async fn blocking<T: Send + 'static>(

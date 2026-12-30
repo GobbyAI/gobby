@@ -55,7 +55,15 @@ impl Verb {
     }
 }
 
-pub(super) fn definitions(pool: &Arc<Pool>) -> impl Iterator<Item = ToolDefinition> + '_ {
+struct ReviewRequest<'a> {
+    context: &'a ToolContext,
+    max_plan_bytes: u64,
+}
+
+pub(super) fn definitions<'a>(
+    pool: &'a Arc<Pool>,
+    config: &'a tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
+) -> impl Iterator<Item = ToolDefinition> + 'a {
     [
         Verb::Prepare,
         Verb::Snapshot,
@@ -76,9 +84,16 @@ pub(super) fn definitions(pool: &Arc<Pool>) -> impl Iterator<Item = ToolDefiniti
     .into_iter()
     .map(move |verb| {
         let pool = Arc::clone(pool);
+        let config = config.clone();
         let (name, description, input_schema) = schema::definition(verb);
         ToolDefinition::from_input_schema(name, description, input_schema, move |context, args| {
-            dispatch(Arc::clone(&pool), verb, context, args)
+            let limit = gobby_core::config::plan_file_limit::effective(
+                config
+                    .borrow()
+                    .active_values
+                    .get(gobby_core::config::plan_file_limit::KEY),
+            );
+            dispatch(Arc::clone(&pool), verb, context, args, limit)
         })
         .read_only(verb.read_only())
     })
@@ -89,16 +104,21 @@ async fn dispatch(
     verb: Verb,
     context: ToolContext,
     args: Value,
+    max_plan_bytes: u64,
 ) -> Result<Value, ToolError> {
+    let request = ReviewRequest {
+        context: &context,
+        max_plan_bytes,
+    };
     let mut guard = None;
     let answer = if verb.read_only() {
-        pool.read_snapshot(async |tx| read(tx, verb, &context, &args).await)
+        pool.read_snapshot(async |tx| read(tx, verb, &request, &args).await)
             .await
     } else if matches!(verb, Verb::ApplyReviewManifest) {
-        mutations::apply_review_manifest(&pool, &context, &args).await
+        mutations::apply_review_manifest(&pool, &request, &args).await
     } else {
         pool.fenced_transaction(None, async |tx| {
-            write(&pool, tx, verb, &context, &args, &mut guard).await
+            write(&pool, tx, verb, &request, &args, &mut guard).await
         })
         .await
     };
@@ -116,16 +136,17 @@ async fn write(
     pool: &Arc<Pool>,
     tx: &Transaction<'_>,
     verb: Verb,
-    context: &ToolContext,
+    request: &ReviewRequest<'_>,
     args: &Value,
     guard: &mut Option<Arc<PlanFolder>>,
 ) -> Result<Value, EvidenceError> {
-    let caller = Caller::admit(tx, context).await?;
+    let context = request.context;
+    let caller = Caller::admit(tx, request).await?;
     if matches!(verb, Verb::Prepare) {
         return lifecycle::prepare(pool, tx, context, &caller, args, guard).await;
     }
     if matches!(verb, Verb::ApplyHandoffManifest) {
-        return mutations::apply_handoff(pool, tx, context, &caller, args, guard).await;
+        return mutations::apply_handoff(pool, tx, request, &caller, args, guard).await;
     }
     let id = row_id(args)?;
     let record = store::evidence(tx, caller.project, id, false).await?;
@@ -152,7 +173,7 @@ async fn write(
         Verb::Expire => lifecycle::expire(tx, &caller, record, args["spawn_failed"] == true).await,
         Verb::Mint => lifecycle::mint(tx, &caller, record, args).await,
         Verb::ApplyRepairs | Verb::AppendChangelog => {
-            mutations::write_review(pool, tx, context, &record, verb, args, guard).await
+            mutations::write_review(pool, tx, request, &record, verb, args, guard).await
         }
         _ => Err(EvidenceError::refusal(
             "review_evidence_failed",
@@ -164,10 +185,11 @@ async fn write(
 async fn read(
     tx: &Transaction<'_>,
     verb: Verb,
-    context: &ToolContext,
+    request: &ReviewRequest<'_>,
     args: &Value,
 ) -> Result<Value, EvidenceError> {
-    let caller = Caller::admit(tx, context).await?;
+    let context = request.context;
+    let caller = Caller::admit(tx, request).await?;
     if matches!(verb, Verb::DeriveHandoffManifest) {
         return mutations::derive_handoff(tx, context, &caller, args).await;
     }

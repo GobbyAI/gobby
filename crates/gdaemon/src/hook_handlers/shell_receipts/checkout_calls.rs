@@ -7,6 +7,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
+use gobby_core::write_fence::StaleAuthority;
 use gobby_sessions::hook_rows::HookMutationScope;
 use rand::Rng as _;
 use serde_json::Value;
@@ -14,17 +15,23 @@ use uuid::Uuid;
 
 use super::store::current;
 
-/// Another transaction holds the lock of a checkout.
+/// A checkout write must restart before it mutates any rows.
 #[derive(Debug)]
-struct CheckoutHeld;
+pub(crate) enum CheckoutRetry {
+    Held,
+    PeersChanged,
+}
 
-impl fmt::Display for CheckoutHeld {
+impl fmt::Display for CheckoutRetry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("another call holds the checkout lock")
+        f.write_str(match self {
+            Self::Held => "another call holds the checkout lock",
+            Self::PeersChanged => "the sessions with overlapping edit calls changed",
+        })
     }
 }
 
-impl std::error::Error for CheckoutHeld {}
+impl std::error::Error for CheckoutRetry {}
 
 /// The tries of one write that takes checkouts with [`lock_checkout`]. A waiter keeps no lock and
 /// no pool connection between tries. `deadline` bounds the tries and the write, and every try uses
@@ -45,7 +52,7 @@ impl<'a> CheckoutTries<'a> {
     }
 
     /// Runs `work`, which locks its checkouts before any write, in a new transaction. `None` means
-    /// that a lock was held: nothing was written, the pause is over, and the caller tries again.
+    /// a retryable lock conflict rolled back the transaction and the retry pause is over.
     pub(crate) async fn run<T>(
         &self,
         work: impl AsyncFnOnce(&Transaction<'_>) -> anyhow::Result<T>,
@@ -59,8 +66,13 @@ impl<'a> CheckoutTries<'a> {
             None => capture.scope(self.pool.transaction(None, work)).await,
         };
         match tried {
-            Err(error) if error.is::<CheckoutHeld>() => {}
+            Err(error) if error.is::<CheckoutRetry>() => {}
             done => return done.map(Some),
+        }
+        if self.capture.is_armed_for(self.pool)
+            && !self.pool.capture_fence().is_armed_for(self.pool)
+        {
+            return Err(TransactionError::from(StaleAuthority::revoked()).into());
         }
         // Random, so that waiters which started together do not keep colliding.
         let pause = Duration::from_millis(rand::thread_rng().gen_range(20..60));
@@ -97,7 +109,7 @@ pub(crate) async fn lock_checkout(
     if locked {
         Ok(())
     } else {
-        Err(CheckoutHeld.into())
+        Err(CheckoutRetry::Held.into())
     }
 }
 

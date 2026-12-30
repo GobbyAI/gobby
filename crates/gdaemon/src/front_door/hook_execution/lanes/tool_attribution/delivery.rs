@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gobby_codeindex::jobs::trigger::EditTrigger;
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_ingress::handlers::skill_interceptor::{ROUTER, load_catalog};
 use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
@@ -24,7 +24,9 @@ use crate::front_door::hook_execution::UnboundCheckoutBackend;
 use crate::front_door::hook_runtime::git_operation_ownership::{
     GitOperationOwnership, GitOperationScope, HubGitOperationHost,
 };
-use crate::hook_edit_owners::{HookEditOwner, IndexNotification, is_named_edit};
+use crate::hook_edit_owners::{
+    HookEditOwner, IndexNotification, is_named_edit, structured_claim_wait,
+};
 use crate::hook_fact_reads::HookFactReads;
 use crate::hook_handlers::after_tool::after_tool;
 use crate::hook_handlers::composer::provider_recovery::WakeBinding;
@@ -75,6 +77,14 @@ impl Lanes {
         delivery: ToolDelivery<'_>,
         event: &mut HookEvent,
     ) -> Result<HookResponse, HandlerError> {
+        // A tool decision's waits all end at its cutoff, so its refusal still reaches the client.
+        let delivery = match FenceCapture::cutoff() {
+            Some(cutoff) => ToolDelivery {
+                deadline: delivery.deadline.min(cutoff.into_std()),
+                ..delivery
+            },
+            None => delivery,
+        };
         let handles = self.handles();
         let pool = &handles.pool;
         let machine = delivery.machine(handles.hub);
@@ -87,13 +97,23 @@ impl Lanes {
             project_id: delivery.project,
         });
         let notify = delivery.edit_trigger.map(super::index_notifier);
+        let (cutoff, claim_wait) = {
+            let config = handles.config.borrow();
+            let cutoff = if event.event_type == HookEventType::AfterTool {
+                settlement_cutoff(delivery.deadline, &config.active_values)
+            } else {
+                delivery.deadline
+            };
+            (cutoff, structured_claim_wait(&config.active_values))
+        };
         let edits = HookEditOwner::new(
             Arc::clone(pool),
             || UnboundCheckoutBackend,
             notify
                 .as_ref()
                 .map(|callback| callback as IndexNotification<'_>),
-        );
+        )
+        .with_structured_limits(cutoff, claim_wait);
         let services = LaneToolServices {
             pool,
             execution_machine: machine,
@@ -101,11 +121,6 @@ impl Lanes {
         };
         let reads = fact_reads(pool, handles.hub, delivery);
         let git = git_host(pool, &reads, handles.hub, delivery);
-        let cutoff = if event.event_type == HookEventType::AfterTool {
-            settlement_cutoff(delivery.deadline, &handles.config.borrow().active_values)
-        } else {
-            delivery.deadline
-        };
         let receipts = receipts.with_cutoff(Some(cutoff));
         let tools = NativeTools {
             pool,

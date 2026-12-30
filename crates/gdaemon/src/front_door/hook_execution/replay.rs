@@ -566,6 +566,7 @@ async fn mailbox_caller_scope_refused_keeps_the_binding_changed_answer() {
                 agy_turn_budget: None,
                 staged_effects: &effects,
                 skip_empty_receipt: false,
+                finished_start: None,
             },
             (
                 id,
@@ -623,11 +624,11 @@ impl HookExecution {
                 &event.session_id,
                 event.source,
             )
-            .await
+            .await?
         };
         let row = match row {
             None if binding.proven_header => {
-                proven_row(binding.rows, binding.header, binding.admitted_machine).await
+                proven_row(binding.rows, binding.header, binding.admitted_machine).await?
             }
             bound => bound,
         };
@@ -727,7 +728,8 @@ impl HookExecution {
                 exported: pass.exported,
             }),
             Err(DispatchError::Rule(error)) => Ok(Passed {
-                response: failed_pass(binding.pool, event, session_id, error).await?,
+                response: failed_pass(binding.pool, event, session_id, binding.deadline, error)
+                    .await?,
                 skipped_begin: skipped_begin.get().is_some(),
                 session: session_id,
                 verdict: session_id,
@@ -749,6 +751,7 @@ impl HookExecution {
                     binding.pool,
                     event,
                     session_id,
+                    binding.deadline,
                     DriverError::SeamUnavailable,
                 );
                 Ok(Passed {

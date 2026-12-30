@@ -12,8 +12,11 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{escape_terminal_text, status_error, OperatorClient, OperatorOutput, OperatorReply};
-use crate::command::option_suggestion::no_such_option;
+use crate::command::click::{Arguments, Click, ValueOption};
 use crate::command::CommandError;
+
+#[path = "projects/refresh.rs"]
+mod refresh;
 
 const GROUP_USAGE: &str = "Usage: gobby projects [OPTIONS] COMMAND [ARGS]...\n";
 const GROUP_HELP: &str = "
@@ -125,37 +128,24 @@ pub async fn run(
     gobby_home: &Path,
     client: &OperatorClient,
 ) -> OperatorOutput {
-    let Some((verb, rest)) = arguments.split_first() else {
-        return OperatorOutput {
-            exit: 2,
-            stderr: format!("{GROUP_USAGE}{GROUP_HELP}"),
-            ..OperatorOutput::default()
-        };
+    let click = Click {
+        command: "projects",
+        usage: GROUP_USAGE,
     };
-    let result = match verb.as_str() {
-        "--help" => return help(GROUP_USAGE, GROUP_HELP),
+    let (verb, rest) = match click.subcommand(arguments, GROUP_HELP) {
+        Ok(command) => command,
+        Err(output) => return output,
+    };
+    let result = match verb {
         "list" => list(rest, client).await,
         "show" => show(rest, client).await,
         "rename" => rename(rest, client).await,
         "delete" => delete(rest, client).await,
         "purge" => purge(rest, client).await,
         "rebind" => rebind(rest, cwd, gobby_home, client).await,
+        "refresh-verification" => return refresh::run(rest, cwd, client).await,
         "repair" => repair(rest, cwd, gobby_home, client).await,
-        option if option.starts_with('-') && option != "-" => {
-            let name = if option.starts_with("--") {
-                option.split_once('=').map_or(option, |(name, _)| name)
-            } else {
-                option
-                    .char_indices()
-                    .nth(2)
-                    .map_or(option, |(end, _)| &option[..end])
-            };
-            if name == "--help" {
-                return option_value_error(name, "does not take a value");
-            }
-            return unknown_option(GROUP_USAGE, "", name, &[]);
-        }
-        name => return usage_error(GROUP_USAGE, "", &format!("No such command '{name}'.")),
+        name => return click.unknown_command(name),
     };
     result.unwrap_or_else(OperatorOutput::from_error)
 }
@@ -164,7 +154,7 @@ async fn list(
     arguments: &[String],
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let parsed = match Arguments::parse(arguments, &["--json", "--all"], LIST_USAGE, " list") {
+    let parsed = match parse_arguments(arguments, &["--json", "--all"], LIST_USAGE, " list") {
         Ok(parsed) => parsed,
         Err(output) => return Ok(output),
     };
@@ -214,7 +204,7 @@ async fn show(
     arguments: &[String],
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let parsed = match Arguments::parse(arguments, &["--json"], SHOW_USAGE, " show") {
+    let parsed = match parse_arguments(arguments, &["--json"], SHOW_USAGE, " show") {
         Ok(parsed) => parsed,
         Err(output) => return Ok(output),
     };
@@ -254,7 +244,7 @@ async fn rename(
     arguments: &[String],
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let parsed = match Arguments::parse(arguments, &[], RENAME_USAGE, " rename") {
+    let parsed = match parse_arguments(arguments, &[], RENAME_USAGE, " rename") {
         Ok(parsed) => parsed,
         Err(output) => return Ok(output),
     };
@@ -403,7 +393,7 @@ async fn rebind(
     gobby_home: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let parsed = match Arguments::parse(arguments, &[], REBIND_USAGE, " rebind") {
+    let parsed = match parse_arguments(arguments, &[], REBIND_USAGE, " rebind") {
         Ok(parsed) => parsed,
         Err(output) => return Ok(output),
     };
@@ -457,7 +447,7 @@ async fn repair(
     gobby_home: &Path,
     client: &OperatorClient,
 ) -> Result<OperatorOutput, CommandError> {
-    let parsed = match Arguments::parse(arguments, &["--fix"], REPAIR_USAGE, " repair") {
+    let parsed = match parse_arguments(arguments, &["--fix"], REPAIR_USAGE, " repair") {
         Ok(parsed) => parsed,
         Err(output) => return Ok(output),
     };
@@ -652,14 +642,25 @@ fn confirmed<'a>(
     body: &str,
     verb: &str,
 ) -> Result<(&'a str, &'a str), OperatorOutput> {
-    let parsed = Arguments::parse(arguments, &["--confirm"], usage, verb)?;
+    let parsed = Click {
+        command: &format!("projects{verb}"),
+        usage,
+    }
+    .parse(
+        arguments,
+        &[],
+        &[ValueOption {
+            long: "--confirm",
+            short: None,
+        }],
+    )?;
     if parsed.has("--help") {
         return Err(help(usage, body));
     }
     let Some((reference, extra)) = parsed.positions.split_first() else {
         return Err(usage_error(usage, verb, MISSING_REFERENCE));
     };
-    let Some(confirm) = parsed.confirm else {
+    let Some(confirm) = parsed.value("--confirm") else {
         return Err(usage_error(usage, verb, "Missing option '--confirm'."));
     };
     if !extra.is_empty() {
@@ -704,7 +705,7 @@ async fn projects(
     let reply = client
         .request(Method::GET, &["api", "projects"], query, None, None)
         .await?;
-    match reply.into_json()? {
+    match reply_json(reply)? {
         Value::Array(rows) => Ok(rows),
         _ => Err(CommandError::connection(
             "daemon returned an invalid project list",
@@ -751,110 +752,39 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, CommandError> {
         .ok_or_else(|| CommandError::connection(format!("daemon returned a project without {key}")))
 }
 
-struct Arguments<'a> {
-    switches: Vec<&'a str>,
-    positions: Vec<&'a str>,
-    confirm: Option<&'a str>,
-}
-
-impl<'a> Arguments<'a> {
-    fn parse(
-        arguments: &'a [String],
-        known: &[&str],
-        usage: &str,
-        verb: &str,
-    ) -> Result<Self, OperatorOutput> {
-        let mut parsed = Self {
-            switches: Vec::new(),
-            positions: Vec::new(),
-            confirm: None,
-        };
-        let mut arguments = arguments.iter().map(String::as_str);
-        while let Some(argument) = arguments.next() {
-            if argument == "--" {
-                parsed.positions.extend(arguments.by_ref());
-            } else if argument == "-" || !argument.starts_with('-') {
-                parsed.positions.push(argument);
-            } else {
-                let (name, attached) = match argument.split_once('=') {
-                    Some((name, value)) if name.starts_with("--") => (name, Some(value)),
-                    _ if argument.starts_with("--") => (argument, None),
-                    // Click reports a short cluster by its first letter.
-                    _ => (
-                        argument
-                            .char_indices()
-                            .nth(2)
-                            .map_or(argument, |(end, _)| &argument[..end]),
-                        None,
-                    ),
-                };
-                if name != "--help" && !known.contains(&name) {
-                    return Err(unknown_option(usage, verb, name, known));
-                }
-                if name == "--confirm" {
-                    parsed.confirm = attached.or_else(|| arguments.next());
-                    if parsed.confirm.is_none() {
-                        return Err(option_value_error(name, "requires an argument"));
-                    }
-                } else if attached.is_some() {
-                    return Err(option_value_error(name, "does not take a value"));
-                } else {
-                    parsed.switches.push(name);
-                }
-            }
-        }
-        Ok(parsed)
+fn parse_arguments<'a>(
+    arguments: &'a [String],
+    switches: &[&str],
+    usage: &str,
+    verb: &str,
+) -> Result<Arguments<'a>, OperatorOutput> {
+    Click {
+        command: &format!("projects{verb}"),
+        usage,
     }
-
-    fn has(&self, switch: &str) -> bool {
-        self.switches.contains(&switch)
-    }
+    .parse(arguments, switches, &[])
 }
 
 fn help(usage: &str, body: &str) -> OperatorOutput {
-    OperatorOutput {
-        stdout: format!("{usage}{body}"),
-        ..OperatorOutput::default()
+    Click {
+        command: "projects",
+        usage,
     }
-}
-
-/// `known` lists the verb's long options other than `--help`.
-fn unknown_option(usage: &str, verb: &str, option: &str, known: &[&str]) -> OperatorOutput {
-    let long_options: Vec<&str> = std::iter::once("--help")
-        .chain(known.iter().copied())
-        .collect();
-    usage_error(usage, verb, &no_such_option(option, &long_options))
-}
-
-/// Python prints these errors without the usage block.
-fn option_value_error(option: &str, problem: &str) -> OperatorOutput {
-    OperatorOutput {
-        exit: 2,
-        stderr: format!("Error: Option '{option}' {problem}.\n"),
-        ..OperatorOutput::default()
-    }
+    .help(body)
 }
 
 fn extra_arguments(usage: &str, verb: &str, extra: &[&str]) -> OperatorOutput {
-    let noun = if extra.len() == 1 {
-        "argument"
-    } else {
-        "arguments"
-    };
-    let extra = extra.join(" ");
-    usage_error(
+    Click {
+        command: &format!("projects{verb}"),
         usage,
-        verb,
-        &format!("Got unexpected extra {noun} ({extra})"),
-    )
+    }
+    .extra_arguments(extra)
 }
 
-/// The message may quote arguments, so it is escaped here.
 fn usage_error(usage: &str, verb: &str, message: &str) -> OperatorOutput {
-    let message = escape_terminal_text(message);
-    OperatorOutput {
-        exit: 2,
-        stderr: format!("{usage}Try 'gobby projects{verb} --help' for help.\n\nError: {message}\n"),
-        ..OperatorOutput::default()
+    Click {
+        command: &format!("projects{verb}"),
+        usage,
     }
+    .usage_error(message)
 }

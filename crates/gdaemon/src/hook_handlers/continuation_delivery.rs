@@ -28,9 +28,15 @@ use super::session_start::terminal_owner::{
     native::{Verification, verify_terminal},
 };
 
+mod compact_composer;
+mod compact_controls;
+pub(crate) use compact_controls::open_compact_cursor;
 mod receipt_book;
+mod recovered_pane;
 
+pub(crate) use compact_composer::NativeCompactComposer;
 pub use receipt_book::{PromptReceipt, PromptReceiptBook, PromptReceipts};
+pub(crate) use recovered_pane::RecoveredLocalPane;
 
 const PROOF_WINDOW: Duration = Duration::from_secs(5);
 const PROOF_POLL: Duration = Duration::from_millis(200);
@@ -44,7 +50,7 @@ pub struct TurnState {
 }
 
 impl TurnState {
-    fn writable(&self) -> bool {
+    pub(crate) fn writable(&self) -> bool {
         !self.has_input_or_approval_wait
             && matches!(
                 self.status.as_str(),
@@ -217,6 +223,8 @@ impl PromptReceiptPublisher for NativePromptPublisher<'_> {
 /// The writer's runtime must record writes and host input in this same ledger
 /// before the next guard check.
 pub struct NativeContinuationHost<'a> {
+    pub compact_claim: Option<&'a gobby_sessions::handoff_dispatch::DeliveryClaim>,
+    pub handoff_attempt: Option<&'a str>,
     pub pool: &'a Pool,
     pub writer: &'a Coordinator,
     pub action_hold: Option<&'a ActionHold>,
@@ -227,6 +235,39 @@ pub struct NativeContinuationHost<'a> {
 }
 
 impl NativeContinuationHost<'_> {
+    async fn acquire_native<'a>(
+        &'a self,
+        target: &'a Target,
+        baseline: Option<i64>,
+    ) -> Effect<Option<NativeAttempt<'a>>> {
+        let terminal_id = self.pane.terminal_id();
+        let lease = if let Some(hold) = self.action_hold {
+            let Ok(lease) = self
+                .writer
+                .lock_verified_submit_under_hold(terminal_id, hold)
+                .await
+            else {
+                return Ok(None);
+            };
+            lease
+        } else {
+            self.writer.lock_verified_submit(terminal_id).await
+        };
+        let Some(terminal) = self.terminal().await? else {
+            return Ok(None);
+        };
+        if self.bound_turn(target, &terminal).await?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(NativeAttempt {
+            host: self,
+            target,
+            lease,
+            terminal,
+            baseline,
+        }))
+    }
+
     async fn binding_matches(&self, target: &Target, terminal: &Terminal) -> bool {
         terminal.state == State::Live
             && terminal.id == self.pane.terminal_id()
@@ -238,6 +279,20 @@ impl NativeContinuationHost<'_> {
 
     async fn bound_turn(&self, target: &Target, terminal: &Terminal) -> Effect<Option<TurnState>> {
         if !self.binding_matches(target, terminal).await {
+            return Ok(None);
+        }
+        if let Some(claim) = self.compact_claim
+            && (claim.session_id != target.session_id
+                || !claim.is_current(self.pool).await.unwrap_or(false))
+        {
+            return Ok(None);
+        }
+        if let Some(expected) = self.handoff_attempt
+            && !matches!(
+                super::compact_continuation::current_attempt(self.pool, target.session_id).await?,
+                Some((attempt, true)) if attempt == expected
+            )
+        {
             return Ok(None);
         }
         self.turn_state(target, terminal.id).await
@@ -293,33 +348,10 @@ impl ContinuationHost for NativeContinuationHost<'_> {
         baseline: Option<i64>,
     ) -> BoxFut<'a, Effect<Option<Box<dyn ComposerAttempt + 'a>>>> {
         Box::pin(async move {
-            let terminal_id = self.pane.terminal_id();
-            let lease = if let Some(hold) = self.action_hold {
-                let Ok(lease) = self
-                    .writer
-                    .lock_verified_submit_under_hold(terminal_id, hold)
-                    .await
-                else {
-                    return Ok(None);
-                };
-                lease
-            } else {
-                self.writer.lock_verified_submit(terminal_id).await
-            };
-            let Some(terminal) = self.terminal().await? else {
-                return Ok(None);
-            };
-            if self.bound_turn(target, &terminal).await?.is_none() {
-                return Ok(None);
-            }
-            let attempt: Box<dyn ComposerAttempt + 'a> = Box::new(NativeAttempt {
-                host: self,
-                target,
-                lease,
-                terminal,
-                baseline,
-            });
-            Ok(Some(attempt))
+            Ok(self
+                .acquire_native(target, baseline)
+                .await?
+                .map(|attempt| Box::new(attempt) as Box<dyn ComposerAttempt + 'a>))
         })
     }
 }
@@ -367,7 +399,12 @@ impl ComposerAttempt for NativeAttempt<'_> {
             };
             self.same_pane(&current)
                 && matches!(self.host.bound_turn(self.target, &current).await,
-                    Ok(Some(turn)) if turn.writable() && Some(turn.generation) == self.baseline)
+                Ok(Some(turn)) if Some(turn.generation) == self.baseline
+                    && if self.host.compact_claim.is_some() {
+                        turn.compact_writable() && turn.status != "active"
+                    } else {
+                        turn.writable()
+                    })
         })
     }
 
@@ -892,6 +929,25 @@ impl<H: ContinuationHost> Delivery for ContinuationDelivery<H> {
         target: &'a Target,
         prompt: &'a str,
     ) -> BoxFut<'a, Effect<TypedDelivery>> {
+        self.submit_with_retry(target, prompt, target.source != SessionSource::Agy)
+    }
+}
+
+impl<H: ContinuationHost> ContinuationDelivery<H> {
+    pub(crate) fn submit_once<'a>(
+        &'a self,
+        target: &'a Target,
+        prompt: &'a str,
+    ) -> BoxFut<'a, Effect<TypedDelivery>> {
+        self.submit_with_retry(target, prompt, false)
+    }
+
+    fn submit_with_retry<'a>(
+        &'a self,
+        target: &'a Target,
+        prompt: &'a str,
+        retry: bool,
+    ) -> BoxFut<'a, Effect<TypedDelivery>> {
         Box::pin(async move {
             let is_agy = target.source == SessionSource::Agy;
             let turn = match self.host.turn(target).await {
@@ -920,7 +976,7 @@ impl<H: ContinuationHost> Delivery for ContinuationDelivery<H> {
                 attempt: attempt.as_ref(),
                 receipt: receipt.as_ref(),
             }
-            .run(!is_agy)
+            .run(retry)
             .await;
             if is_agy
                 && outcome == TypedDelivery::NotSent

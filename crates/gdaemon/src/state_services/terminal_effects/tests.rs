@@ -11,6 +11,10 @@ use crate::lifecycle::worker_ops::tests::{Answer, FakeWorker, rig};
 #[path = "lost_lease_tests.rs"]
 mod lost_lease;
 
+#[cfg(unix)]
+#[path = "native_stop_tests.rs"]
+mod native_stop;
+
 const OP: &str = "terminal_operator_write";
 
 fn fixture() -> (Value, Terminal, OperatorWrite) {

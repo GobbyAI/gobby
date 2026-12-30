@@ -1,11 +1,14 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
+mod auth;
+pub(crate) mod click;
 pub mod comms;
 pub mod config;
 pub mod cron;
 pub mod cutover;
 pub mod daemon_probe;
 pub mod datastores;
+mod feedback;
 pub mod gdaemon_exec;
 pub mod health;
 mod help;
@@ -15,10 +18,12 @@ pub mod install_assets;
 pub mod lease;
 pub mod mcp_proxy;
 pub mod memory;
+mod observations;
 pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;
 pub mod pack;
+mod plans;
 pub mod postgres;
 pub mod postgres_admin;
 pub mod postgres_backup;
@@ -29,14 +34,20 @@ pub mod restart;
 pub mod rollback;
 pub mod rules;
 pub mod schema;
+mod secrets;
 pub mod service;
 pub mod sessions;
 pub mod skills;
 pub mod start;
 pub mod status;
 pub mod stop;
+mod tokens;
+mod ui;
+mod variables;
 mod verbs;
+mod worktrees;
 
+use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -136,7 +147,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--to-tab",
     "--beside",
 ];
-const SWITCH_FLAGS: &[&str] = &["--json", "--right", "--down", "--enter", "--help", "-h"];
+const SWITCH_FLAGS: &[&str] = &[
+    "--json", "--right", "--down", "--enter", "--help", "-h", "--direct",
+];
 
 fn parse(args: Vec<String>) -> Result<Parsed, CommandError> {
     let mut args = args.into_iter();
@@ -224,28 +237,32 @@ fn dispatch_inner(args: Vec<String>, env: CommandEnv) -> Result<i32, CommandErro
         return Ok(0);
     }
     let json = parsed.switch("--json");
-    let url = match parsed.take("--daemon-url") {
-        Some(url) => url,
-        None => gobby_core::daemon_url::daemon_url()
-            .map_err(|error| CommandError::connection(error.to_string()))?,
+    let output = if parsed.switch("--direct") {
+        if !matches!(parsed.verb.as_str(), "send-keys" | "capture-pane") {
+            return Err(CommandError::usage(
+                "--direct requires send-keys or capture-pane",
+            ));
+        }
+        if ["--daemon-url", "--token-file", "--workspace"]
+            .iter()
+            .any(|flag| parsed.values.contains_key(*flag))
+        {
+            return Err(CommandError::usage(
+                "--direct uses the local terminal host and a pane reference",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let action = verbs::Action::parse(parsed, &CommandEnv::default())?;
+            command_runtime()?.block_on(direct_pane::run(action))?
+        }
+        #[cfg(not(unix))]
+        return Err(CommandError::usage(
+            "--direct requires a local Unix terminal host",
+        ));
+    } else {
+        run_daemon_action(&env, parsed)?
     };
-    let token_file = parsed.take("--token-file").map(PathBuf::from);
-    let action = verbs::Action::parse(parsed, &env)?;
-    let token = match token_file {
-        Some(path) => std::fs::read_to_string(&path)
-            .map(|s| s.trim().to_owned())
-            .map_err(|e| CommandError::connection(format!("token file {}: {e}", path.display())))?,
-        None => gobby_core::local_token::read_api_key()
-            .map_err(|e| CommandError::connection(e.to_string()))?,
-    };
-    if token.is_empty() {
-        return Err(CommandError::connection("daemon credential is empty"));
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| CommandError::connection(e.to_string()))?;
-    let output = runtime.block_on(action.run(&url, &token))?;
     if json {
         println!(
             "{}",
@@ -257,6 +274,53 @@ fn dispatch_inner(args: Vec<String>, env: CommandEnv) -> Result<i32, CommandErro
     }
     Ok(output.status)
 }
+
+fn run_daemon_action(
+    env: &CommandEnv,
+    mut parsed: Parsed,
+) -> Result<verbs::CommandOutput, CommandError> {
+    let daemon_url = parsed.take("--daemon-url");
+    let token_file = parsed.take("--token-file").map(PathBuf::from);
+    let action = verbs::Action::parse(parsed, env)?;
+    if action.acts_on_panes()
+        && read_files_home_view()
+            .map_err(|error| CommandError::connection(format!("cannot read bootstrap: {error}")))?
+            .datastore_mode
+            == DatastoreMode::Remote
+    {
+        return Err(CommandError {
+            code: 1,
+            message: "workspace and pane verbs do not run on a node yet; they would act on the hub host's panes. Gobby task #20202 (remote terminal attach) brings them to nodes.".to_owned(),
+        });
+    }
+    let url = match daemon_url {
+        Some(url) => url,
+        None => gobby_core::daemon_url::daemon_url()
+            .map_err(|error| CommandError::connection(error.to_string()))?,
+    };
+    let token = match token_file {
+        Some(path) => std::fs::read_to_string(&path)
+            .map(|s| s.trim().to_owned())
+            .map_err(|e| CommandError::connection(format!("token file {}: {e}", path.display())))?,
+        None => gobby_core::local_token::read_api_key()
+            .map_err(|e| CommandError::connection(e.to_string()))?,
+    };
+    if token.is_empty() {
+        return Err(CommandError::connection("daemon credential is empty"));
+    }
+    command_runtime()?.block_on(action.run(&url, &token))
+}
+
+fn command_runtime() -> Result<tokio::runtime::Runtime, CommandError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| CommandError::connection(e.to_string()))
+}
+
+#[cfg(unix)]
+#[path = "command/direct_pane.rs"]
+mod direct_pane;
 
 #[cfg(test)]
 #[path = "command/tests.rs"]

@@ -5,6 +5,7 @@ mod admission;
 mod attachment_view;
 pub mod caller_turn;
 mod cleanup;
+pub use cleanup::{ChatAttachmentMutation, clear_history_in};
 pub mod cli_attachments;
 pub mod codex_items;
 pub mod family;
@@ -30,6 +31,7 @@ pub mod ws_heartbeat;
 mod ws_lifecycle;
 pub mod ws_observe;
 pub mod ws_reconnect;
+mod ws_retirement;
 pub mod ws_turn;
 
 pub use admission::NodeHistoryDelete;

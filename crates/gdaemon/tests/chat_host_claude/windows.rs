@@ -1,4 +1,5 @@
 //! The context window of a chat's model, and the observed limit of an endpoint on this machine.
+use gobby_ai::llm::endpoint_prepare::prepare_launch;
 use gobby_chat::hosts::claude::ports::{ClaudePort, PreparedModel};
 use serde_json::json;
 
@@ -121,7 +122,8 @@ async fn an_endpoint_model_never_gets_a_claude_window() -> Result<()> {
 #[tokio::test]
 async fn an_endpoint_on_another_machine_has_only_its_override() -> Result<()> {
     let (hub, endpoints) = Hub::with_endpoints().await?;
-    endpoints.configure("https://models.example.test/v1", Some(KEY));
+    // An address, because a name would be looked up.
+    endpoints.configure("https://10.0.0.9/v1", Some(KEY));
     assert_eq!(hub.window("endpoint:fixture").await?, None);
     hub.override_window("served", 1_000).await?;
     assert_eq!(hub.window("endpoint:fixture").await?, Some(1_000));
@@ -170,6 +172,14 @@ async fn the_stored_route_follows_the_model() -> Result<()> {
     assert_eq!(observation["effective_limit"], 4_096);
     let stored = hub.stored(&hub.target).await?.context("variables")?.0;
     assert!(!stored.to_string().contains(KEY));
+    // An agent launched on the endpoint gets the same route.
+    // One on another machine gets none, because the hub knows nothing of that server.
+    for (elsewhere, route) in [(false, Some(route)), (true, None)] {
+        let (ai, idle) = (&hub.port.ai, Box::pin(async { false }));
+        let launch = prepare_launch(ai, "claude", "endpoint:fixture", elsewhere, idle).await;
+        let launch = launch.map_err(anyhow::Error::msg)?.context("an endpoint")?;
+        assert_eq!(launch.stored_route(), route);
+    }
 
     for (selector, endpoint, model) in [
         ("endpoint:fixture/other", "endpoint:fixture", "other"),

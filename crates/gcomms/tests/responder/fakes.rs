@@ -393,9 +393,7 @@ impl ResponderComms for Comms {
 
     fn send<'a>(
         &'a self,
-        channel: &'a str,
-        conversation_id: &'a str,
-        session_id: Option<Uuid>,
+        context: &'a ResponderContext,
         content: &'a str,
     ) -> BoxFut<'a, Result<(), PlatformError>> {
         Box::pin(async move {
@@ -403,7 +401,9 @@ impl ResponderComms for Comms {
                 return Err(PlatformError);
             }
             lock(&self.sent).push(json!({
-                "channel": channel, "conversation": conversation_id, "session": session_id,
+                "channel": context.channel.name,
+                "conversation": context.conversation_id,
+                "session": context.message.session_id,
                 "content": content,
             }));
             let hangs = *lock(&self.send_hangs);

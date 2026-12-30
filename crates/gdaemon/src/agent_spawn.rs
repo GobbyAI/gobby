@@ -7,13 +7,17 @@ mod dispatch;
 #[cfg(unix)]
 mod isolation;
 mod launch_prompt;
+mod model;
 mod preflight;
 #[cfg(unix)]
 pub(crate) mod production;
+mod relaunch;
 pub(crate) mod request;
 mod retirement;
 mod safety;
 mod settle;
+
+pub use relaunch::Relaunch;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -25,6 +29,7 @@ use gobby_agents::capture::TerminalIncarnation;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_agents::spawn_prepare::SpawnPrepareError;
+use gobby_ai::llm::endpoint_prepare::{LaunchEndpoint, named};
 use gobby_core::checkout_admission::{self, Error as CheckoutError, Kind as CheckoutKind};
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -40,10 +45,13 @@ use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
+use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
 use self::admission::{Attempt, Reservation};
 use self::request::{SpawnArgs, refusal, routed_refusal};
+
+const OWN_CREDENTIALS: &str = "An agent definition cannot use the daemon's own credentials";
 
 /// Runtime effects used after spawn admits an attempt.
 pub trait SpawnIo: Send + Sync {
@@ -83,13 +91,40 @@ pub trait SpawnIo: Send + Sync {
     fn credential_authority_roots(&self) -> BoxFut<'_, Option<Vec<String>>>;
 
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>>;
+
+    /// Collect the provider's model catalog again. Returns whether a collection ran.
+    fn recollect_capabilities<'a>(&'a self, _provider: &'a str) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
+    /// Make the generation endpoint that `model` selects ready for an agent on `machine`. `None`
+    /// when it is a plain model. An error is a fixed text for the caller.
+    fn local_endpoint<'a>(
+        &'a self,
+        machine: Uuid,
+        provider: &'a str,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>>;
+
+    /// The global secret `name`. `None` when it is missing or unreadable.
+    fn secret<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+}
+
+/// The generation endpoint a launch runs on.
+#[derive(Clone, Debug)]
+pub struct SpawnEndpoint {
+    pub launch: LaunchEndpoint,
+    /// The stored route and what was observed there, for a server on this machine.
+    pub local_context: Option<(Value, Value)>,
 }
 
 pub struct LaunchPlan {
     argv: Vec<String>,
     env: BTreeMap<String, String>,
     cwd: String,
-    prompt_path: Option<PathBuf>,
+    pub(crate) prompt_path: Option<PathBuf>,
 }
 
 impl LaunchPlan {
@@ -167,6 +202,8 @@ pub struct SpawnHost {
     work: Mutex<JoinSet<()>>,
     recovery_lock: Arc<tokio::sync::Mutex<()>>,
     retirement_lock: tokio::sync::Mutex<()>,
+    /// Held for each relaunch, so settling never takes a live one for an abandoned one.
+    relaunch_lock: tokio::sync::Mutex<()>,
     completion: Option<Arc<dyn CompletionDelivery>>,
     occupancy: Option<Arc<SpawnOccupancy>>,
     launch_attention: Option<Arc<NativeAttentionHost>>,
@@ -211,6 +248,7 @@ impl SpawnHost {
             work: Mutex::new(JoinSet::new()),
             recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             retirement_lock: tokio::sync::Mutex::new(()),
+            relaunch_lock: tokio::sync::Mutex::new(()),
             completion: None,
             occupancy: None,
             launch_attention: None,
@@ -278,9 +316,7 @@ impl SpawnHost {
         if !self.io.node_connected(selection.machine) {
             return Some(routed_refusal("node_offline", "Launch node is offline"));
         }
-        if (!args.prompt.is_empty() || selection.execution_mode(args) == "interactive")
-            && !self.io.node_private_prompt_supported(selection.machine)
-        {
+        if !self.io.node_private_prompt_supported(selection.machine) {
             return Some(routed_refusal(
                 "remote_prompt_transport_unavailable",
                 "Launch node has not proved private prompt transport support",
@@ -312,6 +348,11 @@ impl SpawnHost {
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
         }
+        // A resumed launch takes its stored provider and model through this check too.
+        let budget = match self.check_model(&selection).await? {
+            Ok(spent) => PREPARE_TIMEOUT.saturating_sub(spent),
+            Err(refusal) => return Ok(refusal),
+        };
         let Some(credential_roots) = self.io.credential_authority_roots().await else {
             return Ok(routed_refusal(
                 "sandbox_required",
@@ -329,6 +370,32 @@ impl SpawnHost {
             .ok_or(SpawnError::Failed)?;
         self.recover_before_retry(&selection, &args).await?;
         self.queue_recovery().await;
+        if dispatch::names_daemon_credentials(&selection.body) {
+            return Ok(refusal(OWN_CREDENTIALS));
+        }
+        if let Some(model) = &selection.model {
+            let prepared = self
+                .io
+                .local_endpoint(selection.machine, &selection.provider, model);
+            selection.endpoint = match prepared.await {
+                Ok(endpoint) => endpoint,
+                Err(error) => return Ok(refusal(error)),
+            };
+        }
+        // A selected endpoint brings its own key, and a node gets none from the definition.
+        let own_key = if selection.machine == self.machine
+            && selection
+                .endpoint
+                .as_ref()
+                .is_none_or(|endpoint| endpoint.launch.api_base.is_none())
+        {
+            match dispatch::own_key(&*self.io, &selection.body).await {
+                Ok(key) => key,
+                Err(error) => return Ok(refusal(error)),
+            }
+        } else {
+            None
+        };
         let reservation = match Reservation::new(&selection, &args) {
             Ok(reservation) => reservation,
             Err(error) => return Ok(error),
@@ -422,10 +489,13 @@ impl SpawnHost {
                     || current.machine != selection.machine
                     || current.project != selection.project
                     || current.provider != selection.provider
+                    || current.model != selection.model
                     || current.root != selection.root
                     || current.depth != selection.depth
                     || current.checkout != selection.checkout
                     || current.placement != selection.placement
+                    || current.body["api_base"] != selection.body["api_base"]
+                    || current.body["api_token"] != selection.body["api_token"]
                     || current
                         .resume
                         .as_ref()
@@ -439,7 +509,9 @@ impl SpawnHost {
                         "Spawn authority or checkout changed during admission",
                     )));
                 }
-                selection.model = current.model;
+                if dispatch::names_daemon_credentials(&current.body) {
+                    return Ok(Err(refusal(OWN_CREDENTIALS)));
+                }
                 selection.effort = current.effort;
                 selection.body = current.body;
                 selection.resume = current.resume;
@@ -519,6 +591,12 @@ impl SpawnHost {
         let mut payload = dispatch::payload(&attempt, &selection, &args, sandbox);
         payload.credential_authority_roots = credential_roots;
         if !remote {
+            dispatch::use_own_endpoint(&mut payload, &selection.body, own_key);
+        }
+        if let Some(endpoint) = &selection.endpoint {
+            dispatch::use_endpoint(&mut payload, &endpoint.launch);
+        }
+        if !remote {
             let mode = if selection.checkout.worktree.is_some() {
                 SpawnMode::Worktree
             } else if selection.checkout.clone.is_some() {
@@ -534,8 +612,7 @@ impl SpawnHost {
                 &selection.root,
             );
         }
-        payload.prompt_transport = (!payload.prompt.is_empty())
-            .then_some(crate::node_commands::PromptTransport::PrivateV1);
+        payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
         let run = id.run_id;
         let terminal = id.terminal_id;
         let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();
@@ -554,7 +631,7 @@ impl SpawnHost {
             work.spawn(FenceCapture::carry(async move {
                 tokio::select! {
                     _ = stop.wait_for(|stopping| *stopping) => {}
-                    () = host.execute(attempt, payload, args, response) => {}
+                    () = host.execute(attempt, payload, args, budget, response) => {}
                 }
             }));
         }
@@ -570,11 +647,10 @@ impl SpawnHost {
                         "terminal_id": terminal,
                     }));
                 }
-                Ok(RemoteAnswer::Refused) => {
-                    return Ok(routed_refusal(
-                        "spawn_not_dispatched",
-                        "Launch node did not admit the attempt",
-                    ));
+                Ok(RemoteAnswer::Refused(reason)) => {
+                    let reason =
+                        reason.unwrap_or_else(|| "Launch node did not admit the attempt".into());
+                    return Ok(routed_refusal("spawn_not_dispatched", reason));
                 }
                 Ok(RemoteAnswer::InDoubt) | Err(_) => {
                     return Ok(json!({
@@ -647,6 +723,7 @@ impl SpawnHost {
         attempt: Attempt,
         payload: SpawnPayload,
         args: SpawnArgs,
+        budget: Duration,
         response: tokio::sync::oneshot::Sender<RemoteAnswer>,
     ) {
         let clean_isolation = args.cleanup_isolation_on_failure;
@@ -669,7 +746,7 @@ impl SpawnHost {
         } else {
             None
         };
-        match dispatch::run(self, &attempt, payload, launch.as_mut()).await {
+        match dispatch::run(self, &attempt, payload, budget, launch.as_mut()).await {
             LaunchOutcome::HubReply(reply) if reply.success => {
                 let id = &attempt.identity;
                 let receipt_terminal = reply.terminal_id.as_deref().and_then(|id| id.parse().ok());
@@ -758,12 +835,27 @@ impl SpawnHost {
                     }
                 }
             }
-            LaunchOutcome::NodeAccepted => {
+            LaunchOutcome::NodeAccepted(found) => {
+                if let Some(Ok(model)) = found.map(named) {
+                    let stored = self.pool.transaction(None, async |tx| {
+                        settle::found_model(tx, &attempt, &model).await
+                    });
+                    if !matches!(stored.await, Ok(1)) {
+                        tracing::warn!(
+                            run_id = %attempt.identity.run_id,
+                            "The model that the agent's machine found is not stored"
+                        );
+                    }
+                }
                 let _ = response.send(RemoteAnswer::Accepted);
             }
             LaunchOutcome::InDoubt => {
                 self.record_uncertain(&attempt).await;
                 let _ = response.send(RemoteAnswer::InDoubt);
+            }
+            LaunchOutcome::NodeRefused(reason) => {
+                self.fail(&attempt, &reason, clean_isolation).await;
+                let _ = response.send(RemoteAnswer::Refused(Some(reason)));
             }
             LaunchOutcome::HubReply(_) | LaunchOutcome::NotDispatched => {
                 self.fail(
@@ -772,7 +864,7 @@ impl SpawnHost {
                     clean_isolation,
                 )
                 .await;
-                let _ = response.send(RemoteAnswer::Refused);
+                let _ = response.send(RemoteAnswer::Refused(None));
             }
         }
     }
@@ -870,7 +962,8 @@ impl SpawnHost {
 
 enum RemoteAnswer {
     Accepted,
-    Refused,
+    /// With the reason that the node gave, if it gave one.
+    Refused(Option<String>),
     InDoubt,
     PromptFailed(&'static str),
 }

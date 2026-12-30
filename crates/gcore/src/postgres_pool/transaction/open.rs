@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use tokio_postgres::IsolationLevel;
 use tokio_postgres::error::DbError;
 
-use super::super::fence::Binding;
+use super::super::fence::{Binding, in_turn};
 use super::super::{DedicatedSession, Pool};
 use super::{
     Callback, Finalization, IN_TRANSACTION_CALLBACK, LockTarget, Transaction, TransactionError,
@@ -20,6 +20,8 @@ use crate::write_fence::{StaleAuthority, WriteFence};
 pub(super) struct Terms<'a, E> {
     pub(super) local: Option<&'a str>,
     pub(super) deadline: Option<Instant>,
+    /// `deadline` again when it is the limit of the capture in force.
+    pub(super) limit: Option<Instant>,
     pub(super) finalization: Option<Finalization<E>>,
     pub(super) fence: Option<Arc<WriteFence>>,
     pub(super) lock: Option<&'a dyn LockTarget>,
@@ -70,11 +72,15 @@ impl Pool {
         F: AsyncFnOnce(&mut Transaction<'_>) -> Result<T, E>,
         E: From<TransactionError>,
     {
+        let fence = self.bound_fence(true)?;
+        let (turn, deadline) = self.turn(deadline)?;
+        let limit = turn.deadline();
         let terms = Terms {
             local: None,
             deadline,
+            limit,
             finalization: None,
-            fence: self.bound_fence(true)?,
+            fence,
             lock: None,
         };
         let mut value = None;
@@ -83,6 +89,7 @@ impl Pool {
         let callbacks = self
             .run_open(session.client_mut(), &mut unsettled, &mut value, terms, f)
             .await?;
+        drop(turn);
         run_callbacks(callbacks);
         Ok(value.expect("committed callback result"))
     }
@@ -121,6 +128,7 @@ impl Pool {
         let Terms {
             local,
             deadline,
+            limit,
             finalization,
             fence,
             lock,
@@ -145,7 +153,8 @@ impl Pool {
             failed: AtomicBool::default(),
             locks: Mutex::default(),
             callbacks: Mutex::default(),
-            statement_deadline: finalization_deadline,
+            statement_deadline: finalization_deadline.or(limit),
+            limited: limit.is_some(),
         };
         let work = async {
             if let Some(local) = local {
@@ -163,7 +172,8 @@ impl Pool {
             if let Some(target) = lock {
                 transaction.acquire_lock_inner(target, deadline).await?;
             }
-            match IN_TRANSACTION_CALLBACK.scope((), f(&mut transaction)).await {
+            let body = in_turn(limit, f(&mut transaction));
+            match IN_TRANSACTION_CALLBACK.scope((), body).await {
                 Ok(_) if transaction.failed.load(Ordering::Relaxed) => {
                     Err(TransactionError::Aborted.into())
                 }

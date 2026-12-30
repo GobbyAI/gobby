@@ -44,6 +44,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = (
     REPOSITORY_ROOT / "crates" / "gcore" / "assets" / "config" / "runtime_config_contract.json"
 )
+AUTHORED_REGISTRY_PATH = CONTRACT_PATH.with_name("runtime_config_registry.json")
 WEB_VECTORS_PATH = REPOSITORY_ROOT / "web" / "src" / "api" / "runtimeConfigCodecVectors.gen.ts"
 POLICY_VECTORS_PATH = (
     REPOSITORY_ROOT
@@ -429,6 +430,30 @@ def _carrier_spec(spec: RegistrySpec) -> dict[str, Any]:
     return entry
 
 
+def _carrier_specs_in_authored_order() -> list[RegistrySpec]:
+    entries = json.loads(AUTHORED_REGISTRY_PATH.read_bytes())["entries"]
+    sequence_by_key: dict[str, int] = {}
+    used_sequences: set[int] = set()
+    for entry in entries:
+        key, sequence = entry["key"], entry["seq"]
+        if key in sequence_by_key:
+            raise ValueError(f"Duplicate registry key: {key}")
+        if sequence in used_sequences:
+            raise ValueError(f"Duplicate registry sequence: {sequence}")
+        sequence_by_key[key] = sequence
+        used_sequences.add(sequence)
+
+    specs = {spec.key: spec for spec in CONFIG_REGISTRY.specs}
+    if sequence_by_key.keys() != specs.keys():
+        missing = ", ".join(sorted(specs.keys() - sequence_by_key.keys()))
+        unexpected = ", ".join(sorted(sequence_by_key.keys() - specs.keys()))
+        raise ValueError(
+            f"Validation registry key mismatch (missing authored keys: {missing or 'none'}; "
+            f"unexpected authored keys: {unexpected or 'none'})"
+        )
+    return [specs[key] for key in sorted(specs, key=sequence_by_key.__getitem__)]
+
+
 def build_validation_carrier() -> dict[str, object]:
     """gruntime's validation carrier: every registry spec and DaemonConfig's core schema."""
     candidate = CarrierSerializer()
@@ -436,14 +461,14 @@ def build_validation_carrier() -> dict[str, object]:
     return {
         "pydantic": pydantic.VERSION,
         "pydanticCore": pydantic_core.__version__,
-        "specs": [_carrier_spec(spec) for spec in CONFIG_REGISTRY.specs],
+        "specs": [_carrier_spec(spec) for spec in _carrier_specs_in_authored_order()],
         "candidate": candidate_schema,
         "functions": sorted(candidate.functions),
     }
 
 
 def render_validation_carrier() -> bytes:
-    """Serialize the carrier in declaration order (no sort_keys) as UTF-8 bytes.
+    """Serialize the carrier in authored registry sequence as UTF-8 bytes.
 
     Each spec renders compactly on its own line, keeping the asset under the
     repository's large-file limit while diffs stay per key.

@@ -904,7 +904,8 @@ mod tests {
         // The terminal default is paired with the host-mode assertion above.
         for family in FAMILIES {
             let expected = match family.name() {
-                "admin_lifecycle" | "hooks" | "rules" | "startup_progress" => RouteBackend::Native,
+                "admin_lifecycle" | "hooks" | "rules" | "startup_progress" | "tasks"
+                | "webhooks" => RouteBackend::Native,
                 "terminal_ws" => continue,
                 _ => RouteBackend::Proxy,
             };

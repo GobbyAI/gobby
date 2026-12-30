@@ -776,11 +776,12 @@ async fn a_confined_callers_upgrade_the_scope_does_not_serve_is_refused() {
 /// path, its SPA in production and its Vite proxy in development, and HEAD in development
 /// and under its `/assets` mount; no mode serves OPTIONS
 /// (`src/gobby/servers/_app_ui.py:274-285,313-316`). Every other registered route a
-/// confined caller reaches is one Python does not serve it. Python's webhook list is global,
+/// confined caller reaches is one Python does not serve, except the native Tasks method
+/// aliases listed below. Python's webhook list is global,
 /// and its GET serves a confined caller too (`src/gobby/servers/routes/mcp/webhooks.py:31`).
 /// Its template list is served under the caller's selectors
 /// (`src/gobby/servers/routes/mcp/endpoints/templates.py:20`).
-const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 49] = [
+const EXPECTED_CONFINED_SCOPES: [(&str, &str, &str); 52] = [
     // The roster holds the caller's own project only
     // (`src/gobby/servers/routes/attention.py:305-310`).
     ("attention", "GET", "/api/attention/roster"),
@@ -833,6 +834,11 @@ const SERVED_TO_CONFINED_BY_PYTHON: [(&str, &str, &str); 49] = [
     ("source_control", "GET", "/api/source-control/branches"),
     ("source_control", "GET", "/api/source-control/branches/"),
     ("source_control", "GET", "/api/source-control/diff"),
+    // Python serves the confined Tasks list. The native route declares the same project
+    // selector on GET and on its HEAD and OPTIONS method aliases.
+    ("tasks", "GET", "/api/tasks"),
+    ("tasks", "HEAD", "/api/tasks"),
+    ("tasks", "OPTIONS", "/api/tasks"),
     ("ui", "GET", "/"),
     ("ui", "HEAD", "/"),
     ("ui", "GET", "/assets/"),
@@ -969,7 +975,8 @@ fn confined_reach(
 
 /// Every route Python serves to a confined caller today declares a scope in the family
 /// that answers it natively, so the native gate narrows nothing Python serves. Every other
-/// registered route a confined caller reaches reads as refused. The UI's catch-all row never
+/// registered route a confined caller reaches reads as refused, except the declared native
+/// Tasks method aliases. The UI's catch-all row never
 /// matches a daemon-owned first segment, so no daemon-owned path is reached through the UI
 /// family at all: each daemon-owned probe is claimed as it is with the UI family removed,
 /// and a plain request there that no row claims is relayed under the class B confinement.
@@ -994,7 +1001,7 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
         .iter()
         .map(|(family, method, path)| (*family, method.to_string(), *path))
         .collect();
-    let missing: Vec<&(&str, &str, &str)> = SERVED_TO_CONFINED_BY_PYTHON
+    let missing: Vec<&(&str, &str, &str)> = EXPECTED_CONFINED_SCOPES
         .iter()
         .filter(|(family, method, path)| {
             !walked
@@ -1015,7 +1022,7 @@ fn every_route_python_serves_a_confined_caller_declares_a_scope() {
             Some(ObjectScope::ProjectSelector | ObjectScope::Object { .. }) => "declared",
         };
         let row = (name, method.to_string(), path);
-        let served = SERVED_TO_CONFINED_BY_PYTHON
+        let served = EXPECTED_CONFINED_SCOPES
             .iter()
             .any(|entry| (entry.0, entry.1.to_owned(), entry.2) == row);
         actual.push((row.clone(), read));

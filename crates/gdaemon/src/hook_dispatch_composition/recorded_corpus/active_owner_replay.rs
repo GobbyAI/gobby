@@ -406,6 +406,7 @@ fn replay_inner(
                     Arc::clone(pool),
                     AgentWorkspaceBinding::new(checkout.join("agent-workspaces")),
                     HUB,
+                    Arc::new(|_| {}),
                 )),
                 transcript: Arc::new(HubTranscriptRederive::new(
                     Arc::clone(pool),

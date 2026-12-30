@@ -24,7 +24,9 @@ pub mod platform;
 mod record;
 mod stop_hold;
 
-pub use checked_daemon::{CheckedDaemonIdentity, read_checked_daemon};
+pub use checked_daemon::{
+    CheckedDaemonIdentity, ProcessPresence, read_checked_daemon, recorded_daemon_generation,
+};
 pub use inheritance::{
     InheritedClaimError, InheritedClaimInput, LOCK_FD_ENV, LOCK_GENERATION_ENV, LOCK_ROLE_ENV,
     adopt_inherited_claim,
@@ -33,7 +35,9 @@ pub use inheritance::{
 pub use record::ServiceReservation;
 pub use record::{PidRecord, ProbeState, Role, decode_record, encode_record};
 #[cfg(unix)]
-pub use stop_hold::{ServiceStopHold, recover_service_stop_hold};
+pub use stop_hold::{
+    ServiceStopHold, recover_service_stop_hold, recover_service_stop_hold_on_start,
+};
 pub use stop_hold::{ServiceStopRecovery, UNSETTLED_SERVICE_STOP};
 
 use std::fs::{self, File, OpenOptions};

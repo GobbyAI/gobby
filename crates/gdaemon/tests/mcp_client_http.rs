@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -35,6 +36,12 @@ const ENDPOINT: &str = "/messages?session=1";
 /// Where the server also serves every path, without a redirect.
 const MOVED: &str = "/moved";
 const BOTH: [Transport; 2] = [Transport::Http, Transport::Sse];
+/// The protocol without a handshake, and the newest one that `initialize` opens.
+const MODERN: &str = "2026-07-28";
+const HANDSHAKE_ERA: &str = "2025-11-25";
+/// The `_meta` keys that a modern request carries.
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_KEY: &str = "io.modelcontextprotocol/clientInfo";
 
 /// What the server has seen and how it answers.
 #[derive(Default)]
@@ -55,6 +62,20 @@ struct Seen {
     events: Option<mpsc::UnboundedSender<String>>,
     /// Spoils the next tool call's answer.
     fault: Option<Fault>,
+    /// Every JSON-RPC message that passed the bearer check.
+    messages: Vec<Value>,
+    /// The status, content type and body that answer `server/discover`. An empty 400 when unset,
+    /// as from a server that demands a session first.
+    discovery: Option<(StatusCode, &'static str, Value)>,
+}
+
+impl Seen {
+    fn methods(&self) -> Vec<&str> {
+        let messages = self.messages.iter();
+        messages
+            .filter_map(|message| message["method"].as_str())
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,6 +206,12 @@ async fn handle(State(upstream): State<Arc<Upstream>>, request: Request) -> Resp
         }
         None => {}
     }
+    if parts.method == Method::POST {
+        upstream.with(|seen| seen.messages.push(message.clone()));
+    }
+    if message["method"] == "server/discover" {
+        return discovery(upstream.with(|seen| seen.discovery.clone()), &message["id"]);
+    }
     match (&parts.method, path) {
         (&Method::POST, "/mcp") => streamable(&body, named("mcp-session-id").as_deref()),
         (&Method::DELETE, "/mcp") => empty(StatusCode::OK),
@@ -202,14 +229,43 @@ async fn handle(State(upstream): State<Arc<Upstream>>, request: Request) -> Resp
     }
 }
 
+/// Answers `server/discover`, giving a JSON-RPC body the request's id. The answer names a session,
+/// which only an `initialize` answer may open. A redirect leads to another origin.
+fn discovery(planned: Option<(StatusCode, &'static str, Value)>, id: &Value) -> Response {
+    let Some((status, kind, mut body)) = planned else {
+        return empty(StatusCode::BAD_REQUEST);
+    };
+    let body = match body.as_str() {
+        Some(text) => text.to_owned(),
+        None => {
+            body["jsonrpc"] = json!("2.0");
+            body["id"] = id.clone();
+            body.to_string()
+        }
+    };
+    let body = match kind {
+        "text/event-stream" => format!("event: message\ndata: {body}\n\n"),
+        _ => body,
+    };
+    let mut reply = response(status, kind, body);
+    let session = "probe-session".parse().expect("a header value");
+    reply.headers_mut().insert("mcp-session-id", session);
+    if status.is_redirection() {
+        let elsewhere = "http://127.0.0.1:9/mcp".parse().expect("a header value");
+        reply.headers_mut().insert(header::LOCATION, elsewhere);
+    }
+    reply
+}
+
 /// One streamable HTTP exchange. A tool call is answered as an event stream and everything else
-/// as JSON, because a client must take both.
+/// as JSON, because a client must take both. A request that names the modern protocol needs no
+/// session.
 fn streamable(body: &[u8], session: Option<&str>) -> Response {
-    let method = serde_json::from_slice::<Value>(body).expect("a JSON-RPC message")["method"]
-        .as_str()
-        .map(str::to_owned);
+    let message = serde_json::from_slice::<Value>(body).expect("a JSON-RPC message");
+    let method = message["method"].as_str().map(str::to_owned);
+    let modern = message["params"]["_meta"][VERSION_KEY] == MODERN;
     let opening = method.as_deref() == Some("initialize");
-    if !opening && session != Some(SESSION) {
+    if !opening && !modern && session != Some(SESSION) {
         return empty(StatusCode::BAD_REQUEST);
     }
     let Some(answer) = answer(body) else {
@@ -300,6 +356,11 @@ fn config(dir: &Path) -> PoolConfig {
     }
 }
 
+fn log_dir() -> tempfile::TempDir {
+    let base = fs::canonicalize(std::env::temp_dir()).expect("resolve the system temporary root");
+    tempfile::tempdir_in(base).expect("a log directory")
+}
+
 fn request(call_id: &str, op: McpOp, server: &ServerSpec) -> McpRequest {
     McpRequest {
         call_id: call_id.to_owned(),
@@ -363,7 +424,7 @@ fn connected(pool: &Pool, server: &ServerSpec) -> bool {
 // 1.3.1
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn streamable_http_round_trip_sends_headers() {
-    let dir = tempfile::tempdir().expect("a log directory");
+    let dir = log_dir();
     let upstream = Upstream::start("good").await;
     let pool = Pool::new(config(dir.path()));
 
@@ -383,14 +444,137 @@ async fn streamable_http_round_trip_sends_headers() {
             "every request goes to the spec's URL"
         );
         let posts = seen.requests.iter().filter(|r| *r == "POST /mcp").count();
-        assert_eq!(posts, 5, "one handshake of two messages serves three calls");
+        assert_eq!(
+            posts, 6,
+            "one probe and one handshake of two messages serve three calls"
+        );
+    });
+}
+
+/// A server that answers `server/discover` with a modern version is served without `initialize`,
+/// and every request names the protocol and Gobby.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_modern_server_is_served_without_initialize() {
+    let dir = log_dir();
+    let upstream = Upstream::start("good").await;
+    let modern = json!({"result": {
+        "resultType": "complete",
+        "supportedVersions": [MODERN],
+        "capabilities": {"tools": {}},
+        "ttlMs": 0,
+        "cacheScope": "private",
+    }});
+    upstream.with(|seen| seen.discovery = Some((StatusCode::OK, "application/json", modern)));
+    let pool = Pool::new(config(dir.path()));
+
+    round_trip(&pool, &upstream.spec(Transport::Http, "good")).await;
+    pool.shutdown().await;
+
+    upstream.with(|seen| {
+        assert_eq!(
+            seen.methods(),
+            ["server/discover", "tools/list", "tools/call", "tools/call"]
+        );
+        for message in &seen.messages {
+            let meta = &message["params"]["_meta"];
+            assert_eq!(meta[VERSION_KEY], MODERN, "{}", message["method"]);
+            assert_eq!(meta[CLIENT_KEY]["name"], "gobby", "{}", message["method"]);
+        }
+    });
+}
+
+/// Every answer to `server/discover` that does not show a modern server leads to `initialize`, as
+/// in Python's MCP client, and a session the refusal names is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_does_not_know_discovery_is_initialized() {
+    const JSON: &str = "application/json";
+    const STREAM: &str = "text/event-stream";
+    let error = |code: i32, data: Value| json!({"error": {"code": code, "message": "refused", "data": data}});
+    let legacy = json!({"result": {
+        "resultType": "complete",
+        "supportedVersions": [HANDSHAKE_ERA],
+        "capabilities": {"tools": {}},
+        "ttlMs": 0,
+        "cacheScope": "private",
+    }});
+    let versions = json!({"supported": [HANDSHAKE_ERA], "requested": MODERN});
+    for (case, status, kind, body) in [
+        ("unknown method", 200, JSON, error(-32601, Value::Null)),
+        ("refused in the body", 400, JSON, error(-32600, Value::Null)),
+        (
+            "refused in a stream",
+            200,
+            STREAM,
+            error(-32600, Value::Null),
+        ),
+        ("header mismatch", 400, JSON, error(-32020, Value::Null)),
+        ("missing capability", 400, JSON, error(-32021, Value::Null)),
+        ("older versions only", 400, JSON, error(-32022, versions)),
+        ("unnamed versions", 400, JSON, error(-32022, Value::Null)),
+        ("discovery of older versions", 200, JSON, legacy),
+        ("unreadable result", 200, JSON, json!({"result": {}})),
+        ("no JSON", 200, JSON, json!("nothing here")),
+        ("a page", 200, "text/html", json!("<p>hello</p>")),
+        ("redirected elsewhere", 307, "text/plain", json!("")),
+        ("not found", 404, "text/html", json!("<p>missing</p>")),
+        ("forbidden", 403, "text/plain", json!("")),
+        ("server error", 500, "text/plain", json!("")),
+    ] {
+        let dir = log_dir();
+        let upstream = Upstream::start("good").await;
+        let status = StatusCode::from_u16(status).expect("a status");
+        upstream.with(|seen| seen.discovery = Some((status, kind, body)));
+        let pool = Pool::new(config(dir.path()));
+
+        let reply = echo(&pool, &upstream.spec(Transport::Http, "good"), "said").await;
+        pool.shutdown().await;
+
+        assert_eq!(text(&reply), Ok("said"), "{case}");
+        upstream.with(|seen| {
+            assert_eq!(
+                seen.methods(),
+                [
+                    "server/discover",
+                    "initialize",
+                    "notifications/initialized",
+                    "tools/call"
+                ],
+                "{case}"
+            );
+            let offer = &seen.messages[1]["params"];
+            assert_eq!(offer["protocolVersion"], HANDSHAKE_ERA, "{case}");
+            assert_eq!(offer["clientInfo"]["name"], "gobby", "{case}");
+        });
+    }
+}
+
+/// A server that names only versions this client does not know is refused, without `initialize`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_without_a_common_version_is_refused() {
+    let dir = log_dir();
+    let upstream = Upstream::start("good").await;
+    let data = json!({"supported": ["2099-01-01"], "requested": MODERN});
+    let refusal = json!({"error": {"code": -32022, "message": "unsupported", "data": data}});
+    upstream.with(|seen| {
+        seen.discovery = Some((StatusCode::BAD_REQUEST, "application/json", refusal));
+    });
+    let pool = Pool::new(config(dir.path()));
+
+    let reply = echo(&pool, &upstream.spec(Transport::Http, "good"), "said").await;
+    pool.shutdown().await;
+
+    assert!(matches!(reply, McpReply::Err(_)), "the connect fails");
+    upstream.with(|seen| {
+        let methods = seen.methods();
+        assert!(!methods.is_empty(), "the server was asked");
+        assert!(methods.iter().all(|method| *method == "server/discover"));
     });
 }
 
 // 1.3.2
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_sse_round_trip() {
-    let dir = tempfile::tempdir().expect("a log directory");
+    let dir = log_dir();
     let upstream = Upstream::start("good").await;
     let pool = Pool::new(config(dir.path()));
 
@@ -421,7 +605,7 @@ async fn unauthorized_is_typed_and_new_bearer_reconnects() {
     };
     let unauthorized = Some((McpErrorCode::Unauthorized, Some(CHALLENGE.to_owned())));
     for transport in BOTH {
-        let dir = tempfile::tempdir().expect("a log directory");
+        let dir = log_dir();
         let upstream = Upstream::start("first").await;
         let pool = Pool::new(config(dir.path()));
         let [stale, first, second] =
@@ -480,7 +664,7 @@ async fn spec_headers_never_leave_the_configured_origin() {
         (Transport::Sse, Lure::AdvertisedEndpoint),
         (Transport::Sse, Lure::AdvertisedCredentials),
     ] {
-        let dir = tempfile::tempdir().expect("a log directory");
+        let dir = log_dir();
         let other = Upstream::start("good").await;
         let upstream = Upstream::start("good").await;
         let server = upstream.spec(transport, "good");
@@ -519,7 +703,7 @@ async fn spec_headers_never_leave_the_configured_origin() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_redirect_within_the_origin_is_followed() {
     for transport in BOTH {
-        let dir = tempfile::tempdir().expect("a log directory");
+        let dir = log_dir();
         let upstream = Upstream::start("good").await;
         upstream.with(|seen| seen.redirect = Some(format!("{}{MOVED}", upstream.base)));
         let pool = Pool::new(config(dir.path()));
@@ -552,17 +736,23 @@ async fn a_failed_call_is_not_resent_and_the_next_one_succeeds() {
     const CLOSED: McpErrorCode = McpErrorCode::TransportClosed;
     const REFUSED: McpErrorCode = McpErrorCode::ServerError;
     const CALL: usize = 1;
-    const HANDSHAKE: usize = 2;
+    /// The `initialize` handshake, after a probe on streamable HTTP.
+    const SSE: usize = 2;
+    const HTTP: usize = 1 + SSE;
     for (transport, fault, code, next) in [
-        (Transport::Http, Fault::Expired, CLOSED, HANDSHAKE + CALL),
+        (Transport::Http, Fault::Expired, CLOSED, HTTP + CALL),
         (Transport::Http, Fault::Unknown, REFUSED, CALL),
         (Transport::Http, Fault::Cut, CLOSED, CALL),
         (Transport::Http, Fault::Nameless, REFUSED, CALL),
-        (Transport::Http, Fault::Oversized, CLOSED, HANDSHAKE + CALL),
-        (Transport::Sse, Fault::Expired, CLOSED, HANDSHAKE + CALL),
-        (Transport::Sse, Fault::Cut, CLOSED, HANDSHAKE + CALL),
+        (Transport::Http, Fault::Oversized, CLOSED, HTTP + CALL),
+        (Transport::Sse, Fault::Expired, CLOSED, SSE + CALL),
+        (Transport::Sse, Fault::Cut, CLOSED, SSE + CALL),
     ] {
-        let dir = tempfile::tempdir().expect("a log directory");
+        let connect = match transport {
+            Transport::Sse => SSE,
+            _ => HTTP,
+        };
+        let dir = log_dir();
         let upstream = Upstream::start("good").await;
         upstream.with(|seen| seen.fault = Some(fault));
         let server = upstream.spec(transport, "good");
@@ -575,7 +765,7 @@ async fn a_failed_call_is_not_resent_and_the_next_one_succeeds() {
         let failed = echo(&pool, &server, "failed").await;
         assert_eq!(text(&failed), Err(code), "{transport:?}, {fault:?}");
         let sent = posts();
-        assert_eq!(sent, HANDSHAKE + CALL, "{transport:?}, {fault:?}: one send");
+        assert_eq!(sent, connect + CALL, "{transport:?}, {fault:?}: one send");
         let answered = echo(&pool, &server, "next").await;
         assert_eq!(text(&answered), Ok("next"), "{transport:?}, {fault:?}");
         pool.shutdown().await;
@@ -662,7 +852,7 @@ async fn a_private_authority_is_trusted_only_through_ssl_cert_file() {
 }
 
 async fn trust_case(case: &str) {
-    let dir = tempfile::tempdir().expect("a log directory");
+    let dir = log_dir();
     let upstream = Upstream::start("good").await;
     let (https, authority) = behind_tls(&upstream).await;
     let base = match case {
@@ -707,7 +897,7 @@ async fn spec_secrets_stay_out_of_status_errors_and_logs() {
     const BEARER: &str = "sentinel-bearer-5d1c";
     const ENV: &str = "sentinel-env-93ab";
     const QUERY: &str = "key=sentinel-query-e07f";
-    let dir = tempfile::tempdir().expect("a log directory");
+    let dir = log_dir();
     let upstream = Upstream::start(BEARER).await;
     let pool = Pool::new(config(dir.path()));
     let [http, sse] = BOTH.map(|transport| {

@@ -21,6 +21,8 @@ const NO_REQUEST: Duration = Duration::from_millis(75);
 const REQUEST_LIMIT: Duration = Duration::from_secs(5);
 const SHUTDOWN: &str = "/api/admin/shutdown/checked";
 const PROTECTED_RUNS: &str = "/api/admin/cron/protected-runs";
+#[cfg(unix)]
+const CREDENTIAL: &str = "stop-fixture-credential";
 
 fn context(home: &Path, daemon_url: String) -> OperatorContext {
     OperatorContext {
@@ -30,6 +32,7 @@ fn context(home: &Path, daemon_url: String) -> OperatorContext {
         search_path: None,
         session: None,
         daemon_url: Some(daemon_url),
+        cargo_target_dir: None,
     }
 }
 
@@ -110,7 +113,12 @@ async fn docker_stop_uses_the_managed_services_command() -> anyhow::Result<()> {
     let gdaemon = context.bin_dir.join("gdaemon");
     fs::write(
         &gdaemon,
-        b"#!/bin/sh\n[ \"$#\" = 2 ] && [ \"$1\" = managed-services ] && [ \"$2\" = stop ] || exit 1\n[ -d \"$GOBBY_HOME/bin\" ] || exit 1\n: > \"$GOBBY_HOME/fixture-stopped\"\n",
+        br#"#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = managed-services ] && [ "$2" = stop ] || exit 1
+[ "$3" = --assets ] && [ "$4" = "$GOBBY_HOME/services" ] || exit 1
+[ -d "$GOBBY_HOME/bin" ] || exit 1
+: > "$GOBBY_HOME/fixture-stopped"
+"#,
     )?;
     fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o700))?;
     let stopped = home.path().join("fixture-stopped");
@@ -271,7 +279,14 @@ async fn a_pending_handoff_holds_the_stop() -> anyhow::Result<()> {
             Ok::<_, anyhow::Error>(())
         };
         let (result, server) = tokio::join!(
-            request_stop(&client, &pid_file, &identity, &options, &mut output),
+            request_stop(
+                &context,
+                &client,
+                &pid_file,
+                &identity,
+                &options,
+                &mut output
+            ),
             server
         );
         server?;
@@ -314,65 +329,213 @@ async fn an_unproven_holder_is_left_alone() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn exercise_unavailable_shutdown(
+#[cfg(unix)]
+struct Fallback {
+    result: Result<(), String>,
+    output: OperatorOutput,
+    /// The arguments of every `stop-signal` run, one per line.
+    arguments: Vec<String>,
+    identity: CheckedDaemonIdentity,
+}
+
+#[cfg(unix)]
+async fn answer_unavailable(
+    listener: &MockListener,
+    identity: &CheckedDaemonIdentity,
+    options: &Options,
+    body: &str,
+) -> anyhow::Result<()> {
+    loop {
+        let (request, socket) = receive(listener).await?;
+        assert_checked(&request, identity, options.force, options.terminals);
+        reply(socket, "503 Service Unavailable", body).await?;
+    }
+}
+
+/// Asks a daemon that answers every shutdown request with 503. The fixture `gdaemon` prints
+/// the next one of `answers` on each run, and the last one again after that.
+#[cfg(unix)]
+async fn unavailable_shutdown(
     checked: bool,
-    force: bool,
-) -> anyhow::Result<OperatorOutput> {
+    options: Options,
+    answers: &[&str],
+) -> anyhow::Result<Fallback> {
+    use std::os::unix::fs::PermissionsExt;
+
     let home = tempfile::tempdir()?;
     let (_claim, identity) = holder(home.path())?;
-    let message = if checked {
+    let bootstrap = home.path().join("bootstrap.yaml");
+    fs::write(&bootstrap, format!("api_key: {CREDENTIAL}\n"))?;
+    fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600))?;
+    let (listener, context) = mock(home.path()).await?;
+    fs::create_dir(&context.bin_dir)?;
+    for (run, answer) in answers.iter().enumerate() {
+        fs::write(
+            home.path().join(format!("answer-{run}")),
+            format!("{answer}\n"),
+        )?;
+    }
+    let gdaemon = context.bin_dir.join("gdaemon");
+    fs::write(
+        &gdaemon,
+        br#"#!/bin/sh
+printf '%s\n' "$@" >> "$GOBBY_HOME/arguments"
+run=0
+while [ -e "$GOBBY_HOME/ran-$run" ]; do run=$((run + 1)); done
+: > "$GOBBY_HOME/ran-$run"
+while [ ! -e "$GOBBY_HOME/answer-$run" ]; do run=$((run - 1)); done
+IFS= read -r answer < "$GOBBY_HOME/answer-$run"
+printf '%s\n' "$answer"
+"#,
+    )?;
+    fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o700))?;
+
+    let body = if checked {
         serde_json::json!({"status": "worker_unavailable", "daemon_identity": identity})
     } else {
         serde_json::json!({"status": "worker_unavailable"})
     }
     .to_string();
-    let (listener, context) = mock(home.path()).await?;
-    let server = async {
-        let (preflight, socket) = receive(&listener).await?;
-        assert!(preflight.starts_with(&format!("GET {PROTECTED_RUNS} HTTP/1.1")));
-        reply(socket, "200 OK", r#"{"runs":[]}"#).await?;
-        let (request, socket) = receive(&listener).await?;
-        assert_checked(&request, &identity, force, false);
-        reply(socket, "503 Service Unavailable", &message).await?;
-        Ok::<_, anyhow::Error>(())
+    let server = answer_unavailable(&listener, &identity, &options, &body);
+    let client = context
+        .client()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    let pid_file = home.path().join("gobby.pid");
+    let mut output = OperatorOutput::default();
+    let result = tokio::select! {
+        biased;
+        result = request_stop(&context, &client, &pid_file, &identity, &options, &mut output) => result,
+        ended = server => anyhow::bail!("the fixture daemon ended: {ended:?}"),
     };
-    let arguments = if force {
-        vec!["--force".to_owned()]
-    } else {
-        vec![]
+    assert_eq!(read_checked_daemon(&pid_file)?.as_ref(), Some(&identity));
+    let arguments = match fs::read_to_string(home.path().join("arguments")) {
+        Ok(arguments) => arguments.lines().map(str::to_owned).collect(),
+        Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
     };
-    let (result, server) = tokio::join!(run_with_admission(&arguments, &context, || None), server);
-    server?;
-    assert!(tokio::time::timeout(NO_REQUEST, listener.accept())
-        .await
-        .is_err());
-    assert_eq!(
-        read_checked_daemon(&home.path().join("gobby.pid"))?,
-        Some(identity)
-    );
-    Ok(result)
+    Ok(Fallback {
+        result,
+        output,
+        arguments,
+        identity,
+    })
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn a_checked_503_refuses_without_a_signal() -> anyhow::Result<()> {
+async fn an_unavailable_daemon_is_stopped_by_the_proven_signal() -> anyhow::Result<()> {
     for force in [false, true] {
-        let result = exercise_unavailable_shutdown(true, force).await?;
-        assert_ne!(result.exit, 0);
-        assert!(result
-            .stderr
-            .contains("this daemon cannot be stopped with this verb yet"));
+        for checked in [false, true] {
+            for (answer, killed) in [
+                (r#"{"status":"signalled"}"#, false),
+                (r#"{"status":"killed"}"#, true),
+                (r#"{"status":"shutting_down"}"#, false),
+            ] {
+                let options = Options {
+                    force,
+                    ..Options::default()
+                };
+                let seen = unavailable_shutdown(checked, options, &[answer]).await?;
+                assert_eq!(seen.result, Ok(()), "{answer}, force={force}");
+                assert_eq!(seen.output.stdout.contains("SIGKILL"), killed, "{answer}");
+
+                assert_eq!(seen.arguments[..2], ["stop-signal", "--identity"]);
+                assert_eq!(
+                    serde_json::from_str::<CheckedDaemonIdentity>(&seen.arguments[2])?,
+                    seen.identity
+                );
+                let rest: &[&str] = if force { &["--force"] } else { &[] };
+                assert_eq!(seen.arguments[3..], *rest);
+                for text in [
+                    &seen.arguments.join(" "),
+                    &seen.output.stdout,
+                    &seen.output.stderr,
+                ] {
+                    assert!(!text.contains(CREDENTIAL), "the credential was shown");
+                }
+            }
+        }
     }
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn an_unchecked_503_is_never_a_fallback() -> anyhow::Result<()> {
+async fn a_fallback_without_a_confirmed_stop_is_an_error() -> anyhow::Result<()> {
+    for (answer, expected) in [
+        (r#"{"status":"handoff_pending"}"#, "a handoff is pending"),
+        (r#"{"status":"identity_changed"}"#, super::IDENTITY_CHANGED),
+        (r#"{"status":"stop_in_progress"}"#, "already in progress"),
+        (r#"{"status":"incomplete"}"#, "incomplete stop"),
+        (
+            r#"{"status":"refused","reason":"owner_mismatch"}"#,
+            "owner_mismatch",
+        ),
+        (
+            r#"{"status":"refused","reason":"guard_unavailable"}"#,
+            "use --force",
+        ),
+        (r#"{"status":"unknown"}"#, "no valid answer"),
+        ("not json", "no valid answer"),
+        ("", "no valid answer"),
+    ] {
+        for force in [false, true] {
+            let options = Options {
+                force,
+                ..Options::default()
+            };
+            let seen = unavailable_shutdown(true, options, &[answer]).await?;
+            let error = seen.result.unwrap_err();
+            assert!(error.contains(expected), "{answer:?}: {error}");
+            let runs = seen
+                .arguments
+                .iter()
+                .filter(|argument| *argument == "stop-signal");
+            assert_eq!(runs.count(), 1, "{answer:?}, force={force}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_waiting_stop_repeats_a_fallback_held_by_a_handoff() -> anyhow::Result<()> {
+    let options = Options {
+        wait: true,
+        ..Options::default()
+    };
+    let seen = unavailable_shutdown(
+        true,
+        options,
+        &[
+            r#"{"status":"handoff_pending"}"#,
+            r#"{"status":"signalled"}"#,
+        ],
+    )
+    .await?;
+    assert_eq!(seen.result, Ok(()));
+    assert!(seen.output.stdout.contains("Waiting for pending handoffs"));
+    let runs = seen
+        .arguments
+        .iter()
+        .filter(|argument| *argument == "stop-signal");
+    assert_eq!(runs.count(), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_terminal_stop_never_falls_back_to_a_signal() -> anyhow::Result<()> {
     for force in [false, true] {
-        let result = exercise_unavailable_shutdown(false, force).await?;
-        assert_ne!(result.exit, 0);
-        assert!(result
-            .stderr
-            .contains("this daemon cannot be stopped with this verb yet"));
+        let options = Options {
+            force,
+            terminals: true,
+            ..Options::default()
+        };
+        let seen = unavailable_shutdown(true, options, &[r#"{"status":"signalled"}"#]).await?;
+        let error = seen.result.unwrap_err();
+        assert!(error.contains("without --terminals"), "{error}");
+        assert_eq!(seen.arguments, [""; 0]);
     }
     Ok(())
 }
@@ -448,7 +611,14 @@ async fn mismatch_and_invalid_success_replies_refuse() -> anyhow::Result<()> {
             Ok::<_, anyhow::Error>(())
         };
         let (result, server) = tokio::join!(
-            request_stop(&client, &pid_file, &identity, &options, &mut output),
+            request_stop(
+                &context,
+                &client,
+                &pid_file,
+                &identity,
+                &options,
+                &mut output
+            ),
             server
         );
         server?;
@@ -481,7 +651,14 @@ async fn a_lost_reply_does_not_authorize_another_request() -> anyhow::Result<()>
         Ok::<_, anyhow::Error>(())
     };
     let (result, server) = tokio::join!(
-        request_stop(&client, &pid_file, &identity, &options, &mut output),
+        request_stop(
+            &context,
+            &client,
+            &pid_file,
+            &identity,
+            &options,
+            &mut output
+        ),
         server
     );
     server?;

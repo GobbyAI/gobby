@@ -1,8 +1,8 @@
 {
-  "assets_root_hash": "ab557f60bbfc30833e2d03777a3922e71651ddbe04abca18c8b11959a158ff5e",
+  "assets_root_hash": "a339d03ac8fa0bb8a8ae59010dd7d5f194b6a60f5ce2aa591164959755c83798",
   "baseline_checksum": "e5b08e67d3f5df97cfac96b9b12aac1f4f936a9465220f27b95d6e067e207e3a",
   "baseline_version": 420,
-  "latest_checksum": "b40d6ebaa6ffc046ca3ac275fe894925712ee5ae604e82d90fa5ead00b4bcec6",
-  "latest_version": 519,
+  "latest_checksum": "fc79b8799855ff9447fb0e84251650cca1ce40f48427047bb47ef373ef5faba5",
+  "latest_version": 522,
   "runner_protocol": 1
 }

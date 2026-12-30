@@ -9,11 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::mcp::oauth::{OAuthError, OAuthService, OAuthTarget};
+use gobby_daemon::periodic::{NativeStop, SegmentSpec, natives, steps};
 use gobby_runtime::secrets::SecretStore;
 use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
@@ -854,6 +856,115 @@ async fn oauth_keepalive_refreshes_a_due_registration_and_obeys_stop() {
     let state = local.record().await.expect("read the keepalive state");
     assert!(fixture.is_rotated_access(token(&state, "access_token")));
     assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn periodic_oauth_keepalive_reads_enabled_targets_on_each_tick() {
+    const GROUP: &str = "mcp-oauth-keepalive";
+    const STEP: &str = "oauth-keepalive";
+    const TICK_SECONDS: u64 = 1_900_000_000;
+
+    let mut entries = natives::registered().filter(|entry| entry.group == GROUP);
+    let entry = entries
+        .next()
+        .expect("periodic OAuth keepalive is registered");
+    assert!(
+        entries.next().is_none(),
+        "OAuth keepalive has one native entry"
+    );
+    assert_eq!(entry.step, STEP);
+    let group = steps::groups()
+        .into_iter()
+        .find(|group| group.group == GROUP)
+        .expect("existing periodic OAuth group");
+    assert_eq!(group.cadence.first_run, Duration::ZERO);
+    assert_eq!(group.cadence.next, Duration::from_secs(60));
+    assert_eq!(
+        group.segments,
+        [SegmentSpec::Python {
+            steps: vec![STEP.to_owned()]
+        }],
+    );
+
+    let local = Local::new().await;
+    local.require_login().await;
+    let url = local.remote.fixture.url("/mcp").to_string();
+    local
+        .admin
+        .execute(
+            "INSERT INTO mcp_servers (id, project_id, name, transport, url, enabled, requires_oauth)
+             VALUES ($1, $2, 'fixture-oauth', 'http', $3, false, true)",
+            &[&local.server_id, &local.project_id, &url],
+        )
+        .await
+        .expect("register a disabled OAuth target");
+
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let family = FamilyContext::new(ContextParts {
+        publisher: FamilyContext::unconfigured().publisher(),
+        backend: None,
+        lease: None,
+        budget: None,
+        serve_pool: Some(Arc::clone(&local.pool)),
+        config,
+        home: local.home.path().into(),
+        degraded: Default::default(),
+        config_publisher,
+        startup: None,
+        extensions: Default::default(),
+    });
+    let fence = WriteFence::new(DEPLOYMENT, EPOCH);
+    let context = natives::NativeContext {
+        database_url: local.database.url(),
+        home: local.home.path(),
+        fence: Some(&fence),
+        family: Some(&family),
+        native_families: None,
+        clock: Some(|| UNIX_EPOCH + Duration::from_secs(TICK_SECONDS)),
+    };
+    let cut = entry.cut.expect("OAuth keepalive has a cut owner");
+    assert_eq!(cut.id, "CP-WAVE5-CUT");
+    assert!(
+        !(cut.active)(cut.id, &context),
+        "the native owner stays dormant"
+    );
+    let step = (entry.construct)(&context).expect("construct the admitted native step");
+    let (_stop, stopping) = tokio::sync::watch::channel(false);
+    let mut record = local
+        .record()
+        .await
+        .expect("read the persisted OAuth record");
+    let fixture = &local.remote.fixture;
+
+    for (enabled, seconds_until_expiry, expected_calls) in
+        [(false, 600, 0), (true, 601, 0), (true, 600, 1)]
+    {
+        local
+            .admin
+            .execute(
+                "UPDATE mcp_servers SET enabled = $1 WHERE id = $2",
+                &[&enabled, &local.server_id],
+            )
+            .await
+            .expect("update the current target inventory");
+        record["expires_at"] = serde_json::json!(TICK_SECONDS + seconds_until_expiry);
+        local.persist_like_python(&record).await;
+
+        let outcome = timeout(WAIT_BOUND, step.run(NativeStop(stopping.clone())))
+            .await
+            .expect("OAuth keepalive completes one bounded tick");
+        assert!(outcome.ok, "the native tick should complete: {outcome:?}");
+        assert_eq!(
+            fixture.refresh_calls.load(Ordering::SeqCst),
+            expected_calls,
+            "enabled={enabled}, seconds_until_expiry={seconds_until_expiry}",
+        );
+    }
+    let rotated = local
+        .record()
+        .await
+        .expect("read the refreshed OAuth record");
+    assert!(fixture.is_rotated_access(token(&rotated, "access_token")));
 }
 
 #[derive(Clone, Default)]

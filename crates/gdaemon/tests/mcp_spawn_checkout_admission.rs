@@ -175,15 +175,15 @@ fn expiry_reserved_first_refuses_a_path_only_resume_before_dispatch() -> Result<
     })
 }
 
-struct ExpiryFixture {
+pub(super) struct ExpiryFixture {
     _root: tempfile::TempDir,
     home: std::path::PathBuf,
-    path: std::path::PathBuf,
-    id: Uuid,
+    pub(super) path: std::path::PathBuf,
+    pub(super) id: Uuid,
 }
 
 impl ExpiryFixture {
-    async fn new(pool: &Pool, status: &str) -> Result<Self> {
+    pub(super) async fn new(pool: &Pool, status: &str) -> Result<Self> {
         let source: String = pool
             .get()
             .await?
@@ -248,7 +248,11 @@ impl ExpiryFixture {
         })
     }
 
-    fn family(&self, pool: &Arc<Pool>, gate: Option<Arc<PausedRemoval>>) -> FamilyContext {
+    pub(super) fn family(
+        &self,
+        pool: &Arc<Pool>,
+        gate: Option<Arc<PausedRemoval>>,
+    ) -> FamilyContext {
         let mut extensions = Extensions::default();
         let agent_effects = Arc::new(AgentEffects::new(self.home.clone(), None, pool.clone()));
         let effects: Arc<dyn MachineEffects> = if let Some(gate) = gate {
@@ -275,7 +279,7 @@ impl ExpiryFixture {
     }
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<()> {
+pub(super) fn git(path: &Path, args: &[&str]) -> Result<()> {
     ensure!(
         Command::new("git")
             .current_dir(path)

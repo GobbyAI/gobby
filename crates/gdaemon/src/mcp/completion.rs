@@ -81,6 +81,7 @@ pub struct Completion<C = WorkerLink> {
 }
 
 enum AfterPhase {
+    Skipped,
     Worker(bool),
     Native(Result<NativeAfterOutcome, NativeAfterFailure>),
 }
@@ -153,12 +154,16 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
                 }
                 AfterPhase::Native(outcome)
             }
+            None if self.native_after.is_some() && input.context.operator_after.is_some() => {
+                AfterPhase::Skipped
+            }
             None => AfterPhase::Worker(self.after_phase(input).await),
         }
     }
 
     async fn finish_after(&self, input: &CompletionInput<'_>, after: AfterPhase) -> Option<Value> {
         match after {
+            AfterPhase::Skipped => {}
             AfterPhase::Worker(mark) => mark_direct_completion(input, mark),
             AfterPhase::Native(Ok(outcome)) => mark_direct_completion(input, outcome.mark),
             AfterPhase::Native(Err(_)) => return self.publish_standing(input),
@@ -314,23 +319,24 @@ impl<C: WorkerChannel + Send + 'static> PostDispatch for Completion<C> {
         finish: &'a Finish<'_>,
     ) -> BoxFut<'a, Result<Option<ArmedNativeAfter>, Value>> {
         Box::pin(async move {
-            // User credentials retain their existing worker after path. Only an agent
-            // authority names the machine and session needed by the native adapter.
-            if finish
-                .context
-                .effect_authority
-                .as_ref()
-                .is_some_and(|authority| {
-                    matches!(
-                        authority.class(),
-                        AuthorityClass::ApiKey | AuthorityClass::Browser
-                    )
-                })
+            // Only the native MCP transport can supply the operator's verified owner
+            // and selected session. Other operator calls retain their worker after path.
+            if finish.context.operator_after.is_none()
+                && finish
+                    .context
+                    .effect_authority
+                    .as_ref()
+                    .is_some_and(|authority| {
+                        matches!(
+                            authority.class(),
+                            AuthorityClass::ApiKey | AuthorityClass::Browser
+                        )
+                    })
             {
                 return Ok(None);
             }
             match self.native_after.as_deref().filter(|_| finish.enforce) {
-                Some(slot) => ArmedNativeAfter::arm(slot, finish).await.map(Some),
+                Some(slot) => ArmedNativeAfter::arm(slot, finish).await,
                 None => Ok(None),
             }
         })

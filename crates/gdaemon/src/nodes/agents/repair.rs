@@ -250,7 +250,7 @@ fn read_marker(path: &Path) -> Option<Map<String, Value>> {
 /// Points the workspace's `gobby` MCP entry at the managed `gmcp`, and for claude
 /// registers that entry under the workspace's project in `~/.claude.json`.
 #[cfg(unix)]
-async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<()> {
+pub(super) async fn mcp_config(path: &Path, provider: &str, env: &RepairEnv<'_>) -> Result<()> {
     let entry = json!({"command": env.home.join("bin/gmcp").display().to_string(), "args": []});
     let mcp_path = path.join(".mcp.json");
     let mut selected = read_mcp_object(&mcp_path)?;

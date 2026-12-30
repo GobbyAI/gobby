@@ -12,13 +12,14 @@ use crate::{
         stop::budget::{T4_SERVICES, TEARDOWN},
         worker_handshake::{RUNNER_DEFAULT, RunnerMode},
     },
-    startup::gate::PgStartGate,
+    startup::{StartForm, gate::PgStartGate, progress::StartupProgress},
     websocket::transport::NativeWs,
 };
 use anyhow::{Context, Result};
 #[cfg(unix)]
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::bootstrap::{HubDatabaseBootstrap, RunMode};
+use gobby_core::family::StartupRecorder;
 use gobby_core::postgres_pool::Pool;
 use gobby_terminals::write_api::{Route, TokenSlot};
 use std::{
@@ -314,6 +315,12 @@ impl RuntimeState {
         }
         // Armed per admitted lifetime; prepare revoked it, since a lease runtime holds it.
         let serve_pool = self.lease.as_ref().and(families.ctx.serve_pool());
+        if let Some(runtime) = families
+            .ctx
+            .extension::<gobby_chat::ws_heartbeat::ChatRuntime>()
+        {
+            supervisor.bind_chat(runtime, serve_pool.clone());
+        }
         #[cfg(unix)]
         let spawn_binding = families
             .ctx
@@ -353,7 +360,13 @@ impl RuntimeState {
                 }
             };
             // The lease's services start inside the lifetime, under the fence it admitted with.
+            let workerless_progress = families
+                .ctx
+                .extension::<StartForm>()
+                .filter(|form| **form == StartForm::NoWorker)
+                .and_then(|_| families.ctx.extension::<StartupProgress>());
             let mut services = None;
+            let owners = supervisor.owner_snapshot();
             let outcome = supervisor
                 .run_admitting(shutdown.clone(), async |fence| {
                     if let (Some(pool), Some(fence)) = (&serve_pool, &fence) {
@@ -366,11 +379,16 @@ impl RuntimeState {
                         &terminals,
                         &home,
                         self.write_token.clone(),
-                        &families,
+                        (&families, owners.as_deref()),
                         &native_routes,
                         fence,
                     )
-                    .await?;
+                    .await
+                    .inspect_err(|_| {
+                        if let Some(progress) = &workerless_progress {
+                            report_workerless_admission(progress, false);
+                        }
+                    })?;
                     *self
                         .terminal_route
                         .write()
@@ -391,6 +409,9 @@ impl RuntimeState {
                             .await;
                     }
                     services = Some(started);
+                    if let Some(progress) = &workerless_progress {
+                        report_workerless_admission(progress, true);
+                    }
                     Ok(())
                 })
                 .await;
@@ -487,5 +508,31 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
         if shutdown.changed().await.is_err() {
             break;
         }
+    }
+}
+
+fn report_workerless_admission(progress: &StartupProgress, admitted: bool) {
+    if admitted {
+        progress.finish();
+    } else {
+        progress.record_step("daemon", "runtime_services", "failed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StartupProgress, report_workerless_admission};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn workerless_admission_failure_is_visible_without_marking_ready() {
+        let progress = StartupProgress::new();
+        report_workerless_admission(&progress, false);
+        let row: Value = serde_json::from_slice(&progress.body()).expect("startup progress row");
+        assert_eq!(row["done"], false);
+        assert_eq!(
+            row["errors"],
+            json!([{"subsystem": "runtime_services", "error": "failed; see the daemon log"}])
+        );
     }
 }

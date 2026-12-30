@@ -10,7 +10,7 @@ use gobby_core::config::is_secret_reference_key;
 use gobby_core::grant::deployment_token;
 use gobby_core::postgres_pool::Pool;
 
-use crate::config::{SealedBinding, active_state};
+use crate::config::{ActiveState, SealedBinding, active_state};
 use crate::secrets::{SecretError, SecretStore};
 
 /// Why the credentials of a captured revision cannot be read. It names no value.
@@ -60,11 +60,21 @@ impl ActiveCredentials {
     /// Open declared credentials from a state already read for this deployment.
     pub async fn resolve_captured(
         &self,
-        active: &crate::config::ActiveState,
+        active: &ActiveState,
         keys: &[&str],
     ) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
         require_declared_keys(keys)?;
-        open_captured_credentials(&self.store, &self.token, active, keys).await
+        open_credentials(&self.store, &self.token, active, keys).await
+    }
+
+    /// Read the published values and open their credentials from the same row.
+    pub async fn capture(
+        &self,
+        keys: &[&str],
+    ) -> Result<(ActiveState, BTreeMap<String, Option<String>>), ActiveCredentialUnavailable> {
+        let active = read_active(&self.pool, &self.token, keys).await?;
+        let credentials = open_credentials(&self.store, &self.token, &active, keys).await?;
+        Ok((active, credentials))
     }
 }
 
@@ -80,15 +90,23 @@ pub async fn resolve_active_credentials(
     captured_revision: i64,
     keys: &[&str],
 ) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
-    require_declared_keys(keys)?;
-    let active = active_state(pool, deployment_token)
-        .await
-        .map_err(|_| ActiveCredentialUnavailable("the active row cannot be read"))?
-        .ok_or(ActiveCredentialUnavailable("no active row is published"))?;
+    let active = read_active(pool, deployment_token, keys).await?;
     if active.revision != captured_revision {
         return Err(ActiveCredentialUnavailable("the active revision moved"));
     }
-    open_captured_credentials(store, deployment_token, &active, keys).await
+    open_credentials(store, deployment_token, &active, keys).await
+}
+
+async fn read_active(
+    pool: &Pool,
+    deployment_token: &str,
+    keys: &[&str],
+) -> Result<ActiveState, ActiveCredentialUnavailable> {
+    require_declared_keys(keys)?;
+    active_state(pool, deployment_token)
+        .await
+        .map_err(|_| ActiveCredentialUnavailable("the active row cannot be read"))?
+        .ok_or(ActiveCredentialUnavailable("no active row is published"))
 }
 
 fn require_declared_keys(keys: &[&str]) -> Result<(), ActiveCredentialUnavailable> {
@@ -100,10 +118,10 @@ fn require_declared_keys(keys: &[&str]) -> Result<(), ActiveCredentialUnavailabl
     Ok(())
 }
 
-async fn open_captured_credentials(
+async fn open_credentials(
     store: &SecretStore,
     deployment_token: &str,
-    active: &crate::config::ActiveState,
+    active: &ActiveState,
     keys: &[&str],
 ) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
     let mut credentials = BTreeMap::new();

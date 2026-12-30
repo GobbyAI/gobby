@@ -25,7 +25,8 @@ const LONG_MS: u64 = 60_000;
 const SETTLE: Duration = Duration::from_secs(10);
 
 fn record_dir() -> TempDir {
-    tempfile::tempdir().expect("a record directory")
+    let base = fs::canonicalize(std::env::temp_dir()).expect("resolve the system temporary root");
+    tempfile::tempdir_in(base).expect("a record directory")
 }
 
 fn spec(id: &str, dir: &Path) -> ServerSpec {

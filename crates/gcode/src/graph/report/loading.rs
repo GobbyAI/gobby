@@ -417,7 +417,7 @@ fn collect_report_rows<T>(rows: &[Row], label: &str, mapper: impl Fn(&Row) -> Op
         })
         .collect::<Vec<_>>();
     if dropped > 0 {
-        log::warn!("dropped {dropped} malformed graph report row(s) while loading {label}");
+        tracing::warn!("dropped {dropped} malformed graph report row(s) while loading {label}");
     }
     values
 }

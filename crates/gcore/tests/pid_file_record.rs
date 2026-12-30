@@ -148,8 +148,34 @@ fn a_converted_service_claim_acknowledges_its_issued_nonce() -> anyhow::Result<(
 #[cfg(unix)]
 #[test]
 fn python_reads_the_new_record() -> anyhow::Result<()> {
+    let result = python_reads_the_stop_hold(None)?;
+    assert!(
+        result.status.success(),
+        "Python legacy stop hold: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn python_reads_the_boot_session_field() -> anyhow::Result<()> {
+    let result = python_reads_the_stop_hold(Some("456789ab-cdef-4123-8567-89abcdef0123"))?;
+    assert!(
+        result.status.success(),
+        "Python stop hold with kernel boot session: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn python_reads_the_stop_hold(
+    boot_session_id: Option<&str>,
+) -> anyhow::Result<std::process::Output> {
     use gobby_core::pid_file::{
-        convert_or_acquire_service_claim, encode_record, reservation_is_live, reserve_service_start,
+        Role, claim_pid_file, convert_or_acquire_service_claim, decode_record, encode_record,
+        reservation_is_live, reserve_service_start,
     };
     use serde_json::json;
     use std::process::Command;
@@ -159,29 +185,45 @@ fn python_reads_the_new_record() -> anyhow::Result<()> {
     let reservation = reserve_service_start(&pid_file, "systemd")?;
     let _claim = convert_or_acquire_service_claim(&pid_file, Some(&reservation.nonce_path))?;
     let hold_file = dir.path().join("hold.pid.lock");
-    let hold = json!({
-        "backend": "systemd",
-        "nonce": "stop-not-settled-local",
-        "nonce_path": dir.path().join("no-nonce"),
-        "issued_at": 1_800_000_000.0,
-        "boot_id": "fixture-boot",
-        "age_bound_seconds": i64::MAX,
-        "client": {"pid": 42, "birth_time_bits": 1234},
-    });
-    assert!(reservation_is_live(
-        Some(&hold),
-        1_800_000_045.0,
-        "fixture-boot"
-    ));
-    assert!(!reservation_is_live(
-        Some(&hold),
-        1_800_000_045.0,
-        "next-boot"
-    ));
-    std::fs::write(
-        &hold_file,
-        encode_record(&json!({"state": "transitioning", "role": null, "reservation": hold}))?,
-    )?;
+    if let Some(boot_session_id) = boot_session_id {
+        let hold_pid = dir.path().join("hold.pid");
+        let mut owner = claim_pid_file(&hold_pid, Role::Maintenance)?.expect("maintenance");
+        owner.begin_service_stop("systemd", None)?;
+        drop(owner);
+        let bytes = std::fs::read(&hold_file)?;
+        let mut record = decode_record(&bytes).expect("native stop hold must decode");
+        let mut hold: serde_json::Value = serde_json::from_str(record["reservation"].get())?;
+        hold["boot_session_id"] = json!(boot_session_id);
+        record.insert(
+            "reservation".into(),
+            serde_json::value::to_raw_value(&hold)?,
+        );
+        std::fs::write(&hold_file, encode_record(&record)?)?;
+    } else {
+        let hold = json!({
+            "backend": "systemd",
+            "nonce": "stop-not-settled-local",
+            "nonce_path": dir.path().join("no-nonce"),
+            "issued_at": 1_800_000_000.0,
+            "boot_id": "fixture-boot",
+            "age_bound_seconds": i64::MAX,
+            "client": {"pid": 42, "birth_time_bits": 1234},
+        });
+        assert!(reservation_is_live(
+            Some(&hold),
+            1_800_000_045.0,
+            "fixture-boot"
+        ));
+        assert!(!reservation_is_live(
+            Some(&hold),
+            1_800_000_045.0,
+            "next-boot"
+        ));
+        std::fs::write(
+            &hold_file,
+            encode_record(&json!({"state": "transitioning", "role": null, "reservation": hold}))?,
+        )?;
+    }
 
     let result = Command::new("uv")
         .args([
@@ -202,18 +244,27 @@ from gobby.runner_pid_file import (
 )
 from gobby.runner_pid_record import decode_record, reservation_is_live
 
-pid_file, hold_file = map(Path, sys.argv[1:])
+pid_file, hold_file = map(Path, sys.argv[1:3])
+boot_session_id = sys.argv[3] or None
 assert probe_daemon_lock(pid_file).state is ProbeState.DAEMON, 'converted daemon unreadable'
 converted = decode_record(pid_file.with_suffix('.pid.lock').read_bytes())
 before = hold_file.read_bytes()
-hold = decode_record(before)['reservation']
-assert hold['client'] == {'pid': 42, 'birth_time_bits': 1234}, 'stop client identity unreadable'
-assert reservation_is_live(hold, now=1800000045, boot_id='fixture-boot'), 'hold expired'
-assert not reservation_is_live(hold, now=1800000045, boot_id='next-boot'), 'hold survived reboot'
+record = decode_record(before)
+hold = record['reservation']
+assert hold.get('boot_session_id') == boot_session_id, 'kernel boot session unreadable'
+if boot_session_id is None:
+    assert hold['client'] == {'pid': 42, 'birth_time_bits': 1234}, 'stop client identity unreadable'
+else:
+    assert record['role'] == 'transitioning', 'native hold role unreadable'
+    assert hold['stopped'] is None, 'native hold stopped identity unreadable'
+now = hold['issued_at'] + 45
+boot_id = hold['boot_id']
+assert reservation_is_live(hold, now=now, boot_id=boot_id), 'hold expired'
+assert not reservation_is_live(hold, now=now, boot_id='next-boot'), 'hold survived reboot'
 hold_pid = hold_file.with_suffix('')
 with (
-    patch('gobby.runner_pid_record.current_time', return_value=1800000045),
-    patch('gobby.runner_pid_record.current_boot_id', return_value='fixture-boot'),
+    patch('gobby.runner_pid_record.current_time', return_value=now),
+    patch('gobby.runner_pid_record.current_boot_id', return_value=boot_id),
     patch.dict(os.environ, {SERVICE_NONCE_ENV: hold['nonce_path']}),
 ):
     assert claim_pid_file(hold_pid) is None, 'Python direct start passed the hold'
@@ -231,13 +282,9 @@ assert converted['ack'].get('nonce'), 'conversion omitted the optional nonce'
         ])
         .arg(&pid_file)
         .arg(&hold_file)
+        .arg(boot_session_id.unwrap_or_default())
         .output()?;
-    assert!(
-        result.status.success(),
-        "Python parity fixture failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(unix)]

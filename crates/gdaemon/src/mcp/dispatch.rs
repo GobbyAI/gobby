@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::authority::{AuthorizedScope, EffectAuthority};
 use super::completion::CompletionInput;
 use super::in_process::VerifiedScopeCaller;
+use super::session::OwnerKey;
 use crate::front_door::hook_runtime::pre_dispatch_failure::{FailureAttempt, FailureWriter};
 
 mod installed_scope;
@@ -32,6 +33,8 @@ pub struct CallContext {
     /// The call's authority, created from the verified credential; `None` when the
     /// request yielded none.
     pub effect_authority: Option<EffectAuthority>,
+    /// The credential and selected session resolved on the native MCP transport.
+    pub(crate) operator_after: Option<OperatorAfterCaller>,
     /// Whether the call is the CLI's own internal call, which the policy pass is told.
     pub cli_internal: bool,
     /// The one instant the policy pass must answer by, set by the dispatcher.
@@ -47,6 +50,13 @@ pub struct CallContext {
     direct_completion: OnceLock<DirectCompletionTarget>,
     pub(crate) failure_attempt: OnceLock<Arc<FailureAttempt>>,
     original_failure_identity: OnceLock<OpenToolErrorIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OperatorAfterCaller {
+    pub(crate) owner: OwnerKey,
+    pub(crate) session: Uuid,
+    pub(crate) project: Uuid,
 }
 
 /// The provider-context store and verified scope a gateway step completion is recorded in,
@@ -91,6 +101,7 @@ impl CallContext {
             session_id: session_id.into(),
             project_id,
             effect_authority: None,
+            operator_after: None,
             cli_internal: false,
             policy_not_after: OnceLock::new(),
             request_budget: None,
@@ -186,6 +197,7 @@ impl PartialEq for CallContext {
         self.session_id == other.session_id
             && self.project_id == other.project_id
             && self.effect_authority == other.effect_authority
+            && self.operator_after == other.operator_after
     }
 }
 
@@ -237,6 +249,16 @@ pub enum PolicyError {
     Unavailable,
     /// The policy evaluator refused to evaluate the call.
     Refused,
+}
+
+impl PolicyError {
+    /// The error text of a call this ended before its dispatch.
+    pub(super) fn text(self) -> &'static str {
+        match self {
+            Self::Unavailable => "policy evaluation unavailable",
+            Self::Refused => "policy evaluation refused",
+        }
+    }
 }
 
 /// The outcome of evaluating scope for a verified canonical call.

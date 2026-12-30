@@ -36,6 +36,7 @@ use crate::transcripts::window::{WindowOrder, WindowRequest, WindowResult};
 /// production ingress delivers (ruling C).
 const NO_CALLER: &str = "Session messages require authenticated request context";
 pub(crate) const NO_READER: &str = "Transcript reader not available";
+const FLAT_ROW_LIMIT: i64 = 500;
 
 #[derive(Deserialize, JsonSchema)]
 pub struct MessageArgs {
@@ -185,13 +186,15 @@ pub(crate) async fn get_session_messages(
     }))
 }
 
-struct RenderedQuery {
+struct MessageQuery {
     limit: i64,
     offset: i64,
     order: WindowOrder,
+    flat: bool,
+    role: Option<String>,
 }
 
-impl RenderedQuery {
+impl MessageQuery {
     /// FastAPI's reading of the query: the last value of each name, `limit` and `offset`
     /// integers defaulting to 100 and 0, `order` `head` or `tail`. `None` is its 422.
     fn parse(raw: Option<&str>) -> Option<Self> {
@@ -203,6 +206,12 @@ impl RenderedQuery {
                 .find(|(key, _)| key == name)
                 .map(|(_, value)| value.as_str())
         };
+        let flat = last("flat") == Some("true");
+        let role = match (flat, last("role")) {
+            (true, Some(role @ ("user" | "assistant" | "tool"))) => Some(role.to_owned()),
+            (true, Some(_)) => return None,
+            _ => None,
+        };
         Some(Self {
             limit: last("limit").map_or(Some(100), |value| value.parse().ok())?,
             offset: last("offset").map_or(Some(0), |value| value.parse().ok())?,
@@ -211,8 +220,36 @@ impl RenderedQuery {
                 Some("tail") => WindowOrder::Tail,
                 Some(_) => return None,
             },
+            flat,
+            role,
         })
     }
+}
+
+async fn read_flat_window(
+    host: &TranscriptHost,
+    config: &ConfigEpoch,
+    row: SessionRow,
+    query: MessageQuery,
+) -> io::Result<(Vec<Value>, usize)> {
+    let limit = query.limit.clamp(0, FLAT_ROW_LIMIT) as usize;
+    let offset = usize::try_from(query.offset.max(0)).unwrap_or(usize::MAX);
+    let (live, archive) = (
+        host.transcript_roots(Some(config)),
+        host.archive_root(Some(config)),
+    );
+    host.blocking(move || match Snapshot::open(&row, &live, &archive)? {
+        Some(snapshot) => snapshot.flat_window(limit, offset, query.role.as_deref()),
+        None => Ok((Vec::new(), 0)),
+    })
+    .await?
+}
+
+fn flat_reply(rows: Vec<Value>, total_count: usize) -> Response<Body> {
+    json_response(
+        StatusCode::OK,
+        &json!({"status": "success", "format": "flat", "messages": rows, "total_count": total_count}),
+    )
 }
 
 /// The native routes claim the rendered GET for every caller, a confined browser included.
@@ -247,7 +284,7 @@ pub(crate) async fn rendered<S: SessionsHost>(
     let Some(services) = host.session_services() else {
         return detail(StatusCode::SERVICE_UNAVAILABLE, NO_READER);
     };
-    let Some(query) = RenderedQuery::parse(parts.uri.query()) else {
+    let Some(query) = MessageQuery::parse(parts.uri.query()) else {
         return detail(StatusCode::UNPROCESSABLE_ENTITY, "Invalid query");
     };
     let confined = matches!(
@@ -278,6 +315,7 @@ pub(crate) async fn rendered<S: SessionsHost>(
     let limit = clamp(query.limit);
     let order = query.order;
     let window = match row {
+        None if query.flat => return flat_reply(Vec::new(), 0),
         None => empty(),
         Some(row) => {
             let local = home_machine(&services);
@@ -302,6 +340,12 @@ pub(crate) async fn rendered<S: SessionsHost>(
                 return detail(StatusCode::SERVICE_UNAVAILABLE, NO_READER);
             };
             let config = services.config_epoch();
+            if query.flat {
+                return match read_flat_window(&host, &config, row, query).await {
+                    Ok((rows, total_count)) => flat_reply(rows, total_count),
+                    Err(_) => internal_error(),
+                };
+            }
             let request = request(order, limit, query.offset);
             match read_window(&host, Some(&config), row, request).await {
                 Ok(window) => window,

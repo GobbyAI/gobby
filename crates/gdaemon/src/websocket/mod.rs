@@ -14,11 +14,16 @@ mod connection;
 mod dispatch;
 pub(crate) mod lifetime;
 pub mod publish;
+mod queue_budget;
 pub mod registry;
 mod scheduler;
 pub mod subscriptions;
 pub mod transport;
 pub(crate) mod transport_support;
 
+pub(crate) use dispatch::BROWSER_REFUSED;
+
 #[cfg(test)]
 mod connection_tests;
+#[cfg(test)]
+mod tool_call_tests;

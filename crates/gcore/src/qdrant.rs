@@ -129,8 +129,30 @@ pub fn search_with_timeout(
     request: SearchRequest,
     timeout: Duration,
 ) -> anyhow::Result<Vec<SearchHit>> {
-    let data = search_response(config, collection, request, timeout)?;
-    Ok(response_hits(&data).filter_map(parse_search_hit).collect())
+    Ok(search_page_with_timeout(config, collection, &request, 0, timeout)?.hits)
+}
+
+/// A vector search page and the number of upstream positions it consumed.
+#[derive(Debug)]
+pub struct SearchPage {
+    pub raw_count: usize,
+    pub hits: Vec<SearchHit>,
+}
+
+/// Fetch a page without dropping positions occupied by malformed hits.
+pub fn search_page_with_timeout(
+    config: &QdrantConfig,
+    collection: &str,
+    request: &SearchRequest,
+    offset: usize,
+    timeout: Duration,
+) -> anyhow::Result<SearchPage> {
+    let data = search_response(config, collection, request, offset, timeout)?;
+    let hits = response_hits(&data);
+    Ok(SearchPage {
+        raw_count: hits.len(),
+        hits: hits.iter().filter_map(parse_search_hit).collect(),
+    })
 }
 
 /// Search for scored point IDs without narrowing the response scores to `f32`.
@@ -140,8 +162,9 @@ pub fn search_scores_with_timeout(
     request: SearchRequest,
     timeout: Duration,
 ) -> anyhow::Result<Vec<(String, f64)>> {
-    let data = search_response(config, collection, request, timeout)?;
+    let data = search_response(config, collection, &request, 0, timeout)?;
     Ok(response_hits(&data)
+        .iter()
         .filter_map(parse_search_score)
         .collect())
 }
@@ -149,18 +172,22 @@ pub fn search_scores_with_timeout(
 fn search_response(
     config: &QdrantConfig,
     collection: &str,
-    request: SearchRequest,
+    request: &SearchRequest,
+    offset: usize,
     timeout: Duration,
 ) -> anyhow::Result<Value> {
     let request_path = format!("{}/points/search", collection_request_path(collection));
     let req = qdrant_request(config, reqwest::Method::POST, &request_path)?.timeout(timeout);
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "vector": request.vector,
         "limit": request.limit,
         "filter": request.filter,
         "with_payload": true,
     });
+    if offset != 0 {
+        body["offset"] = serde_json::json!(offset);
+    }
     let resp = req.json(&body).send()?;
     let status = resp.status();
     if !status.is_success() {
@@ -180,11 +207,10 @@ fn search_response(
     Ok(resp.json()?)
 }
 
-fn response_hits(data: &Value) -> impl Iterator<Item = &Value> {
+fn response_hits(data: &Value) -> &[Value] {
     data.get("result")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+        .map_or(&[], Vec::as_slice)
 }
 
 /// Retrieve raw vectors with a typed HTTP error for a missing collection.

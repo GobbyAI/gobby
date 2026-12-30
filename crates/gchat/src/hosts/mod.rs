@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::approval_policy::global_approval_rules;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::turn_hooks::TurnPolicy;
@@ -26,6 +27,7 @@ mod droid;
 pub mod interactions;
 pub mod launch;
 pub mod ports;
+mod serving;
 pub mod state;
 
 use launch::ProviderLaunch;
@@ -41,6 +43,18 @@ pub trait ProviderHost: Send + Sync {
     /// Report whether the next turn needs fresh launch inputs for this session.
     fn needs_new_launch(&self, _target: &TurnIdentity) -> bool {
         false
+    }
+
+    /// Check whether changing effort can replace the live provider without losing history.
+    fn check_effort_relaunch<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn sync_mode<'a>(&'a self, _target: &'a TurnIdentity, _mode: ChatMode) -> BoxFut<'a, ()> {
+        Box::pin(async {})
     }
 
     /// Render mode context while the chat state is locked. Implementations must
@@ -88,6 +102,14 @@ pub trait ProviderHost: Send + Sync {
     fn stop<'a>(&'a self, _target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
         Box::pin(async { Err(UNAVAILABLE.into()) })
     }
+
+    fn stop_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        _deadline: Instant,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
+        self.stop(target)
+    }
 }
 
 pub struct ChatHosts {
@@ -102,6 +124,7 @@ struct Registry {
     // A provider can be evicted while its turn still owns final writes.
     storage_generations: Mutex<HashMap<TurnIdentity, Arc<()>>>,
     gates: Mutex<HashMap<TurnIdentity, Weak<AsyncMutex<()>>>>,
+    serving_stops: serving::ServingStops,
 }
 
 impl Registry {
@@ -199,7 +222,12 @@ impl Registry {
                 self.stop_after_interrupt(&session).await?;
             }
         }
-        if reason == TurnEnd::Clear && !self.ports.clear(target).await.map_err(|_| UNAVAILABLE)? {
+        let persisted = match reason {
+            TurnEnd::Clear => self.ports.clear(target).await,
+            TurnEnd::Delete => self.ports.expire(target).await,
+            _ => Ok(true),
+        };
+        if !persisted.map_err(|_| UNAVAILABLE)? {
             return Err(UNAVAILABLE.into());
         }
         Ok(())
@@ -238,6 +266,7 @@ struct Starting {
 struct RelaunchSelection<'a> {
     model: Option<&'a str>,
     effort: Option<&'a str>,
+    check_live_history: bool,
 }
 
 fn launch_effort(effort: &str) -> Option<&str> {
@@ -318,6 +347,7 @@ impl ChatHosts {
                 sessions: Mutex::default(),
                 storage_generations: Mutex::default(),
                 gates: Mutex::default(),
+                serving_stops: serving::ServingStops::default(),
             }),
         }
     }
@@ -359,6 +389,23 @@ impl ChatHosts {
         self.switch_model_inner(target, model, false).await
     }
 
+    pub async fn sync_live_mode(&self, target: &TurnIdentity, mode: ChatMode) {
+        let _gate = self.registry.lock(target).await;
+        let Some(session) = self.session(target) else {
+            return;
+        };
+        {
+            let mut state = session.state();
+            if let Some(started) = &mut state.started
+                && started.config.mode != mode
+            {
+                started.config.mode = mode;
+                state.plan.set_mode(mode);
+            }
+        }
+        session.provider.sync_mode(target, mode).await;
+    }
+
     async fn switch_model_inner(
         &self,
         target: &TurnIdentity,
@@ -388,8 +435,10 @@ impl ChatHosts {
             .switch_model(target, model)
             .await
             .map_err(|_| UNAVAILABLE)?;
-        self.ports.set_context_route(target, model);
         session.state().model = Some(model.into());
+        if self.ports.set_context_route(target, model).await.is_err() {
+            tracing::warn!("Chat context route persistence failed");
+        }
         Ok(())
     }
 
@@ -417,6 +466,12 @@ impl ChatHosts {
                 state.reasoning_effort.clone(),
             )
         };
+        if needs_stop && selection.check_live_history {
+            session
+                .provider
+                .check_effort_relaunch(&session.target)
+                .await?;
+        }
         let mut starting = Starting {
             registry: self.registry.clone(),
             session: session.clone(),
@@ -458,13 +513,29 @@ impl ChatHosts {
             .or(launch.reasoning_effort);
         launch.reasoning_effort = effort.as_deref().and_then(launch_effort).map(str::to_owned);
         let effective_mode = launch.permission_mode;
+        if self.registry.serving_stops.lock().contains(&session.target) {
+            return Err(UNAVAILABLE.into());
+        }
         starting.gate = gate;
         let result = session.provider.start(&request, launch).await;
+        let ending = session.state().ending;
         if let Ok(started) = result
+            && !ending
             && started.config.provider.as_deref() == Some(name)
         {
+            if let Err(error) = self
+                .activate_prepared(&session, row.ended, row.cleared_external_id.as_deref())
+                .await
+            {
+                starting.gate.take();
+                return Err(error);
+            }
             {
                 let mut state = session.state();
+                if state.ending {
+                    starting.gate.take();
+                    return Err(UNAVAILABLE.into());
+                }
                 if state
                     .started
                     .as_ref()
@@ -472,7 +543,6 @@ impl ChatHosts {
                 {
                     state.plan.set_mode(effective_mode);
                 }
-                state.cleared_external_id = row.cleared_external_id;
                 state.reasoning_effort = effort;
                 if selection.model.is_some() {
                     state.model = row.model;
@@ -496,15 +566,15 @@ impl ChatHosts {
     ) -> Result<(TurnSession, bool), String> {
         let target = &request.target;
         let gate = self.registry.lock(target).await;
+        if self.registry.serving_stops.lock().contains(target) {
+            return Err(UNAVAILABLE.into());
+        }
         let mut current = self.registry.current(target).await?;
         let row = self.read_for_target(target).await?;
         if let Some(live) = &current {
             let stale = {
                 let state = live.state();
-                state.ending
-                    || state.root != row.project_root
-                    || (row.cleared_external_id.is_some()
-                        && state.cleared_external_id != row.cleared_external_id)
+                state.ending || state.root != row.project_root || row.cleared_external_id.is_some()
             };
             if stale {
                 self.registry.stop(live).await?;
@@ -535,17 +605,19 @@ impl ChatHosts {
                 let selection = RelaunchSelection {
                     model: if web { request.model.as_deref() } else { None },
                     effort,
+                    check_live_history: effort_changed && !needs_relaunch,
                 };
                 return self
                     .relaunch(request, row, name, live, gate, selection)
                     .await
                     .map(|started| (started, true));
             }
+            self.activate_prepared(&live, row.ended, row.cleared_external_id.as_deref())
+                .await?;
             let mut state = live.state();
             if let Some(effort) = effort {
                 state.reasoning_effort = Some(effort.into());
             }
-            state.cleared_external_id = row.cleared_external_id;
             let mut started = state.started.clone().ok_or(UNAVAILABLE)?;
             if let Some(config) = &request.live_config {
                 if config.mode != started.config.mode {
@@ -568,6 +640,8 @@ impl ChatHosts {
             .map_err(|_| UNAVAILABLE)?;
         let effort = effort.map(str::to_owned).or(launch.reasoning_effort);
         launch.reasoning_effort = effort.as_deref().and_then(launch_effort).map(str::to_owned);
+        let ended = row.ended;
+        let cleared_external_id = row.cleared_external_id.clone();
         let session = Arc::new(Session::new(
             provider.clone(),
             self.ports.clone(),
@@ -575,6 +649,10 @@ impl ChatHosts {
             Arc::downgrade(&self.registry),
         ));
         {
+            let serving_stops = self.registry.serving_stops.lock();
+            if serving_stops.contains(target) {
+                return Err(UNAVAILABLE.into());
+            }
             let mut sessions = self.registry.sessions();
             self.registry.storage_generations().remove(target);
             sessions.insert(target.clone(), session.clone());
@@ -593,14 +671,29 @@ impl ChatHosts {
             starting.gate.take();
             return Err(UNAVAILABLE.into());
         };
+        if session.state().ending {
+            starting.gate.take();
+            return Err(UNAVAILABLE.into());
+        }
         if started.config.provider.as_deref() != Some(name) {
             let stopped = self.registry.stop(&session).await;
             starting.gate.take();
             stopped?;
             return Err(UNAVAILABLE.into());
         }
+        if let Err(error) = self
+            .activate_prepared(&session, ended, cleared_external_id.as_deref())
+            .await
+        {
+            starting.gate.take();
+            return Err(error);
+        }
         {
             let mut state = session.state();
+            if state.ending {
+                starting.gate.take();
+                return Err(UNAVAILABLE.into());
+            }
             state.started = Some(started.clone());
             state.reasoning_effort = effort;
             if web && let Some(model) = &request.model {
@@ -609,6 +702,27 @@ impl ChatHosts {
         }
         starting.gate.take();
         Ok((started, true))
+    }
+
+    /// The registry gate is held and the provider has already started. The
+    /// caller can bind turn storage as soon as preparation returns.
+    async fn activate_prepared(
+        &self,
+        session: &Arc<Session>,
+        ended: bool,
+        cleared_external_id: Option<&str>,
+    ) -> Result<(), String> {
+        if ended || cleared_external_id.is_some() {
+            let activated = self
+                .ports
+                .activate(&session.target, cleared_external_id)
+                .await;
+            if !matches!(activated, Ok(true)) {
+                self.registry.stop(session).await?;
+                return Err(UNAVAILABLE.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -713,33 +827,13 @@ impl TurnHost for ChatHosts {
                 .read_for_target(&request.target)
                 .await
                 .map_err(|_| TurnStreamError::Internal)?;
-            let (workspace_changed, cleared_external_id) = {
-                let state = session.state();
-                (
-                    state.root != row.project_root,
-                    state.cleared_external_id.clone(),
-                )
-            };
-            if workspace_changed {
+            let workspace_changed = session.state().root != row.project_root;
+            if workspace_changed || row.ended || row.cleared_external_id.is_some() {
                 self.registry
                     .stop(&session)
                     .await
                     .map_err(|_| TurnStreamError::Internal)?;
                 return Err(TurnStreamError::Internal);
-            }
-            if row.ended || row.cleared_external_id.is_some() || cleared_external_id.is_some() {
-                let activated = self
-                    .ports
-                    .activate(&request.target, cleared_external_id.as_deref())
-                    .await;
-                if !matches!(activated, Ok(true)) {
-                    self.registry
-                        .stop(&session)
-                        .await
-                        .map_err(|_| TurnStreamError::Internal)?;
-                    return Err(TurnStreamError::Internal);
-                }
-                session.state().cleared_external_id = None;
             }
             let (mut guard, context, callbacks) = session
                 .install(&request.request_id, output.hooks())
@@ -822,8 +916,12 @@ impl TurnHost for ChatHosts {
         })
     }
 
-    fn publish_preparation_model(&self, target: &TurnIdentity, model: &str) {
-        self.ports.set_context_route(target, model);
+    fn publish_preparation_model<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.ports.set_context_route(target, model)
     }
 
     fn tool_policy(&self, target: &TurnIdentity) -> TurnPolicy {
@@ -863,6 +961,14 @@ impl TurnHost for ChatHosts {
                 .await
                 .map_err(|_| UNAVAILABLE.to_owned())?
         })
+    }
+
+    fn end_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.registry.end_serving(target, deadline))
     }
 }
 

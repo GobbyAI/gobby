@@ -4,6 +4,7 @@
 //! - `launches` gains a line at every start;
 //! - `fail_launches`, when present, holds N: a start whose launch count is at most N exits 1
 //!   before serving, so a connect fails;
+//! - `tools.json`, when present, is the array `tools/list` answers instead of the list below;
 //! - `calls` gains the tool name on every `tools/call`, at receipt;
 //! - `cancelled` gains a line when a `sleep` call receives `notifications/cancelled`;
 //! - `pids` gains the server's pid and its grandchild's when `spawn_grandchild` runs.
@@ -11,6 +12,11 @@
 //! Tools: `echo`, `whoami` (pid, ppid and `GOBBY_HOME`), `getenv`, `sleep`, `invisible_error`,
 //! `spawn_grandchild` (starts a lingering process in the server's group) and `stderr` (writes its
 //! `text` argument to stderr). Resource: `fixture://hello`.
+//!
+//! With `GDAEMON_MCP_FIXTURE_META` set, `echo` also names that server, version 1.0.0, in its
+//! result's `_meta`, as the recorder's scripted server does. With `GDAEMON_MCP_FIXTURE_LEGACY`
+//! set, the server does not know `server/discover`. `handshake` in the record directory gains
+//! `discover` and `initialized` as they arrive.
 //!
 //! Two other command lines serve the supervision tests. `--linger [<dir>]` is the grandchild: it
 //! lives until it is signalled, `<dir>` is removed or [`LINGER_CAP`] passes, so a test that fails
@@ -36,12 +42,12 @@ use gobby_daemon::mcp_client::{
 };
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
-    Implementation, InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-    ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
+    ErrorCode, Implementation, InitializeResult, ListResourcesResult, ListToolsResult, MetaObject,
+    PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, ResourcesCapability, ServerCapabilities, ServerConfig, ToolsCapability,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::io::stdio;
 use rmcp::{ErrorData, RoleServer, ServerHandler, serve_server};
@@ -273,11 +279,42 @@ impl ServerHandler for Fixture {
             .with_server_info(Implementation::new("gdaemon-mcp-fixture", "0.0.0"))
     }
 
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, ErrorData> {
+        self.record("handshake", "discover");
+        if std::env::var_os("GDAEMON_MCP_FIXTURE_LEGACY").is_some() {
+            return Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "Method not found",
+                None,
+            ));
+        }
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        ))
+    }
+
+    async fn on_initialized(&self, _context: NotificationContext<RoleServer>) {
+        self.record("handshake", "initialized");
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let replaced = self
+            .dir
+            .as_deref()
+            .and_then(|dir| fs::read_to_string(dir.join("tools.json")).ok());
+        if let Some(text) = replaced {
+            return serde_json::from_str::<Value>(&text)
+                .and_then(|tools| serde_json::from_value(json!({ "tools": tools })))
+                .map_err(|error| ErrorData::internal_error(error.to_string(), None));
+        }
         let tools = json!({
             "tools": [
                 tool("echo", "Answers its `text` argument."),
@@ -326,7 +363,17 @@ impl ServerHandler for Fixture {
         self.record("calls", &name);
         let arguments = request.arguments.unwrap_or_default();
         match name.as_str() {
-            "echo" => Ok(text_result(string_argument(&arguments, "text"))),
+            "echo" => {
+                let text = ContentBlock::text(string_argument(&arguments, "text"));
+                let meta = std::env::var("GDAEMON_MCP_FIXTURE_META").ok().map(|name| {
+                    let info = json!({"name": name, "version": "1.0.0"});
+                    MetaObject(Map::from_iter([(
+                        "io.modelcontextprotocol/serverInfo".to_owned(),
+                        info,
+                    )]))
+                });
+                Ok(CallToolResult::success(vec![text]).with_meta(meta).into())
+            }
             "whoami" => {
                 let identity = json!({
                     "pid": std::process::id(),

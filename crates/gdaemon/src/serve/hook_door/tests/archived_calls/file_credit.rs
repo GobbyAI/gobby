@@ -433,7 +433,7 @@ fn a_retried_credit_writes_nothing_once_its_lease_is_superseded() -> Result<()> 
         credit_works(seat).await?;
         // Taken out of the pool, whose two connections the pass needs. Only the login role sees
         // another connection's query text.
-        let held = deadpool_postgres::Object::take(seat.pool.get().await?);
+        let held = seat.pool.get().await?.detach();
         let checkout = format!(
             "hashtextextended('hook-shell:{}:{PROJECT}:{}', 0)",
             seat.fixture.hub, seat.root
@@ -570,43 +570,61 @@ fn a_refused_adoption_is_tried_again_until_its_time_ends() -> Result<()> {
     Ok(())
 }
 
-/// A claimed file that cannot be read costs the call's other files nothing: a changed and a deleted
-/// one are still adopted, and one line says that something is not.
+/// A claimed file that cannot be read costs the call's other files nothing: a changed one is still
+/// adopted, and one line says that something is not. A deleted one is adopted by the first try only,
+/// because a missing file cannot show a retry that it is as the call left it.
 #[test]
 fn an_unreadable_claimed_file_costs_no_other_file_its_adoption() -> Result<()> {
     const GONE: &str = "gone.txt";
     const FOLDER: &str = "folder";
-    with_inbox(async |seat| {
-        seat.pool
-            .get()
-            .await?
-            .batch_execute(&format!(
-                "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
-                 VALUES ('{TASK}', '{PROJECT}', 1, 'Fixture', '{SESSION}')"
-            ))
-            .await?;
-        let mut stored = call_without_receipt(&seat.root);
-        let owned = json!({"task_id": TASK, "digest": "before"});
-        stored["claimed_shell_snapshots"][CALL]["owned"] =
-            json!({CHANGED: owned, GONE: owned, FOLDER: owned});
-        seat.store(SESSION, &stored).await?;
-        write(seat, CHANGED, "changed")?;
-        fs::create_dir(Path::new(&seat.root).join(FOLDER))?;
-        seat.queue(FILE, &own_result(seat))?;
-        let (logs, _guard) = seat.logs()?;
+    for refused_first in [false, true] {
+        with_inbox(async |seat| {
+            seat.pool
+                .get()
+                .await?
+                .batch_execute(&format!(
+                    "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+                     VALUES ('{TASK}', '{PROJECT}', 1, 'Fixture', '{SESSION}')"
+                ))
+                .await?;
+            let mut stored = call_without_receipt(&seat.root);
+            let owned = json!({"task_id": TASK, "digest": "before"});
+            stored["claimed_shell_snapshots"][CALL]["owned"] =
+                json!({CHANGED: owned, GONE: owned, FOLDER: owned});
+            seat.store(SESSION, &stored).await?;
+            write(seat, CHANGED, "changed")?;
+            fs::create_dir(Path::new(&seat.root).join(FOLDER))?;
+            seat.queue(FILE, &own_result(seat))?;
+            let (logs, _guard) = seat.logs()?;
 
-        assert!(settles(seat).await?);
-        let after = seat.variables(SESSION).await?;
-        let adopted = after[ADOPTED][TASK][&seat.root]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        assert_eq!(adopted.len(), 2, "{after}");
-        assert!(adopted[CHANGED].is_string(), "{after}");
-        assert_eq!(adopted.get(GONE), Some(&Value::Null), "{after}");
-        assert_eq!(logged(&logs, UNCREDITED)?.len(), 1);
-        Ok(())
-    })
+            if refused_first {
+                on_write(seat, ADOPTED, REFUSED).await?;
+                failed_pass(seat).await?;
+                credit_works(seat).await?;
+            } else {
+                whole_pass(seat).await?;
+            }
+            let first_try = seat.ran(FILE).await?;
+            assert!(first_try || settles(seat).await?);
+
+            let after = seat.variables(SESSION).await?;
+            let adopted = &after[ADOPTED][TASK][&seat.root];
+            assert!(adopted[CHANGED].is_string(), "{after}");
+            assert!(adopted.get(FOLDER).is_none(), "{after}");
+            let gone = adopted.get(GONE);
+            if first_try {
+                assert_eq!(gone, Some(&Value::Null), "{after}");
+            } else if refused_first {
+                assert_eq!(gone, None, "{after}");
+            } else {
+                // The busy machine cut the first pass, before or after its adoption.
+                assert!(gone.is_none_or(Value::is_null), "{after}");
+            }
+            assert_eq!(logged(&logs, UNCREDITED)?.len(), 1);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// A credit that hangs ends with an error at its own limit. A replay that is cut instead would

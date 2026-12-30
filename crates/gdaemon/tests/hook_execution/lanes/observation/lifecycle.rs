@@ -685,18 +685,29 @@ fn a_tool_call_carries_the_chats_mode_in_and_the_plan_write_note_out() -> Result
     for (reply, noted) in [(admitting as fn() -> _, Some(plan_write())), (allow, None)] {
         let pass = Recorder::new(reply);
         let door: Arc<dyn AdapterExecution> = Arc::new(binding(&hub, Parts::with(&pass)));
+        let port = port(&hub, door)?;
         let mut session = chat_session("claude")?;
+        session.chat_mode = Some("bypass".to_owned());
+        evaluate(
+            &port,
+            &session,
+            LifecycleEvent::BeforeTool,
+            tool_data(),
+            soon(),
+        )?;
+        let before = pass
+            .seen()
+            .ok_or_else(|| anyhow!("the door's rule pass saw the initial mode"))?;
+        assert_eq!(
+            before.chat,
+            [Some(json!("web_chat")), Some(json!("bypass"))]
+        );
+        // Keep the stored row untouched. The next rule pass must use the live mode.
         session.chat_mode = Some("plan".to_owned());
         let mut data = tool_data();
         data.insert("chat_mode".to_owned(), json!("bypass"));
         data.insert("plan_write".to_owned(), json!(["/fixture/forged.md"]));
-        let answered = evaluate(
-            &port(&hub, door)?,
-            &session,
-            LifecycleEvent::BeforeTool,
-            data,
-            soon(),
-        )?;
+        let answered = evaluate(&port, &session, LifecycleEvent::BeforeTool, data, soon())?;
         let seen = pass
             .seen()
             .ok_or_else(|| anyhow!("the door's rule pass ran"))?;

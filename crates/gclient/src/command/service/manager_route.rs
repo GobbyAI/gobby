@@ -1,10 +1,10 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
+use gobby_core::service_manager::{check_runtime_directory, local_systemd_runtime};
 use tokio::process::Command;
 
 use super::Backend;
@@ -26,16 +26,7 @@ impl ManagerRoute {
         if matches!(backend, Backend::Launchd) {
             return Ok(Self::Launchd);
         }
-        // SAFETY: These libc functions take no arguments and read process credentials.
-        let (uid, effective_uid) = unsafe { (libc::getuid(), libc::geteuid()) };
-        if uid != effective_uid {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "The systemd user manager requires matching real and effective user IDs.",
-            ));
-        }
-        let directory = systemd_runtime_dir(uid, getenv)?;
-        check_runtime_directory(&directory, uid)?;
+        let (directory, uid) = local_systemd_runtime(getenv)?;
         Ok(Self::Systemd { directory, uid })
     }
 
@@ -63,40 +54,4 @@ impl ManagerRoute {
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
     }
-}
-
-pub(super) fn systemd_runtime_dir(
-    uid: u32,
-    getenv: impl Fn(&str) -> Option<OsString>,
-) -> io::Result<PathBuf> {
-    let directory = format!("/run/user/{uid}");
-    let standard_bus = format!("unix:path={directory}/bus");
-    for (name, allowed) in [
-        ("XDG_RUNTIME_DIR", Some(directory.as_str())),
-        ("DBUS_SESSION_BUS_ADDRESS", Some(standard_bus.as_str())),
-        ("SYSTEMCTL_FORCE_BUS", None),
-    ] {
-        if getenv(name).is_some_and(|value| allowed.map(OsStr::new) != Some(value.as_os_str())) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("To use the local systemd user manager, unset {name} and retry."),
-            ));
-        }
-    }
-    Ok(directory.into())
-}
-
-pub(super) fn check_runtime_directory(path: &Path, uid: u32) -> io::Result<()> {
-    if std::fs::symlink_metadata(path)
-        .is_ok_and(|info| info.is_dir() && info.uid() == uid && info.mode() & 0o7777 == 0o700)
-    {
-        return Ok(());
-    }
-    Err(io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "Could not verify a private systemd runtime directory at {}.",
-            path.display()
-        ),
-    ))
 }

@@ -37,6 +37,14 @@ const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 /// The protocol versions the `initialize` handshake negotiates.
 const HANDSHAKE: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
+pub(super) fn negotiate(offer: &str) -> &str {
+    if HANDSHAKE.contains(&offer) {
+        offer
+    } else {
+        HANDSHAKE[3]
+    }
+}
+
 /// The bind hosts on which the SDK checks Host and Origin, compared exactly.
 const LOOPBACK_BINDS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 

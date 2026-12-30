@@ -175,6 +175,7 @@ impl HookRows<'_> {
                         let new_transcript = input.accepted_transcript_path.is_some_and(|path|
                             row.transcript_path.as_deref() != Some(path));
                         if status == Some("active") && !marked && !new_transcript {
+                            self.mark_start(tx, row.id).await?;
                             self.delete_free_ghosts(tx, &ghosts, attempt).await?;
                             return Ok(CompactRefresh::Activated(Box::new(row)));
                         }
@@ -207,6 +208,7 @@ impl HookRows<'_> {
                 let Some(updated) = updated else {
                     return Ok(CompactRefresh::Deleted);
                 };
+                self.mark_start(tx, row.id).await?;
                 self.delete_free_ghosts(tx, &ghosts, attempt).await?;
                 Ok(CompactRefresh::Activated(Box::new(updated)))
             })

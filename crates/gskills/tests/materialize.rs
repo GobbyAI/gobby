@@ -256,6 +256,27 @@ fn published_scripts_reuse_owned_root_and_refuse_foreign_root() -> Result<()> {
     Ok(())
 }
 
+/// macOS can answer `NotFound` to one of two callers that create the same missing file at once.
+#[cfg(unix)]
+#[test]
+fn simultaneous_first_locks_of_a_root_all_succeed() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for round in 0..1000 {
+        let root = fixture.0.join(round.to_string());
+        let barrier = std::sync::Barrier::new(2);
+        let lock = || {
+            barrier.wait();
+            lock_root(&root).map(drop).map_err(|error| error.kind())
+        };
+        let locked = std::thread::scope(|scope| {
+            let other = scope.spawn(lock);
+            [lock(), other.join().expect("the other caller ends")]
+        });
+        assert_eq!(locked, [Ok(()), Ok(())], "round {round}");
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn stage_sweep_removes_only_positively_finished_stages() -> Result<()> {

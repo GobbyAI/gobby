@@ -512,13 +512,44 @@ impl Landing {
                     branch: attempt.branch,
                     tip: &attempt.tip,
                 };
-                let mut facts = recover(&landed, &self.sha).await;
-                facts.extend(attempt.admission);
-                record(self, lock, attempt.task, facts, true).await
+                let mut recovery = recover(&landed, &self.sha).await;
+                recovery.facts.extend(attempt.admission);
+                let recorded = record(self, lock, attempt.task, recovery.facts, true).await;
+                if recorded.created
+                    && let Some((base, tip)) = recovery.index_range
+                {
+                    match self
+                        .git
+                        .candidate_paths(&self.main, &base, &self.sha, &tip)
+                        .await
+                    {
+                        Ok(paths) => self.refresh_index(&paths).await,
+                        Err(_) => tracing::warn!(
+                            target: "gobby.tasks",
+                            commit = %self.sha,
+                            "Index refresh incomplete after landing"
+                        ),
+                    }
+                }
+                (recorded.answer, recorded.lock_usable)
             }
         };
         self.finish(lock, &mut answer, usable).await;
         Ok(Value::Object(answer))
+    }
+
+    async fn refresh_index(&self, paths: &BTreeSet<String>) {
+        if !paths.is_empty() {
+            self.services
+                .index
+                .refresh(LandedPaths {
+                    checkout: &self.main,
+                    project: self.project,
+                    commit: &self.sha,
+                    paths,
+                })
+                .await;
+        }
     }
 
     async fn finish(
@@ -636,18 +667,13 @@ impl Landing {
             if !fast_forward {
                 facts.insert("merge_commit".to_owned(), json!(target));
             }
-            let (mut answer, usable) = record(self, lock, task, facts, false).await;
-            if !paths.is_empty() {
-                let landed = LandedPaths {
-                    checkout: main,
-                    project: self.project,
-                    commit: sha,
-                    paths: &paths,
-                };
-                self.services.index.refresh(landed).await;
+            let mut recorded = record(self, lock, task, facts, false).await;
+            if recorded.created {
+                self.refresh_index(&paths).await;
             }
-            self.finish(lock, &mut answer, usable).await;
-            return Ok(ControlFlow::Break(Value::Object(answer)));
+            self.finish(lock, &mut recorded.answer, recorded.lock_usable)
+                .await;
+            return Ok(ControlFlow::Break(Value::Object(recorded.answer)));
         }
         if observed != tip {
             return Ok(ControlFlow::Continue(terms));

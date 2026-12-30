@@ -82,7 +82,7 @@ pub(super) fn tools(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
     ]
 }
 
-fn transaction_failure(error: TransactionError) -> ToolError {
+pub(super) fn transaction_failure(error: TransactionError) -> ToolError {
     match error {
         TransactionError::Pool(error) => pool_failure(error),
         other => raised(other),

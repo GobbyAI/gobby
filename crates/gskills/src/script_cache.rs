@@ -167,6 +167,11 @@ async fn lock_async(site: &LockSite) -> io::Result<CacheLock> {
     Ok(CacheLock::from(FileLock::from_locked(file)))
 }
 
+/// macOS can answer `ENOENT` to a caller whose create meets another caller's create of the same
+/// missing file. The second attempt then finds the file; the third is a margin.
+#[cfg(unix)]
+const CREATE_ATTEMPTS: u8 = 3;
+
 /// Open the sidecar relative to held directories: `<cache>` and `<child>` are opened as
 /// directories without following a link, the sidecar is created or opened in the held
 /// `<child>` without following a link, and only a regular file is accepted. Nothing creates
@@ -179,17 +184,21 @@ fn open_lock_file(site: &LockSite) -> io::Result<fs::File> {
     let held = rustix::fs::openat(&cache, site.child.as_str(), directory, Mode::empty())?;
     let leaf = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let name = site.name.as_str();
-    let fd = match rustix::fs::openat(
-        &held,
-        name,
-        leaf | OFlags::RDWR | OFlags::CREATE,
-        Mode::RUSR | Mode::WUSR,
-    ) {
-        // Python opens a lock it cannot write read-only, as `exclusive_export_file_lock` does.
-        Err(rustix::io::Errno::ACCESS) => {
-            rustix::fs::openat(&held, name, leaf | OFlags::RDONLY, Mode::empty())?
+    let mut attempt = 1;
+    let fd = loop {
+        match rustix::fs::openat(
+            &held,
+            name,
+            leaf | OFlags::RDWR | OFlags::CREATE,
+            Mode::RUSR | Mode::WUSR,
+        ) {
+            // Python opens a lock it cannot write read-only, as `exclusive_export_file_lock` does.
+            Err(rustix::io::Errno::ACCESS) => {
+                break rustix::fs::openat(&held, name, leaf | OFlags::RDONLY, Mode::empty())?;
+            }
+            Err(rustix::io::Errno::NOENT) if attempt < CREATE_ATTEMPTS => attempt += 1,
+            other => break other?,
         }
-        other => other?,
     };
     let file = fs::File::from(fd);
     if file.metadata()?.is_file() {

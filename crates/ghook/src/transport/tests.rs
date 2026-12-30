@@ -149,6 +149,7 @@ fn filename_prefix_reflects_critical() {
 
 fn report_with(status_code: Option<u16>, response_body: Option<&str>) -> DeliveryReport {
     DeliveryReport {
+        connection_refused: false,
         outcome: DeliveryOutcome::Enqueued,
         failure_kind: Some(DeliveryFailureKind::Http),
         status_code,

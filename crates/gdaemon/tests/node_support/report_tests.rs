@@ -157,11 +157,13 @@ struct Fixture {
 }
 
 fn write_bootstrap(home: &Path, url: &str, http: u16, ws: u16) -> Result<()> {
-    fs::write(
-        home.join("bootstrap.yaml"),
+    gobby_core::durable_file::durable_replace(
+        &home.join("bootstrap.yaml"),
         format!(
             "datastore_mode: remote\nhub_daemon_url: {url}\napi_key: {KEY}\ndaemon_port: {http}\nwebsocket_port: {ws}\nbind_host: 127.0.0.1\n"
-        ),
+        )
+        .as_bytes(),
+        0o600,
     )?;
     fs::write(home.join("machine_id"), uuid::Uuid::new_v4().to_string())?;
     Ok(())
@@ -675,6 +677,19 @@ async fn node_registers_report_job() -> Result<()> {
     }
     drop((agents, first, second));
     let log = home.path().join("serve.log");
+    // Measured on macOS: a freshly built gdaemon takes about 4.5 s to launch the first time and
+    // 0.03 s after that, presumably because the system checks the new file. One launch before the
+    // clock starts keeps that out of the limit for serve.
+    let warmed = tokio::process::Command::new(env!("CARGO_BIN_EXE_gdaemon"))
+        .arg("--version")
+        .env("GOBBY_HOME", home.path())
+        .output()
+        .await?;
+    assert!(
+        warmed.status.success(),
+        "gdaemon --version: {}",
+        warmed.status
+    );
     let started = std::time::Instant::now();
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_gdaemon"))
         .arg("serve")

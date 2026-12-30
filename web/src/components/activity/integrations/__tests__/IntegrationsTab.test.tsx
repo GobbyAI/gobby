@@ -1,5 +1,6 @@
 import type { ReactElement, ReactNode } from "react";
 import {
+  act,
   render as baseRender,
   screen,
   waitFor,
@@ -14,6 +15,7 @@ import {
 } from "../../ActivityActionsContext";
 import { ACTIVITY_PANEL_TABS } from "../../ActivityPanelTabs";
 import { IntegrationsTab } from "../../IntegrationsTab";
+import { useWebSocketEvent } from "../../../../hooks/useWebSocketEvent";
 import {
   createMockFetch,
   type MockFetchInstance,
@@ -221,6 +223,26 @@ describe("Integrations activity tab", () => {
   afterEach(() => {
     mockFetch?.restore();
     vi.restoreAllMocks();
+  });
+
+  it("reads the channels again when the daemon says messages changed", async () => {
+    vi.mocked(useWebSocketEvent).mockClear();
+    setupFetch([]);
+    render(<IntegrationsTab />);
+    const channelReads = () =>
+      mockFetch.fn.mock.calls.filter(([url]) =>
+        String(url).endsWith("/api/comms/channels"),
+      ).length;
+    await waitFor(() => expect(channelReads()).toBe(1));
+
+    const listener = vi
+      .mocked(useWebSocketEvent)
+      .mock.calls.filter(([event]) => event === "communications_event")
+      .pop()?.[1];
+    expect(listener).toBeDefined();
+    act(() => listener?.({ type: "communications_event" }));
+
+    await waitFor(() => expect(channelReads()).toBe(2));
   });
 
   it("registers the tab and filters channel rows from the toolbar", async () => {

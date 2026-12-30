@@ -406,6 +406,16 @@ fn native_read_mount_serves_detail_and_tracks_live_chat_inputs() {
     with_fixture(async |fixture| {
         let (publisher, config) = config_channel(ConfigEpoch::unpublished());
         let policy = current_chat_policy(config.clone());
+        assert!(policy().is_empty(), "no sandbox policy has been published");
+        publisher
+            .reload(|| async {
+                Ok::<_, std::convert::Infallible>(ConfigEpoch {
+                    revision: 1,
+                    active_values: Arc::default(),
+                })
+            })
+            .await
+            .expect("publish the default sandbox policy");
         // Python web_chat_sandbox_policy_hash for the default and reloaded policies.
         const DEFAULT: &str = "7b6190a4ce41a95f7bd3aa3b39d8abb6ebbea23ebeaf2af87e472b9c7f5b57b3";
         const RELOADED: &str = "15583f7525eeb725217d44466ef8c9c1e7ac12de63a6ce057f4353816119fa98";
@@ -445,7 +455,7 @@ fn native_read_mount_serves_detail_and_tracks_live_chat_inputs() {
         publisher
             .reload(|| async {
                 Ok::<_, std::convert::Infallible>(ConfigEpoch {
-                    revision: 1,
+                    revision: 2,
                     active_values: Arc::new(values.as_object().expect("policy values").clone()),
                 })
             })

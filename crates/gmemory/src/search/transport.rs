@@ -81,7 +81,7 @@ pub(super) async fn semantic(
     {
         Ok(Ok(hits)) => Some(hits),
         _ => {
-            log::info!("Memory vector search unavailable, using other search legs");
+            tracing::info!("Memory vector search unavailable, using other search legs");
             None
         }
     }
@@ -100,7 +100,7 @@ pub(super) async fn candidate_vectors(vector: &VectorRead, ids: Vec<String>) -> 
     {
         Ok(Ok(vectors)) => vectors,
         _ => {
-            log::debug!("Memory candidate vectors unavailable");
+            tracing::debug!("Memory candidate vectors unavailable");
             Vectors::new()
         }
     }
@@ -184,7 +184,7 @@ pub(super) async fn graph(
         *memo = updated;
         result
     } else {
-        log::warn!("Memory graph search worker failed");
+        tracing::warn!("Memory graph search worker failed");
         GraphSearchResult::default()
     }
 }
@@ -281,13 +281,13 @@ fn graph_error(error: &impl std::fmt::Display, transport: bool) -> GraphQueryErr
         || message.contains("operation would block")
         || message.contains("temporarily unavailable")
     {
-        log::debug!("Memory graph query timed out");
+        tracing::debug!("Memory graph query timed out");
         GraphQueryError::Timeout
     } else if !transport {
-        log::debug!("Memory graph query unavailable");
+        tracing::debug!("Memory graph query unavailable");
         GraphQueryError::Rejected
     } else {
-        log::debug!("Memory graph query unavailable");
+        tracing::debug!("Memory graph query unavailable");
         GraphQueryError::Unavailable
     }
 }

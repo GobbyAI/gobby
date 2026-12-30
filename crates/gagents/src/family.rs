@@ -31,6 +31,14 @@ use uuid::Uuid;
 const CLAIMS: &[RouteClaim] = &[
     read_claim(checkout_queries::WORKTREES),
     read_claim(checkout_queries::WORKTREE_STATS),
+    RouteClaim {
+        method: Some(Method::GET),
+        path: PathMatch::Exact(checkout_queries::OPERATOR_WORKTREES),
+        gate: Gate::AfterRefusal,
+        credential: Credential::AfterAuthenticate,
+        peer: PeerRule::LoopbackOnly,
+        kind: Kind::Any,
+    },
     read_claim(checkout_queries::CLONES),
     RouteClaim {
         method: Some(Method::POST),
@@ -459,7 +467,9 @@ async fn serve(ctx: Option<&FamilyContext>, request: Request<Body>) -> Response<
     {
         return response(status, body);
     }
-    let (kind, id) = if let Some(id) = path.strip_prefix("/api/source-control/worktrees/") {
+    let (kind, id) = if path != checkout_queries::OPERATOR_WORKTREES
+        && let Some(id) = path.strip_prefix("/api/source-control/worktrees/")
+    {
         (CheckoutKind::Worktree, id)
     } else if let Some(id) = path.strip_prefix("/api/source-control/clones/") {
         (CheckoutKind::Clone, id)

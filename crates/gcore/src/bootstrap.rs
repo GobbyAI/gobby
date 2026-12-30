@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 mod front_door;
 mod lease_heartbeat;
+pub mod private;
 pub(crate) mod run_mode;
 mod yaml;
 
@@ -314,17 +315,29 @@ pub fn read_files_home_view() -> Result<FilesHomeView, FilesHomeError> {
 ///
 /// A missing file is owner-less local defaults. A present file is fail-closed.
 pub fn read_files_home_view_at(path: &Path) -> Result<FilesHomeView, FilesHomeError> {
-    if !path.exists() {
-        return Ok(FilesHomeView {
-            datastore_mode: DatastoreMode::Local,
-            files_home: None,
-            hub_daemon_url: None,
-        });
-    }
-    let contents = std::fs::read_to_string(path).map_err(|error| {
-        FilesHomeError::Invalid(format!("failed to read bootstrap.yaml: {error}"))
-    })?;
-    parse_files_home_view(&contents)
+    let error = match std::fs::read_to_string(path) {
+        Ok(contents) => return parse_files_home_view(&contents),
+        Err(error) => error,
+    };
+    let error = if error.kind() == std::io::ErrorKind::NotFound {
+        // A missing symlink target is a read failure, even when it reports NotFound.
+        match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(FilesHomeView {
+                    datastore_mode: DatastoreMode::Local,
+                    files_home: None,
+                    hub_daemon_url: None,
+                });
+            }
+            Err(error) => error,
+            Ok(_) => error,
+        }
+    } else {
+        error
+    };
+    Err(FilesHomeError::Invalid(format!(
+        "failed to read bootstrap.yaml: {error}"
+    )))
 }
 
 pub fn parse_files_home_view(contents: &str) -> Result<FilesHomeView, FilesHomeError> {
@@ -426,6 +439,9 @@ fn non_empty_trimmed(value: &str) -> Option<String> {
     let trimmed = run_mode::python_strip(value);
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
+
+#[cfg(test)]
+mod files_home_tests;
 
 #[cfg(test)]
 mod ui_port_tests;
@@ -702,56 +718,6 @@ mod tests {
         fs::write(&path, "postgres\n").unwrap();
 
         assert!(postgres_database_url_from_bootstrap_file(&path).is_err());
-    }
-
-    #[test]
-    fn reads_bootstrap_with_files_home() {
-        let dir = tempdir().unwrap();
-        let owner = dir.path().join("owner.yaml");
-        fs::write(
-            &owner,
-            "datastore_mode: local\nfiles_home: /var/lib/gobby/files\ndaemon_port: 61234\n",
-        )
-        .unwrap();
-        let owner_view = read_files_home_view_at(&owner).unwrap();
-        assert_eq!(owner_view.datastore_mode, DatastoreMode::Local);
-        assert_eq!(
-            owner_view.files_home.as_deref(),
-            Some(Path::new("/var/lib/gobby/files"))
-        );
-        assert_eq!(owner_view.hub_daemon_url, None);
-        let owner_endpoint = read_daemon_endpoint_at(&owner).unwrap();
-        assert_eq!(owner_endpoint.port, 61234);
-
-        let remote = dir.path().join("remote.yaml");
-        fs::write(
-            &remote,
-            "datastore_mode: remote\nhub_daemon_url: http://hub.example.test:60887/\n",
-        )
-        .unwrap();
-        let remote_view = read_files_home_view_at(&remote).unwrap();
-        assert_eq!(remote_view.datastore_mode, DatastoreMode::Remote);
-        assert_eq!(
-            remote_view.hub_daemon_url.as_deref(),
-            Some("http://hub.example.test:60887")
-        );
-
-        let missing = dir.path().join("missing.yaml");
-        let missing_view = read_files_home_view_at(&missing).unwrap();
-        assert_eq!(missing_view.files_home, None);
-        assert_eq!(missing_view.hub_daemon_url, None);
-        assert_eq!(
-            read_daemon_endpoint_at(&missing).unwrap(),
-            DaemonEndpoint::default()
-        );
-
-        let relative = dir.path().join("relative.yaml");
-        fs::write(&relative, "datastore_mode: local\nfiles_home: files\n").unwrap();
-        assert!(read_files_home_view_at(&relative).is_err());
-
-        let tilde = dir.path().join("tilde.yaml");
-        fs::write(&tilde, "datastore_mode: local\nfiles_home: ~/files\n").unwrap();
-        assert!(read_files_home_view_at(&tilde).is_err());
     }
 
     #[test]

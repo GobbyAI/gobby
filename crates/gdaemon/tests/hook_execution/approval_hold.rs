@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::body::Body;
 use axum::http::Request;
+use gobby_core::family::ConfigEpoch;
 use gobby_core::hook_ledger::{ENVELOPE_PROCESSING_LEASE_TTL_SECONDS, Ledger};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
@@ -149,9 +150,14 @@ impl World {
     }
 
     /// A door whose rule pass answers `reply` and whose waits `person` ends. The pass releases
-    /// its admission when it ends, as the native driver does.
+    /// its admission when it ends, as the native driver does. The binding reads the same config
+    /// `values` as the door.
     fn door(&self, person: &Arc<Person>, reply: Reply, values: Value) -> FrontDoor {
         let parts = Parts {
+            config: ConfigEpoch {
+                revision: 1,
+                active_values: Arc::new(values.as_object().cloned().unwrap_or_default()),
+            },
             interactions: Some(Arc::clone(person) as Arc<dyn Interactions>),
             ..Parts::with(&Recorder::releasing(reply))
         };
@@ -365,7 +371,11 @@ fn a_post_tool_use_whose_settlement_fails_still_answers() -> Result<()> {
 fn a_wait_past_the_adapter_timeout_still_returns_its_answer() -> Result<()> {
     let world = World::new("terminal")?;
     let (person, mut seen) = Person::new();
-    let values = json!({"hooks.adapter_timeout": ADAPTER_TIMEOUT.as_secs_f64()});
+    // The default reserve is as long as this timeout and would refuse the tool at once.
+    let values = json!({
+        "hooks.adapter_timeout": ADAPTER_TIMEOUT.as_secs_f64(),
+        "hooks.blocking_call_reserve": 0.5,
+    });
     let door = world.door(&person, allow, values);
 
     block_on(async {
@@ -538,7 +548,7 @@ impl gobby_daemon::hold_open_interactions::ConversationLookup for PendingFrame {
         None
     }
 
-    fn permits(&self, _: gobby_core::family::websocket::WsConnectionId, _: uuid::Uuid) -> bool {
+    fn knows(&self, _: gobby_core::family::websocket::WsConnectionId) -> bool {
         true
     }
 }

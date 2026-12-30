@@ -5,7 +5,7 @@ use std::{
 };
 
 use gobby_agents::turn::provider_failure::current_provider_failure;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolError};
 use gobby_sessions::hook_rows::HookMutationScope;
 use tokio::task::JoinSet;
 use uuid::Uuid;
@@ -46,13 +46,20 @@ pub(super) async fn recovery_admitted(
 }
 
 pub(super) async fn still_admitted(pool: &Pool, binding: WakeBinding<'_>) -> anyhow::Result<bool> {
-    still_admitted_until(pool, binding, None).await
+    still_admitted_until(pool, binding, None, &mut AdmissionCheckout::default()).await
+}
+
+#[derive(Default)]
+pub(super) struct AdmissionCheckout {
+    pub(super) attempted: bool,
+    pub(super) acquired_at: Option<Instant>,
 }
 
 pub(super) async fn still_admitted_until(
     pool: &Pool,
     binding: WakeBinding<'_>,
     cutoff: Option<Instant>,
+    checkout: &mut AdmissionCheckout,
 ) -> anyhow::Result<bool> {
     let sql = "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
              AND source = $4 AND external_id = $5";
@@ -66,12 +73,24 @@ pub(super) async fn still_admitted_until(
     check_settlement_cutoff(cutoff)?;
     let row = match cutoff {
         Some(cutoff) => {
+            check_settlement_cutoff(FenceCapture::cutoff().map(|at| at.into_std()))?;
+            checkout.attempted = true;
             pool.transaction_until(cutoff.into(), None, async |txn| {
+                checkout.acquired_at = Some(Instant::now());
                 Ok::<_, anyhow::Error>(txn.query_opt(sql, &params).await?)
             })
             .await?
         }
-        None => pool.get().await?.query_opt(sql, &params).await?,
+        None => {
+            let connection = pool.get_with_cutoff_reason().await;
+            checkout.attempted = !matches!(
+                &connection,
+                Err(PoolError::CheckoutCutoff { attempted: false })
+            );
+            let client = connection?;
+            checkout.acquired_at = Some(Instant::now());
+            client.query_opt(sql, &params).await?
+        }
     };
     Ok(row.is_some())
 }
@@ -115,10 +134,10 @@ impl RecoveryJobs {
             }
         }
         let deadline = tokio::time::Instant::now() + delay;
-        tasks.spawn(async move {
+        tasks.spawn(FenceCapture::carry_apart(async move {
             tokio::time::sleep_until(deadline).await;
             job.await;
-        });
+        }));
         #[cfg(test)]
         self.scheduled
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

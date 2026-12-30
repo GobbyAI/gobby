@@ -14,6 +14,7 @@ struct Recorder {
     calls: Mutex<Vec<String>>,
     job_tree: Option<String>,
     normalize_marks_write: bool,
+    edit_claim_unsettled: bool,
     fail: Option<&'static str>,
 }
 
@@ -59,8 +60,13 @@ impl AfterToolPorts for Recorder {
         self.step("track", format!("track {session_id}"))
     }
 
-    async fn record_tool_progress(&self, _event: &HookEvent, session_id: &str, tool_name: &str) {
-        let _ = self.step("progress", format!("progress {session_id} {tool_name}"));
+    async fn record_tool_progress(
+        &self,
+        _event: &HookEvent,
+        session_id: &str,
+        tool_name: &str,
+    ) -> Result<(), HandlerError> {
+        self.step("progress", format!("progress {session_id} {tool_name}"))
     }
 
     async fn schedule_handoff_delivery(
@@ -110,11 +116,16 @@ impl AfterToolPorts for Recorder {
         _event: &HookEvent,
         _session_id: &str,
         is_canonical_edit: bool,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<FileMutationOutcome, HandlerError> {
         self.step(
             "file_mutation",
             format!("file_mutation canonical={is_canonical_edit}"),
-        )
+        )?;
+        if self.edit_claim_unsettled {
+            Ok(FileMutationOutcome::ClaimUnsettled)
+        } else {
+            Ok(FileMutationOutcome::Completed)
+        }
     }
 
     async fn adopt_shell_writes(
@@ -274,6 +285,30 @@ async fn structured_edit_attributes_then_releases_edit_calls() {
 }
 
 #[tokio::test]
+async fn an_unsettled_edit_claim_is_visible_after_call_cleanup() {
+    let ports = Recorder {
+        edit_claim_unsettled: true,
+        ..Recorder::default()
+    };
+    let response = after_tool(&mut after_tool_event("Edit", json!({})), &ports)
+        .await
+        .expect("deliver the attribution refusal");
+
+    assert_eq!(response.decision, HookDecision::Allow);
+    assert_eq!(response.context_parts.len(), 1);
+    assert_eq!(response.context_parts[0].0, "edit-attribution");
+    assert!(
+        response.context_parts[0]
+            .1
+            .contains("could not safely record")
+    );
+    assert!(ports.calls().ends_with(&[
+        "release".to_owned(),
+        "bindings fixture-platform-session".to_owned(),
+    ]));
+}
+
+#[tokio::test]
 async fn failed_edit_skips_attribution_but_releases() {
     let ports = Recorder::default();
     let mut event = after_tool_event("Edit", json!({}));
@@ -399,6 +434,21 @@ async fn guarded_step_failures_continue_the_body() {
         assert_plain_allow(response);
         assert_eq!(ports.calls(), BASH_ORDER, "{step}");
     }
+}
+
+/// A completion that was not recorded fails the hook, after every later step has run.
+#[tokio::test]
+async fn a_failed_progress_write_fails_the_hook_after_the_completion() {
+    let ports = Recorder::shell().failing("progress");
+    let response = after_tool(&mut bash_event(), &ports).await;
+
+    assert_eq!(
+        response,
+        Err(HandlerError::Handler {
+            message: "progress failed".into(),
+        })
+    );
+    assert_eq!(ports.calls(), BASH_ORDER);
 }
 
 /// RED: a lost file credit is swallowed. The call is completed first, then the hook fails, so that

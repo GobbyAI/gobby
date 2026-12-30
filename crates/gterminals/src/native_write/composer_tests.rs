@@ -23,6 +23,78 @@ async fn reply(stream: &mut BufReader<DuplexStream>, value: Value) -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn retry_refuses_operator_input_after_the_outer_admission() -> Result<()> {
+    let mut state = ComposerLedger::default();
+    state.record_spawn("terminal", "epoch");
+    let revision = state
+        .input_revision("terminal", "epoch")
+        .expect("live input proof");
+    let ledger = Mutex::new(state);
+    let (client, host) = duplex(4096);
+    let server = async {
+        let mut stream = BufReader::new(host);
+        let hello = read_request(&mut stream, "hello").await?;
+        ledger.lock().await.observe_write(
+            "terminal",
+            crate::write::Origin::Operator,
+            &Step {
+                kind: Kind::Key,
+                payload: "left".into(),
+                submit: false,
+            },
+            true,
+            1.0,
+        );
+        reply(
+            &mut stream,
+            json!({"id": hello["id"], "ok": true, "host_epoch": "epoch",
+                "version": "fixture", "protocol_version": PROTOCOL_VERSION,
+                "connection_id": "retry"}),
+        )
+        .await?;
+        let mut line = String::new();
+        assert_eq!(
+            stream.read_line(&mut line).await?,
+            0,
+            "host received retry bytes"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let writer = async {
+        let mut client = ControlClient::new(client);
+        client.hello("fixture").await?;
+        let step = Step {
+            kind: Kind::Key,
+            payload: "insert".into(),
+            submit: false,
+        };
+        let request = write_request("slot", &step).expect("valid fixture key");
+        let result = NativeWrite::exchange_receipted(
+            client,
+            "epoch",
+            "terminal".into(),
+            &step,
+            request,
+            ComposerAdmission {
+                ledger: &ledger,
+                input_revision: Some(revision),
+            },
+            WriteLimits {
+                admission: Instant::now() + Duration::from_secs(2),
+                acknowledgement: Duration::from_millis(250),
+            },
+        )
+        .await;
+        let failure = result.expect_err("stale revision must refuse the retry");
+        assert_eq!(failure.stage, Stage::None);
+        assert_eq!(failure.code, "composer_input_changed");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(writer, server)?;
+    Ok(())
+}
+
 async fn exchange(
     ledger: &Mutex<ComposerLedger>,
     step: &Step,
@@ -40,7 +112,11 @@ async fn exchange(
         )
         .await?;
         let write = read_request(&mut stream, "write").await?;
-        assert_eq!(write["kind"], step.kind.as_str());
+        let kind = match step.kind {
+            Kind::Text => "paste",
+            kind => kind.as_str(),
+        };
+        assert_eq!(write["kind"], kind);
         assert_eq!(write["host_terminal_id"], "slot");
         let bytes = STANDARD.decode(write["data"].as_str().expect("host write data"))?;
         assert_eq!(bytes, step.payload.as_bytes());
@@ -74,20 +150,18 @@ async fn exchange(
     let writer = async {
         let mut client = ControlClient::new(client);
         client.hello("fixture").await?;
-        let request = WriteRequest {
-            host_terminal_id: "slot".into(),
-            kind: write_kind(step.kind),
-            data: step_bytes(step.kind, &step.payload)
-                .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?,
-            submit: (step.kind == Kind::Text).then_some(false),
-        };
+        let request = write_request("slot", step)
+            .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.detail))?;
         NativeWrite::exchange_receipted(
             client,
             "epoch",
             "terminal".into(),
             step,
             request,
-            ledger,
+            ComposerAdmission {
+                ledger,
+                input_revision: None,
+            },
             WriteLimits {
                 admission: Instant::now() + Duration::from_secs(2),
                 acknowledgement: Duration::from_millis(250),

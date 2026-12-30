@@ -131,7 +131,9 @@ impl HookExecution {
         if !root.is_absolute() {
             return None;
         }
-        let row = bound_session(rows, header, hub, &external_id, source).await?;
+        let row = bound_session(rows, header, hub, &external_id, source)
+            .await
+            .ok()??;
         let path = PathBuf::from(row.transcript_path?);
         let parts: Vec<&str> = path
             .strip_prefix(&root)

@@ -91,18 +91,16 @@ impl Maintenance {
     async fn rebuild(&self, project: Option<Uuid>) -> Value {
         let vectors = match Vectors::capture(&self.store) {
             Ok(Some(vectors)) => vectors,
-            Ok(None) => {
-                return json!({"success": false, "error": "Vector store or embedding function not configured"});
-            }
+            Ok(None) => return unconfigured(),
             Err(_) => {
-                log::warn!("Memory embedding reindex unavailable");
+                tracing::warn!("Memory embedding reindex unavailable");
                 return failed(0);
             }
         };
         let rows = match self.rows(project).await {
             Ok(rows) => rows,
             Err(_) => {
-                log::warn!("Memory embedding reindex source read failed");
+                tracing::warn!("Memory embedding reindex source read failed");
                 return failed(0);
             }
         };
@@ -112,7 +110,7 @@ impl Maintenance {
                 if project.is_none() {
                     self.reindex.state().completed = None;
                 }
-                log::warn!("Memory embedding reindex failed");
+                tracing::warn!("Memory embedding reindex failed");
                 failed(rows.len())
             }
         }
@@ -236,6 +234,10 @@ fn stamp(row: &Value) -> Value {
         row["content"],
         row["rationale"],
     ])
+}
+
+pub(super) fn unconfigured() -> Value {
+    json!({"success": false, "error": "Vector store or embedding function not configured"})
 }
 
 fn failed(total: usize) -> Value {

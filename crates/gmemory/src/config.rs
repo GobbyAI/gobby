@@ -94,6 +94,10 @@ impl SearchSettings {
         self.qdrant().is_some()
     }
 
+    pub(crate) fn reindex_configured(&mut self) -> bool {
+        self.has_vector_store() && resolve_embedding_config(&mut self.source).is_some()
+    }
+
     pub fn qdrant(&mut self) -> Option<QdrantConfig> {
         resolve_qdrant_config(&mut self.source)
     }

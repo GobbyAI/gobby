@@ -122,6 +122,16 @@ impl PipelineExecutions {
                         control.reject(&token, "operator").await
                     };
                     match result {
+                        Err(ExecError::Store(error))
+                            if approve
+                                && crate::executions::launch_scope::is_unavailable(&error) =>
+                        {
+                            use crate::executions::launch_scope::{CODE, MESSAGE};
+                            Ok(respond(
+                                StatusCode::CONFLICT,
+                                &json!({"code": CODE, "detail": MESSAGE}),
+                            ))
+                        }
                         Err(error @ ExecError::Invalid(_))
                             if error.to_string() == token_refused(&token).to_string() =>
                         {

@@ -7,6 +7,7 @@ use gobby_daemon::front_door::admission::cookie::BROWSER_COOKIE_PREFIX;
 
 use super::*;
 use crate::common::gw2_harness::{RECORDING_SERVER, RECORDING_TOOL, seed_recording_server};
+use crate::mcp_gw2_agent::poll_fixture;
 
 /// How long one answer may take. No call here is held longer than [`HELD`].
 const WAIT: Duration = Duration::from_secs(30);
@@ -154,6 +155,162 @@ fn each_caller_and_method_in_an_open_session() {
     assert!(differing.is_empty(), "{}", differing.join("\n"));
 }
 
+#[test]
+fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+
+    use crate::memory_native::{MemoryDependencies, publish_memory_config};
+
+    let dependencies = Arc::new(MemoryDependencies::start()?);
+    let settings = Arc::clone(&dependencies);
+    let harness = GatewayHarness::start_with_native_tools(
+        HarnessOptions {
+            configure: Some(Box::new(move |context| {
+                settings
+                    .configure(context.database_url, context.home)
+                    .and_then(|()| {
+                        publish_memory_config(
+                            context.database_url,
+                            context.home,
+                            context.project_dir,
+                        )
+                    })
+                    .and_then(|()| {
+                        settings.verify_active_config(context.database_url, context.home)
+                    })
+                    .map_err(|error| error.to_string())
+            })),
+            backend_script: Some(POLICY_PROBE_BOOTSTRAP),
+            native_mount: true,
+            connect_fixture: false,
+        },
+        &["gobby-memory:list_memories", "gobby-memory:create_memory"],
+    );
+    let (_, _, home, _, _) = harness.replay_target();
+    dependencies.verify_active_config(harness.database_url(), &home)?;
+    seed_other_user(&harness);
+    let foreign = plant_key(&harness, OTHER_USER, OTHER_MACHINE);
+    let session = harness.mcp_session();
+    let rejected_content = "Foreign owner must not write this Memory fixture";
+    let denied = json!({
+        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": "gobby-memory", "tool_name": "create_memory",
+            "arguments": {"content": rejected_content, "rationale": "Synthetic gateway row"},
+        }},
+    });
+    let unissued = send(&harness, &foreign, UNISSUED, "POST", &denied);
+    assert_eq!(status(&unissued), Some(404));
+    assert_eq!(
+        send(&harness, &foreign, &session, "POST", &denied),
+        unissued
+    );
+    assert!(
+        harness
+            .query(
+                "SELECT id FROM memories WHERE content = $1",
+                &[&rejected_content]
+            )
+            .is_empty()
+    );
+
+    let native = harness.mcp_tool(
+        &session,
+        "call_tool",
+        json!({"server_name": "gobby-memory", "tool_name": "list_memories", "arguments": {}}),
+    );
+    let managed = harness.agent_session(SEED_PROJECT_ID);
+    // Native Memory policy reads the definition recorded by the spawn and bound to its child.
+    let definition = uuid::Uuid::new_v4().to_string();
+    let definition_name = "fixture-gateway-memory-writer";
+    let definition_json = json!({
+        "name": definition_name,
+        "prompts": {"agent": "Fixture prompt"},
+        "workflows": {"rules": [], "rule_selectors": {}, "variables": {}}
+    })
+    .to_string();
+    harness.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled, source)
+         VALUES ($1::text::uuid, $2::text::uuid, $3, $4::text::jsonb, true, 'installed')",
+        &[
+            &definition,
+            &managed.project_id,
+            &definition_name,
+            &definition_json,
+        ],
+    );
+    harness.execute(
+        "UPDATE agent_runs SET agent_name = $2 WHERE id = $1::text::uuid",
+        &[&managed.run_id, &definition_name],
+    );
+    harness.execute(
+        "INSERT INTO session_agent_definition_bindings (session_id, session_project_id, definition_id)
+         VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid)",
+        &[&managed.session_id, &managed.project_id, &definition],
+    );
+    let mut headers = managed.headers();
+    headers.push(("mcp-session-id", session));
+    headers.push(("mcp-protocol-version", "2025-06-18".to_owned()));
+    let mut rest_results = Vec::new();
+    for (path, generic, content) in [
+        (
+            "/api/mcp/tools/call",
+            true,
+            "Memory fixture via the generic REST entry",
+        ),
+        (
+            "/api/mcp/gobby-memory/tools/create_memory",
+            false,
+            "Memory fixture via the named REST entry",
+        ),
+    ] {
+        let arguments = json!({"content": content, "rationale": "Synthetic gateway row"});
+        let body = if generic {
+            json!({"server_name": "gobby-memory", "tool_name": "create_memory", "arguments": arguments})
+        } else {
+            arguments
+        };
+        let answer = harness.post_with(path, &headers, &body);
+        let rows = harness.query(
+            "SELECT project_id::text, source_session_id::text FROM memories WHERE content = $1",
+            &[&content],
+        );
+        let owners: Vec<_> = rows
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, Option<String>>(1)))
+            .collect();
+        rest_results.push((path, answer, owners));
+    }
+    // Policy events may name a Memory tool before native dispatch. The backend log
+    // is the witness for requests and tool invocations that actually reach Python.
+    let python_called_memory = harness.backend_log().iter().any(|entry| {
+        entry["tool_name"] == "list_memories" || entry["tool_name"] == "create_memory"
+    });
+    assert!(
+        !python_called_memory,
+        "the Python worker handled a Memory tool"
+    );
+    let native_text = native["content"][0]["text"]
+        .as_str()
+        .context("the native /mcp answer must contain tool text")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(native_text).context("native Memory list_memories answer")?,
+        json!({"count": 0, "memories": []}),
+    );
+    for (path, (status, answer), owners) in rest_results {
+        assert_eq!(status, 200, "REST response at {path}");
+        let answer: Value = serde_json::from_str(&answer).context("Memory REST answer")?;
+        assert_eq!(answer["success"], true, "REST response at {path}: {answer}");
+        assert_eq!(
+            owners,
+            [(SEED_PROJECT_ID.to_owned(), Some(managed.session_id.clone()))],
+            "REST identity at {path}"
+        );
+    }
+    harness.teardown();
+    Ok(())
+}
+
 /// The class B cookie an agent's sign-in link leaves. No assertion here prints the link or
 /// the cookie.
 fn class_b_cookie(harness: &GatewayHarness, agent: &Credential) -> Credential {
@@ -254,23 +411,22 @@ fn a_running_calls_request_id_sent_again_by_a_second_caller() {
                 &call("first payload"),
             )
         });
-        while harness.recorded_calls().len() == handled {
-            assert!(
-                !first.is_finished(),
+        poll_fixture(Instant::now() + WAIT, || {
+            (harness.recorded_calls().len() != handled || first.is_finished()).then_some(())
+        })
+        .expect("the recording tool receives the first call before its deadline");
+        if harness.recorded_calls().len() == handled {
+            panic!(
                 "the call ended before its tool received it: {:?}",
                 first.join()
             );
-            std::thread::sleep(Duration::from_millis(20));
         }
         let repeated =
             scope.spawn(|| send(&harness, &second, &session, "POST", &call("second payload")));
-        let limit = Instant::now() + HELD;
-        while !repeated.is_finished()
-            && harness.recorded_calls().len() == handled + 1
-            && Instant::now() < limit
-        {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // Release the first call at the deadline even if the repeated request is still pending.
+        let _ = poll_fixture(Instant::now() + HELD, || {
+            (repeated.is_finished() || harness.recorded_calls().len() != handled + 1).then_some(())
+        });
         drop(held);
         (
             first.join().expect("the first request ends"),

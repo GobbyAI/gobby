@@ -203,7 +203,7 @@ async fn composer_guard_enter_refusal_keeps_the_delivered_text_blocked() -> Resu
     assert_eq!(refusal(result), (Stage::Partial, "terminal_gone".into()));
     let writes = host.writes_to("enter-gone");
     assert_eq!(writes.len(), 2);
-    assert_eq!(writes[0].request["kind"], "text");
+    assert_eq!(writes[0].request["kind"], "paste");
     assert_eq!(writes[1].request["kind"], "key");
     assert_eq!(fixture.read(&terminal)?, GAP, "partial submit");
     Ok(())
@@ -435,6 +435,12 @@ async fn composer_guard_verified_write_settles_on_its_ordered_receipt() -> Resul
         .await
         .expect("ordered receipt settlement persisted")?;
     }
+    let kinds: Vec<_> = host
+        .writes_to("verified")
+        .iter()
+        .map(|write| write.request["kind"].clone())
+        .collect();
+    assert_eq!(kinds, ["paste", "key"], "verified text is one paste");
     Ok(())
 }
 

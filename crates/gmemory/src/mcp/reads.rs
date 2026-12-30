@@ -32,7 +32,10 @@ pub(crate) async fn invoke(
         Ok(body) => body,
         Err(ReadError::Invalid(message)) => json!({"success":false,"error":message}),
         Err(ReadError::Store(error)) => {
-            log::warn!("Memory MCP read failed: {error}");
+            tracing::warn!(
+                error_class = super::surface::class(&error),
+                "Memory MCP read failed"
+            );
             json!({"success":false,"error":"Internal server error"})
         }
     })

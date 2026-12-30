@@ -9,8 +9,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE, request::P
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use gobby_core::admission::{self, Admission, CallerClass, Refusal};
-use gobby_core::config::QdrantConfig;
-use gobby_core::embedding_generation::{CollectionRebuildSeam, SwitchPhase};
+use gobby_core::embedding_generation::SwitchPhase;
 use gobby_core::family::FamilyContext;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{
@@ -21,9 +20,9 @@ use serde_json::{Value, json};
 use tower_service::Service as _;
 
 use super::coordinator::{
-    CoordinatorError, EmbeddingSwitchCoordinator, SwitchOperationStatus, phase_name,
+    CoordinatorError, EmbeddingSwitchCoordinator, SwitchOperationStatus, SwitchRunner, phase_name,
 };
-use super::{NativeSwitchRunner, StageError, StageRequest};
+use super::{StageError, StageRequest};
 use crate::config::{AiConfigSnapshot, EmbeddingBinding};
 use crate::host::AiHost;
 
@@ -53,25 +52,15 @@ static CLAIMS: [RouteClaim; 4] = [
 
 /// Supplied by the host when both collection owners can perform rebuilds.
 pub struct SwitchRouteInputs {
-    pub memory: Arc<dyn CollectionRebuildSeam>,
-    pub tools: Arc<dyn CollectionRebuildSeam>,
+    pub runner: Arc<dyn SwitchRunner>,
     pub host: Arc<dyn AiHost>,
     pub secrets: Arc<SecretStore>,
-    pub qdrant: QdrantConfig,
     pub deployment_token: String,
 }
 
 impl SwitchRouteInputs {
     pub fn coordinator(&self, pool: Arc<Pool>) -> EmbeddingSwitchCoordinator {
-        let runner = NativeSwitchRunner::new(
-            Arc::clone(&pool),
-            Arc::clone(&self.secrets),
-            Arc::clone(&self.host),
-            self.qdrant.clone(),
-            Arc::clone(&self.memory),
-            Arc::clone(&self.tools),
-        );
-        EmbeddingSwitchCoordinator::new(pool, Arc::clone(&self.secrets), Arc::new(runner))
+        EmbeddingSwitchCoordinator::new(pool, Arc::clone(&self.secrets), Arc::clone(&self.runner))
     }
 
     async fn binding(

@@ -101,7 +101,10 @@ pub(crate) async fn recall_for_files(
     let candidates = match candidates(store, project_id, &touched, limit).await {
         Ok(candidates) => candidates,
         Err(failure) => {
-            log::warn!("Review-learning file recall failed: {failure}");
+            tracing::warn!(
+                error_class = super::surface::class(&failure),
+                "Review-learning file recall failed"
+            );
             return error("Internal server error");
         }
     };

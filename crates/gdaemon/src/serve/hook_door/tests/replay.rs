@@ -1612,6 +1612,7 @@ fn moved_bound_session_cannot_carry_prepare_or_spend_receipts() -> Result<()> {
             agy_turn_budget: Some(AgyTurnBudget::Continue),
             staged_effects: &staged,
             skip_empty_receipt: false,
+            finished_start: None,
         };
         let original = store
             .prepare_replay(
@@ -1716,6 +1717,7 @@ fn after_receipt_pruning_inbox_replay_cannot_reset_or_charge_the_turn() -> Resul
             agy_turn_budget: Some(AgyTurnBudget::Start),
             staged_effects: &staged,
             skip_empty_receipt: false,
+            finished_start: None,
         };
         let charge = ReceiptRequest {
             envelope_id: "n-1767225600001-replay-charge",

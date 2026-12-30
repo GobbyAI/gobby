@@ -2,6 +2,8 @@
 pub mod admission_api;
 pub mod agents;
 pub mod channel;
+#[cfg(all(test, unix))]
+mod checkout_read;
 pub mod checkouts;
 pub mod code_index_warning;
 pub mod detection_manifests;
@@ -16,6 +18,7 @@ pub mod registry;
 pub mod remote_reconcile;
 pub mod remote_reconcile_effects;
 pub(crate) mod remote_reconcile_job;
+pub mod remote_release;
 pub mod report_inbox;
 pub mod reported_panes;
 #[cfg(any(unix, windows))]

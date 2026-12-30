@@ -29,8 +29,8 @@ pub(crate) fn pending_projection_warnings(ctx: &Context) -> Vec<SearchWarning> {
                 .to_string(),
         }],
         Ok(false) => Vec::new(),
-        Err(error) => {
-            log::warn!("pinned graph projection state unavailable: {error}");
+        Err(_) => {
+            tracing::warn!("pinned graph projection state unavailable");
             Vec::new()
         }
     }

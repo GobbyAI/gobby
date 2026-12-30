@@ -1638,7 +1638,7 @@ async fn a_required_memory_write_refuses_when_scope_was_not_evaluated() {
         rewrite: false,
     };
     assert!(matches!(
-        bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await,
+        bind_native_dispatch(&inbound, &context, &call, Some(&policy), None).await,
         Err(PolicyError::Refused)
     ));
     assert_eq!(
@@ -1646,7 +1646,7 @@ async fn a_required_memory_write_refuses_when_scope_was_not_evaluated() {
         Ok(PolicyOutcome::Allow)
     );
     assert!(matches!(
-        bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await,
+        bind_native_dispatch(&inbound, &context, &call, Some(&policy), None).await,
         Err(PolicyError::Refused)
     ));
     context
@@ -1654,7 +1654,7 @@ async fn a_required_memory_write_refuses_when_scope_was_not_evaluated() {
         .set(tokio::time::Instant::now() + policy.deadline())
         .expect("set deadline once");
 
-    let result = bind_native_dispatch(&inbound, &context, &call, Some(&policy)).await;
+    let result = bind_native_dispatch(&inbound, &context, &call, Some(&policy), None).await;
     assert_eq!(
         result.map(|bound| bound.is_some()),
         Err(PolicyError::Refused),
@@ -1665,7 +1665,7 @@ async fn a_required_memory_write_refuses_when_scope_was_not_evaluated() {
         ..policy
     };
     assert!(matches!(
-        bind_native_dispatch(&inbound, &context, &call, Some(&pending)).await,
+        bind_native_dispatch(&inbound, &context, &call, Some(&pending), None).await,
         Err(PolicyError::Unavailable)
     ));
 }
@@ -1707,14 +1707,20 @@ async fn a_rewritten_memory_write_requires_its_own_scope() {
             .expect("policy rewrites to the native Memory route");
     assert_eq!(rewritten, canonical);
     assert!(matches!(
-        bind_native_dispatch(&inbound, &call_context, &rewritten, None).await,
+        bind_native_dispatch(&inbound, &call_context, &rewritten, None, None).await,
         Err(PolicyError::Refused)
     ));
 
-    let bound = bind_native_dispatch(&inbound, &call_context, &rewritten, Some(policy.as_ref()))
-        .await
-        .expect("evaluate the rewritten call")
-        .expect("bind the rewritten call");
+    let bound = bind_native_dispatch(
+        &inbound,
+        &call_context,
+        &rewritten,
+        Some(policy.as_ref()),
+        None,
+    )
+    .await
+    .expect("evaluate the rewritten call")
+    .expect("bind the rewritten call");
     let context = ToolContext {
         session_id: Some(SESSION.into()),
         project_id: Some(PROJECT.into()),
@@ -1818,7 +1824,7 @@ async fn bind_visible_global_fixture(
         .policy_not_after
         .set(tokio::time::Instant::now() + policy.deadline())
         .expect("set deadline once");
-    let bound = bind_native_dispatch(&inbound, &call_context, call, Some(&policy))
+    let bound = bind_native_dispatch(&inbound, &call_context, call, Some(&policy), None)
         .await?
         .expect("bind verified caller");
     let tool_context = ToolContext {
@@ -1881,7 +1887,7 @@ async fn the_memory_write_adapter_applies_the_bound_call_to_the_memory_family() 
         classified_call: call.clone(),
         rewrite: false,
     };
-    let bound = bind_native_dispatch(&inbound, &call_context, &call, Some(&policy))
+    let bound = bind_native_dispatch(&inbound, &call_context, &call, Some(&policy), None)
         .await
         .expect("evaluate exact call")
         .expect("bind verified caller");
@@ -2430,7 +2436,7 @@ async fn session_policy_kind(call: &CanonicalCall, scope: ToolScopeEvaluation) -
         .policy_not_after
         .set(tokio::time::Instant::now() + policy.deadline())
         .expect("set deadline once");
-    let Ok(Some(bound)) = bind_native_dispatch(&inbound, &context, call, Some(&policy)).await
+    let Ok(Some(bound)) = bind_native_dispatch(&inbound, &context, call, Some(&policy), None).await
     else {
         return "refused";
     };

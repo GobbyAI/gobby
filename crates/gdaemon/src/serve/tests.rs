@@ -10,6 +10,8 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 
 #[cfg(unix)]
+mod native_tool_ai;
+#[cfg(unix)]
 mod stop_confirmation;
 #[cfg(unix)]
 mod summary_cli;
@@ -78,6 +80,10 @@ mod serving_owner {
     }
 
     pub(super) fn with_hub(test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
+        with_hub_pool_size(2, test);
+    }
+
+    fn with_hub_pool_size(max_size: usize, test: impl AsyncFnOnce(Arc<Pool>, Uuid)) {
         let url = database_url_for_tests().unwrap_or_else(|error| panic!("{error}"));
         let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)
             .expect("DATABASE_URL names the isolated test hub");
@@ -97,7 +103,7 @@ mod serving_owner {
             Pool::build(
                 run.url(),
                 PoolSettings {
-                    max_size: 2,
+                    max_size,
                     application_name: "gobby-gdaemon-test-embedding-serving-owner".into(),
                     acquire_timeout: FAMILY_STOP_BUDGET,
                 },
@@ -307,7 +313,8 @@ mod serving_owner {
 fn disabled_front_door_refuses_with_typed_message() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("bootstrap.yaml");
-    std::fs::write(&path, "front_door:\n  enabled: false\n").expect("write bootstrap");
+    gobby_core::durable_file::durable_replace(&path, b"front_door:\n  enabled: false\n", 0o600)
+        .expect("write bootstrap");
 
     let error = load_enabled_bootstrap(&path).expect_err("disabled front door must refuse");
 

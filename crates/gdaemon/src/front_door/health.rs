@@ -1,6 +1,7 @@
 //! Typed backend unavailability and the native `health` route family.
 
 use std::error::Error;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use axum::Router;
 use axum::body::Body;
@@ -176,7 +177,7 @@ impl BrowserScope for HealthScope {
 
 async fn native_health(State(state): State<FrontDoorState>, request: Request) -> Response<Body> {
     let mut response = if request.method() == Method::GET
-        && let Some(response) = native_body(&state)
+        && let Some(response) = native_body(&state).await
     {
         response
     } else {
@@ -207,11 +208,34 @@ pub struct GtermHostHealth {
     pub failure_reason: Option<String>,
 }
 
-/// An optional in-process snapshot provider. A missing provider omits `gterm_host`.
-pub struct GtermHealthPort(pub Box<dyn Fn() -> Option<GtermHostHealth> + Send + Sync>);
+type HealthFuture = std::pin::Pin<Box<dyn Future<Output = Option<GtermHostHealth>> + Send>>;
+type HealthRead = Arc<dyn Fn() -> HealthFuture + Send + Sync>;
+
+/// Reads the terminal host this daemon owns, bound only while it owns one.
+#[derive(Default)]
+pub(crate) struct GtermHealthPort(Mutex<Option<HealthRead>>);
+
+impl GtermHealthPort {
+    pub(crate) fn bind(&self, read: HealthRead) {
+        *self.slot() = Some(read);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.slot().take();
+    }
+
+    async fn snapshot(&self) -> Option<GtermHostHealth> {
+        let read = self.slot().clone()?;
+        read().await
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<HealthRead>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 #[cfg(any(unix, windows))]
-fn native_body(state: &FrontDoorState) -> Option<Response<Body>> {
+async fn native_body(state: &FrontDoorState) -> Option<Response<Body>> {
     use gobby_core::{bootstrap::RunMode, family::BackendStatus};
 
     // A detached front door has no daemon facts to compose. Keep its proxy behavior.
@@ -252,7 +276,7 @@ fn native_body(state: &FrontDoorState) -> Option<Response<Body>> {
         "restart_recovery_pending": !(startup.recovery_ready || (!has_worker && startup.done)),
     });
     if let Some(terminal) = state.context.extension::<GtermHealthPort>()
-        && let Some(snapshot) = (terminal.0)()
+        && let Some(snapshot) = terminal.snapshot().await
     {
         payload["gterm_host"] = json!(snapshot);
     }
@@ -260,7 +284,7 @@ fn native_body(state: &FrontDoorState) -> Option<Response<Body>> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn native_body(_: &FrontDoorState) -> Option<Response<Body>> {
+async fn native_body(_: &FrontDoorState) -> Option<Response<Body>> {
     None
 }
 

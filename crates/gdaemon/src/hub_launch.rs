@@ -11,6 +11,7 @@ use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::{OpError, WorkerOpClient};
 
 pub mod composition;
+pub mod native;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "dormant until placed launch activation")

@@ -113,7 +113,11 @@ impl SkillMetadataSource for HubSkillMetadata {
         Box::pin(async move {
             let skills = visible_skill_metadata(&self.pool, project, true)
                 .await
-                .map_err(|_| SkillInterceptionError::Unavailable)?;
+                .map_err(|_| {
+                    SkillInterceptionError::Unreadable(failed(
+                        "Gobby skill metadata is unavailable",
+                    ))
+                })?;
             Ok(skills
                 .into_iter()
                 .map(|skill| InstalledSkill {

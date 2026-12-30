@@ -202,7 +202,7 @@ impl SyncCircuitBreaker {
                 self.consecutive_failures
             )
         };
-        log::warn!(
+        tracing::warn!(
             "{} breaker open ({reason}): pausing {} for {:.0}s",
             self.name,
             self.operation,

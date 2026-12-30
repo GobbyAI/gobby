@@ -164,6 +164,13 @@ impl HomeClaim {
         &self.directory
     }
 
+    pub(crate) fn holds_files(
+        &self,
+        files: &gobby_core::files_home::FilesHome,
+    ) -> Result<bool, FilesArchiveError> {
+        Ok(files.root_identity() == identity(&self.directory)?)
+    }
+
     pub(crate) fn holds_home(&self, home: &Path) -> bool {
         let Ok(home) = home.canonicalize() else {
             return false;
@@ -250,6 +257,27 @@ fn is_within(mut directory: OwnedFd, root: Identity) -> io::Result<bool> {
     }
 }
 
+pub(crate) fn check_pack_restore_root(
+    path: &Path,
+    claim: &HomeClaim,
+    files: &gobby_core::files_home::FilesHome,
+    needed: u64,
+) -> Result<(), FilesArchiveError> {
+    let root = open_root(path)?;
+    let root_identity = identity(&root)?;
+    if files.root_identity() != root_identity {
+        return Err(FilesHomeError::IdentityChanged.into());
+    }
+    if is_within(claim.directory.try_clone()?, root_identity)? {
+        return Err(FilesArchiveError::GobbyHomeInside);
+    }
+    let space = fs::fstatvfs(&root).map_err(io::Error::from)?;
+    if space.f_bavail.saturating_mul(space.f_frsize) < needed {
+        return Err(FilesArchiveError::Space);
+    }
+    Ok(())
+}
+
 /// Python reads a backslash in a member name as a separator, so both directions check it as one.
 fn normalized(name: &str) -> String {
     name.replace('\\', "/")
@@ -269,14 +297,19 @@ const MAX_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
 /// The members of one archive, checked before anything is opened or written.
 #[derive(Default)]
-struct MemberGraph {
+pub(crate) struct MemberGraph {
     /// Normalized path, and whether it is a directory.
     names: HashMap<String, bool>,
     bytes: u64,
 }
 
 impl MemberGraph {
-    fn add(&mut self, name: &str, is_dir: bool, size: u64) -> Result<RelPath, FilesArchiveError> {
+    pub(crate) fn add(
+        &mut self,
+        name: &str,
+        is_dir: bool,
+        size: u64,
+    ) -> Result<RelPath, FilesArchiveError> {
         let name = normalized(name);
         if names_key_file(&name) {
             return Err(FilesArchiveError::KeyFile);
@@ -293,7 +326,7 @@ impl MemberGraph {
     }
 
     /// Refuses a file that another member uses as its directory.
-    fn finish(&self) -> Result<(), FilesArchiveError> {
+    pub(crate) fn finish(&self) -> Result<(), FilesArchiveError> {
         for name in self.names.keys() {
             for (end, _) in name.match_indices('/') {
                 if self.names.get(&name[..end]) == Some(&false) {

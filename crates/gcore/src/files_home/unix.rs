@@ -2,13 +2,13 @@
 //! held descriptor, and every name-based check is backed by a (dev, ino) comparison.
 
 use std::ffi::{CStr, CString};
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -108,16 +108,20 @@ pub(crate) fn check_ancestor(status: &libc::stat, euid: libc::uid_t) -> Result<(
     Ok(())
 }
 
-/// Holds `path`: walks from `/` to the root by `openat` without following a symlink, checks the
-/// writer boundary on each ancestor and on the root, and, when `capture`, opens or creates the
-/// sibling capture directory. Without `capture` nothing beside the root is opened or created.
-/// The root's parent is resolved first, so a symlinked ancestor is anchored at its target; the
-/// root itself is never followed. With `readable`, the root may carry group and other read and
-/// search bits, never their write bits.
+#[derive(Clone, Copy)]
+pub(super) enum Admission {
+    Private,
+    Readable,
+    Project,
+}
+
+/// Resolves the parent, then anchors the directory walk without following links.
+/// Private and readable holds enforce owner and mode checks. Project holds use OS permissions.
+/// Opens or creates the sibling capture directory only when requested.
 pub(super) fn hold(
     path: &Path,
     capture: bool,
-    readable: bool,
+    admission: Admission,
     hooks: &Hooks,
 ) -> Result<(Held, Vec<RelName>), FilesHomeError> {
     let absolute = if path.is_absolute() {
@@ -153,7 +157,9 @@ pub(super) fn hold(
             }
             _ => (status, euid),
         };
-        check_ancestor(&status, euid)?;
+        if !matches!(admission, Admission::Project) {
+            check_ancestor(&status, euid)?;
+        }
         ancestors.push(Anchor {
             path: sys::c_name(walked.as_os_str().as_bytes())?,
             identity: sys::identity(&status),
@@ -190,12 +196,18 @@ pub(super) fn hold(
     };
     #[cfg(not(test))]
     let owner = status.st_uid;
-    if owner != euid {
-        return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
-    }
-    let refused_bits = if readable { 0o022 } else { 0o077 };
-    if status.st_mode & refused_bits != 0 {
-        return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+    if !matches!(admission, Admission::Project) {
+        if owner != euid {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootOwner));
+        }
+        let refused_bits = if matches!(admission, Admission::Readable) {
+            0o022
+        } else {
+            0o077
+        };
+        if status.st_mode & refused_bits != 0 {
+            return Err(FilesHomeError::Untrusted(Untrusted::RootMode));
+        }
     }
     walked.push(name);
     let root_anchor = Anchor {
@@ -251,43 +263,43 @@ pub(super) fn open_capture(
     create: bool,
     hooks: &Hooks,
 ) -> Option<OwnedFd> {
-    let unusable = |why: &dyn std::fmt::Display| {
-        log::warn!("files_home capture directory {name:?} is unusable: {why}");
+    let unusable = |reason: &'static str| {
+        tracing::warn!(reason, "files_home capture directory is unusable");
         None
     };
     if create {
         match sys::mkdir_at(parent.as_raw_fd(), name) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return unusable(&error),
+            Err(_) => return unusable("create failed"),
         }
     }
     let capture = match sys::open_at(parent.as_raw_fd(), name, DIRECTORY_FLAGS, 0) {
         Ok(capture) => capture,
         Err(error) if !create && error.kind() == ErrorKind::NotFound => return None,
-        Err(error) => return unusable(&error),
+        Err(_) => return unusable("open failed"),
     };
     let status = match sys::fstat(capture.as_fd()) {
         Ok(status) => status,
-        Err(error) => return unusable(&error),
+        Err(_) => return unusable("stat failed"),
     };
     let dev = sys::identity(&status).dev;
     #[cfg(test)]
     let dev = match super::hook::fire(hooks, super::hook::Point::HoldCapture) {
-        super::hook::Action::Fail(error) => return unusable(&error),
+        super::hook::Action::Fail(_) => return unusable("stat failed"),
         super::hook::Action::ForeignDevice => dev.wrapping_add(1),
         _ => dev,
     };
     #[cfg(not(test))]
     let _ = hooks;
     if status.st_uid != euid {
-        return unusable(&"not owned by the effective uid");
+        return unusable("not owned by the effective uid");
     }
     if status.st_mode & 0o077 != 0 {
-        return unusable(&"group or other mode bits are set");
+        return unusable("group or other mode bits are set");
     }
     if dev != root_dev {
-        return unusable(&"on another device than the root");
+        return unusable("on another device than the root");
     }
     Some(capture)
 }
@@ -298,12 +310,12 @@ pub(super) fn list_parked(capture: &OwnedFd) -> Vec<RelName> {
         Ok(names) => names
             .into_iter()
             .map(|name| {
-                log::warn!("files_home capture directory holds parked entry {name}");
+                tracing::warn!("files_home capture directory holds a parked entry");
                 RelName(name)
             })
             .collect(),
         Err(error) => {
-            log::warn!("files_home capture directory could not be listed: {error}");
+            tracing::warn!(error_kind = ?error.kind(), "files_home capture directory could not be listed");
             Vec::new()
         }
     }
@@ -499,6 +511,27 @@ impl FilesHome {
             limit,
             cancel,
             None::<fn(Identity) -> Result<(), FilesHomeError>>,
+            None,
+        )
+    }
+
+    /// Streams an archive member privately, then publishes it with safe permission bits.
+    /// Replacement keeps the existing regular file's ordinary permissions.
+    pub fn write_archive_stream(
+        &self,
+        rel: &RelPath,
+        src: impl Read,
+        limit: u64,
+        cancel: &Cancel,
+        mode: u32,
+    ) -> Result<Published, FilesHomeError> {
+        self.write_stream_impl(
+            rel,
+            src,
+            limit,
+            cancel,
+            None::<fn(Identity) -> Result<(), FilesHomeError>>,
+            Some(mode),
         )
     }
 
@@ -509,6 +542,7 @@ impl FilesHome {
         limit: u64,
         cancel: &Cancel,
         before_publish: Option<impl FnOnce(Identity) -> Result<(), FilesHomeError>>,
+        archive_mode: Option<u32>,
     ) -> Result<Published, FilesHomeError> {
         self.revalidate()?;
         let parent = self.open_parent(rel)?;
@@ -519,6 +553,10 @@ impl FilesHome {
         let mut file = File::from(sys::open_at(directory, &temp, TEMP_FLAGS, 0o600)?);
         let staged = (|| {
             super::stream_into(&mut file, src, limit, cancel, &self.hooks)?;
+            if let Some(mode) = archive_mode {
+                file.set_permissions(Permissions::from_mode(archive_file_mode(&parent, mode)?))?;
+                file.sync_all()?;
+            }
             self.sync_created_links()?;
             // Before the rename, so that a failed `fstat` publishes nothing.
             fault!(&self.hooks, WrittenStat)?;
@@ -542,7 +580,10 @@ impl FilesHome {
                             cleanup: Box::new(cleanup),
                         });
                     }
-                    log::warn!("files_home staging {temp:?} was not removed: {cleanup}");
+                    tracing::warn!(
+                        error_class = cleanup.class(),
+                        "files_home staging was not removed"
+                    );
                 }
                 return Err(error);
             }
@@ -553,7 +594,7 @@ impl FilesHome {
         {
             Ok(()) => Durability::Complete,
             Err(error) => {
-                log::warn!("files_home directory fsync failed after publication: {error}");
+                tracing::warn!(error_kind = ?error.kind(), "files_home directory fsync failed after publication");
                 Durability::Uncertain
             }
         };
@@ -731,7 +772,7 @@ impl FilesHome {
                 .and_then(|()| sys::rename_no_replace(capture, &captured_name, directory, leaf))
         };
         let recover = |step: CaptureStep, error: io::Error| {
-            log::warn!("files_home unlink failed at {step:?} after capture: {error}");
+            tracing::warn!(?step, error_kind = ?error.kind(), "files_home unlink failed after capture");
             match restore() {
                 Ok(()) => FilesHomeError::AfterCapture {
                     step,
@@ -739,9 +780,9 @@ impl FilesHome {
                     restored: true,
                 },
                 Err(restore_error) => {
-                    log::warn!(
-                        "files_home unlink left {} parked: restore failed: {restore_error}",
-                        captured.0
+                    tracing::warn!(
+                        error_kind = ?restore_error.kind(),
+                        "files_home unlink left an entry parked: restore failed"
                     );
                     FilesHomeError::AfterCapture {
                         step,
@@ -784,16 +825,15 @@ impl FilesHome {
         match restore() {
             Ok(()) => Ok(Unlinked::Changed),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                log::warn!(
-                    "files_home unlink left {} parked: its name was taken before restore",
-                    captured.0
+                tracing::warn!(
+                    "files_home unlink left an entry parked: its name was taken before restore"
                 );
                 Ok(Unlinked::Conflict { parked: captured })
             }
             Err(error) => {
-                log::warn!(
-                    "files_home unlink left {} parked: restore failed: {error}",
-                    captured.0
+                tracing::warn!(
+                    error_kind = ?error.kind(),
+                    "files_home unlink left an entry parked: restore failed"
                 );
                 Err(FilesHomeError::AfterCapture {
                     step: CaptureStep::Restore,
@@ -818,6 +858,45 @@ impl FilesHome {
             };
         }
         Ok(())
+    }
+
+    /// Reads an existing directory's permissions through the held path without following links.
+    pub fn archive_directory_mode(&self, rel: &RelPath) -> Result<u32, FilesHomeError> {
+        let folder = self.open_archive_directory(rel)?;
+        Ok(folder.metadata()?.permissions().mode() & 0o777)
+    }
+
+    /// Applies the final archive permissions after the directory's children have been written.
+    pub fn finish_archive_directory(&self, rel: &RelPath, mode: u32) -> Result<(), FilesHomeError> {
+        let folder = self.open_archive_directory(rel)?;
+        if self.dir_identity(rel)? != sys::identity(&sys::fstat(folder.as_fd())?) {
+            return Err(FilesHomeError::IdentityChanged);
+        }
+        folder.set_permissions(Permissions::from_mode(mode & 0o777))?;
+        folder.sync_all()?;
+        Ok(())
+    }
+
+    fn open_archive_directory(&self, rel: &RelPath) -> Result<File, FilesHomeError> {
+        self.revalidate()?;
+        let mut directory = self.held.root.try_clone()?;
+        for component in rel.components() {
+            let name = sys::c_name(component.as_bytes())?;
+            directory = sys::open_at(directory.as_raw_fd(), &name, DIRECTORY_FLAGS, 0)
+                .map_err(|error| refuse_component(directory.as_raw_fd(), &name, error))?;
+        }
+        Ok(File::from(directory))
+    }
+}
+
+fn archive_file_mode(parent: &Parent, mode: u32) -> Result<u32, FilesHomeError> {
+    match sys::stat_at(parent.directory.as_raw_fd(), &parent.leaf) {
+        Ok(status) if status.st_mode & libc::S_IFMT == libc::S_IFREG => {
+            Ok((status.st_mode as u64 & 0o777) as u32)
+        }
+        Ok(_) => Err(FilesHomeError::NotRegular),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(mode & 0o755),
+        Err(error) => Err(error.into()),
     }
 }
 

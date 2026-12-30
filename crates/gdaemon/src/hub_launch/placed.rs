@@ -47,7 +47,10 @@ pub(crate) async fn placed_launch(
                 }
                 LaunchOutcome::HubReply(reply) => (decide::LaunchOutcome::Failed, reply.error),
                 LaunchOutcome::NotDispatched => (decide::LaunchOutcome::NotDispatched, None),
-                LaunchOutcome::NodeAccepted | LaunchOutcome::InDoubt => {
+                LaunchOutcome::NodeRefused(error) => {
+                    (decide::LaunchOutcome::NotDispatched, Some(error))
+                }
+                LaunchOutcome::NodeAccepted(_) | LaunchOutcome::InDoubt => {
                     (decide::LaunchOutcome::InDoubt, None)
                 }
             };

@@ -699,7 +699,10 @@ class WebSocketServer(
             logger.warning("WebSocket server already started")
             return
 
-        self.lease_registry.start_lifecycle_publication()
+        # Native terminal ownership leaves Python without a lease registry.
+        lease_registry = self.lease_registry
+        if lease_registry is not None:
+            lease_registry.start_lifecycle_publication()
         # A retryable native bind keeps publication and idle cleanup. The rebind loop
         # does not reopen a registry that shutdown_lifecycle_publication has closed.
         retrying = False
@@ -730,8 +733,8 @@ class WebSocketServer(
                     logger=websockets_logger,
                 )
         except BaseException:
-            if not retrying:
-                await self.lease_registry.shutdown_lifecycle_publication()
+            if not retrying and lease_registry is not None:
+                await lease_registry.shutdown_lifecycle_publication()
             raise
 
         # Start idle session cleanup background task
@@ -794,7 +797,8 @@ class WebSocketServer(
             self._server = None
             await self._finish_durable_off_loop()
             await self._cancel_workspace_attaches()
-            await self.lease_registry.shutdown_lifecycle_publication()
+            if self.lease_registry is not None:
+                await self.lease_registry.shutdown_lifecycle_publication()
         logger.debug("WebSocket server stopped")
 
     async def serve_forever(self) -> None:

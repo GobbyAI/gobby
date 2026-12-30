@@ -22,7 +22,7 @@ use crate::front_door::auth::ResolvedKey;
 
 /// Python's confinement refusal, byte for byte: the error envelope of
 /// `handlers/core.py:36-61` under default `json.dumps` separators.
-pub(super) const BROWSER_REFUSED: &str =
+pub(crate) const BROWSER_REFUSED: &str =
     r#"{"type": "error", "code": "ERROR", "message": "Browser message refused"}"#;
 
 /// Python's envelope for a handler that failed, carrying no detail of the failure.
