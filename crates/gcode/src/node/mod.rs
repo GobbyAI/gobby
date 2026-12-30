@@ -208,6 +208,8 @@ pub struct FinalBatch {
     /// this map: later entries replace earlier entries for the same path, including on retry.
     /// Overlay finalization verifies earlier writes against active selectors. Include current
     /// hashless and explicit removal markers in the final request's `files`.
+    /// Keep a hashed, present file in `present` when parsing later sends `Removed` for it.
+    /// Omit a file from `present` when sending `Absent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<IndexApplyProgress>,
 }

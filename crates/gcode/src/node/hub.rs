@@ -102,28 +102,19 @@ impl HubScope {
         Ok(roots)
     }
 
-    fn require_overlay_parent(
+    fn overlay_parent_registration(
         &self,
-        conn: &mut impl postgres::GenericClient,
         roots: &OverlayIndexRoots,
-        lock: bool,
-    ) -> anyhow::Result<()> {
-        let machine_id = db::id_param(&self.machine_id)?;
-        let parent_id = db::id_param(&self.project_id)?;
-        let root = roots.parent.to_str().ok_or(OverlayScopeMismatch)?;
-        let read = "SELECT 1 FROM project_checkouts WHERE machine_id = $1 AND project_id = $2 AND root_path = $3";
-        let query = if lock {
-            format!("{read} FOR SHARE")
-        } else {
-            read.to_string()
-        };
-        if conn
-            .query_opt(&query, &[&machine_id, &parent_id, &root])?
-            .is_none()
-        {
-            return Err(OverlayScopeMismatch.into());
-        }
-        Ok(())
+    ) -> anyhow::Result<db::OverlayParentRegistration> {
+        Ok(db::OverlayParentRegistration {
+            machine_id: db::id_param(&self.machine_id)?,
+            project_id: db::id_param(&self.project_id)?,
+            root: roots
+                .parent
+                .to_str()
+                .ok_or(OverlayScopeMismatch)?
+                .to_owned(),
+        })
     }
 
     /// Builds the read context for a node request, after the overlay claims check.
@@ -211,7 +202,8 @@ pub fn plan_index(
         let mut conn = db::connect_readonly(&ctx.database_url)
             .map_err(|error| overlay_index_error("database_unavailable", error))?;
         scope
-            .require_overlay_parent(&mut conn, roots, false)
+            .overlay_parent_registration(roots)
+            .and_then(|parent| parent.require(&mut conn))
             .map_err(|error| overlay_index_error("read_failed", error))?;
         return remote::plan_overlay(
             &mut conn,
@@ -248,7 +240,7 @@ pub fn apply_index(
     scope: &HubScope,
     request: IndexApplyRequest,
 ) -> Result<IndexApplyResponse, RouteError> {
-    let ctx = scope.context(&request.scope)?;
+    let mut ctx = scope.context(&request.scope)?;
     let overlay = request.scope.parent_root.is_some();
     let error_for = |code, error| {
         if overlay {
@@ -264,9 +256,13 @@ pub fn apply_index(
     let mut conn = db::connect_readwrite(&ctx.database_url)
         .map_err(|error| error_for("database_unavailable", error))?;
     if let Some(roots) = overlay_roots {
-        scope
-            .require_overlay_parent(&mut conn, roots, false)
+        let parent = scope
+            .overlay_parent_registration(roots)
             .map_err(|error| error_for("write_failed", error))?;
+        parent
+            .require(&mut conn)
+            .map_err(|error| error_for("write_failed", error))?;
+        ctx.index_lease = Some(db::IndexLease::for_overlay_parent(parent));
     } else {
         let machine_id =
             db::id_param(&ctx.machine_id).map_err(|error| route_error("write_failed", error))?;
@@ -290,15 +286,7 @@ pub fn apply_index(
         },
         || {
             if let Some(roots) = overlay_roots {
-                // Keep the parent registration locked across the independent per-file
-                // transactions of this batch. Primary and overlay selectors have distinct IDs.
-                let mut registration = db::connect_readwrite(&ctx.database_url)?;
-                let mut fence = registration.transaction()?;
-                scope.require_overlay_parent(&mut fence, roots, true)?;
-                let applied =
-                    remote::apply_overlay(&mut conn, &ctx, &request, roots.max_request_bytes)?;
-                fence.commit()?;
-                return Ok(applied);
+                return remote::apply_overlay(&mut conn, &ctx, &request, roots.max_request_bytes);
             }
             primary::apply_primary(
                 &mut conn,
@@ -356,7 +344,7 @@ fn route_error(code: &str, error: anyhow::Error) -> RouteError {
 }
 
 fn overlay_index_error(code: &str, error: anyhow::Error) -> RouteError {
-    if error.is::<OverlayScopeMismatch>() {
+    if error.is::<OverlayScopeMismatch>() || error.is::<db::OverlayParentUnregistered>() {
         return RouteError {
             code: "claims_mismatch".to_string(),
             error: "claims mismatch".to_string(),

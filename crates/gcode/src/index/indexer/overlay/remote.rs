@@ -203,7 +203,7 @@ pub(crate) fn apply_overlay(
             || listed.iter().any(|path| !present.contains_key(path))
             || request.files.iter().any(|file| {
                 let path = file.path.as_str();
-                if matches!(file.facts, FileFacts::Absent | FileFacts::Removed) {
+                if matches!(file.facts, FileFacts::Absent) {
                     return present.contains_key(path);
                 }
                 facts_hash(&file.facts).is_some_and(|hash| {
@@ -249,8 +249,18 @@ pub(crate) fn apply_overlay(
     let selectors = Selectors::load(conn, ctx)?;
     let mut reparse = Vec::new();
     let mut finish = Vec::new();
+    let removed: HashSet<_> = request
+        .files
+        .iter()
+        .filter_map(|file| matches!(file.facts, FileFacts::Removed).then_some(file.path.as_str()))
+        .collect();
     for file in &batch.present {
         let path = file.path.as_str();
+        // Discovery can hash a present file before parsing declines it. The explicit
+        // marker describes the newer observation, so reconcile it below as non-indexable.
+        if removed.contains(path) {
+            continue;
+        }
         let hash = file.content_hash.as_str();
         let action = selectors.action(path, Some(hash), request.full);
         let current = selectors

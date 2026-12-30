@@ -313,10 +313,24 @@ fn overlay_refuses_a_following_batch_after_its_parent_registration_is_removed() 
     send_overlay_partial(&hub, &scope, &overlay, "src/lib.rs")?;
     let original = h.rows(&overlay)?;
 
+    let lease = db::IndexLease::for_overlay_parent(db::OverlayParentRegistration {
+        machine_id: db::id_param(&h.machine_id)?,
+        project_id: db::id_param(&parent.id)?,
+        root: parent.root.path().to_string_lossy().into_owned(),
+    });
+    lease.admit(&mut h.conn)?;
     h.conn.execute(
         "DELETE FROM project_checkouts WHERE machine_id = $1 AND project_id = $2",
         &[&db::id_param(&h.machine_id)?, &db::id_param(&parent.id)?],
     )?;
+    let mut write_called = false;
+    let denied = db::write_index(&mut h.conn, Some(&lease), |_| {
+        write_called = true;
+        Ok(())
+    })
+    .expect_err("the same lease must refuse admission to a later write transaction");
+    assert!(denied.is::<db::OverlayParentUnregistered>());
+    assert!(!write_called);
     overlay.write("src/util.rs", "pub fn must_not_be_written() {}\n");
     let paths = ["src/util.rs".to_owned()];
     let ctx = hub.context(&scope).map_err(route_error)?;
