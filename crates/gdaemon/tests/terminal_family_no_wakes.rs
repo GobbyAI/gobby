@@ -290,7 +290,7 @@ async fn pane_wake_policy_is_independent_durable_and_resettable() -> Result<()> 
         database.url(),
         PoolSettings {
             max_size: 3,
-            application_name: "terminal-no-wakes-fixture".into(),
+            application_name: "gobby-gdaemon-terminal-no-wakes-fixture".into(),
             acquire_timeout: Duration::from_secs(3),
         },
     )?);
