@@ -8,11 +8,13 @@ use gobby_agents::spawn_reasoning::{
 };
 use gobby_agents::spawn_resume::{ResolvedResume, ResumeResolveError, resolve_resume};
 use gobby_agents::spawn_resume_admission::{ResumeDefinition, ResumeRefusal};
+use gobby_agents::spawn_resume_context::{ResumeRequest, ResumeRoute};
 use gobby_agents::spawn_resume_plan::ResumeAdmissionRequest;
 use gobby_core::capabilities::holds_capability;
 use gobby_core::mcp::ToolContext;
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_projects::projects::model_policy::read_model_policy_in;
+use gobby_sessions::refs::{SessionReference, resolve_session_ref};
 use gobby_templates::{Definition, resolve_definition};
 use gobby_terminals::workspace_placement::PlacementTarget;
 use serde_json::{Value, json};
@@ -21,7 +23,7 @@ use uuid::Uuid;
 use super::SpawnEndpoint;
 use super::authority::{Authority, parse_uuid, resolve_authority};
 use super::checkout::{self, Checkout, CheckoutScope};
-use super::request::{SpawnArgs, refusal};
+use super::request::{SpawnArgs, refusal, refusal_on};
 
 pub(super) struct Selection {
     pub authority: Authority,
@@ -50,6 +52,32 @@ impl Selection {
             .as_ref()
             .map(|endpoint| endpoint.launch.model.as_str())
             .or(self.model.as_deref())
+    }
+
+    /// A resumed seat keeps its last run's open task and claim choice.
+    pub(super) fn inherit_task(&self, args: &mut SpawnArgs, local: Uuid) {
+        let Some(resume) = &self.resume else {
+            return;
+        };
+        let context = resume
+            .seat_context(&ResumeRequest {
+                route: if self.machine == local {
+                    ResumeRoute::Local
+                } else {
+                    ResumeRoute::Remote
+                },
+                task_id: args.task_id.as_deref(),
+                claim: args.claim,
+                checkout_mode: args.checkout_mode.as_deref(),
+                worktree_id: args.worktree_id.as_deref(),
+                clone_id: args.clone_id.as_deref(),
+                project_path: args.project_path.as_deref(),
+                project_path_explicit: args.project_path.is_some(),
+            })
+            .context;
+        let (task_id, claim) = (context.task_id.map(str::to_owned), context.claim);
+        args.task_id = task_id;
+        args.claim = claim;
     }
 
     pub(super) fn execution_mode<'a>(&'a self, args: &'a SpawnArgs) -> &'a str {
@@ -101,6 +129,36 @@ pub(super) async fn definition(
     }
 }
 
+fn capabilities(body: &Value) -> Vec<String> {
+    body["capabilities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The machine that owns the session a resume names. Admission refuses an unknown one.
+async fn resume_machine(
+    tx: &Transaction<'_>,
+    reference: &str,
+    project: Uuid,
+) -> Result<Option<Uuid>, TransactionError> {
+    let SessionReference::Found(session) =
+        resolve_session_ref(tx, reference, Some(project)).await?
+    else {
+        return Ok(None);
+    };
+    let row = tx
+        .query_opt("SELECT machine_id FROM sessions WHERE id = $1", &[&session])
+        .await?;
+    match row {
+        Some(row) => Ok(row.try_get(0).map_err(RowError::from)?),
+        None => Ok(None),
+    }
+}
+
 async fn may_spawn(
     tx: &Transaction<'_>,
     authority: &Authority,
@@ -118,14 +176,7 @@ async fn may_spawn(
     let scope = caller_body
         .as_ref()
         .and_then(|body| body["spawnable_agents"].as_array());
-    let capabilities: Vec<_> = caller_body
-        .as_ref()
-        .and_then(|body| body["capabilities"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
+    let capabilities = caller_body.as_ref().map(capabilities).unwrap_or_default();
     if network.is_some()
         && caller_body.is_some()
         && !holds_capability(
@@ -213,7 +264,13 @@ pub(super) async fn select(
     if let Some(error) = args.refusal() {
         return Ok(Err(error));
     }
-    let machine = match args.machine.as_deref() {
+    // A resumed seat runs on its own machine, whatever the call names.
+    let seat_machine = match args.resume_session_id.as_deref() {
+        Some(reference) => resume_machine(tx, reference, project).await?,
+        None => None,
+    }
+    .map(|machine| machine.to_string());
+    let machine = match seat_machine.as_deref().or(args.machine.as_deref()) {
         Some(reference) => {
             let id = parse_uuid(reference);
             let rows = tx
@@ -224,11 +281,17 @@ pub(super) async fn select(
                 )
                 .await?;
             let [row] = rows.as_slice() else {
-                return Ok(Err(refusal("Launch machine was not found or is ambiguous")));
+                return Ok(Err(super::request::routed_refusal(
+                    "machine_not_found",
+                    "Launch machine was not found or is ambiguous",
+                )));
             };
             let owner: Option<Uuid> = row.try_get(1).map_err(RowError::from)?;
             if owner != Some(authority.actor.owner) {
-                return Ok(Err(refusal("Caller does not own the launch machine")));
+                return Ok(Err(super::request::routed_refusal(
+                    "machine_not_owned",
+                    "Caller does not own the launch machine",
+                )));
             }
             row.try_get(0).map_err(RowError::from)?
         }
@@ -257,7 +320,7 @@ pub(super) async fn select(
         destination: Some(ResumeDefinition {
             name: &args.agent,
             enabled: true,
-            accepts_retype: body["accepts_retype"].as_bool().unwrap_or(false),
+            accepts_retype: holds_capability(&capabilities(&body), "accept_resume_retype"),
         }),
         model: args.model.as_deref(),
         reasoning_effort: args.reasoning_effort.as_deref(),
@@ -269,21 +332,25 @@ pub(super) async fn select(
                 refusal: ResumeRefusal::SessionLive,
                 ..
             }) => {
-                return Ok(Err(refusal(format!(
-                    "Resume target {reference} is still live (active)"
-                ))));
+                return Ok(Err(refusal_on(
+                    machine != local,
+                    "resume_refused",
+                    format!("Resume target {reference} is still live (active)"),
+                )));
             }
             Err(ResumeResolveError::Refused {
                 refusal: ResumeRefusal::WrongProject,
                 ..
             }) => {
-                return Ok(Err(super::request::routed_refusal(
+                return Ok(Err(refusal_on(
+                    machine != local,
                     "resume_refused",
                     format!("Resume target {reference} belongs to another project"),
                 )));
             }
             Err(_) => {
-                return Ok(Err(super::request::routed_refusal(
+                return Ok(Err(refusal_on(
+                    machine != local,
                     "resume_refused",
                     "Resume target is unavailable",
                 )));

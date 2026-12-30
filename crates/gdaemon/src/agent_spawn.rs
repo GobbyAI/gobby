@@ -328,7 +328,7 @@ impl SpawnHost {
     async fn spawn_scoped(
         self: &Arc<Self>,
         ctx: &ToolContext,
-        args: SpawnArgs,
+        mut args: SpawnArgs,
     ) -> Result<Value, SpawnError> {
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
@@ -342,6 +342,7 @@ impl SpawnHost {
             Ok(selection) => selection,
             Err(refusal) => return Ok(refusal),
         };
+        selection.inherit_task(&mut args, self.machine);
         if let Some(refusal) = self.remote_prompt_refusal(&selection, &args) {
             return Ok(refusal);
         }
@@ -499,11 +500,11 @@ impl SpawnHost {
                     || current
                         .resume
                         .as_ref()
-                        .map(|resume| resume.target.session_id)
+                        .map(|resume| (resume.target.session_id, resume.target.agent_run_id))
                         != selection
                             .resume
                             .as_ref()
-                            .map(|resume| resume.target.session_id)
+                            .map(|resume| (resume.target.session_id, resume.target.agent_run_id))
                 {
                     return Ok(Err(refusal(
                         "Spawn authority or checkout changed during admission",
