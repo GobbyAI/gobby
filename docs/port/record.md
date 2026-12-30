@@ -12216,3 +12216,9 @@ Native memory reads over REST still depend on Python for verified Session caller
 - An invalid `bootstrap.yaml` refuses before the build. Python goes on and is refused later.
 - The caller's authority is checked before the build, right before the stop and after it.
 - A gmcp, gterm or gclient that already came from the built artifact is left alone. Python also writes its hash and version stamps again.
+
+### #27587 Open panes across a daemon restart
+
+- `open_panes_outlive_the_daemon_that_started_them` stops the daemon's services and starts them again over one real gterm host, with the next lease epoch. The new services adopt the same host. The open pane keeps its process and its terminal row, and the new services read it, write to it and settle its end. A pane that exited in between is settled as exited after the start.
+- The test does not cover a pane that Python started. That is proven once in the isolated activation run.
+- Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
