@@ -38,7 +38,7 @@ use gobby_sessions::processor::{
 use gobby_sessions::tail_cursor::{
     CursorError, TailCursor, TurnObservation, TurnObserver, lifecycle_interrupt_from_lines,
 };
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, MirrorStart, TranscriptMirror};
 use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcripts::index::get_or_build_index;
 use gobby_sessions::transcripts::parser::CliFormat;
@@ -3174,7 +3174,7 @@ async fn a_replaced_transcript_is_history_until_it_is_read_again() {
 #[derive(Default)]
 struct FakeMirror {
     trace: Arc<Mutex<Vec<Value>>>,
-    floor: u64,
+    start: Option<MirrorStart>,
     delivery: HashMap<String, Result<bool, MirrorError>>,
     fail_mirror: Option<String>,
     fail_hold: Option<String>,
@@ -3207,10 +3207,13 @@ impl TranscriptMirror for FakeMirror {
         })
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>> {
         Box::pin(async move {
             self.record(json!(["floor", session_id]));
-            Ok(self.floor)
+            Ok(self.start)
         })
     }
 
@@ -3237,6 +3240,14 @@ impl TranscriptMirror for FakeMirror {
             self.delivery.get(message_id).cloned().unwrap_or(Ok(false))
         })
     }
+}
+
+/// The start of an attachment made when the transcript held `offset` bytes.
+fn attached_at(offset: usize) -> Option<MirrorStart> {
+    Some(MirrorStart {
+        offset: u64::try_from(offset).unwrap(),
+        expired: false,
+    })
 }
 
 fn mirror_result(failure: &Option<String>, key: &str) -> Result<(), MirrorError> {
@@ -3422,11 +3433,11 @@ async fn processor_mirror_retries_ordered_blocks() {
     let between = mirror_record("assistant", "between", &["Between floors"])
         + &mirror_record("user", "next-question", &["Next"]);
     // Exercise both sides of max(registration floor, attachment floor).
-    for attachment_floor in [0, u64::try_from(older.len() + between.len()).unwrap()] {
+    for start in [None, attached_at(older.len() + between.len())] {
         let fixture = MirrorFixture::new(
             &older,
             Some(FakeMirror {
-                floor: attachment_floor,
+                start,
                 ..FakeMirror::default()
             }),
             false,
@@ -3442,7 +3453,7 @@ async fn processor_mirror_retries_ordered_blocks() {
         ));
         let id = assistant_id("new");
         let mut expected = Vec::new();
-        if attachment_floor == 0 {
+        if start.is_none() {
             let id = assistant_id("between");
             expected.push(block_call("mirror", &id, &id, 0, "Between floors"));
         }
@@ -3456,7 +3467,7 @@ async fn processor_mirror_retries_ordered_blocks() {
     let fixture = MirrorFixture::new(
         "",
         Some(FakeMirror {
-            floor: u64::MAX,
+            start: attached_at(usize::MAX),
             ..FakeMirror::default()
         }),
         false,

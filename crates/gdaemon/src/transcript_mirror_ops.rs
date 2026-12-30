@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::Pool;
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, MirrorStart, TranscriptMirror};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use tokio::time::Instant;
@@ -89,11 +89,23 @@ impl<C: WorkerChannel + Send + Sync + 'static> TranscriptMirror for WorkerTransc
         )
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
-        self.call(
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>> {
+        let answer = self.call::<u64>(
             "communications.transcript_mirror_start_offset",
             json!({"session_id": session_id}),
-        )
+        );
+        // Python answers 0 for a session it has not attached since it started.
+        Box::pin(async move {
+            Ok(Some(answer.await?)
+                .filter(|offset| *offset > 0)
+                .map(|offset| MirrorStart {
+                    offset,
+                    expired: false,
+                }))
+        })
     }
 
     fn hold_transcript_message<'a>(

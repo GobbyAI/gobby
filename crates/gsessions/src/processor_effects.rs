@@ -99,8 +99,9 @@ pub(crate) async fn raised_floor(
     let attachment = mirror
         .transcript_mirror_start_offset(&session)
         .await
-        .map_err(DomainError::internal)?;
-    Ok(Some((attachment > current).then_some(attachment)))
+        .map_err(DomainError::internal)?
+        .map(|start| start.offset);
+    Ok(Some(attachment.filter(|offset| *offset > current)))
 }
 
 /// Commits a pass's floor and the assistant records at or after it. `starts` holds where
@@ -231,6 +232,7 @@ fn failure_class(error: &MirrorError) -> &'static str {
     match error {
         MirrorError::SeamUnavailable => "seam_unavailable",
         MirrorError::Failed(_) => "failed",
+        MirrorError::Refused => "refused",
     }
 }
 

@@ -11,7 +11,7 @@ use gobby_comms::rate_limiter::TokenBucketRateLimiter;
 use gobby_comms::runtime::ChannelRuntime;
 use gobby_comms::store;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, MirrorStart, TranscriptMirror};
 use serde_json::{Map, Value, json};
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
@@ -428,11 +428,18 @@ impl TranscriptMirror for NativeTranscriptMirror {
         }))
     }
 
-    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
+    fn transcript_mirror_start_offset<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> Effect<'a, Option<MirrorStart>> {
         Box::pin(async move {
-            Ok(self
-                .bindings
-                .attachment_mirror_offset(session_id.parse().map_err(|_| unavailable())?))
+            let session = session_id.parse().map_err(|_| unavailable())?;
+            Ok(Some(self.bindings.attachment_mirror_offset(session))
+                .filter(|offset| *offset > 0)
+                .map(|offset| MirrorStart {
+                    offset,
+                    expired: false,
+                }))
         })
     }
 
