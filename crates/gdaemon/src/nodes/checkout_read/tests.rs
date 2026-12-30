@@ -207,6 +207,39 @@ fn cwd_cannot_switch_projects_below_the_registered_root() -> Result<()> {
 }
 
 #[test]
+fn file_operands_cannot_cross_into_a_nested_project() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let nested = fixture.root.join("src/nested");
+    fs::create_dir_all(nested.join(".gobby"))?;
+    fs::write(
+        nested.join(".gobby/project.json"),
+        serde_json::json!({"id": "22000000-0000-4000-8000-000000000003"}).to_string(),
+    )?;
+    let file = nested.join("file");
+    fs::write(&file, b"nested project content")?;
+    let alias = fixture.root.join("alias");
+    std::os::unix::fs::symlink(&file, &alias)?;
+
+    let reply = fixture
+        .read(&fixture.root, &[&file, &alias], Some(32))
+        .expect("classify nested project operands");
+    let entries = reply.files.expect("files result");
+    assert_eq!(entries.len(), 2);
+    for (entry, requested) in entries.iter().zip([&file, &alias]) {
+        assert_eq!(Path::new(&entry.path), requested);
+        assert_eq!(Path::new(&entry.resolved), file);
+        assert_eq!(entry.kind, EntryKind::Outside);
+        assert_eq!(entry.checkout_root, None);
+        assert_eq!(entry.git_common_dir, None);
+        assert_eq!(entry.project_root, None);
+        assert_eq!(entry.project_id, None);
+        assert_eq!(entry.data, None);
+        assert!(!entry.truncated);
+    }
+    Ok(())
+}
+
+#[test]
 fn expands_node_home_and_preserves_requested_path() -> Result<()> {
     let fixture = Fixture::new()?;
     let home_file = fixture.home.join("notes");
@@ -218,6 +251,26 @@ fn expands_node_home_and_preserves_requested_path() -> Result<()> {
     let entries = reply.files.expect("files result");
     assert_eq!(entries[0].path, "~/notes");
     assert_eq!(Path::new(&entries[0].resolved), home_file);
+    assert_eq!(entries[0].kind, EntryKind::Outside);
+    assert_eq!(entries[0].data, None);
+    Ok(())
+}
+
+#[test]
+fn expands_named_node_account_home() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let account = nix::unistd::User::from_uid(nix::unistd::Uid::current())?
+        .expect("node test user has an account record");
+    let requested = format!("~{}/gobby-checkout-read-notes", account.name);
+    let expected =
+        gobby_core::deployment::resolve_links(&account.dir.join("gobby-checkout-read-notes"))?;
+
+    let reply = fixture
+        .read(&fixture.root, &[Path::new(&requested)], Some(32))
+        .expect("classify a path relative to the named node account");
+    let entries = reply.files.expect("files result");
+    assert_eq!(entries[0].path, requested);
+    assert_eq!(Path::new(&entries[0].resolved), expected);
     assert_eq!(entries[0].kind, EntryKind::Outside);
     assert_eq!(entries[0].data, None);
     Ok(())
