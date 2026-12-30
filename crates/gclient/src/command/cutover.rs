@@ -85,7 +85,7 @@ const HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 
 /// What a cutover asks of this process and of the daemon that is running now.
 #[cfg(unix)]
-trait Host {
+pub(super) trait Host {
     /// A database variable of this process. Kept out of the context, whose `Debug` would print it.
     fn variable(&self, name: &str) -> Option<OsString>;
     /// Why this caller may not activate a daemon.
