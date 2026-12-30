@@ -60,8 +60,11 @@ impl Record {
 }
 
 /// `_get_ui_pid` (`src/gobby/cli/ui.py:72-83`): the recorded pid while that process runs.
-pub fn running_pid(_home: &Path, _processes: &dyn Processes) -> Option<u32> {
-    None
+pub fn running_pid(home: &Path, processes: &dyn Processes) -> Option<u32> {
+    let record = Record::parse(&std::fs::read(path(home)).ok()?).ok()?;
+    let runs =
+        processes.is_alive(record.pid) && record.start_matches(processes.start_time(record.pid));
+    runs.then_some(record.pid)
 }
 
 /// `_write_ui_pid_record` (`src/gobby/cli/utils_ui.py:45-54`).

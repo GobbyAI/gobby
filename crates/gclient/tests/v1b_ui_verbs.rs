@@ -159,6 +159,31 @@ impl Machine {
     }
 }
 
+/// Ends the stand-in server that a failed assertion left running, and its `sleep`.
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let record = fs::read(self.pid_file()).unwrap_or_default();
+        let record: Value = serde_json::from_slice(&record).unwrap_or_default();
+        let Some(pid) = record["pid"].as_i64().filter(|pid| *pid > 1) else {
+            return;
+        };
+        let listed = Command::new("/bin/ps")
+            .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+            .output();
+        // Only this home's `npm` runs from this home; any other process keeps running.
+        let npm = self.home.join("bin/npm");
+        let is_ours = listed.is_ok_and(|listed| {
+            String::from_utf8_lossy(&listed.stdout).contains(&*npm.to_string_lossy())
+        });
+        if is_ours {
+            // The server leads its own process group.
+            let _ = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .status();
+        }
+    }
+}
+
 /// A process that is no web UI server, ended with the test.
 struct Stranger(Child);
 
