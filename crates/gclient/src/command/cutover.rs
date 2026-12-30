@@ -194,14 +194,11 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
     };
     #[cfg(unix)]
     {
-        let host = LiveHost {
-            // Start proves its working directory as the daemon's checkout.
-            context: OperatorContext {
-                cwd: options.root(context),
-                ..context.clone()
-            },
-            runtime: tokio::runtime::Handle::current(),
-        };
+        // Start proves its working directory as the daemon's checkout.
+        let host = LiveHost::new(OperatorContext {
+            cwd: options.root(context),
+            ..context.clone()
+        });
         let context = context.clone();
         tokio::task::spawn_blocking(move || report(cutover(&options, &context, &host)))
             .await
@@ -478,6 +475,48 @@ fn ask_candidate(
 }
 
 #[cfg(unix)]
+pub(super) fn prove_start(
+    daemon: &Path,
+    context: &OperatorContext,
+    bootstrap: &HubDatabaseBootstrap,
+    checkout: &Path,
+    candidate_identity: Option<&str>,
+) -> Result<(), String> {
+    let mut proof = vec![
+        "start-proof".into(),
+        "--checkout".into(),
+        checkout.as_os_str().to_owned(),
+    ];
+    if let Some(identity) = candidate_identity {
+        proof.extend([
+            OsString::from("--candidate"),
+            daemon.as_os_str().to_owned(),
+            OsString::from("--expected-identity"),
+            OsString::from(identity),
+        ]);
+    }
+    ask_candidate(daemon, context, bootstrap, proof, PROOF_TIMEOUT)
+}
+
+#[cfg(unix)]
+pub(super) fn guard_handoffs(
+    daemon: &Path,
+    context: &OperatorContext,
+    bootstrap: &HubDatabaseBootstrap,
+    wait: bool,
+) -> Result<(), String> {
+    let mut guard = vec!["handoff-guard".into()];
+    let (limit, remedy) = if wait {
+        guard.push("--wait".into());
+        (HANDOFF_WAIT_TIMEOUT, "")
+    } else {
+        (PROOF_TIMEOUT, "; re-run with --wait")
+    };
+    ask_candidate(daemon, context, bootstrap, guard, limit)
+        .map_err(|error| format!("{error}{remedy}"))
+}
+
+#[cfg(unix)]
 fn cutover(
     options: &Options,
     context: &OperatorContext,
@@ -574,28 +613,10 @@ fn cutover(
         .find_map(|(name, identity)| (name == "gdaemon").then_some(identity))
         .ok_or_else(|| refuse("the candidate gdaemon has no schema identity".into()))?;
     let daemon = tools.artifact("gdaemon");
-    let proof = vec![
-        "start-proof".into(),
-        "--checkout".into(),
-        root.into(),
-        "--candidate".into(),
-        daemon.clone().into(),
-        "--expected-identity".into(),
-        serde_json::to_string(&pin)
-            .map_err(|error| refuse(error.to_string()))?
-            .into(),
-    ];
-    ask_candidate(&daemon, context, &bootstrap, proof, PROOF_TIMEOUT).map_err(refuse)?;
+    let pin = serde_json::to_string(&pin).map_err(|error| refuse(error.to_string()))?;
+    prove_start(&daemon, context, &bootstrap, root, Some(&pin)).map_err(refuse)?;
     host.protected_runs(options.wait).map_err(refuse)?;
-    let mut guard: Vec<OsString> = vec!["handoff-guard".into()];
-    let (limit, remedy) = if options.wait {
-        guard.push("--wait".into());
-        (HANDOFF_WAIT_TIMEOUT, "")
-    } else {
-        (PROOF_TIMEOUT, "; re-run with --wait")
-    };
-    ask_candidate(&daemon, context, &bootstrap, guard, limit)
-        .map_err(|error| refuse(format!("{error}{remedy}")))?;
+    guard_handoffs(&daemon, context, &bootstrap, options.wait).map_err(refuse)?;
     // Again after the build, which spends the disk space that a generation needs.
     retained().map_err(refuse)?;
     catalog::check(&tools, &identity, host).map_err(refuse)?;
@@ -663,9 +684,19 @@ fn cutover(
 
 /// This process and the installed daemon. Lives on a blocking thread of `runtime`.
 #[cfg(unix)]
-struct LiveHost {
+pub(super) struct LiveHost {
     context: OperatorContext,
     runtime: tokio::runtime::Handle,
+}
+
+#[cfg(unix)]
+impl LiveHost {
+    pub(super) fn new(context: OperatorContext) -> Self {
+        Self {
+            context,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
 }
 
 #[cfg(unix)]

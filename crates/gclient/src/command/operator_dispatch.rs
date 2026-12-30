@@ -11,7 +11,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use super::comms::Console;
 use super::feedback;
@@ -176,12 +175,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         },
         "qdrant" => qdrant::run(rest, context).await,
         "restart" => restart::run(rest, context).await,
-        "rollback" => rollback::run(
-            rest,
-            &context.bin_dir,
-            context.session.as_deref(),
-            SystemTime::now(),
-        ),
+        "rollback" => rollback::run_operator(rest, context).await,
         "schema" => schema::run(rest, context).await,
         "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,

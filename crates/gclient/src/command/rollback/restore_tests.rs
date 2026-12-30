@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{bin, now, run};
+use super::{bin, now};
 
 #[derive(Deserialize)]
 struct Golden {
@@ -31,7 +31,7 @@ fn goldens_replay() {
     ] {
         let golden: Golden = serde_json::from_str(text).expect("parse a rollback restore golden");
         let argv = &golden.invocation.argv;
-        let output = run(&argv[1..], bin.path(), None, now());
+        let output = lifecycle::replay(&argv[2..], bin.path());
         assert_eq!(output.stderr, golden.response.stderr, "{argv:?}");
         assert_eq!(output.exit, golden.response.exit, "{argv:?}");
         assert_eq!(output.stdout, golden.response.stdout, "{argv:?}");
@@ -55,6 +55,21 @@ mod lifecycle {
     use crate::command::cutover::Host as LifecycleHost;
     use crate::command::operator::OperatorOutput;
     use crate::command::rollback::restore;
+
+    pub(super) fn replay(arguments: &[String], bin_dir: &Path) -> OperatorOutput {
+        restore::execute_fixture(
+            arguments,
+            bin_dir,
+            now(),
+            RestoreSource {
+                checkout: bin_dir,
+                git: Path::new(GIT),
+            },
+            &Host::default(),
+            |_| panic!("a usage or generation lookup error cannot reach candidate proof"),
+            |_| panic!("a usage or generation lookup error cannot reach restart verification"),
+        )
+    }
 
     const RETAINED: &str = "9.1.2";
     const OUTGOING: &str = "9.2.0";
@@ -119,7 +134,7 @@ mod lifecycle {
         }
 
         fn restore(&self, host: &Host<'_>) -> OperatorOutput {
-            restore::execute(
+            restore::execute_fixture(
                 std::slice::from_ref(&self.generation),
                 self.bin.path(),
                 now(),
@@ -231,11 +246,9 @@ mod lifecycle {
                 .contains(&format!("Burned the outgoing gdaemon {OUTGOING}")),
             "{output:?}"
         );
-        assert!(
-            state(fixture.bin.path())["burned"]["gdaemon"]
-                .get(OUTGOING)
-                .is_some()
-        );
+        assert!(state(fixture.bin.path())["burned"]["gdaemon"]
+            .get(OUTGOING)
+            .is_some());
         let binary = fs::read_to_string(fixture.installed()).unwrap();
         assert!(binary.contains(RETAINED), "{binary}");
         assert_eq!(
