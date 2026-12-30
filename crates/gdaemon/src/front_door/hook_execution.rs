@@ -489,15 +489,14 @@ impl HookExecution {
         } else {
             None
         };
-        if let Some(row) = &codex_row {
-            node_checkout::NodeCheckout::current().require_project(row.project_id);
-        }
-        if let Some(project) = verified_agent
-            .as_ref()
-            .and_then(|agent| agent.project_id.parse().ok())
-        {
-            node_checkout::NodeCheckout::current().require_project(project);
-        }
+        node_checkout::bind_session_project(
+            &rows,
+            scope,
+            header.as_deref(),
+            &envelope,
+            replay_row.as_ref(),
+        )
+        .await?;
         let saved_result = match kind {
             AdapterKind::ClaudeCode if is_post_tool(&envelope.hook_type) => {
                 let agent = verified_agent.as_ref();

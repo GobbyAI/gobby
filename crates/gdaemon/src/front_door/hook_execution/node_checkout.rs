@@ -1,21 +1,29 @@
 //! Synchronous checkout reads inside one authenticated remote hook delivery.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gobby_agents::effects::{
     CheckoutQuery, CheckoutRead, CheckoutReadReply, EntryKind, FileEntry, MachineEffects,
 };
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_sessions::{hook_rows::HookRows, model::SessionRow};
 use gobby_tasks::git::lexical_normal;
+use gobby_workflows::event::SessionSource;
 use gobby_workflows::seams::{
     CheckoutFacts, CheckoutReadCode as Code, NodeCheckoutBackend, NodeGitResult, NodeReadError,
     NodeReply, NodeRequest, PathFact, PathKind,
 };
 use tokio::runtime::Handle;
 use uuid::Uuid;
+
+use super::Envelope;
+use super::binding_reads::bound_session;
+use crate::hook_inbox_drain::{PROVIDER_SESSION_KEYS, provider_session_id};
 
 const FILES_TIMEOUT_MS: u64 = 5_000;
 const BRIDGE_MARGIN_MS: u64 = 10_000;
@@ -34,6 +42,7 @@ pub(crate) struct NodeCheckout {
 struct Delivery {
     machine: Uuid,
     checkout: Result<RegisteredCheckout, Code>,
+    session_project: OnceLock<Uuid>,
     pool: Arc<Pool>,
     effects: Arc<dyn MachineEffects>,
     runtime: Handle,
@@ -72,6 +81,7 @@ impl NodeCheckout {
             delivery: Some(Arc::new(Delivery {
                 machine,
                 checkout,
+                session_project: OnceLock::new(),
                 pool,
                 effects,
                 runtime: Handle::current(),
@@ -91,6 +101,44 @@ impl NodeCheckout {
             delivery.latch(Code::Other("checkout_project_mismatch".into()));
         }
     }
+}
+
+/// Translation can read shell path facts before the hook resolves its rule project.
+/// Bind those reads to a machine-owned session row or an already verified replay row.
+pub(super) async fn bind_session_project(
+    rows: &HookRows<'_>,
+    scope: EpochScope,
+    header: Option<&str>,
+    envelope: &Envelope,
+    replay: Option<&SessionRow>,
+) -> Result<(), AdapterExecutionError> {
+    let (EpochScope::Remote(machine), Some(delivery)) = (scope, NodeCheckout::current().delivery)
+    else {
+        return Ok(());
+    };
+    let body = &envelope.input_data;
+    let project = if let Some(row) = replay {
+        (row.machine_id == machine && row.source == envelope.source).then_some(row.project_id)
+    } else if let Some(source) = SessionSource::from_wire(&envelope.source)
+        && let Some(external) = provider_session_id(Some(body))
+        && PROVIDER_SESSION_KEYS.iter().all(|key| {
+            body.get(*key)
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|other| other.trim().is_empty() || other.trim() == external)
+        })
+    {
+        bound_session(rows, header, machine, external, source)
+            .await?
+            .map(|row| row.project_id)
+    } else {
+        None
+    };
+    if let Some(project) = project
+        && delivery.session_project.get_or_init(|| project) != &project
+    {
+        delivery.latch(Code::Other("checkout_project_mismatch".into()));
+    }
+    Ok(())
 }
 
 async fn roots_for_machine(pool: &Pool, machine: Uuid) -> Result<Vec<RegisteredCheckout>, Code> {
@@ -208,6 +256,13 @@ impl Delivery {
             return Err(Code::Other("wrong_machine".into()));
         }
         let checkout = self.checkout.as_ref().map_err(Clone::clone)?;
+        let project = self
+            .session_project
+            .get()
+            .ok_or_else(|| Code::Other("checkout_session_unbound".into()))?;
+        if checkout.project != *project {
+            return Err(Code::Other("checkout_project_mismatch".into()));
+        }
         let (request, timeout_ms) = wire_request(request)?;
         let cwd = Path::new(&request.cwd);
         if !cwd.is_absolute() || !lexical_normal(cwd).starts_with(&checkout.root) {
