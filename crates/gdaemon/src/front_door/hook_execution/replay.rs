@@ -43,7 +43,7 @@ use super::{
     unavailable,
 };
 use crate::hook_inbox_drain::{
-    BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
+    DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
 };
 
 pub(crate) type ExecutionSlot = Arc<OnceLock<Weak<HookExecution>>>;
@@ -169,8 +169,7 @@ pub(crate) struct InboxReplay {
     ledger: Ledger,
     pool: Arc<Pool>,
     execution: ExecutionSlot,
-    #[cfg(test)]
-    test_budget: std::time::Duration,
+    budget: std::time::Duration,
 }
 
 impl InboxReplay {
@@ -179,20 +178,20 @@ impl InboxReplay {
         admission: Arc<SessionAdmission>,
         inbox: PathBuf,
         execution: ExecutionSlot,
+        budget: std::time::Duration,
     ) -> Self {
         Self {
             door: Door::new(admission),
             ledger: Ledger::new(inbox),
             pool,
             execution,
-            #[cfg(test)]
-            test_budget: BARRIER_BUDGET,
+            budget,
         }
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn with_test_budget(mut self, budget: std::time::Duration) -> Self {
-        self.test_budget = budget;
+        self.budget = budget;
         self
     }
 
@@ -221,10 +220,7 @@ impl InboxReplay {
                     envelope,
                     hub: binding.hub_machine,
                     session: binding.session.map(|session| session.id),
-                    #[cfg(not(test))]
-                    timeout: BARRIER_BUDGET,
-                    #[cfg(test)]
-                    timeout: self.test_budget,
+                    timeout: self.budget,
                 },
                 move |delivery| {
                     Box::pin(async move {
@@ -322,16 +318,12 @@ impl ReplayDispatch for InboxReplay {
             let Some(door) = execution.door() else {
                 return DispatchOutcome::Failed;
             };
-            #[cfg(not(test))]
-            let budget = BARRIER_BUDGET;
-            #[cfg(test)]
-            let budget = self.test_budget;
-            let deadline = tokio::time::Instant::now() + budget;
+            let deadline = tokio::time::Instant::now() + self.budget;
             let session = pending.session.to_string();
             let Some(_admission) = self
                 .door
                 .admission()
-                .acquire(&session, budget, deadline)
+                .acquire(&session, self.budget, deadline)
                 .await
             else {
                 return DispatchOutcome::Duplicate;
@@ -380,16 +372,12 @@ impl ReplayDispatch for InboxReplay {
         binding: ReplayBinding,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            #[cfg(not(test))]
-            let budget = BARRIER_BUDGET;
-            #[cfg(test)]
-            let budget = self.test_budget;
             close_archived(
                 &self.execution,
                 envelope,
                 binding,
                 EpochScope::Local,
-                budget,
+                self.budget,
             )
             .await
         })

@@ -545,7 +545,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
 
     let shutdown = body(&door, "pub(super) async fn shutdown(")?;
     let drained = shutdown
-        .find("door.shutdown_audit(AUDIT_DRAIN_BOUND).await")
+        .find("door.shutdown_audit(bound).await")
         .context("shutdown drains the audit")?;
     let stopped = shutdown
         .find("stop_recovery(drain).await")

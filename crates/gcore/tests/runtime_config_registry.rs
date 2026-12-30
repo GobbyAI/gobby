@@ -4,7 +4,9 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use gobby_core::config::exact_key_default;
 use gobby_core::json::Json;
+use serde_json::json;
 
 #[path = "runtime_config_registry/docs.rs"]
 mod docs;
@@ -14,6 +16,25 @@ mod render;
 mod source;
 
 use source::{JsonExt, REGENERATE, Registry, key};
+
+#[test]
+fn native_hook_inbox_drain_timings_have_runtime_defaults() {
+    let keys = [
+        "hooks.hook_inbox_barrier_budget_seconds",
+        "hooks.hook_inbox_barrier_hard_limit_seconds",
+        "hooks.hook_inbox_barrier_poll_ms",
+        "logging.allow_audit_drain_margin_seconds",
+    ];
+    assert_eq!(
+        keys.map(|key| exact_key_default(key).cloned()),
+        [
+            Some(json!(5.0)),
+            Some(json!(60.0)),
+            Some(json!(50)),
+            Some(json!(3))
+        ]
+    );
+}
 
 fn check_artifact(path: &Path, generated: &str) -> Result<()> {
     if std::env::var("UPDATE_GCORE_CONFIG_REGISTRY").as_deref() == Ok("1") {

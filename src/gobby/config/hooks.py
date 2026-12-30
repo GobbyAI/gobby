@@ -1,6 +1,6 @@
 """Hook timeout and additionalContext budget configuration."""
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 # Mirrors ``POST_TIMEOUT`` in ``crates/ghook/src/transport.rs``. This is the only
 # hook deadline the daemon does not own: once it passes, ghook stops waiting and
@@ -243,6 +243,22 @@ class HookTimeoutConfig(BaseModel):
             "hangs, a further proof starts none and the stored pane stays as it is. A change "
             "needs a daemon restart. Python does not read it."
         ),
+    )
+
+    hook_inbox_barrier_budget_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Seconds the native hook inbox barrier waits without progress.",
+    )
+    hook_inbox_barrier_hard_limit_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description="Maximum seconds the native hook inbox barrier waits even with progress.",
+    )
+    hook_inbox_barrier_poll_ms: StrictInt = Field(
+        default=50,
+        ge=1,
+        description="Milliseconds between native hook inbox barrier polls.",
     )
 
     @field_validator("additional_context_limit")
