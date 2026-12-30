@@ -112,7 +112,8 @@ fn read_files(
                 entry.checkout_root = Some(scoped_path_string(root, checkout_root)?);
                 entry.git_common_dir = Some(path_string(&root.join(git_dir))?);
             }
-            if let Some((marker_root, id)) = project_marker(&checkout, relative)? {
+            // The admitted root grants this read even when nested project facts are unavailable.
+            if let Ok(Some((marker_root, id))) = project_marker(&checkout, relative) {
                 entry.project_root = Some(scoped_path_string(root, marker_root)?);
                 entry.project_id = Some(id);
             }

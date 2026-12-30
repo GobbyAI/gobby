@@ -309,6 +309,41 @@ fn expands_node_home_and_preserves_requested_path() -> Result<()> {
 }
 
 #[test]
+fn invalid_nested_project_markers_do_not_abort_admitted_file_reads() -> Result<()> {
+    let fixture = Fixture::with_marker_limit(NonZeroU32::new(64))?;
+    let nested = fixture.root.join("src/nested");
+    fs::create_dir_all(nested.join(".gobby"))?;
+    let marker = nested.join(".gobby/project.json");
+    let file = nested.join("file");
+    let sibling = fixture.root.join("src/sibling");
+    fs::write(&file, b"nested")?;
+    fs::write(&sibling, b"sibling")?;
+
+    let mut oversized = serde_json::json!({"id": PROJECT_ID})
+        .to_string()
+        .into_bytes();
+    oversized.resize(65, b' ');
+    for invalid in [b"{".as_slice(), &oversized] {
+        fs::write(&marker, invalid)?;
+        let entries = fixture
+            .read(&fixture.root, &[&file, &sibling], Some(32))
+            .expect("read both files under the registered root")
+            .files
+            .expect("files result");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].kind, EntryKind::File);
+        assert_eq!(entries[0].data.as_deref(), Some("bmVzdGVk"));
+        assert_eq!(entries[0].project_root, None);
+        assert_eq!(entries[0].project_id, None);
+        assert_eq!(entries[1].kind, EntryKind::File);
+        assert_eq!(entries[1].data.as_deref(), Some("c2libGluZw=="));
+        assert_eq!(entries[1].project_id.as_deref(), Some(PROJECT_ID));
+        assert_eq!(fixture.read(&nested, &[], None), Err("outside"));
+    }
+    Ok(())
+}
+
+#[test]
 fn expands_named_node_account_home() -> Result<()> {
     let fixture = Fixture::new()?;
     let account = nix::unistd::User::from_uid(nix::unistd::Uid::current())?
