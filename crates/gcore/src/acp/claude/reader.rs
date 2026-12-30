@@ -797,7 +797,7 @@ mod tests {
         let child = tokio::process::Command::new("false").spawn().unwrap();
         let secret = "synthetic\"exit-secret".to_owned();
         let failure = exit_failure(
-            &tokio::sync::Mutex::new(child),
+            &tokio::sync::Mutex::new(ProtocolChild::Direct(child)),
             Some(&json!({"api_error_status": [secret]})),
             std::slice::from_ref(&secret),
         )
