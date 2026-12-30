@@ -39,13 +39,16 @@ impl RecordedRepair {
 }
 
 impl AutomaticTerminalRepair for RecordedRepair {
-    fn repair<'a>(&'a self, session: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
+    fn repair<'a>(
+        &'a self,
+        session: &'a SessionRow,
+    ) -> BoxFut<'a, Result<Option<String>, DomainError>> {
         Box::pin(async move {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(session.id);
-            Ok(())
+            Ok(None)
         })
     }
 }
