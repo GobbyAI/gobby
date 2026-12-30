@@ -1,7 +1,8 @@
 //! `gdaemon stop-signal`: stops a daemon whose shutdown route answers 503.
 //!
 //! One fixed connection carries the whole attempt. The process that is signalled is the one
-//! that owns the server side of that connection and holds the singleton.
+//! that owns the server side of that connection and holds the singleton. With `--force`, a
+//! daemon that listens nowhere is signalled on its singleton record alone.
 //!
 //! One JSON line on stdout reports the [`Outcome`]. Exit 0 means that the daemon stopped or
 //! took the stop.
@@ -17,6 +18,8 @@ use axum::http::{HeaderValue, Request as HttpRequest, Uri};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use gobby_core::activation;
+use gobby_core::bootstrap::read_daemon_endpoint_at;
+use gobby_core::daemon_url::{daemon_url, local_daemon_url};
 use gobby_core::pid_file::{CheckedDaemonIdentity, ProcessPresence, read_checked_daemon};
 use http_body_util::Full;
 use serde::Serialize;
@@ -44,13 +47,15 @@ const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
 const IDENTITY_CHANGED: &str = "identity_changed";
 const NOT_LOOPBACK: &str = "not_loopback";
+const CONNECTION_FAILED: &str = "connection_failed";
 
 #[derive(Debug, clap::Args)]
 pub struct Options {
     /// The identity that the caller read from the singleton, as JSON.
     #[arg(long, value_parser = parse_identity)]
     identity: CheckedDaemonIdentity,
-    /// Interrupt a pending handoff. The daemon's identity is proven all the same.
+    /// Interrupt a pending handoff, and signal a daemon that listens nowhere. The daemon's
+    /// identity is proven all the same.
     #[arg(long)]
     force: bool,
     /// A start follows, so the stop is recorded as a restart.
@@ -97,10 +102,7 @@ fn perform(options: &Options) -> Outcome {
     let Ok(credential) = gobby_core::local_token::read_api_key_at(&home) else {
         return refused("credential_unavailable");
     };
-    let Some(address) = gobby_core::daemon_url::daemon_url()
-        .ok()
-        .and_then(|url| loopback_address(&url))
-    else {
+    let Some(address) = daemon_address(&home) else {
         return refused(NOT_LOOPBACK);
     };
     let (machine, guard) = if options.force {
@@ -133,6 +135,15 @@ fn perform(options: &Options) -> Outcome {
             exit_limit: TERM_LIMIT,
         },
     ))
+}
+
+/// The daemon's local address, chosen as `gobby stop` chooses it: a configured address gives
+/// the port only on loopback, and otherwise `bootstrap.yaml` does.
+fn daemon_address(home: &Path) -> Option<SocketAddr> {
+    let endpoint = read_daemon_endpoint_at(&home.join("bootstrap.yaml")).ok()?;
+    let port =
+        loopback_address(&daemon_url().ok()?).map_or(endpoint.port, |address| address.port());
+    loopback_address(&local_daemon_url(&endpoint.host, port))
 }
 
 /// The address that `url` names, unless it is anything but plain HTTP on loopback.
@@ -271,17 +282,22 @@ async fn attempt(request: &Request<'_>, ports: &Ports<'_>) -> Result<Outcome, &'
     if !request.address.ip().is_loopback() {
         return Err(NOT_LOOPBACK);
     }
-    let stream = TcpStream::connect_timeout(&request.address, CONNECT_LIMIT)
-        .map_err(|_| "connection_failed")?;
+    let Some(stream) = dial(request)? else {
+        return if request.force {
+            signal_without_listener(request, ports).await
+        } else {
+            Err(CONNECTION_FAILED)
+        };
+    };
     let endpoints = stream.local_addr().and_then(|client| {
         let server = stream.peer_addr()?;
         stream.set_nonblocking(true)?;
         Ok((client, server))
     });
-    let (client, server) = endpoints.map_err(|_| "connection_failed")?;
+    let (client, server) = endpoints.map_err(|_| CONNECTION_FAILED)?;
     let connection = local_tuple(client, server).ok_or(NOT_LOOPBACK)?;
     // This handle keeps the connection open until the attempt ends.
-    let watched = stream.try_clone().map_err(|_| "connection_failed")?;
+    let watched = stream.try_clone().map_err(|_| CONNECTION_FAILED)?;
 
     let proven = || {
         let holds_record = || holds_record(request);
@@ -322,6 +338,33 @@ async fn attempt(request: &Request<'_>, ports: &Ports<'_>) -> Result<Outcome, &'
     outcome
 }
 
+/// `None` means that nothing listens. Any other failure proves nothing about the listener.
+fn dial(request: &Request<'_>) -> Result<Option<TcpStream>, &'static str> {
+    match TcpStream::connect_timeout(&request.address, CONNECT_LIMIT) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => Ok(None),
+        Err(_) => Err(CONNECTION_FAILED),
+    }
+}
+
+/// Without a listener there is no connection to prove, so the singleton record decides alone.
+/// It is read after the listener check, and both run again right before SIGTERM.
+async fn signal_without_listener(
+    request: &Request<'_>,
+    ports: &Ports<'_>,
+) -> Result<Outcome, &'static str> {
+    let proven = || {
+        if dial(request)?.is_some() {
+            Err("listener_appeared")
+        } else if holds_record(request) {
+            Ok(())
+        } else {
+            Err(IDENTITY_CHANGED)
+        }
+    };
+    signal(request, ports, &proven, None).await
+}
+
 fn holds_record(request: &Request<'_>) -> bool {
     matches!(
         read_checked_daemon(request.pid_file),
@@ -355,7 +398,7 @@ async fn ask(
     stream: TcpStream,
     message: HttpRequest<Full<Bytes>>,
 ) -> Result<Option<Outcome>, &'static str> {
-    let stream = tokio::net::TcpStream::from_std(stream).map_err(|_| "connection_failed")?;
+    let stream = tokio::net::TcpStream::from_std(stream).map_err(|_| CONNECTION_FAILED)?;
     let answer = timeout(ANSWER_LIMIT, http1(stream, message, ANSWER_BYTES))
         .await
         .map_err(|_| "no_answer")?
