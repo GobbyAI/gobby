@@ -1,7 +1,13 @@
 //! Dormant entry points for the autonomous stuck-agent and provider-stall passes.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use gobby_core::postgres_pool::Pool;
+use gobby_core::route_family::BoxFut;
+use uuid::Uuid;
 
 use super::natives::{NativeContext, NativeEntry};
 use super::prompt_steps::PromptHost;
@@ -30,6 +36,16 @@ fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
     false
 }
 
+pub(crate) type CheckpointEffect = dyn for<'a> Fn(&'a Pool, &'a Path, Uuid, Option<Uuid>, Uuid) -> BoxFut<'a, anyhow::Result<()>>
+    + Send
+    + Sync;
+
+/// The Git checkpoint effect receives a path only after the monitor qualifies its ownership.
+pub(crate) struct MonitorCheckpoint(pub(crate) Arc<CheckpointEffect>);
+
+/// Supplies wall time alongside the prompt host's monotonic clock.
+pub(crate) struct MonitorWallClock(pub(crate) Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>);
+
 pub(crate) fn autonomous_stuck_agents(
     context: &NativeContext<'_>,
 ) -> io::Result<Arc<dyn NativeStep>> {
@@ -49,6 +65,10 @@ fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     family
         .extension::<PromptHost>()
         .ok_or_else(|| missing("a prompt host"))?;
+    let checkpoint = family.extension::<MonitorCheckpoint>();
+    let _checkpoint_effect = checkpoint.as_ref().map(|checkpoint| &checkpoint.0);
+    let clock = family.extension::<MonitorWallClock>();
+    let _wall_clock = clock.as_ref().map(|clock| &clock.0);
     Ok(Arc::new(MonitorStep(lease)))
 }
 

@@ -1,0 +1,296 @@
+use super::*;
+use crate::periodic::stuck_steps::{MonitorCheckpoint, MonitorWallClock};
+
+#[derive(Default)]
+struct Endings {
+    stops: Mutex<Vec<Uuid>>,
+    before_stop: Mutex<Option<(Arc<Pool>, &'static str)>>,
+    fail_first: std::sync::atomic::AtomicBool,
+    checkpoints: Arc<Mutex<Vec<(Uuid, std::path::PathBuf)>>>,
+    checkpoint_counts_at_stop: Mutex<Vec<usize>>,
+}
+
+struct EndTerminal<'a> {
+    host: &'a Endings,
+    id: Uuid,
+}
+
+impl RunTerminal for EndTerminal<'_> {
+    fn present<'a>(
+        &'a self,
+        _: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<bool>, EffectFailure>> {
+        Box::pin(async { Ok(Held::Attempt(true)) })
+    }
+
+    fn capture<'a>(
+        &'a self,
+        _: Option<&'a TerminalIncarnation>,
+    ) -> BoxFut<'a, Result<Held<Option<CapturedOutput>>, EffectFailure>> {
+        Box::pin(async move {
+            let replacement = self.host.before_stop.lock().unwrap().take();
+            if let Some((pool, statement)) = replacement {
+                let client = pool.get().await.expect("fixture connection");
+                client
+                    .execute(statement, &[&self.id])
+                    .await
+                    .expect("fixture changes the run attempt during capture");
+            }
+            Ok(Held::Attempt(None))
+        })
+    }
+
+    fn stop<'a>(
+        &'a self,
+        _: Option<&'a TerminalIncarnation>,
+        _: Duration,
+    ) -> BoxFut<'a, Result<Held<StopOutcome>, EffectFailure>> {
+        Box::pin(async move {
+            self.host.stops.lock().unwrap().push(self.id);
+            self.host
+                .checkpoint_counts_at_stop
+                .lock()
+                .unwrap()
+                .push(self.host.checkpoints.lock().unwrap().len());
+            if self.id == uuid(PANE) && self.host.fail_first.load(Ordering::Relaxed) {
+                return Err(EffectFailure {
+                    code: "fixture_stop_failed".into(),
+                    stage: None,
+                });
+            }
+            Ok(Held::Attempt(StopOutcome::Confirmed))
+        })
+    }
+}
+
+impl UnhealthyPorts for Endings {
+    fn terminal(&self, _: Uuid, id: Uuid) -> Box<dyn RunTerminal + '_> {
+        Box::new(EndTerminal { host: self, id })
+    }
+
+    fn dead_terminal(&self, _: Uuid, _: bool) -> BoxFut<'_, Result<DeadTerminal, RunReadError>> {
+        unreachable!("a monitor ending does not reap unrelated terminal rows")
+    }
+}
+
+fn install_endings(rig: &mut Rig) -> Arc<Endings> {
+    let endings = Arc::new(Endings::default());
+    rig.extensions.insert(SweepHost {
+        ports: endings.clone(),
+        sessions: Arc::new(|_| {}),
+    });
+    let checkpoints = Arc::clone(&endings.checkpoints);
+    rig.extensions
+        .insert(MonitorCheckpoint(Arc::new(move |_, path, _, _, run| {
+            checkpoints.lock().unwrap().push((run, path.to_owned()));
+            Box::pin(async { Ok(()) })
+        })));
+    endings
+}
+
+/// A7/A9: xhigh receives five idle timeouts; a delivered taskless run succeeds.
+#[test]
+fn an_expired_draft_grace_ends_each_stuck_run_with_its_own_result() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, DRAFT).await?;
+        make_stagnant(&fixture, RUN).await?;
+        bind_pane(&fixture, OTHER_RUN, OTHER_PANE).await?;
+        make_stagnant(&fixture, OTHER_RUN).await?;
+        rig.show(OTHER_PANE, DRAFT);
+        fixture
+            .sql(&format!(
+                "UPDATE agent_runs SET requested_reasoning_effort = ' XHIGH ', task_id = '{TASK}'
+                 WHERE id = '{RUN}';
+                 UPDATE agent_runs SET requested_reasoning_effort = 'xhigh', task_id = NULL,
+                     result = 'fixture delivered result' WHERE id = '{OTHER_RUN}'"
+            ))
+            .await?;
+        let endings = install_endings(&mut rig);
+        let config = ConfigEpoch {
+            revision: 1,
+            active_values: Arc::new(
+                [
+                    ("terminals.idle_timeout_seconds".into(), json!(20)),
+                    ("terminals.idle_reprompt_delay_seconds".into(), json!(30)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        let step = build_with(
+            &fixture,
+            rig.extensions.clone(),
+            config,
+            autonomous_stuck_agents,
+        )?;
+        assert_eq!(pass(&step).await?, Some(0));
+        rig.later(99);
+        assert_eq!(pass(&step).await?, Some(0));
+        assert!(endings.stops.lock().unwrap().is_empty());
+        rig.later(1);
+        assert_eq!(pass(&step).await?, Some(2));
+        assert_eq!(held(&fixture, RUN).await?["status"], "error");
+        assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "success");
+        assert!(endings.checkpoints.lock().unwrap().is_empty());
+        assert!(rig.typed().is_empty());
+        Ok(())
+    })
+}
+
+async fn make_stagnant(fixture: &Fixture, run_id: &str) -> anyhow::Result<()> {
+    fixture
+        .sql(&format!(
+            "UPDATE agent_runs SET started_at = now() - interval '15 minutes'
+             WHERE id = '{run_id}'"
+        ))
+        .await
+}
+
+/// A9/A10: changing the captured terminal attempt must prevent the old observation from killing it.
+#[test]
+fn stagnant_run_does_not_stop_a_replaced_terminal_attempt() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, ORDINARY).await?;
+        make_stagnant(&fixture, RUN).await?;
+        let endings = install_endings(&mut rig);
+        *endings.before_stop.lock().unwrap() = Some((
+            Arc::clone(&fixture.pool),
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = $1",
+        ));
+        let step = build(&fixture, rig.extensions.clone(), autonomous_stuck_agents)?;
+        let (_stop, receiver) = watch::channel(false);
+        let _ = step.run(NativeStop(receiver)).await;
+
+        assert!(endings.before_stop.lock().unwrap().is_none());
+        assert!(endings.stops.lock().unwrap().is_empty());
+        assert_eq!(held(&fixture, RUN).await?["status"], "running");
+        assert!(rig.typed().is_empty());
+        Ok(())
+    })
+}
+
+/// A12: a failed cleanup ends this pass before the later candidate is reached.
+#[test]
+fn a_stuck_cleanup_failure_stops_the_pass() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, ORDINARY).await?;
+        bind_pane(&fixture, OTHER_RUN, OTHER_PANE).await?;
+        rig.show(OTHER_PANE, ORDINARY);
+        make_stagnant(&fixture, RUN).await?;
+        fixture
+            .sql(&format!(
+                "UPDATE agent_runs SET started_at = now() - interval '14 minutes'
+                 WHERE id = '{OTHER_RUN}'"
+            ))
+            .await?;
+        let endings = install_endings(&mut rig);
+        let wall = Utc::now();
+        rig.extensions
+            .insert(MonitorWallClock(Arc::new(move || wall)));
+        endings.fail_first.store(true, Ordering::Relaxed);
+        let step = build(&fixture, rig.extensions.clone(), autonomous_stuck_agents)?;
+        let (_stop, receiver) = watch::channel(false);
+        let outcome = step.run(NativeStop(receiver)).await;
+
+        assert!(!outcome.ok);
+        assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
+        assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "running");
+        assert!(rig.typed().is_empty());
+
+        assert_eq!(pass(&step).await?, Some(1));
+        assert_eq!(
+            *endings.stops.lock().unwrap(),
+            [uuid(PANE), uuid(OTHER_PANE)]
+        );
+        assert_eq!(held(&fixture, RUN).await?["status"], "running");
+        assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "error");
+        Ok(())
+    })
+}
+
+/// P3/P5: classify twice at a sufficient interval, count only successful endings, and keep going.
+#[test]
+fn provider_stall_confirmations_continue_after_a_failed_termination() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
+        install_provider_rule(&fixture).await?;
+        bind_pane(&fixture, OTHER_RUN, OTHER_PANE).await?;
+        rig.show(OTHER_PANE, PROVIDER_ERROR);
+        let endings = install_endings(&mut rig);
+        endings.fail_first.store(true, Ordering::Relaxed);
+        let step = build(&fixture, rig.extensions.clone(), provider_stalls)?;
+
+        assert_eq!(pass(&step).await?, Some(0));
+        rig.later(1);
+        assert_eq!(pass(&step).await?, Some(0));
+        assert!(endings.stops.lock().unwrap().is_empty());
+        rig.later(30);
+        assert_eq!(pass(&step).await?, Some(1));
+        assert_eq!(
+            *endings.stops.lock().unwrap(),
+            [uuid(PANE), uuid(OTHER_PANE)]
+        );
+        assert_eq!(held(&fixture, RUN).await?["status"], "running");
+        assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "error");
+        let stored = fixture
+            .json(
+                "SELECT to_jsonb(error) FROM agent_runs WHERE id = $1",
+                OTHER_RUN,
+            )
+            .await?;
+        let reason = stored.as_str().expect("provider stall reason");
+        assert!(reason.contains(
+            "Provider stall: provider error in pane output (provider=fixture, consecutive_hits=2)\n\nfixture-provider-stall"
+        ));
+        assert!(rig.typed().is_empty());
+        Ok(())
+    })
+}
+
+/// P4: checkout ownership is checked before the fake checkpoint can see any path.
+#[test]
+fn provider_stall_checkpoints_the_owned_checkout_before_stopping() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
+        install_provider_rule(&fixture).await?;
+        bind_pane(&fixture, OTHER_RUN, OTHER_PANE).await?;
+        rig.show(OTHER_PANE, PROVIDER_ERROR);
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let owned = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        let client = fixture.pool.get().await?;
+        for (checkout, path) in [(owned, first.path()), (foreign, second.path())] {
+            let path = path.to_str().expect("UTF-8 fixture checkout");
+            client.execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, task_id, agent_session_id, worktree_path)
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+                &[&checkout, &uuid(PROJECT), &uuid(HUB), &uuid(TASK), &uuid(SESSION), &path],
+            ).await?;
+        }
+        for (run, checkout) in [(RUN, owned), (OTHER_RUN, foreign)] {
+            client
+                .execute(
+                    "UPDATE agent_runs SET task_id = $2, worktree_id = $3 WHERE id = $1",
+                    &[&uuid(run), &uuid(TASK), &checkout],
+                )
+                .await?;
+        }
+        drop(client);
+        let endings = install_endings(&mut rig);
+        let step = build(&fixture, rig.extensions.clone(), provider_stalls)?;
+        assert_eq!(pass(&step).await?, Some(0));
+        rig.later(30);
+        assert_eq!(pass(&step).await?, Some(2));
+        assert_eq!(
+            *endings.checkpoints.lock().unwrap(),
+            [(uuid(RUN), first.path().canonicalize()?)]
+        );
+        assert_eq!(
+            *endings.stops.lock().unwrap(),
+            [uuid(PANE), uuid(OTHER_PANE)]
+        );
+        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1, 1]);
+        Ok(())
+    })
+}
