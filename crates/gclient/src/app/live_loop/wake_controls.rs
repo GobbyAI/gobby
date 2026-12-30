@@ -33,16 +33,20 @@ pub(super) fn load_open_menu(
     let Some((index, pane)) = load_row(menu, None) else {
         return;
     };
+    let item = &mut menu.items[index];
+    if !item.enabled {
+        return;
+    }
+    // Keep the rows below this one under the same pointer positions.
+    item.enabled = false;
     let Some(terminal) = bound_terminal(workspace, pane) else {
-        remove_row(menu, index);
         return;
     };
     let request = Uuid::new_v4();
-    menu.items[index].action = MenuAction::LoadPaneWakePolicy {
+    item.action = MenuAction::LoadPaneWakePolicy {
         pane,
         request: Some(request),
     };
-    menu.items[index].enabled = false;
     let daemon = workspace.daemon().clone();
     spawn_job(outcomes, tag(&daemon), async move {
         JobResult::WakeControl(WakeOutcome::Loaded {
@@ -111,10 +115,7 @@ pub(super) fn apply(chrome: &mut Chrome, outcome: WakeOutcome) {
                     refresh_rows(menu);
                     return;
                 }
-                Ok(None) => {
-                    remove_row(menu, index);
-                    return;
-                }
+                Ok(None) => return,
                 Err(error) => Toast::error(error.to_string()),
             }
         }
@@ -153,15 +154,6 @@ fn load_row(menu: &ContextMenuState, request: Option<Uuid>) -> Option<(usize, Pa
             } if pending == request => Some((index, pane)),
             _ => None,
         })
-}
-
-fn remove_row(menu: &mut ContextMenuState, index: usize) {
-    menu.items.remove(index);
-    if index < menu.selected {
-        menu.selected -= 1;
-    }
-    menu.selected = menu.selected.min(menu.items.len().saturating_sub(1));
-    refresh_rows(menu);
 }
 
 fn refresh_rows(menu: &mut ContextMenuState) {
