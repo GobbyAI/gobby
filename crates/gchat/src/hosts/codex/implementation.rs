@@ -51,6 +51,7 @@ type Sessions = Mutex<HashMap<TurnIdentity, Arc<Slot>>>;
 
 struct Slot {
     cancel: ConnectCancel,
+    serving_stop: ConnectCancel,
     startup: AsyncMutex<Connecting>,
     session: OnceLock<Arc<Session>>,
 }
@@ -170,30 +171,56 @@ impl Host {
         let Some(slot) = slot else {
             return Ok(StopOutcome::AlreadyGone);
         };
-        slot.cancel.cancel();
-        let mut startup = slot.startup.lock().await;
-        if let Some(session) = slot.session.get() {
-            session.interrupt();
-            let mut state = session.state.lock().await;
-            state
-                .connect
-                .stop(deadline)
-                .await
-                .map_err(|_| UNAVAILABLE)?;
-            state.connection.retired.store(true, Ordering::Release);
-            state
-                .connection
-                .stop(deadline)
-                .await
-                .map_err(|_| UNAVAILABLE)?;
-        } else {
-            startup.stop(deadline).await.map_err(|_| UNAVAILABLE)?;
+        if deadline.is_some() {
+            slot.serving_stop.cancel();
         }
-        self.forget(target, &slot);
-        Ok(StopOutcome::Stopped)
+        slot.cancel.cancel();
+        let retire = async {
+            let mut startup = slot.startup.lock().await;
+            if let Some(session) = slot.session.get() {
+                session.interrupt();
+                let mut state = session.state.lock().await;
+                state
+                    .connect
+                    .stop(deadline)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                state.connection.retired.store(true, Ordering::Release);
+                state
+                    .connection
+                    .stop(deadline)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+            } else {
+                startup.stop(deadline).await.map_err(|_| UNAVAILABLE)?;
+            }
+            self.forget(target, &slot);
+            Ok(StopOutcome::Stopped)
+        };
+        if deadline.is_some() {
+            retire.await
+        } else {
+            tokio::select! {
+                biased;
+                () = slot.serving_stop.cancelled() => Err(UNAVAILABLE.into()),
+                result = retire => result,
+            }
+        }
     }
 
     async fn ready(
+        &self,
+        target: &TurnIdentity,
+        session: &Session,
+    ) -> Result<(Arc<Connection>, Option<String>), TurnStreamError> {
+        tokio::select! {
+            biased;
+            () = session.cancel.cancelled() => Err(TurnStreamError::Connection),
+            ready = self.connect_ready(target, session) => ready,
+        }
+    }
+
+    async fn connect_ready(
         &self,
         target: &TurnIdentity,
         session: &Session,
@@ -259,6 +286,7 @@ impl ProviderHost for Host {
 
             let slot = Arc::new(Slot {
                 cancel: ConnectCancel::new(),
+                serving_stop: ConnectCancel::new(),
                 startup: AsyncMutex::default(),
                 session: OnceLock::new(),
             });

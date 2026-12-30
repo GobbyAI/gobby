@@ -1308,6 +1308,50 @@ async fn a_model_on_another_endpoint_reconnects_with_resume() {
 }
 
 #[tokio::test]
+async fn relaunch_keeps_interrupt_and_model_switch_local_until_initialized() {
+    let rig = Rig::new(TURNS);
+    let cli = rig.root.0.join("claude");
+    let script = fs::read_to_string(&cli).unwrap();
+    let handshake = "reply(initialize)\n";
+    assert_eq!(script.matches(handshake).count(), 1);
+    fs::write(
+        &cli,
+        script.replace(
+            handshake,
+            &format!("if START == 2:\n    until('go')\n{handshake}"),
+        ),
+    )
+    .unwrap();
+
+    let target = target();
+    rig.turn("first").await;
+    rig.host.switch_model(&target, "elsewhere").await.unwrap();
+    let (second, controls) = tokio::join!(rig.turn("second"), async {
+        let starting = eventually(|| rig.logged("start").len() == 2).await;
+        let cutoff = Duration::from_millis(250);
+        let interrupted = tokio::time::timeout(cutoff, rig.host.interrupt(&target)).await;
+        let switched = tokio::time::timeout(cutoff, rig.host.switch_model(&target, "next")).await;
+        rig.touch("go");
+        (starting, interrupted, switched)
+    });
+    rig.turn("third").await;
+    let starts = rig.logged("start");
+    rig.host.stop(&target).await.unwrap();
+
+    let (starting, interrupted, switched) = controls;
+    assert!(starting);
+    assert_eq!(interrupted.unwrap(), Ok(()));
+    assert_eq!(switched.unwrap(), Ok(()));
+    assert_eq!(second["done"], true);
+    assert_eq!(rig.results(), [None, None, None]);
+    let models: Vec<_> = starts
+        .iter()
+        .map(|entry| argument(entry, "--model"))
+        .collect();
+    assert_eq!(models, [Some("old"), Some("elsewhere"), Some("next")]);
+}
+
+#[tokio::test]
 async fn clearing_the_chat_ends_the_process() {
     let rig = Rig::new(TURNS);
     rig.turn("first").await;

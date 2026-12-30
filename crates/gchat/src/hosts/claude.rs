@@ -70,6 +70,7 @@ struct Chat {
 struct Launch {
     plan: ProviderLaunch,
     spawn: ConnectTask<Result<(Process, ClaudeInitialization), StartError>>,
+    starting: Option<Arc<Process>>,
 }
 
 struct ChatState {
@@ -176,6 +177,7 @@ impl Chat {
             launch: AsyncMutex::new(Launch {
                 plan: launch,
                 spawn: ConnectTask::default(),
+                starting: None,
             }),
             reading: AsyncMutex::new(()),
             stopped: watch::Sender::new(false),
@@ -293,6 +295,7 @@ impl Chat {
             state.prepared = prepared;
             state.busy = false;
         }
+        launch.starting = None;
         if self.is_stopped() {
             if !self.serving_stop.is_cancelled() {
                 self.end_process(&mut launch, None)
@@ -327,11 +330,7 @@ impl Chat {
             .map_err(|_| internal())?
             .ok_or_else(internal)??;
         let process = Arc::new(process);
-        {
-            let mut state = self.state();
-            state.process = Some(process.clone());
-            state.busy = true;
-        }
+        launch.starting = Some(process.clone());
         let initialize = async {
             let client = process.client.read().await;
             initialize.run(&client).await
@@ -343,13 +342,9 @@ impl Chat {
         };
         if let Err(error) = initialized {
             let resuming = launch.plan.provider_resume_id.is_some();
-            tokio::select! {
-                biased;
-                () = self.serving_stop.cancelled() => return Err(internal()),
-                result = self.end_process(launch, None) => {
-                    result.map_err(|error| StartError::Failed(failure(&error)))?;
-                }
-            }
+            self.end_process(launch, None)
+                .await
+                .map_err(|error| StartError::Failed(failure(&error)))?;
             return Err(StartError::initialize(error, resuming));
         }
         Ok((process, prepared))
@@ -362,22 +357,41 @@ impl Chat {
         launch: &mut Launch,
         deadline: Option<Instant>,
     ) -> Result<bool, ClientError> {
-        if let Some(Ok((process, _))) = launch.spawn.join().await.map_err(|_| {
-            ClientError::UnexpectedEof("Claude launch ownership is unconfirmed".into())
-        })? {
-            self.state().process = Some(Arc::new(process));
-        }
-        let Some(process) = self.state().process.clone() else {
-            return Ok(false);
+        let end = async {
+            if let Some(Ok((process, _))) = launch.spawn.join().await.map_err(|_| {
+                ClientError::UnexpectedEof("Claude launch ownership is unconfirmed".into())
+            })? {
+                launch.starting = Some(Arc::new(process));
+            }
+            let process = launch
+                .starting
+                .clone()
+                .or_else(|| self.state().process.clone());
+            let Some(process) = process else {
+                return Ok(false);
+            };
+            let client = process.client.read().await;
+            if let Some(deadline) = deadline {
+                client.disconnect_serving(deadline).await?;
+            } else {
+                client.disconnect().await?;
+            }
+            if launch.starting.take().is_none() {
+                self.state().process = None;
+            }
+            Ok(true)
         };
-        let client = process.client.read().await;
-        if let Some(deadline) = deadline {
-            client.disconnect_serving(deadline).await?;
+        if deadline.is_some() {
+            end.await
         } else {
-            client.disconnect().await?;
+            tokio::select! {
+                biased;
+                () = self.serving_stop.cancelled() => {
+                    Err(ClientError::UnexpectedEof("Claude is stopping with the daemon".into()))
+                }
+                result = end => result,
+            }
         }
-        self.state().process = None;
-        Ok(true)
     }
 
     async fn stop(&self, deadline: Option<Instant>) -> Result<bool, ClientError> {
