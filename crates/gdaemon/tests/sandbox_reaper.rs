@@ -343,3 +343,46 @@ async fn session_end_reap_without_log_retains_nothing() -> TestResult {
     assert!(absent(&home.sandbox_root(&run)));
     Ok(())
 }
+
+#[test]
+fn node_startup_reaps_only_stale_unowned_roots_and_retains_diagnostics() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let stale_id: Uuid = RUN.parse()?;
+    let owned_id = Uuid::new_v4();
+    let stale = home.sandbox_root(RUN);
+    let fresh_sibling = home.managed_root(RUN);
+    let owned = home.sandbox_root(&owned_id.to_string());
+    let unknown = home.managed_root("unrecognized-directory");
+    let log = "{\"operation\":\"read\"}\n";
+    write(&stale.join("logs/violations.jsonl"), log)?;
+    write(&stale.join("assets/settings.json"), "{}")?;
+    for root in [&fresh_sibling, &owned, &unknown] {
+        fs::create_dir_all(root)?;
+    }
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    for root in [&stale, &owned, &unknown] {
+        File::open(root)?.set_modified(now - min_age - Duration::from_secs(1))?;
+    }
+    File::open(&fresh_sibling)?.set_modified(now - min_age)?;
+
+    let reaped =
+        home.reaper()
+            .reap_node_startup_roots(&BTreeSet::from([owned_id]), now, min_age)?;
+
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[&stale_id].removed_roots, 1);
+    assert!(!stale.try_exists()?);
+    assert!(fresh_sibling.is_dir() && owned.is_dir() && unknown.is_dir());
+    assert_eq!(
+        fs::read_to_string(home.retention().join(format!("{RUN}.jsonl")))?,
+        log
+    );
+    assert_eq!(
+        fs::read_to_string(home.retention().join(format!("{RUN}.settings.json")))?,
+        "{}"
+    );
+    Ok(())
+}
