@@ -523,7 +523,8 @@ fn terminal_handles(
         };
     #[cfg(unix)]
     if let Some(gate) = ctx.extension::<crate::terminal_tools::target_gate::NativeTargetGate>()
-        && !gate.attach_ledger(Arc::clone(&ledger))
+        && (!gate.attach_ledger(Arc::clone(&ledger))
+            || !gate.attach_attention(Arc::clone(&handles.attention)))
     {
         tracing::error!(target: TARGET, "Composer ledger already attached");
         return None;
