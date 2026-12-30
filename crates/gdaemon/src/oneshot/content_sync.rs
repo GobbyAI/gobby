@@ -463,12 +463,13 @@ async fn publish_user_rules(
     report.synced + report.updated
 }
 
-/// Whether the daemon that holds this home's lock is the only listener on `port`.
+/// Whether the daemon that holds this home's lock is the only listener on `port`. The second read
+/// proves that the listed PID still belongs to that daemon.
 fn daemon_serves(home: &Path, port: u16) -> bool {
-    matches!(
-        read_checked_daemon(&home.join("gobby.pid")),
-        Ok(Some(daemon)) if listening_on(port) == [daemon.pid]
-    )
+    let daemon = || read_checked_daemon(&home.join("gobby.pid")).ok().flatten();
+    daemon().is_some_and(|before| {
+        listening_on(port) == [before.pid] && daemon().is_some_and(|after| after == before)
+    })
 }
 
 /// Tells a running daemon to reconnect each published server.
