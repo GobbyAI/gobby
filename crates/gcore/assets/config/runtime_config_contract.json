@@ -3663,6 +3663,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 5000,
+      "description": "Maximum duration in milliseconds for one Codex thread wake or stop action.",
+      "key": "hooks.codex_thread_action_timeout_ms",
+      "machineExport": false,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 10.0,
       "description": "Seconds a printed Codex window code may link its thread to a pane after it was made. Python does not read it.",
       "key": "hooks.codex_window_code_lifetime_seconds",
