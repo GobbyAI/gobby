@@ -151,6 +151,12 @@ async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
     {
         let mut retirement = std::pin::pin!(engine.retire_idle());
         assert!(futures_util::poll!(&mut retirement).is_pending());
+        let concurrent = terminal.synthesize_stream("Concurrent non-web reply");
+        tokio::pin!(concurrent);
+        assert!(matches!(
+            futures_util::poll!(&mut concurrent),
+            std::task::Poll::Ready(Ok(_))
+        ));
     }
     let engine: Arc<dyn SpeechEngine> = engine.clone();
     let models = VoiceModelRuntime::new(config, Some(stt.clone()), move |_| Some(engine.clone()));
@@ -158,6 +164,8 @@ async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
     until(|| stt.unloaded.load(Ordering::SeqCst) == 1).await;
     tokio::task::yield_now().await;
     assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    models.prepare(Some(true), Some(false));
+    until(|| models.status(Some(true), Some(false))["voice_ready"] == true).await;
     drop(reply);
     until(|| tts.unloaded.load(Ordering::SeqCst) == 1).await;
     tts.hold_stream.store(false, Ordering::SeqCst);
@@ -169,6 +177,31 @@ async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
             .await
             .expect("stream after rewarm"),
     );
+}
+
+#[tokio::test]
+async fn forced_engine_replacement_closes_the_old_handle_during_retirement() {
+    let probe = Arc::new(Probe::default());
+    probe.hold_stream.store(true, Ordering::SeqCst);
+    let engine = SharedSpeech::new(probe.clone());
+    let reply = engine.synthesize("Existing reply").await.expect("stream");
+    let mut retirement = std::pin::pin!(engine.retire_idle());
+    assert!(futures_util::poll!(&mut retirement).is_pending());
+    engine.unload().await;
+    assert_eq!(probe.unloaded.load(Ordering::SeqCst), 1);
+    let mut ready = std::pin::pin!(engine.ready());
+    assert!(matches!(
+        futures_util::poll!(&mut ready),
+        std::task::Poll::Ready(Err(EngineError::Unavailable))
+    ));
+    let mut stale = std::pin::pin!(engine.synthesize("Stale handle"));
+    assert!(matches!(
+        futures_util::poll!(&mut stale),
+        std::task::Poll::Ready(Err(EngineError::Unavailable))
+    ));
+    drop(reply);
+    retirement.await;
+    assert_eq!(probe.unloaded.load(Ordering::SeqCst), 1);
 }
 
 async fn until(predicate: impl Fn() -> bool) {
