@@ -108,6 +108,7 @@ def test_runner_proxy_environment_takes_precedence_over_the_callers(stub_runner:
     settings = root / "settings.json"
     settings.write_text("{}", encoding="utf-8")
     violations = root / "violations.jsonl"
+    violations.write_text("", encoding="utf-8")
     node = shutil.which("node")
     assert node is not None
 
