@@ -51,10 +51,12 @@ fn replacement_marker() -> &'static [u8] {
 
 fn fixture() -> Result<(tempfile::TempDir, PathBuf, SpoolIdentity, Ledger)> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("hook.json");
+    let inbox = directory.path().join("hooks/inbox");
+    fs::create_dir_all(&inbox)?;
+    let path = inbox.join("hook.json");
     fs::write(&path, br#"{"hook_type":"PreToolUse"}"#)?;
     let (_, _, identity) = read_envelope(&path)?;
-    let ledger = Ledger::new(directory.path().to_owned());
+    let ledger = Ledger::new(inbox);
     Ok((directory, path, identity, ledger))
 }
 
@@ -171,7 +173,7 @@ fn drain_claim_identity_mismatch_restores_captured_replacement() -> Result<()> {
 
 #[test]
 fn drain_claim_recovery_preserves_newer_original() -> Result<()> {
-    let (directory, path, identity, _ledger) = fixture()?;
+    let (_directory, path, identity, ledger) = fixture()?;
     let claim = DrainClaim::take(&path, &identity)?.expect("original claimed");
     let private = claim.path.clone();
     replace_at(&path, "replacement", None);
@@ -182,16 +184,16 @@ fn drain_claim_recovery_preserves_newer_original() -> Result<()> {
         private.exists(),
         "older claim must survive a producer collision"
     );
-    let lock = prepare_drain(directory.path())?.expect("first pass owns lock");
+    let lock = prepare_drain(&ledger.inbox)?.expect("first pass owns lock");
     assert_replacement(&path);
     assert!(private.exists());
     assert!(
-        prepare_drain(directory.path())?.is_none(),
+        prepare_drain(&ledger.inbox)?.is_none(),
         "overlapping pass must skip recovery"
     );
     drop(lock);
     fs::remove_file(&path)?;
-    let _lock = prepare_drain(directory.path())?.expect("later pass owns lock");
+    let _lock = prepare_drain(&ledger.inbox)?.expect("later pass owns lock");
     assert_eq!(fs::read(&path)?, br#"{"hook_type":"PreToolUse"}"#);
     assert!(!private.exists(), "restored claim must be consumed once");
     Ok(())
@@ -199,13 +201,13 @@ fn drain_claim_recovery_preserves_newer_original() -> Result<()> {
 
 #[test]
 fn drain_claim_recovery_finishes_interrupted_restore() -> Result<()> {
-    let (directory, path, identity, _ledger) = fixture()?;
+    let (_directory, path, identity, ledger) = fixture()?;
     let claim = DrainClaim::take(&path, &identity)?.expect("original claimed");
     let private = claim.path.clone();
     // A crash after publication but before removing the private link.
     fs::hard_link(&private, &path)?;
     std::mem::forget(claim);
-    let _lock = prepare_drain(directory.path())?.expect("recovery owns lock");
+    let _lock = prepare_drain(&ledger.inbox)?.expect("recovery owns lock");
     assert_eq!(fs::read(&path)?, br#"{"hook_type":"PreToolUse"}"#);
     assert!(
         !private.exists(),
@@ -216,9 +218,9 @@ fn drain_claim_recovery_finishes_interrupted_restore() -> Result<()> {
 
 #[tokio::test]
 async fn drain_claim_cancelled_pass_keeps_detached_worker_lock() -> Result<()> {
-    let (directory, path, mut identity, _ledger) = fixture()?;
+    let (_directory, path, mut identity, ledger) = fixture()?;
     identity._drain_lock = Some(Arc::new(
-        prepare_drain(directory.path())?.expect("pass owns lock"),
+        prepare_drain(&ledger.inbox)?.expect("pass owns lock"),
     ));
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -243,11 +245,11 @@ async fn drain_claim_cancelled_pass_keeps_detached_worker_lock() -> Result<()> {
     pass.abort();
     assert!(pass.await.unwrap_err().is_cancelled());
     assert!(
-        prepare_drain(directory.path())?.is_none(),
+        prepare_drain(&ledger.inbox)?.is_none(),
         "detached worker must still exclude a second pass"
     );
     resume_tx.send(())?;
-    let lock_path = directory.path().join(".drain.lock");
+    let lock_path = ledger.inbox.join(".drain.lock");
     // Blocking acquisition synchronizes with completion, without polling or sleeps.
     let finished = tokio::task::spawn_blocking(move || -> io::Result<File> {
         let lock = OpenOptions::new().read(true).write(true).open(lock_path)?;
@@ -265,7 +267,7 @@ async fn drain_claim_cancelled_pass_keeps_detached_worker_lock() -> Result<()> {
     let finished_lock = tokio::time::timeout(Duration::from_secs(5), finished).await???;
     drop(finished_lock);
     assert!(
-        prepare_drain(directory.path())?.is_some(),
+        prepare_drain(&ledger.inbox)?.is_some(),
         "next pass can claim after worker completion"
     );
     assert!(!path.exists(), "detached worker completed the unlink");
@@ -299,16 +301,44 @@ fn node_quarantine_policy_uses_machine_settings_and_historical_defaults() {
     assert_eq!(defaults.interval, Duration::from_secs(3600));
     assert_eq!(defaults.retention, Duration::from_secs(86400));
     assert_eq!(defaults.scan_limit, 100_000);
+    assert_eq!(defaults.sidecar_bytes, 65_536);
 
     let settings = BTreeMap::from([
         ("hooks.quarantine_interval_seconds".into(), "30".into()),
         ("hooks.quarantine_retention_seconds".into(), "120".into()),
         ("hooks.quarantine_scan_limit".into(), "45".into()),
+        ("hooks.quarantine_sidecar_bytes".into(), "128".into()),
     ]);
     let policy = QuarantinePolicy::from_settings(&settings);
     assert_eq!(policy.interval, Duration::from_secs(30));
     assert_eq!(policy.retention, Duration::from_secs(120));
     assert_eq!(policy.scan_limit, 45);
+    assert_eq!(policy.sidecar_bytes, 128);
+}
+
+#[tokio::test]
+async fn node_quarantine_refuses_unmanaged_directory_links() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let (home, path, identity, ledger) = fixture()?;
+    let unrelated = home.path().join("unrelated");
+    fs::create_dir(&unrelated)?;
+    symlink(&unrelated, ledger.inbox.join("quarantine"))?;
+    let policy = QuarantinePolicy::from_settings(&BTreeMap::new());
+
+    assert!(
+        quarantine(&path, "superseded_hook", &identity)
+            .await
+            .is_err()
+    );
+    assert!(
+        prune_quarantined_hooks(&ledger, SystemTime::now(), policy)
+            .await
+            .is_err()
+    );
+    assert!(path.try_exists()?);
+    assert!(fs::read_dir(&unrelated)?.next().is_none());
+    Ok(())
 }
 
 #[tokio::test]

@@ -393,17 +393,18 @@ fn quarantine_prune_stays_with_the_open_directory() -> Result<()> {
 
     let home = tempfile::tempdir()?;
     let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
-    let path = home.path().join("quarantine");
-    let previous = home.path().join("previous");
+    let inbox = home.path().join("hooks/inbox");
+    let path = inbox.join("quarantine");
+    let previous = inbox.join("previous");
     let name = "n-1-old.json";
-    fs::create_dir(&path)?;
+    fs::create_dir_all(&path)?;
     touch(&path.join(name), now - DAY - SECOND)?;
     let opened = QuarantineDirectory::open(&path)?;
     fs::rename(&path, &previous)?;
     fs::create_dir(&path)?;
     touch(&path.join(name), now - DAY - SECOND)?;
 
-    let result = opened.prune(now, DAY, 10, || false)?;
+    let result = opened.prune(now, DAY, 10, 64 * 1024, || false)?;
 
     assert_eq!(result.deleted, 1);
     assert!(!previous.join(name).try_exists()?);
@@ -416,19 +417,21 @@ fn quarantine_prune_stays_with_the_open_directory() -> Result<()> {
 fn quarantine_prune_ignores_oversize_sidecars_and_preserves_orphan_expiry() -> Result<()> {
     use gobby_ingress::inbox::retention::QuarantineDirectory;
 
-    let dir = tempfile::tempdir()?;
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("hooks/inbox/quarantine");
+    fs::create_dir_all(&dir)?;
     let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
-    let payload = dir.path().join("n-1-fresh.json");
-    let meta = dir.path().join("n-1-fresh.json.meta.json");
-    let orphan = dir.path().join("n-2-orphan.json");
-    let legacy_orphan = dir.path().join("n-3-orphan.meta.json");
+    let payload = dir.join("n-1-fresh.json");
+    let meta = dir.join("n-1-fresh.json.meta.json");
+    let orphan = dir.join("n-2-orphan.json");
+    let legacy_orphan = dir.join("n-3-orphan.meta.json");
     touch(&payload, now)?;
     let old_metadata = r#"{"quarantined_at":"2026-01-30T23:59:59Z"}"#;
-    fs::write(&meta, format!("{old_metadata}{:65536}", ""))?;
+    fs::write(&meta, format!("{old_metadata}{:128}", ""))?;
     touch(&orphan, now - DAY - SECOND)?;
     touch(&legacy_orphan, now - DAY - SECOND)?;
 
-    let result = QuarantineDirectory::open(dir.path())?.prune(now, DAY, 10, || false)?;
+    let result = QuarantineDirectory::open(&dir)?.prune(now, DAY, 10, 128, || false)?;
 
     assert_eq!(result.deleted, 2);
     assert!(payload.try_exists()? && meta.try_exists()?);
