@@ -193,19 +193,17 @@ impl VoiceWs {
         message_type: &str,
         frame: &Value,
     ) -> Result<(), WsHandlerError> {
-        let target = self
-            .host
-            .resolve(
-                connection,
-                frame.get("conversation_id").and_then(Value::as_str),
-            )
-            .await
-            .ok_or(WsHandlerError)?;
+        let requested = frame.get("conversation_id").and_then(Value::as_str);
+        let target = self.host.resolve(connection, requested).await;
         let (status, want_stt, want_tts) = match message_type {
-            "voice_audio" => return self.audio(connection, &target, frame).await,
+            "voice_audio" => {
+                let target = target.as_ref().ok_or(WsHandlerError)?;
+                return self.audio(connection, target, frame).await;
+            }
             "tts_stop" => {
+                let target = target.as_ref().ok_or(WsHandlerError)?;
                 self.attached.stop(&target.session_id).await;
-                self.speech_idle(&target).await;
+                self.speech_idle(target).await;
                 return Ok(());
             }
             "voice_status_request" => (
@@ -216,7 +214,11 @@ impl VoiceWs {
             "voice_prepare" => {
                 let want_stt = frame.get("stt_enabled").and_then(Value::as_bool);
                 let want_tts = frame.get("tts_enabled").and_then(Value::as_bool);
-                if want_tts == Some(true) {
+                // Model preparation is daemon-wide. Only an admitted target
+                // can subscribe this connection to that session's speech.
+                if want_tts == Some(true)
+                    && let Some(target) = &target
+                {
                     self.attached
                         .set_speech(connection.id, &target.session_id, true)
                         .await;
@@ -225,6 +227,7 @@ impl VoiceWs {
                 ("preparing", want_stt, want_tts)
             }
             "tts_pin" => {
+                target.as_ref().ok_or(WsHandlerError)?;
                 let pinned = frame
                     .get("pinned")
                     .and_then(Value::as_bool)
@@ -233,6 +236,7 @@ impl VoiceWs {
                 return Ok(());
             }
             "voice_mode_toggle" => {
+                let target = target.as_ref().ok_or(WsHandlerError)?;
                 let enabled = frame
                     .get("enabled")
                     .and_then(Value::as_bool)
@@ -263,7 +267,12 @@ impl VoiceWs {
         };
         let mut response = self.host.status(want_stt, want_tts);
         response.insert("type".into(), json!("voice_status"));
-        response.insert("conversation_id".into(), json!(target.conversation_id));
+        let conversation = target
+            .as_ref()
+            .map(|target| target.conversation_id.as_str())
+            .or(requested)
+            .unwrap_or_default();
+        response.insert("conversation_id".into(), json!(conversation));
         response.insert("status".into(), json!(status));
         if message_type == "voice_status_request" {
             response.insert("request_id".into(), frame["request_id"].clone());
