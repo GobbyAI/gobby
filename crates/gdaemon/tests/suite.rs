@@ -532,6 +532,9 @@ mod obs_status;
 #[path = "oneshot_admission.rs"]
 mod oneshot_admission;
 
+#[path = "oneshot_content_sync.rs"]
+mod oneshot_content_sync;
+
 #[path = "oneshot_contract.rs"]
 mod oneshot_contract;
 
@@ -552,6 +555,9 @@ mod oneshot_postgres_admin;
 
 #[path = "oneshot_postgres_backup.rs"]
 mod oneshot_postgres_backup;
+
+#[path = "oneshot_project_init.rs"]
+mod oneshot_project_init;
 
 #[path = "oneshot_start_proof.rs"]
 mod oneshot_start_proof;
