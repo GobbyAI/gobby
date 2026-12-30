@@ -340,6 +340,61 @@ fn ordinary_browser_memory_refuses_an_unresolved_or_mismatched_session() -> anyh
 }
 
 #[test]
+fn direct_rest_memory_honors_browser_target_and_refuses_api_key_session() -> anyhow::Result<()> {
+    let (harness, _dependencies) = native_memory_harness()?;
+    let session = harness.agent_session(SEED_PROJECT_ID);
+    let target_project = uuid::Uuid::new_v4().to_string();
+    harness.execute(
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'browser-memory-target')",
+        &[&target_project],
+    );
+    let selectors = [
+        ("x-gobby-session-id", session.session_id.clone()),
+        ("x-gobby-caller-project-id", session.project_id.clone()),
+        ("x-gobby-project-id", target_project.clone()),
+    ];
+
+    let operator = operator_identity(&harness);
+    let mut key_headers = plant_key(&harness, &operator.user_id, &operator.machine_id);
+    key_headers.extend_from_slice(&selectors);
+    let refused_content = "Memory refused for a direct API key selecting a session";
+    let (status, answer) = harness.post_with(
+        "/api/mcp/gobby-memory/tools/create_memory",
+        &key_headers,
+        &json!({"content": refused_content, "rationale": "Synthetic API key gateway control"}),
+    );
+    assert_eq!(status, 403, "API key Memory REST response: {answer}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer)?,
+        json!({
+            "error": "Session selection requires a credential bound to that session",
+            "code": "session_requires_bound_credential",
+        }),
+    );
+    assert!(
+        harness
+            .query(
+                "SELECT id FROM memories WHERE content = $1",
+                &[&refused_content]
+            )
+            .is_empty(),
+        "refused API key request wrote Memory",
+    );
+
+    let mut browser_headers = vec![("cookie", ordinary_browser_cookie(&harness))];
+    browser_headers.extend(selectors);
+    assert_browser_memory_write(
+        &harness,
+        &browser_headers,
+        "Memory created by an ordinary browser in an explicitly selected target project",
+        &target_project,
+        Some(&session.session_id),
+    )?;
+    harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow::Result<()> {
     use anyhow::Context as _;
 
