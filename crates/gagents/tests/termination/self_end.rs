@@ -682,9 +682,11 @@ fn assert_replacement_kept(fixture: &Fixture, steps: &[TailStep]) {
 fn an_attempt_replaced_after_the_stop_is_not_ended() {
     let fixture = seeded();
     set_attempt(&fixture, ATTEMPT);
-    let terminal = Arc::new(
-        FakeTerminal::holding(ATTEMPT, None).meanwhile(&fixture, "stop", retried_attempt()),
-    );
+    let terminal = Arc::new(FakeTerminal::holding(ATTEMPT, None).meanwhile(
+        &fixture,
+        "stop",
+        retried_attempt(),
+    ));
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(CHANGED, "capture_conflict"));
     assert_eq!(terminal.effects(), ["stop"]);

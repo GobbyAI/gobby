@@ -196,7 +196,10 @@ pub async fn end_agent_run(
         {
             let failed = answer["success"] != json!(true);
             if reply.send(answer).is_err() && failed {
-                tracing::warn!(reason = "unreceived_failure", "Self-end job failed after disconnect");
+                tracing::warn!(
+                    reason = "unreceived_failure",
+                    "Self-end job failed after disconnect"
+                );
             }
         }
     })) {
@@ -232,7 +235,16 @@ async fn record_and_finish(
     let locked = execution
         .pool
         .fenced_transaction(None, async |tx| {
-            lock(tx, execution.machine_id, caller, &run, &payload, &intent, reply).await
+            lock(
+                tx,
+                execution.machine_id,
+                caller,
+                &run,
+                &payload,
+                &intent,
+                reply,
+            )
+            .await
         })
         .await;
     let recorded = match locked {
