@@ -221,12 +221,13 @@ fn remote_shell(command: &str) -> Result<Delivery> {
 }
 
 fn remote_tool(tool_name: &str, tool_input: serde_json::Value) -> Result<Delivery> {
-    remote_tool_at(ROOT, SESSION, tool_name, tool_input)
+    remote_tool_at(ROOT, SESSION, EXTERNAL, tool_name, tool_input)
 }
 
 fn remote_tool_at(
     cwd: &str,
     session: &str,
+    external: &str,
     tool_name: &str,
     tool_input: serde_json::Value,
 ) -> Result<Delivery> {
@@ -234,6 +235,7 @@ fn remote_tool_at(
         "pre-tool-use",
         EpochScope::Remote(uuid(NODE)?),
         json!({
+            "session_id": external,
             "cwd": cwd,
             "machine_id": NODE,
             "hook_event_name": "PreToolUse",
@@ -241,6 +243,8 @@ fn remote_tool_at(
             "tool_input": tool_input,
         }),
     )
+    // A node forwards its run's conversation. The hub cannot claim its local process.
+    .agent_run()
     .header(session))
 }
 
@@ -309,6 +313,7 @@ fn assert_worktree_admitted(session: &str, external: &str) -> Result<()> {
     let delivery = remote_tool_at(
         WORKTREE,
         session,
+        external,
         "Bash",
         json!({"command": "bash ./fixture.sh"}),
     )?;
@@ -335,10 +340,11 @@ fn assert_worktree_admitted(session: &str, external: &str) -> Result<()> {
 
 #[test]
 fn wrong_machine_wrong_project_and_ended_worktree_cwds_are_refused() -> Result<()> {
-    for (machine, project, status) in [
-        (HUB, NODE_PROJECT, "active"),
-        (NODE, PROJECT, "active"),
-        (NODE, NODE_PROJECT, "merged"),
+    for (case, machine, project, status, external) in [
+        ("wrong machine", HUB, NODE_PROJECT, "active", EXTERNAL),
+        ("wrong project", NODE, PROJECT, "active", EXTERNAL),
+        ("ended worktree", NODE, NODE_PROJECT, "merged", EXTERNAL),
+        ("unbound session", NODE, NODE_PROJECT, "active", ""),
     ] {
         let hub = Hub::new(Some(HUB))?;
         hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
@@ -350,18 +356,20 @@ fn wrong_machine_wrong_project_and_ended_worktree_cwds_are_refused() -> Result<(
         let delivery = remote_tool_at(
             WORKTREE,
             SESSION,
+            external,
             "Bash",
             json!({"command": "bash ./fixture.sh"}),
         )?;
         let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
-        assert!(node.requests.lock().unwrap().is_empty());
         assert!(
-            !outcome.evaluated,
-            "unexpected rule pass for {machine} {project} {status}"
+            node.requests.lock().unwrap().is_empty(),
+            "{case} reached checkout.read"
         );
+        assert!(!outcome.evaluated, "{case} reached the rule pass");
         assert_eq!(
             outcome.response["hookSpecificOutput"]["permissionDecision"],
-            json!("deny")
+            json!("deny"),
+            "{case} must deny the tool call"
         );
     }
     Ok(())
