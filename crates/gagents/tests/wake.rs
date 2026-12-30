@@ -79,6 +79,7 @@ impl Fixture {
                     status: "idle".into(),
                     route: WakeRoute::LocalTerminal("terminal".into()),
                     spawned_run_id: None,
+                    pane_no_wakes: false,
                     unread: true,
                     debounced: false,
                     handoff_pending: false,

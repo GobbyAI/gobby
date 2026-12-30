@@ -5,7 +5,7 @@ use super::{
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::{timeout_at, Instant};
 
@@ -66,6 +66,35 @@ impl RestClient {
     pub(super) async fn terminal(&self, terminal_id: &str) -> Result<TerminalRow, DaemonError> {
         let url = self.url(&["api", "terminals", terminal_id])?;
         self.json(Method::GET, url, None).await
+    }
+
+    pub(super) async fn pane_wake_policy(
+        &self,
+        terminal_id: &str,
+    ) -> Result<Option<bool>, DaemonError> {
+        let url = self.url(&["api", "terminals", terminal_id])?;
+        let reply: PaneWakePolicy = self.json(Method::GET, url, None).await?;
+        Ok(reply.no_wakes)
+    }
+
+    pub(super) async fn set_pane_wake_policy(
+        &self,
+        terminal_id: &str,
+        no_wakes: bool,
+    ) -> Result<bool, DaemonError> {
+        let url = self.url(&["api", "terminals", terminal_id])?;
+        let reply: PaneWakePolicy = self
+            .json(Method::PATCH, url, Some(json!({ "no_wakes": no_wakes })))
+            .await?;
+        reply
+            .no_wakes
+            .ok_or_else(|| protocol("Missing pane wake policy"))
+    }
+
+    pub(super) async fn reset_pane_wakes(&self) -> Result<u64, DaemonError> {
+        let url = self.url(&["api", "terminals", "reset-wakes"])?;
+        let reply: ResetWakes = self.json(Method::POST, url, None).await?;
+        Ok(reply.cleared)
     }
 
     pub(super) async fn roster(&self) -> Result<Vec<RosterEntry>, DaemonError> {
@@ -288,6 +317,16 @@ impl RestClient {
         self.send(deadline, method, url, body).await?;
         Ok(())
     }
+}
+
+#[derive(Deserialize)]
+struct PaneWakePolicy {
+    no_wakes: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct ResetWakes {
+    cleared: u64,
 }
 
 /// `LIVE_SESSION_STATUS_ORDER` in the daemon's session constants.

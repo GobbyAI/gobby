@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use gobby_core::admission::Admission;
 use gobby_terminals::{
@@ -14,7 +14,7 @@ use gobby_terminals::{
         ALL_STATES, DEFAULT_STATES, InventoryPage, InventoryQuery, encode_page, item,
         owned_machine, parse_state,
     },
-    repository::Backend,
+    repository::{Backend, Terminal},
     ws::{TerminalHandle, TerminalLease},
     ws_protocol::{
         TERMINAL_LIST_DEFAULT_PAGE_SIZE, TERMINAL_LIST_MAX_PAGE_SIZE, parse_list_cursor,
@@ -26,10 +26,18 @@ use uuid::Uuid;
 
 use super::{super::health::json_response, FrontDoorState};
 
+mod pane_wakes;
+
+pub(super) const RESET_WAKES_PATH: &str = "/api/terminals/reset-wakes";
+
 pub(super) fn router() -> Router<FrontDoorState> {
     Router::new()
         .route("/api/terminals", get(list))
-        .route("/api/terminals/{terminal_id}", get(detail))
+        .route(
+            "/api/terminals/{terminal_id}",
+            get(detail).patch(pane_wakes::set),
+        )
+        .route(RESET_WAKES_PATH, post(pane_wakes::reset))
 }
 
 #[derive(Deserialize)]
@@ -149,19 +157,31 @@ async fn detail(
     Extension(admission): Extension<Admission>,
     Path(raw_id): Path<String>,
 ) -> Result<Response, Refusal> {
-    let id = Uuid::parse_str(&raw_id)
+    let (lease, row) = visible_terminal(&state, &admission, &raw_id).await?;
+    let mut body = item(&lease, &row, true).await;
+    if let Some(pool) = &state.serve_pool
+        && let Some(no_wakes) = pane_wakes::read(pool, &row).await?
+        && let Some(fields) = body.as_object_mut()
+    {
+        fields.insert("no_wakes".into(), Value::Bool(no_wakes));
+    }
+    Ok(json_response(StatusCode::OK, body, false))
+}
+
+async fn visible_terminal(
+    state: &FrontDoorState,
+    admission: &Admission,
+    raw_id: &str,
+) -> Result<(Arc<TerminalLease>, Terminal), Refusal> {
+    let id = Uuid::parse_str(raw_id)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid terminal id"))?;
-    let (lease, machine) = access(&state, &admission).await?;
+    let (lease, machine) = access(state, admission).await?;
     let row = lease
         .effects()
         .terminal(id)
         .await
         .map_err(|_| unavailable())?
-        .filter(|row| row.machine_id == machine && project_visible(&admission, row.project_id))
+        .filter(|row| row.machine_id == machine && project_visible(admission, row.project_id))
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "terminal not found"))?;
-    Ok(json_response(
-        StatusCode::OK,
-        item(&lease, &row, true).await,
-        false,
-    ))
+    Ok((lease, row))
 }

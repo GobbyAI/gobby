@@ -93,6 +93,7 @@ pub(super) fn apply_job_outcome(
     };
     let follow_up = jobs.ledger.settle(&outcome.tag, generation);
     match result {
+        JobResult::WakeControl(outcome) => super::wake_controls::apply(chrome, outcome),
         JobResult::WorkspaceOp {
             intent: OpIntent::FocusHints(focus),
             result,
