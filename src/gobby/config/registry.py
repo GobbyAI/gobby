@@ -677,6 +677,7 @@ _MACHINE_EXPORT_KEYS = frozenset(
         "databases.falkordb.port",
         "databases.qdrant.url",
         "indexing.respect_gitignore",
+        "code_index.grep_statement_timeout_ms",
         "runtime_handshake_timeout_seconds",
     }
 )

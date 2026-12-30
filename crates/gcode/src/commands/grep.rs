@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use anyhow::Context as _;
 use postgres::Client;
 use postgres::types::ToSql;
 use serde::Serialize;
@@ -126,6 +127,12 @@ pub fn run(
     known_stale: Option<Vec<String>>,
 ) -> anyhow::Result<()> {
     let mut conn = db::connect_readonly(&ctx.database_url)?;
+    let timeout = format!("{}ms", ctx.indexing.grep_statement_timeout_ms);
+    conn.query_one(
+        "SELECT set_config('statement_timeout', $1, false)",
+        &[&timeout],
+    )
+    .context("set the grep statement timeout")?;
     let filters = GrepFilters::new(options.paths, options.globs)?;
     let loaded = load_chunks_for_read(&mut conn, ctx, &filters, &options, known_stale)?;
     let scan_options = GrepOptions {
@@ -364,7 +371,9 @@ fn load_indexed_chunks(
     let machine_id = db::id_param(&ctx.machine_id)?;
     let project_id = db::id_param(visibility::scope_project_id(ctx))?;
     let candidates = match literal {
-        Some(literal) => Some(content_prefilter::literal_files(conn, ctx, literal)?),
+        Some(literal) => Some(content_prefilter::literal_files(
+            conn, ctx, filters, literal,
+        )?),
         None => None,
     };
     if candidates.as_ref().is_some_and(|files| files.is_empty()) {
@@ -687,7 +696,12 @@ impl GrepFilters {
     fn new(paths: &[String], globs: &[String]) -> anyhow::Result<Self> {
         let expanded_paths = fts::expand_paths(paths);
         let path_sql_prefixes = sql_like_prefixes(&expanded_paths);
-        let glob_sql_prefixes = sql_like_prefixes(globs);
+        // Slashless globs also match basenames at any depth.
+        let glob_sql_prefixes = if globs.iter().all(|glob| glob.contains('/')) {
+            sql_like_prefixes(globs)
+        } else {
+            None
+        };
         Ok(Self {
             paths: fts::compile_patterns(&expanded_paths)?,
             globs: globs
@@ -722,11 +736,16 @@ fn sql_like_prefixes(patterns: &[String]) -> Option<Vec<String>> {
             .chars()
             .take_while(|ch| !matches!(ch, '*' | '?' | '['))
             .collect::<String>();
-        if !prefix.is_empty() {
-            prefixes.push(format!("{}%", escape_like_prefix(&prefix)));
+        if prefix.is_empty() {
+            return None;
         }
+        let mut sql_pattern = escape_like_prefix(&prefix);
+        if prefix.len() != pattern.len() {
+            sql_pattern.push('%');
+        }
+        prefixes.push(sql_pattern);
     }
-    (!prefixes.is_empty()).then_some(prefixes)
+    Some(prefixes)
 }
 
 fn escape_like_prefix(value: &str) -> String {

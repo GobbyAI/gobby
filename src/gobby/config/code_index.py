@@ -66,6 +66,13 @@ class CodeIndexConfig(BaseModel):
         default=True,
         description="Enable code indexing via tree-sitter AST parsing",
     )
+    grep_statement_timeout_ms: int = Field(
+        default=10_000,
+        strict=True,
+        ge=1,
+        le=2_147_483_647,
+        description="PostgreSQL statement timeout in milliseconds for gcode grep",
+    )
     maintenance_interval_seconds: int = Field(
         default=3600,
         ge=1,

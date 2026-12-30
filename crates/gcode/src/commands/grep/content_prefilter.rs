@@ -1,6 +1,7 @@
 use postgres::Client;
+use postgres::types::ToSql;
 
-use super::GrepOptions;
+use super::{GrepFilters, GrepOptions, push_grep_sql_prefilters};
 use crate::config::Context;
 use crate::db;
 
@@ -25,9 +26,20 @@ pub(super) fn content_literal<'a>(options: &GrepOptions<'a>) -> Option<&'a str> 
 pub(super) fn literal_files(
     conn: &mut Client,
     ctx: &Context,
+    filters: &GrepFilters,
     literal: &str,
 ) -> anyhow::Result<Vec<String>> {
     let selectors = crate::visibility::visible_selectors_sql(ctx, "$1", "$2");
+    let machine_id = db::id_param(&ctx.machine_id)?;
+    let project_id = db::id_param(crate::visibility::scope_project_id(ctx))?;
+    let mut params: Vec<&(dyn ToSql + Sync)> = vec![&machine_id, &project_id, &literal];
+    let mut conditions = Vec::new();
+    push_grep_sql_prefilters(&mut conditions, &mut params, "visible", filters);
+    let predicate = if conditions.is_empty() {
+        "TRUE".to_owned()
+    } else {
+        conditions.join(" AND ")
+    };
     let rows = conn.query(
         &format!(
             "SELECT DISTINCT visible.file_path FROM ({selectors}) visible
@@ -38,13 +50,10 @@ pub(super) fn literal_files(
                         AND c.content_hash = visible.content_hash
                         AND strpos(c.content, $3) > 0
                       LIMIT 1
-                  ) matched ON TRUE"
+                  ) matched ON TRUE
+                  WHERE {predicate}"
         ),
-        &[
-            &db::id_param(&ctx.machine_id)?,
-            &db::id_param(crate::visibility::scope_project_id(ctx))?,
-            &literal,
-        ],
+        &params,
     )?;
     let files = rows
         .iter()
