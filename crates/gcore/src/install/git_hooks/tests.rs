@@ -436,17 +436,50 @@ fn git_hooks_accept_the_macos_system_tmp_alias_in_git_pointers() {
 
 #[cfg(windows)]
 #[test]
-fn git_hooks_leave_an_interrupted_windows_update_for_recovery() {
+fn git_hooks_leave_a_windows_hook_unchanged_when_it_has_an_alternate_stream() {
     let repo = repo();
     let hooks = repo.path().join(".git/hooks");
     fs::create_dir(&hooks).unwrap();
     let hook = hooks.join("pre-commit");
-    let recovery = hooks.join(".pre-commit.gobby-recovery");
-    fs::write(&hook, "partial update\n").unwrap();
-    fs::write(&recovery, "original hook\n").unwrap();
+    let stream = hook_stream(&hook);
+    fs::write(&hook, "#!/bin/sh\necho foreign\n").unwrap();
+    fs::write(&stream, "attribute data\n").unwrap();
 
     let report = install_git_hooks(repo.path());
-    assert!(report.error.unwrap().contains(".pre-commit.gobby-recovery"));
-    assert_eq!(fs::read_to_string(hook).unwrap(), "partial update\n");
-    assert_eq!(fs::read_to_string(recovery).unwrap(), "original hook\n");
+    assert!(report.error.unwrap().contains("pre-commit"));
+    assert_eq!(
+        fs::read_to_string(hook).unwrap(),
+        "#!/bin/sh\necho foreign\n"
+    );
+    assert_eq!(fs::read_to_string(stream).unwrap(), "attribute data\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn git_hooks_skip_an_unchanged_windows_hook_with_an_alternate_stream() {
+    let repo = repo();
+    let report = install_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    let hook = repo.path().join(".git/hooks/pre-commit");
+    let stream = hook_stream(&hook);
+    let installed = fs::read(&hook).unwrap();
+    fs::write(&stream, "attribute data\n").unwrap();
+
+    let report = install_git_hooks(repo.path());
+    assert!(report.success(), "{report:?}");
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|name| name == "pre-commit (already installed)")
+    );
+    assert_eq!(fs::read(hook).unwrap(), installed);
+    assert_eq!(fs::read_to_string(stream).unwrap(), "attribute data\n");
+}
+
+#[cfg(windows)]
+fn hook_stream(path: &Path) -> PathBuf {
+    let mut stream = path.as_os_str().to_os_string();
+    stream.push(":gobby-fixture");
+    stream.into()
 }
