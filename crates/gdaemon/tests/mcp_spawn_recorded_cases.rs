@@ -65,7 +65,8 @@ async fn end_seat(pool: &Pool, machine: &str) -> Result<()> {
     let client = pool.get().await?;
     client
         .execute(
-            "UPDATE agent_runs SET status = 'cancelled', machine_id = $2::text::uuid
+            "UPDATE agent_runs SET status = 'cancelled', completed_at = now(),
+                machine_id = $2::text::uuid
              WHERE child_session_id = $1::text::uuid",
             &[&CALLER, &machine],
         )
@@ -409,7 +410,8 @@ fn a_resume_inherits_the_last_runs_open_task_and_claim_choice() -> Result<()> {
             }
             client
                 .execute(
-                    "UPDATE agent_runs SET task_id = $2::text::uuid, resume_metadata_json = $3
+                    "UPDATE agent_runs SET task_id = $2::text::uuid,
+                        resume_metadata_json = COALESCE(resume_metadata_json, '{}') || $3
                      WHERE child_session_id = $1::text::uuid",
                     &[&CALLER, &TASK, &json!({"claim": stored_claim})],
                 )
