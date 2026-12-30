@@ -43,7 +43,7 @@ use crate::codex_thread_credential::ThreadCredentialDoor;
 use crate::hook_activation_reconcile::hub::{HubActivationInputs, hub_session_activation};
 use crate::hook_fact_reads::StopConfirmationModel;
 use crate::hook_flip_lifecycle::{AdmittedDispatch, HookFlipLifecycle};
-use crate::hook_inbox_drain::{BARRIER_BUDGET, CheckedSession, HubInboxDrain, ReplayBinding};
+use crate::hook_inbox_drain::{CheckedSession, HubInboxDrain, ReplayBinding};
 use crate::hook_receipt_ack::HubReceiptAck;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
@@ -145,6 +145,7 @@ struct AdapterExecutionSlot(ExecutionSlot);
 struct NodeArchiveCall {
     slot: ExecutionSlot,
     hub: Uuid,
+    budget: Duration,
 }
 
 impl ArchiveCall for NodeArchiveCall {
@@ -165,7 +166,7 @@ impl ArchiveCall for NodeArchiveCall {
             envelope,
             binding,
             EpochScope::Remote(target.machine_id),
-            BARRIER_BUDGET,
+            self.budget,
         ))
     }
 }
@@ -252,11 +253,9 @@ pub(crate) async fn hook_extensions_for_backend(
         let audit_bound = audit_drain_bound(audit.shutdown_timeout, values.get(AUDIT_MARGIN_KEY))
             .inspect_err(|error| tracing::error!(target: "gobby.hooks", %error, "hook audit drain timing is invalid"))
             .ok();
-        let timing = (backend == RouteBackend::Native).then(|| {
-            BarrierTiming::resolve(|key| values.get(key).cloned())
-                .inspect_err(|error| tracing::error!(target: "gobby.hooks", %error, "native hook door stays unbound"))
-                .ok()
-        }).flatten();
+        let timing = BarrierTiming::resolve(|key| values.get(key).cloned())
+            .inspect_err(|error| tracing::error!(target: "gobby.hooks", %error, "hook inbox timing is invalid"))
+            .ok();
         (audit, audit_bound, timing)
     };
     let native_refused =
@@ -331,15 +330,19 @@ pub(crate) async fn hook_extensions_for_backend(
         });
     }
     let slot = Arc::new(OnceLock::new());
-    extensions.insert(ArchiveCallPort(Arc::new(NodeArchiveCall {
-        slot: Arc::clone(&slot),
-        hub,
-    })));
+    let timing = timing.filter(|_| !native_refused);
+    if let Some(timing) = timing {
+        extensions.insert(ArchiveCallPort(Arc::new(NodeArchiveCall {
+            slot: Arc::clone(&slot),
+            hub,
+            budget: timing.budget,
+        })));
+    }
     extensions.insert(AdapterExecutionPort(Arc::new(AdapterExecutionSlot(
         Arc::clone(&slot),
     ))));
     let drain = timing
-        .filter(|_| !native_refused && !cfg!(windows))
+        .filter(|_| backend == RouteBackend::Native && !cfg!(windows))
         .map(|timing| {
             let inbox = home.join("hooks/inbox");
             let replay = Arc::new(InboxReplay::new(
