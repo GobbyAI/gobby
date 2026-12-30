@@ -363,7 +363,8 @@ impl Maintenance {
         reservation: Option<&Reservation>,
     ) -> Result<Value> {
         let guard = Arc::new(Arc::clone(&self.graph_exclusion).lock_owned().await);
-        self.run_graph_locked(run, project, reservation, guard).await
+        self.run_graph_locked(run, project, reservation, guard)
+            .await
     }
 
     pub(super) async fn run_graph_tool(
@@ -388,11 +389,17 @@ impl Maintenance {
         Ok(Some(report))
     }
 
-    async fn has_graph_selection(&self, project: Option<Uuid>, selection: Selection) -> Result<bool> {
+    async fn has_graph_selection(
+        &self,
+        project: Option<Uuid>,
+        selection: Selection,
+    ) -> Result<bool> {
         let (candidates, limit) = selection.candidates();
         let statement = format!("SELECT EXISTS ({candidates})");
         let db = self.store.pool().get().await?;
-        let row = db.query_one(statement.as_str(), &[&project, &limit]).await?;
+        let row = db
+            .query_one(statement.as_str(), &[&project, &limit])
+            .await?;
         Ok(row.try_get(0)?)
     }
 
