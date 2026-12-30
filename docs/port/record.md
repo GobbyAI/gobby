@@ -12271,3 +12271,11 @@ Differences from Python:
 Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
 
 Follow-up: #27597.
+
+### #27603 Terminal binding after a refused session start
+
+- A pane can be orphaned while its shell and CLI still run, for example after its terminal host was lost. A session start from that CLI kept no binding: native released it without comparing the terminals. Now native compares them. The binding stays when the pane is still the CLI's own, or when its shell cannot be read. It is released when the CLI runs on another terminal or the shell's process ID was reused.
+- An orphaned pane never takes a new binding. An exited pane releases as before.
+- A CLI on a different terminal than its pane's shell, such as one nested in another terminal program, stays refused as in Python. It gets no binding and no typed delivery, and its start still releases an earlier one.
+- This does not cover the binding that session gobby#23464 lost. That session ran in the nested layout.
+- Source only. It takes effect with the native session start.
