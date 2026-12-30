@@ -34,6 +34,7 @@ use super::runtime::{SRT_SETTINGS_RELATIVE_PATH, SRT_VIOLATIONS_RELATIVE_PATH};
 use crate::hook_session_end::{
     ReapedSessionEndSandbox, SessionEndSandboxReaping, SessionEndSandboxRequest,
 };
+use uuid::Uuid;
 
 /// Marks a run root pruned to its exec-holding subtrees; its age starts the exec grace.
 pub const EXEC_GRACE_MARKER: &str = ".gobby-exec-grace";
@@ -248,21 +249,37 @@ impl SandboxReaper {
         };
         check()?;
         let settings = run_artifact(source_root, SRT_SETTINGS_RELATIVE_PATH)?;
+        let generation = budget
+            .as_ref()
+            .map(|_| format!("{run_id}.{}", Uuid::new_v4()));
+        let stem = generation.as_deref().unwrap_or(run_id);
         let log = self.retain_artifact(
             source,
             run_id,
-            &format!("{run_id}.jsonl"),
+            &format!("{stem}.jsonl"),
             budget.as_deref_mut(),
         )?;
         let settings = match settings {
             Some((settings, _)) => {
-                check()?;
-                Some(self.retain_artifact(
-                    &settings,
-                    run_id,
-                    &format!("{run_id}.settings.json"),
-                    budget,
-                )?)
+                let result = check().and_then(|()| {
+                    self.retain_artifact(
+                        &settings,
+                        run_id,
+                        &format!("{stem}.settings.json"),
+                        budget,
+                    )
+                });
+                match result {
+                    Ok(path) => Some(path),
+                    Err(error) => {
+                        if generation.is_some()
+                            && let Err(cleanup) = fs::remove_file(&log)
+                        {
+                            tracing::warn!(%cleanup, %run_id, "Could not discard unpublished sandbox log");
+                        }
+                        return Err(error);
+                    }
+                }
             }
             None => None,
         };

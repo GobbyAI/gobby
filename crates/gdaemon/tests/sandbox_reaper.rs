@@ -394,19 +394,21 @@ fn node_startup_reaps_only_stale_unowned_roots_and_retains_diagnostics() -> Test
     assert_eq!(reaped[&stale_id].removed_roots, 1);
     assert!(!stale.try_exists()?);
     assert!(fresh_sibling.is_dir() && owned.is_dir() && unknown.is_dir());
-    assert_eq!(
-        fs::read_to_string(home.retention().join(format!("{RUN}.jsonl")))?,
-        log
-    );
-    assert_eq!(
-        fs::read_to_string(home.retention().join(format!("{RUN}.settings.json")))?,
-        "{}"
-    );
+    let retained_log = reaped[&stale_id].retained_violation_log.as_ref().unwrap();
+    let retained_settings = reaped[&stale_id].retained_settings.as_ref().unwrap();
+    assert_eq!(fs::read_to_string(retained_log)?, log);
+    assert_eq!(fs::read_to_string(retained_settings)?, "{}");
     let retention: serde_json::Value = serde_json::from_slice(&fs::read(
         home.retention().join(format!("{RUN}.retention.json")),
     )?)?;
-    assert_eq!(retention["violation_log"], format!("{RUN}.jsonl"));
-    assert_eq!(retention["settings"], format!("{RUN}.settings.json"));
+    assert_eq!(
+        retention["violation_log"],
+        retained_log.file_name().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        retention["settings"],
+        retained_settings.file_name().unwrap().to_str().unwrap()
+    );
     Ok(())
 }
 
