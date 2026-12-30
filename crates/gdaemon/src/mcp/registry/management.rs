@@ -15,6 +15,7 @@ use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::BoxFut;
+use gobby_obs::status::{ExternalMcpStatus, McpConnection};
 use hyper_rustls::ConfigBuilderExt;
 use serde_json::{Map, Value, json};
 use tokio_rustls::rustls::{ClientConfig, crypto::ring};
@@ -356,10 +357,22 @@ impl Service {
                 });
             }
         }
-        let connected = entries.len();
+        let mut connected = entries.len();
+        let connections = self
+            .external
+            .as_ref()
+            .map(|backend| backend.connections())
+            .unwrap_or_default();
         for row in rows {
             let template = row.template_id.and_then(|id| template_names.get(&id));
-            entries.push(project_row(&row, template.map(String::as_str), surface));
+            let connection = connections.get(&row.id).copied().filter(|_| row.enabled);
+            connected += usize::from(connection.is_some_and(|status| status.connected));
+            entries.push(project_row(
+                &row,
+                template.map(String::as_str),
+                surface,
+                connection,
+            ));
         }
         let total = entries.len();
         let mut result = json!({
@@ -417,8 +430,15 @@ impl Service {
     }
 }
 
-fn project_row(row: &ServerRow, template: Option<&str>, surface: Surface) -> Value {
-    let state = if row.enabled { "pending" } else { "disabled" };
+fn project_row(
+    row: &ServerRow,
+    template: Option<&str>,
+    surface: Surface,
+    connection: Option<McpConnection>,
+) -> Value {
+    let initial_state = if row.enabled { "pending" } else { "disabled" };
+    let state = connection.map_or(initial_state, McpConnection::state);
+    let connected = connection.is_some_and(|status| status.connected);
     let timeout = row.connect_timeout.unwrap_or(30.0);
     if surface == Surface::Tool {
         return json!({
@@ -428,7 +448,7 @@ fn project_row(row: &ServerRow, template: Option<&str>, surface: Surface) -> Val
     }
     json!({
         "name": row.name, "id": row.id, "state": state, "transport": row.transport,
-        "connected": false, "available": true, "project_id": row.project_id,
+        "connected": connected, "available": true, "project_id": row.project_id,
         "scope": scope_label(row.project_id), "template": template,
         "template_values": public_refs(row.template_values.as_ref()), "missing_secrets": [],
         "description": row.description, "url": row.url, "command": row.command, "args": row.args,
