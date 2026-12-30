@@ -14,6 +14,8 @@ from gobby.config.app import DaemonConfig
 from gobby.config.cron import CronConfig
 from gobby.config.registry import (
     CONFIG_REGISTRY,
+    ConfigKeySpec,
+    ConfigRegistry,
     ConfigVisibility,
     config_structured_identity_field,
     config_structured_reference_fields,
@@ -26,6 +28,7 @@ from gobby.hooks.pending_messages import (
     PENDING_MESSAGE_INLINE_LIMIT,
 )
 from gobby.storage.config_mutations import ConfigMutations, ConfigValidationError
+from scripts import generate_runtime_config_contract as generator
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = REPOSITORY_ROOT / "scripts" / "generate_runtime_config_contract.py"
@@ -221,6 +224,52 @@ def test_checked_in_policy_vectors_match_python() -> None:
 def test_checked_in_validation_carrier_matches_registry() -> None:
     """gruntime's validation carrier must equal fresh output from the registry's schemas."""
     assert _generated("--stdout-validation-carrier") == VALIDATION_CARRIER.read_bytes()
+
+
+@pytest.fixture
+def carrier_registry_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    registry = ConfigRegistry(
+        (ConfigKeySpec("first", int, 1), ConfigKeySpec("second", int, 2)),
+        (),
+    )
+    path = tmp_path / "registry.json"
+    monkeypatch.setattr(generator, "CONFIG_REGISTRY", registry)
+    monkeypatch.setattr(generator, "AUTHORED_REGISTRY_PATH", path, raising=False)
+    return path
+
+
+def test_validation_carrier_uses_authored_sequence(carrier_registry_path: Path) -> None:
+    carrier_registry_path.write_text(
+        json.dumps({"entries": [{"key": "first", "seq": 580}, {"key": "second", "seq": 12}]}),
+        encoding="utf-8",
+    )
+    specs = generator.build_validation_carrier()["specs"]
+    assert isinstance(specs, list)
+    assert [spec["key"] for spec in specs] == ["second", "first"]
+    assert [spec["schema"] for spec in specs] == [{"type": "int"}] * 2
+
+
+@pytest.mark.parametrize(
+    ("entries", "message"),
+    [
+        ([{"key": "first", "seq": 1}, {"key": "first", "seq": 2}], "Duplicate registry key: first"),
+        (
+            [{"key": "first", "seq": 1}, {"key": "second", "seq": 1}],
+            "Duplicate registry sequence: 1",
+        ),
+        ([{"key": "first", "seq": 1}], "missing authored keys: second"),
+        (
+            [{"key": "first", "seq": 1}, {"key": "second", "seq": 2}, {"key": "extra", "seq": 3}],
+            "unexpected authored keys: extra",
+        ),
+    ],
+)
+def test_validation_carrier_refuses_inconsistent_registry(
+    carrier_registry_path: Path, entries: list[dict[str, str | int]], message: str
+) -> None:
+    carrier_registry_path.write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        generator.build_validation_carrier()
 
 
 def test_task_protection_validate_roots_still_enforced_by_its_loader(tmp_path: Path) -> None:

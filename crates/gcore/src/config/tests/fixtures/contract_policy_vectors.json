@@ -1588,6 +1588,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "communications.retention_batch_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "communications.retention_days",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "communications.webhook_base_url",
       "public": "plain",
       "removed": false
@@ -2044,6 +2060,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "gobby-tasks.plan_file_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "gobby-tasks.show_result_on_create",
       "public": "plain",
       "removed": false
@@ -2237,6 +2261,14 @@
       "export": "plain",
       "identityField": null,
       "key": "hooks.composer_submit_wait_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.edit_claim_wait_ms",
       "public": "plain",
       "removed": false
     },
@@ -3652,6 +3684,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "session_lifecycle.wake_replay_delay.max_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "session_lifecycle.wake_replay_delay.min_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "session_lifecycle.workflow_audit_retention_days",
       "public": "plain",
       "removed": false
@@ -4953,6 +5001,14 @@
       "export": "plain",
       "identityField": null,
       "key": "web_chat_sandbox.mode",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "websocket.broadcast_queue_max_bytes",
       "public": "plain",
       "removed": false
     },
