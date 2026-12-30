@@ -44,8 +44,9 @@ mod tokens;
 mod ui;
 mod variables;
 mod verbs;
+mod worktrees;
 
-use gobby_core::bootstrap::{DatastoreMode, read_files_home_view};
+use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

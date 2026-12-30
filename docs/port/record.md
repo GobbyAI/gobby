@@ -12183,3 +12183,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #27566 Native WebSocket queue budget
 
 - The native batch-count limit retired responsive WebSocket clients. The broker now uses a startup-configured per-connection byte budget and retains close code 1011 for an overflowing connection.
+
+### #26047 Worktree reads
+
+- `worktrees show` reports a worktree on another owner's machine as not found. For a worktree on another machine owned by the caller, it keeps Python's machine-mismatch diagnostic.
