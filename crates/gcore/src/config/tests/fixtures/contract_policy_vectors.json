@@ -3290,6 +3290,14 @@
     },
     {
       "activation": "live",
+      "export": "skip",
+      "identityField": null,
+      "key": "node_checkouts.marker_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
       "export": "plain",
       "identityField": null,
       "key": "node_reports.max_pending_bytes_per_machine",

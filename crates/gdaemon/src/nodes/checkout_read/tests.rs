@@ -1,7 +1,9 @@
 use std::fs;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use gobby_core::admission::NodeCheckoutBinding;
 
 use super::RegisteredCheckout;
 use super::encode_reply;
@@ -17,10 +19,15 @@ struct Fixture {
     home: PathBuf,
     temp_dir: PathBuf,
     directory: std::os::fd::OwnedFd,
+    marker_limit: NonZeroU32,
 }
 
 impl Fixture {
     fn new() -> Result<Self> {
+        Self::with_marker_limit(None)
+    }
+
+    fn with_marker_limit(marker_max_bytes: Option<NonZeroU32>) -> Result<Self> {
         let temporary = tempfile::tempdir()?;
         let base = temporary.path().canonicalize()?;
         let root = base.join("checkout");
@@ -35,7 +42,13 @@ impl Fixture {
             root.join(".gobby/project.json"),
             serde_json::json!({"id": PROJECT_ID}).to_string(),
         )?;
-        let directory = hold_registered_root(&home, &root, PROJECT_ID.parse()?)
+        let marker_limit = NodeCheckoutBinding {
+            root_path: root.clone(),
+            marker_max_bytes,
+        }
+        .marker_limit()
+        .expect("valid fixture marker limit");
+        let directory = hold_registered_root(&home, &root, PROJECT_ID.parse()?, marker_limit)
             .expect("hold the registered checkout");
         Ok(Self {
             _temporary: temporary,
@@ -43,6 +56,7 @@ impl Fixture {
             home,
             temp_dir,
             directory,
+            marker_limit,
         })
     }
 
@@ -57,6 +71,7 @@ impl Fixture {
                 root: &self.root,
                 directory: &self.directory,
                 project: PROJECT_ID.parse().expect("fixture project UUID"),
+                marker_limit: self.marker_limit,
             },
             cwd,
             &self.home,
@@ -170,6 +185,30 @@ fn checkout_facts_stop_at_the_registered_root() -> Result<()> {
     assert_eq!(entries[0].data.as_deref(), Some("b2s="));
     assert_eq!(entries[0].checkout_root, None);
     assert_eq!(entries[0].git_common_dir, None);
+    Ok(())
+}
+
+#[test]
+fn registered_admission_and_file_reads_share_the_custom_marker_limit() -> Result<()> {
+    let fixture = Fixture::with_marker_limit(NonZeroU32::new(64))?;
+    let marker = fixture.root.join(".gobby/project.json");
+    let mut contents = fs::read(&marker)?;
+    contents.resize(64, b' ');
+    fs::write(&marker, &contents)?;
+    assert!(fixture.read(&fixture.root, &[], None).is_ok());
+
+    contents.push(b' ');
+    fs::write(&marker, &contents)?;
+    assert!(
+        hold_registered_root(
+            &fixture.home,
+            &fixture.root,
+            PROJECT_ID.parse()?,
+            fixture.marker_limit,
+        )
+        .is_none()
+    );
+    assert_eq!(fixture.read(&fixture.root, &[], None), Err("outside"));
     Ok(())
 }
 

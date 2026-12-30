@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read as _, Write};
+use std::num::NonZeroU32;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ struct RegisteredCheckout<'a> {
     root: &'a Path,
     directory: &'a OwnedFd,
     project: uuid::Uuid,
+    marker_limit: NonZeroU32,
 }
 
 /// The Files receiver for paths within the current project root. The command dispatcher
@@ -73,7 +75,7 @@ fn read_files(
         return Err(OUTSIDE);
     }
     let (marker_root, project_id) =
-        project_marker(checkout.directory, cwd_relative)?.ok_or(NO_PROJECT_ROOT)?;
+        project_marker(&checkout, cwd_relative)?.ok_or(NO_PROJECT_ROOT)?;
     if !marker_root.as_os_str().is_empty()
         || project_id.parse::<uuid::Uuid>().ok() != Some(checkout.project)
     {
@@ -101,10 +103,9 @@ fn read_files(
             && !private_gobby_path(&resolved, &gobby_home)
         {
             // Resolve the operand's project before disclosing any scoped facts or bytes.
-            let admitted =
-                project_marker(checkout.directory, relative)?.is_some_and(|(marker_root, id)| {
-                    marker_root.as_os_str().is_empty() && id == project_id
-                });
+            let admitted = project_marker(&checkout, relative)?.is_some_and(|(marker_root, id)| {
+                marker_root.as_os_str().is_empty() && id == project_id
+            });
             if !admitted {
                 files.push(entry);
                 continue;
@@ -173,12 +174,14 @@ fn private_gobby_path(path: &Path, gobby_home: &Path) -> bool {
 }
 
 fn project_marker<'a>(
-    root: &OwnedFd,
+    checkout: &RegisteredCheckout<'_>,
     path: &'a Path,
 ) -> Result<Option<(&'a Path, String)>, &'static str> {
     for ancestor in path.ancestors() {
         let marker = ancestor.join(".gobby/project.json");
-        if let Some(id) = held_marker_project(root, &marker).map_err(path_error)? {
+        if let Some(id) = held_marker_project(checkout.directory, &marker, checkout.marker_limit)
+            .map_err(path_error)?
+        {
             return Ok(Some((ancestor, id)));
         }
     }
