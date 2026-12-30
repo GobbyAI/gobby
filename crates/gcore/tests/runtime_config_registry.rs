@@ -157,6 +157,10 @@ fn audit_registration_check_refuses_conflicts_and_invalid_retirements() -> Resul
     let retired = "| auth.username | Retired by account-identity-cutover | — | — | — | — | — |";
     let valid = "| feature.limit | Registered runtime configuration | — | — | — | — | — |";
     let contradictory = "| feature.limit | Not in the registry | — | — | — | — | — |";
+    let reworded = concat!(
+        "| feature.limit | Auth service; outside the runtime configuration registry | ",
+        "— | — | — | — | — |",
+    );
     let wrong_retirement = "| auth.username | Still in use | — | — | — | — | — |";
     let registered = ["feature.limit"];
 
@@ -170,6 +174,11 @@ fn audit_registration_check_refuses_conflicts_and_invalid_retirements() -> Resul
         ),
         (
             format!("{retired}\n{contradictory}"),
+            registered.as_slice(),
+            "registered key feature.limit",
+        ),
+        (
+            format!("{retired}\n{reworded}"),
             registered.as_slice(),
             "registered key feature.limit",
         ),
