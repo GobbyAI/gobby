@@ -16,6 +16,8 @@ pub mod operator_reports;
 pub mod outbound;
 pub mod providers;
 pub mod telegram;
+#[cfg(test)]
+mod telegram_speech;
 mod transcript;
 
 pub use operator_io::{OperatorIo, OperatorIoInputs};
