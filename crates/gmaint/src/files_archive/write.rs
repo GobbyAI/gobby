@@ -8,6 +8,7 @@ use std::{
     path::Path,
 };
 
+use gobby_core::child::CancelSignal;
 use gobby_core::files_home::{FilesHome, FilesHomeError, RelPath};
 use rustix::{
     fd::OwnedFd,
@@ -116,9 +117,13 @@ impl StagedArchive {
         self,
         claim: &HomeClaim,
         files_home: &Path,
+        cancel: &CancelSignal,
     ) -> Result<(), FilesArchiveError> {
         self.file.sync_all()?;
         check_pack_parent(&self.parent, claim, files_home)?;
+        if cancel.is_cancelled() {
+            return Err(FilesArchiveError::Io(io::ErrorKind::Interrupted));
+        }
         fs::renameat(&self.staging, STAGED, &self.parent, &self.name).map_err(io::Error::from)?;
         fs::fsync(&self.parent).map_err(io::Error::from)?;
         Ok(())

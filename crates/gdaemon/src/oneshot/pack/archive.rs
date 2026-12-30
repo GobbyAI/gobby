@@ -49,7 +49,9 @@ pub(super) fn run(action: ArchiveCommand) -> i32 {
 fn perform(action: ArchiveCommand) -> Result<i32, String> {
     let home = gobby_core::gobby_home().map_err(|error| error.to_string())?;
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // Signal listeners need to run while the archive code is writing a member.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
         .map_err(|error| format!("could not start the archive runtime: {error}"))?;
@@ -108,6 +110,7 @@ async fn pack(
         project_gobby: &project,
     };
     let postgres = PostgresBackup::new(home.to_path_buf(), std::env::vars_os().collect());
+    check_pack_cancel(cancel)?;
     println!("  Creating PostgreSQL logical backup...");
     postgres.target().await?;
     let mut archive =
@@ -125,6 +128,7 @@ async fn pack(
         .into_iter()
         .chain(pack_directories(options.no_transcripts))
     {
+        check_pack_cancel(cancel)?;
         if exists(&home.join(item))? {
             archive
                 .append_home(Path::new(item))
@@ -132,12 +136,14 @@ async fn pack(
             items.push(format!("gobby/{item}"));
         }
     }
+    check_pack_cancel(cancel)?;
     if exists(&files_home)? {
         archive
             .append_files_home()
             .map_err(|error| error.to_string())?;
         items.push("gobby/files".into());
     }
+    check_pack_cancel(cancel)?;
     if !options.no_docker {
         println!(
             "  Skipped Docker volume export. Use the Python command to include Docker volumes."
@@ -154,13 +160,22 @@ async fn pack(
     archive
         .append_manifest(manifest.to_string().as_bytes())
         .map_err(|error| error.to_string())?;
-    archive.publish().map_err(|error| error.to_string())?;
+    archive
+        .publish_with_cancel(cancel)
+        .map_err(|error| error.to_string())?;
     let size = fs::metadata(&output)
         .map_err(|error| error.to_string())?
         .len();
     println!("\nPacked: {} ({})", output.display(), human_size(size));
     println!("Warning: pack archives contain secrets; keep this file private.");
     Ok(0)
+}
+
+fn check_pack_cancel(cancel: &CancelSignal) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("Pack was interrupted before the archive was published".into());
+    }
+    Ok(())
 }
 
 async fn unpack(

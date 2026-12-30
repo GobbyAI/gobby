@@ -134,13 +134,18 @@ impl<'a> PackArchive<'a> {
     }
 
     pub fn publish(self) -> Result<(), ArchiveError> {
+        self.publish_with_cancel(&CancelSignal::new())
+    }
+
+    /// Finish the archive and replace the destination unless cancellation was requested.
+    pub fn publish_with_cancel(self, cancel: &CancelSignal) -> Result<(), ArchiveError> {
         require_claim(self.claim.gobby_home(), self.claim)?;
         self.writer
             .ok_or(ArchiveError::FailedStage)?
             .into_inner()?
             .finish()?;
         self.staged
-            .publish_replacing(self.claim, &self.files_home)?;
+            .publish_replacing(self.claim, &self.files_home, cancel)?;
         Ok(())
     }
 }
