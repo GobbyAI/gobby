@@ -33,8 +33,12 @@ fn enrollment_settlement_keeps_referenced_pins() {
             _ => unreachable!(),
         };
         durable_replace(&bootstrap, document.as_bytes(), 0o600).unwrap();
-        let outcome =
-            enrollment.settle(minted_id, Some(&pending_pin), anyhow!("write interrupted"));
+        let outcome = enrollment.settle(
+            minted_id,
+            Some(&pending_pin),
+            Some(b"prior pin"),
+            anyhow!("write interrupted"),
+        );
         match scenario {
             "prior" => {
                 assert!(matches!(outcome, Publication::RolledBack(_)));

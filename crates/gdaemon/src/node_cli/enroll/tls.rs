@@ -6,12 +6,28 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gobby_daemon::front_door::tls::{fingerprint, uncovered_names};
 use reqwest::Url;
+#[cfg(test)]
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, rustls};
+
+// The pre-fix test baseline uses the same trust-anchor behavior as the client.
+#[cfg(test)]
+pub(super) struct ApprovedLeaf;
+
+#[cfg(test)]
+impl ApprovedLeaf {
+    pub(super) fn new(certificate: CertificateDer<'static>) -> Result<Arc<WebPkiServerVerifier>> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate)?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        Ok(WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider).build()?)
+    }
+}
 
 pub(super) async fn approved_pin(
     hub: &Url,

@@ -17,7 +17,7 @@ mod tests;
 
 pub(super) struct LocalEnrollment {
     bootstrap: PathBuf,
-    pem: PathBuf,
+    tls: PathBuf,
     pub(super) hub: Url,
     pub(super) prior_key_id: Option<Uuid>,
 }
@@ -37,7 +37,7 @@ impl LocalEnrollment {
             .context("bootstrap.yaml has no home directory")?;
         private_dir(home)?;
         let mut enrollment = Self {
-            pem: home.join("tls/hub.pem"),
+            tls: home.join("tls"),
             bootstrap,
             hub: Url::parse(hub)
                 .map_err(|_| anyhow::anyhow!("--hub must be an HTTP or HTTPS URL"))?,
@@ -96,21 +96,23 @@ impl LocalEnrollment {
             Ok(inputs) => inputs,
             Err(error) => return Publication::RolledBack(error),
         };
+        let pem = self.tls.join("hub.pem");
         let write = || -> Result<()> {
             if let Some(pin) = pin {
-                private_dir(
-                    self.pem
-                        .parent()
-                        .context("hub pin has no parent directory")?,
-                )?;
-                durable_replace(&self.pem, pin, 0o600).context("write hub certificate")?;
+                private_dir(&self.tls)?;
+                durable_replace(&pem, pin, 0o600).context("write hub certificate")?;
             }
             durable_replace(&self.bootstrap, document.as_bytes(), 0o600)
                 .context("write bootstrap.yaml")
         };
         match write() {
             Ok(()) => Publication::Published,
-            Err(error) => self.settle(minted.id, pin.is_some(), previous_pin.as_deref(), error),
+            Err(error) => self.settle(
+                minted.id,
+                pin.map(|_| pem.as_path()),
+                previous_pin.as_deref(),
+                error,
+            ),
         }
     }
 
@@ -125,8 +127,9 @@ impl LocalEnrollment {
             key_id(&current) == self.prior_key_id,
             "the prior enrollment changed during this request"
         );
+        let pem = self.tls.join("hub.pem");
         let previous_pin = if pin.is_some() {
-            let previous = optional_read(&self.pem).context("read prior hub certificate")?;
+            let previous = optional_read(&pem).context("read prior hub certificate")?;
             if let Some(bytes) = previous.as_deref() {
                 std::str::from_utf8(bytes).context("prior hub certificate is not UTF-8")?;
             }
@@ -148,7 +151,7 @@ impl LocalEnrollment {
             insert(
                 &mut current,
                 "hub_cert",
-                self.pem.to_str().context("hub pin path is not UTF-8")?,
+                pem.to_str().context("hub pin path is not UTF-8")?,
             );
         } else {
             current.shift_remove("hub_cert");
@@ -159,7 +162,7 @@ impl LocalEnrollment {
     fn settle(
         &self,
         minted_id: Uuid,
-        pinned: bool,
+        pending_pin: Option<&Path>,
         previous_pin: Option<&[u8]>,
         error: anyhow::Error,
     ) -> Publication {
@@ -170,10 +173,11 @@ impl LocalEnrollment {
         if key_id(&current) == Some(minted_id) {
             return Publication::Committed(error);
         }
-        if pinned {
+        if pending_pin.is_some() {
+            let pem = self.tls.join("hub.pem");
             let restored = match previous_pin {
-                Some(previous) => durable_replace(&self.pem, previous, 0o600),
-                None => remove_pin(&self.pem),
+                Some(previous) => durable_replace(&pem, previous, 0o600),
+                None => remove_pin(&pem),
             };
             if let Err(settlement) = restored.context("restore prior hub certificate") {
                 return Publication::Unresolved(settlement);

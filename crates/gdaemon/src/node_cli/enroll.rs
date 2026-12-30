@@ -161,13 +161,20 @@ async fn verified(response: Response, machine_id: Uuid, prior: Option<Uuid>) -> 
         "the hub refused enrollment (HTTP {}).",
         status.as_u16()
     );
-    let bytes = response
+    let bytes = read_reply(response, std::num::NonZeroU64::MAX).await?;
+    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    verified_body(&body, machine_id, prior)
+}
+
+async fn read_reply(
+    response: Response,
+    _limit: std::num::NonZeroU64,
+) -> Result<hyper::body::Bytes> {
+    response
         .bytes()
         .await
         .map_err(reqwest::Error::without_url)
-        .context("read hub enrollment reply")?;
-    let body = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
-    verified_body(&body, machine_id, prior)
+        .context("read hub enrollment reply")
 }
 
 fn verified_body(body: &Value, machine_id: Uuid, prior: Option<Uuid>) -> Result<MintedKey> {
