@@ -1,6 +1,7 @@
 //! Hub backup orchestration.
 
 use std::{
+    collections::BTreeMap,
     fs, io,
     io::{Read as _, Write as _},
     os::unix::ffi::OsStrExt as _,
@@ -23,7 +24,7 @@ use super::manifest::{
     STORE_KEYS, StoreRecord, VerificationState, write_manifest,
 };
 use super::restore::{FILES_PATH, claim, prove_target};
-use super::verify::{VerifyContext, verify_store};
+use super::verify::{ProofFailure, VerifyContext, verify_store};
 use super::{falkordb, postgres, qdrant, volumes};
 use crate::files_archive::{HomeClaim, restore::verify_archive, write::archive_files_home};
 use crate::postgres_backup::{HubDatabase, PostgresBackup};
@@ -182,6 +183,7 @@ pub async fn run(
     manifest.artifacts.push(files_artifact);
     manifest.artifacts.extend(ancillary);
 
+    let mut failures = BTreeMap::new();
     for (kind, image) in [
         ("postgres", request.images.postgres),
         ("qdrant", request.images.qdrant),
@@ -207,9 +209,14 @@ pub async fn run(
                 store.details.extend(details);
             }
             Err(error) => {
+                let failure = ProofFailure::from_error(&error);
                 store
                     .details
                     .insert("verification_error".into(), json!(error.kind().to_string()));
+                store
+                    .details
+                    .insert("verification_failure".into(), json!(failure.to_string()));
+                failures.insert(kind, failure);
             }
         }
         if cancel.is_cancelled() {
@@ -225,6 +232,7 @@ pub async fn run(
         stage,
         request.output,
         &manifest,
+        &failures,
         sync_parent_directory,
     )?;
     Ok(manifest)
@@ -360,7 +368,14 @@ fn finish_backup_with_parent_sync(
     sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
 ) -> Result<(), String> {
     let mut stage = StagingBackup::open(stage).map_err(publication_error)?;
-    finish_staging(claim, &mut stage, output, manifest, sync_parent)
+    finish_staging(
+        claim,
+        &mut stage,
+        output,
+        manifest,
+        &BTreeMap::new(),
+        sync_parent,
+    )
 }
 
 fn finish_staging(
@@ -368,32 +383,50 @@ fn finish_staging(
     stage: &mut StagingBackup,
     output: &Path,
     manifest: &HubBackupManifest,
+    failures: &BTreeMap<&str, ProofFailure>,
     sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
 ) -> Result<(), String> {
     if !claim.holds_home(claim.gobby_home()) {
         return Err("Maintenance claim does not hold this Gobby home".into());
     }
     check_staging(stage)?;
-    let failure = if let Some(store) = STORE_KEYS.into_iter().find(|name| {
-        manifest.stores.get(*name).is_none_or(|store| {
-            !store.archive_verified.verified || !store.restore_verified.verified
+    let failed_stores: Vec<_> = STORE_KEYS
+        .into_iter()
+        .filter(|name| {
+            manifest.stores.get(*name).is_none_or(|store| {
+                !store.archive_verified.verified || !store.restore_verified.verified
+            })
         })
-    }) {
-        Some((store, "store proof did not pass".to_owned()))
+        .collect();
+    let failure = if let Some(first) = failed_stores.first() {
+        let message = failed_stores
+            .iter()
+            .map(|store| match failures.get(store) {
+                Some(failure) => format!("{store} verification failed {failure}"),
+                None => format!("{store} verification failed at proof (unverified)"),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some((*first, message))
     } else {
         verify_artifacts(stage.path(), &manifest.artifacts)
             .err()
-            .map(|error| ("artifacts", error.to_string()))
+            .map(|error| {
+                (
+                    "artifacts",
+                    format!("artifacts verification failed: {error}"),
+                )
+            })
     };
     check_staging(stage)?;
-    if let Some((check, detail)) = failure {
+    if let Some((check, message)) = failure {
         stage.retain();
         return Err(retain_unverified(
             stage,
             output,
             manifest,
             check,
-            &detail,
+            message,
             sync_parent,
         ));
     }
@@ -428,12 +461,11 @@ fn retain_unverified(
     output: &Path,
     manifest: &HubBackupManifest,
     check: &str,
-    detail: &str,
+    mut message: String,
     sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
 ) -> String {
     use std::ffi::{OsStr, OsString};
 
-    let mut message = format!("{check} verification failed: {detail}");
     if let Err(error) = write_manifest(manifest, &stage.path().join("manifest.unverified.json")) {
         message.push_str(&format!(
             ". Could not write the unverified backup manifest: {error}"
@@ -512,6 +544,7 @@ mod tests {
     }
 
     use std::{
+        collections::BTreeMap,
         fs,
         io::{self, Write},
         os::unix::fs::PermissionsExt,
@@ -608,6 +641,7 @@ mod tests {
             &mut stage,
             &output,
             &manifest,
+            &BTreeMap::new(),
             sync_parent_directory,
         )
         .expect_err("staging identity changed");
@@ -677,6 +711,58 @@ mod tests {
                 .is_file()
         );
         assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn publication_displays_the_verifier_stage_and_numeric_exit_code()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{ProofFailure, StagingBackup, finish_staging, sync_parent_directory};
+        use crate::hub_backup::verify::ProofStage;
+
+        for (stage, code, expected) in [
+            (
+                ProofStage::Readiness,
+                42,
+                "qdrant verification failed at readiness (exit 42)",
+            ),
+            (
+                ProofStage::Start,
+                127,
+                "qdrant verification failed at start (exit 127)",
+            ),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().canonicalize()?;
+            let home = root.join("home");
+            fs::create_dir(&home)?;
+            let claim = maintenance_claim(&home)?;
+            let output = root.join("backup");
+            let mut backup = StagingBackup::create(&output)?;
+            let mut manifest = fixture(backup.path())?;
+            manifest
+                .stores
+                .get_mut("qdrant")
+                .unwrap()
+                .restore_verified
+                .verified = false;
+            let error = ProofFailure::exit(stage, code, "fixture internal raw process text");
+            let failures = BTreeMap::from([("qdrant", ProofFailure::from_error(&error))]);
+            let error = finish_staging(
+                &claim,
+                &mut backup,
+                &output,
+                &manifest,
+                &failures,
+                sync_parent_directory,
+            )
+            .expect_err("a stopped verifier must prevent publication");
+            let (message, retained) = error
+                .split_once(". Unverified backup retained at ")
+                .expect("the failure must name the retained backup");
+            assert_eq!(message, expected);
+            assert!(Path::new(retained).is_dir());
+        }
         Ok(())
     }
 
