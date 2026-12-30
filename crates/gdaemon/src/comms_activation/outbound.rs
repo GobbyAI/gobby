@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
 use gobby_comms::adapter::{AdapterError, OutboundAttachment, OutboundMessage};
+use gobby_comms::attachment_send::positive_setting;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction, python_isoformat};
 use gobby_comms::outbound::{
     OutboundFile, OutboundResult, agent_metadata, effective_metadata, finish_outbound,
@@ -32,8 +33,27 @@ use super::telegram;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-fn check_attachment_size(_: &ConfigEpoch, _: &str, _: u64) -> Result<(), Unsent> {
+/// The active byte limit for native outbound attachments on this platform.
+pub fn outbound_attachment_limit(epoch: &ConfigEpoch, platform: &str) -> Option<u64> {
+    let key = match platform {
+        "telegram" => "communications.outbound_attachment_limits.telegram",
+        "slack" => "communications.outbound_attachment_limits.slack",
+        "discord" => "communications.outbound_attachment_limits.discord",
+        "email" => "communications.outbound_attachment_limits.email",
+        "sms" => "communications.outbound_attachment_limits.sms",
+        "teams" => "communications.outbound_attachment_limits.teams",
+        _ => "communications.outbound_attachment_limits.default",
+    };
+    positive_setting(epoch, key)
+}
+
+fn check_attachment_size(epoch: &ConfigEpoch, platform: &str, size: u64) -> Result<(), Unsent> {
+    let limit = outbound_attachment_limit(epoch, platform).ok_or(Unsent::Unavailable)?;
+    if size > limit {
+        return Err(Unsent::Invalid(format!(
+            "File size {size} exceeds {platform} limit of {limit} bytes"
+        )));
+    }
     Ok(())
 }
 
@@ -319,6 +339,11 @@ impl NativeSend {
         metadata: Map<String, Value>,
         file: NewFile,
     ) -> Result<(CommsMessage, OutboundFile), Unsent> {
+        check_attachment_size(
+            &self.0.config.borrow(),
+            &channel.config.channel_type,
+            file.bytes.len() as u64,
+        )?;
         let mut outgoing = self
             .prepare(&channel.config, session, caption, metadata, true)
             .await?;
