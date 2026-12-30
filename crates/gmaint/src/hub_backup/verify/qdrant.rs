@@ -489,3 +489,31 @@ impl<'a> Endpoint<'a> {
             .ok_or_else(|| invalid("missing scratch Qdrant response result"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_stops_at_the_deadline_without_a_response() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let cancel = CancelSignal::new();
+        let endpoint = Endpoint::new(listener.local_addr()?.port(), "fixture-key", &cancel)?;
+        let started = Instant::now();
+        let ready = endpoint.ready();
+        tokio::pin!(ready);
+        let (_silent_peer, _) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            result = &mut ready => panic!("readiness finished before connecting: {result:?}"),
+        };
+        let error = tokio::time::timeout(Duration::from_secs(121), ready)
+            .await
+            .expect("one request cannot extend the readiness deadline")
+            .expect_err("a silent peer cannot become ready");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_secs(120));
+        Ok(())
+    }
+}

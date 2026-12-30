@@ -643,6 +643,44 @@ mod tests {
     }
 
     #[test]
+    fn publication_reports_all_failed_stores_without_exposing_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let home = root.join("home");
+        fs::create_dir(&home)?;
+        let claim = maintenance_claim(&home)?;
+        let output = root.join("backup");
+        let stage = create_staging_directory(&output)?;
+        let mut manifest = fixture(&stage)?;
+        let volumes = manifest.stores.get_mut("volumes").unwrap();
+        volumes.archive_verified.verified = false;
+        let qdrant = manifest.stores.get_mut("qdrant").unwrap();
+        qdrant.restore_verified.verified = false;
+        qdrant.details.insert(
+            "verification_error".into(),
+            serde_json::json!("fixture raw stderr with sensitive collection metadata"),
+        );
+
+        let error = super::finish_backup(&claim, &stage, &output, &manifest)
+            .expect_err("failed stores must prevent publication");
+        let (failures, retained) = error
+            .split_once(". Unverified backup retained at ")
+            .expect("the failure must name the retained backup");
+        assert_eq!(
+            failures,
+            "qdrant verification failed at proof (unverified); volumes verification failed at proof (unverified)"
+        );
+        assert!(
+            Path::new(retained)
+                .join("manifest.unverified.json")
+                .is_file()
+        );
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_parent_sync_keeps_the_backup() -> Result<(), Box<dyn std::error::Error>> {
         for damaged in [None, Some("manifest"), Some("artifact"), Some("parent")] {
             let temp = tempfile::tempdir()?;

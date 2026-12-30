@@ -164,15 +164,19 @@ container|inspect)
         settings=$(printf ',"NetworkSettings":{"Ports":{%s%s},"Networks":{"%s":{"NetworkID":"%s"}%s}}' \
             "$binding" "$extra_port" "$network" "$FIXTURE_NETWORK" "$extra_network")
     fi
-    printf '[{"Id":"%s","Name":"/%s","Config":{"Labels":{"io.gobby.disposable":"%s","io.gobby.run-id":"%s"%s}}%s}]\n' \
-        "$id" "$name" "$disposable" "$nonce" "$compose" "$settings"
+    state='"Running":true,"Status":"running","ExitCode":0'
+    if [ "$FIXTURE_OWNERSHIP" = ready-exited ]; then
+        state='"Running":false,"Status":"exited","ExitCode":42'
+    fi
+    printf '[{"Id":"%s","Name":"/%s","Config":{"Labels":{"io.gobby.disposable":"%s","io.gobby.run-id":"%s"%s}},"State":{%s}%s}]\n' \
+        "$id" "$name" "$disposable" "$nonce" "$compose" "$state" "$settings"
     ;;
 rm)
     for target do :; done
     printf '%s\n' "$target" >> "$FIXTURE_ROOT/removals"
     [ "$target" = "$FIXTURE_ID" ] || exit 93
     case "$FIXTURE_OWNERSHIP" in
-        owned|network-nonce|run-failed-owned|public-port|extra-port|extra-network|empty-host|missing-port|server-error|redirect|cancel-run-owned|container-wrong-absence|network-wrong-absence) ;;
+        owned|network-nonce|run-failed-owned|public-port|extra-port|extra-network|empty-host|missing-port|server-error|ready-close-once|ready-unauthorized|ready-exited|redirect|cancel-run-owned|container-wrong-absence|network-wrong-absence) ;;
         *) exit 93 ;;
     esac
     : > "$FIXTURE_ROOT/removed"
@@ -411,15 +415,18 @@ async fn qdrant_fixture_with_redirect(
     let requests = Arc::new(AtomicUsize::new(0));
     let request_count = requests.clone();
     let fail = ownership == "server-error";
+    let close_once = matches!(ownership, "ready-close-once" | "ready-exited");
+    let unauthorized = ownership == "ready-unauthorized";
     let task = tokio::spawn(async move {
         loop {
             let (stream, _) = server.accept().await?;
-            request_count.fetch_add(1, Ordering::Relaxed);
+            let attempt = request_count.fetch_add(1, Ordering::Relaxed);
             let mut socket = BufReader::new(stream);
             let mut line = String::new();
             socket.read_line(&mut line).await?;
             let path = line.split_whitespace().nth(1).unwrap_or_default();
             let count_request = path.ends_with("/count");
+            let readiness_request = path == "/readyz";
             let result = match path {
                 "/" | "/readyz" => json!(true),
                 "/collections/memory/points/count" => json!({"count": 1}),
@@ -451,7 +458,11 @@ async fn qdrant_fixture_with_redirect(
             let mut request_body = vec![0; content_length];
             socket.read_exact(&mut request_body).await?;
             let expected_key = fs::read_to_string(&key_file)?;
-            if key.as_deref() != Some(expected_key.as_str()) {
+            if readiness_request && close_once && attempt == 0 {
+                continue;
+            }
+            if key.as_deref() != Some(expected_key.as_str()) || (readiness_request && unauthorized)
+            {
                 socket.get_mut().write_all(
                     b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 ).await?;
@@ -544,12 +555,15 @@ async fn mismatches_fail_their_store() {
         "{error}"
     );
 
-    for (points, expected) in [
-        (2, "expected 2 points, got 1"),
-        (1, "source content digest"),
+    let source_digest =
+        qdrant_points_digest(&[json!({"id": 1, "vector": [1], "payload": {"source": true}})])
+            .unwrap();
+    for (points, expected, expected_requests) in [
+        (2, "expected 2 points, got 1", 2),
+        (1, "source content digest", 3),
     ] {
-        let (fixture, _, _, server) = qdrant_fixture("owned").await;
-        let manifest = qdrant(&fixture, points, &"0".repeat(64));
+        let (fixture, _, requests, server) = qdrant_fixture("owned").await;
+        let manifest = qdrant(&fixture, points, &source_digest);
         let result = fixture.verify("qdrant", &manifest).await;
         server.abort();
         if let Ok(finished) = server.await {
@@ -563,6 +577,7 @@ async fn mismatches_fail_their_store() {
             "{error}"
         );
         assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
     }
 }
 
@@ -596,6 +611,9 @@ async fn matching_qdrant_snapshot_is_verified_in_its_own_container() {
     assert_eq!(proof["content_digests_verified"]["memory"], digest);
     assert_eq!(fixture.calls("qdrant-mounted"), "synthetic snapshot");
     let calls = fixture.calls("calls");
+    assert!(calls.contains(&format!(
+        "<--entrypoint>\n</qdrant/qdrant>\n<{IMAGE_ID}>\n<--snapshot>\n</gobby-verify.snapshot:memory>"
+    )));
     assert!(calls.contains(&format!("<container>\n<inspect>\n<{CONTAINER_ID}>")));
     let key = fixture.calls("qdrant-key");
     assert!(key.len() >= 32);
@@ -608,6 +626,56 @@ async fn matching_qdrant_snapshot_is_verified_in_its_own_container() {
     assert!(!calls.contains("<--internal>"));
     assert!(fixture.state.path().join("network-removed").exists());
     assert_isolated(&calls, NETWORK_ID, Some("127.0.0.1::6333"));
+}
+
+#[tokio::test]
+async fn qdrant_retries_readiness_after_the_peer_closes_without_a_response() {
+    let (fixture, _, requests, server) = qdrant_fixture("ready-close-once").await;
+    let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
+    let result = fixture
+        .verify("qdrant", &qdrant(&fixture, 1, &digest))
+        .await;
+    server.abort();
+    if let Ok(finished) = server.await {
+        finished.expect("fixture server must handle every request");
+    }
+    let (status, _) = result.expect("the second readiness request must allow verification");
+    assert!(status.verified);
+    assert_eq!(requests.load(Ordering::Relaxed), 4);
+    assert!(fixture.state.path().join("network-removed").is_file());
+}
+
+#[tokio::test]
+async fn qdrant_does_not_retry_unauthorized_readiness() {
+    let (fixture, _, requests, server) = qdrant_fixture("ready-unauthorized").await;
+    let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
+    let result = fixture
+        .verify("qdrant", &qdrant(&fixture, 1, &digest))
+        .await;
+    server.abort();
+    if let Ok(finished) = server.await {
+        finished.expect("fixture server must handle every request");
+    }
+    result.expect_err("an unauthorized readiness response cannot verify");
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert!(fixture.state.path().join("network-removed").is_file());
+}
+
+#[tokio::test]
+async fn qdrant_reports_the_exit_code_of_a_stopped_verifier() {
+    let (fixture, _, requests, server) = qdrant_fixture("ready-exited").await;
+    let digest = qdrant_points_digest(&[json!({"id": 1, "vector": [1]})]).unwrap();
+    let result = fixture
+        .verify("qdrant", &qdrant(&fixture, 1, &digest))
+        .await;
+    server.abort();
+    if let Ok(finished) = server.await {
+        finished.expect("fixture server must handle every request");
+    }
+    let error = result.expect_err("a stopped verifier cannot verify");
+    assert!(error.to_string().contains("exit 42"), "{error}");
+    assert!(requests.load(Ordering::Relaxed) <= 1);
+    assert!(fixture.state.path().join("network-removed").is_file());
 }
 
 #[tokio::test]
