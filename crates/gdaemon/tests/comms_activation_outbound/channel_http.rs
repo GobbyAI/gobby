@@ -330,6 +330,24 @@ async fn an_update_keeps_only_the_start_of_an_unchanged_target() -> Result<()> {
     Ok(())
 }
 
+/// #27264 S7, row 26: a new channel takes no start from the request either.
+#[tokio::test]
+async fn a_new_channel_takes_no_start_from_the_request() -> Result<()> {
+    let rig = ChannelRig::open().await?;
+    let forged = json!({"dm:1": {"session": Uuid::new_v4(), "device": 1, "inode": 2,
+                                 "offset": 0, "attached_at": "2026-01-02T03:04:05Z"}});
+    let config = json!({"bot_token": "$secret:FIXTURE_TOKEN", "note": "kept",
+                        "telegram_agent_target_starts": forged});
+    let body = json!({"channel_type": "telegram", "name": "http-forged", "config": config});
+    let (status, answer) = rig.ask(Method::POST, CHANNELS, body).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        rig.named("http-forged").await?["config_json"],
+        json!({"bot_token": "$secret:FIXTURE_TOKEN", "note": "kept"})
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_disabled_channel_loses_its_adapter_and_an_enabled_one_gets_it_back() -> Result<()> {
     let rig = ChannelRig::open().await?;

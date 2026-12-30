@@ -2,6 +2,7 @@
 //! back without one.
 
 use gobby_comms::channels::{ChannelUpdate, CommsChannels};
+use gobby_comms::model::ChannelConfig;
 use gobby_daemon::comms_activation::channel_owner::{NativeChannelParts, NativeChannels};
 use gobby_sessions::transcript_mirror::MirrorError;
 
@@ -63,6 +64,93 @@ async fn a_hold_is_refused_for_good_only_by_another_messages_row() -> Result<()>
         "{unavailable:?}"
     );
     rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// A session attached to the chat while its transcript has `size` bytes, and its channel.
+async fn attached_at_size(size: usize) -> Result<(Rig, TelegramLoopback, Uuid, ChannelConfig)> {
+    let (rig, telegram, session) = rig_with_channel(false).await?;
+    let transcript = rig.home.path().canonicalize()?.join("attached.jsonl");
+    std::fs::write(&transcript, vec![b'x'; size])?;
+    rig.set_transcript(session, &transcript).await?;
+    let channel = store::channel_by_name(&rig.pool, "native-transcript")
+        .await?
+        .context("stored transcript channel")?;
+    let project = serde_json::from_value(channel.config_json["operator_project_id"].clone())?;
+    let operator = rig.activation.operator_io().context("native operator")?;
+    bind_session(
+        &binding_registry(operator)?,
+        binding_context(&rig, project, session),
+        &channel,
+        session,
+    )
+    .await?;
+    Ok((rig, telegram, session, channel))
+}
+
+/// Row 24: byte 0 is a known start, which an unknown one is not.
+#[tokio::test]
+async fn an_attachment_to_an_empty_transcript_has_a_known_start() -> Result<()> {
+    let (rig, _telegram, session, _channel) = attached_at_size(0).await?;
+    let known = rig
+        .activation
+        .new_transcript_mirror()
+        .transcript_mirror_start_offset(&session.to_string())
+        .await?
+        .context("the attachment has a start")?;
+    assert_eq!((known.offset, known.expired), (0, false));
+    rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+/// Row 25: until a new owner has restored a chat, the session its stored target names answers a
+/// retryable error, so no pass moves past its replies. A session without a target, and one
+/// whose channel is disabled, go on.
+#[tokio::test]
+async fn a_new_owner_reads_no_start_before_it_restored_the_chat() -> Result<()> {
+    let (rig, telegram, session, channel) = attached_at_size(500).await?;
+    let project = rig.project().await?;
+    let unattached = rig.session(project, "active", "codex", None).await?;
+    rig.activation.runtime().stop().await;
+
+    let restarted = restart_transcript_owner(&rig, &telegram)?;
+    let mirror = restarted.new_transcript_mirror();
+    let session_id = session.to_string();
+    let early = mirror.transcript_mirror_start_offset(&session_id).await;
+    assert!(matches!(early, Err(MirrorError::Failed(_))), "{early:?}");
+    let other = mirror
+        .transcript_mirror_start_offset(&unattached.to_string())
+        .await?;
+    assert_eq!(other, None, "a session no target names");
+
+    for (enabled, waits) in [(false, false), (true, true)] {
+        rig.pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE comms_channels SET enabled = $2 WHERE id = $1",
+                &[&channel.id, &enabled],
+            )
+            .await?;
+        let answer = mirror.transcript_mirror_start_offset(&session_id).await;
+        assert_eq!(answer.is_err(), waits, "enabled {enabled}: {answer:?}");
+    }
+
+    let stored = store::channel_by_name(&rig.pool, &channel.name)
+        .await?
+        .context("enabled transcript channel")?;
+    restarted
+        .operator_io()
+        .context("restarted native operator")?
+        .start_channel(&stored)
+        .await
+        .map_err(sink_failure)?;
+    let known = mirror
+        .transcript_mirror_start_offset(&session_id)
+        .await?
+        .context("the restored holder has a start")?;
+    assert_eq!((known.offset, known.expired), (500, false));
+    restarted.runtime().stop().await;
     Ok(())
 }
 
