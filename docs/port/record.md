@@ -5785,6 +5785,7 @@ Differences from Python's `embed_all_tools`:
 
 <!-- gport:kept debt:V1B -->
 - `gobby ui sign-in-link` stays dormant until the daemon listener identity proof used by #27368 guards its credentialed mint request. A loopback address alone does not establish listener identity.
+- `gobby ui status` says that the handler `points to another proxy` when Tailscale serves something other than a proxy, such as files or text, on Gobby's path (`crates/gcore/src/tailscale/serve.rs`, `route_status`). Python leaves such handlers out when it reads the Tailscale status, so it says that the handler `is missing` (`src/gobby/ui_exposure.py`). Neither treats the route as Gobby's.
 <!-- gport:end debt:V1B -->
 
 ### V2: Verbs 3: tasks and plans
