@@ -1,8 +1,35 @@
 {
   "transcript": {
-    "source": "codex",
+    "source": "claude",
     "external_id": "fixture-run",
-    "transcript_path": "/node/home/.codex/sessions/rollout-fixture.jsonl"
+    "transcript_path": "/node/home/.claude/projects/fixture/run.jsonl"
+  },
+  "assistant_record": {
+    "type": "assistant",
+    "timestamp": "2026-08-27T12:00:00+00:00",
+    "message": {
+      "id": "fixture-reply",
+      "role": "assistant",
+      "model": "fixture-model",
+      "usage": {
+        "input_tokens": 12,
+        "output_tokens": 4
+      },
+      "content": [
+        {
+          "type": "text",
+          "text": "fixture response"
+        },
+        {
+          "type": "tool_use",
+          "id": "fixture-call",
+          "name": "fixture_tool",
+          "input": {
+            "path": "example.txt"
+          }
+        }
+      ]
+    }
   },
   "cases": [
     {
@@ -24,16 +51,6 @@
         "offset": 0,
         "limit": 20,
         "max_span": null
-      },
-      "result": {
-        "transcript_window": {
-          "groups": [],
-          "returned_count": 0,
-          "total_groups": 0,
-          "parsed_message_count": 0,
-          "degraded": false,
-          "degraded_reason": null
-        }
       }
     },
     {
@@ -42,9 +59,6 @@
         "query": "fixture",
         "limit": 5,
         "full_content": false
-      },
-      "result": {
-        "transcript_matches": []
       }
     },
     {
@@ -67,9 +81,14 @@
     },
     {
       "command": "transcript.compact_boundary",
-      "query": {},
+      "query": {
+        "source": "codex",
+        "transcript_path": "/node/home/.codex/sessions/rollout-fixture.jsonl",
+        "since": "2026-08-27T11:59:00+00:00",
+        "deadline": "2026-08-27T12:01:00+00:00"
+      },
       "result": {
-        "compact_boundary": null
+        "compact_boundary": true
       }
     },
     {
@@ -79,14 +98,6 @@
       },
       "result": {
         "transcript_page": {
-          "message_stats": {
-            "message_count": 0,
-            "turn_count": 0,
-            "tool_call_count": 0,
-            "last_assistant_content": null
-          },
-          "token_events": [],
-          "unmodeled_observations": [],
           "next_offset": 3,
           "eof": true,
           "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

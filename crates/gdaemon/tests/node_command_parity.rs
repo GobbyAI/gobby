@@ -2,6 +2,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use gobby_daemon::node_commands::{CONTRACT_VERSION, round_trip_json};
+use gobby_sessions::transcripts::{
+    message_stats::compute_message_stats,
+    observations::collect_observations,
+    parser::{CliFormat, TranscriptParser},
+    protocol::TranscriptRecord,
+    render::render_transcript,
+    search::search_messages,
+    window::WindowResult,
+};
 use serde_json::{Value, json};
 
 /// The version 3 commands and one reply per outcome.
@@ -91,11 +100,36 @@ fn v4_checkout_read_round_trips() {
 }
 
 #[test]
-fn all_seven_transcript_contracts_round_trip() {
+fn transcript_commands_round_trip() {
     let corpus: Value =
         serde_json::from_str(include_str!("fixtures/node_commands/transcript.json"))
             .expect("transcript corpus");
     let cases = corpus["cases"].as_array().expect("transcript cases");
+    let session = "fixture-run";
+    let format = CliFormat::Claude;
+    let mut parser = TranscriptParser::new(format, Some(session), None, chrono::Utc::now);
+    let records = parser.parse_lines(&corpus["assistant_record"].to_string(), 0);
+    let groups = render_transcript(format, session, &records);
+    let matches = search_messages(format, session, &records, "fixture response", 1, false);
+    let observations = collect_observations(Some(session), "claude", &records);
+    let (message, usage) = records
+        .iter()
+        .find_map(|record| match record {
+            TranscriptRecord::Message(message) => message.usage.map(|usage| (message, usage)),
+            _ => None,
+        })
+        .expect("the provider's assistant response carries token usage");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(matches.len(), 1);
+    assert_eq!(observations.len(), 1);
+    let window = WindowResult {
+        groups,
+        returned_count: 1,
+        total_groups: 1,
+        parsed_message_count: records.len(),
+        degraded: false,
+        degraded_reason: None,
+    };
     let request_id = "c1111111-1111-4111-8111-111111111111";
     let mut commands = Vec::new();
     for case in cases {
@@ -110,12 +144,38 @@ fn all_seven_transcript_contracts_round_trip() {
             "command": name,
             "payload": payload,
         });
+        let result = match name {
+            "transcript.window" => json!({"transcript_window": window}),
+            "transcript.search" => json!({"transcript_matches": matches}),
+            "transcript.process" => {
+                let mut result = case["result"].clone();
+                let page = &mut result["transcript_page"];
+                page["message_stats"] = json!(compute_message_stats(format, &records));
+                page["unmodeled_observations"] = json!(observations);
+                page["token_events"] = json!([{
+                    "message_id": message.message_id,
+                    "source": "claude",
+                    "origin": "transcript",
+                    "model": message.model,
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "cache_creation_tokens": usage.cache_creation_tokens,
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "event_at": message.timestamp,
+                    "context_window": null,
+                    "metadata": null,
+                    "api_calls": null,
+                }]);
+                result
+            }
+            _ => case["result"].clone(),
+        };
         let reply = json!({
             "type": "reply",
             "v": CONTRACT_VERSION,
             "request_id": request_id,
             "ok": true,
-            "result": case["result"],
+            "result": result,
         });
         for (kind, frame) in [("command", &command), ("reply", &reply)] {
             let encoded = round_trip_json(kind, &frame.to_string())
