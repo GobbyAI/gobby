@@ -29,6 +29,9 @@ pub trait RunProcesses: ProcessTable {
     /// The pids whose arguments name `session`.
     fn naming(&self, session: Uuid) -> Vec<i32>;
 
+    /// The process group of `pid`, or `None` when it cannot be read.
+    fn group(&self, pid: i32) -> Option<i32>;
+
     /// Sends `signal` to the process's whole group, only while the pid is still the run's
     /// process and started at `started`. In the daemon's own group it reaches the process
     /// alone.

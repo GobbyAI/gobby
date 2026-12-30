@@ -49,6 +49,10 @@ impl RunProcesses for Untouched {
         panic!("searched for {session}")
     }
 
+    fn group(&self, pid: i32) -> Option<i32> {
+        panic!("read the group of {pid}")
+    }
+
     fn signal_group(
         &self,
         process: &AgentProcess<'_>,
@@ -68,6 +72,8 @@ struct Fake {
     /// What a signal that does not end it leaves behind.
     after: ProcessIdentity,
     outcome: SignalOutcome,
+    /// The process that leads its group; `None` when it leads its own.
+    leader: Option<i32>,
 }
 
 impl Fake {
@@ -77,6 +83,7 @@ impl Fake {
             ends_on: EVERY.to_vec(),
             after: identity,
             outcome: SignalOutcome::Sent,
+            leader: None,
         }
     }
 
@@ -128,14 +135,18 @@ impl FakeProcesses {
 impl ProcessTable for FakeProcesses {
     fn inspect(&self, process: &AgentProcess<'_>) -> ProcessIdentity {
         assert_eq!(process.provider, "fixture");
-        if process.session.is_none() {
-            return ProcessIdentity::Unverifiable;
-        }
-        assert_eq!(process.session, Some(session_for(RUN)));
         let table = self.table.lock().expect("process table");
-        table
+        let found = table
             .get(&process.pid)
-            .map_or(ProcessIdentity::Exited, |found| found.identity)
+            .map_or(ProcessIdentity::Exited, |found| found.identity);
+        match process.session {
+            _ if found == ProcessIdentity::Exited => found,
+            None => ProcessIdentity::Unverifiable,
+            Some(session) => {
+                assert_eq!(session, session_for(RUN));
+                found
+            }
+        }
     }
 
     fn running(&self, pid: i32, started: f64) -> bool {
@@ -156,6 +167,11 @@ impl RunProcesses for FakeProcesses {
     fn naming(&self, session: Uuid) -> Vec<i32> {
         assert_eq!(session, session_for(RUN));
         self.naming.clone()
+    }
+
+    fn group(&self, pid: i32) -> Option<i32> {
+        let table = self.table.lock().expect("process table");
+        table.get(&pid).map(|found| found.leader.unwrap_or(pid))
     }
 
     fn signal_group(
@@ -184,15 +200,21 @@ impl RunProcesses for FakeProcesses {
                 .expect("process work");
         });
         let mut table = self.table.lock().expect("process table");
-        let found = table.get_mut(&process.pid).expect("the signalled process");
-        if found.outcome == SignalOutcome::Sent {
-            found.identity = if found.ends_on.contains(&signal) {
-                ProcessIdentity::Exited
-            } else {
-                found.after
-            };
+        let target = &table[&process.pid];
+        let outcome = target.outcome;
+        let group = target.leader.unwrap_or(process.pid);
+        if outcome == SignalOutcome::Sent {
+            for (pid, member) in table.iter_mut() {
+                if member.leader.unwrap_or(*pid) == group {
+                    member.identity = if member.ends_on.contains(&signal) {
+                        ProcessIdentity::Exited
+                    } else {
+                        member.after
+                    };
+                }
+            }
         }
-        found.outcome
+        outcome
     }
 }
 
@@ -209,13 +231,18 @@ fn without_terminal(status: &str, change: &str) -> (Fixture, AgentRunRow) {
 
 /// Leaves the session's terminal context as the only record of the pid.
 fn only_in_context(parent_pid: &Value) -> String {
+    format!(
+        "WITH unrecorded AS ({}) {}",
+        update_run("pid = NULL"),
+        in_context(parent_pid)
+    )
+}
+
+/// Records `parent_pid` in the session's terminal context.
+fn in_context(parent_pid: &Value) -> String {
     let session = session_for(RUN);
     let context = json!({"parent_pid": parent_pid});
-    format!(
-        "WITH unrecorded AS ({})
-         UPDATE sessions SET terminal_context = '{context}' WHERE id = '{session}'",
-        update_run("pid = NULL")
-    )
+    format!("UPDATE sessions SET terminal_context = '{context}' WHERE id = '{session}'")
 }
 
 fn signalled(pid: i32, signal: KillSignal, found_via: FoundVia) -> ProcessStop {
@@ -448,6 +475,84 @@ fn a_run_without_a_recorded_pid_uses_its_sessions_process() {
 }
 
 #[test]
+fn a_proven_session_process_is_stopped_before_the_run_ends() {
+    const SESSION: i32 = 777;
+    let own = || Fake::reads_as(OWN);
+    let stubborn = Fake::ending_on(&[KillSignal::Kill]);
+    let grouped = Fake {
+        leader: Some(PID),
+        ..own()
+    };
+    let other = Fake::reads_as(ProcessIdentity::Mismatched);
+    let [term, kill] = [KillSignal::Term, KillSignal::Kill];
+    let by_run = signalled(PID, term, FoundVia::Run);
+    let by_session = signalled(SESSION, term, FoundVia::TerminalContext);
+    for (tool, table, process, sent) in [
+        // The recorded process is gone, and the session's is the agent.
+        (
+            CANCEL,
+            vec![(SESSION, own())],
+            by_session,
+            vec![(SESSION, term)],
+        ),
+        // Two groups.
+        (
+            CANCEL,
+            vec![(PID, own()), (SESSION, stubborn)],
+            by_run,
+            vec![(PID, term), (SESSION, term), (SESSION, kill)],
+        ),
+        // One group gets one signal.
+        (
+            CANCEL,
+            vec![(PID, own()), (SESSION, grouped)],
+            by_run,
+            vec![(PID, term)],
+        ),
+        // A process that is not the run's is left alone.
+        (
+            CANCEL,
+            vec![(PID, own()), (SESSION, other.clone())],
+            by_run,
+            vec![(PID, term)],
+        ),
+        (
+            CANCEL,
+            vec![(SESSION, other)],
+            ProcessStop::AlreadyDead { pid: PID },
+            vec![],
+        ),
+        // A debug kill keeps to the recorded process.
+        (
+            Tool::Debug,
+            vec![(PID, own()), (SESSION, own())],
+            by_run,
+            vec![(PID, term)],
+        ),
+    ] {
+        let (fixture, run) = without_terminal("running", &in_context(&json!(SESSION)));
+        let terminal = FakeTerminal::live();
+        let processes = FakeProcesses::new(&fixture, &table);
+        let (outcome, _) = processes.call(&terminal, tool).stopped(&fixture, &run);
+        assert_stopped(&outcome, RunStatus::Cancelled, process);
+        assert_eq!(processes.sent(), sent);
+        fixture.teardown();
+    }
+
+    // A session process that outlives SIGKILL keeps the run as it was.
+    let (fixture, run) = without_terminal("running", &in_context(&json!(SESSION)));
+    let terminal = FakeTerminal::live();
+    let table = [(PID, own()), (SESSION, Fake::ending_on(&[]))];
+    let processes = FakeProcesses::new(&fixture, &table);
+    let expected = Refusal::ProcessAlive {
+        pid: SESSION,
+        found_via: FoundVia::TerminalContext,
+    };
+    assert_refused(&fixture, &processes.call(&terminal, CANCEL), &run, expected);
+    fixture.teardown();
+}
+
+#[test]
 fn a_search_signals_only_a_process_proven_to_be_the_runs() {
     let own = || Fake::reads_as(OWN);
     let other = || Fake::reads_as(ProcessIdentity::Mismatched);
@@ -511,6 +616,14 @@ fn a_run_without_a_session_never_has_its_pid_signalled() {
     let (outcome, _) = processes.call(&terminal, CANCEL).stopped(&fixture, &run);
     assert_stopped(&outcome, RunStatus::Cancelled, ProcessStop::NoTarget);
     assert_eq!(processes.sent(), []);
+    fixture.teardown();
+
+    // A dead pid needs no proof.
+    let (fixture, run) = without_terminal("running", &gone);
+    let processes = FakeProcesses::new(&fixture, &[]);
+    let (outcome, _) = processes.call(&terminal, CANCEL).stopped(&fixture, &run);
+    let dead = ProcessStop::AlreadyDead { pid: PID };
+    assert_stopped(&outcome, RunStatus::Cancelled, dead);
     fixture.teardown();
 }
 

@@ -257,6 +257,9 @@ fn a_group_signal_reaches_the_whole_group_of_a_process_that_does_not_lead_it() {
     let leader = Fixture::start_in(WAITS, 0);
     let member = Fixture::start_in(WAITS, leader.pid());
     let (led, started) = (leader.started(), member.started());
+    for pid in [leader.pid(), member.pid()] {
+        assert_eq!(SystemProcesses.group(pid), Some(leader.pid()));
+    }
 
     let sent = SystemProcesses.signal_group(&agent(member.pid()), started, KillSignal::Term);
 

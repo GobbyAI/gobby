@@ -130,6 +130,10 @@ impl RunProcesses for SystemProcesses {
         Vec::new()
     }
 
+    fn group(&self, _pid: i32) -> Option<i32> {
+        None
+    }
+
     fn signal_group(
         &self,
         _process: &AgentProcess<'_>,
