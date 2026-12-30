@@ -1,3 +1,4 @@
+use std::os::unix::fs::DirBuilderExt;
 use std::{fs, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -317,6 +318,43 @@ fn locking_registration_before_the_effect_preserves_it() -> Result<()> {
     case.assert_registration(&case.selected, true)?;
     case.assert_registration(&case.unrelated, true)?;
     case.assert_branch(true)
+}
+
+#[test]
+fn restarts_resume_captured_and_partially_removed_metadata() -> Result<()> {
+    for stage in ["candidate", "verified"] {
+        let case = Fixture::new()?;
+        case.add("topic", &case.selected)?;
+        fs::remove_dir_all(&case.selected)?;
+        let plan = case
+            .plan(BranchDeletion::Keep)?
+            .context("stale worktree plan")?;
+        let metadata = plan
+            .intent
+            .metadata
+            .as_ref()
+            .context("registration proof")?;
+        let common = case.source.join(".git");
+        let quarantine = common.join(metadata.quarantine_name());
+        fs::DirBuilder::new().mode(0o700).create(&quarantine)?;
+        let captured = quarantine.join(stage);
+        fs::rename(common.join("worktrees/selected"), &captured)?;
+        if stage == "verified" {
+            fs::remove_file(captured.join("HEAD"))?;
+        }
+
+        let intent: StaleRemovalIntent =
+            serde_json::from_str(&serde_json::to_string(&plan.intent)?)?;
+        assert_eq!(
+            intent.finish(&plan.witness, &case.selected, &case.source, || true),
+            Ok(())
+        );
+        assert!(!quarantine.exists());
+        case.assert_registration(&case.selected, false)?;
+        case.assert_registration(&case.unrelated, true)?;
+        case.assert_branch(true)?;
+    }
+    Ok(())
 }
 
 #[test]

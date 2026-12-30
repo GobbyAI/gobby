@@ -1,7 +1,7 @@
 //! Bind a stale worktree to its Git administration entry before touching it.
 
 use std::ffi::{CStr, CString};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,12 @@ pub(super) struct Registration {
     identity: (u64, u64),
     parent: (u64, u64),
     quarantine: Uuid,
+}
+
+impl Registration {
+    pub(super) fn quarantine_name(&self) -> String {
+        format!(".gobby-worktree-removal-{}", self.quarantine.simple())
+    }
 }
 
 pub(super) struct Common {
@@ -86,8 +92,7 @@ impl Common {
         before_write: impl FnOnce() -> bool,
     ) -> Result<(), StaleWorktreeError> {
         let common = self.directory.as_raw_fd();
-        let quarantine_name = format!(".gobby-worktree-removal-{}", record.quarantine.simple());
-        let quarantine_path = self.path.join(&quarantine_name);
+        let quarantine_name = record.quarantine_name();
         let quarantine_name = sys::c_name(quarantine_name.as_bytes())?;
         let mut quarantine = optional_directory(common, &quarantine_name)?;
         if !listed && quarantine.is_none() {
@@ -120,79 +125,55 @@ impl Common {
             return Err(Changed);
         }
         let custody = quarantine.as_raw_fd();
-        let candidate = optional_directory(custody, c"candidate")?;
+        let candidate = entry_exists(custody, c"candidate")?;
         let verified = optional_directory(custody, c"verified")?;
         match (candidate, verified) {
-            (Some(candidate), None) => {
-                self.verify_capture(
-                    &candidate,
-                    record,
-                    path,
-                    branch,
-                    &parent,
-                    &quarantine,
-                    &entry,
-                )?;
+            (true, None) if !listed => {
+                verify_capture(record, path, branch, &parent, &quarantine, &entry)?;
             }
-            (None, None) if listed => {
+            (false, None) if listed => {
                 let admin = directory(parent_fd, &entry)?;
                 if !matches_record(&admin, record, path, branch)? || !missing(path) {
                     return Err(Changed);
                 }
                 sys::rename_no_replace(parent_fd, &entry, custody, c"candidate")?;
-                let candidate = directory(custody, c"candidate")
-                    .map_err(|_| RegistrationParked(record.quarantine))?;
-                self.verify_capture(
-                    &candidate,
-                    record,
-                    path,
-                    branch,
-                    &parent,
-                    &quarantine,
-                    &entry,
-                )?;
+                verify_capture(record, path, branch, &parent, &quarantine, &entry)?;
             }
-            (None, Some(verified)) if identity(&verified)? == record.identity => {}
-            (None, None) => {}
+            (false, Some(verified)) if identity(&verified)? == record.identity && !listed => {}
+            (false, None) => {}
             _ => return Err(RegistrationParked(record.quarantine)),
         }
         if let Some(verified) = optional_directory(custody, c"verified")? {
-            if !missing(path)
-                || identity(&verified)? != record.identity
-                || !directory_names(&quarantine_path, &quarantine)
-                || !directory_names(&quarantine_path.join("verified"), &verified)
-            {
+            if !missing(path) || identity(&verified)? != record.identity {
                 return Err(RegistrationParked(record.quarantine));
             }
-            fs::remove_dir_all(quarantine_path.join("verified"))
+            empty_private_tree(&verified, record.identity.0, 0)
+                .and_then(|()| unlink_directory(custody, c"verified", &verified))
                 .map_err(|_| RegistrationParked(record.quarantine))?;
         }
-        if directory_names(&quarantine_path, &quarantine) {
-            sys::unlink_at(common, &quarantine_name, libc::AT_REMOVEDIR)?;
-        }
+        unlink_directory(common, &quarantine_name, &quarantine)?;
         Ok(())
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn verify_capture(
-        &self,
-        candidate: &OwnedFd,
-        record: &Registration,
-        path: &Path,
-        branch: &str,
-        parent: &OwnedFd,
-        quarantine: &OwnedFd,
-        entry: &CStr,
-    ) -> Result<(), StaleWorktreeError> {
-        let custody = quarantine.as_raw_fd();
-        if matches_record(candidate, record, path, branch).unwrap_or(false) && missing(path) {
-            return sys::rename_no_replace(custody, c"candidate", custody, c"verified")
-                .map_err(|_| RegistrationParked(record.quarantine));
-        }
-        match sys::rename_no_replace(custody, c"candidate", parent.as_raw_fd(), entry) {
-            Ok(()) => Err(Changed),
-            Err(_) => Err(RegistrationParked(record.quarantine)),
-        }
+fn verify_capture(
+    record: &Registration,
+    path: &Path,
+    branch: &str,
+    parent: &OwnedFd,
+    quarantine: &OwnedFd,
+    entry: &CStr,
+) -> Result<(), StaleWorktreeError> {
+    let custody = quarantine.as_raw_fd();
+    let matches = directory(custody, c"candidate")
+        .and_then(|candidate| matches_record(&candidate, record, path, branch));
+    if matches!(matches, Ok(true)) && missing(path) {
+        return sys::rename_no_replace(custody, c"candidate", custody, c"verified")
+            .map_err(|_| RegistrationParked(record.quarantine));
+    }
+    match sys::rename_no_replace(custody, c"candidate", parent.as_raw_fd(), entry) {
+        Ok(()) => Err(Changed),
+        Err(_) => Err(RegistrationParked(record.quarantine)),
     }
 }
 
@@ -220,13 +201,48 @@ fn identity(directory: &impl AsFd) -> io::Result<(u64, u64)> {
     Ok((id.dev, id.ino))
 }
 
-fn directory_names(path: &Path, directory: &OwnedFd) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    match (path.symlink_metadata(), identity(directory)) {
-        (Ok(metadata), Ok(id)) => metadata.is_dir() && (metadata.dev(), metadata.ino()) == id,
-        _ => false,
+fn entry_exists(parent: libc::c_int, name: &CStr) -> io::Result<bool> {
+    match sys::stat_at(parent, name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
+}
+
+fn unlink_directory(parent: libc::c_int, name: &CStr, held: &OwnedFd) -> io::Result<()> {
+    let current = sys::identity(&sys::stat_at(parent, name)?);
+    if (current.dev, current.ino) != identity(held)? {
+        return Err(io::Error::other("the quarantined directory changed"));
+    }
+    sys::unlink_at(parent, name, libc::AT_REMOVEDIR)
+}
+
+// Git no longer reaches this administration tree. Keep every unlink relative
+// to the held private directory and refuse symlink traversal and mount crossings.
+fn empty_private_tree(root: &OwnedFd, device: u64, depth: u8) -> io::Result<()> {
+    if depth == 64 {
+        return Err(io::Error::other("the quarantined tree is too deep"));
+    }
+    let parent = root.as_raw_fd();
+    for entry in sys::list_directory(root)? {
+        let name = sys::c_name(entry.as_bytes())?;
+        let status = sys::stat_at(parent, &name)?;
+        let id = sys::identity(&status);
+        if id.dev != device {
+            return Err(io::Error::other("the quarantined tree crosses a mount"));
+        }
+        if sys::kind(&status) == libc::S_IFDIR {
+            let child = directory(parent, &name)?;
+            if identity(&child)? != (id.dev, id.ino) {
+                return Err(io::Error::other("a quarantined directory changed"));
+            }
+            empty_private_tree(&child, device, depth + 1)?;
+            unlink_directory(parent, &name, &child)?;
+        } else {
+            sys::unlink_at(parent, &name, 0)?;
+        }
+    }
+    Ok(())
 }
 
 fn small_record(directory: &OwnedFd, name: &CStr) -> io::Result<String> {
@@ -246,7 +262,11 @@ fn small_record(directory: &OwnedFd, name: &CStr) -> io::Result<String> {
 fn backlink_matches(admin: &OwnedFd, path: &Path) -> io::Result<bool> {
     let value = small_record(admin, c"gitdir")?;
     let backlink = Path::new(value.strip_suffix('\n').unwrap_or(&value));
-    Ok(backlink.is_absolute() && resolve_links(backlink)? == resolve_links(&path.join(".git"))?)
+    if !backlink.is_absolute() {
+        return Ok(false);
+    }
+    let resolve = |path: &Path| resolve_links(path).map_err(|_| io::ErrorKind::InvalidData);
+    Ok(resolve(backlink)? == resolve(&path.join(".git"))?)
 }
 
 fn unlocked_branch(admin: &OwnedFd, branch: &str) -> io::Result<bool> {

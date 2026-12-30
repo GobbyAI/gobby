@@ -1,5 +1,7 @@
 //! Verify and clear a single stale worktree registration before branch removal.
 
+mod metadata;
+
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -30,12 +32,19 @@ pub enum StaleWorktreeError {
     RegistrationMismatch,
     Unmerged,
     Changed,
+    RegistrationParked(uuid::Uuid),
     RemovalUnsettled,
     Unavailable,
 }
 
 impl From<Unavailable> for StaleWorktreeError {
     fn from(_: Unavailable) -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<std::io::Error> for StaleWorktreeError {
+    fn from(_: std::io::Error) -> Self {
         Self::Unavailable
     }
 }
@@ -51,7 +60,8 @@ pub struct PreparedMissingWorktree {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaleRemovalIntent {
     expected_registration: Option<String>,
-    force_remove: bool,
+    #[serde(default)]
+    metadata: Option<metadata::Registration>,
     delete_branch: bool,
 }
 
@@ -65,7 +75,7 @@ pub fn prepare_missing_worktree(
     source: &Path,
     branch: &str,
     policy: BranchDeletion<'_>,
-    force_remove: bool,
+    _force_remove: bool,
 ) -> Result<Option<PreparedMissingWorktree>, StaleWorktreeError> {
     use StaleWorktreeError::{Changed, RegistrationMismatch, Unmerged};
 
@@ -102,16 +112,24 @@ pub fn prepare_missing_worktree(
         }
     }
 
-    if selected.is_none() {
+    let metadata = if selected.is_some() {
+        let common = metadata::Common::hold(source, witness.source.ids[3])?;
+        let branch = witness
+            .branch
+            .as_ref()
+            .ok_or(StaleWorktreeError::Unavailable)?;
+        Some(common.registration(path, &branch.name)?)
+    } else {
         witness
             .check_retained_branch(path, source)
             .map_err(|_| Changed)?;
-    }
+        None
+    };
     Ok(Some(PreparedMissingWorktree {
         witness,
         intent: StaleRemovalIntent {
             expected_registration: selected.map(str::to_owned),
-            force_remove,
+            metadata,
             delete_branch: !matches!(policy, BranchDeletion::Keep),
         },
     }))
@@ -142,7 +160,7 @@ impl StaleRemovalIntent {
         source: &Path,
         before_write: impl FnOnce() -> bool,
     ) -> Result<(), StaleWorktreeError> {
-        use StaleWorktreeError::{Changed, RegistrationMismatch, RemovalUnsettled, Unavailable};
+        use StaleWorktreeError::{Changed, RemovalUnsettled, Unavailable};
 
         if !missing(path) {
             return Err(Changed);
@@ -151,39 +169,35 @@ impl StaleRemovalIntent {
         let branch = witness.branch.as_ref().ok_or(Unavailable)?;
         let listing = inventory(source)?;
         let selected = registration(&listing, path, &branch.name, &branch.oid)?;
-        let Some(selected) = selected else {
+        if let Some(selected) = selected {
+            if Some(selected) != self.expected_registration.as_deref() || !branch.matches(source)? {
+                return Err(Changed);
+            }
+        } else {
             verify_tree_absent(path, source, &branch.name)?;
             if direct_oid(source, &branch.name)?.is_some() && !branch.matches(source)? {
                 return Err(Changed);
             }
-            return Ok(());
-        };
-        if Some(selected) != self.expected_registration.as_deref()
-            || !before_write()
-            || !missing(path)
-            || witness.check_source(path, source).is_err()
-            || !branch.matches(source)?
-        {
-            return Err(Changed);
         }
-        let current = inventory(source)?;
-        match registration(&current, path, &branch.name, &branch.oid) {
-            Ok(Some(record)) if record == selected => {
-                let mut args = vec!["worktree", "remove"];
-                if self.force_remove {
-                    args.push("--force");
-                }
-                args.extend(["--", path.to_str().ok_or(RegistrationMismatch)?]);
-                // The next authoritative inventory decides whether removal can continue.
-                let _ = git(source, &args, None);
-                witness
-                    .check_retained_branch(path, source)
-                    .map_err(|_| RemovalUnsettled)?;
-            }
-            Ok(None) => witness
+        let Some(metadata) = &self.metadata else {
+            return if selected.is_none() {
+                Ok(())
+            } else {
+                Err(Changed)
+            };
+        };
+        let common = metadata::Common::hold(source, witness.source.ids[3])?;
+        common.clear(metadata, path, &branch.name, selected.is_some(), || {
+            before_write()
+                && witness.check_source(path, source).is_ok()
+                && inventory(source).is_ok_and(|current| {
+                    registration(&current, path, &branch.name, &branch.oid) == Ok(selected)
+                })
+        })?;
+        if selected.is_some() {
+            witness
                 .check_retained_branch(path, source)
-                .map_err(|_| Changed)?,
-            _ => return Err(Changed),
+                .map_err(|_| RemovalUnsettled)?;
         }
         Ok(())
     }
