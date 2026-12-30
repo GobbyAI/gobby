@@ -217,6 +217,12 @@ impl RunProcesses for FakeProcesses {
                 }
             }
         }
+        // The system calls a process gone only once it no longer exists.
+        if outcome == SignalOutcome::Gone
+            && let Some(target) = table.get_mut(&process.pid)
+        {
+            target.identity = ProcessIdentity::Exited;
+        }
         outcome
     }
 }
