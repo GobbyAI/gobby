@@ -6,6 +6,7 @@ use std::sync::PoisonError;
 use tracing_subscriber::{Registry, layer::SubscriberExt};
 
 use super::*;
+use crate::hook_handlers::tool::BeforeToolSkillError;
 
 const SECRET: &str = "private-fixture-text";
 
@@ -105,6 +106,26 @@ fn a_tool_owner_that_refuses_without_an_error_logs_its_reason_once() -> anyhow::
             assert_eq!(calls, []);
             assert_eq!(records.take(), one_line(&format!("reason={reason}")));
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_failed_skill_resolution_logs_its_reason_once_without_the_input() -> anyhow::Result<()> {
+    with_pool(json!({}), async |pool| {
+        let turns = RecordedTurns::default();
+        let input = Map::from_iter([("skill".to_owned(), json!([SECRET]))]);
+        let records = Records::default();
+        let _logs = tracing::subscriber::set_default(Registry::default().with(records.clone()));
+        with_tools(pool, &turns, Some(owner()), Some("call"), async |tools| {
+            let answer = tools.resolve_skill(&input, None, Some(SESSION)).await;
+            assert!(
+                matches!(&answer, Err(BeforeToolSkillError::Handler(HandlerError::Handler { message })) if message == "Skill tool name must be a string"),
+                "{answer:?}"
+            );
+        })
+        .await;
+        assert_eq!(records.take(), one_line("reason=skill resolution failed"));
         Ok(())
     })
 }
