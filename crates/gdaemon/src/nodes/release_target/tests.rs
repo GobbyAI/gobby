@@ -49,14 +49,26 @@ async fn selects_the_newest_verified_release_that_the_hub_can_speak() {
         })
         .await;
     assert_eq!(target, Some(Version::new(1, 1, 0)));
-    assert_eq!(attempts, [Version::new(1, 4, 0), Version::new(1, 3, 0), Version::new(1, 2, 0), Version::new(1, 1, 0)]);
+    assert_eq!(
+        attempts,
+        [
+            Version::new(1, 4, 0),
+            Version::new(1, 3, 0),
+            Version::new(1, 2, 0),
+            Version::new(1, 1, 0)
+        ]
+    );
 }
 
 #[tokio::test]
 async fn reports_no_target_when_no_verified_release_matches() {
-    let index = ReleaseIndex::from_json(&serde_json::to_vec(&[published("gdaemon-v1.0.0")]).unwrap()).unwrap();
+    let index =
+        ReleaseIndex::from_json(&serde_json::to_vec(&[published("gdaemon-v1.0.0")]).unwrap())
+            .unwrap();
     let target = index
-        .compatible_target(&Version::new(1, 1, 0), 7, async |_| Ok(manifest("1.0.0", 6)))
+        .compatible_target(&Version::new(1, 1, 0), 7, async |_version: &Version| {
+            Ok(manifest("1.0.0", 6))
+        })
         .await;
     assert_eq!(target, None);
 }

@@ -16,6 +16,7 @@ pub(crate) mod mid_spawn;
 pub mod prompt_delivery_failure;
 pub mod registry;
 pub mod release_frames;
+pub mod release_target;
 pub mod remote_reconcile;
 pub mod remote_reconcile_effects;
 pub(crate) mod remote_reconcile_job;
