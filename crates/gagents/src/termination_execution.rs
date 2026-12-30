@@ -239,7 +239,7 @@ fn without_process(ended: EndedRun) -> StoppedRun {
 pub struct KillMode {
     /// Signal the process and leave its terminal open.
     pub debug: bool,
-    /// End the run as well. Without it, a kill that signals a process stores no ending.
+    /// End the run as well. Without it, a kill through a process or a node stores no ending.
     pub stop: bool,
 }
 
@@ -311,7 +311,7 @@ struct Request {
     close_terminal: bool,
     /// `kill_agent`, which answers a finished run's stored ending.
     kill: bool,
-    /// False stores no ending for an open run whose process was signalled.
+    /// False stores no ending for an open run whose process or node was asked to stop it.
     stop: bool,
     /// The native watchdog is allowed to settle a running, unparked run without a terminal.
     idle_reason: Option<&'static str>,
@@ -341,6 +341,8 @@ struct Remote {
     terminal: TerminalIncarnation,
     /// A daemon stop parked the run.
     parked: bool,
+    /// The status of an open run that gets no ending, because the request does not stop it.
+    open: Option<RunStatus>,
     counters: [i32; 2],
 }
 
@@ -419,9 +421,9 @@ async fn execute(
                 kept.as_slice()
             };
             let ending = ending(locked.counters, held);
-            let ended =
-                remote::stop(execution, reach.nodes, stop, &locked.terminal, &ending).await?;
-            if ended.is_ok() {
+            let (bound, open) = (&locked.terminal, locked.open);
+            let ended = remote::stop(execution, reach.nodes, stop, bound, open, &ending).await?;
+            if ended.is_ok() && open.is_none() {
                 settle(execution, run.id, request, locked.parked).await?;
             }
             return Ok(ended.map(without_process));
@@ -618,6 +620,7 @@ async fn lock(
             signal,
             terminal: TerminalIncarnation::from(&terminal),
             parked,
+            open: (active && !request.stop).then_some(status),
             counters,
         }));
     }

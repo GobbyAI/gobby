@@ -14,7 +14,7 @@ use crate::capture::{
     end_stopped_run_in,
 };
 use crate::node_cancel::{NodeAnswer, NodeCancel, NodeSignal, NodeStop};
-use crate::runs::RunReadError;
+use crate::runs::{RunReadError, RunStatus};
 use crate::termination_requests::KillSignal;
 
 /// The answer of a node that runs nothing for the run, which Python counts as stopped.
@@ -45,12 +45,14 @@ pub(super) async fn owns_machine(
 
 /// Sends `stop` once, with no transaction open, and ends the run only when the node proves
 /// it stopped and its terminal is still the attempt `bound` names. A run that another writer
-/// ended meanwhile keeps its ending.
+/// ended meanwhile keeps its ending. `open` is the status of a run that stays open: only its
+/// terminal is settled.
 pub(super) async fn stop(
     execution: Execution<'_>,
     nodes: &dyn NodeCancel,
     stop: NodeStop,
     bound: &TerminalIncarnation,
+    open: Option<RunStatus>,
     ending: &RunTermination<'_>,
 ) -> super::Executed {
     let machine_id = stop.machine_id;
@@ -72,7 +74,14 @@ pub(super) async fn stop(
             if !still_bound(tx, stop.run_id, bound).await? {
                 return Ok(None);
             }
-            let ended = end_stopped_run_in(tx, sessions, ending, &stopped).await?;
+            let ended = match open {
+                Some(status) => Some(EndedRun {
+                    status,
+                    ended_here: false,
+                    effect,
+                }),
+                None => end_stopped_run_in(tx, sessions, ending, &stopped).await?,
+            };
             if stop.close_terminal && !execution.held_terminals.contains(&bound.terminal_id) {
                 // Together they settle every state a terminal can be in.
                 exit_run_terminal_in(tx, bound.terminal_id, &[]).await?;
