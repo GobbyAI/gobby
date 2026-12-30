@@ -285,9 +285,7 @@ fn pack_refuses_unusable_output_before_postgres_probe() -> anyhow::Result<()> {
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
     fs::create_dir_all(account.join(".gobby"))?;
     fs::write(account.join(".gobby/bootstrap.yaml"), b"{}\n")?;
-    let bootstrap = home.join("bootstrap.yaml");
-    fs::write(&bootstrap, format!("database_url: {FIXTURE_DATABASE}\n"))?;
-    fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o600))?;
+    write_pack_fixture_bootstrap(&home, Some(FIXTURE_DATABASE))?;
     let existing_directory = root.path().join("a-directory.tar.gz");
     fs::create_dir(&existing_directory)?;
     for output in [
@@ -320,16 +318,32 @@ fn pack_refuses_unusable_output_before_postgres_probe() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn pack_fixture_home(root: &Path, bootstrap: &str) -> anyhow::Result<(PathBuf, PathBuf)> {
+fn write_pack_fixture_bootstrap(home: &Path, database_url: Option<&str>) -> anyhow::Result<()> {
+    let files_home = home.join("files");
+    fs::create_dir(&files_home)?;
+    fs::set_permissions(&files_home, fs::Permissions::from_mode(0o700))?;
+    let files_home = files_home.canonicalize()?;
+    let mut bootstrap = format!("files_home: {}\n", serde_json::to_string(&files_home)?);
+    if let Some(url) = database_url {
+        bootstrap.push_str(&format!("database_url: {url}\n"));
+    }
+    let path = home.join("bootstrap.yaml");
+    fs::write(&path, bootstrap)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn pack_fixture_home(
+    root: &Path,
+    database_url: Option<&str>,
+) -> anyhow::Result<(PathBuf, PathBuf)> {
     let home = root.join("home");
     let account = root.join("operator");
     fs::create_dir(&home)?;
     fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
     fs::create_dir_all(account.join(".gobby"))?;
     fs::write(account.join(".gobby/bootstrap.yaml"), b"{}\n")?;
-    let path = home.join("bootstrap.yaml");
-    fs::write(&path, bootstrap)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    write_pack_fixture_bootstrap(&home, database_url)?;
     fs::create_dir(root.join(".gobby"))?;
     fs::write(root.join(".gobby/project.json"), b"{}\n")?;
     Ok((home, account))
@@ -338,8 +352,7 @@ fn pack_fixture_home(root: &Path, bootstrap: &str) -> anyhow::Result<(PathBuf, P
 #[test]
 fn pack_dry_run_lists_the_current_project_state() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let (home, account) =
-        pack_fixture_home(root.path(), &format!("database_url: {FIXTURE_DATABASE}\n"))?;
+    let (home, account) = pack_fixture_home(root.path(), Some(FIXTURE_DATABASE))?;
     let arguments = [
         "pack".to_owned(),
         "--dry-run".to_owned(),
@@ -362,7 +375,7 @@ fn pack_dry_run_lists_the_current_project_state() -> anyhow::Result<()> {
 #[test]
 fn pack_without_a_database_includes_project_state_and_no_postgres_payload() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
-    let (home, account) = pack_fixture_home(root.path(), "{}\n")?;
+    let (home, account) = pack_fixture_home(root.path(), None)?;
     let output = root.path().join("out.tar.gz");
     let arguments = [
         "pack".to_owned(),
