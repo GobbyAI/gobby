@@ -8,6 +8,7 @@ use std::time::Duration;
 use gobby_core::pid_file::{read_checked_daemon, CheckedDaemonIdentity, ProbeState};
 use reqwest::header::HeaderValue;
 use reqwest::StatusCode;
+use serde_json::Value;
 use tokio::time::{sleep_until, timeout_at, Instant};
 
 use super::install_assets::managed_services_assets;
@@ -36,11 +37,13 @@ const HANDOFF_WAIT: Duration = Duration::from_secs(30 * 60);
 const IDENTITY_CHANGED: &str = "the daemon identity changed before shutdown";
 
 #[derive(Default)]
-struct Options {
-    docker: bool,
-    force: bool,
-    wait: bool,
-    terminals: bool,
+pub(super) struct Options {
+    pub(super) docker: bool,
+    pub(super) force: bool,
+    pub(super) wait: bool,
+    pub(super) terminals: bool,
+    /// A start follows, so the daemon records a restart. `gobby stop` never sets it.
+    pub(super) restart: bool,
 }
 
 impl Options {
@@ -134,7 +137,23 @@ pub(super) async fn run_with_admission(
         refuse(&mut output, refusal);
         return output;
     }
-    if let Err(error) = stop(context, &options, &mut output).await {
+    stop_admitted(context, &options, output).await
+}
+
+/// The stop half of a full restart, which has its own admission.
+pub(super) async fn stop_for_restart(
+    context: &OperatorContext,
+    options: &Options,
+) -> OperatorOutput {
+    stop_admitted(context, options, OperatorOutput::default()).await
+}
+
+async fn stop_admitted(
+    context: &OperatorContext,
+    options: &Options,
+    mut output: OperatorOutput,
+) -> OperatorOutput {
+    if let Err(error) = stop(context, options, &mut output).await {
         refuse(&mut output, &error);
     }
     output
@@ -158,7 +177,7 @@ async fn stop(
             output.exit = 1;
             return Ok(());
         }
-        request_stop(&client, &pid_file, &identity, options, output).await?;
+        request_stop(context, &client, &pid_file, &identity, options, output).await?;
         finish_stop(&identity, || remove_service(context, &identity)).await?;
         step(output, "Daemon stopped", false);
     } else {
@@ -213,7 +232,9 @@ async fn singleton(
     }
 }
 
-async fn checked_identity(pid_file: PathBuf) -> Result<Option<CheckedDaemonIdentity>, String> {
+pub(super) async fn checked_identity(
+    pid_file: PathBuf,
+) -> Result<Option<CheckedDaemonIdentity>, String> {
     tokio::task::spawn_blocking(move || read_checked_daemon(&pid_file))
         .await
         .map_err(|error| format!("cannot read the daemon identity: {error}"))?
@@ -221,6 +242,7 @@ async fn checked_identity(pid_file: PathBuf) -> Result<Option<CheckedDaemonIdent
 }
 
 async fn request_stop(
+    context: &OperatorContext,
     client: &OperatorClient,
     pid_file: &Path,
     identity: &CheckedDaemonIdentity,
@@ -238,7 +260,12 @@ async fn request_stop(
                 return Err(IDENTITY_CHANGED.into());
             }
             client
-                .checked_shutdown(header.clone(), options.force, options.terminals)
+                .checked_shutdown(
+                    header.clone(),
+                    options.force,
+                    options.terminals,
+                    options.restart,
+                )
                 .await
                 .map_err(|error| error.message)
         };
@@ -249,30 +276,89 @@ async fn request_stop(
         let status = reply.body.as_ref().and_then(|body| body["status"].as_str());
         match (reply.status, status) {
             (StatusCode::OK, Some("shutting_down")) => return Ok(()),
-            (StatusCode::SERVICE_UNAVAILABLE, _) => {
-                return Err("this daemon cannot be stopped with this verb yet".into());
-            }
-            (StatusCode::CONFLICT, Some("handoff_pending")) if options.wait => {
-                if !waiting {
-                    step(output, "Waiting for pending handoffs to finish...", false);
-                    waiting = true;
-                }
-                sleep_until((Instant::now() + HANDOFF_POLL).min(deadline)).await;
-                if Instant::now() >= deadline {
-                    return Err("timed out waiting for pending handoffs".into());
-                }
-            }
-            (StatusCode::CONFLICT, Some("handoff_pending")) => {
+            (StatusCode::SERVICE_UNAVAILABLE, _) if options.terminals => {
                 return Err(
-                    "a handoff is pending; use --wait to defer or --force to interrupt".into(),
+                    "the daemon is unavailable and cannot stop the terminal host; \
+                     run the stop again without --terminals"
+                        .into(),
                 );
             }
+            (StatusCode::SERVICE_UNAVAILABLE, _) => {
+                if signal_stop(context, identity, options.force, output).await? {
+                    return Ok(());
+                }
+            }
+            (StatusCode::CONFLICT, Some("handoff_pending")) => {}
             (StatusCode::CONFLICT, Some("stop_identity_mismatch")) => {
                 return Err(IDENTITY_CHANGED.into());
             }
             (StatusCode::OK, _) => return Err("daemon did not confirm shutdown".into()),
             (status, _) => return Err(status_error(status)),
         }
+        // A pending handoff holds the stop.
+        if !options.wait {
+            return Err("a handoff is pending; use --wait to defer or --force to interrupt".into());
+        }
+        if !waiting {
+            step(output, "Waiting for pending handoffs to finish...", false);
+            waiting = true;
+        }
+        sleep_until((Instant::now() + HANDOFF_POLL).min(deadline)).await;
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for pending handoffs".into());
+        }
+    }
+}
+
+/// Has `gdaemon` prove and signal a daemon that cannot stop itself. `false` means that a
+/// pending handoff holds the stop.
+async fn signal_stop(
+    context: &OperatorContext,
+    identity: &CheckedDaemonIdentity,
+    force: bool,
+    output: &mut OperatorOutput,
+) -> Result<bool, String> {
+    let gdaemon = context.gdaemon().map_err(|error| error.message)?;
+    let home = context
+        .gobby_home
+        .to_str()
+        .ok_or("invalid Gobby home path")?;
+    let identity = serde_json::to_string(identity).map_err(|error| error.to_string())?;
+    let mut arguments = vec!["stop-signal", "--identity", &identity];
+    if force {
+        arguments.push("--force");
+    }
+    let reply = gdaemon
+        .read(arguments, &[("GOBBY_HOME", home)])
+        .await
+        .map_err(|error| error.message)?;
+    let answer: Value = serde_json::from_slice(&reply.stdout).unwrap_or_default();
+    match answer["status"].as_str() {
+        Some("shutting_down" | "signalled") => Ok(true),
+        Some("killed") => {
+            step(
+                output,
+                "The daemon outlived its exit limit and was ended with SIGKILL",
+                false,
+            );
+            Ok(true)
+        }
+        Some("handoff_pending") => Ok(false),
+        Some("identity_changed") => Err(IDENTITY_CHANGED.into()),
+        Some("stop_in_progress") => Err("a daemon stop is already in progress".into()),
+        Some("incomplete") => {
+            Err("incomplete stop: the daemon was signalled, but its exit is unconfirmed".into())
+        }
+        Some("refused") if answer["reason"] == "guard_unavailable" => Err(
+            "pending handoffs could not be checked, so the unavailable daemon was not signalled; \
+             use --force to stop it without that check"
+                .into(),
+        ),
+        Some("refused") => Err(format!(
+            "the unavailable daemon was not signalled ({})",
+            answer["reason"].as_str().unwrap_or("no reason given")
+        )),
+        _ => Err("gdaemon stop-signal gave no valid answer".into()),
     }
 }
 
@@ -347,7 +433,7 @@ fn refuse(output: &mut OperatorOutput, message: &str) {
     step(output, &format!("Refusing to stop: {message}"), true);
 }
 
-fn step(output: &mut OperatorOutput, message: &str, error: bool) {
+pub(super) fn step(output: &mut OperatorOutput, message: &str, error: bool) {
     let (stream, marker) = if error {
         (&mut output.stderr, "!")
     } else {

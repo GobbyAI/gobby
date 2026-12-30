@@ -27,6 +27,7 @@ mod ops;
 mod ops_expansion;
 mod ops_expansion_output;
 mod ops_expansion_qa;
+mod ops_expansion_runs;
 mod ops_plan;
 mod ops_reindex;
 mod ops_write;
@@ -61,6 +62,9 @@ pub use crate::landing::LandCandidateServices;
 pub use closure::CloseCandidateServices;
 pub use listing::compact_page;
 pub(crate) use listing::{TASK_TYPE_ALIASES, TASK_TYPES, sort, task_type_filter_values};
+pub use ops_expansion_runs::{
+    ExpansionRuns, Resumed, RunRefusal, StartRun, Started, expansion_run_fragment,
+};
 
 /// `gobby-tasks` (`src/gobby/mcp_proxy/tools/tasks/_factory.py:63-66`).
 pub const TASKS_SERVER: &str = "gobby-tasks";

@@ -305,7 +305,7 @@ impl HookExecution {
         replay: Option<Detached>,
         end: &OnceLock<EndHold>,
     ) -> Result<AdapterOutcome, AdapterExecutionError> {
-        let closes_archived = matches!(replay, Some(Detached::CloseArchived(_)));
+        let closes_archived = matches!(replay, Some(Detached::CloseArchived(..)));
         let (hub, admitted_machine) = origin::bind(delivery.hub, delivery.scope)?;
         let AdmittedDelivery {
             mut envelope,
@@ -422,12 +422,14 @@ impl HookExecution {
             .await
             .map_err(|_| unavailable(NO_ANSWER))??
         };
-        let mutation_scope = replay.and_then(|replay| replay.binding().mutation_scope());
+        let mutation_scope = replay.and_then(Detached::mutation_scope);
         let replay_row = match mutation_scope {
             Some(scope) => Some(replay::scoped_row(&rows, scope).await?),
             None => None,
         };
-        if let Some(row) = &replay_row {
+        if let Some(row) = &replay_row
+            && (!closes_archived || scope == EpochScope::Local)
+        {
             replay::admit_replayed_start(&pool, self.context.home(), row, &envelope).await?;
         }
         let tool_decision = is_tool_decision(&source, &envelope.hook_type);
@@ -567,6 +569,16 @@ impl HookExecution {
                 let response = adapter
                     .render_answer(cause.denial())
                     .map_err(|_| unavailable("the denial could not be rendered"))?;
+                cause
+                    .audit(
+                        &pool,
+                        &rows,
+                        &adapter,
+                        admitted_machine,
+                        verified_agent.as_ref(),
+                        deadline,
+                    )
+                    .await;
                 return Ok(AdapterOutcome { response, ..empty });
             }
         };
@@ -587,10 +599,10 @@ impl HookExecution {
             AgyDispatches::Pair { start, original } => (Some(start), original),
         };
         if closes_archived {
-            let (Some(door), Some(scope)) = (self.door(), mutation_scope) else {
+            let (Some(door), Some(binding)) = (self.door(), mutation_scope) else {
                 return Err(unavailable("no hook lanes are bound"));
             };
-            archived_call::close(door.lanes.handles(), scope, &event, deadline)
+            archived_call::close(door.lanes.handles(), binding, scope, &event, deadline)
                 .await
                 .map_err(|error| unavailable(error.to_string()))?;
             return Ok(empty);

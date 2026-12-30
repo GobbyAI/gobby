@@ -550,6 +550,20 @@ fn code_index_breaker_warning_reaches_daemon_logs() {
 
 #[cfg(unix)]
 #[test]
+fn only_named_workflow_warnings_reach_daemon_logs() {
+    assert_family_warning(
+        "logging::tests::routing::only_named_workflow_warnings_reach_daemon_logs",
+        "named workflow fixture warning",
+        &["crate workflow fixture warning"],
+        |_| async {
+            tracing::warn!(target: "gobby.workflows", "named workflow fixture warning");
+            tracing::warn!(target: "gobby_workflows::engine", "crate workflow fixture warning");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn process_routes_native_warnings_and_preserves_exclusions() {
     use gobby_workflows::event::SessionSource;
     use std::ffi::OsString;

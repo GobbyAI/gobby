@@ -799,6 +799,12 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
             description="Maximum UTF-8 bytes in the native MCP description prompts combined.",
         ),
         ConfigKeySpec(
+            "node_checkouts.marker_max_bytes",
+            Annotated[int, Field(ge=1, le=8 * 1024 * 1024, strict=True)],
+            1_048_576,
+            description="Maximum project marker bytes read when admitting a node checkout.",
+        ),
+        ConfigKeySpec(
             "python_worker.queue_capacity",
             Annotated[int, Field(ge=1, le=64)],
             4,

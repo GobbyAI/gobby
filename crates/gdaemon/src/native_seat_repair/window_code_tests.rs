@@ -10,11 +10,13 @@ use gobby_core::write_fence::WriteFence;
 use gobby_ingress::sessions::seat_search::Seat;
 use gobby_terminals::control::{ControlError, Inventory, Snapshot};
 use tokio::time::{Instant, sleep, timeout};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::*;
 use crate::codex_window_code::{
     CodeOwner, HostWindows, IssuedCode, LinkOutcome, LinkRefusal, WindowLimits, WindowLinker,
 };
+use crate::logging::{LogSettings, routed_layer};
 use crate::run_terminal::{RunHost, RunHostControl};
 use crate::wake_host::TurnProbe;
 
@@ -632,7 +634,8 @@ fn no_screen_is_read_before_the_answer_went_out() -> anyhow::Result<()> {
     })
 }
 
-/// F10 (FAIL at RED: no pane found). Codex draws the line a moment after it got the answer.
+/// F10 (FAIL at RED: no pane found). Codex draws the line only once every hook of the prompt has
+/// ended, which can be seconds after it got the answer.
 #[test]
 fn a_line_that_appears_late_is_found() -> anyhow::Result<()> {
     with_scene(async |scene| {
@@ -641,7 +644,7 @@ fn a_line_that_appears_late_is_found() -> anyhow::Result<()> {
         let host = Arc::clone(&scene.host);
         let text = code.text().to_owned();
         let drawing = tokio::spawn(async move {
-            sleep(Duration::from_millis(150)).await;
+            sleep(Duration::from_secs(4)).await;
             host.show([(SLOT, screen(&text))]);
         });
         assert_eq!(scene.link(&code).await, BOUND);
@@ -1109,6 +1112,38 @@ fn no_log_holds_a_code_or_a_screen() -> anyhow::Result<()> {
         let text = logs.text();
         for secret in [bound.text(), unread.text(), PRIVATE] {
             assert!(!text.contains(secret));
+        }
+        Ok(())
+    })
+}
+
+/// FAIL at RED: `daemon.log` holds neither line. Both outcomes reach the operator's log at its
+/// default level, each once, and no routed file holds the code or the text of a screen.
+#[test]
+fn daemon_log_records_both_outcomes_of_a_code() -> anyhow::Result<()> {
+    with_scene(async |scene| {
+        let dir = tempfile::tempdir()?;
+        let layer = routed_layer(LogSettings::defaults(dir.path().to_path_buf()));
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let code = scene.code(SESSION, &limits());
+        scene.show(&code);
+        assert_eq!(scene.link(&code).await, BOUND);
+        assert_eq!(scene.link(&code).await, unbound(Refusal::CodeEnded));
+
+        let daemon = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap_or_default();
+        let line = |message: &str| {
+            let found: Vec<&str> = daemon.lines().filter(|l| l.contains(message)).collect();
+            assert_eq!(found.len(), 1, "{message}: {daemon}");
+            found[0]
+        };
+        let session = SESSION.to_string();
+        let linked = line("A printed code linked a Codex thread to its pane");
+        assert!(linked.contains(&session) && linked.contains(&TERMINAL.to_string()));
+        assert!(line("A printed code linked no pane").contains(&session));
+
+        for file in std::fs::read_dir(dir.path())? {
+            let text = std::fs::read_to_string(file?.path())?;
+            assert!(!text.contains(code.text()) && !text.contains(PRIVATE));
         }
         Ok(())
     })

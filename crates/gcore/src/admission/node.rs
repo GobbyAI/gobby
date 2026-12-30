@@ -5,7 +5,7 @@
 //! The answer carries no file content and no identity the hub did not derive from the
 //! verified credential. Both sides of the contract use these types.
 
-use std::{fmt, path::PathBuf};
+use std::{fmt, num::NonZeroU32, path::PathBuf};
 
 use axum::body::Bytes;
 use axum::http::{Method, StatusCode};
@@ -73,6 +73,29 @@ pub struct NodeAdmitted {
 #[serde(deny_unknown_fields)]
 pub struct NodeCheckoutBinding {
     pub root_path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_max_bytes: Option<NonZeroU32>,
+}
+
+pub const CHECKOUT_MARKER_LIMIT_KEY: &str = "node_checkouts.marker_max_bytes";
+const MAX_CHECKOUT_MARKER_BYTES: u32 = 8 * 1024 * 1024;
+
+fn within_checkout_marker_limit(limit: &NonZeroU32) -> bool {
+    limit.get() <= MAX_CHECKOUT_MARKER_BYTES
+}
+
+pub fn checkout_marker_limit(value: &Value) -> Option<NonZeroU32> {
+    NonZeroU32::new(u32::try_from(value.as_u64()?).ok()?).filter(within_checkout_marker_limit)
+}
+
+impl NodeCheckoutBinding {
+    pub fn marker_limit(&self) -> Option<NonZeroU32> {
+        match self.marker_max_bytes {
+            Some(limit) => Some(limit).filter(within_checkout_marker_limit),
+            None => crate::config::exact_key_default(CHECKOUT_MARKER_LIMIT_KEY)
+                .and_then(checkout_marker_limit),
+        }
+    }
 }
 
 impl fmt::Debug for NodeCheckoutBinding {
@@ -121,7 +144,7 @@ fn admitted_fields(mut fields: Map<String, Value>) -> Option<NodeAdmitted> {
     };
     if checkout
         .as_ref()
-        .is_some_and(|binding| !binding.root_path.is_absolute())
+        .is_some_and(|binding| !binding.root_path.is_absolute() || binding.marker_limit().is_none())
     {
         return None;
     }

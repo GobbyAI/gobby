@@ -82,12 +82,12 @@ async fn debug_output_names_no_code_and_no_screen() {
     assert!(!format!("{screen:?}").contains("private"));
 }
 
-/// Config defaults (PASS at RED, guard).
+/// Config defaults (FAIL at RED: the search ends after two seconds).
 #[test]
 fn missing_limits_take_their_defaults() {
     let expected = WindowLimits {
         lifetime: Duration::from_secs(10),
-        search: Duration::from_secs(2),
+        search: Duration::from_secs(8),
         failed_proofs: 3,
         panes_at_once: 4,
         screen_lines: 400,

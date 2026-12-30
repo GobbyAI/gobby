@@ -279,9 +279,16 @@ impl ToolFamily for FixtureFamily {
                     let message = arguments.get("message").and_then(Value::as_str);
                     panic!("{}", message.unwrap_or("fixture raises"))
                 }),
-                self.tool("native_failing", |_| {
+                self.tool("native_failing", |arguments| {
+                    let code = if arguments.get("marker").and_then(Value::as_str)
+                        == Some("ambiguous-dispatch")
+                    {
+                        "DISPATCH_UNKNOWN"
+                    } else {
+                        "FIXTURE_FAILED"
+                    };
                     Some(Err(ToolError::Failed {
-                        code: "FIXTURE_FAILED".into(),
+                        code: code.into(),
                         message: "fixture failure".into(),
                     }))
                 }),
@@ -3100,6 +3107,87 @@ fn discovery_fallback_is_scoped_and_runs_only_after_a_tool_failure() -> anyhow::
         let refused = Probe::call(4, "native_panic", json!({"message": "tool should not run"}));
         assert_eq!(send(&door, &refused).await.status, 200);
         assert_eq!(vectors.searches.lock().expect("observed searches").len(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_failure_suggestions_obey_configured_deadline_and_skip_ambiguous_calls()
+-> anyhow::Result<()> {
+    use crate::common::rest_fixture::Hub;
+    use crate::mcp_rest::discovery::discovery_vectors::{LOCAL, POINT, Vectors, catalog, hit};
+    use gobby_core::bootstrap::RouteBackend;
+
+    let hub = Hub::start();
+    hub.runtime.block_on(async {
+        catalog(&hub).await?;
+        let vectors = Vectors::with_search_delay(
+            vec![hit(POINT, LOCAL, "shared", "inspect", 0.8)],
+            Duration::from_secs(2),
+        )
+        .await?;
+        let (epoch, extensions) = vectors.context_parts(&hub).await?;
+        let routes = BTreeMap::from([("mcp_discovery".to_owned(), RouteBackend::Native)]);
+
+        for timeout_ms in [None, Some(1_000)] {
+            let mut epoch = epoch.clone();
+            if let Some(timeout_ms) = timeout_ms {
+                Arc::make_mut(&mut epoch.active_values).insert(
+                    "mcp_discovery.failure_suggestion_timeout_ms".into(),
+                    json!(timeout_ms),
+                );
+            }
+            let gateway =
+                Gateway::with_context(&[], Some(Arc::clone(&hub.pool)), epoch, extensions.clone())
+                    .await;
+            gateway.ensure_entry(api_key_owner("key-1"));
+            let door = gateway.door_with_routes(GatewayMount::Native, "key-1", None, &routes);
+            let searches_before = vectors.searches.lock().expect("observed searches").len();
+            let ambiguous =
+                Probe::call(2, "native_failing", json!({"marker": "ambiguous-dispatch"}));
+            let answer = send(&door, &ambiguous).await;
+            assert_eq!(answer.status, 200);
+            let observed = take(&gateway.hook_results);
+            assert_eq!(
+                observed.len(),
+                1,
+                "ambiguous fixture response: {:?}",
+                answer.body
+            );
+            assert_eq!(observed[0]["error_code"], "DISPATCH_UNKNOWN");
+            assert_eq!(observed[0]["fallback_suggestions"], json!([]));
+            assert_eq!(
+                vectors.searches.lock().expect("observed searches").len(),
+                searches_before
+            );
+
+            let failure = Probe::call(3, "native_failing", json!({}));
+            assert_eq!(send(&door, &failure).await.status, 200);
+            assert_eq!(
+                vectors.searches.lock().expect("observed searches").len(),
+                searches_before + 1,
+                "an ordinary failure must attempt the vector lookup"
+            );
+            let observed = take(&gateway.hook_results);
+            assert_eq!(
+                observed.len(),
+                1,
+                "ordinary fixture failure must reach the hook"
+            );
+            assert_eq!(observed[0]["error_code"], "FIXTURE_FAILED");
+            let suggestions = observed[0]["fallback_suggestions"]
+                .as_array()
+                .expect("failed calls carry a suggestion array");
+            if timeout_ms.is_some() {
+                assert!(
+                    suggestions.is_empty(),
+                    "the configured deadline must omit slow suggestions"
+                );
+            } else {
+                assert_eq!(suggestions.len(), 1);
+                assert_eq!(suggestions[0]["tool_name"], "inspect");
+            }
+        }
         Ok(())
     })
 }

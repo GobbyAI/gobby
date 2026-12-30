@@ -126,6 +126,18 @@ class TaskExpansionConfig(FeatureDefaultConfig):
         gt=0,
         description="Maximum time in seconds for entire task expansion (default: 5 minutes)",
     )
+    repository_context_file_max_bytes: int = Field(
+        default=16_384,
+        ge=1,
+        le=1_048_576,
+        description="Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt",
+    )
+    repository_context_total_max_bytes: int = Field(
+        default=65_536,
+        ge=1,
+        le=8_388_608,
+        description="Maximum combined source bytes contributed by repository files to an expansion prompt",
+    )
     pattern_criteria: PatternCriteriaConfig = Field(
         default_factory=PatternCriteriaConfig,
         description="Pattern-specific validation criteria templates",

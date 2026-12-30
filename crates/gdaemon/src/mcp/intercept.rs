@@ -325,7 +325,7 @@ impl Call<'_> {
         let operator_resolved = operator.is_some();
         let (context, pass_runs) = match operator {
             Some(Ok(context)) if context.session_id.is_empty() => {
-                // Python takes the project of an unbound call from either header.
+                // Python answers an unbound call that names a project or session in a header.
                 let headers = &self.parts.headers;
                 if !native
                     || !reference.is_empty()

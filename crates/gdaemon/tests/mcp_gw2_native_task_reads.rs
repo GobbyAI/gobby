@@ -367,7 +367,8 @@ fn ordinary_browser_runs_native_task_reads_without_a_logical_session() -> anyhow
     )?;
     assert_eq!(task["id"], TASK);
 
-    // Python takes the project from either header, and `#1` resolves only inside a project.
+    // `#1` resolves only inside a project. Python takes one from the project header, and its
+    // lookup by the session header never runs: nothing sets `app.state.session_manager`.
     let session = harness.agent_session(SEED_PROJECT_ID).session_id;
     let numbered = json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -376,9 +377,9 @@ fn ordinary_browser_runs_native_task_reads_without_a_logical_session() -> anyhow
             "arguments": {"task_id": TASK_REF, "brief": true},
         }},
     });
-    for (python_calls, header, value) in [
-        (1, "x-gobby-project-id", SEED_PROJECT_ID.to_owned()),
-        (2, "x-gobby-session-id", session),
+    for (python_calls, header, value, refused) in [
+        (1, "x-gobby-project-id", SEED_PROJECT_ID.to_owned(), false),
+        (2, "x-gobby-session-id", session, true),
     ] {
         let mut scoped = headers.clone();
         scoped.push((header, value));
@@ -393,9 +394,15 @@ fn ordinary_browser_runs_native_task_reads_without_a_logical_session() -> anyhow
         .with_context(|| format!("browser task read with {header} must return JSON-RPC"))?;
         assert_eq!(
             (status, &reply["result"]["isError"]),
-            (200, &json!(false)),
+            (200, &json!(refused)),
             "browser task read with {header} returned {reply}"
         );
+        if refused {
+            assert_eq!(
+                reply["result"]["content"][0]["text"],
+                "Error: Task #1 requires project_id for seq_num lookup"
+            );
+        }
         assert_eq!(
             python_reads(&harness),
             python_calls,
