@@ -42,6 +42,8 @@
 mod captures;
 #[path = "common/hub.rs"]
 mod hub;
+#[path = "attachments/stored_start.rs"]
+mod stored_start;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 #[path = "transcript_delivery/sender.rs"]
 mod sender;
+#[path = "transcript_delivery/stored_start.rs"]
+mod stored_start;
 
 use super::browser_events::{Browser, only_frame};
 use super::{
