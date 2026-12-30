@@ -290,6 +290,11 @@ fn mask(expected: &Value, actual: &mut Value) {
                 }
             }
         }
+        (Value::Array(expected), Value::Array(actual)) => {
+            for (value, actual) in expected.iter().zip(actual) {
+                mask(value, actual);
+            }
+        }
         _ => {}
     }
 }
