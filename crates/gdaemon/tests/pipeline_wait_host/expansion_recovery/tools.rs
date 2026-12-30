@@ -22,6 +22,7 @@ use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
 use gobby_daemon::mcp::routing::{Backend, BackendTable, ToolKey};
 use gobby_daemon::pipeline_host::{CompletionReads, PipelineToolHost};
 use gobby_pipelines::executor::{ToolHost, ToolReply};
+use gobby_plans::expansion_runs::{self, ExpansionStatus};
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
@@ -358,6 +359,39 @@ fn seed_case(fixture: &Fixture, name: &str) -> Result<Case> {
     })
 }
 
+/// Puts the seeded run into the state that the recorded resume leaves while its model call is
+/// held: running, without its old error, and with the recorded log.
+fn hold_run(fixture: &Fixture, tools: &Tools, case: &Case) -> Result<()> {
+    let id = run_id(&case.recording["invocation"]["arguments"]);
+    let logs = case.recording["response"]["result"]["run"]["logs"]
+        .as_array()
+        .context("recorded logs")?;
+    fixture.query(
+        "UPDATE expansion_runs SET status = 'running', error = NULL, updated_at = now()
+         WHERE id = $1",
+        &[&id],
+    );
+    let held = fixture
+        .run(tools.pool.transaction(None, async |tx| {
+            for log in logs {
+                let message = log["message"].as_str().context("recorded message")?;
+                expansion_runs::append_log(tx, id, message, log["extra"].clone()).await?;
+            }
+            anyhow::Ok(expansion_runs::get(tx, id).await?)
+        }))?
+        .context("the held run")?;
+    assert_eq!(held.status, ExpansionStatus::Running);
+    assert_eq!(held.error, None);
+    assert_eq!(
+        held.logs
+            .as_ref()
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        logs.len()
+    );
+    Ok(())
+}
+
 /// The recorded answer, with the differences of the native tools applied by case.
 fn expected(name: &str, case: &Case) -> Value {
     let refused = |text: &str| json!({"error": text});
@@ -365,10 +399,6 @@ fn expected(name: &str, case: &Case) -> Value {
         // The runtime opens plan files without following links.
         "start_expansion_run_symlinked_plan_file_accepted" => {
             refused("Plan file path contains a symlink")
-        }
-        // An unfinished project metadata write is recovered before a plan is read.
-        "start_expansion_run_pending_recovery_marker_start_accepted" => {
-            refused("Project metadata recovery is pending")
         }
         // Python answers `running` for a run it cannot start again.
         "resume_expansion_run_cancelled_run" => json!({
@@ -447,7 +477,8 @@ fn the_tools_are_dormant_and_described_as_recorded() -> Result<()> {
 }
 
 /// The recorded answers, and for an accepted start the row it wrote. The scheduled cancel
-/// case holds a model call open in Python; here its run has no worker.
+/// case holds a model call open in Python. Here its run is put into the same state but has
+/// no worker, so this row does not prove that a cancel stops a live model call.
 #[test]
 fn the_recorded_cases_replay() -> Result<()> {
     let fixture = fixture();
@@ -466,6 +497,10 @@ fn the_recorded_cases_replay() -> Result<()> {
     let mut wrong = Vec::new();
     for name in &names {
         let case = seed_case(&fixture, name).with_context(|| name.clone())?;
+        let mut seed = case.recording["seed"].as_array().into_iter().flatten();
+        if seed.any(|step| step.get("wait_held").is_some()) {
+            hold_run(&fixture, &tools, &case).with_context(|| name.clone())?;
+        }
         let invocation = &case.recording["invocation"];
         let root = case.checkout.path().canonicalize()?;
         let args = serde_json::from_str(
