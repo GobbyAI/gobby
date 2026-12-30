@@ -12094,6 +12094,9 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### Native operator Memory MCP writes (#27541 slice 1)
 
 - The API-key write path is dormant. Before the web client loses its Python route, native Memory writes must serve ordinary logged-in browsers. Before removing the Python MCP path, native Memory writes must serve every agent call Python permits under the applicable policy, and native `surface_memories` must serve every caller class Python serves.
+- Slice 2 preserves operator tool dispatch to an ended session or a session on another machine and skips its native after effect. Python's source and run filter can still select a direct after event for those sessions.
+- Q24 approved this difference for operator-key calls that name an ended session or a session on another machine. Josh approved it on Telegram (`629956d7`, 2026-12-28 at about 9:58 PM Central), relayed by the coordinator in `167c7b27`.
+- Slice 2 runs native after rules for a live local spawned session when the operator's admitted run binding still matches. Native provider completion marks require agent authority so the agent's later provider hook can still run. Python can mark any processed direct after step by provider source and call fingerprint (`src/gobby/mcp_proxy/services/result_handling.py:279–289`, `src/gobby/workflows/tool_context.py:243–260`).
 
 ### Portable archive library (#27377, operator lifecycle 6.8)
 
