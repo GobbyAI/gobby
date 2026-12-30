@@ -34,6 +34,8 @@ mod endpoints;
 mod lifecycle;
 #[path = "mcp_spawn_model_refresh.rs"]
 mod model_refresh;
+#[path = "mcp_spawn_recorded_cases.rs"]
+mod recorded_cases;
 #[path = "mcp_spawn_relaunch.rs"]
 mod relaunch;
 #[path = "mcp_spawn_task_state.rs"]
