@@ -12263,6 +12263,8 @@ Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
 - **Accepted limit:** macOS has no signal call bound to a process birth. PID, birth and singleton are read immediately before SIGTERM. If the process exits and its PID is reused between that read and the call, the signal reaches the new process.
 - SIGKILL follows only after 75 seconds. It checks PID and birth again and leaves out the singleton, because a stopping daemon may already have released it.
 - Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
+- Before SIGTERM, `gdaemon stop-signal` writes the stop record, `cli_stop` or for a restart `cli_restart`, as Python's CLI does.
+- **Accepted limit:** when the signal is then refused, the record stays, as Python leaves it (#27373). While it is fresh, an exit of the daemon for another reason can count as that stop or restart. A later stop writes its own record over it.
 
 ### Native `gobby restart` (#27373, dormant)
 
