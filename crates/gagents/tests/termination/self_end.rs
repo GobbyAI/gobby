@@ -2,7 +2,7 @@
 //! `src/gobby/mcp_proxy/tools/agents_lifecycle_tools.py` does for a managed terminal on this
 //! machine, with Python's answers.
 
-use gobby_agents::self_end::{Caller, EndFacts, SelfEnd, end_agent_run};
+use gobby_agents::self_end::{Caller, EndFacts, SelfEnd, SelfEndJobs, end_agent_run};
 use serde_json::Map;
 
 use super::*;
@@ -75,7 +75,8 @@ fn end_on(
             machine_id,
             held_terminals: Vec::new(),
         };
-        let answer = end_agent_run(execution, caller, arguments, &facts).await;
+        let jobs = SelfEndJobs::default();
+        let answer = end_agent_run(&jobs, execution, caller, arguments, &facts).await;
         let steps = std::mem::take(&mut *tail.steps.lock().expect("tail recorder"));
         (answer, steps)
     })
@@ -375,7 +376,14 @@ fn a_cancelled_call_still_ends_the_run() {
             sandbox_violations: None,
         };
         let arguments = handoff();
-        let mut request = Box::pin(end_agent_run(execution, own_session(), &arguments, &facts));
+        let jobs = SelfEndJobs::default();
+        let mut request = Box::pin(end_agent_run(
+            &jobs,
+            execution,
+            own_session(),
+            &arguments,
+            &facts,
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 () = entered.notified() => {},
@@ -398,6 +406,8 @@ fn a_cancelled_call_still_ends_the_run() {
         })
         .await
         .expect("self-end must finish after the caller disconnects");
+        jobs.drain_until(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await;
         assert_eq!(committed["tool_calls_count"], json!(7));
         assert!(!terminal.present.load(std::sync::atomic::Ordering::SeqCst));
     });
