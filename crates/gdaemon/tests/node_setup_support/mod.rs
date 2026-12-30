@@ -1,5 +1,6 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
 use std::process::Command;
 
 pub struct NodeSandbox {
@@ -47,5 +48,9 @@ impl NodeSandbox {
 
     pub fn assert_no_toolchain(&self) {
         assert!(!self.root.path().join("home/toolchain-invoked").exists());
+    }
+
+    pub fn home(&self) -> PathBuf {
+        self.root.path().join("home")
     }
 }
