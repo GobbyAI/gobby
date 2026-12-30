@@ -348,6 +348,33 @@ async fn native_delivery_registers_each_start_and_holds_queued_sessions() -> Res
     assert_eq!(result, Ok(StepOutput::Done));
     assert_eq!(hub.notices(RUN).await?.len(), 2);
     assert_eq!(hub.wakes.sessions(), [SECOND]);
+
+    // An unreadable ID could name any session, so nobody is woken and every row stays owed.
+    let owed = Uuid::new_v4();
+    hub.run(owed, MACHINE, "success", None, &[FIRST, SECOND])
+        .await?;
+    let unreadable = BarrierOutcome {
+        queued_session_ids: vec![FIRST.to_string(), "not-a-session".to_owned()],
+        ..barrier.clone()
+    };
+    let result = step
+        .step
+        .run(
+            &ctx,
+            StepInput {
+                spawn: SpawnKind::Respawn,
+                restart_horizon_ms: 0,
+                drain: None,
+                outcome: Some(&unreadable),
+                barrier: None,
+                barrier_complete: Some(true),
+            },
+        )
+        .await;
+    assert!(result.is_err(), "an unreadable ID became {result:?}");
+    assert!(hub.notices(owed).await?.is_empty());
+    assert_eq!(hub.subscribers(owed).await?.len(), 2);
+    assert_eq!(hub.wakes.sessions(), [SECOND]);
     Ok(())
 }
 

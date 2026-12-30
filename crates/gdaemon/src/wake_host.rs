@@ -3,7 +3,7 @@
 //! Dormant: serve builds it once, and no lane dispatches through it until activation.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, Utc};
@@ -125,6 +125,15 @@ impl NativeAttentionHost {
     /// Recovery arms this after a safe restart step and disarms it when a round begins.
     pub fn restart_policy(&self) -> &RestartPolicy {
         &self.restart
+    }
+
+    /// Replaces the sessions whose agent run is unresolved. Recovery sets them after each
+    /// complete barrier.
+    pub(crate) fn hold_turn_end_idle(&self, _sessions: HashSet<String>) {}
+
+    /// Whether the idle-prompt reconcile must leave `session` active.
+    pub(crate) fn turn_end_idle_held(&self, _session: Uuid) -> bool {
+        false
     }
 
     /// A viewer stopped focusing `terminal`: re-dispatches each wake that focus withheld
