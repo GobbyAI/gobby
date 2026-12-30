@@ -299,6 +299,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Maximum connections in each native PostgreSQL pool. |
 | `database_concurrency.pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing. |
 | `database_concurrency.pool_recycle_timeout_ms` | `integer` | `1000` | ≥ `1` | restart_required | public | Milliseconds a returned pool connection may spend resetting before discard. |
+| `database_concurrency.serve_pool_acquire_timeout_ms` | `integer` | `5000` | ≥ `1` | restart_required | public | Milliseconds the native serve pool may spend acquiring a connection. |
 
 ### databases
 
@@ -327,6 +328,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `gobby-tasks.expansion.enabled` | `boolean` | `true` | — | live | public | Enable automated task expansion |
 | `gobby-tasks.expansion.profile` | `string` | `"feature_high"` | `"feature_low"`, `"feature_mid"`, `"feature_high"` | live | public | Capability profile for task expansion. |
 | `gobby-tasks.expansion.prompt_path` | `string or null` | `null` | — or null | live | public | Path to custom user prompt template (e.g., 'expansion/user') |
+| `gobby-tasks.expansion.repository_context_file_max_bytes` | `integer` | `16384` | ≥ `1`, ≤ `1048576` | live | public | Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt |
+| `gobby-tasks.expansion.repository_context_total_max_bytes` | `integer` | `65536` | ≥ `1`, ≤ `8388608` | live | public | Maximum combined source bytes contributed by repository files to an expansion prompt |
 | `gobby-tasks.expansion.system_prompt_path` | `string or null` | `null` | — or null | live | public | Path to custom system prompt template (e.g., 'expansion/system') |
 | `gobby-tasks.expansion.timeout` | `number` | `300.0` | > `0` | live | public | Maximum time in seconds for entire task expansion (default: 5 minutes) |
 | `gobby-tasks.file_extraction.file_extensions` | `array` | `[".py",".pyi",".pyx",".pxd",".js",".jsx",".ts",".tsx",".mjs",".cjs",".html",".htm",".css",".scss",".sass",".less",".vue",".svelte",".astro",".json",".yaml",".yml",".toml",".ini",".cfg",".conf",".env",".xml",".csv",".tsv",".md",".markdown",".rst",".txt",".adoc",".sh",".bash",".zsh",".fish",".ps1",".bat",".cmd",".go",".mod",".sum",".rs",".toml",".java",".kt",".kts",".scala",".groovy",".gradle",".c",".h",".cpp",".hpp",".cc",".hh",".cxx",".hxx",".cs",".csproj",".sln",".fs",".fsx",".swift",".m",".mm",".rb",".rake",".gemspec",".php",".phtml",".pl",".pm",".lua",".r",".R",".rmd",".Rmd",".jl",".ex",".exs",".erl",".hrl",".hs",".lhs",".ml",".mli",".sql",".psql",".mysql",".graphql",".gql",".proto",".thrift",".dockerfile",".tf",".tfvars",".hcl",".k8s",".nix",".prisma",".lock",".log",".diff",".patch"]` | — | live | public | File extensions to recognize when extracting paths from task descriptions |
@@ -363,7 +366,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `hooks.codex_window_failed_proofs` | `integer` | `3` | > `0`, ≤ `100` | live | public | Failed links in a row after which a Codex thread gets no window code until it starts again. Python does not read it. |
 | `hooks.codex_window_panes_at_once` | `integer` | `4` | > `0`, ≤ `16` | live | public | Panes read at once while the daemon looks for a Codex window code. Python does not read it. |
 | `hooks.codex_window_screen_lines` | `integer` | `400` | > `0`, ≤ `10000` | live | public | Lines read from the end of each pane while the daemon looks for a Codex window code. Python does not read it. |
-| `hooks.codex_window_search_seconds` | `number` | `2.0` | > `0`, ≤ `10` | live | public | Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it. |
+| `hooks.codex_window_search_seconds` | `number` | `8.0` | > `0`, ≤ `10` | live | public | Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it. |
 | `hooks.compact_ghost_wait_seconds` | `number` | `5.0` | > `0`, ≤ `10` | live | public | Seconds a native compact start or recovery waits for an empty leftover session that another writer is using, before it keeps that session. One hook can wait twice. Python's own dispatcher does not read it. |
 | `hooks.composer_submit_wait_seconds` | `number` | `120.0` | > `0`, ≤ `600` | live | public | Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item. |
 | `hooks.edit_claim_wait_ms` | `integer` | `250` | > `0` | live | public | Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff. |
@@ -459,6 +462,13 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `mcp_client_proxy.tool_timeout` | `integer` | `30` | — | live | public | Timeout in seconds for tool schema operations |
 | `mcp_client_proxy.top_k` | `integer` | `10` | — | live | public | Default number of results to return for semantic search |
 
+### mcp_discovery
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `mcp_discovery.failure_suggestion_timeout_ms` | `integer` | `5000` | ≥ `1`, ≤ `4294967295` | live | public | Maximum time in milliseconds to produce a failure suggestion in native MCP discovery. |
+| `mcp_discovery.vector_page_size` | `integer` | `100` | ≥ `1`, ≤ `4294967295` | live | public | Number of upstream vector results requested per page in native MCP discovery. |
+
 ### mcp_exposure
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
@@ -549,6 +559,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `metrics.list_limit` | `integer` | `10000` | — | live | public | Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list). |
+
+### node_checkouts
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `node_checkouts.marker_max_bytes` | `integer` | `1048576` | ≥ `1`, ≤ `8388608` | live | public | Maximum project marker bytes read when admitting a node checkout. |
 
 ### node_reports
 

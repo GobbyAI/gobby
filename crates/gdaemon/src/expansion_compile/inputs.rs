@@ -12,6 +12,7 @@ pub(super) struct ParentTask {
     pub seq: Option<i64>,
     pub title: String,
     pub description: String,
+    pub validation_criteria: Option<String>,
 }
 
 pub(super) async fn parent_task(pool: &Pool, project: Uuid, id: Uuid) -> Result<ParentTask> {
@@ -19,7 +20,7 @@ pub(super) async fn parent_task(pool: &Pool, project: Uuid, id: Uuid) -> Result<
         .get()
         .await?
         .query_opt(
-            "SELECT seq_num::bigint, title, COALESCE(description, '') FROM tasks
+            "SELECT seq_num::bigint, title, COALESCE(description, ''), validation_criteria FROM tasks
          WHERE id = $1 AND project_id = $2",
             &[&id, &project],
         )
@@ -30,6 +31,7 @@ pub(super) async fn parent_task(pool: &Pool, project: Uuid, id: Uuid) -> Result<
         seq: row.try_get(0)?,
         title: row.try_get(1)?,
         description: row.try_get(2)?,
+        validation_criteria: row.try_get(3)?,
     })
 }
 

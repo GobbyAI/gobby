@@ -243,6 +243,23 @@ pub trait Runtime: Send + Sync {
         self.write(terminal, step)
     }
 
+    /// Refuse unless the runtime can check input continuity at write admission.
+    fn write_with_input_revision<'a>(
+        &'a self,
+        _terminal: &'a Terminal,
+        _step: &'a Step,
+        _ledger: Arc<tokio::sync::Mutex<crate::composer_ledger::ComposerLedger>>,
+        _revision: u64,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async {
+            Err(WriteFailure {
+                stage: Stage::None,
+                code: "composer_unconfirmed".into(),
+                detail: "runtime cannot check composer input revision".into(),
+            })
+        })
+    }
+
     /// A write that types only while the pane still shows `prompt`. A runtime that cannot check
     /// the prompt types nothing.
     fn write_answer<'a>(

@@ -426,7 +426,7 @@ impl AiHttpTransport {
 }
 
 /// Runs one HTTP/1.1 exchange on `io`, driving the connection inside this future.
-async fn http1<S>(
+pub(crate) async fn http1<S>(
     io: S,
     request: Request<Full<Bytes>>,
     max_body: usize,

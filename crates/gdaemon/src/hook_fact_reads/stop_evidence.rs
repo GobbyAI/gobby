@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::project_metadata;
+use gobby_core::project_metadata::{self, MetadataRefusal};
 use gobby_ingress::project_checkouts::checkouts_for_machine;
 use gobby_runtime::classifier::ValidationDetectionConfig;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
+use gobby_tasks::git::registered_overlay;
 use gobby_workflows::engine::StopSessionRow;
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
@@ -85,6 +86,8 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
             })
     }
 
+    /// Settings that certainly cannot be used read as missing, so Stop goes on with the
+    /// defaults as Python does. An unanswered or untrusted read stays unavailable.
     pub(super) async fn read_project_metadata(
         &self,
         project_path: &str,
@@ -94,29 +97,45 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
         };
         let root = Path::new(project_path);
         let deadline = self.deadline;
-        if !root.is_absolute() || Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Read::Unavailable;
         }
-        let Ok(Ok(checkouts)) =
-            tokio::time::timeout_at(deadline.into(), checkouts_for_machine(&self.pool, machine))
-                .await
-        else {
-            return Read::Unavailable;
-        };
+        let registered = tokio::time::timeout_at(
+            deadline.into(),
+            self.is_registered_root(machine, project_path),
+        );
+        match registered.await {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => return use_defaults("the folder is not registered"),
+            _ => return Read::Unavailable,
+        }
         let project = self.project;
-        let Some(checkout) = checkouts.into_iter().find(|row| {
-            row.root_path == project_path && row.project_id.parse::<Uuid>() == Ok(project)
-        }) else {
-            return Read::Unavailable;
-        };
-        let work = tokio::task::spawn_blocking(move || {
-            read_registered_metadata(Path::new(&checkout.root_path), project, deadline)
-        });
-        tokio::time::timeout_at(deadline.into(), work)
+        let root = root.to_owned();
+        let work =
+            tokio::task::spawn_blocking(move || read_registered_metadata(&root, project, deadline));
+        match tokio::time::timeout_at(deadline.into(), work).await {
+            Ok(Ok(Ok(read))) => read,
+            Ok(Ok(Err(reason))) => use_defaults(&reason),
+            _ => Read::Unavailable,
+        }
+    }
+
+    /// Whether `path` is exactly a registered checkout, worktree or clone of this project on
+    /// `machine`; `None` when the hub did not answer.
+    async fn is_registered_root(&self, machine: Uuid, path: &str) -> Option<bool> {
+        let checkouts = checkouts_for_machine(&self.pool, machine).await.ok()?;
+        if checkouts
+            .iter()
+            .any(|row| row.root_path == path && row.project_id.parse::<Uuid>() == Ok(self.project))
+        {
+            return Some(true);
+        }
+        let client = self.pool.get().await.ok()?;
+        let (machine, project) = (machine.to_string(), self.project.to_string());
+        let overlay = registered_overlay(&client, &machine, &project, path)
             .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(Read::Unavailable)
+            .ok()?;
+        Some(overlay.as_deref() == Some(path))
     }
 
     pub(super) async fn read_stop_transcript(
@@ -156,22 +175,31 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
     }
 }
 
+fn use_defaults(reason: &str) -> Read<project_metadata::Metadata> {
+    tracing::warn!(
+        reason,
+        "Project settings not used; Stop uses the validation defaults"
+    );
+    Read::Missing
+}
+
+/// The settings under `root`, or why they certainly cannot be used.
 fn read_registered_metadata(
     root: &Path,
     project: Uuid,
     deadline: Instant,
-) -> Read<project_metadata::Metadata> {
+) -> Result<Read<project_metadata::Metadata>, String> {
     if Instant::now() >= deadline {
-        return Read::Unavailable;
+        return Ok(Read::Unavailable);
     }
-    let Ok(canonical) = root.canonicalize() else {
-        return Read::Unavailable;
-    };
+    let canonical = root
+        .canonicalize()
+        .map_err(|error| format!("the folder cannot be opened: {:?}", error.kind()))?;
     if !registered_root_matches_canonical(root, &canonical) || !canonical.is_dir() {
-        return Read::Unavailable;
+        return Err("the registered path is not the real folder".into());
     }
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-        return Read::Unavailable;
+        return Ok(Read::Unavailable);
     };
     match project_metadata::read(&canonical, remaining) {
         Ok(Some(metadata))
@@ -181,10 +209,18 @@ fn read_registered_metadata(
                 .and_then(|id| id.parse().ok())
                 == Some(project) =>
         {
-            Read::Available(metadata)
+            Ok(Read::Available(metadata))
         }
-        Ok(None) => Read::Missing,
-        _ => Read::Unavailable,
+        Ok(Some(_)) => Err("project.json names another project".into()),
+        Ok(None) => Ok(Read::Missing),
+        // These say nothing about the settings in force, so Stop waits for a trusted read.
+        Err(
+            MetadataRefusal::LockDeadline
+            | MetadataRefusal::LockInvalid
+            | MetadataRefusal::PendingRecovery
+            | MetadataRefusal::RecoveryInvalid,
+        ) => Ok(Read::Unavailable),
+        Err(refusal) => Err(format!("project.json was refused: {refusal:?}")),
     }
 }
 

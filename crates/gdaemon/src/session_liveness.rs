@@ -400,6 +400,7 @@ async fn poll_loop<Fut: Future<Output = ()>>(
     mut stop: watch::Receiver<bool>,
     mut sweep: impl FnMut() -> Fut,
 ) {
+    tracing::info!(target: "gobby.sessions", "session liveness monitor started");
     while !*stop.borrow() {
         tokio::select! {
             biased;

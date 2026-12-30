@@ -109,30 +109,27 @@ where
             &request.password,
         )
         .await;
-        let user_id = match verified {
-            Ok(Some(user_id)) => user_id,
-            Ok(None) => {
-                self.limiter.record_failure(&client_id);
-                tracing::warn!(client_id = %client_id, "Failed login attempt");
-                return json_response(StatusCode::UNAUTHORIZED, INVALID_CREDENTIALS_BODY);
-            }
+        let (user_id, verified_hash) = match verified {
+            Ok(Some(credential)) => credential,
+            Ok(None) => return self.invalid_credentials(&client_id),
             Err(error) if self.pool.is_none() || error.is::<UnicodeEncodeError>() => {
                 return global_handler_answer(METHOD, PATH, &error);
             }
             Err(error) => return unavailable(&error),
         };
-        self.limiter.reset(&client_id);
         // `_get_auth_store`'s 503, never reached: only a hub verifies a user.
         let Some(pool) = &self.pool else {
             return no_database();
         };
         let session = match AuthSessions::new(Arc::clone(pool))
-            .create(&user_id, request.remember_me)
+            .create_verified(&user_id, &verified_hash, request.remember_me)
             .await
         {
-            Ok(session) => session,
+            Ok(Some(session)) => session,
+            Ok(None) => return self.invalid_credentials(&client_id),
             Err(error) => return unavailable(&error),
         };
+        self.limiter.reset(&client_id);
         let mut response = json_response(StatusCode::OK, SUCCESS_BODY);
         match HeaderValue::from_str(&session_cookie(&session.token, request.remember_me)) {
             Ok(cookie) => {
@@ -148,10 +145,17 @@ where
         );
         response
     }
+
+    fn invalid_credentials(&self, client_id: &str) -> Response<Body> {
+        self.limiter.record_failure(client_id);
+        tracing::warn!(%client_id, "Failed login attempt");
+        json_response(StatusCode::UNAUTHORIZED, INVALID_CREDENTIALS_BODY)
+    }
 }
 
 /// `AuthService.verify_password` (`src/gobby/servers/auth_service.py:739-747`), which login
-/// and `keys/bootstrap` both call: the id of the user whose stored hash `password` matches.
+/// and `keys/bootstrap` both call. Return the user ID and the verified hash so session
+/// creation can check that the password is still current.
 /// An email `normalize_user_email` refuses, or one no user holds, is checked against the
 /// dummy hash, so it costs the same derivation as a wrong password.
 ///
@@ -174,7 +178,7 @@ pub(super) async fn verify_password<K>(
     kdf: &Arc<K>,
     email: &PyStr,
     password: &PyStr,
-) -> anyhow::Result<Option<String>>
+) -> anyhow::Result<Option<(String, String)>>
 where
     K: PasswordKdf + Send + Sync + 'static,
 {
@@ -210,7 +214,7 @@ where
         matches
     })
     .await??;
-    Ok(user.filter(|_| matches).map(|(user_id, _)| user_id))
+    Ok(user.filter(|_| matches))
 }
 
 /// The verification permits login and `keys/bootstrap` share: one per thread of Python's

@@ -10,6 +10,7 @@
 //! prints its own errors, as fixed texts: the text of a pool, driver or PostgreSQL error can
 //! hold the hub's address or row values.
 
+mod auth_credentials;
 pub mod datastores;
 pub mod handoff_guard;
 pub mod hub_backup;
@@ -20,6 +21,7 @@ pub mod postgres_backup;
 pub mod secrets;
 pub mod start_proof;
 pub mod status_read;
+pub mod stop_signal;
 pub mod token_ledger;
 
 use clap::Subcommand;
@@ -60,9 +62,15 @@ impl Caller {
 
 #[derive(Debug, Subcommand)]
 pub enum Oneshot {
+    /// Reset the installed user's web password using stdin.
+    #[command(hide = true)]
+    AuthCredentials,
     /// Report whether a pending handoff blocks a daemon stop.
     #[command(hide = true)]
     HandoffGuard(handoff_guard::Options),
+    /// Stop a daemon whose shutdown route is unavailable.
+    #[command(hide = true)]
+    StopSignal(stop_signal::Options),
     /// Prove that a daemon start would succeed.
     #[command(hide = true)]
     StartProof(start_proof::Options),
@@ -105,7 +113,9 @@ impl Oneshot {
     /// Runs the subcommand and returns its exit code.
     pub fn run(self, caller: Caller) -> i32 {
         match self {
+            Self::AuthCredentials => auth_credentials::run(caller),
             Self::HandoffGuard(options) => handoff_guard::run(options, caller),
+            Self::StopSignal(options) => stop_signal::run(options, caller),
             Self::StartProof(options) => start_proof::run(options, caller),
             Self::StatusRead(options) => status_read::run(options, caller),
             Self::TokenLedgerStats(options) => token_ledger::stats(options),

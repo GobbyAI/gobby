@@ -27,6 +27,14 @@ pub const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// A session's lifetime with remember-me (`REMEMBER_ME_DURATION`).
 pub const REMEMBER_ME_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
+fn session_ttl(remember_me: bool) -> Duration {
+    if remember_me {
+        REMEMBER_ME_TTL
+    } else {
+        SESSION_TTL
+    }
+}
+
 /// A session just created: the token for the cookie and when its row expires.
 #[derive(Clone, Debug)]
 pub struct NewSession {
@@ -52,12 +60,25 @@ impl AuthSessions {
     ///
     /// A `user_id` that is not a UUID, or a statement that fails.
     pub async fn create(&self, user_id: &str, remember_me: bool) -> anyhow::Result<NewSession> {
-        let ttl = if remember_me {
-            REMEMBER_ME_TTL
-        } else {
-            SESSION_TTL
-        };
-        self.insert(user_id, remember_me, ttl).await
+        self.insert(user_id, remember_me, session_ttl(remember_me), None)
+            .await?
+            .context("session insert returned no row")
+    }
+
+    /// Issue a password login session only while the verified hash is current.
+    pub(crate) async fn create_verified(
+        &self,
+        user_id: &str,
+        verified_hash: &str,
+        remember_me: bool,
+    ) -> anyhow::Result<Option<NewSession>> {
+        self.insert(
+            user_id,
+            remember_me,
+            session_ttl(remember_me),
+            Some(verified_hash),
+        )
+        .await
     }
 
     /// `AuthStore.create_session` with its `duration`: as [`Self::create`], for a session that
@@ -67,7 +88,9 @@ impl AuthSessions {
     ///
     /// A `user_id` that is not a UUID, or a statement that fails.
     pub async fn create_lasting(&self, user_id: &str, ttl: Duration) -> anyhow::Result<NewSession> {
-        self.insert(user_id, false, ttl).await
+        self.insert(user_id, false, ttl, None)
+            .await?
+            .context("session insert returned no row")
     }
 
     async fn insert(
@@ -75,7 +98,8 @@ impl AuthSessions {
         user_id: &str,
         remember_me: bool,
         ttl: Duration,
-    ) -> anyhow::Result<NewSession> {
+        verified_hash: Option<&str>,
+    ) -> anyhow::Result<Option<NewSession>> {
         // `os.urandom(32).hex()`.
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
@@ -87,16 +111,29 @@ impl AuthSessions {
         // The column keeps microseconds, so the returned expiry is the stored one.
         let expires_at = whole_micros(SystemTime::now() + ttl)?;
         let hash = token_hash(&token);
-        self.pool
+        let inserted = self.pool
             .transaction(None, async |txn| {
-                txn.execute(
-                    "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
-                     VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5)",
-                    &[&id, &user, &hash, &expires_at, &remember_me],
-                )
-                .await
+                if let Some(verified_hash) = verified_hash {
+                    // The user row lock serializes issuance with password replacement.
+                    txn.execute(
+                        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
+                         SELECT $1::text::uuid, users.id, $3, $4, $5 FROM users \
+                         WHERE users.id = $2::text::uuid AND users.password_hash = $6 \
+                         FOR SHARE OF users",
+                        &[&id, &user, &hash, &expires_at, &remember_me, &verified_hash],
+                    ).await
+                } else {
+                    txn.execute(
+                        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at, remember_me) \
+                         VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5)",
+                        &[&id, &user, &hash, &expires_at, &remember_me],
+                    ).await
+                }
             })
             .await?;
+        if inserted == 0 {
+            return Ok(None);
+        }
         // `_cleanup_expired` commits separately from the insert.
         let now = SystemTime::now();
         self.pool
@@ -105,7 +142,7 @@ impl AuthSessions {
                     .await
             })
             .await?;
-        Ok(NewSession { token, expires_at })
+        Ok(Some(NewSession { token, expires_at }))
     }
 
     /// `AuthStore.validate_session`: whether `token` names a live row. An expired row is
