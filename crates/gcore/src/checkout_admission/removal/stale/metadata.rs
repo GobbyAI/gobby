@@ -124,6 +124,10 @@ impl Common {
         if private.st_uid != owner.st_uid || private.st_mode & 0o077 != 0 {
             return Err(Changed);
         }
+        #[cfg(target_os = "macos")]
+        if held_directory::acl_allows_access(quarantine.as_fd())? {
+            return Err(Changed);
+        }
         let custody = quarantine.as_raw_fd();
         let candidate = entry_exists(custody, c"candidate")?;
         let verified = optional_directory(custody, c"verified")?;
@@ -136,6 +140,7 @@ impl Common {
                 if !matches_record(&admin, record, path, branch)? || !missing(path) {
                     return Err(Changed);
                 }
+                match_directory(common, c"worktrees", &parent)?;
                 sys::rename_no_replace(parent_fd, &entry, custody, c"candidate")?;
                 verify_capture(record, path, branch, &parent, &quarantine, &entry)?;
             }
@@ -147,7 +152,8 @@ impl Common {
             if !missing(path) || identity(&verified)? != record.identity {
                 return Err(RegistrationParked(record.quarantine));
             }
-            empty_private_tree(&verified, record.identity.0, 0)
+            sys::sync_directory(&quarantine)
+                .and_then(|()| empty_private_tree(&verified, record.identity.0))
                 .and_then(|()| unlink_directory(custody, c"verified", &verified))
                 .map_err(|_| RegistrationParked(record.quarantine))?;
         }
@@ -169,6 +175,7 @@ fn verify_capture(
         .and_then(|candidate| matches_record(&candidate, record, path, branch));
     if matches!(matches, Ok(true)) && missing(path) {
         return sys::rename_no_replace(custody, c"candidate", custody, c"verified")
+            .and_then(|()| sys::sync_directory(parent))
             .map_err(|_| RegistrationParked(record.quarantine));
     }
     match sys::rename_no_replace(custody, c"candidate", parent.as_raw_fd(), entry) {
@@ -209,37 +216,46 @@ fn entry_exists(parent: libc::c_int, name: &CStr) -> io::Result<bool> {
     }
 }
 
-fn unlink_directory(parent: libc::c_int, name: &CStr, held: &OwnedFd) -> io::Result<()> {
+fn match_directory(parent: libc::c_int, name: &CStr, held: &OwnedFd) -> io::Result<()> {
     let current = sys::identity(&sys::stat_at(parent, name)?);
     if (current.dev, current.ino) != identity(held)? {
         return Err(io::Error::other("the quarantined directory changed"));
     }
+    Ok(())
+}
+
+fn unlink_directory(parent: libc::c_int, name: &CStr, held: &OwnedFd) -> io::Result<()> {
+    match_directory(parent, name, held)?;
     sys::unlink_at(parent, name, libc::AT_REMOVEDIR)
 }
 
 // Git no longer reaches this administration tree. Keep every unlink relative
 // to the held private directory and refuse symlink traversal and mount crossings.
-fn empty_private_tree(root: &OwnedFd, device: u64, depth: u8) -> io::Result<()> {
-    if depth == 64 {
-        return Err(io::Error::other("the quarantined tree is too deep"));
-    }
-    let parent = root.as_raw_fd();
-    for entry in sys::list_directory(root)? {
-        let name = sys::c_name(entry.as_bytes())?;
-        let status = sys::stat_at(parent, &name)?;
-        let id = sys::identity(&status);
-        if id.dev != device {
-            return Err(io::Error::other("the quarantined tree crosses a mount"));
-        }
-        if sys::kind(&status) == libc::S_IFDIR {
-            let child = directory(parent, &name)?;
-            if identity(&child)? != (id.dev, id.ino) {
-                return Err(io::Error::other("a quarantined directory changed"));
+fn empty_private_tree(root: &OwnedFd, device: u64) -> io::Result<()> {
+    let mut stack = vec![(root.try_clone()?, sys::list_directory(root)?, None)];
+    while let Some((held, pending, _)) = stack.last_mut() {
+        if let Some(entry) = pending.pop() {
+            let parent = held.as_raw_fd();
+            let name = sys::c_name(entry.as_bytes())?;
+            let status = sys::stat_at(parent, &name)?;
+            let id = sys::identity(&status);
+            if id.dev != device {
+                return Err(io::Error::other("the quarantined tree crosses a mount"));
             }
-            empty_private_tree(&child, device, depth + 1)?;
-            unlink_directory(parent, &name, &child)?;
-        } else {
-            sys::unlink_at(parent, &name, 0)?;
+            if sys::kind(&status) == libc::S_IFDIR {
+                let child = directory(parent, &name)?;
+                if identity(&child)? != (id.dev, id.ino) {
+                    return Err(io::Error::other("a quarantined directory changed"));
+                }
+                let pending = sys::list_directory(&child)?;
+                stack.push((child, pending, Some(name)));
+            } else {
+                sys::unlink_at(parent, &name, 0)?;
+            }
+        } else if let Some((child, _, Some(name))) = stack.pop()
+            && let Some((parent, _, _)) = stack.last()
+        {
+            unlink_directory(parent.as_raw_fd(), &name, &child)?;
         }
     }
     Ok(())
@@ -252,8 +268,11 @@ fn small_record(directory: &OwnedFd, name: &CStr) -> io::Result<String> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut value = String::new();
-    File::from(file).take(4097).read_to_string(&mut value)?;
-    if value.len() > 4096 {
+    let cap = libc::PATH_MAX as usize + 1;
+    File::from(file)
+        .take(cap as u64 + 1)
+        .read_to_string(&mut value)?;
+    if value.len() > cap {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(value)

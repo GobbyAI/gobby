@@ -327,7 +327,8 @@ fn restarts_resume_captured_and_partially_removed_metadata() -> Result<()> {
         case.add("topic", &case.selected)?;
         fs::remove_dir_all(&case.selected)?;
         let plan = case
-            .plan(BranchDeletion::Keep)?
+            .plan(BranchDeletion::Keep)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?
             .context("stale worktree plan")?;
         let metadata = plan
             .intent

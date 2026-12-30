@@ -188,11 +188,11 @@ impl StaleRemovalIntent {
         };
         let common = metadata::Common::hold(source, witness.source.ids[3])?;
         common.clear(metadata, path, &branch.name, selected.is_some(), || {
-            before_write()
-                && witness.check_source(path, source).is_ok()
+            witness.check_source(path, source).is_ok()
                 && inventory(source).is_ok_and(|current| {
                     registration(&current, path, &branch.name, &branch.oid) == Ok(selected)
                 })
+                && before_write()
         })?;
         if selected.is_some() {
             witness
