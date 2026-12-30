@@ -404,6 +404,10 @@ impl VerifiedWriteGuard for RetryGuard<'_> {
         self.inner.before_dispatch(write);
     }
 
+    fn expected_input_revision(&self) -> Option<u64> {
+        self.revision
+    }
+
     fn dispatch_guarded<'a>(
         &'a self,
         runtime: &'a dyn Runtime,

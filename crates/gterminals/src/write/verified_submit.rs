@@ -87,6 +87,10 @@ pub trait VerifiedWriteGuard: Send + Sync {
         None
     }
 
+    fn expected_input_revision(&self) -> Option<u64> {
+        None
+    }
+
     /// Observe an admitted dispatch immediately before invoking the writer.
     fn before_dispatch(&self, _write: VerifiedWrite) {}
 
@@ -254,6 +258,10 @@ impl VerifiedSubmitLease<'_> {
         }
         let shared_receipt =
             matches!(self.coordinator, CoordinatorRef::Shared(_)) && composer.is_some();
+        let revision = guard.and_then(|(guard, _)| guard.expected_input_revision());
+        if revision.is_some() && !shared_receipt {
+            return None;
+        }
         if admitted.is_none() && !shared_receipt {
             if private_prompt {
                 return Some(runtime.write_with_composer(terminal, &step, None).await);
@@ -274,9 +282,18 @@ impl VerifiedSubmitLease<'_> {
         // mutex until the runtime returns, even if the submitter goes away.
         let write = async move {
             let _lock = lock;
-            let result = runtime
-                .write_with_composer(&terminal, &step, composer)
-                .await;
+            let result = match (composer, revision) {
+                (Some(ledger), Some(revision)) => {
+                    runtime
+                        .write_with_input_revision(&terminal, &step, ledger, revision)
+                        .await
+                }
+                (composer, _) => {
+                    runtime
+                        .write_with_composer(&terminal, &step, composer)
+                        .await
+                }
+            };
             if let Some(admitted) = admitted {
                 admitted.finish();
             }
