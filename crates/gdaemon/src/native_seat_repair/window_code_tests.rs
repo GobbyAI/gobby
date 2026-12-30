@@ -634,7 +634,8 @@ fn no_screen_is_read_before_the_answer_went_out() -> anyhow::Result<()> {
     })
 }
 
-/// F10 (FAIL at RED: no pane found). Codex draws the line a moment after it got the answer.
+/// F10 (FAIL at RED: no pane found). Codex draws the line only once every hook of the prompt has
+/// ended, which can be seconds after it got the answer.
 #[test]
 fn a_line_that_appears_late_is_found() -> anyhow::Result<()> {
     with_scene(async |scene| {
@@ -643,7 +644,7 @@ fn a_line_that_appears_late_is_found() -> anyhow::Result<()> {
         let host = Arc::clone(&scene.host);
         let text = code.text().to_owned();
         let drawing = tokio::spawn(async move {
-            sleep(Duration::from_millis(150)).await;
+            sleep(Duration::from_secs(4)).await;
             host.show([(SLOT, screen(&text))]);
         });
         assert_eq!(scene.link(&code).await, BOUND);
