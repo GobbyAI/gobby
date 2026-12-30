@@ -17,6 +17,20 @@ fn startup_candidate_rejects_a_fresh_replacement() -> io::Result<()> {
     std::fs::create_dir(&root)?;
 
     assert!(!selected.still_eligible());
+    let mut entries = 10;
+    let mut bytes = 128;
+    let guard = |_: &Path| selected.still_eligible();
+    let reaped = SandboxReaper::new(home.path().to_owned(), &BTreeMap::new()).reap_admitted_roots(
+        &run,
+        std::slice::from_ref(&root),
+        Some(StartupAdmission {
+            is_current: &guard,
+            remaining_artifact_bytes: &mut bytes,
+            remaining_entries: &mut entries,
+        }),
+    );
+    assert_eq!(reaped.skipped_roots, 1);
+    assert_eq!(reaped.removed_roots, 0);
     assert!(root.is_dir());
     Ok(())
 }

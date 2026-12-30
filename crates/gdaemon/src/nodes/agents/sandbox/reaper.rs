@@ -6,16 +6,23 @@
 
 mod grace;
 mod startup;
+pub use startup::StartupReapLimits;
 
 use std::{
     collections::BTreeMap,
     fs::{self, DirBuilder, Metadata, OpenOptions},
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     os::unix::io::AsRawFd,
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+struct StartupAdmission<'a> {
+    is_current: &'a dyn Fn(&Path) -> bool,
+    remaining_artifact_bytes: &'a mut u64,
+    remaining_entries: &'a mut usize,
+}
 
 use gobby_agents::{release::SandboxRetention, retained_violation_count};
 use gobby_core::route_family::BoxFut;
@@ -104,10 +111,26 @@ impl SandboxReaper {
 
     /// `_reap_roots` after the backlog step.
     fn reap_run_roots(&self, run_id: &str, roots: &[PathBuf]) -> SandboxReap {
+        self.reap_admitted_roots(run_id, roots, None)
+    }
+
+    fn reap_admitted_roots(
+        &self,
+        run_id: &str,
+        roots: &[PathBuf],
+        mut startup: Option<StartupAdmission<'_>>,
+    ) -> SandboxReap {
         let mut reap = SandboxReap::default();
         let mut to_remove: Vec<&PathBuf> = Vec::new();
         let mut logs: Vec<(PathBuf, Metadata, &PathBuf)> = Vec::new();
         for root in roots {
+            if startup
+                .as_ref()
+                .is_some_and(|scope| !(scope.is_current)(root))
+            {
+                skip(&mut reap, root);
+                continue;
+            }
             let artifact = lstat(root).and_then(|found| match found {
                 None => Ok(None),
                 Some(_) => run_artifact(root, SRT_VIOLATIONS_RELATIVE_PATH).map(Some),
@@ -133,29 +156,61 @@ impl SandboxReaper {
         if let Some((source, _, source_root)) = newest {
             // Retention is all or nothing per run: a partial copy would advertise
             // diagnostics the record cannot pair, so a failure keeps the root.
-            match self.retain_log_and_settings(run_id, &source, source_root) {
+            match self.retain_log_and_settings(run_id, &source, source_root, startup.as_mut()) {
                 Ok((log, settings)) => {
                     reap.retained_violation_log = Some(log);
                     reap.retained_settings = settings;
                 }
                 Err(_) => {
                     failed_root = Some(source_root);
-                    reap.skipped_roots = 1;
-                    reap.first_skipped_path
-                        .get_or_insert_with(|| source_root.clone());
+                    skip(&mut reap, source_root);
                 }
             }
+        }
+
+        if let Some(scope) = startup.as_ref()
+            && (!to_remove.iter().any(|root| (scope.is_current)(root))
+                || self.record_startup_retention(run_id, &reap).is_err())
+        {
+            for root in to_remove
+                .into_iter()
+                .filter(|root| Some(*root) != failed_root)
+            {
+                skip(&mut reap, root);
+            }
+            return reap;
         }
 
         for root in to_remove {
             if Some(root) == failed_root {
                 continue;
             }
+            let checked_size = match startup.as_mut() {
+                Some(scope) => match startup::checked_size(root, scope) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        skip(&mut reap, root);
+                        continue;
+                    }
+                },
+                None => None,
+            };
             if retain_for_exec_grace(root) {
                 reap.retained_roots += 1;
                 continue;
             }
-            match remove_sized(root) {
+            if startup
+                .as_ref()
+                .is_some_and(|scope| !(scope.is_current)(root))
+            {
+                skip(&mut reap, root);
+                continue;
+            }
+            let removal = match checked_size {
+                Some(bytes) => remove_root(root, true).map(|removed| removed.then_some(bytes)),
+                None => remove_sized(root),
+            };
+            match removal {
                 Ok(Some(bytes)) => {
                     reap.removed_roots += 1;
                     reap.removed_bytes += bytes;
@@ -175,12 +230,39 @@ impl SandboxReaper {
         run_id: &str,
         source: &Path,
         source_root: &Path,
+        startup: Option<&mut StartupAdmission<'_>>,
     ) -> io::Result<(PathBuf, Option<PathBuf>)> {
+        let (is_current, mut budget) = startup.map_or((None, None), |scope| {
+            (
+                Some(scope.is_current),
+                Some(&mut *scope.remaining_artifact_bytes),
+            )
+        });
+        let check = || {
+            if is_current.is_some_and(|is_current| !is_current(source_root)) {
+                return Err(io::Error::other(
+                    "sandbox root changed before diagnostic copy",
+                ));
+            }
+            Ok(())
+        };
+        check()?;
         let settings = run_artifact(source_root, SRT_SETTINGS_RELATIVE_PATH)?;
-        let log = self.retain_artifact(source, run_id, &format!("{run_id}.jsonl"))?;
+        let log = self.retain_artifact(
+            source,
+            run_id,
+            &format!("{run_id}.jsonl"),
+            budget.as_deref_mut(),
+        )?;
         let settings = match settings {
             Some((settings, _)) => {
-                Some(self.retain_artifact(&settings, run_id, &format!("{run_id}.settings.json"))?)
+                check()?;
+                Some(self.retain_artifact(
+                    &settings,
+                    run_id,
+                    &format!("{run_id}.settings.json"),
+                    budget,
+                )?)
             }
             None => None,
         };
@@ -189,7 +271,13 @@ impl SandboxReaper {
 
     /// `_retain_run_artifact`: copies `source` through a private temporary file renamed
     /// over `<retention>/<filename>`.
-    fn retain_artifact(&self, source: &Path, run_id: &str, filename: &str) -> io::Result<PathBuf> {
+    fn retain_artifact(
+        &self,
+        source: &Path,
+        run_id: &str,
+        filename: &str,
+        budget: Option<&mut u64>,
+    ) -> io::Result<PathBuf> {
         let retention = self.retention_root();
         make_retention_directory(&retention)?;
         let destination = retention.join(filename);
@@ -205,10 +293,18 @@ impl SandboxReaper {
         let mut temporary = tempfile::Builder::new()
             .prefix(&format!(".{run_id}."))
             .tempfile_in(&retention)?;
-        io::copy(&mut input, temporary.as_file_mut())?;
+        let startup = budget.is_some();
+        if let Some(budget) = budget {
+            copy_startup_diagnostic(input, temporary.as_file_mut(), budget)?;
+        } else {
+            io::copy(&mut input, temporary.as_file_mut())?;
+        }
         temporary
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
+        if startup {
+            temporary.as_file().sync_all()?;
+        }
         temporary
             .persist(&destination)
             .map_err(|error| error.error)?;
@@ -218,6 +314,14 @@ impl SandboxReaper {
     /// `_retain_monitor_backlog`: appends a run's closed broker snapshot to its retained
     /// backlog under the monitor's lock, then removes the snapshot.
     fn retain_monitor_backlog(&self, run_id: &str) -> io::Result<Option<PathBuf>> {
+        self.retain_monitor_backlog_bounded(run_id, None)
+    }
+
+    fn retain_monitor_backlog_bounded(
+        &self,
+        run_id: &str,
+        budget: Option<&mut u64>,
+    ) -> io::Result<Option<PathBuf>> {
         if validate_run_key(run_id).is_err() {
             return Ok(None);
         }
@@ -261,11 +365,38 @@ impl SandboxReaper {
             .open(&destination)?;
         owned_regular(&retained.metadata()?, "unsafe monitor retention")?;
         retained.set_permissions(fs::Permissions::from_mode(0o600))?;
-        io::copy(&mut evidence, &mut retained)?;
+        if let Some(budget) = budget {
+            use std::io::Write;
+            let mut bytes = Vec::new();
+            copy_startup_diagnostic(evidence, &mut bytes, budget)?;
+            retained.write_all(&bytes)?;
+            retained.sync_all()?;
+        } else {
+            io::copy(&mut evidence, &mut retained)?;
+        }
         fs::remove_file(&source)?;
         drop(lock);
         Ok(Some(destination))
     }
+}
+
+fn copy_startup_diagnostic(
+    input: File,
+    output: &mut impl io::Write,
+    remaining: &mut u64,
+) -> io::Result<()> {
+    let length = input.metadata()?.len();
+    if *remaining == 0 || length > *remaining {
+        return Err(io::Error::other(
+            "sandbox startup diagnostic budget exhausted",
+        ));
+    }
+    let limit = std::mem::take(remaining);
+    let copied = io::copy(&mut input.take(limit.saturating_add(1)), output)?;
+    *remaining = limit
+        .checked_sub(copied)
+        .ok_or_else(|| io::Error::other("sandbox diagnostic exceeded startup copy budget"))?;
+    Ok(())
 }
 
 impl SandboxReaper {

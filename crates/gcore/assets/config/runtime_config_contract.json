@@ -244,6 +244,30 @@
       "visibility": "public"
     },
     {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 16777216,
+      "description": "Total bytes copied from sandbox diagnostics during node startup cleanup.",
+      "key": "agent_sandbox.startup_reap_artifact_bytes",
+      "machineExport": true,
+      "namespace": "agent_sandbox",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 25000,
+      "description": "Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup.",
+      "key": "agent_sandbox.startup_reap_entry_limit",
+      "machineExport": true,
+      "namespace": "agent_sandbox",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
       "activation": "live",
       "daemonKey": true,
       "default": null,

@@ -20,7 +20,7 @@ use gobby_agents::termination::SandboxViolations;
 use gobby_daemon::hook_session_end::{
     SessionEndSandboxReaping, SessionEndSandboxRequest, SessionEndScope,
 };
-use gobby_daemon::nodes::agents::sandbox::reaper::{SandboxReap, SandboxReaper};
+use gobby_daemon::nodes::agents::sandbox::reaper::{SandboxReap, SandboxReaper, StartupReapLimits};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -368,9 +368,27 @@ fn node_startup_reaps_only_stale_unowned_roots_and_retains_diagnostics() -> Test
     }
     File::open(&fresh_sibling)?.set_modified(now - min_age)?;
 
-    let reaped =
-        home.reaper()
-            .reap_node_startup_roots(&BTreeSet::from([owned_id]), now, min_age)?;
+    let limits = StartupReapLimits::from_settings(&BTreeMap::new());
+    let bounded = StartupReapLimits {
+        artifact_bytes: 1,
+        ..limits
+    };
+    let skipped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::from([owned_id]),
+        now,
+        min_age,
+        bounded,
+        || true,
+    )?;
+    assert_eq!(skipped[&stale_id].skipped_roots, 1);
+    assert!(stale.is_dir());
+    let reaped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::from([owned_id]),
+        now,
+        min_age,
+        limits,
+        || true,
+    )?;
 
     assert_eq!(reaped.len(), 1);
     assert_eq!(reaped[&stale_id].removed_roots, 1);

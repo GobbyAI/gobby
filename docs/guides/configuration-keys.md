@@ -27,6 +27,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `agent_sandbox.extra_read_paths` | `array` | `[]` | — | live | public | Additional filesystem paths to allow read access inside the sandbox. |
 | `agent_sandbox.extra_write_paths` | `array` | `[]` | — | live | public | Additional filesystem paths to allow write access inside the sandbox. |
 | `agent_sandbox.mode` | `string` | `"permissive"` | `"permissive"`, `"restrictive"` | live | public | Sandbox strictness level for daemon-owned runtimes. |
+| `agent_sandbox.startup_reap_artifact_bytes` | `integer` | `16777216` | ≥ `1`, ≤ `67108864` | restart_required | public | Total bytes copied from sandbox diagnostics during node startup cleanup. |
+| `agent_sandbox.startup_reap_entry_limit` | `integer` | `25000` | ≥ `1`, ≤ `100000` | restart_required | public | Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup. |
 
 ### ai.decisions
 
