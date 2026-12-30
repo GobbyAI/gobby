@@ -223,6 +223,36 @@ fn the_project_cap_refuses_the_second_remote_spawn() -> Result<()> {
 }
 
 #[test]
+fn a_machine_at_its_agent_limit_refuses_before_any_row() -> Result<()> {
+    fixture(FakeIo::default(), async |pool, registry, io| {
+        end_seat(pool, MACHINE).await?;
+        let mut args = spawn_arguments();
+        args["machine"] = json!(NODE);
+        let first = call(registry, PARENT, args.clone()).await?;
+        // The run is over, so the project has room. Its terminal still occupies the machine.
+        let run = read_id(&first, "run_id");
+        pool.get()
+            .await?
+            .batch_execute(&format!(
+                "UPDATE agent_runs SET status = 'cancelled', completed_at = now()
+                 WHERE id = '{run}';
+                 INSERT INTO config_store (key, value) VALUES ('max_active_agents', '1')
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            ))
+            .await?;
+
+        let mut expected = recorded(REMOTE, "remote-machine-cap-reached")?;
+        let error = expected["error"].as_str().expect("a refusal text");
+        expected["error"] = json!(error.replace("@remote-machine@", NODE));
+        let before = launch_rows(pool).await?;
+        assert_eq!(call(registry, PARENT, args).await?, expected);
+        assert_eq!(launch_rows(pool).await?, before);
+        assert_eq!(io.dispatches(), 1);
+        Ok(())
+    })
+}
+
+#[test]
 fn an_ended_seat_resumes_with_the_recorded_answer() -> Result<()> {
     fixture(FakeIo::default(), async |pool, registry, _| {
         end_seat(pool, MACHINE).await?;
