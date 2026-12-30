@@ -276,6 +276,70 @@ fn ordinary_browser_creates_native_memory_for_a_named_logical_session() -> anyho
 }
 
 #[test]
+fn ordinary_browser_memory_refuses_an_unresolved_or_mismatched_session() -> anyhow::Result<()> {
+    let (harness, _dependencies) = native_memory_harness()?;
+    let session = harness.agent_session(SEED_PROJECT_ID);
+    let other_project = uuid::Uuid::new_v4().to_string();
+    harness.execute(
+        "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'browser-memory-other')",
+        &[&other_project],
+    );
+    let cookie = ordinary_browser_cookie(&harness);
+    let unknown_session = uuid::Uuid::new_v4().to_string();
+    for (reference, caller_project, target_project, content) in [
+        (
+            unknown_session.as_str(),
+            SEED_PROJECT_ID,
+            other_project.as_str(),
+            "Memory refused for an unresolved session with an explicit project override",
+        ),
+        (
+            session.session_id.as_str(),
+            other_project.as_str(),
+            SEED_PROJECT_ID,
+            "Memory refused for a session outside the selected caller project",
+        ),
+    ] {
+        let (status, answer) = harness.post_with(
+            "/api/mcp/gobby-memory/tools/create_memory",
+            &[
+                ("cookie", cookie.clone()),
+                ("x-gobby-session-id", reference.to_owned()),
+                ("x-gobby-caller-project-id", caller_project.to_owned()),
+                ("x-gobby-project-id", target_project.to_owned()),
+            ],
+            &json!({"content": content, "rationale": "Synthetic browser gateway row"}),
+        );
+        assert_eq!(status, 409, "browser Memory REST response: {answer}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer)?,
+            json!({"detail": {
+                "success": false,
+                "error_code": "SESSION_REQUIRED",
+                "error": "Wrapper caller session could not be resolved",
+                "terminal_context_seen": false,
+            }}),
+        );
+        assert!(
+            harness
+                .query("SELECT id FROM memories WHERE content = $1", &[&content])
+                .is_empty(),
+            "refused Browser request wrote Memory",
+        );
+    }
+    assert!(
+        !harness.backend_log().iter().any(|entry| {
+            entry["event"] == "internal_call"
+                && entry["server_name"] == "gobby-memory"
+                && entry["tool_name"] == "create_memory"
+        }),
+        "the Python worker received a refused Browser Memory request",
+    );
+    harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn memory_calls_keep_the_authenticated_owner_across_gateway_entries() -> anyhow::Result<()> {
     use anyhow::Context as _;
 

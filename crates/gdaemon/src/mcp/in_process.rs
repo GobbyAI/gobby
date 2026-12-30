@@ -197,15 +197,13 @@ pub(crate) fn memory_write_policy(
             classified_invocation(authority, call).ok_or(PolicyError::Refused)?;
         if &receipt.caller != caller
             || !matches!(
-                (caller, &receipt.outbound, receipt.session_id.as_deref()),
+                (caller, &receipt.outbound),
                 (
                     ToolCaller::ApiKey { .. },
-                    Outbound::Credential(VerifiedCredential::ApiKey(_)),
-                    _
+                    Outbound::Credential(VerifiedCredential::ApiKey(_))
                 ) | (
                     ToolCaller::Browser { .. },
-                    Outbound::Credential(VerifiedCredential::BrowserCookie(_)),
-                    None
+                    Outbound::Credential(VerifiedCredential::BrowserCookie(_))
                 )
             )
             || receipt.session_id != context.session_id

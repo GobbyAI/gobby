@@ -102,6 +102,17 @@ pub(in crate::mcp) async fn bind_native_dispatch(
         let tool_scope = match (policy, scope.session_id(), scope.project_id(), &admission) {
             (None, None, _, _) => ToolScopeEvaluation::NoMatch,
             (
+                None,
+                Some(session_id),
+                Some(project_id),
+                Admission::Admitted(Caller::Browser { .. }),
+            ) if scope.dispatch_project_id() == Some(project_id)
+                && context.session_id == session_id
+                && context.project_id.as_deref() == Some(project_id) =>
+            {
+                ToolScopeEvaluation::NoMatch
+            }
+            (
                 Some(policy),
                 Some(session_id),
                 Some(project_id),
