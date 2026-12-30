@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use gobby_agents::capture::RunTerminal;
 use gobby_agents::messaging::admission::DefinitionSource;
+use gobby_agents::run_process::{Processes, TERM_GRACE};
 use gobby_agents::runs::{completion::CompletionDelivery, store::active_children};
 use gobby_agents::termination_execution::{Execution, kill_run};
 use gobby_agents::termination_requests::{KillRequest, check_kill};
+use gobby_agents::unhealthy::process::SystemProcesses;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
 use gobby_pipelines::executor::BoxFuture;
 use gobby_pipelines::runs::{ChildRun, RunHost};
@@ -147,6 +149,10 @@ impl RunHost for NativePipelineRunHost {
                     held_terminals: &held,
                 },
                 None,
+                Processes {
+                    table: &SystemProcesses,
+                    grace: TERM_GRACE,
+                },
                 None,
                 &run,
                 false,

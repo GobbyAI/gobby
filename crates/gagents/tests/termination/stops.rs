@@ -11,7 +11,7 @@ const HUB: Uuid = Uuid::from_u128(7);
 const OWNER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0001);
 const OUTSIDER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0002);
 /// Fails while another transaction holds the run or its terminal.
-const LOCK_PROBE: &str = "SELECT 1 FROM agent_runs LEFT JOIN terminals
+pub(super) const LOCK_PROBE: &str = "SELECT 1 FROM agent_runs LEFT JOIN terminals
     ON terminals.id = agent_runs.terminal_id FOR UPDATE OF agent_runs NOWAIT;
     SELECT 1 FROM terminals FOR UPDATE NOWAIT;";
 

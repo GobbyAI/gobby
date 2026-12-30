@@ -19,6 +19,7 @@ use crate::capture::{
 };
 use crate::messaging::admission::DefinitionSource;
 use crate::node_cancel::{NodeSignal, NodeStop, Reach};
+use crate::run_process::{FoundVia, ProcessStop, Processes};
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
@@ -98,6 +99,22 @@ pub enum Refusal {
     NodeFailed {
         code: String,
     },
+    /// The pid found for the run is not provably its process.
+    ProcessMismatch {
+        pid: i32,
+        found_via: FoundVia,
+        /// It was the run's process until it got SIGTERM.
+        after_term: bool,
+    },
+    /// The run's process outlived SIGKILL.
+    ProcessAlive {
+        pid: i32,
+        found_via: FoundVia,
+    },
+    /// The operating system does not let this daemon signal the run's process.
+    ProcessDenied {
+        pid: i32,
+    },
     NotPorted(NotPorted),
 }
 
@@ -134,6 +151,9 @@ impl Refusal {
                 );
             }
             Self::NodeFailed { code } => return coded(&code, &code),
+            Self::ProcessMismatch { .. }
+            | Self::ProcessAlive { .. }
+            | Self::ProcessDenied { .. } => String::new(),
             Self::NotPorted(case) => return coded(case.text(), "not_ported"),
         };
         json!({"success": false, "error": error})
@@ -153,8 +173,20 @@ impl NotPorted {
 /// A run this call or another writer ended, or the refusal. `Err` is a failure on the way.
 pub type Executed = Result<Result<EndedRun, Refusal>, StopFailure>;
 
+/// A run that a tool stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedRun {
+    pub ended: EndedRun,
+    /// What became of the run's process, when the stop went to it and not to a host or a node.
+    pub process: Option<ProcessStop>,
+}
+
+/// As [`Executed`], with what the tool answers about the run's process.
+pub type Stopped = Result<Result<StoppedRun, Refusal>, StopFailure>;
+
 /// Cancels the run that [`crate::termination_requests::check_stop`] admitted. `reach` is
 /// `None` for a caller that admits only runs of this machine, and refuses every other run.
+/// `processes` are this machine's, for a run its terminal host cannot stop.
 ///
 /// # Errors
 ///
@@ -163,9 +195,10 @@ pub type Executed = Result<Result<EndedRun, Refusal>, StopFailure>;
 pub async fn stop_run(
     execution: Execution<'_>,
     reach: Option<Reach<'_>>,
+    _processes: Processes<'_>,
     caller: Option<Uuid>,
     run: &AgentRunRow,
-) -> Executed {
+) -> Stopped {
     let request = Request {
         action: TerminalAction::Cancel,
         signal: KillSignal::Term,
@@ -173,7 +206,15 @@ pub async fn stop_run(
         kill: false,
         idle_reason: None,
     };
-    execute(execution, reach, caller, run, request).await
+    let ended = execute(execution, reach, caller, run, request).await?;
+    Ok(ended.map(without_process))
+}
+
+fn without_process(ended: EndedRun) -> StoppedRun {
+    StoppedRun {
+        ended,
+        process: None,
+    }
 }
 
 /// Cancels or fails the run that [`crate::termination_requests::check_kill`] admitted. A run
@@ -185,10 +226,11 @@ pub async fn stop_run(
 pub async fn kill_run(
     execution: Execution<'_>,
     reach: Option<Reach<'_>>,
+    _processes: Processes<'_>,
     caller: Option<Uuid>,
     kill: &AdmittedKill,
     debug: bool,
-) -> Executed {
+) -> Stopped {
     if debug && kill.run.machine_id == execution.machine_id {
         return Ok(Err(Refusal::NotPorted(NotPorted::ProcessSignal)));
     }
@@ -204,7 +246,8 @@ pub async fn kill_run(
         kill: true,
         idle_reason: None,
     };
-    execute(execution, reach, caller, &kill.run, request).await
+    let ended = execute(execution, reach, caller, &kill.run, request).await?;
+    Ok(ended.map(without_process))
 }
 
 /// Finish an idle run through the same fenced capture, stop and settlement as

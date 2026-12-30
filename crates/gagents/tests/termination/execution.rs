@@ -3,19 +3,24 @@
 
 use gobby_agents::messaging::admission::{DefinitionFacts, DefinitionSource};
 use gobby_agents::node_cancel::Reach;
+use gobby_agents::run_process::Processes;
 use gobby_agents::runs::store::HubRuns;
 use gobby_agents::runs::{AgentRunRow, RunRowRead};
 use gobby_agents::termination_authority::{STOP_ANY_SEAT, not_owned_refusal};
 use gobby_agents::termination_execution::{
-    Executed, Execution, NotPorted, Refusal, kill_run, stop_run,
+    Executed, Execution, NotPorted, Refusal, Stopped, kill_run, stop_run,
 };
 use gobby_agents::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 
 use super::*;
 
+#[path = "process_stops.rs"]
+mod process_stops;
 #[path = "stops.rs"]
 mod stops;
+
+use process_stops::NO_PROCESSES;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 const SEAT: Uuid = Uuid::from_u128(302);
@@ -72,6 +77,8 @@ struct Call<'a> {
     terminal: &'a FakeTerminal,
     tool: Tool,
     reach: Option<Reach<'a>>,
+    /// By default a table that fails the test when it is touched.
+    processes: Processes<'a>,
     caller: Option<Uuid>,
     definitions: Definitions,
     machine_id: Uuid,
@@ -84,6 +91,7 @@ impl<'a> Call<'a> {
             terminal,
             tool,
             reach: None,
+            processes: NO_PROCESSES,
             caller: Some(PARENT),
             definitions: Definitions::Plain,
             machine_id: MACHINE,
@@ -93,6 +101,13 @@ impl<'a> Call<'a> {
 
     /// Runs the tool on `run`, the row its request was admitted with.
     fn on(&self, fixture: &Fixture, run: &AgentRunRow) -> (Executed, Vec<Delivery>) {
+        let (stopped, deliveries) = self.stopped(fixture, run);
+        let outcome = stopped.map(|answer| answer.map(|stopped| stopped.ended));
+        (outcome, deliveries)
+    }
+
+    /// As [`Self::on`], with what became of the run's process.
+    fn stopped(&self, fixture: &Fixture, run: &AgentRunRow) -> (Stopped, Vec<Delivery>) {
         let pool = fixture.armed_pool("gobby-gdaemon-execution-candidate");
         let recorder = Recorder::new(fixture, run.id, self.admission_closed);
         let sessions = ignore_transitions();
@@ -117,9 +132,10 @@ impl<'a> Call<'a> {
         };
         let outcome = runtime().block_on(async {
             if matches!(self.tool, Tool::Stop) {
-                stop_run(execution, self.reach, self.caller, run).await
+                stop_run(execution, self.reach, self.processes, self.caller, run).await
             } else {
-                kill_run(execution, self.reach, self.caller, &kill, debug).await
+                let (reach, processes) = (self.reach, self.processes);
+                kill_run(execution, reach, processes, self.caller, &kill, debug).await
             }
         });
         (outcome, recorder.finish())
@@ -515,36 +531,6 @@ fn a_run_that_is_gone_is_reported_as_missing() {
 }
 
 #[test]
-fn a_stop_that_needs_a_process_signal_is_refused_as_not_ported() {
-    let expected = || Refusal::NotPorted(NotPorted::ProcessSignal);
-    let terminal = FakeTerminal::live();
-    let (fixture, run) = seeded("running", "live");
-    let debug = Call::new(&terminal, Tool::Debug);
-    assert_refused(&fixture, &debug, &run, expected());
-    fixture.teardown();
-
-    // A run whose terminal row cannot be stopped through the host.
-    let (fixture, run) = seeded("running", "orphaned");
-    for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected());
-    }
-    fixture.teardown();
-
-    // A finished run whose terminal still runs.
-    let (fixture, run) = seeded("success", "live");
-    assert_refused(&fixture, &Call::new(&terminal, CANCEL), &run, expected());
-    fixture.teardown();
-
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    let run = admitted(&fixture, RUN);
-    for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected());
-    }
-    fixture.teardown();
-}
-
-#[test]
 fn a_kill_of_a_run_parked_by_a_daemon_stop_is_refused_as_not_ported() {
     let (fixture, _) = seeded("cancelled", "exited");
     fixture.change_binding(&update_run("terminal_reason = 'daemon_stop'"));
@@ -644,10 +630,6 @@ fn refusals_answer_in_the_tools_words() {
         plain("Cannot stop agent in status: success".into())
     );
     for (case, error) in [
-        (
-            NotPorted::ProcessSignal,
-            "Stopping an agent by process signal is not ported yet",
-        ),
         (
             NotPorted::ParkedRun,
             "Killing an agent parked by a daemon stop is not ported yet",

@@ -4,6 +4,9 @@
 use gobby_core::process_identity::table::{self, EnvironmentMatch};
 use uuid::Uuid;
 
+use crate::run_process::{RunProcesses, SignalOutcome};
+use crate::termination_requests::KillSignal;
+
 /// The process a run recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentProcess<'a> {
@@ -119,5 +122,20 @@ impl ProcessTable for SystemProcesses {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn signal(&self, _process: &AgentProcess<'_>, _started: f64, _force: bool) -> bool {
         false
+    }
+}
+
+impl RunProcesses for SystemProcesses {
+    fn naming(&self, _session: Uuid) -> Vec<i32> {
+        Vec::new()
+    }
+
+    fn signal_group(
+        &self,
+        _process: &AgentProcess<'_>,
+        _started: f64,
+        _signal: KillSignal,
+    ) -> SignalOutcome {
+        SignalOutcome::Unproven
     }
 }
