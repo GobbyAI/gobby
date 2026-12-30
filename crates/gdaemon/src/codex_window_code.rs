@@ -41,7 +41,8 @@ const HOOK_MEMORY: Duration = Duration::from_secs(600);
 pub struct WindowLimits {
     /// How long a code may bind after it was made.
     pub lifetime: Duration,
-    /// How long the panes are searched after the answer went out.
+    /// How long the panes are searched after the answer went out. Codex shows the line only once
+    /// every hook of the prompt has ended. A code found after its lifetime binds nothing.
     pub search: Duration,
     /// Failed proofs in a row after which a thread gets no code until it starts again.
     pub failed_proofs: u32,
@@ -54,7 +55,7 @@ impl Default for WindowLimits {
     fn default() -> Self {
         Self {
             lifetime: Duration::from_secs(10),
-            search: Duration::from_secs(2),
+            search: Duration::from_secs(8),
             failed_proofs: 3,
             panes_at_once: 4,
             screen_lines: 400,

@@ -172,7 +172,7 @@ class HookTimeoutConfig(BaseModel):
         ),
     )
     codex_window_search_seconds: float = Field(
-        default=2.0,
+        default=8.0,
         gt=0,
         le=10,
         description=(
