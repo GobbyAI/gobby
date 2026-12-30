@@ -18,7 +18,7 @@ mod retirement;
 mod safety;
 mod settle;
 
-pub use launch_prompt::PromptRoute;
+pub use launch_prompt::{NoPromptRoute, PromptRoute};
 pub use relaunch::Relaunch;
 
 use std::collections::BTreeMap;
@@ -113,9 +113,9 @@ pub trait SpawnIo: Send + Sync {
         Box::pin(async { None })
     }
 
-    /// How the daemon types into a terminal here. `None` while no write route is published.
-    fn prompt_route(&self) -> Option<PromptRoute> {
-        None
+    /// How the daemon types into a terminal here.
+    fn prompt_route(&self) -> Result<PromptRoute, NoPromptRoute> {
+        Err(NoPromptRoute::Unpublished)
     }
 
     /// The text a terminal here shows. `None` when it cannot be read.

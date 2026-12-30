@@ -376,6 +376,22 @@ fn a_late_failure_leaves_a_bound_child_alone() -> Result<()> {
     })
 }
 
+/// Python refuses this launch with the same code.
+#[test]
+fn a_prompt_without_a_write_route_fails_the_run() -> Result<()> {
+    let io = Pane::io(Keyboard::Delivers);
+    fixture_with_binding(io, async |pool, registry, io, _, _| {
+        let pane = pane(io);
+        let (run, _) = launched(pool, registry, spawn_arguments()).await?;
+        pane.show("› ");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        assert_failed(pool, io, run, "codex_prompt_delivery_unavailable").await?;
+        assert!(pane.writes().is_empty());
+        Ok(())
+    })
+}
+
 #[test]
 fn an_uncertain_prompt_write_is_neither_repeated_nor_a_failure() -> Result<()> {
     let io = Pane::io(Keyboard::LosesText);

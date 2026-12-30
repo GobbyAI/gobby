@@ -9,7 +9,7 @@ use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_daemon::agent_spawn::{
-    LaunchPlan, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth,
+    LaunchPlan, NoPromptRoute, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth,
 };
 use gobby_daemon::hub_launch::HubLaunchReply;
 use gobby_daemon::hub_launch::composition::{
@@ -126,7 +126,8 @@ pub(crate) struct FakeIo {
     prepared_resume: Mutex<Option<(Option<String>, String)>>,
     /// The next node launch's outcome, in place of a plain acceptance.
     node_outcome: Mutex<Option<LaunchOutcome>>,
-    /// The screen and keyboard of every hub terminal. Without it no write route is published.
+    /// The screen and keyboard of every hub terminal. Without it the write route is retired, so
+    /// no prompt is typed and no run fails for that.
     pane: Option<codex_prompt::Pane>,
 }
 
@@ -399,8 +400,9 @@ impl SpawnIo for FakeIo {
         })
     }
 
-    fn prompt_route(&self) -> Option<PromptRoute> {
-        self.pane.as_ref()?.route()
+    fn prompt_route(&self) -> Result<PromptRoute, NoPromptRoute> {
+        let pane = self.pane.as_ref().ok_or(NoPromptRoute::Retired)?;
+        pane.route().ok_or(NoPromptRoute::Unpublished)
     }
 
     fn pane_text(&self, _: Uuid, _: Uuid) -> BoxFut<'_, Option<String>> {

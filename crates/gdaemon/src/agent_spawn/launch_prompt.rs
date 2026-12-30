@@ -22,6 +22,15 @@ pub struct PromptRoute {
     pub fence: Option<Fence>,
 }
 
+/// Why there is no [`PromptRoute`].
+pub enum NoPromptRoute {
+    /// Nothing here can type into a terminal, so the prompt never arrives.
+    Unpublished,
+
+    /// The terminal host is stopping. That fails no run.
+    Retired,
+}
+
 impl SpawnHost {
     pub(super) async fn deliver_and_settle_prompt(
         &self,

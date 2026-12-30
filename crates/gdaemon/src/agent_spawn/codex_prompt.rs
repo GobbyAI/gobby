@@ -15,12 +15,13 @@ use crate::hub_launch::composition::LaunchIdentity;
 use crate::nodes::agents::codex_prompt::{ENTER_DELAY, Liveness, Seat, Stop, probe_limit, run};
 use crate::nodes::prompt_delivery_failure::failure_reason;
 
-use super::{PromptRoute, SpawnHost, TerminalHealth};
+use super::{NoPromptRoute, PromptRoute, SpawnHost, TerminalHealth};
 
 /// A launch on this machine whose prompt is still to be typed.
 struct HubSeat<'a> {
     host: &'a SpawnHost,
-    route: PromptRoute,
+    /// `None` fails the run when the prompt is due.
+    route: Option<PromptRoute>,
     run: Uuid,
     terminal: Uuid,
     prompt: &'a str,
@@ -38,9 +39,14 @@ impl SpawnHost {
         let (Some(prompt), Some(terminal)) = (prompt, id.terminal_id) else {
             return;
         };
-        let Some(route) = self.io.prompt_route() else {
-            tracing::warn!(run_id = %id.run_id, "No terminal write route for the Codex prompt");
-            return;
+        // Published before any spawn host exists, so a missing route does not appear later.
+        let route = match self.io.prompt_route() {
+            Ok(route) => Some(route),
+            Err(NoPromptRoute::Unpublished) => None,
+            Err(NoPromptRoute::Retired) => {
+                tracing::warn!(run_id = %id.run_id, "The Codex prompt's write route is retired");
+                return;
+            }
         };
         run(&HubSeat {
             host: self,
@@ -89,9 +95,10 @@ impl Seat for HubSeat<'_> {
 
     /// A retired route or a lost lease ends the delivery silently: a successor owns the run.
     async fn ended(&self) -> Option<bool> {
+        let fence = self.route.as_ref().and_then(|route| route.fence.as_ref());
         if *self.host.stop.borrow()
             || !self.host.fence.is_armed_for(&self.host.pool)
-            || !self.route.fence.as_ref().is_none_or(Fence::holds)
+            || !fence.is_none_or(Fence::holds)
         {
             return Some(true);
         }
@@ -133,6 +140,12 @@ impl Seat for HubSeat<'_> {
             None => return Err(Stop::Indeterminate("the run could not be read".into())),
             Some(false) => {}
         }
+        let Some(route) = &self.route else {
+            return Err(Stop::Failed {
+                code: "codex_prompt_delivery_unavailable",
+                detail: "no terminal write route is published".to_owned(),
+            });
+        };
         let write = |kind, payload: &str| {
             SequenceStep::Write(Step {
                 kind,
@@ -140,8 +153,7 @@ impl Seat for HubSeat<'_> {
                 submit: false,
             })
         };
-        let report = self
-            .route
+        let report = route
             .coordinator
             .run_sequence(SequenceRequest {
                 terminal_id: self.terminal,
@@ -154,7 +166,7 @@ impl Seat for HubSeat<'_> {
                     SequenceStep::Delay(ENTER_DELAY),
                     write(Kind::Key, "enter"),
                 ],
-                fence: self.route.fence.clone(),
+                fence: route.fence.clone(),
             })
             .await;
         // Only codes: a detail from the terminal could repeat what was typed.

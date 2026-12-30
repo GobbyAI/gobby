@@ -49,7 +49,8 @@ use crate::state::TerminalRouteSlot;
 use crate::terminal_tools::terminal_for_session;
 
 use super::{
-    LaunchPlan, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation,
+    LaunchPlan, NoPromptRoute, PromptRoute, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth,
+    dispatch, isolation,
 };
 
 #[derive(Clone)]
@@ -616,13 +617,17 @@ impl SpawnIo for HostIo {
         })
     }
 
-    fn prompt_route(&self) -> Option<PromptRoute> {
-        let slot = self.write_route.as_ref()?;
+    fn prompt_route(&self) -> Result<PromptRoute, NoPromptRoute> {
+        let slot = self
+            .write_route
+            .as_ref()
+            .ok_or(NoPromptRoute::Unpublished)?;
         let slot = slot.read().unwrap_or_else(PoisonError::into_inner);
-        let route = slot.as_ref()?;
-        Some(PromptRoute {
+        let route = slot.as_ref().ok_or(NoPromptRoute::Unpublished)?;
+        let fence = route.capture_fence().ok_or(NoPromptRoute::Retired)?;
+        Ok(PromptRoute {
             coordinator: Arc::clone(route.coordinator()),
-            fence: Some(route.capture_fence()?),
+            fence: Some(fence),
         })
     }
 
