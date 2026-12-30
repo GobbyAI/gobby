@@ -154,6 +154,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         };
     }
     match verb.as_str() {
+        "auth" => super::auth::run(rest, context).await,
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
@@ -191,8 +192,9 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "ui" => super::ui::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
+        "worktrees" => worktrees::run(rest, context).await,
         "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
-        | "skills" | "tasks" | "worktrees" => match context.client() {
+        | "skills" | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -223,7 +225,6 @@ async fn run_with_client(
         "rules" => rules::run(arguments, cwd, client).await,
         "sessions" => sessions::run(arguments, cwd, client).await,
         "skills" => skills::run(arguments, client).await,
-        "worktrees" => worktrees::run(arguments, cwd, client).await,
         _ => tasks::run(arguments, cwd, client).await,
     }
 }

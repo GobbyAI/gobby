@@ -39,9 +39,23 @@ impl Pool {
     /// on this task, if any: past it, no connection is asked for. Expiry, or dropping this
     /// future, releases any slot a stalled hook held and closes that connection.
     pub async fn get(&self) -> Result<PooledClient, PoolError> {
-        let client = FenceCapture::cut(self.checkout())
+        self.get_with_cutoff_reason()
             .await
-            .map_err(|_| PoolError::AcquireTimeout)??;
+            .map_err(|error| match error {
+                PoolError::CheckoutCutoff { .. } => PoolError::AcquireTimeout,
+                other => other,
+            })
+    }
+
+    /// Check out a connection and report hook cutoff expiry as a separate error.
+    pub async fn get_with_cutoff_reason(&self) -> Result<PooledClient, PoolError> {
+        let mut attempted = false;
+        let checkout = FenceCapture::cut(async {
+            attempted = true;
+            self.checkout().await
+        })
+        .await;
+        let client = checkout.map_err(|_| PoolError::CheckoutCutoff { attempted })??;
         Ok(PooledClient {
             client: Some(client),
             cut: FenceCapture::cutoff().map(|at| Cut {

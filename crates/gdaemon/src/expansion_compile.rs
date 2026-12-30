@@ -4,6 +4,7 @@ mod inputs;
 mod model;
 mod prompt;
 mod publication;
+mod repository_context;
 
 use std::sync::Arc;
 
@@ -30,6 +31,7 @@ use self::publication::{
     PreparedCheckpoint, PreparedPlan, Recovery, WRITE_TIMEOUT, checkpoint, lock_registration,
     lock_run, read_run,
 };
+pub(crate) use self::repository_context::REPOSITORY_CHECKOUT_OPTION;
 
 pub type CompileError = anyhow::Error;
 
@@ -63,8 +65,8 @@ impl ExpansionCompiler {
     }
 
     /// Reconcile a previously prepared plan without consulting the model or configuration.
-    /// The runtime entry point must first admit the caller in the run's project and treat a
-    /// different project's run the same as an unknown run.
+    /// The runtime entry point must first admit the caller, who may be of another project
+    /// (ruling 50).
     pub async fn recover_prepared(
         &self,
         run_id: Uuid,
@@ -118,8 +120,15 @@ impl ExpansionCompiler {
         )
     }
 
+    pub(crate) async fn preflight_repository(&self, project: Uuid, caller: Uuid) -> Option<Value> {
+        // A missing pin remains a durable model refusal after the run is admitted.
+        repository_context::preflight(&self.pool, self.machine_id, project, caller)
+            .await
+            .ok()
+    }
+
     /// Compile a running expansion or resume its pending publication after the runtime admits
-    /// the caller in the run's project. A different project's run must look like an unknown run.
+    /// the caller, who may be of another project (ruling 50).
     pub async fn compile(
         &self,
         run_id: Uuid,
@@ -194,10 +203,25 @@ impl ExpansionCompiler {
         } else {
             ensure_running(&cancelled)?;
             fence.with_current_binding(&self.pool, || ())?;
+            let epoch = self.config.current();
+            model::check_enabled(&epoch)?;
+            let repository = repository_context::build_prompt_context(
+                &self.pool,
+                self.machine_id,
+                &run,
+                &parent,
+                &epoch,
+            )
+            .await?;
+            ensure_running(&cancelled)?;
+            fence.with_current_binding(&self.pool, || ())?;
             model::compile_model(
                 &self.pool,
                 &self.generation,
-                &self.config.current(),
+                model::ModelContext {
+                    epoch: &epoch,
+                    repository: &repository,
+                },
                 &run,
                 &parent,
                 &agents,

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gobby_agents::turn::ResumedTool;
 use gobby_core::{
@@ -23,7 +23,7 @@ use gobby_workflows::{
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::provider_recovery::{WakeBinding, still_admitted_until};
+use super::provider_recovery::{AdmissionCheckout, WakeBinding, still_admitted_until};
 use crate::{
     front_door::{
         hook_execution::lanes::TurnComposer,
@@ -105,11 +105,46 @@ impl<B, L> NativeTools<'_, B, L> {
             .binding
             .filter(|binding| binding.session == session)
             .ok_or_else(|| refused(session, "session not admitted"))?;
-        still_admitted_until(self.pool, owner, cutoff)
+        let started = Instant::now();
+        let mut checkout = AdmissionCheckout::default();
+        still_admitted_until(self.pool, owner, cutoff, &mut checkout)
             .await
-            .map_err(|error| self.failed(error))?
+            .map_err(|error| self.admission_failed(session, started, checkout, &error))?
             .then_some(owner)
             .ok_or_else(|| refused(session, "session not admitted"))
+    }
+
+    /// Attribute admission failures without recording the query or the driver's text.
+    fn admission_failed(
+        &self,
+        session: Uuid,
+        started: Instant,
+        checkout: AdmissionCheckout,
+        error: &anyhow::Error,
+    ) -> HandlerError {
+        let error_class = error_class(error);
+        let now = Instant::now();
+        let wait = if checkout.attempted {
+            checkout.acquired_at.unwrap_or(now).duration_since(started)
+        } else {
+            Duration::ZERO
+        };
+        let hold = checkout
+            .acquired_at
+            .map_or(Duration::ZERO, |acquired| now.duration_since(acquired));
+        let pool = self.pool.status();
+        tracing::warn!(
+            session_id = %session,
+            %error_class,
+            owner = "tool_hook_admission",
+            checkout_attempted = checkout.attempted,
+            checkout_wait_ms = %wait.as_millis(),
+            checkout_hold_ms = %hold.as_millis(),
+            pool_max_size = pool.max_size,
+            pool_in_use = pool.size.saturating_sub(pool.available),
+            "Scoped tool hook owner failed"
+        );
+        unavailable()
     }
 
     /// Logs an owner's failure by its class alone: the error itself can carry SQL, a server
@@ -682,7 +717,7 @@ fn error_class(error: &anyhow::Error) -> String {
                 Some(
                     TransactionError::Server(error) | TransactionError::IndeterminateCommit(error),
                 ) => Some(database_error_class(error)),
-                Some(TransactionError::DeadlinePassed) => Some("deadline passed".into()),
+                Some(TransactionError::DeadlinePassed) => Some("hook cutoff expired".into()),
                 Some(_) => Some("transaction error".into()),
                 None => cause
                     .downcast_ref::<PoolError>()

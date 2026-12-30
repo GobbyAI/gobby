@@ -1,5 +1,6 @@
 //! `gdaemon handoff-guard`: whether a pending handoff blocks a daemon stop. Changes nothing.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -45,11 +46,20 @@ pub fn run(options: Options, _caller: Caller) -> i32 {
 
 fn check(wait: bool, deadline: Instant) -> Result<(), GuardRefusal> {
     let home = gobby_core::gobby_home().map_err(|_| GuardRefusal::Unavailable)?;
-    let machine = read_machine_id_from_home(&home).map_err(|_| GuardRefusal::Unavailable)?;
+    let (machine, guard) = hub_guard(&home).ok_or(GuardRefusal::Unavailable)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| GuardRefusal::Unavailable)?;
+    runtime.block_on(wait_for_clear(&guard, &machine, wait, deadline))
+}
+
+/// The machine that `home` names and the handoff lock of its hub. Nothing is dialled yet.
+pub(super) fn hub_guard(home: &Path) -> Option<(String, PgHandoffGuard)> {
+    let machine = read_machine_id_from_home(home).ok()?;
     let database_url = read_hub_database_bootstrap_file(&home.join("bootstrap.yaml"))
-        .map_err(|_| GuardRefusal::Unavailable)?
-        .and_then(|bootstrap| bootstrap.database_url)
-        .ok_or(GuardRefusal::Unavailable)?;
+        .ok()??
+        .database_url?;
     let pool = Pool::build(
         &database_url,
         PoolSettings {
@@ -58,13 +68,8 @@ fn check(wait: bool, deadline: Instant) -> Result<(), GuardRefusal> {
             acquire_timeout: SESSION_LIMIT,
         },
     )
-    .map_err(|_| GuardRefusal::Unavailable)?;
-    let guard = PgHandoffGuard::new(Arc::new(pool));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| GuardRefusal::Unavailable)?;
-    runtime.block_on(wait_for_clear(&guard, &machine, wait, deadline))
+    .ok()?;
+    Some((machine, PgHandoffGuard::new(Arc::new(pool))))
 }
 
 async fn wait_for_clear(

@@ -24,7 +24,7 @@ Seat status as of December 2, 2026 Central.
 | GET /api/admin/startup-progress | Delivered by R2 (#25951, closed). CP-RUNNER-CUT carries activation and smoke proof. | R2 closed, coordinator owns the cut | CP-RUNNER-CUT includes the native claim and first gobby start poll. The Python worker does not start the tracker. |
 | Native sync applies_when validation | RULE-2 (#26021) binds RULE-1H's validator | Unseated | TPL syncs embedded bundles with its existing dry-run proof. Python validates authored rule bodies through sync_rules.py:377–389, rule_validation.py:178 and definitions.py:509–521. Native CRUD takes over at CP-WAVE3-CUT. Python CLI user-rule sync continues until CP-PREDELETE-CUT commit A, when the native writer must use the RULE-2 admission binding. |
 | Proxy schema route shape | GW-2 (#25964), verification by MCP-FLIP (#26041) | GW-2 in flight (gobby#22962), MCP-FLIP unseated | CP-WAVE5-CUT. GW-2 commit 47 records the Proxy schema route shape. GW-2 owns REST schema and its response shape, currently fed by CompatClient::schema for Proxy. |
-| MCP discovery and failure fallback | #27514, blocks MCP-FLIP (#26041) | Native read slice remains dormant under the Proxy default | The search-triggered fill, its `embeddings_generating` answer and the embed route are part of #27531. Before selecting Native, complete the classified tool reranker with shadow and enforce modes and persisted decisions. Make the five-second suggestion limit and 100-result cap configurable or remove them. The read slice returns empty results for an empty catalog and refuses configured reranking until that implementation is ready. Native fallback leaves the suggestion list empty when a timed-out call may have been submitted. |
+| MCP discovery and failure fallback | #27514, #27531 and #27573, blocking MCP-FLIP (#26041) | Native discovery remains dormant under the Proxy default | The search-triggered fill and embed route belong to #27531. #27573 supplies classified shadow and enforce reranking and persisted decisions. Before #26041 selects Native, expose and validate `mcp_discovery.vector_page_size` (default 100) and `mcp_discovery.failure_suggestion_timeout_ms` (default 5000) through gobby-config. The page size bounds each vector request and search preserves the requested result count. Failure suggestions use the earlier of the caller deadline and the configured timeout. Native fallback leaves the suggestion list empty when a timed-out call may have been submitted. Native tool-rerank shadow JSONL writes are disabled on non-Unix hosts pending an owner-only storage implementation. |
 | Same-host and cross-machine successor settlement | S4-NODE (#26058) | Unseated | CP-NODE-CUT. Carry the successor verification boundary recorded by R6 F4 into node takeover work. |
 | Packaged web UI directory | CP-PREDELETE-CUT packaging and service unit refresh (macOS, Linux, Windows) | Coordinator gobby#23088 until the checkpoint has a lead | When Python is deleted, cutover packaging supplies `GOBBY_PACKAGE_WEB_DIR` with the installed web UI path and refreshes the service units. |
 | Native service stop hold coexistence | V1A service activation (#27362, rulings `6577a901` and `476ba2a2`) | V1A activation owner | Keep native service verbs inactive while Python start or stop can act on the same hold. The Python stop gate refuses a transitioning record. Its live-reservation branch clears a reservation without proving manager settlement or process identity ([Python stop gate](../../src/gobby/cli/daemon_singleton.py#L77-L90)). Activation requires retiring those Python paths for the shared home and landing recovery tied to the kernel boot session. Windows retains an indeterminate hold on reboot. |
@@ -3871,6 +3871,7 @@ after the cut. The task-detail case reuses the existing browser recording.
   commits and before its worker starts. The stale sweep checks `running` and `applying`.
   A later start with reuse enabled returns the pending run. Call `resume_expansion_run` with
   that run ID to schedule a worker.
+- Recorded differences (#27583, `start_expansion_run`, `resume_expansion_run` and `cancel_expansion_run`, dormant): (1) A start with `reset_output` deletes the old output in the transaction that creates the run, so a refused start keeps it. A start that answers an active run also keeps it; Python deletes it first in both cases. If a run appears or ends while such a start is under way, the start is refused and nothing changes. (2) After that reset the expanded task and the tasks below it stay open. Python may close a task that lost its last child. Other parents the reset leaves without children are closed before the worker starts, and a close that fails is logged. (3) Resume runs a failed run again: from its spec when it has one, without another model call, else from the start. A cancelled run stays cancelled and answers `cancelled`, where Python answers `running`. A run whose worker is still active keeps its status. (4) A symlinked plan file and a pending project metadata recovery are refused at the start. Plan paths are compared as written, without following links. (5) A caller the gateway did not verify is refused by all three tools; a verified caller without a session can only cancel.
 - Before activating native expansion, prove that revoking or changing the caller's project
   after the initial read prevents the separate parent-scoped stale sweep from writing under
   stale authority. Also prove that an indeterminate cancel which committed still settles live
@@ -11631,6 +11632,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### S4-NODE
 
 <!-- gport:kept found:S4-NODE -->
+- For `checkout.read` (#26062), the R0 grant covers its subtree, including nested checkouts. The node classifies the resolved operand. The local Python read admits both a direct path and a symlink resolving inside that subtree (coordinator ruling b6390cd3, confirmed by parity review adf7d3a2).
 - From R0, optional: store the node key in the OS keystore (a port reading of the operator's 2026-11-18 22:40 CT message).
 - From R0: the local-hop credential stays separate from the hub credential. This is a port-session decision, not an operator ruling; S4-NODE owns it.
 - S16 platform legs (#26174, ruling 31; coordinator ruling a00dea38, option a): the shared Windows FilesHome carrier that S4-NODE re-pins on Windows (`crates/gcore/src/files_home/windows.rs`, `windows/nt.rs`, `windows/tree.rs`, `windows_grammar.rs`, at 57d3d51585c2) is desk-checked only and not compiled for either MSVC target. `cargo check -p gobby-core --target x86_64-pc-windows-msvc` stops in ring 0.17.14's C build script ('assert.h' file not found) before any gobby-core code, the same failure recorded under R2 (Unproven platform legs, the personal marker line), and aarch64-pc-windows-msvc stops the same way. macOS is the only leg run. The Windows compile and `files_home/windows_tests.rs` wait for the final-validation Windows list under R2.
@@ -12201,6 +12203,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #26047 Worktree reads
 
 - `worktrees show` reports a worktree on another owner's machine as not found. For a worktree on another machine owned by the caller, it keeps Python's machine-mismatch diagnostic.
+- The native worktree reads require proof that the checked daemon owns the loopback listener before sending the operator key, an intentional difference from Python.
 
 ### #27576 Native Memory and its graph
 
@@ -12223,3 +12226,48 @@ Native memory reads over REST still depend on Python for verified Session caller
 - `open_panes_outlive_the_daemon_that_started_them` stops the daemon's services and starts them again over one real gterm host, with the next lease epoch. The new services adopt the same host. The open pane keeps its process and its terminal row, and the new services read it, write to it and settle its end. A pane that exited in between is settled as exited after the start.
 - The test does not cover a pane that Python started. That is proven once in the isolated activation run.
 - Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
+
+### Guarded repository context for native model expansion (#27584)
+
+- Josh approved three differences from Python on Dec 29 at 7:25 PM Central, relayed by the coordinator in `2f671a76`. Native expansion omits files Git does not track, files whose names match the sensitive-name rules above, and files over the per-file or aggregate byte limit. The limits are `gobby-tasks.expansion.repository_context_file_max_bytes` and `gobby-tasks.expansion.repository_context_total_max_bytes`. Omitted candidates appear as counts with fixed reasons. The prompt and logs do not name those candidates or carry their contents. Task-authored title and description are rendered as supplied.
+- Native expansion selects from the stored run checkout and accepts stage-zero regular entries through a held root. On Dec 29 at about 9:10 PM Central, Josh approved skipping and counting links within the checkout (Q5, Telegram `0ac33f00`). Python can follow those links. At about 9:12 PM Central, Josh approved including tracked `.gobby` files under the same sensitive-name and size rules (Q6, Telegram `241b1d51`). The coordinator relayed both decisions in `712c6f0b`. Q6 supersedes the earlier `.gobby` exclusion in the #27392 activation conditions. `.git` remains excluded in any letter case. Native orders explicit file mentions in text order, then ranks related `tests/test_*.py` and `tests/*_test.py` candidates, including nested tests. Python's explicit matches originate in a set. The native eight-file limit counts accepted files. Python can spend a slot before it reads a file.
+- The native prompt renders verification commands and one copy of the collected source as untrusted repository context. Python also repeats the source under additional research. Native project commands take precedence over daemon defaults. Native renders string-valued commands, while Python stringifies other truthy project values. Expansion executes neither source text nor verification commands.
+- The native model path requires a valid stored checkout pin. A run lacking one settles before provider access. The default route remains Python pending the separate PLANS activation task.
+- The synthetic Python prompt probe used task `Improve widget`, tracked-equivalent `src/widget.rs` and `tests/test_widget.py`, a related in-checkout symlink, and different project and default verification commands. Python selected the source and both related files, repeated them under additional research, and rendered only the project command. The native served row checks the same source and regular related test at the provider stub, the same command precedence, and one `unreadable` omission without the symlink name or target contents in the model input or trace.
+
+### Spawned terminal composer wakes (#27592)
+
+Dec 29, 2026, 7:25 PM Central, Josh, Telegram `8d7baf6a`:
+
+> Q3. Why can’t we constantly tell when the input line has text? For spawned agents, we should just erase their composer. We may do that for all agents, or create a way to specify a pane that doesn’t get wakes.
+
+Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
+
+> Q7. Add the switch. Would this be on the right-click menu of a pane? Would we make it only store one pane at a time for blocking wakes?
+
+- The ordinary native wake of an idle spawned seat may use the existing bounded handoff wipe key sequence. The running spawn must own both the session and the local terminal. The same terminal lock and write-ahead latches cover the wipe and submit. Every physical write rechecks terminal identity, the foreground CLI, idle and wait state, and human focus. A failed guard or uncertain write stops the sequence. The wipe receipt says `wiped, emptiness not proven`. Hand-started panes retain draft protection. The switch is tracked in #27593.
+- An exact held wake takes Enter alone. A wipe or paste that stopped before Enter can restart from the bounded wipe. Once Enter may have reached the pane, the daemon reserves at most one retry in the terminal row before sending another key. The reservation binds the session, spawn and terminal incarnation. Each retry write checks the same continuously tracked human input revision. A real daemon restart can retry only after the host feed has restored that proof from its checkpoint and replay. An unavailable proof or a second uncertain Enter quarantines the wake under `wake_submit_uncertain`. A later authenticated provider submit corroborated by human Enter, or an authorized composer release, clears the latch and its attention in one transaction.
+- At 6:58:33 PM Central, #23499 deferred wake `80726359` with `composer_unconfirmed` (`daemon.log` lines 39638–39639). Its fresh `composer.close_wait` refusals followed at 6:59:45–46 PM (39721 and 39727). The gterm cutover log records the same host epoch and checkpoint with `resume_gap=false` (`gterm.log` line 7675). Later ordinary wake `724a1395` delivered at 7:07:54 PM after manual input (`daemon.log` line 40273).
+- `composer.close_wait` makes one worker admission attempt and keeps an owed close for a later hook when admission fails. Transcript recovery uses the same serial worker and can report `seam_unavailable` for its own unwritten request. At 6:59:38 PM the logs show close-wait queue pressure alongside transcript recovery failures (`daemon.log` lines 39702–39708). The earlier wake refusal precedes the observed close refusals, so the logs leave the cause of that individual wake unresolved.
+
+### `gobby stop` signals an unavailable daemon (#27452)
+
+- When the daemon answers a stop request with 503, `gobby stop` runs `gdaemon stop-signal`. It opens its own connection, proves that the recorded process owns the server side of that connection, and only then sends its request. If the answer on the same connection is 503 again, it sends SIGTERM to the recorded PID. `--force` skips only the handoff guard, never the proof.
+- The handoff guard is held from its check through the signal. A staged handoff holds the signal, and `gobby stop` waits for it as it does for a handoff that holds the route.
+- **Accepted limit:** macOS has no signal call bound to a process birth. PID, birth and singleton are read immediately before SIGTERM. If the process exits and its PID is reused between that read and the call, the signal reaches the new process.
+- SIGKILL follows only after 75 seconds. It checks PID and birth again and leaves out the singleton, because a stopping daemon may already have released it.
+- Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
+
+### Native `gobby restart` (#27373, dormant)
+
+Differences from Python:
+
+- Every 503 on the restart route refuses. Python falls through to a full stop and start.
+- Before the operator key is sent, the client proves that the daemon holding the singleton is the only listener on its port. It repeats the proof before every protected-run poll and every restart request, and a failed proof refuses also under `--force`.
+- When the daemon names no worker to retire, a restart counts as done only under a higher singleton generation and after readiness. Without one it exits 1, requested but unconfirmed. The old daemon can still answer as ready right after it accepted.
+- The operator's real `--force` value reaches the route. Python's CLI always sends true, because it holds the handoff guard itself.
+- When the protected-run list cannot be read, `--force` says so and goes on, for stop and restart alike, as in Python. Without it, also with `--wait`, both refuse (Josh, December 29, 2026).
+
+Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
+
+Follow-up: #27597.

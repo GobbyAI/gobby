@@ -29,7 +29,11 @@ pub(super) fn native_composer(
 ) -> Arc<dyn TurnComposer> {
     build_composer(
         handles,
-        Some(worker::NativeLedger::new(handles.hub, ledger)),
+        Some(worker::NativeLedger::new(
+            handles.hub,
+            ledger,
+            Arc::clone(&handles.attention),
+        )),
     )
 }
 

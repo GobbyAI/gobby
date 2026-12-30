@@ -13,7 +13,7 @@ use assert_cmd::Command;
 use tempfile::TempDir;
 
 /// Each subcommand and the source of its module.
-const SUBCOMMANDS: [(&str, &str); 10] = [
+const SUBCOMMANDS: [(&str, &str); 11] = [
     (
         "handoff-guard",
         include_str!("../src/oneshot/handoff_guard.rs"),
@@ -36,6 +36,7 @@ const SUBCOMMANDS: [(&str, &str); 10] = [
     ("hub-backup", include_str!("../src/oneshot/hub_backup.rs")),
     ("pack", include_str!("../src/oneshot/pack.rs")),
     ("unpack", include_str!("../src/oneshot/pack.rs")),
+    ("stop-signal", include_str!("../src/oneshot/stop_signal.rs")),
 ];
 
 /// The subcommands that are safe to execute here, chosen before any process starts.

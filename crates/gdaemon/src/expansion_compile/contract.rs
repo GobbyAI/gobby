@@ -39,7 +39,7 @@ async fn primary_root(tx: &Transaction<'_>, machine: Uuid, project: Uuid) -> Res
         .map_err(|error| anyhow::anyhow!("{}", error.message(&project_id, &machine_id)))
 }
 
-async fn resolve_root(
+pub(super) async fn resolve_root(
     pool: &Pool,
     machine: Uuid,
     project: Uuid,
