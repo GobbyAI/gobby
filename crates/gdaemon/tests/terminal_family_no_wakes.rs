@@ -81,7 +81,10 @@ async fn live_agent_credential_cannot_change_or_reset_pane_wakes() -> Result<()>
         let response = door
             .handle(request, ([127, 0, 0, 1], 4000).into(), false)
             .await;
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        let body = response.into_body().collect().await?.to_bytes();
+        let value: Value = serde_json::from_slice(&body)?;
+        assert_eq!(value["code"], "route_not_permitted", "{path}");
     }
     Ok(())
 }

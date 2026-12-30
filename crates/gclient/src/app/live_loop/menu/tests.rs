@@ -571,9 +571,10 @@ fn menu_bar_menus_regroup_items_per_title() {
         ]
     );
 
-    // With no pane focused, Edit leaves out its pane items.
+    // The global reset is available even when no pane is focused.
     let edit = menu(&ws, &Chrome::dark(), MenuBarMenu::Edit);
-    assert!(edit.items.is_empty(), "{:?}", labels(&edit));
+    assert_eq!(labels(&edit), ["Turn wakes back on for all panes"]);
+    assert_eq!(actions(&edit), [MenuAction::ResetPaneWakes]);
 }
 
 #[test]
