@@ -3,6 +3,8 @@
 //! Admission runs in arrival order and commits each command's state effects. Every reply that
 //! names a run then waits for that run's earlier turns. A spawn starts its preparation only once
 //! its acceptance is delivered; an undelivered acceptance cancels the run.
+#[path = "checkout_status.rs"]
+mod checkout_status;
 #[cfg(unix)]
 mod model_lookup;
 #[cfg(unix)]
@@ -23,7 +25,7 @@ use super::{
 use crate::node_commands::workspace_bind::WorkspaceBindCommand;
 use crate::node_commands::{
     CONTRACT_VERSION, CancelCommand, CancelPayload, SpawnCommand, SpawnPayload, Stage,
-    StopExactCommand, WriteCommand, WritePayload,
+    StatusCommand, StopExactCommand, WriteCommand, WritePayload,
 };
 #[cfg(unix)]
 use crate::node_commands::{CancelSignal, ExitReason, StopExactPayload, WriteKind};
@@ -58,6 +60,7 @@ pub(crate) const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 /// One admitted command. A reply decided at admission still waits for its run's earlier turns
 /// when it names a run; a cancel or write waits for them before it acts.
 pub enum Admitted {
+    CheckoutStatus(StatusCommand),
     Answered(Dispatched),
     /// A checked spawn whose model is asked for before the run is accepted.
     #[cfg(unix)]
@@ -98,6 +101,7 @@ impl Admitted {
     /// Waits for this command's turn, then runs it.
     pub async fn run(self) -> Dispatched {
         match self {
+            Self::CheckoutStatus(command) => checkout_status::run(command).await,
             Self::Answered(dispatched) => dispatched.in_turn().await,
             #[cfg(unix)]
             Self::Lookup {
@@ -348,6 +352,10 @@ pub async fn admit(
         },
         "terminal.write" => match serde_json::from_value::<WriteCommand>(frame) {
             Ok(command) => write(agents, request_id, command.payload).await,
+            Err(error) => answered(invalid_payload(&request_id, &error)),
+        },
+        "checkout.status" => match serde_json::from_value::<StatusCommand>(frame) {
+            Ok(command) => Admitted::CheckoutStatus(command),
             Err(error) => answered(invalid_payload(&request_id, &error)),
         },
         "workspace.bind" => match serde_json::from_value::<WorkspaceBindCommand>(frame) {
