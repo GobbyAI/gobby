@@ -11,6 +11,7 @@ use gobby_agents::effects::{
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_ingress::adapter_execution::AdapterExecutionError;
+use gobby_ingress::envelope::Envelope;
 use gobby_sessions::{hook_rows::HookRows, model::SessionRow};
 use gobby_tasks::git::lexical_normal;
 use gobby_workflows::event::SessionSource;
@@ -21,7 +22,6 @@ use gobby_workflows::seams::{
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
-use super::Envelope;
 use super::binding_reads::bound_session;
 use crate::hook_inbox_drain::{PROVIDER_SESSION_KEYS, provider_session_id};
 
