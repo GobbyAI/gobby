@@ -141,6 +141,7 @@ struct Pane {
     foreground_reads: AtomicUsize,
     /// Fires once, after the first text write.
     after_paste: StdMutex<Option<Interrupt>>,
+    after_first_delete: StdMutex<Option<Interrupt>>,
     /// Fires once, on the first foreground read.
     on_foreground: StdMutex<Option<Interrupt>>,
     /// Fires once, on the first turn read.
@@ -350,6 +351,9 @@ impl Runtime for Pane {
                         step.payload.as_str(),
                         "insert" | "delete" | "ctrl_k" | "backspace" | "ctrl_u"
                     ) {
+                        if step.payload == "delete" {
+                            self.take_and_fire(&self.after_first_delete).await;
+                        }
                         return Ok(Delivery::Delivered);
                     }
                     assert_eq!(step.payload, "enter");
@@ -470,6 +474,7 @@ impl Rig {
                 foreground: StdMutex::new(ForegroundProcess::AgentCli),
                 foreground_reads: AtomicUsize::new(0),
                 after_paste: StdMutex::default(),
+                after_first_delete: StdMutex::default(),
                 on_foreground: StdMutex::default(),
                 on_turn: StdMutex::default(),
                 hold_turn: AtomicBool::new(false),
@@ -1215,6 +1220,24 @@ async fn a_spawned_wake_withholds_enter_when_the_turn_opens_after_paste() -> Res
     let mut expected = blind_wipe_keys();
     expected.push((Kind::Text, WAKE_PROMPT.to_owned()));
     assert_eq!(rig.pane.writes(), expected);
+    assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_stops_wiping_when_approval_opens() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    Pane::arm(
+        &rig.pane.after_first_delete,
+        Interrupt::Status(session, "awaiting_approval"),
+    );
+
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    assert_eq!(
+        rig.pane.writes(),
+        [(Kind::Key, "insert".into()), (Kind::Key, "delete".into())]
+    );
     assert!(rig.sent_at(session).await?.is_none());
     Ok(())
 }
