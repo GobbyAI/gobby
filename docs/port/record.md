@@ -12223,3 +12223,18 @@ Native memory reads over REST still depend on Python for verified Session caller
 - `open_panes_outlive_the_daemon_that_started_them` stops the daemon's services and starts them again over one real gterm host, with the next lease epoch. The new services adopt the same host. The open pane keeps its process and its terminal row, and the new services read it, write to it and settle its end. A pane that exited in between is settled as exited after the start.
 - The test does not cover a pane that Python started. That is proven once in the isolated activation run.
 - Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
+
+### Spawned terminal composer wakes (#27592)
+
+Dec 29, 2026, 7:25 PM Central, Josh, Telegram `8d7baf6a`:
+
+> Q3. Why can’t we constantly tell when the input line has text? For spawned agents, we should just erase their composer. We may do that for all agents, or create a way to specify a pane that doesn’t get wakes.
+
+Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
+
+> Q7. Add the switch. Would this be on the right-click menu of a pane? Would we make it only store one pane at a time for blocking wakes?
+
+- The ordinary native wake of an idle spawned seat may use the existing bounded handoff wipe key sequence. The running spawn must own both the session and the local terminal. The same terminal lock and write-ahead latches cover the wipe and submit. Every physical write rechecks terminal identity, the foreground CLI, idle and wait state, and human focus. A failed guard or uncertain write stops the sequence. The wipe receipt says `wiped, emptiness not proven`. Hand-started panes retain draft protection. The switch is tracked in #27593.
+- An exact held wake takes Enter alone. A wipe or paste that stopped before Enter can restart from the bounded wipe. Once Enter may have reached the pane, the daemon reserves at most one retry in the terminal row before sending another key. The reservation binds the session, spawn and terminal incarnation. Each retry write checks the same continuously tracked human input revision. A real daemon restart can retry only after the host feed has restored that proof from its checkpoint and replay. An unavailable proof or a second uncertain Enter quarantines the wake under `wake_submit_uncertain`. A later authenticated provider submit corroborated by human Enter, or an authorized composer release, clears the latch and its attention in one transaction.
+- At 6:58:33 PM Central, #23499 deferred wake `80726359` with `composer_unconfirmed` (`daemon.log` lines 39638–39639). Its fresh `composer.close_wait` refusals followed at 6:59:45–46 PM (39721 and 39727). The gterm cutover log records the same host epoch and checkpoint with `resume_gap=false` (`gterm.log` line 7675). Later ordinary wake `724a1395` delivered at 7:07:54 PM after manual input (`daemon.log` line 40273).
+- `composer.close_wait` makes one worker admission attempt and keeps an owed close for a later hook when admission fails. Transcript recovery uses the same serial worker and can report `seam_unavailable` for its own unwritten request. At 6:59:38 PM the logs show close-wait queue pressure alongside transcript recovery failures (`daemon.log` lines 39702–39708). The earlier wake refusal precedes the observed close refusals, so the logs leave the cause of that individual wake unresolved.

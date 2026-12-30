@@ -309,7 +309,38 @@ impl Runtime for NativeWrite {
         let Some(composer) = composer else {
             return self.write(terminal, step);
         };
-        Box::pin(async move { self.write_receipted(terminal, step, &composer).await })
+        Box::pin(async move {
+            self.write_receipted(
+                terminal,
+                step,
+                ComposerAdmission {
+                    ledger: &composer,
+                    input_revision: None,
+                },
+            )
+            .await
+        })
+    }
+
+    #[cfg(unix)]
+    fn write_with_input_revision<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        ledger: Arc<Mutex<ComposerLedger>>,
+        revision: u64,
+    ) -> BoxFuture<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            self.write_receipted(
+                terminal,
+                step,
+                ComposerAdmission {
+                    ledger: &ledger,
+                    input_revision: Some(revision),
+                },
+            )
+            .await
+        })
     }
 
     #[cfg(unix)]
@@ -382,12 +413,18 @@ impl Runtime for NativeWrite {
 }
 
 #[cfg(unix)]
+struct ComposerAdmission<'a> {
+    ledger: &'a Mutex<ComposerLedger>,
+    input_revision: Option<u64>,
+}
+
+#[cfg(unix)]
 impl NativeWrite {
     async fn write_receipted(
         &self,
         terminal: &Terminal,
         step: &Step,
-        composer: &Mutex<ComposerLedger>,
+        composer: ComposerAdmission<'_>,
     ) -> Result<Delivery, WriteFailure> {
         let slot = host_terminal_id(terminal).ok_or_else(|| {
             refused(
@@ -463,7 +500,7 @@ impl NativeWrite {
         key: String,
         step: &Step,
         request: WriteRequest,
-        composer: &Mutex<ComposerLedger>,
+        composer: ComposerAdmission<'_>,
         limits: WriteLimits,
     ) -> Result<Delivery, WriteFailure> {
         let writer = client
@@ -476,17 +513,29 @@ impl NativeWrite {
                 )
             })?
             .to_owned();
-        let (receipt, applied) = timeout_at(limits.admission, composer.lock())
-            .await
-            .map_err(|_| admission_failure(Stage::None))?
-            .expect_verified_write(epoch, &key, &writer)
-            .ok_or_else(|| {
-                refused(
+        let (receipt, applied) = {
+            let mut ledger = timeout_at(limits.admission, composer.ledger.lock())
+                .await
+                .map_err(|_| admission_failure(Stage::None))?;
+            if let Some(expected) = composer.input_revision
+                && ledger.input_revision(&key, epoch) != Some(expected)
+            {
+                return Err(refused(
                     Stage::None,
-                    "composer_unconfirmed",
-                    "composer stream unavailable",
-                )
-            })?;
+                    "composer_input_changed",
+                    "human input continuity lost before write admission",
+                ));
+            }
+            ledger
+                .expect_verified_write(epoch, &key, &writer)
+                .ok_or_else(|| {
+                    refused(
+                        Stage::None,
+                        "composer_unconfirmed",
+                        "composer stream unavailable",
+                    )
+                })?
+        };
 
         let reply = client.write_bounded(&request, limits).await;
         drop(client);
@@ -503,7 +552,7 @@ impl NativeWrite {
         {
             return Ok(Delivery::Delivered);
         }
-        let mut ledger = composer.lock().await;
+        let mut ledger = composer.ledger.lock().await;
         ledger.forget_verified_write(&writer);
         if let Some(failure) = refusal {
             return Err(failure);
