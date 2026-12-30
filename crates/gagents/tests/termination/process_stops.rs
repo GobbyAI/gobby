@@ -212,7 +212,8 @@ fn only_in_context(parent_pid: &Value) -> String {
     let session = session_for(RUN);
     let context = json!({"parent_pid": parent_pid});
     format!(
-        "{}; UPDATE sessions SET terminal_context = '{context}' WHERE id = '{session}'",
+        "WITH unrecorded AS ({})
+         UPDATE sessions SET terminal_context = '{context}' WHERE id = '{session}'",
         update_run("pid = NULL")
     )
 }

@@ -5,6 +5,8 @@ use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use gobby_agents::run_process::{RunProcesses, SignalOutcome};
+use gobby_agents::termination_requests::KillSignal;
 use gobby_agents::unhealthy::process::{
     AgentProcess, ProcessIdentity, ProcessTable, SystemProcesses,
 };
@@ -24,7 +26,22 @@ impl Fixture {
     /// Start a shell whose arguments carry the provider and [`SESSION`], and wait until its
     /// script runs.
     fn start(script: &str) -> Self {
-        let mut child = Command::new("/bin/sh")
+        Self::spawn(script, None)
+    }
+
+    /// As [`Self::start`], in the process group `group`, or in a new one for zero.
+    fn start_in(script: &str, group: i32) -> Self {
+        Self::spawn(script, Some(group))
+    }
+
+    fn spawn(script: &str, group: Option<i32>) -> Self {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut command = Command::new("/bin/sh");
+        if let Some(group) = group {
+            command.process_group(group);
+        }
+        let mut child = command
             .args(["-c", script, PROVIDER, "--session-id", &SESSION.to_string()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -227,5 +244,90 @@ fn reserved_pids_and_our_own_are_not_even_read() {
             ProcessIdentity::Unverifiable,
             "{pid}"
         );
+        assert_eq!(
+            SystemProcesses.signal_group(&process, 0.0, KillSignal::Kill),
+            SignalOutcome::Unproven,
+            "{pid}"
+        );
     }
+}
+
+#[test]
+fn a_group_signal_reaches_the_whole_group_of_a_process_that_does_not_lead_it() {
+    let leader = Fixture::start_in(WAITS, 0);
+    let member = Fixture::start_in(WAITS, leader.pid());
+    let (led, started) = (leader.started(), member.started());
+
+    let sent = SystemProcesses.signal_group(&agent(member.pid()), started, KillSignal::Term);
+
+    assert_eq!(sent, SignalOutcome::Sent);
+    assert!(gone(member.pid(), started));
+    assert!(gone(leader.pid(), led));
+}
+
+/// A signal to the whole group would end this test too.
+#[test]
+fn a_process_in_our_own_group_is_signalled_alone() {
+    let neighbour = Fixture::start(WAITS);
+    let child = Fixture::start(WAITS);
+    let started = child.started();
+
+    let sent = SystemProcesses.signal_group(&agent(child.pid()), started, KillSignal::Term);
+
+    assert_eq!(sent, SignalOutcome::Sent);
+    assert!(gone(child.pid(), started));
+    assert!(SystemProcesses.running(neighbour.pid(), neighbour.started()));
+}
+
+#[test]
+fn a_group_signal_is_the_one_that_was_asked_for() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for (signal, number) in [
+        (KillSignal::Hup, 1),
+        (KillSignal::Int, 2),
+        (KillSignal::Quit, 3),
+        (KillSignal::Kill, 9),
+        (KillSignal::Term, 15),
+    ] {
+        let mut child = Fixture::start_in(WAITS, 0);
+        let sent = SystemProcesses.signal_group(&agent(child.pid()), child.started(), signal);
+        assert_eq!(sent, SignalOutcome::Sent, "{signal:?}");
+        let status = child.0.wait().expect("reap the child");
+        assert_eq!(status.signal(), Some(number), "{signal:?}");
+    }
+}
+
+#[test]
+fn a_group_signal_goes_only_to_the_proven_process() {
+    let mut child = Fixture::start_in(WAITS, 0);
+    let own = agent(child.pid());
+    let started = child.started();
+    let other_session = AgentProcess {
+        session: Some(OTHER_SESSION),
+        ..own
+    };
+    for (process, started) in [(own, started - 60.0), (other_session, started)] {
+        assert_eq!(
+            SystemProcesses.signal_group(&process, started, KillSignal::Kill),
+            SignalOutcome::Unproven,
+            "{process:?}"
+        );
+    }
+    assert!(SystemProcesses.running(own.pid, started));
+
+    child.0.kill().expect("end the child");
+    child.0.wait().expect("reap the child");
+    assert_eq!(
+        SystemProcesses.signal_group(&own, started, KillSignal::Kill),
+        SignalOutcome::Gone
+    );
+}
+
+#[test]
+fn a_search_finds_the_processes_whose_arguments_name_the_session() {
+    let child = Fixture::start(WAITS);
+
+    assert!(SystemProcesses.naming(SESSION).contains(&child.pid()));
+    assert_eq!(SystemProcesses.naming(OTHER_SESSION), Vec::<i32>::new());
 }
