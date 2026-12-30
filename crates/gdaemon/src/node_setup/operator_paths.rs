@@ -8,8 +8,12 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use gobby_core::held_directory;
-use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, unlinkat};
+use gobby_core::{durable_file::FileLock, held_directory};
+use rustix::fs::{
+    AtFlags, FlockOperation, Mode, OFlags, flock, mkdirat, openat, renameat, unlinkat,
+};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use rustix::fs::{RenameFlags, renameat_with};
 use rustix::io::Errno;
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
@@ -73,12 +77,69 @@ impl OperatorDirectory {
 
     /// Atomically publish a service file (0644) or private file (0600).
     pub fn replace(&self, name: &OsStr, contents: &[u8], mode: u32) -> io::Result<()> {
+        self.open_file(name, mode == 0o600)?;
+        self.publish(name, contents, mode, |directory, stage, name| {
+            renameat(directory, stage, directory, name)
+        })
+    }
+
+    /// Publish a new file, preserving any existing entry at that name.
+    /// After a sync error, the caller must check whether publication occurred.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn create_file(&self, name: &OsStr, contents: &[u8], mode: u32) -> io::Result<()> {
+        self.publish(name, contents, mode, |directory, stage, name| {
+            renameat_with(directory, stage, directory, name, RenameFlags::NOREPLACE)
+        })
+    }
+
+    /// Remove and sync a private file under the caller's enrollment lock.
+    pub fn remove_file(&self, name: &OsStr) -> io::Result<()> {
+        if self.open_file(name, true)?.is_some() {
+            unlinkat(&self.file, name, AtFlags::empty())?;
+            self.file.sync_all()?;
+            self.verify()?;
+        }
+        Ok(())
+    }
+
+    /// Take an exclusive advisory lock on a private regular file.
+    pub fn lock(&self, name: &OsStr) -> io::Result<FileLock> {
         self.verify()?;
+        check_name(name)?;
+        let flags = OFlags::RDWR | OFlags::CREATE | FILE_FLAGS;
+        let file = File::from(openat(&self.file, name, flags, Mode::RUSR | Mode::WUSR)?);
+        check_file(&file, &self.path.join(name), self.uid, true)?;
+        let lock = loop {
+            match flock(&file, FlockOperation::LockExclusive) {
+                Ok(()) => break FileLock::from_locked(file),
+                Err(Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let named = self
+            .open_file(name, true)?
+            .ok_or_else(|| refused(&self.path.join(name)))?;
+        let named = named.metadata()?;
+        let locked = lock.file().metadata()?;
+        if (named.dev(), named.ino()) != (locked.dev(), locked.ino()) {
+            return Err(refused(&self.path.join(name)));
+        }
+        Ok(lock)
+    }
+
+    fn publish(
+        &self,
+        name: &OsStr,
+        contents: &[u8],
+        mode: u32,
+        rename: impl FnOnce(&File, &OsStr, &OsStr) -> Result<(), Errno>,
+    ) -> io::Result<()> {
+        self.verify()?;
+        check_name(name)?;
         if !matches!(mode, 0o600 | 0o644) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let private = mode == 0o600;
-        self.open_file(name, private)?;
         let temporary = format!(".node-setup-{}.tmp", uuid::Uuid::new_v4().simple());
         let stage = OsStr::new(&temporary);
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | FILE_FLAGS;
@@ -89,7 +150,7 @@ impl OperatorDirectory {
             file.write_all(contents)?;
             file.sync_all()?;
             self.verify()?;
-            renameat(&self.file, stage, &self.file, name)?;
+            rename(&self.file, stage, name)?;
             self.file.sync_all()?;
             self.verify()
         })();
