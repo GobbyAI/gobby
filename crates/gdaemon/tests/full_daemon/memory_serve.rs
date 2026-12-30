@@ -41,8 +41,7 @@ fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
         "recluster_knowledge_graph_entities",
         "reindex_embeddings",
     ];
-    let keys = writes.map(|tool| format!("{RECORDS}:{tool}"));
-    let daemon = memory_serve(false, &keys.each_ref().map(String::as_str));
+    let daemon = memory_serve(true, &[]);
     let agent = daemon.agent_session(SEED_PROJECT_ID);
     create_rule(
         &daemon,
@@ -300,16 +299,11 @@ fn start_memory_serve(
 fn memory_recovery_has_one_owner_for_each_serve_selection() {
     let mut differences = Vec::new();
     let mut observations = Vec::new();
-    for (label, native_http, tools) in [
-        ("Proxy", false, &[][..]),
-        ("HTTP only", true, &[][..]),
-        ("MCP only", false, &["gobby-memory:memory_stats"][..]),
-        ("both Native", true, &["gobby-memory:memory_stats"][..]),
-    ] {
+    for (label, native) in [("Proxy", false), ("Native", true)] {
         let orphan = uuid::Uuid::new_v4().to_string();
         let seed_orphan = orphan.clone();
         let (observed, witness) = mpsc::channel();
-        let daemon = start_memory_serve(native_http, tools, move |context| {
+        let daemon = start_memory_serve(native, &[], move |context| {
             seed_applied_config(context)?;
             let (connection, locker) = lock_recovery_fixture(context.database_url, &seed_orphan)
                 .map_err(|error| error.to_string())?;
@@ -339,7 +333,7 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         observations.push(format!(
             "{label}: first observed claimants {owners:?}, final statuses {statuses:?}, Python recovery calls {python_calls}",
         ));
-        let (expected_owner, expected_python_calls) = if native_http {
+        let (expected_owner, expected_python_calls) = if native {
             ("Rust daemon", 0)
         } else {
             ("Python worker", 1)
@@ -452,7 +446,7 @@ fn ran_in_python(daemon: &GatewayHarness, server: &str, name: &str) -> bool {
 
 #[test]
 fn worker_serve_connects_native_memory_record_tools() {
-    let daemon = memory_serve(false, &["gobby-memory:memory_stats"]);
+    let daemon = memory_serve(true, &[]);
     let (status, stats) = tool(&daemon, RECORDS, STATS, json!({}));
     assert_eq!(status, 200, "{stats}");
     assert!(stats["result"]["stats"].is_object(), "{stats}");
@@ -497,8 +491,8 @@ fn worker_serve_connects_native_memory_crossrefs() {
 }
 
 #[test]
-fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
-    let daemon = memory_serve(false, &["gobby-memory:memory_dream_status"]);
+fn worker_serve_connects_native_memory_dream_tools() {
+    let daemon = memory_serve_seeded(true, &[], seed_applied_config);
     let run_id = seed_dream_run(&daemon);
     let (status, dream) = tool(
         &daemon,
@@ -507,10 +501,10 @@ fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
         json!({"run_id": run_id}),
     );
     assert_eq!(status, 200, "{dream}");
-    assert_eq!(
-        dream,
-        json!({"success": false, "error": "memory dream coordinator is unavailable"})
-    );
+    assert!(dream.to_string().contains(&run_id), "{dream}");
+    for answer in [&dream, &dream["result"]] {
+        assert_ne!(answer["success"], false, "{dream}");
+    }
     assert!(!ran_in_python(&daemon, RECORDS, "memory_dream_status"));
     daemon.teardown();
 }

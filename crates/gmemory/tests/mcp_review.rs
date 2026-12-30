@@ -1054,10 +1054,10 @@ async fn record_review_lesson_refuses_a_foreign_explicit_session() {
 }
 
 #[test]
-fn review_learning_read_fixture_preserves_default_backend() {
+fn review_learning_runs_on_the_native_default_backend() {
     assert!(matches!(
         RouteFamily::<()>::default_backend(&MEMORY),
-        RouteBackend::Proxy
+        RouteBackend::Native
     ));
 }
 

@@ -130,6 +130,36 @@ pub fn backend_table(
     Ok(BackendTable::new(entries, policy)?)
 }
 
+/// `native_tools` with the two Memory servers' tools as one set: every tool when this start
+/// binds Memory, none when Python serves it.
+#[cfg(any(unix, windows))]
+fn with_memory_tools(
+    registry: &ToolRegistry,
+    native_tools: &[ToolKey],
+    bound: bool,
+) -> Vec<ToolKey> {
+    let of_memory = |key: &ToolKey| {
+        matches!(
+            key.server.as_str(),
+            "gobby-memory" | "gobby-review-learning"
+        )
+    };
+    let mut selected: Vec<_> = native_tools
+        .iter()
+        .filter(|key| !of_memory(key))
+        .cloned()
+        .collect();
+    if bound {
+        selected.extend(
+            BackendTable::compiled_default(registry)
+                .entries()
+                .filter(|(key, _)| of_memory(key))
+                .map(|(key, _)| key.clone()),
+        );
+    }
+    selected
+}
+
 /// `gdaemon serve` as [`run_form_with_runner_and_mount`], with `native_tools` compiled
 /// Native. Only isolated harnesses name any: no command, setting or variable reaches this list.
 #[cfg(unix)]

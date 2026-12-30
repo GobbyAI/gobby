@@ -12287,3 +12287,10 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### #27618 Memory runs in Rust by default
+
+- Without a `memory` entry in `front_door.routes`, the Memory routes, all tools of `gobby-memory` and `gobby-review-learning`, the dream reconcile at the start and the two dream retention steps run in Rust.
+- One selection decides all of them. `memory: proxy` returns all of them to Python at the next start. A start with only the tools or only the routes in Rust no longer exists.
+- The nightly dream job stays with the scheduler. Its handler moves in a separate commit after #27577.
+- Source only. It takes effect with the Memory cut.

@@ -387,20 +387,19 @@ mod tests {
         );
     }
 
-    /// HOOK-3 C2: the worker preflight answers no tool scope, so a memory tool production
-    /// compiles Native requires the hooks family, and with it the hook door's gateway policy,
-    /// to resolve Native by default.
+    /// HOOK-3 C2: the worker preflight answers no tool scope, so native Memory tools require the
+    /// hooks family, and with it the hook door's gateway policy, to resolve Native by default.
     #[test]
     fn a_native_memory_tool_requires_native_hooks() {
-        let memory_native = PRODUCTION_NATIVE_TOOLS
-            .iter()
-            .any(|key| key.server == "gobby-memory");
-        let hooks_native = activation_plan(FAMILIES, &BTreeMap::new())
-            .iter()
-            .any(|entry| {
-                entry.family.name() == HOOKS_FAMILY && entry.backend == RouteBackend::Native
-            });
-        assert!(!memory_native || hooks_native);
+        let plan = activation_plan(FAMILIES, &BTreeMap::new());
+        for family in ["memory", HOOKS_FAMILY] {
+            assert!(
+                plan.iter().any(|entry| {
+                    entry.family.name() == family && entry.backend == RouteBackend::Native
+                }),
+                "{family} runs natively by default"
+            );
+        }
     }
 
     /// The Tasks family handles explicit close and proxies assignment-dependent claim.
