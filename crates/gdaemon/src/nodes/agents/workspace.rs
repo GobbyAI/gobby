@@ -158,7 +158,11 @@ pub(crate) async fn remove_with_check(
     record: &WorkspaceRecord,
     check: impl Fn() -> bool + Send + 'static,
 ) -> Result<()> {
-    if !record.created {
+    #[cfg(unix)]
+    let stale_intent = record.stale_removal.is_some();
+    #[cfg(not(unix))]
+    let stale_intent = false;
+    if !record.created && !stale_intent {
         return Ok(());
     }
     // Held for the whole removal, so a deletion of the same tree in Python reads it as busy and
@@ -203,6 +207,72 @@ pub async fn retry_removals(agents: &NodeAgents) -> Result<()> {
         state.removals.remove(run_id);
     }
     state.commit(&agents.home, &agents.changed)
+}
+
+/// Resume a command only when it names an existing, durably admitted stale removal.
+#[cfg(unix)]
+pub(super) async fn resume_stale_removal(
+    agents: &std::sync::Arc<NodeAgents>,
+    payload: &crate::node_commands::RemovePayload,
+) -> Option<Result<()>> {
+    let project = uuid::Uuid::parse_str(&payload.project_id).ok()?;
+    let path = Path::new(&payload.path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let parent = path.parent()?.to_path_buf();
+    let home = agents.home.clone();
+    let root = root_dir(payload.mode);
+    let owned =
+        tokio::task::spawn_blocking(move || match (parent.canonicalize(), home.canonicalize()) {
+            (Ok(parent), Ok(home)) => parent == home.join(root).join(project.to_string()),
+            _ => false,
+        })
+        .await
+        .ok()?;
+    if !owned {
+        return None;
+    }
+
+    let (id, record) = {
+        let state = agents.state.lock().await;
+        let mut matches = state.removals.iter().filter(|(_, record)| {
+            record.stale_removal.is_some()
+                && record.mode == payload.mode
+                && record.path == path
+                && record.source_root == Path::new(&payload.source_root)
+                && record.branch_name == payload.branch_name
+        });
+        let (id, record) = matches.next()?;
+        if matches.next().is_some() {
+            return Some(Err(anyhow::anyhow!("ambiguous pending worktree removal")));
+        }
+        (id.clone(), record.clone())
+    };
+    let authority = std::sync::Arc::clone(agents);
+    let pending_id = id.clone();
+    let pending = record.clone();
+    if let Err(error) = remove_with_check(&record, move || {
+        authority
+            .state
+            .try_lock()
+            .is_ok_and(|state| state.removals.get(&pending_id) == Some(&pending))
+    })
+    .await
+    {
+        return Some(Err(error));
+    }
+
+    let mut state = agents.state.lock().await;
+    if state.removals.get(&id) == Some(&record) {
+        let mut next = state.clone();
+        next.removals.remove(&id);
+        if let Err(error) = next.commit(&agents.home, &agents.changed) {
+            return Some(Err(error));
+        }
+        *state = next;
+    }
+    Some(Ok(()))
 }
 
 fn existing_record(
@@ -373,6 +443,18 @@ async fn remove_owned(
     let record = record.clone();
     tokio::task::spawn_blocking(move || {
         use gobby_core::git_child::run_git_for_local_removal;
+
+        if let Some(intent) = &record.stale_removal {
+            let witness = record
+                .removal_witness
+                .as_ref()
+                .context("checkout removal proof is missing")?;
+            return intent
+                .finish(witness, &record.path, &record.source_root, check)
+                .map_err(|error| {
+                    anyhow::anyhow!("stale worktree removal could not finish: {error:?}")
+                });
+        }
 
         let present = match record.path.symlink_metadata() {
             Ok(_) => true,
