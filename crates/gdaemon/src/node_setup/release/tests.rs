@@ -67,7 +67,8 @@ impl Fixture {
     }
 
     fn verify(&self) -> Result<VerifiedBundle, ReleaseError> {
-        self.verifier.verify_bundle_dir(self.directory.path(), TARGET)
+        self.verifier
+            .verify_bundle_dir(self.directory.path(), TARGET)
     }
 }
 
@@ -103,7 +104,11 @@ fn signature_verifies_only_the_signed_bytes() {
         .unwrap();
 
     let other = ReleaseVerifier::from_pem(&public_key_pem(&signing_key())).unwrap();
-    assert!(other.verify_signature(checksums, signature.as_ref()).is_err());
+    assert!(
+        other
+            .verify_signature(checksums, signature.as_ref())
+            .is_err()
+    );
     assert!(
         fixture
             .verifier
@@ -127,7 +132,11 @@ fn verifies_bundle_members_and_preserves_signed_manifest_bytes() {
 #[test]
 fn refuses_changed_manifest_before_using_member_paths() {
     let fixture = Fixture::new();
-    fs::write(fixture.directory.path().join("node-release.json"), b"invalid JSON").unwrap();
+    fs::write(
+        fixture.directory.path().join("node-release.json"),
+        b"invalid JSON",
+    )
+    .unwrap();
 
     assert!(matches!(fixture.verify(), Err(ReleaseError::Signature)));
 }
@@ -152,7 +161,9 @@ fn refuses_missing_and_changed_bundle_members() {
 fn refuses_unknown_target_and_incomplete_signed_member_set() {
     let mut fixture = Fixture::new();
     assert!(matches!(
-        fixture.verifier.verify_bundle_dir(fixture.directory.path(), "Darwin-arm64"),
+        fixture
+            .verifier
+            .verify_bundle_dir(fixture.directory.path(), "Darwin-arm64"),
         Err(ReleaseError::MissingTarget { .. })
     ));
 
