@@ -1,7 +1,7 @@
 //! Private staging for managed binary promotion.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -186,9 +186,10 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
 }
 
 /// Remove kept exec stages under `bin_dir` older than [`STAGE_SWEEP_AGE`]: only real
-/// directories with a stage name, owned by this user, inspected through the held directory
-/// without following links, and removed through the inspected handle. An entry whose owner this
-/// user may not read, or that another process holds, is kept. Returns how many were removed.
+/// directories with a stage name that carry the owner-only descriptor
+/// [`StagingDirectory::create`] sets, inspected through the held directory without following
+/// links, and removed through the inspected handle. An entry whose descriptor this user may not
+/// read, or that another process holds, is kept. Returns how many were removed.
 #[cfg(windows)]
 pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<usize> {
     use std::fs::{File, Metadata};
@@ -203,7 +204,7 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
     };
 
     use crate::files_home::windows::nt::{self, SHARE_ALL};
-    use crate::windows_security::require_user_owner;
+    use crate::windows_security::verify_owner_only;
 
     let real_directory = |metadata: &Metadata| {
         metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
@@ -234,7 +235,7 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             FILE_OPEN,
             0,
         )
-        .and_then(|stage| require_user_owner(&stage).map(|()| File::from(stage)));
+        .and_then(|stage| verify_owner_only(&stage).map(|()| File::from(stage)));
         let stage = match owned {
             Ok(stage) => stage,
             Err(error)
@@ -294,9 +295,12 @@ pub(super) struct StagingDirectory {
 }
 
 impl StagingDirectory {
+    /// Creates the directory private to this user: mode 0700 on Unix, the owner-only
+    /// descriptor naming this user as owner on Windows.
+    #[cfg(not(windows))]
     pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
         let path = parent.join(format!(".{prefix}-{}", uuid::Uuid::new_v4().simple()));
-        let create = DirBuilder::new();
+        let create = fs::DirBuilder::new();
         #[cfg(unix)]
         let create = {
             use std::os::unix::fs::DirBuilderExt as _;
@@ -306,6 +310,35 @@ impl StagingDirectory {
         };
         create.create(&path)?;
         Ok(Self { path, kept: false })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_DIRECTORY_FILE};
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+        use crate::files_home::windows::nt::{self, SHARE_ALL};
+        use crate::windows_security::{
+            OwnerOnlySecurity, ParentAccess, open_parent, verify_owner_only,
+        };
+
+        let name = format!(".{prefix}-{}", uuid::Uuid::new_v4().simple());
+        let created = nt::open_at_with_security(
+            &open_parent(parent, ParentAccess::Create)?,
+            &nt::entry_name(name.as_ref())?,
+            READ_CONTROL,
+            SHARE_ALL,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            Some(&OwnerOnlySecurity::for_process_user()?),
+        )?;
+        // Built before the check, so a refused directory is removed on return.
+        let staging = Self {
+            path: parent.join(name),
+            kept: false,
+        };
+        verify_owner_only(&created)?;
+        Ok(staging)
     }
 
     pub(super) fn path(&self) -> &Path {
