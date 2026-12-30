@@ -11,6 +11,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+mod archive;
+pub use archive::{BundleStageError, SignedArchive};
+
 #[cfg(test)]
 mod tests;
 
