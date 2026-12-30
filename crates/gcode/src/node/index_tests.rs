@@ -1,4 +1,4 @@
-//! Acceptance tests for the Primary index split (#24673, plan 1.4).
+//! Acceptance tests for the primary and overlay index splits.
 //!
 //! Each test drives the node half in-process (`node::split`) and the hub's database
 //! half (`node::hub::plan_index` and `apply_index`) against the isolated test database.
@@ -19,6 +19,8 @@ use crate::node::{
     FileFacts, FileHash, FinalBatch, IndexApplyRequest, IndexApplyResponse, IndexPlanRequest,
     IndexPlanResponse, NodeScope, ParsedFileFacts, RouteError,
 };
+
+mod overlay;
 
 const FIXTURE_PATHS: [&str; 2] = ["src/lib.rs", "src/util.rs"];
 
@@ -778,6 +780,10 @@ fn seed_checkout(
 
 fn cleanup_project(conn: &mut postgres::Client, project_id: &str) -> anyhow::Result<()> {
     let project = db::id_param(project_id)?;
+    conn.execute(
+        "DELETE FROM code_overlay_pins WHERE overlay_project_id = $1 OR source_project_id = $1",
+        &[&project],
+    )?;
     for table in [
         "code_indexed_file_states",
         "code_indexed_project_states",
