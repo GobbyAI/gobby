@@ -96,10 +96,16 @@ impl OperatorDirectory {
     pub fn remove_file(&self, name: &OsStr) -> io::Result<()> {
         if self.open_file(name, true)?.is_some() {
             unlinkat(&self.file, name, AtFlags::empty())?;
-            self.file.sync_all()?;
-            self.verify()?;
         }
-        Ok(())
+        // A retry may see a name removed by an earlier, unsynced attempt.
+        self.sync()
+    }
+
+    /// Sync the held directory before settling an ambiguous publication.
+    pub fn sync(&self) -> io::Result<()> {
+        self.verify()?;
+        self.file.sync_all()?;
+        self.verify()
     }
 
     /// Take an exclusive advisory lock on a private regular file.
@@ -151,8 +157,7 @@ impl OperatorDirectory {
             file.sync_all()?;
             self.verify()?;
             rename(&self.file, stage, name)?;
-            self.file.sync_all()?;
-            self.verify()
+            self.sync()
         })();
         if published.is_err() {
             let _ = unlinkat(&self.file, stage, AtFlags::empty());
