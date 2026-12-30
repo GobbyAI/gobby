@@ -117,11 +117,7 @@ impl VoiceWsHost for NativeVoiceWsHost {
             if conversation_id.is_none() {
                 return self.resolve_attached(connection, None).await;
             }
-            let requested = conversation_id.filter(|conversation| !conversation.is_empty())?;
-            self.chat
-                .bind_voice_chat(connection, requested)
-                .await
-                .map(chat_voice_target)
+            None
         })
     }
 
@@ -131,15 +127,22 @@ impl VoiceWsHost for NativeVoiceWsHost {
         conversation_id: Option<&'a str>,
     ) -> BoxFut<'a, Option<VoiceAudioTarget>> {
         Box::pin(async move {
-            let target = self.resolve(connection, conversation_id).await?;
-            if target.attached_session_id.is_some() {
-                return Some(VoiceAudioTarget::new(target));
-            }
+            let (target, first_audio) = match self.resolve(connection, conversation_id).await {
+                Some(target) if target.attached_session_id.is_some() => {
+                    return Some(VoiceAudioTarget::new(target));
+                }
+                Some(target) => (target, false),
+                None => {
+                    let requested = conversation_id.filter(|id| !id.is_empty())?;
+                    let target = self.chat.bind_voice_chat(connection, requested).await?;
+                    (chat_voice_target(target), true)
+                }
+            };
             let admission = self
                 .chat
                 .capture_voice_admission(connection, Some(&target.conversation_id))?;
             let target = chat_voice_target(admission.target().clone());
-            Some(VoiceAudioTarget::with_owner(target, admission))
+            Some(VoiceAudioTarget::with_owner(target, admission, first_audio))
         })
     }
 
@@ -203,18 +206,25 @@ impl VoiceWsHost for NativeVoiceWsHost {
         destination: VoiceDestination<'a>,
         request_id: &'a str,
         text: &'a str,
+        enable_speech: bool,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
             if matches!(&destination, VoiceDestination::Conversation { .. }) {
                 let admission = recording
                     .owner::<VoiceChatAdmission>()
                     .ok_or(WsHandlerError)?;
-                let (_, frame) =
+                let (_, mut frame) =
                     transcript_frame(recording.target(), destination, request_id, text);
+                if enable_speech {
+                    frame["tts_enabled"] = json!(true);
+                }
                 return self
                     .chat
                     .submit_voice_transcript(connection, admission, frame)
                     .await;
+            }
+            if recording.defers_speech() {
+                return Err(WsHandlerError);
             }
             self.submit_transcript(
                 connection,

@@ -103,10 +103,10 @@ impl ChatRuntime {
         if !self.pending_target_matches(&id, Some(&target)) {
             return error(sender, request_id, "Chat target is unavailable").await;
         }
-        if let (Some(speech), Some(enabled)) = (
-            &self.speech,
-            frame.get("tts_enabled").and_then(Value::as_bool),
-        ) {
+        let speech_preference = frame.get("tts_enabled").and_then(Value::as_bool);
+        if voice_admission.is_none()
+            && let (Some(speech), Some(enabled)) = (&self.speech, speech_preference)
+        {
             speech
                 .set_speech(connection.id, &target.session_id, enabled)
                 .await;
@@ -125,6 +125,9 @@ impl ChatRuntime {
         };
         let mut delivery = TurnDelivery::new(connection.sender.clone(), Some(connection));
         delivery.voice_admission = voice_admission.cloned();
+        if voice_admission.is_some() {
+            delivery.voice_speech = speech_preference;
+        }
         self.admit_preparation(host, request, delivery, &connection.caller, effort, lock)
             .await;
         drop(guard);

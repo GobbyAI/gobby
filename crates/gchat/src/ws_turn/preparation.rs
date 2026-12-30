@@ -27,6 +27,7 @@ pub(crate) struct TurnDelivery {
     pub(super) sender: Arc<dyn WsSender>,
     pub(super) connection: Option<WsConnection>,
     pub(super) voice_admission: Option<VoiceChatAdmission>,
+    pub(super) voice_speech: Option<bool>,
 }
 
 impl TurnDelivery {
@@ -39,6 +40,7 @@ impl TurnDelivery {
                 sender: socket.sender.clone(),
             }),
             voice_admission: None,
+            voice_speech: None,
         }
     }
 
@@ -179,8 +181,23 @@ impl ChatRuntime {
                 return receiver;
             }
         };
+        let voice_speech = delivery.voice_speech.and_then(|enabled| {
+            Some((
+                Arc::clone(self.speech.as_ref()?),
+                delivery.connection.as_ref()?.id,
+                enabled,
+            ))
+        });
         tokio::spawn(async move {
             let target = request.target.clone();
+            if let Some((speech, connection, enabled)) = voice_speech
+                && interrupted.borrow().is_none()
+                && !*intake.borrow()
+            {
+                speech
+                    .set_speech(connection, &target.session_id, enabled)
+                    .await;
+            }
             let selection = host.preparation_selection(&target);
             let abandoned = owner == TurnOwner::Caller;
             let mut host_started = false;

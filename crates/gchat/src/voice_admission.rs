@@ -22,14 +22,19 @@ impl VoiceChatAdmission {
 }
 
 impl ChatRuntime {
-    /// Bind a voice client to the chat target selected by the chat owner.
+    /// Prefill an audio target selected by the chat owner for this socket.
     pub async fn bind_voice_chat(
         &self,
         connection: &WsConnection,
         conversation: &str,
     ) -> Option<TurnIdentity> {
-        if !self.state().voice_connection_is_open(connection) {
-            return None;
+        {
+            let state = self.state();
+            if !state.voice_connection_is_open(connection)
+                || state.has_other_binding(connection.id, conversation)
+            {
+                return None;
+            }
         }
         let _guard = self
             .configuration_lock(&ConfigTarget::Conversation(conversation.to_owned()))
@@ -43,32 +48,41 @@ impl ChatRuntime {
             .as_ref()?
             .resolve(conversation, None)
             .await
-            .ok()??;
-        if target.conversation_id != conversation
-            || !caller_permits(
-                &connection.caller,
-                Some(&target.project_id),
-                Some(&target.session_id),
-            )
-            || !self.active_target_matches(&target)
-            || !self.pending_target_matches(conversation, Some(&target))
+            .ok()
+            .flatten()
+            .filter(|target| {
+                target.conversation_id == conversation
+                    && caller_permits(
+                        &connection.caller,
+                        Some(&target.project_id),
+                        Some(&target.session_id),
+                    )
+                    && self.active_target_matches(target)
+                    && self.pending_target_matches(conversation, Some(target))
+            });
+        let mut state = self.state();
+        if !state.voice_connection_is_open(connection)
+            || *state.intake_closed.borrow()
+            || state.has_other_binding(connection.id, conversation)
         {
             return None;
         }
-
-        let mut state = self.state();
-        if !state.voice_connection_is_open(connection) || *state.intake_closed.borrow() {
+        let previous = state.voice_chat_target(connection, Some(conversation));
+        if state
+            .connections
+            .get(&connection.id)
+            .is_some_and(|binding| binding.voice_prefill)
+            && previous.as_ref() != target.as_ref()
+        {
+            state.connections.remove(&connection.id);
+            state.forget_voice_admission(connection.id);
             return None;
         }
+        let target = target?;
         let live = state.conversations.get(conversation).map(|(live, _)| live);
         if live.is_some_and(|live| {
             live.project_id != target.project_id || live.session_id != target.session_id
-        }) || (live.is_some()
-            && state
-                .connections
-                .get(&connection.id)
-                .is_some_and(|binding| binding.conversation_id != conversation))
-        {
+        }) {
             return None;
         }
         let mut binding = ChatBinding::for_connection(
@@ -90,7 +104,12 @@ impl ChatRuntime {
         connection: &WsConnection,
         conversation: Option<&str>,
     ) -> Option<TurnIdentity> {
-        self.state().voice_chat_target(connection, conversation)
+        let state = self.state();
+        let target = state.voice_chat_target(connection, conversation)?;
+        state
+            .conversations
+            .contains_key(&target.conversation_id)
+            .then_some(target)
     }
 
     /// Capture the bound chat before transcribing. A later capture supersedes it.
@@ -129,6 +148,12 @@ impl ChatRuntime {
 }
 
 impl ChatState {
+    fn has_other_binding(&self, connection_id: WsConnectionId, conversation: &str) -> bool {
+        self.connections
+            .get(&connection_id)
+            .is_some_and(|binding| binding.conversation_id != conversation)
+    }
+
     pub(crate) fn voice_chat_target(
         &self,
         connection: &WsConnection,

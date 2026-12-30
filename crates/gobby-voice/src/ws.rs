@@ -78,6 +78,7 @@ pub struct VoiceTarget {
 pub struct VoiceAudioTarget {
     target: VoiceTarget,
     owner: Option<Box<dyn Any + Send + Sync>>,
+    defer_speech: bool,
 }
 
 impl VoiceAudioTarget {
@@ -85,14 +86,25 @@ impl VoiceAudioTarget {
         Self {
             target,
             owner: None,
+            defer_speech: false,
         }
     }
 
-    pub fn with_owner<T: Any + Send + Sync>(target: VoiceTarget, owner: T) -> Self {
+    pub fn with_owner<T: Any + Send + Sync>(
+        target: VoiceTarget,
+        owner: T,
+        defer_speech: bool,
+    ) -> Self {
         Self {
             target,
             owner: Some(Box::new(owner)),
+            defer_speech,
         }
+    }
+
+    /// The owner must admit the transcript before pending speech preferences take effect.
+    pub fn defers_speech(&self) -> bool {
+        self.defer_speech
     }
 
     pub fn target(&self) -> &VoiceTarget {
@@ -162,6 +174,7 @@ pub trait VoiceWsHost: Send + Sync {
         destination: VoiceDestination<'a>,
         request_id: &'a str,
         text: &'a str,
+        _enable_speech: bool,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         self.submit_transcript(
             connection,
@@ -273,7 +286,7 @@ impl VoiceWs {
                 .resolve_audio(connection, requested)
                 .await
                 .ok_or(WsHandlerError)?;
-            let enable = self.pending_speech().remove(&connection.id);
+            let enable = !admission.defers_speech() && self.pending_speech().remove(&connection.id);
             if enable {
                 self.attached
                     .set_speech(connection.id, &admission.target().session_id, true)
@@ -405,8 +418,10 @@ impl VoiceWs {
         frame: &Value,
     ) -> Result<(), WsHandlerError> {
         let target = admission.target();
-        self.attached.stop(&target.session_id).await;
-        self.speech_idle(target).await;
+        if !admission.defers_speech() {
+            self.attached.stop(&target.session_id).await;
+            self.speech_idle(target).await;
+        }
         let request_id = frame
             .get("request_id")
             .and_then(Value::as_str)
@@ -560,14 +575,19 @@ impl VoiceWs {
             }),
         )
         .await?;
+        let destination = destination(target, frame);
+        let enable_speech = admission.defers_speech()
+            && matches!(destination, VoiceDestination::Conversation { .. })
+            && self.pending_speech().remove(&connection.id);
         if self
             .host
             .submit_audio(
                 connection,
                 admission,
-                destination(target, frame),
+                destination,
                 request_id,
                 &text,
+                enable_speech,
             )
             .await
             .is_err()
