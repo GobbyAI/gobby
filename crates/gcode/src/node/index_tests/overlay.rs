@@ -96,6 +96,174 @@ fn overlay_plan_reports_a_missing_parent() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires the PostgreSQL test database"
+)]
+#[serial_test::serial(serial_db)]
+fn overlay_final_batch_inherits_a_new_matching_pin() -> anyhow::Result<()> {
+    let (mut h, parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
+    let changed = "pub fn now_inherited() -> u8 { 3 }\n";
+    overlay.write("src/lib.rs", changed);
+    let mut batch = send_overlay_partial(&hub, &scope, &overlay, "src/lib.rs")?;
+    assert!(
+        h.rows(&overlay)?
+            .states
+            .iter()
+            .any(|row| row.starts_with("src/lib.rs|"))
+    );
+
+    parent.write("src/lib.rs", changed);
+    index_files(
+        parent.request(true),
+        &h.ctx(&parent),
+        IndexOptions::default(),
+    )?;
+    h.conn.execute(
+        "DELETE FROM code_overlay_pins WHERE machine_id = $1 AND overlay_project_id = $2",
+        &[&db::id_param(&h.machine_id)?, &db::id_param(&overlay.id)?],
+    )?;
+    pin_parent_files(&mut h, &parent, &overlay)?;
+    batch.present = overlay.hashes();
+    let result = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope,
+            full: true,
+            path_filter: None,
+            files: Vec::new(),
+            final_batch: Some(batch),
+        },
+    )
+    .map_err(route_error)?;
+
+    assert!(result.outcome.is_some());
+    assert!(
+        h.rows(&overlay)?.states.is_empty(),
+        "matching pinned content must be inherited"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires the PostgreSQL test database"
+)]
+#[serial_test::serial(serial_db)]
+fn overlay_final_batch_tombstones_a_file_removed_after_a_partial_write() -> anyhow::Result<()> {
+    let (mut h, _parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
+    overlay.write("src/util.rs", "pub fn temporary_overlay_util() {}\n");
+    let mut batch = send_overlay_partial(&hub, &scope, &overlay, "src/util.rs")?;
+    batch.present.retain(|file| file.path != "src/util.rs");
+    batch.indexed_paths.clear();
+    std::fs::remove_file(overlay.root.path().join("src/util.rs"))?;
+    let result = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope,
+            full: true,
+            path_filter: None,
+            files: Vec::new(),
+            final_batch: Some(batch),
+        },
+    )
+    .map_err(route_error)?;
+
+    assert_eq!(
+        result
+            .outcome
+            .expect("completed overlay")
+            .tombstones_indexed,
+        1
+    );
+    let tombstone = format!("src/util.rs|{TOMBSTONE_LANGUAGE}|");
+    assert!(
+        h.rows(&overlay)?
+            .files
+            .iter()
+            .any(|row| row.starts_with(&tombstone))
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(
+    not(gcode_postgres_tests),
+    ignore = "requires the PostgreSQL test database"
+)]
+#[serial_test::serial(serial_db)]
+fn overlay_filtered_final_batch_tombstones_only_in_scope() -> anyhow::Result<()> {
+    let (mut h, _parent, overlay, hub, scope) = indexed_parent_and_overlay()?;
+    for path in FIXTURE_PATHS {
+        std::fs::remove_file(overlay.root.path().join(path))?;
+    }
+    let result = apply_index(
+        &hub,
+        IndexApplyRequest {
+            scope,
+            full: true,
+            path_filter: Some("src/util.rs".into()),
+            files: Vec::new(),
+            final_batch: Some(final_batch(&[], &[])),
+        },
+    )
+    .map_err(route_error)?;
+
+    assert_eq!(
+        result
+            .outcome
+            .expect("completed overlay")
+            .tombstones_indexed,
+        1
+    );
+    let tombstone = format!("src/util.rs|{TOMBSTONE_LANGUAGE}|");
+    let rows = h.rows(&overlay)?;
+    assert_eq!(rows.states.len(), 1);
+    assert!(rows.files.iter().any(|row| row.starts_with(&tombstone)));
+    Ok(())
+}
+
+fn indexed_parent_and_overlay() -> anyhow::Result<(Harness, Project, Project, HubScope, NodeScope)>
+{
+    let mut h = Harness::new()?;
+    let parent = h.register("batch-overlay-base")?;
+    let overlay = h.unregistered("batch-overlay");
+    index_files(
+        parent.request(true),
+        &h.ctx(&parent),
+        IndexOptions::default(),
+    )?;
+    pin_parent_files(&mut h, &parent, &overlay)?;
+    let (hub, scope) = overlay_scope(&h, &parent, &overlay);
+    Ok((h, parent, overlay, hub, scope))
+}
+
+fn send_overlay_partial(
+    hub: &HubScope,
+    scope: &NodeScope,
+    overlay: &Project,
+    path: &str,
+) -> anyhow::Result<crate::node::FinalBatch> {
+    let paths = [path.to_string()];
+    let ctx = hub.context(scope).map_err(route_error)?;
+    let result = apply_index(
+        hub,
+        IndexApplyRequest {
+            scope: scope.clone(),
+            full: true,
+            path_filter: None,
+            files: parse_facts(&ctx, &overlay.request(true), &paths)?,
+            final_batch: None,
+        },
+    )
+    .map_err(route_error)?;
+    let mut batch = final_batch(&overlay.hashes(), &paths);
+    batch.prior = result.partial;
+    Ok(batch)
+}
+
 fn overlay_scope(h: &Harness, parent: &Project, overlay: &Project) -> (HubScope, NodeScope) {
     let mut hub = h.hub(parent);
     hub.overlay_project_id = Some(overlay.id.clone());
