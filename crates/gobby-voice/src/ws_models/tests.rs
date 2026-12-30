@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_core::route_family::BoxFut;
@@ -6,6 +6,7 @@ use serde_json::json;
 
 use super::*;
 use crate::VoiceService;
+use crate::engine::shared::SharedSpeech;
 use crate::engine::{EngineError, SpeechStream};
 use crate::stt::{SttError, TranscribeRequest, Transcription, WhisperSettings};
 
@@ -14,6 +15,8 @@ struct Probe {
     warmed: AtomicUsize,
     unloaded: AtomicUsize,
     synthesized: AtomicUsize,
+    fails: AtomicBool,
+    hold_stream: AtomicBool,
 }
 
 impl SttEngine for Probe {
@@ -25,7 +28,11 @@ impl SttEngine for Probe {
         Box::pin(async move {
             assert_eq!(settings.model, "base");
             self.warmed.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            if self.fails.load(Ordering::SeqCst) {
+                Err(SttError::Unavailable)
+            } else {
+                Ok(())
+            }
         })
     }
 
@@ -45,14 +52,22 @@ impl SpeechEngine for Probe {
     fn ready(&self) -> BoxFut<'_, Result<(), EngineError>> {
         Box::pin(async move {
             self.warmed.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            if self.fails.load(Ordering::SeqCst) {
+                Err(EngineError::Unavailable)
+            } else {
+                Ok(())
+            }
         })
     }
 
     fn synthesize<'a>(&'a self, _text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>> {
         Box::pin(async move {
             self.synthesized.fetch_add(1, Ordering::SeqCst);
-            let stream: SpeechStream = Box::pin(futures_util::stream::empty());
+            let stream: SpeechStream = if self.hold_stream.load(Ordering::SeqCst) {
+                Box::pin(futures_util::stream::pending())
+            } else {
+                Box::pin(futures_util::stream::empty())
+            };
             Ok(stream)
         })
     }
@@ -62,6 +77,97 @@ impl SpeechEngine for Probe {
             self.unloaded.fetch_add(1, Ordering::SeqCst);
         })
     }
+}
+
+fn config() -> ConfigEpoch {
+    ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(Map::from_iter([
+            ("voice.enabled".into(), json!(true)),
+            ("voice.stt_enabled".into(), json!(true)),
+            ("voice.tts_enabled".into(), json!(true)),
+        ])),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_models_retry_independently_only_after_backoff() {
+    let (_publisher, config) = watch::channel(config());
+    let stt = Arc::new(Probe::default());
+    let tts = Arc::new(Probe::default());
+    stt.fails.store(true, Ordering::SeqCst);
+    tts.fails.store(true, Ordering::SeqCst);
+    let selected = Arc::clone(&tts);
+    let models = VoiceModelRuntime::new(config, Some(stt.clone()), move |_| Some(selected.clone()));
+    models.prepare(Some(true), Some(false));
+    until(|| models.status(None, None)["stt_warmup_status"] == "error").await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    models.prepare(None, None);
+    until(|| models.status(None, None)["tts_warmup_status"] == "error").await;
+    assert_eq!(stt.warmed.load(Ordering::SeqCst), 1);
+    assert_eq!(tts.warmed.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    models.prepare(None, None);
+    until(|| stt.warmed.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(tts.warmed.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unrelated_config_keeps_both_ready_models_and_stt_change_keeps_tts() {
+    let (publisher, config) = watch::channel(config());
+    let stt = Arc::new(Probe::default());
+    let tts = Arc::new(Probe::default());
+    let selected = Arc::clone(&tts);
+    let models = VoiceModelRuntime::new(config, Some(stt), move |_| Some(selected.clone()));
+    models.prepare(None, None);
+    until(|| models.status(None, None)["voice_ready"] == true).await;
+    publisher.send_modify(|epoch| {
+        epoch.revision += 1;
+        Arc::make_mut(&mut epoch.active_values).insert("unrelated.enabled".into(), json!(true));
+    });
+    assert_eq!(models.status(None, None)["voice_ready"], true);
+    publisher.send_modify(|epoch| {
+        epoch.revision += 1;
+        Arc::make_mut(&mut epoch.active_values).insert("voice.whisper_device".into(), json!("cpu"));
+    });
+    let status = models.status(None, None);
+    assert_eq!(status["stt_warmup_status"], "idle");
+    assert_eq!(status["tts_warmup_status"], "ready");
+}
+
+#[tokio::test]
+async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
+    let (_publisher, config) = watch::channel(config());
+    let stt = Arc::new(Probe::default());
+    let tts = Arc::new(Probe::default());
+    tts.hold_stream.store(true, Ordering::SeqCst);
+    let engine = Arc::new(SharedSpeech::new(tts.clone()));
+    let terminal = VoiceService::new(None, Some(engine.clone()));
+    let reply = terminal
+        .synthesize_stream("Active terminal reply")
+        .await
+        .expect("stream");
+    {
+        let mut retirement = std::pin::pin!(engine.retire_idle());
+        assert!(futures_util::poll!(&mut retirement).is_pending());
+    }
+    let engine: Arc<dyn SpeechEngine> = engine.clone();
+    let models = VoiceModelRuntime::new(config, Some(stt.clone()), move |_| Some(engine.clone()));
+    models.unload();
+    until(|| stt.unloaded.load(Ordering::SeqCst) == 1).await;
+    tokio::task::yield_now().await;
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    drop(reply);
+    until(|| tts.unloaded.load(Ordering::SeqCst) == 1).await;
+    tts.hold_stream.store(false, Ordering::SeqCst);
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["voice_ready"] == true).await;
+    drop(
+        terminal
+            .synthesize_stream("Later terminal reply")
+            .await
+            .expect("stream after rewarm"),
+    );
 }
 
 async fn until(predicate: impl Fn() -> bool) {

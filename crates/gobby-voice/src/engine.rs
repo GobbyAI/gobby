@@ -18,6 +18,8 @@ mod model_tests;
 #[cfg(all(test, unix))]
 mod reply_tests;
 mod runtime;
+#[cfg(test)]
+pub(crate) mod shared;
 
 pub use runtime::SpeechRuntime;
 pub(crate) use runtime::{SpeechSettings, SpeechStatus};
