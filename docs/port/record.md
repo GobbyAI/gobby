@@ -4217,6 +4217,10 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:SES-3B -->
+- #27298 measured startup transcript registration for 1,001 rows at 48.755 s,
+  46.931 s, 34.055 s, and 55.902 s across four isolated Mac runs. These timings
+  cover registration and exclude fixture setup and transcript seeding. Review
+  the startup cost before enabling the native processor. The cut remains off.
 <!-- gport:end debt:SES-3B -->
 
 ### AG-4: Worktrees and clones
@@ -11895,6 +11899,13 @@ Native related-memory lookup uses the verified session or agent project for conf
 
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
+
+### #27500 Wire native transcript processing into startup, status lines and wakes
+
+- Startup uses #27298's registration barrier. It revalidates local transcripts under the captured generation fence before starting the first poll, then publishes a weak reference to the successful processor for both callers.
+- A nonblank status line flushes through that processor before the store write. An unregistered session can still write its line. An unavailable processor leaves the previous line intact, and a blank line can still clear it.
+- An active wake requests a transcript flush before retrying through the normal live dispatcher. A flush error skips the immediate retry. The same per-session scheduler backs off on a retryable decision, with live defaults of 15 to 240 seconds under `session_lifecycle.wake_replay_delay`. Pause and shutdown cancel the scheduler's outstanding work. Every retry checks the generation fence and uses unread mailbox admission and the native dispatcher, including its guarded idle reconciliation for supported transcript sources.
+- The processor and wake replay bindings remain dormant until their native owners are selected. The processor cut also requires #27502's liveness-driven session unregistration.
 
 ### #27367 Native start readiness
 
