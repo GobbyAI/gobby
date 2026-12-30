@@ -236,6 +236,25 @@ impl ClaudeChatPort {
             let key = launch.endpoint.key.as_deref().unwrap_or(NO_ENDPOINT_KEY);
             env.insert("ANTHROPIC_BASE_URL".into(), launch.child_base.clone());
             env.insert("ANTHROPIC_AUTH_TOKEN".into(), key.into());
+            // The prepared HTTP endpoint is a checked numeric address. Keep it direct
+            // even when the daemon's bypass list only names the original hostname.
+            if let Ok(base) = launch.child_base.parse::<http::Uri>()
+                && base.scheme_str() == Some("http")
+                && let Some(host) = base.host()
+            {
+                let host = host.trim_matches(['[', ']']);
+                let upper = env.get("NO_PROXY").or_else(|| env.get("no_proxy"));
+                let lower = env.get("no_proxy").or(upper);
+                let bypass = |list: Option<&String>| match list.map(String::as_str) {
+                    Some("*") => "*".into(),
+                    Some(list) => format!("{list},{host}"),
+                    None => host.into(),
+                };
+                let upper = bypass(upper);
+                let lower = bypass(lower);
+                env.insert("NO_PROXY".into(), upper);
+                env.insert("no_proxy".into(), lower);
+            }
         }
         env
     }
