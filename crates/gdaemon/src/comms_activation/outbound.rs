@@ -286,7 +286,7 @@ impl NativeSend {
         session: Option<&str>,
         content: &str,
         metadata: Map<String, Value>,
-        attachment: bool,
+        attachment_size: Option<u64>,
     ) -> Result<Outgoing, Unsent> {
         let parts = &self.0;
         let unread = |error: StoreError| {
@@ -311,6 +311,9 @@ impl NativeSend {
                 id
             }
         };
+        if let Some(size) = attachment_size {
+            check_attachment_size(&parts.config.borrow(), &channel.channel_type, size)?;
+        }
         let mut facts = telegram::session_facts(parts, channel, session)
             .await
             .map_err(unread)?;
@@ -321,7 +324,11 @@ impl NativeSend {
                 .map_err(unread)?;
             tracked = self.tracked_thread(channel.id, session);
         }
-        let metadata = effective_metadata(channel, &facts, agent_metadata(metadata, attachment));
+        let metadata = effective_metadata(
+            channel,
+            &facts,
+            agent_metadata(metadata, attachment_size.is_some()),
+        );
         Ok(Outgoing::text(
             content,
             session,
@@ -339,20 +346,22 @@ impl NativeSend {
         metadata: Map<String, Value>,
         file: NewFile,
     ) -> Result<(CommsMessage, OutboundFile), Unsent> {
-        check_attachment_size(
-            &self.0.config.borrow(),
-            &channel.config.channel_type,
-            file.bytes.len() as u64,
-        )?;
+        let size_bytes = file.bytes.len();
         let mut outgoing = self
-            .prepare(&channel.config, session, caption, metadata, true)
+            .prepare(
+                &channel.config,
+                session,
+                caption,
+                metadata,
+                Some(size_bytes as u64),
+            )
             .await?;
         let stored = OutboundFile {
             id: Uuid::new_v4(),
             machine_id: self.0.machine_id,
             filename: file.filename,
             content_type: file.content_type,
-            size_bytes: file.bytes.len(),
+            size_bytes,
         };
         outgoing.content_type = "attachment".to_owned();
         outgoing.file = Some((stored.clone(), file.bytes));
@@ -652,7 +661,7 @@ impl CommsSend for NativeSend {
                         session_id.as_deref(),
                         content,
                         metadata.clone().unwrap_or_default(),
-                        false,
+                        None,
                     )
                     .await
                     .and_then(|mut outgoing| {
