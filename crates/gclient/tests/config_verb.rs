@@ -24,6 +24,10 @@ impl OperatorProgram {
         Self { home, executable }
     }
 
+    pub(super) fn cwd(&self) -> &std::path::Path {
+        self.home.path()
+    }
+
     pub(super) async fn run(&self, url: &str, token: Option<&str>, args: &[&str]) -> Output {
         let mut command = tokio::process::Command::new(&self.executable);
         command
