@@ -6,8 +6,10 @@ Each runs the eight-check guard, resolves the terminal itself and replies with a
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -15,9 +17,10 @@ from unittest.mock import Mock
 import pytest
 
 from gobby import app_context
+from gobby.code_index.gcode_gateway import GcodeGateway
 from gobby.utils import machine_id
 from gobby.worker.protocol import ErrorCode
-from tests.worker.op_invoke import invoke_op
+from tests.worker.op_invoke import invoke_op, invoke_ops
 
 pytestmark = pytest.mark.unit
 
@@ -174,6 +177,44 @@ async def test_close_wait_passes_each_declared_outcome_through(
     assert response.error is None, response
     assert response.result is True
     assert ledger.calls == [("close_wait", (TERMINAL, outcome), {})]
+
+
+async def test_landed_index_yields_worker_to_handoff_close_wait(
+    composer_worker: ComposerWorker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    owner, _, _, ledger = composer_worker
+    trigger = Mock()
+    owner.code_indexer = SimpleNamespace(launch_factory=Mock(), index_trigger=trigger)
+    monkeypatch.setattr("gobby.worker.landing_index.project_checkout_root", lambda *_: tmp_path)
+
+    @asynccontextmanager
+    async def launch(*_args: object, **_kwargs: object) -> AsyncIterator[SimpleNamespace]:
+        yield SimpleNamespace(env={})
+
+    async def held_index(*_args: object, **_kwargs: object) -> None:
+        # The index lock stays held throughout the handoff's stop hook.
+        await asyncio.Event().wait()
+
+    # Before the fix a configured launch path sends indexing through this same worker.
+    monkeypatch.setattr("gobby.tasks.land_commit.open_launch_async", launch)
+    monkeypatch.setattr(GcodeGateway, "incremental_index", held_index)
+
+    async with asyncio.timeout(5):
+        landing, close = await invoke_ops(
+            owner,
+            (
+                "refresh_landed_index",
+                {"project_id": PROJECT, "commit": "a" * 40, "paths": ["a.py"]},
+            ),
+            ("composer.close_wait", _identity() | {"outcome": "resumed"}),
+        )
+
+    assert landing.error is None and landing.result == {"queued": True}, landing
+    assert close.error is None and close.result is True, close
+    assert ledger.calls == [("close_wait", (TERMINAL, "resumed"), {})]
+    trigger.notify_file_changed.assert_called_once_with(
+        str(tmp_path / "a.py"), PROJECT, str(tmp_path)
+    )
 
 
 async def test_close_wait_with_no_open_wait_skips_the_terminal_and_returns_false(
