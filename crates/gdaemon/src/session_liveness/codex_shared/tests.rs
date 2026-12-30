@@ -7,6 +7,7 @@ fn bound(thread: &str, generation: u128) -> CodexThreadSeatSnapshot {
         terminal_id: Uuid::from_u128(3),
         terminal_epoch: "isolated-terminal-epoch".into(),
         row_updated_at: DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap(),
+        terminal_updated_at: DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap(),
         tui: Seat {
             pid: 202,
             create_time: 1_800_000_001.0,
