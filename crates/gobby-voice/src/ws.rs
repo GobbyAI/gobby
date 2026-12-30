@@ -369,7 +369,7 @@ impl VoiceWs {
             }
             _ => return Err(WsHandlerError),
         };
-        let mut response = self.host.status(want_stt, want_tts);
+        let mut response = self.status(want_stt, want_tts).await?;
         response.insert("type".into(), json!("voice_status"));
         let conversation = match message_type {
             "voice_status_request" | "voice_prepare" => requested.unwrap_or_default(),
@@ -385,6 +385,17 @@ impl VoiceWs {
             response.insert("request_id".into(), frame["request_id"].clone());
         }
         send(connection, Value::Object(response)).await
+    }
+
+    async fn status(
+        &self,
+        want_stt: Option<bool>,
+        want_tts: Option<bool>,
+    ) -> Result<Map<String, Value>, WsHandlerError> {
+        let host = Arc::clone(&self.host);
+        tokio::task::spawn_blocking(move || host.status(want_stt, want_tts))
+            .await
+            .map_err(|_| WsHandlerError)
     }
 
     async fn audio(
@@ -412,7 +423,7 @@ impl VoiceWs {
             .await;
         };
         let Some(service) = self.service.as_ref() else {
-            let snapshot = self.host.status(Some(true), Some(false));
+            let snapshot = self.status(Some(true), Some(false)).await?;
             let reason = unavailable_reason(
                 snapshot.get("enabled").and_then(Value::as_bool),
                 snapshot.get("stt_enabled").and_then(Value::as_bool),

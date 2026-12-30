@@ -9,6 +9,7 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::family::websocket::{WsClaimPort, WsConnection, WsConversationIds, WsHandlerError};
 use gobby_core::route_family::BoxFut;
 use gobby_voice::ws::{VoiceAudioTarget, VoiceDestination, VoiceTarget, VoiceWsHost};
+use gobby_voice::ws_models::VoiceModelRuntime;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -19,6 +20,20 @@ pub trait VoiceModels: Send + Sync {
     fn status(&self, want_stt: Option<bool>, want_tts: Option<bool>) -> Map<String, Value>;
     fn prepare(&self, want_stt: Option<bool>, want_tts: Option<bool>);
     fn unload(&self);
+}
+
+impl VoiceModels for VoiceModelRuntime {
+    fn status(&self, want_stt: Option<bool>, want_tts: Option<bool>) -> Map<String, Value> {
+        VoiceModelRuntime::status(self, want_stt, want_tts)
+    }
+
+    fn prepare(&self, want_stt: Option<bool>, want_tts: Option<bool>) {
+        VoiceModelRuntime::prepare(self, want_stt, want_tts);
+    }
+
+    fn unload(&self) {
+        VoiceModelRuntime::unload(self);
+    }
 }
 
 /// Binds Voice WebSocket claims to the same chat runtime as direct chat traffic.
