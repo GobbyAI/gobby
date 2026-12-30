@@ -9,6 +9,7 @@ use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::auth::{AuthState, KeyIdentity};
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::internal_call::InternalCaller;
+use gobby_daemon::mcp::caller_sessions::HubCallerSessions;
 use gobby_daemon::mcp::compat_client::CompatClient;
 use gobby_daemon::mcp::proxy_backend::ProxyBackend;
 use gobby_daemon::mcp::rest::CALL_PATH;
@@ -39,6 +40,14 @@ async fn start_peer() -> Result<(
 }
 
 async fn gateway(world: &World, address: SocketAddr) -> Result<FrontDoorState> {
+    gateway_with_sessions(world, address, Arc::new(Unused)).await
+}
+
+async fn gateway_with_sessions(
+    world: &World,
+    address: SocketAddr,
+    sessions: Arc<dyn CallerSessions>,
+) -> Result<FrontDoorState> {
     let auth = Arc::new(AuthState::new(
         "fixture-only".into(),
         None,
@@ -48,7 +57,7 @@ async fn gateway(world: &World, address: SocketAddr) -> Result<FrontDoorState> {
     let client = CompatClient::new(InternalCaller::new(state.clone()), 1 << 20, 2);
     let registry = ToolRegistry::new(Vec::new())?;
     let table = BackendTable::compiled_default(&registry);
-    let tools = NativeTools::new(registry, table, Arc::new(Unused))
+    let tools = NativeTools::new(registry, table, sessions)
         .with_proxy(Arc::new(ProxyBackend::new(world.policy.clone(), client)))
         .with_external(world.backend.clone());
     let (publisher, epoch) = config_channel(ConfigEpoch::unpublished());
@@ -82,11 +91,23 @@ async fn gateway(world: &World, address: SocketAddr) -> Result<FrontDoorState> {
 }
 
 async fn serve(state: &FrontDoorState, path: &str, body: &Value) -> Result<Response<Body>> {
-    let mut request = axum::http::Request::builder()
+    serve_with_project(state, path, body, None).await
+}
+
+async fn serve_with_project(
+    state: &FrontDoorState,
+    path: &str,
+    body: &Value,
+    project: Option<Uuid>,
+) -> Result<Response<Body>> {
+    let mut builder = axum::http::Request::builder()
         .method(Method::POST)
         .uri(path)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))?;
+        .header("content-type", "application/json");
+    if let Some(project) = project {
+        builder = builder.header("x-gobby-project-id", project.to_string());
+    }
+    let mut request = builder.body(Body::from(body.to_string()))?;
     let caller = KeyIdentity {
         user_id: Uuid::from_u128(904).to_string(),
         machine_id: Uuid::from_u128(903).to_string(),
@@ -245,5 +266,58 @@ async fn foreign_server_id_refuses_without_name_fallback() -> Result<()> {
         body,
         json!({"success": false, "error": format!("Unknown MCP server: '{id}'")})
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_server_id_uses_query_project_without_ambient_context() -> Result<()> {
+    let world = World::new().await?;
+    let (peer, address, server) = start_peer().await?;
+    let id = world
+        .server(SERVER, "http", Some(&format!("http://{address}/rpc")))
+        .await?;
+    let sessions = Arc::new(HubCallerSessions::new(Arc::clone(&world.db)));
+    let state = gateway_with_sessions(&world, address, sessions).await?;
+    let reply = serve(
+        &state,
+        &format!("{CALL_PATH}?project_id={PROJECT}"),
+        &json!({"server_id": id, "tool_name": "wire_success", "arguments": {}}),
+    )
+    .await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), 1 << 20).await?;
+    assert!(std::str::from_utf8(&body)?.contains("wire-ok"));
+    assert_eq!(peer.calls.load(Ordering::Relaxed), 1);
+    world.backend.shutdown().await;
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_server_id_explicit_global_excludes_ambient_project() -> Result<()> {
+    let world = World::new().await?;
+    let (peer, address, server) = start_peer().await?;
+    let id = world
+        .server(SERVER, "http", Some(&format!("http://{address}/rpc")))
+        .await?;
+    let sessions = Arc::new(HubCallerSessions::new(Arc::clone(&world.db)));
+    let state = gateway_with_sessions(&world, address, sessions).await?;
+    let reply = serve_with_project(
+        &state,
+        &format!("{CALL_PATH}?scope=global"),
+        &json!({"server_id": id, "tool_name": "wire_success", "arguments": {}}),
+        Some(PROJECT),
+    )
+    .await?;
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), 1 << 20).await?;
+    let body: Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        body,
+        json!({"success": false, "error": format!("Unknown MCP server: '{id}'")})
+    );
+    assert_eq!(peer.calls.load(Ordering::Relaxed), 0);
+    world.backend.shutdown().await;
+    server.abort();
     Ok(())
 }
