@@ -500,24 +500,32 @@ fn client_alias_freshness_checks_bytes_and_file_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
     let install = Install::new();
-    let artifact_sha256 = "a".repeat(64);
+    let (staged, identity) = stage_companion(&install, "gclient");
+    let artifact_sha256 = &identity.artifact_sha256;
     let alias = install.binary("gobby");
     let stamp = install.bin.join(".gobby-source-sha256");
-    fs::write(install.binary("gclient"), b"signed client").unwrap();
+    fs::write(install.binary("gclient"), b"signed").unwrap();
     fs::write(&alias, b"replacement").unwrap();
     fs::write(&stamp, format!("{artifact_sha256}\n")).unwrap();
 
-    assert!(!client_alias_matches_source(&install.bin, &artifact_sha256));
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
 
-    fs::write(&alias, b"signed client").unwrap();
-    assert!(client_alias_matches_source(&install.bin, &artifact_sha256));
+    let report = swap_component_with(companion_request(&install, &staged), |_| {
+        Some("1.2.2".into())
+    });
+    assert_eq!(report.promoted, ["gclient"], "{report:?}");
+    assert!(report.failure.is_none(), "{report:?}");
+    assert_eq!(fs::read(&alias).unwrap(), b"signed");
+    assert!(client_alias_matches_source(&install.bin, artifact_sha256));
 
+    fs::remove_file(&alias).unwrap();
+    fs::write(&alias, b"signed").unwrap();
     fs::set_permissions(&alias, fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(!client_alias_matches_source(&install.bin, &artifact_sha256));
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
 
     fs::set_permissions(&alias, fs::Permissions::from_mode(0o644)).unwrap();
     fs::set_permissions(&stamp, fs::Permissions::from_mode(0o666)).unwrap();
-    assert!(!client_alias_matches_source(&install.bin, &artifact_sha256));
+    assert!(!client_alias_matches_source(&install.bin, artifact_sha256));
 }
 
 #[test]
