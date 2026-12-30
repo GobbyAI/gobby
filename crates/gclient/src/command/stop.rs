@@ -177,7 +177,11 @@ async fn stop(
             output.exit = 1;
             return Ok(());
         }
-        request_stop(context, &client, &pid_file, &identity, options, output).await?;
+        let prove = async || Ok::<(), String>(());
+        request_stop(
+            context, &client, &pid_file, &identity, options, output, prove,
+        )
+        .await?;
         finish_stop(&identity, || remove_service(context, &identity)).await?;
         step(output, "Daemon stopped", false);
     } else {
@@ -248,6 +252,7 @@ async fn request_stop(
     identity: &CheckedDaemonIdentity,
     options: &Options,
     output: &mut OperatorOutput,
+    _prove: impl AsyncFnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     let encoded = serde_json::to_vec(identity).map_err(|error| error.to_string())?;
     let header = HeaderValue::from_bytes(&encoded)

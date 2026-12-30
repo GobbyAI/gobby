@@ -15,6 +15,10 @@ use tokio::net::{TcpListener as MockListener, TcpStream};
 
 use super::{request_stop, run, run_with_admission, OperatorContext, OperatorOutput, Options};
 
+#[cfg(unix)]
+#[path = "tests/listener_proof.rs"]
+mod listener_proof;
+
 const SEAT_PROBE: &str = "GOBBY_TEST_STOP_SEAT_PROBE";
 const HOLDER_PROBE: &str = "GOBBY_TEST_STOP_HOLDER_PROBE";
 const NO_REQUEST: Duration = Duration::from_millis(75);
@@ -284,7 +288,8 @@ async fn a_pending_handoff_holds_the_stop() -> anyhow::Result<()> {
                 &pid_file,
                 &identity,
                 &options,
-                &mut output
+                &mut output,
+                async || Ok(())
             ),
             server
         );
@@ -403,7 +408,9 @@ printf '%s\n' "$answer"
     let mut output = OperatorOutput::default();
     let result = tokio::select! {
         biased;
-        result = request_stop(&context, &client, &pid_file, &identity, &options, &mut output) => result,
+        result = request_stop(
+            &context, &client, &pid_file, &identity, &options, &mut output, async || Ok(()),
+        ) => result,
         ended = server => anyhow::bail!("the fixture daemon ended: {ended:?}"),
     };
     assert_eq!(read_checked_daemon(&pid_file)?.as_ref(), Some(&identity));
@@ -616,7 +623,8 @@ async fn mismatch_and_invalid_success_replies_refuse() -> anyhow::Result<()> {
                 &pid_file,
                 &identity,
                 &options,
-                &mut output
+                &mut output,
+                async || Ok(())
             ),
             server
         );
@@ -656,7 +664,8 @@ async fn a_lost_reply_does_not_authorize_another_request() -> anyhow::Result<()>
             &pid_file,
             &identity,
             &options,
-            &mut output
+            &mut output,
+            async || Ok(())
         ),
         server
     );
