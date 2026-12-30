@@ -258,7 +258,7 @@ const PROJECT_HEADER: &str = "x-gobby-project-id";
 const HOST: &str = "127.0.0.1:60887";
 /// The backend the proxy would reach; nothing listens there.
 const BACKEND: &str = "127.0.0.1:9";
-const HUB_MACHINE_ID: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
+pub(crate) const HUB_MACHINE_ID: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
 const REMOTE_MACHINE_ID: &str = "c3d4e5f6-0718-4293-a4b5-c6d7e8f90a1b";
 const NON_UUID_MACHINE_ID: &str = "synthetic-remote-machine";
 
@@ -341,7 +341,7 @@ pub(crate) fn door_with(home: &Path, resolver: Arc<RemoteKey>, parts: DoorParts)
 /// The hooks-Native door composed through production's `hook_extensions` over the hub at
 /// `pool`, its adapter port bound from the final context as serve binds it. The returned
 /// `HookDoor` owns the binding; dropping it unbinds the port.
-async fn composed_door(
+pub(crate) async fn composed_door(
     home: &Path,
     resolver: Arc<RemoteKey>,
     pool: Arc<Pool>,
