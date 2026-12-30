@@ -335,10 +335,12 @@ impl Call<'_> {
                 {
                     return None;
                 }
-                let authority = context
-                    .effect_authority
-                    .as_ref()
-                    .filter(|authority| authority.class() == AuthorityClass::ApiKey)?;
+                let authority = context.effect_authority.as_ref().filter(|authority| {
+                    matches!(
+                        authority.class(),
+                        AuthorityClass::ApiKey | AuthorityClass::Browser
+                    )
+                })?;
                 // Python skips session workflow rules when no logical caller was resolved.
                 let scope = AuthorizedScope::new(authority.clone(), None, None, None);
                 let _ = context.authorized_scope.set(scope);
