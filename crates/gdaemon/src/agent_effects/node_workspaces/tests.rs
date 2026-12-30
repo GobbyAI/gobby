@@ -20,8 +20,13 @@ async fn workspace_merge_round_trips_on_the_selected_node() -> anyhow::Result<()
     let (connection, _closed, mut receiver) = registry.register(machine);
     assert!(registry.mark_live(machine, connection));
 
-    let node = async {
-        let frame = tokio::time::timeout(Duration::from_secs(1), receiver.recv()).await?;
+    let outcome = merge(Some(&registry), machine, request());
+    tokio::pin!(outcome);
+    let frame = tokio::select! {
+        _ = &mut outcome => anyhow::bail!("merge completed before reaching the selected node"),
+        received = tokio::time::timeout(Duration::from_secs(1), receiver.recv()) => received?,
+    };
+    {
         let Some(wire::CommandFrame::Merge(frame)) = frame else {
             anyhow::bail!("the selected node did not receive a merge");
         };
@@ -44,12 +49,9 @@ async fn workspace_merge_round_trips_on_the_selected_node() -> anyhow::Result<()
                 "dirty_paths": [],
             },
         }))?);
-        Ok::<_, anyhow::Error>(())
-    };
-    let (outcome, sent) = tokio::join!(merge(Some(&registry), machine, request()), node);
-    sent?;
+    }
     assert_eq!(
-        outcome.ok(),
+        outcome.await.ok(),
         Some(MergeOutcome::Merged {
             merge_sha: "merge-commit".into(),
             target_head_sha: "target-commit".into(),
