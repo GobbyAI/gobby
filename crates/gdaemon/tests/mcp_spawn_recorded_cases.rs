@@ -241,7 +241,9 @@ fn a_machine_at_its_agent_limit_refuses_before_any_row() -> Result<()> {
             ))
             .await?;
 
-        let mut expected = recorded(REMOTE, "remote-machine-cap-reached")?;
+        let recording =
+            include_str!("../../../tests/contracts/agents_launch/cases/remote_spawn.json");
+        let mut expected = recorded(recording, "remote-machine-cap-reached")?;
         let error = expected["error"].as_str().expect("a refusal text");
         expected["error"] = json!(error.replace("@remote-machine@", NODE));
         let before = launch_rows(pool).await?;
