@@ -331,7 +331,7 @@ async fn surface_memories_turn_floor_and_session_project() {
 }
 
 #[tokio::test]
-async fn surface_memories_confines_a_managed_agent_to_its_verified_session() {
+async fn surface_memories_resolves_a_managed_agents_explicit_session() {
     let db = database(true).await;
     seed(&db).await;
     let family = started(&db, None).await;
@@ -349,18 +349,16 @@ async fn surface_memories_confines_a_managed_agent_to_its_verified_session() {
         session_id: SESSION.into(),
         user_id: Some(USER.into()),
         project_id: PROJECT.into(),
-        agent_run_id: Some(uuid::Uuid::new_v4().to_string()),
+        agent_run_id: Some("00000000-0000-4000-8000-00000000e5e1".into()),
     });
-    assert_eq!(
-        surface(&family, &context, SIX_WORDS, "turn", OTHER_SESSION).await,
-        Some(empty("turn"))
-    );
     let own = surface(&family, &context, SIX_WORDS, "turn", SESSION).await;
     assert_eq!(ids(own.as_ref()), vec![LIGHTHOUSE]);
     assert_eq!(
         own.as_ref().map(|reply| &reply["reshow_after_injections"]),
         Some(&json!(5))
     );
+    let other = surface(&family, &context, SIX_WORDS, "turn", OTHER_SESSION).await;
+    assert_eq!(ids(other.as_ref()), vec![LIGHTHOUSE]);
 }
 
 #[tokio::test]
@@ -450,21 +448,7 @@ async fn surface_memories_never_fails_its_caller() {
         .await,
         Some(empty("task"))
     );
-    // Named native difference: an explicit session other than the caller's is refused, and
-    // the refusal is the empty index (Python would search as that session).
-    assert_eq!(
-        surface(
-            &family,
-            &caller(PROJECT, SESSION),
-            SIX_WORDS,
-            "handoff",
-            OTHER_SESSION
-        )
-        .await,
-        Some(empty("handoff"))
-    );
-    // Only a session bearer surfaces: an API key naming the same session and project is the
-    // empty index, with no search.
+    // The operator API key also uses the explicitly named session.
     let api_key = gobby_core::mcp::ToolContext {
         session_id: Some(SESSION.into()),
         project_id: Some(PROJECT.into()),
@@ -473,8 +457,15 @@ async fn surface_memories_never_fails_its_caller() {
         }),
         ..gobby_core::mcp::ToolContext::default()
     };
-    assert_eq!(
-        surface(&family, &api_key, SIX_WORDS, "task", SESSION).await,
-        Some(empty("task"))
-    );
+    let operator = surface(&family, &api_key, SIX_WORDS, "task", SESSION).await;
+    assert_eq!(ids(operator.as_ref()), vec![LIGHTHOUSE]);
+    let other = surface(
+        &family,
+        &caller(PROJECT, SESSION),
+        SIX_WORDS,
+        "handoff",
+        OTHER_SESSION,
+    )
+    .await;
+    assert_eq!(ids(other.as_ref()), vec![LIGHTHOUSE]);
 }

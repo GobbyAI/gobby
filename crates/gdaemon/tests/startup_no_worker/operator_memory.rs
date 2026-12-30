@@ -349,5 +349,20 @@ fn no_worker_operator_memory_surface_resolves_the_explicit_session() -> Result<(
         json!(memory),
         "{reply}"
     );
+
+    let cookie = Uuid::new_v4().to_string();
+    fixture.db.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES ($1, $2, $3, now() + interval '1 hour')",
+        &[&Uuid::new_v4(), &id(USER), &token_hash(&cookie)],
+    )?;
+    let browser = format!("Cookie: gobby_session={cookie}\r\n");
+    let (browser_status, browser_reply) =
+        fixture.call(MEMORY, "surface_memories", &browser, &arguments)?;
+    assert_eq!(
+        (browser_status, &browser_reply["result"]),
+        (status, &reply["result"]),
+        "{browser_reply}"
+    );
     Ok(())
 }
