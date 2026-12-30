@@ -293,6 +293,53 @@ fn delete_task_by_a_grant_holder_releases_every_holder() -> Result<()> {
     })
 }
 
+/// Python takes the project from the task a UUID names, so an operator's call needs none of its
+/// own. The claim refusal stays.
+#[test]
+fn an_operator_without_a_project_deletes_an_unclaimed_task_by_uuid() -> Result<()> {
+    with_database_url(async |url, client| {
+        seed_guarded_links(&client).await?;
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = NULL WHERE id = $1::text::uuid",
+                &[&LINK_OTHER_TASK],
+            )
+            .await?;
+        let registry = delete_registry(&url, &Vacated::new(true))?;
+        let context = ToolContext {
+            machine_id: Some(MACHINE.to_owned()),
+            caller: Some(ToolCaller::ApiKey {
+                user_id: "operator".to_owned(),
+            }),
+            ..ToolContext::default()
+        };
+        let delete = async |task: &str| {
+            registry
+                .call(
+                    TASKS,
+                    "delete_task",
+                    context.clone(),
+                    json!({"task_id": task}),
+                )
+                .await
+        };
+        let refused = delete(LINK_TASK).await?;
+        assert_eq!(refused["error_code"], "SESSION_REQUIRED", "{refused}");
+        assert_eq!(
+            delete(LINK_OTHER_TASK).await?,
+            json!({"ref": "#2", "deleted_task_id": LINK_OTHER_TASK})
+        );
+        let left = client
+            .query("SELECT id::text FROM tasks", &[])
+            .await?
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        assert_eq!(left, [LINK_TASK]);
+        Ok(())
+    })
+}
+
 /// A delete refused for another session's claim, or for children without `cascade`, releases
 /// nothing.
 #[test]

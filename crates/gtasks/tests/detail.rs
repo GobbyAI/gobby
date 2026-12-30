@@ -869,6 +869,40 @@ fn observed_files_mcp_refuses_a_session_that_is_not_stored_on_this_machine() -> 
     })
 }
 
+/// Python takes the project from the task a UUID names, and this daemon's machine has the checkout.
+#[test]
+fn observed_files_mcp_serves_an_operator_without_a_session_or_project() -> Result<()> {
+    let scratch = Scratch::new();
+    with_database_url(async |client, url| {
+        let registry = observed_files_registry(&client, &url, &scratch.0).await?;
+        let context = ToolContext {
+            machine_id: Some(MACHINE.to_owned()),
+            caller: Some(ToolCaller::ApiKey {
+                user_id: "operator".to_owned(),
+            }),
+            ..ToolContext::default()
+        };
+        let response = registry
+            .call(
+                TASKS_SERVER,
+                "update_observed_files",
+                context,
+                json!({"task_id": ROOT, "require_commits": true}),
+            )
+            .await?;
+        assert_eq!(
+            response,
+            json!({
+                "task_id": ROOT,
+                "commits_processed": 1,
+                "files_observed": 2,
+                "files": ["dir/accent.txt", "notes.txt"]
+            })
+        );
+        Ok(())
+    })
+}
+
 #[test]
 fn observed_files_mcp_replaces_only_observed_paths_from_linked_commits() -> Result<()> {
     let scratch = Scratch::new();
