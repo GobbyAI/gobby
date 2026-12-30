@@ -38,6 +38,9 @@ mod memory_record_verbs;
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
 
+#[path = "v1b_auth.rs"]
+mod v1b_auth;
+
 #[path = "v1b_tokens.rs"]
 mod v1b_tokens;
 

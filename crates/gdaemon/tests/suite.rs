@@ -544,6 +544,9 @@ mod oneshot_handoff_guard;
 #[path = "oneshot_hub_backup.rs"]
 mod oneshot_hub_backup;
 
+#[path = "oneshot_auth_credentials.rs"]
+mod oneshot_auth_credentials;
+
 #[path = "oneshot_pack.rs"]
 mod oneshot_pack;
 
