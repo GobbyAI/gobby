@@ -59,6 +59,9 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(ROOT, "log.jsonl")
 
 if sys.argv[1:] in (["-v"], ["--version"]):
+    if os.path.exists(os.path.join(ROOT, "record-version-probe")):
+        with open(os.path.join(ROOT, "version-probe"), "w") as probe:
+            probe.write(sys.argv[1])
     print("2.1.0 (Claude Code)")
     sys.exit(0)
 
@@ -1444,6 +1447,59 @@ async fn serving_stop_reaps_claude_while_initialization_is_hung() {
         .expect("serving stop confirms Claude exit");
     assert!(child_gone, "Claude child survived serving stop");
     assert!(rig.host.chat(&target).is_none());
+}
+
+const DESCENDANT_CLI_BODY: &str = r#"
+import subprocess
+
+helper = subprocess.Popen(
+    [sys.executable, "-I", "-c", """
+import os, sys, time
+deadline = time.monotonic() + 20
+while time.monotonic() < deadline and not os.path.exists(sys.argv[1]):
+    time.sleep(0.05)
+""", os.path.join(ROOT, "release-descendant")],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+with open(os.path.join(ROOT, "descendant-pid"), "w") as pid:
+    pid.write(str(helper.pid))
+while True:
+    turn()
+"#;
+
+#[tokio::test]
+async fn serving_stop_reaps_claude_descendants_without_starting_a_version_probe() {
+    let rig = Rig::new(DESCENDANT_CLI_BODY);
+    rig.touch("record-version-probe");
+    assert_eq!(rig.turn("descendant").await["done"], true);
+    let pid: u32 = fs::read_to_string(rig.root.0.join("descendant-pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let alive = || gobby_core::process_identity::table::is_alive(pid);
+    assert!(alive(), "fixture owns a live Claude descendant");
+
+    let target = target();
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stopped = tokio::time::timeout_at(cutoff, rig.host.stop_serving(&target, cutoff)).await;
+    let descendant_survived = alive();
+    let version_probe = rig.root.0.join("version-probe").exists();
+
+    rig.touch("release-descendant");
+    tokio::time::timeout(Duration::from_secs(12), rig.host.stop(&target))
+        .await
+        .expect("fixture cleanup returns")
+        .expect("fixture cleanup confirms Claude exit");
+    assert!(eventually(|| !alive()).await, "fixture descendant exited");
+
+    stopped
+        .expect("serving stop finishes before the Claude cutoff")
+        .expect("serving stop confirms Claude exit");
+    assert_eq!(
+        (descendant_survived, version_probe),
+        (false, false),
+        "Claude (descendant survived, version probe launched)"
+    );
 }
 
 // History

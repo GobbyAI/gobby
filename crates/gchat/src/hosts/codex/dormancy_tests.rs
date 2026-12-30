@@ -194,6 +194,63 @@ async fn serving_stop_reaps_codex_before_its_graceful_stop_deadline() {
 }
 
 #[tokio::test]
+async fn serving_stop_reaps_codex_descendants() {
+    let fixture = Fixture::scripted(
+        COMPLETED,
+        None,
+        None,
+        r#"
+(
+    remaining=400
+    while [ "$remaining" -gt 0 ] && [ ! -e "$root/release-descendant" ]; do
+        sleep 0.05
+        remaining=$((remaining - 1))
+    done
+) </dev/null >/dev/null 2>&1 &
+printf '%s\n' "$!" > "$root/descendant-pid"
+"#,
+        "",
+        "turn-a",
+    );
+    finished(fixture.turn()).await;
+    let pid: u32 = fs::read_to_string(fixture.root.join("descendant-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = || gobby_core::process_identity::table::is_alive(pid);
+    assert!(alive(), "fixture owns a live Codex descendant");
+
+    let target = target();
+    let cutoff = tokio::time::Instant::now() + Duration::from_secs(2);
+    let stopped =
+        tokio::time::timeout_at(cutoff, fixture.provider.stop_serving(&target, cutoff)).await;
+    let descendant_survived = alive();
+
+    fs::write(fixture.root.join("release-descendant"), []).unwrap();
+    tokio::time::timeout(LIMIT, fixture.provider.stop(&target))
+        .await
+        .expect("fixture cleanup returns")
+        .expect("fixture cleanup confirms Codex exit");
+    tokio::time::timeout(LIMIT, async {
+        let mut probe = tokio::time::interval(Duration::from_millis(5));
+        while alive() {
+            probe.tick().await;
+        }
+    })
+    .await
+    .expect("fixture descendant exited");
+
+    stopped
+        .expect("serving stop finishes before the Codex cutoff")
+        .expect("serving stop confirms Codex exit");
+    assert!(
+        !descendant_survived,
+        "Codex descendant survived serving stop"
+    );
+}
+
+#[tokio::test]
 async fn ready_waits_for_stop_before_connecting_a_replacement() {
     let fixture = Fixture::new(COMPLETED, None);
     finished(fixture.turn()).await;
