@@ -1,6 +1,6 @@
 //! External MCP dispatch and lifecycle owned by the gateway.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -76,7 +76,7 @@ pub struct ExternalBackend {
     description_model: OnceLock<Arc<TextGenerationService>>,
     seen: Mutex<HashMap<(Uuid, String), Uuid>>,
     /// Servers whose last preparation lacked a secret or an authorization.
-    unconfigured: Mutex<HashSet<Uuid>>,
+    unconfigured: Mutex<HashMap<Uuid, Vec<String>>>,
 }
 
 pub(super) struct Attempt {
@@ -482,17 +482,18 @@ impl ExternalBackend {
             .bearer(&row, oauth_operator)
             .await
             .inspect_err(|failure| {
-                self.note_configuration(row.id, failure.auth_command.is_some());
+                self.note_configuration(row.id, failure.auth_command.as_ref().map(|_| &[][..]));
             })?;
         let spec = build_spec_with_bearer(&self.db, &self.secrets, &row, bearer).await;
         self.note_configuration(
             row.id,
-            matches!(
-                spec,
-                Err(SpecError::NeedsConfiguration { .. }
-                    | SpecError::ReservedSecretValue { .. }
-                    | SpecError::AuthorizationRequired { .. })
-            ),
+            match &spec {
+                Err(SpecError::NeedsConfiguration { missing, .. }) => Some(missing),
+                Err(
+                    SpecError::ReservedSecretValue { .. } | SpecError::AuthorizationRequired { .. },
+                ) => Some(&[]),
+                _ => None,
+            },
         );
         let spec = match spec {
             Ok(spec) => spec,

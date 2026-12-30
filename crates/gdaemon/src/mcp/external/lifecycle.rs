@@ -38,6 +38,7 @@ impl ExternalBackend {
         match effect {
             LifecycleEffect::None => ServerHealth::default(),
             LifecycleEffect::Disconnect(id) => {
+                self.note_configuration(id, None);
                 let mut current = None;
                 if let Ok(Some(row)) = registry::get_by_id(&self.db, project, id).await
                     && row.enabled
@@ -97,7 +98,7 @@ impl ExternalBackend {
                 auth_command: Some(command),
                 ..
             })) => {
-                self.note_configuration(row.id, true);
+                self.note_configuration(row.id, Some(&[]));
                 return ListToolsOutcome::AuthorizationRequired { command };
             }
             _ => return ListToolsOutcome::Unavailable,
@@ -109,18 +110,18 @@ impl ExternalBackend {
         .await
         {
             Ok(Ok(resolved)) => {
-                self.note_configuration(row.id, false);
+                self.note_configuration(row.id, None);
                 resolved
             }
             Ok(Err(SpecError::NeedsConfiguration { missing, .. })) => {
-                self.note_configuration(row.id, true);
+                self.note_configuration(row.id, Some(&missing));
                 return ListToolsOutcome::MissingSecrets {
                     names: missing,
                     global: row.project_id.to_string() == GLOBAL_PROJECT_ID,
                 };
             }
             Ok(Err(SpecError::ReservedSecretValue { .. })) => {
-                self.note_configuration(row.id, true);
+                self.note_configuration(row.id, Some(&[]));
                 return ListToolsOutcome::Unavailable;
             }
             _ => return ListToolsOutcome::Unavailable,
