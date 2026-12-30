@@ -14,6 +14,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::chat_backend::{ChatComms, is_private};
+use super::chat_comms::TelegramReplyVoice;
 
 /// What a group or topic gets in place of an error's own text, unless its code names a kind of
 /// provider failure.
@@ -144,6 +145,10 @@ impl ChatReplyTransport {
             context,
             turn,
         }
+    }
+
+    pub(super) fn with_telegram_voice(self, _voice: Option<Arc<TelegramReplyVoice>>) -> Self {
+        self
     }
 
     /// Ends the turn from this side: nothing more is sent for it.

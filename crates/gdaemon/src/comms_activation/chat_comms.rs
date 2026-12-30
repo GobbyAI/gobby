@@ -20,6 +20,47 @@ use super::chat_transport::reply_metadata;
 use super::outbound::{NativeSend, Outgoing};
 use super::telegram::TelegramComms;
 
+#[cfg(test)]
+mod telegram_reply_tests;
+
+#[derive(Clone, Copy, Debug)]
+pub struct TelegramReplySpeechError;
+
+pub trait TelegramReplySpeech: Send + Sync {
+    fn synthesize_ogg<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<Option<Vec<u8>>, TelegramReplySpeechError>>;
+}
+
+pub struct TelegramVoiceNote<'a> {
+    pub caption: &'a str,
+    pub session: Option<Uuid>,
+    pub filename: &'static str,
+    pub content_type: &'static str,
+    pub metadata: Map<String, Value>,
+    pub bytes: Vec<u8>,
+}
+
+pub trait TelegramVoiceDelivery: Send + Sync {
+    fn send_voice_note<'a>(
+        &'a self,
+        channel: &'a ChannelConfig,
+        note: TelegramVoiceNote<'a>,
+    ) -> BoxFut<'a, Result<(), PlatformError>>;
+}
+
+pub(super) struct TelegramReplyVoice;
+
+impl TelegramReplyVoice {
+    pub(super) fn new(
+        _speech: Arc<dyn TelegramReplySpeech>,
+        _delivery: Arc<dyn TelegramVoiceDelivery>,
+    ) -> Self {
+        Self
+    }
+}
+
 pub(super) struct NativeChatComms {
     pub(super) pool: Arc<Pool>,
     pub(super) view: Arc<RuntimeView>,
