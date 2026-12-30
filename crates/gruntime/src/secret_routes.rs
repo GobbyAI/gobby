@@ -25,7 +25,7 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, Response, StatusCode, Uri};
-use gobby_core::postgres_pool::{Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project::GLOBAL_PROJECT_ID;
 use gobby_core::route_family::ProxiedCheck;
 use serde_json::{Value, json};
@@ -287,6 +287,24 @@ async fn set_in_project(
     request: &SaveRequest,
     project_id: Uuid,
 ) -> Result<(), ConfigWriteError> {
+    lock_secret_project(tx, project_id).await?;
+    secret_write::set_scoped(
+        tx,
+        store,
+        name,
+        &request.value,
+        &request.category,
+        request.description.as_deref(),
+        Some(project_id),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn lock_secret_project(
+    tx: &Transaction<'_>,
+    project_id: Uuid,
+) -> Result<(), ConfigWriteError> {
     // The lock keeps the project from being deleted, which only sets `deleted_at`, before
     // this save commits.
     tx.query_opt(
@@ -298,16 +316,6 @@ async fn set_in_project(
         message: "Unknown project".to_string(),
         key: None,
     })?;
-    secret_write::set_scoped(
-        tx,
-        store,
-        name,
-        &request.value,
-        &request.category,
-        request.description.as_deref(),
-        Some(project_id),
-    )
-    .await?;
     Ok(())
 }
 
@@ -368,6 +376,75 @@ async fn set_global(
         config_write::commit_in(tx, store, &write).await?;
     }
     Ok(())
+}
+
+/// Save an offline CLI secret with the named save rules for its scope.
+pub async fn save_offline_secret(
+    pool: &Pool,
+    store: &SecretStore,
+    name: &str,
+    value: String,
+    category: String,
+    description: Option<String>,
+    project_id: Option<Uuid>,
+) -> Result<(), ConfigWriteError> {
+    let request = SaveRequest {
+        name: secret_write::normalize_and_validate_secret_name(name)?,
+        value,
+        category,
+        description,
+        project_id,
+    };
+    let _ = store.preload().await;
+    pool.transaction(None, async |tx| match request.project_id {
+        Some(project_id) => set_in_project(tx, store, &request.name, &request, project_id).await,
+        None => set_global(tx, store, &request.name, &request).await,
+    })
+    .await
+}
+
+/// The outcome of attempting an exact-scope offline CLI deletion.
+pub enum OfflineSecretDeletion {
+    Deleted,
+    Referenced,
+    Missing,
+    MissingInScope,
+}
+
+/// Refuse a referenced secret and keep the reference check and deletion in one transaction.
+pub async fn delete_offline_secret(
+    pool: &Pool,
+    name: &str,
+    project_id: Option<Uuid>,
+) -> Result<OfflineSecretDeletion, ConfigWriteError> {
+    let name = normalize_secret_name(name);
+    pool.transaction(None, async |tx| {
+        config_write::admit_secret(tx, &name).await?;
+        let exists = tx
+            .query_opt(
+                "SELECT 1 FROM secrets WHERE name = $1 AND project_id IN \
+                 ($2, $3::text::uuid) LIMIT 1",
+                &[&name, &project_id, &GLOBAL_PROJECT_ID],
+            )
+            .await?
+            .is_some();
+        if !exists {
+            return Ok(OfflineSecretDeletion::Missing);
+        }
+        if secret_write::find_scoped_persisted_secret_references(tx, project_id)
+            .await?
+            .contains(&name)
+        {
+            return Ok(OfflineSecretDeletion::Referenced);
+        }
+        let deleted = secret_write::delete_scoped(tx, &name, project_id).await?;
+        Ok(if deleted {
+            OfflineSecretDeletion::Deleted
+        } else {
+            OfflineSecretDeletion::MissingInScope
+        })
+    })
+    .await
 }
 
 fn secrets_patch(secrets: Vec<(String, SecretUpdate)>) -> ConfigPatch {

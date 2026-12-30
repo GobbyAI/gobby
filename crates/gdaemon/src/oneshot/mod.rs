@@ -17,6 +17,7 @@ pub mod managed_services;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
+pub mod secrets;
 pub mod start_proof;
 pub mod status_read;
 pub mod token_ledger;
@@ -83,6 +84,9 @@ pub enum Oneshot {
     /// Back up or restore the hub database.
     #[command(hide = true)]
     PostgresBackup(postgres_backup::Options),
+    /// Inspect or modify the offline secret store.
+    #[command(hide = true)]
+    Secrets(secrets::Options),
     /// Expose the datastores, or rotate a datastore password.
     #[command(hide = true)]
     Datastores(datastores::Options),
@@ -109,6 +113,7 @@ impl Oneshot {
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
+            Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
