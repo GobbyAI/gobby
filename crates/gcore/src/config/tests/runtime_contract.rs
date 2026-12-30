@@ -95,8 +95,7 @@ fn secret_reference_keys_follow_the_contract() {
 
 mod typed_contract {
     //! The typed contract against the checked-in asset and the policy vectors
-    //! that `scripts/generate_runtime_config_contract.py` records from Python's
-    //! own `_dump`, `_public_projection`, `resolve` and removed-key check.
+    //! frozen by #26051.
 
     use serde_json::{Map, Value};
 
@@ -164,6 +163,8 @@ mod typed_contract {
     #[test]
     fn specs_parse_every_contract_field() {
         let contract = parsed(CONTRACT);
+        assert!(contract["removedKeys"]["keys"].is_array());
+        assert!(contract["removedKeys"]["sections"].is_array());
         let schema = public_config_schema();
         let properties = schema["properties"].as_object().expect("schema properties");
         let mut public = 0;
@@ -192,22 +193,7 @@ mod typed_contract {
     }
 
     #[test]
-    fn removed_keys_match_registry() {
-        let contract = parsed(CONTRACT);
-        assert!(contract["removedKeys"]["keys"].is_array());
-        assert!(contract["removedKeys"]["sections"].is_array());
-        let mut removed = 0;
-        for vector in vectors() {
-            let key = vector["key"].as_str().expect("vector key");
-            let expected = vector["removed"].as_bool().expect("removed flag");
-            removed += usize::from(expected);
-            assert_eq!(is_removed_key(key), expected, "is_removed_key({key})");
-        }
-        assert!(removed > 0, "the vectors exercise removed keys");
-    }
-
-    #[test]
-    fn export_and_public_policy_resolve_like_registry() {
+    fn frozen_policy_vectors_cover_every_frozen_key() {
         let vectors = vectors();
         for vector in &vectors {
             let key = vector["key"].as_str().expect("vector key");
@@ -231,7 +217,18 @@ mod typed_contract {
                 vector["identityField"].as_str(),
                 "structured_identity_field({key})"
             );
+            assert_eq!(
+                is_removed_key(key),
+                vector["removed"].as_bool().expect("removed flag"),
+                "is_removed_key({key})"
+            );
         }
+        assert!(
+            vectors
+                .iter()
+                .any(|vector| vector["removed"].as_bool() == Some(true)),
+            "the vectors exercise removed keys"
+        );
         for kind in ["skip", "plain", "reference"] {
             assert!(
                 vectors
