@@ -46,7 +46,6 @@ struct Listeners {
 struct TurnReply {
     id: String,
     text: String,
-    conversation_id: Option<String>,
 }
 
 /// The transport of an observer built without one: it takes nothing.
@@ -293,21 +292,22 @@ impl AttachedSpeech {
         reply_id: &str,
         text: &str,
     ) {
-        {
-            let mut listeners = lock(&self.listeners);
+        let session = {
+            let listeners = lock(&self.listeners);
             if self.speech.is_none() || !listeners.streams.is_spoken(session_id) {
                 return;
             }
-            listeners.replies.insert(
-                session_id.to_owned(),
-                TurnReply {
-                    id: reply_id.to_owned(),
-                    text: text.to_owned(),
-                    conversation_id: Some(conversation_id.to_owned()),
-                },
-            );
-        }
-        self.finish_turn(session_id, true);
+            self.session(session_id)
+        };
+        self.schedule_reply(
+            session,
+            session_id,
+            conversation_id,
+            TurnReply {
+                id: reply_id.to_owned(),
+                text: text.to_owned(),
+            },
+        );
     }
 
     /// Cancel the session's current reply for every listener and drop replies held
@@ -350,18 +350,28 @@ impl AttachedSpeech {
         let Some(reply) = lock(&self.listeners).replies.remove(session_id) else {
             return;
         };
+        self.schedule_reply(session, session_id, session_id, reply);
+    }
+
+    fn schedule_reply(
+        self: &Arc<Self>,
+        session: Arc<SessionSpeech>,
+        session_id: &str,
+        conversation_id: &str,
+        reply: TurnReply,
+    ) {
         let voice = Arc::clone(self);
         let session_id = session_id.to_owned();
+        let conversation_id = conversation_id.to_owned();
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
         while turns.try_join_next().is_some() {}
         turns.spawn(async move {
             // Best effort: the turn has ended, whatever happens to its speech.
-            let conversation_id = reply.conversation_id.as_deref().unwrap_or(&session_id);
             let _ = voice
                 .speak_reply(
                     &session,
                     &session_id,
-                    conversation_id,
+                    &conversation_id,
                     &reply.id,
                     &reply.text,
                 )
@@ -534,7 +544,6 @@ fn turn_reply(message: &Map<String, Value>) -> Option<TurnReply> {
     Some(TurnReply {
         id: message.get("id")?.as_str()?.to_owned(),
         text: text.to_owned(),
-        conversation_id: None,
     })
 }
 
