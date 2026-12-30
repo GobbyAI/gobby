@@ -117,12 +117,54 @@ mod lifecycle {
         Ok(())
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Refusal {
+        Seat,
+        StartProof,
+        ProtectedRun,
+        Handoff,
+    }
+
+    fn start_proof_fixture(bin: &Path, refusal: Refusal) -> Result<()> {
+        fs::create_dir(bin)?;
+        if refusal == Refusal::StartProof {
+            fs::write(bin.join("refuse-start-proof"), b"")?;
+        }
+        let gdaemon = bin.join("gdaemon");
+        fs::write(
+            &gdaemon,
+            r#"#!/bin/sh
+bin=${0%/*}
+printf '%s\n' "$1" >> "$bin/commands"
+case "$1" in
+    start-proof)
+        if [ -f "$bin/refuse-start-proof" ]; then
+            printf 'fixture cannot start the daemon\n' >&2
+            exit 1
+        fi
+        exit 0 ;;
+    handoff-guard) exit 0 ;;
+    unpack)
+        case " $* " in
+            *' --dry-run '*) exit 0 ;;
+        esac ;;
+esac
+printf '%s\n' "$1" >> "$bin/unexpected"
+printf 'unexpected fixture child operation\n' >&2
+exit 99
+"#,
+        )?;
+        fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn refusals_come_before_the_stop() -> Result<()> {
-        for (seat, protected, expected) in [
-            (true, false, "spawned_agent_refused"),
-            (false, true, "fixture protected run"),
-            (false, false, "a handoff is pending"),
+        for (refusal, expected) in [
+            (Refusal::Seat, "spawned_agent_refused"),
+            (Refusal::StartProof, "fixture cannot start the daemon"),
+            (Refusal::ProtectedRun, "fixture protected run"),
+            (Refusal::Handoff, "a handoff is pending"),
         ] {
             let root = tempfile::tempdir()?;
             let home = root.path().join("home");
@@ -131,10 +173,15 @@ mod lifecycle {
             let _claim = claim_pid_file(&pid_file, Role::Daemon)?.context("fixture daemon lock")?;
             let before = fs::read(&pid_file)?;
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let bootstrap = home.join("bootstrap.yaml");
+            fs::write(&bootstrap, b"datastore_mode: local\n")?;
+            fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o600))?;
+            let bin = root.path().join("bin");
+            start_proof_fixture(&bin, refusal)?;
             let context = OperatorContext {
                 cwd: root.path().to_path_buf(),
                 gobby_home: home.clone(),
-                bin_dir: root.path().join("bin"),
+                bin_dir: bin.clone(),
                 search_path: Some(root.path().join("empty-path").into_os_string()),
                 session: None,
                 daemon_url: Some(format!("http://{}", listener.local_addr()?)),
@@ -142,8 +189,8 @@ mod lifecycle {
             };
             let arguments = [archive(root.path())?, "--no-postgres".to_owned()];
             let server = async {
-                if !seat {
-                    let runs = if protected {
+                if matches!(refusal, Refusal::ProtectedRun | Refusal::Handoff) {
+                    let runs = if refusal == Refusal::ProtectedRun {
                         r#"{"runs":[{"job_name":"fixture protected run","elapsed_seconds":2.0,"remaining_seconds":4.0}]}"#
                     } else {
                         r#"{"runs":[]}"#
@@ -155,7 +202,7 @@ mod lifecycle {
                         runs,
                     )
                     .await?;
-                    if !protected {
+                    if refusal == Refusal::Handoff {
                         answer(
                             &listener,
                             &format!("POST {SHUTDOWN}?force=false&terminals=false HTTP/1.1"),
@@ -169,7 +216,7 @@ mod lifecycle {
             };
             let (output, served) = tokio::join!(
                 unpack_with_admission(&arguments, &context, || {
-                    if seat {
+                    if refusal == Refusal::Seat {
                         activation::refusal("unpack", true)
                     } else {
                         None
@@ -180,6 +227,20 @@ mod lifecycle {
             assert_eq!(output.exit, 1, "{expected}: {output:?}");
             assert!(output.stderr.contains(expected), "{expected}: {output:?}");
             served?;
+            let commands = bin.join("commands");
+            assert!(
+                !bin.join("unexpected").exists(),
+                "refusal ran an unexpected child operation"
+            );
+            if refusal == Refusal::Seat {
+                assert!(!commands.exists(), "refused seat reached the child");
+            } else {
+                let commands = fs::read_to_string(commands)?;
+                assert!(commands.lines().any(|command| command == "start-proof"));
+                if refusal == Refusal::StartProof {
+                    assert!(!commands.lines().any(|command| command == "handoff-guard"));
+                }
+            }
             assert!(
                 tokio::time::timeout(Duration::from_millis(80), listener.accept())
                     .await
@@ -201,11 +262,19 @@ mod lifecycle {
         let bin = root.path().join("bin");
         fs::create_dir(&home)?;
         fs::create_dir(&bin)?;
+        let bootstrap = home.join("bootstrap.yaml");
+        fs::write(&bootstrap, b"datastore_mode: local\n")?;
+        fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o600))?;
+        let claim = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)?
+            .context("fixture daemon lock")?;
         let trace = bin.join("trace");
         let gdaemon = bin.join("gdaemon");
         fs::write(
             &gdaemon,
             r#"#!/bin/sh
+case "$1" in
+    start-proof|handoff-guard) exit 0 ;;
+esac
 case " $* " in
     *' --dry-run '*) exit 0 ;;
 esac
@@ -231,6 +300,7 @@ exit 1
             &arguments,
             &context,
             async || {
+                drop(claim);
                 fs::write(&trace, "daemon stopped\n").expect("record fixture stop");
                 OperatorOutput::default()
             },
