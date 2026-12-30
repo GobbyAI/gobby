@@ -16,7 +16,7 @@ const GLOBAL_VALUE: &str = "synthetic-global-secret";
 const PROJECT_VALUE: &str = "synthetic-project-secret";
 const PROJECT: &str = "c2000000-0000-4000-8000-000000000001";
 
-fn run(home: &Path, url: &str, args: &[&str], stdin: &str) -> Result<Output> {
+fn run(home: &Path, url: &str, args: &[&str], stdin: impl AsRef<[u8]>) -> Result<Output> {
     let mut command = Command::cargo_bin("gdaemon")?;
     let output = command
         .arg("secrets")
@@ -29,7 +29,7 @@ fn run(home: &Path, url: &str, args: &[&str], stdin: &str) -> Result<Output> {
         .env("GOBBY_DATABASE_URL", url)
         .env("DATABASE_URL", url)
         .env("GOBBY_TEST_PROTECT", "1")
-        .write_stdin(stdin.to_owned())
+        .write_stdin(stdin.as_ref().to_vec())
         .timeout(Duration::from_secs(15))
         .output()?;
     for stream in [&output.stdout, &output.stderr] {
@@ -54,7 +54,7 @@ fn assert_output(output: &Output, exit: i32, stdout: &str, stderr: &str) -> Resu
     Ok(())
 }
 
-fn assert_stored_values(home: &Path, url: &str) -> Result<()> {
+fn fixture_store(home: &Path, url: &str) -> Result<SecretStore> {
     let pool = Arc::new(Pool::build(
         url,
         PoolSettings {
@@ -63,7 +63,11 @@ fn assert_stored_values(home: &Path, url: &str) -> Result<()> {
             acquire_timeout: Duration::from_secs(5),
         },
     )?);
-    let store = SecretStore::new(pool, home.to_path_buf());
+    Ok(SecretStore::new(pool, home.to_path_buf()))
+}
+
+fn assert_stored_values(home: &Path, url: &str) -> Result<()> {
+    let store = fixture_store(home, url)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -279,6 +283,121 @@ fn offline_secrets_preserve_scope_and_guard_deletion() -> Result<()> {
     );
 
     drop(db);
+    database.teardown()?;
+    Ok(())
+}
+
+#[test]
+fn offline_rekey_preserves_ciphertext_and_refuses_the_wrong_passphrase() -> Result<()> {
+    const PASSPHRASE: &str = "synthetic-rekey-passphrase";
+    const WRONG: &str = "incorrect-rekey-passphrase";
+    let url = database_url_for_tests()?;
+    let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
+    let database = migrated_database(&guard)?;
+    let home = tempfile::tempdir()?;
+    let secret = "cli_v1b_rekey";
+    assert_output(
+        &run(
+            home.path(),
+            database.url(),
+            &["rekey", "--expect-posture", "uninitialized"],
+            [0u8; 8],
+        )?,
+        0,
+        "Re-wrapped secret DEK: key-file -> key-file\n",
+        "",
+    )?;
+    let setup = run(
+        home.path(),
+        database.url(),
+        &["set", secret, "--stdin", "--global"],
+        GLOBAL_VALUE,
+    )?;
+    assert_eq!(setup.status.code(), Some(0));
+    let mut db = connect_readwrite_without_grant(database.url())?;
+    let ciphertext = |db: &mut postgres::Client| -> Result<String> {
+        Ok(db
+            .query_one(
+                "SELECT encrypted_value FROM secrets WHERE name = $1",
+                &[&secret],
+            )?
+            .get(0))
+    };
+    let key_material = |db: &mut postgres::Client| -> Result<String> {
+        Ok(db
+            .query_one(
+                "SELECT to_jsonb(secret_key_material)::text FROM secret_key_material WHERE id = 'default'",
+                &[],
+            )?
+            .get(0))
+    };
+    let rekey = |before: &str, target: &str, current: &str, next: &str| -> Result<Output> {
+        let mut input = Vec::new();
+        for value in [current, next] {
+            input.extend(u32::try_from(value.len())?.to_be_bytes());
+            input.extend(value.as_bytes());
+        }
+        let output = run(
+            home.path(),
+            database.url(),
+            &["rekey", "--posture", target, "--expect-posture", before],
+            input,
+        )?;
+        for stream in [&output.stdout, &output.stderr] {
+            let text = std::str::from_utf8(stream)?;
+            assert!(!text.contains(PASSPHRASE) && !text.contains(WRONG));
+        }
+        Ok(output)
+    };
+    let initial_ciphertext = ciphertext(&mut db)?;
+    assert_output(
+        &rekey("key-file", "passphrase", "", PASSPHRASE)?,
+        0,
+        "Re-wrapped secret DEK: key-file -> scrypt-passphrase\n",
+        "",
+    )?;
+    let passphrase_material = key_material(&mut db)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let passphrase_store =
+        fixture_store(home.path(), database.url())?.with_kek_passphrase(PASSPHRASE);
+    let decrypted = runtime.block_on(passphrase_store.secret(secret))?;
+    assert!(
+        decrypted.as_deref() == Some(GLOBAL_VALUE),
+        "secret unreadable after passphrase rekey"
+    );
+    assert!(
+        ciphertext(&mut db)? == initial_ciphertext,
+        "passphrase rekey changed secret ciphertext"
+    );
+
+    assert_output(
+        &rekey("passphrase", "key-file", WRONG, "")?,
+        1,
+        "",
+        "Error: Offline secret operation failed.\n",
+    )?;
+    assert!(
+        key_material(&mut db)? == passphrase_material,
+        "failed rekey changed the key material"
+    );
+    assert_output(
+        &rekey("passphrase", "key-file", PASSPHRASE, "")?,
+        0,
+        "Re-wrapped secret DEK: scrypt-passphrase -> key-file\n",
+        "",
+    )?;
+    let key_file_store = fixture_store(home.path(), database.url())?;
+    assert!(
+        runtime.block_on(key_file_store.secret(secret))?.as_deref() == Some(GLOBAL_VALUE),
+        "secret unreadable after key-file rekey"
+    );
+    assert!(
+        ciphertext(&mut db)? == initial_ciphertext,
+        "key-file rekey changed secret ciphertext"
+    );
+    drop((passphrase_store, key_file_store, runtime, db));
     database.teardown()?;
     Ok(())
 }
