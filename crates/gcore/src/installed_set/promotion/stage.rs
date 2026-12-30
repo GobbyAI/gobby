@@ -181,22 +181,25 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             stale.push(bin_dir.join(name));
         }
     }
-    Ok(remove_stages(stale))
+    // std's remove_dir_all removes a symbolic link itself and never follows one inside.
+    Ok(remove_stages(stale, |path| fs::remove_dir_all(path)))
 }
 
 /// Remove kept exec stages under `bin_dir` older than [`STAGE_SWEEP_AGE`]: only real
 /// directories with a stage name, owned by this user, inspected through the held directory
-/// without following links. An entry whose owner this user may not read is kept. Returns how
-/// many were removed.
+/// without following links, and removed through the inspected handle. An entry whose owner this
+/// user may not read, or that another process holds, is kept. Returns how many were removed.
 #[cfg(windows)]
 pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<usize> {
     use std::fs::{File, Metadata};
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE,
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+        READ_CONTROL, SYNCHRONIZE,
     };
 
     use crate::files_home::windows::nt::{self, SHARE_ALL};
@@ -226,7 +229,7 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
         let owned = nt::open_at(
             &directory,
             &nt::entry_name(&name)?,
-            READ_CONTROL,
+            READ_CONTROL | DELETE,
             SHARE_ALL,
             FILE_OPEN,
             0,
@@ -234,7 +237,12 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
         .and_then(|stage| require_user_owner(&stage).map(|()| File::from(stage)));
         let stage = match owned {
             Ok(stage) => stage,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => continue,
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+            {
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let metadata = stage.metadata()?;
@@ -242,10 +250,10 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             .duration_since(metadata.modified()?)
             .is_ok_and(|age| age > STAGE_SWEEP_AGE);
         if real_directory(&metadata) && old {
-            stale.push(bin_dir.join(name));
+            stale.push(stage);
         }
     }
-    Ok(remove_stages(stale))
+    Ok(remove_stages(stale, nt::delete_tree))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -256,11 +264,10 @@ pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Resul
 /// Remove the listed stages and return how many went. Runs after the listing: removing
 /// entries mid-listing can make it skip others.
 #[cfg(any(unix, windows))]
-fn remove_stages(stale: Vec<PathBuf>) -> usize {
+fn remove_stages<T>(stale: Vec<T>, remove: impl Fn(&T) -> io::Result<()>) -> usize {
     let mut removed = 0;
-    for path in stale {
-        // std's remove_dir_all removes a symbolic link itself and never follows one inside.
-        match fs::remove_dir_all(&path) {
+    for stage in stale {
+        match remove(&stage) {
             Ok(()) => removed += 1,
             Err(error) => tracing::warn!(
                 error_kind = ?error.kind(),

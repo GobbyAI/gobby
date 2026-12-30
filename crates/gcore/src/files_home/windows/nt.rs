@@ -21,13 +21,14 @@ use windows_sys::Win32::Foundation::{
     STATUS_NO_MORE_FILES, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo,
-    FlushFileBuffers, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
-    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NONE,
+    CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
+    FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetFullPathNameW, OPEN_EXISTING, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -388,6 +389,38 @@ pub(crate) fn delete(handle: &impl AsRawHandle) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Deletes the directory `directory` names and everything below it, when the handle closes. The
+/// handle needs `DELETE` access. Every entry is opened below its held parent and deleted on that
+/// handle, so a renamed or replaced name never redirects it. A reparse point is deleted itself.
+pub(crate) fn delete_tree(directory: &impl AsRawHandle) -> io::Result<()> {
+    // Reopened from the handle, and closed before the directory itself is deleted.
+    let held = open_at(
+        directory,
+        &[],
+        DIRECTORY_ACCESS,
+        SHARE_ALL,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE,
+    )?;
+    let mut names = Vec::new();
+    let mut listing = Listing::open(&held)?;
+    while let Some(name) = listing.next_name()? {
+        names.push(name);
+    }
+    drop(listing);
+    for name in names {
+        let child = open_at(&held, &entry_name(&name)?, DELETE, SHARE_ALL, FILE_OPEN, 0)?;
+        let info = info(&child)?;
+        if info.is_directory() && !info.is_reparse() {
+            delete_tree(&child)?;
+        } else {
+            delete(&child)?;
+        }
+    }
+    drop(held);
+    delete(directory)
 }
 
 /// Flushes `handle`'s buffers to the device.
