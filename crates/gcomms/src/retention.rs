@@ -12,6 +12,25 @@ use uuid::Uuid;
 
 use crate::store::StoreError;
 
+mod orphans;
+
+pub use orphans::sweep_orphan_files;
+
+/// Current attachment locators across all machines sharing the communications hub.
+pub async fn referenced_attachment_paths(pool: &Pool) -> Result<Vec<String>, StoreError> {
+    pool.transaction(None, async |tx| {
+        tx.query(
+            "SELECT local_path FROM comms_attachments WHERE local_path IS NOT NULL",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|row| Ok(row.try_get(0)?))
+        .collect()
+    })
+    .await
+}
+
 /// Python's `_COMMS_CLEANUP_BATCH_LIMIT` (`src/gobby/runner_maintenance/messaging.py:15`).
 pub const BATCH_LIMIT: i64 = 500;
 

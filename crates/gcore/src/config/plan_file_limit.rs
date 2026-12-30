@@ -1,17 +1,24 @@
-//! The native plan reader's byte budget. Production registry admission belongs to S3-DELETE,
-//! after the last Python reader that refuses unknown shared configuration keys is withdrawn.
+//! The native plan reader's byte budget. Deploy the registry key and the Python
+//! config field in the same generation so both readers accept stored values.
 
 use serde_json::Value;
 
-pub const KEY: &str = "gobby-tasks.plan_file_max_bytes";
-pub const DEFAULT: u64 = 8 * 1024 * 1024;
-pub const MINIMUM: u64 = 1;
-pub const MAXIMUM: u64 = 64 * 1024 * 1024;
+use super::runtime_contract::exact_key_default;
 
-/// Resolve one published value, applying the bounded default to missing or invalid data.
+pub const KEY: &str = "gobby-tasks.plan_file_max_bytes";
+
+/// Resolve a published integer, saturating at the largest representable byte count.
 pub fn effective(value: Option<&Value>) -> u64 {
-    value
+    if let Some(value) = value {
+        if let Some(bytes) = value.as_u64() {
+            return bytes;
+        }
+        // The carrier has already validated that a published value is an integer.
+        if value.as_f64().is_some_and(|bytes| bytes >= u64::MAX as f64) {
+            return u64::MAX;
+        }
+    }
+    exact_key_default(KEY)
         .and_then(Value::as_u64)
-        .filter(|bytes| (MINIMUM..=MAXIMUM).contains(bytes))
-        .unwrap_or(DEFAULT)
+        .expect("the plan file limit has a registered unsigned default")
 }

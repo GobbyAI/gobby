@@ -23,7 +23,7 @@ pub use seam::{
 
 use crate::{
     config::{CapturedConfigRow, EmbeddingConfig},
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::{Pool, Transaction, TransactionError},
 };
 
 /// A projection source and its corresponding Qdrant collection kind.
@@ -121,9 +121,31 @@ impl EmbeddingGenerationSnapshot {
 
     async fn read_keys(pool: &Pool, keys: &[&str]) -> Result<Self, EmbeddingGenerationError> {
         pool.transaction(None, async |transaction| {
-            let rows = transaction
-                .query(
-                    "SELECT s.revision, c.key,
+            Self::read_snapshot(transaction, keys).await
+        })
+        .await
+    }
+
+    /// Revalidate the serving snapshot under a configuration revision lock.
+    pub async fn read_locked(
+        transaction: &Transaction<'_>,
+    ) -> Result<Self, EmbeddingGenerationError> {
+        transaction
+            .query_one(
+                "SELECT revision FROM config_state WHERE id IS TRUE FOR SHARE",
+                &[],
+            )
+            .await?;
+        Self::read_snapshot(transaction, managed::SNAPSHOT_KEYS).await
+    }
+
+    async fn read_snapshot(
+        transaction: &Transaction<'_>,
+        keys: &[&str],
+    ) -> Result<Self, EmbeddingGenerationError> {
+        let rows = transaction
+            .query(
+                "SELECT s.revision, c.key,
                             CASE WHEN NOT c.is_secret OR c.key = ANY($2::text[])
                                  THEN c.value::text END,
                             c.revision
@@ -131,39 +153,37 @@ impl EmbeddingGenerationSnapshot {
                      LEFT JOIN config_store AS c
                          ON c.key = ANY($1::text[])
                      WHERE s.id IS TRUE",
-                    &[&keys, &managed::LIFECYCLE_KEYS],
-                )
-                .await?;
-            let revision = rows
-                .first()
-                .ok_or(EmbeddingGenerationError::InvalidSnapshot)?
-                .get(0);
-            let mut snapshot = Self::from_rows(revision, Vec::with_capacity(rows.len()));
-            for row in rows {
-                if let Some(key) = row.get::<_, Option<String>>(1) {
-                    let revision = row.get(3);
-                    if let Some(value) = row.get::<_, Option<String>>(2) {
-                        snapshot.rows.push(EmbeddingConfigRow {
-                            key,
-                            value: serde_json::from_str(&value)
-                                .map_err(|_| EmbeddingGenerationError::InvalidSnapshot)?,
-                            revision,
-                        });
-                    } else {
-                        // Keep the presence and revision, without reading the secret value.
-                        snapshot.excluded_rows.push(CapturedConfigRow {
-                            key,
-                            value: String::new(),
-                            is_secret: true,
-                            revision,
-                        });
-                    }
+                &[&keys, &managed::LIFECYCLE_KEYS],
+            )
+            .await?;
+        let revision = rows
+            .first()
+            .ok_or(EmbeddingGenerationError::InvalidSnapshot)?
+            .get(0);
+        let mut snapshot = Self::from_rows(revision, Vec::with_capacity(rows.len()));
+        for row in rows {
+            if let Some(key) = row.get::<_, Option<String>>(1) {
+                let revision = row.get(3);
+                if let Some(value) = row.get::<_, Option<String>>(2) {
+                    snapshot.rows.push(EmbeddingConfigRow {
+                        key,
+                        value: serde_json::from_str(&value)
+                            .map_err(|_| EmbeddingGenerationError::InvalidSnapshot)?,
+                        revision,
+                    });
+                } else {
+                    // Keep the presence and revision, without reading the secret value.
+                    snapshot.excluded_rows.push(CapturedConfigRow {
+                        key,
+                        value: String::new(),
+                        is_secret: true,
+                        revision,
+                    });
                 }
             }
-            snapshot.validate()?;
-            Ok(snapshot)
-        })
-        .await
+        }
+        snapshot.validate()?;
+        Ok(snapshot)
     }
 }
 

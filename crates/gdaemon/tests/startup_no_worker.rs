@@ -43,6 +43,9 @@ use uuid::Uuid;
 #[path = "startup_no_worker/memory_coordination.rs"]
 mod memory_coordination;
 
+#[path = "startup_no_worker/active_config.rs"]
+mod active_config;
+
 #[path = "startup_no_worker/memory_reads.rs"]
 mod memory_reads;
 

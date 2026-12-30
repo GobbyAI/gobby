@@ -57,6 +57,7 @@ pub(crate) struct ContextHandles {
     config_publisher: Arc<ConfigEpochPublisher>,
     config: watch::Receiver<ConfigEpoch>,
     pub(crate) serve_pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
+    pub(crate) home: PathBuf,
 }
 
 impl ContextHandles {
@@ -68,6 +69,7 @@ impl ContextHandles {
             config_publisher,
             config,
             serve_pool: None,
+            home: PathBuf::new(),
         }
     }
 
@@ -80,7 +82,7 @@ impl ContextHandles {
             budget: None,
             serve_pool: self.serve_pool.clone(),
             config: self.config.clone(),
-            home: PathBuf::new(),
+            home: self.home.clone(),
             degraded: DegradedServices::default(),
             config_publisher: Arc::clone(&self.config_publisher),
             startup: None,

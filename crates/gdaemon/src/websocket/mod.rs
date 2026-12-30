@@ -14,6 +14,7 @@ mod connection;
 mod dispatch;
 pub(crate) mod lifetime;
 pub mod publish;
+mod queue_budget;
 pub mod registry;
 mod scheduler;
 pub mod subscriptions;

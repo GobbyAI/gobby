@@ -480,10 +480,12 @@ async fn telegram_ingress_and_keyboard_reject_untrusted_inputs() -> Result<()> {
             );
         }
     }
-    for action in ["ask_user_question", "agent_target"] {
+    // The daemon answers the agent menu itself, and refuses it in a group.
+    for (action, settled) in [("ask_user_question", 1), ("agent_target", 0)] {
         let before = fixture.settlements();
         let token = fixture.keyboard(None, action, 100).await?;
-        fixture
+        let ((source, rows), config, written) = group_state(&fixture).await?;
+        let malformed = fixture
             .press(
                 Webhook,
                 &token,
@@ -493,19 +495,20 @@ async fn telegram_ingress_and_keyboard_reject_untrusted_inputs() -> Result<()> {
                 Some(Value::Null),
             )
             .await?;
-        assert_eq!(
-            fixture.settlements(),
-            before,
-            "a malformed field cannot represent no topic"
-        );
-        fixture
+        assert_eq!(malformed, 0, "a malformed field cannot represent no topic");
+        assert_eq!(fixture.settlements(), before, "{action}");
+        let bound = fixture
             .press(Webhook, &token, 4212, CALLBACK_CHAT, CALLBACK_MESSAGE, None)
             .await?;
-        assert_eq!(
-            fixture.settlements(),
-            before + 1,
-            "a bound no-topic scope stays usable"
-        );
+        assert_eq!(bound, 1, "a bound no-topic scope stays usable");
+        assert_eq!(fixture.settlements(), before + settled, "{action}");
+        if action == "agent_target" {
+            assert_eq!(
+                group_state(&fixture).await?,
+                ((source, rows + 2), config, written + 1),
+                "a group press is stored and refused once, and changes no target"
+            );
+        }
     }
     callback_authorization_races(&fixture).await?;
 
@@ -545,6 +548,25 @@ async fn callback_state(fixture: &CallbackRig) -> Result<(Value, i64)> {
         )
         .await?;
     Ok((row.get(0), row.get(1)))
+}
+
+/// All that an agent menu press could change: the stored messages, the channel's settings with
+/// its chosen agents, and the messages sent or edited in Telegram.
+async fn group_state(fixture: &CallbackRig) -> Result<((Value, i64), Value, usize)> {
+    let messages = callback_state(fixture).await?;
+    let connection = fixture.rig.pool.get().await?;
+    let row = connection
+        .query_one(
+            "SELECT config_json FROM comms_channels WHERE id = $1",
+            &[&fixture.channel.id],
+        )
+        .await?;
+    let ledger = fixture.ledger.0.lock().unwrap();
+    let written = ledger
+        .iter()
+        .filter(|(_, method, _)| method == "sendMessage" || method.starts_with("editMessage"))
+        .count();
+    Ok((messages, row.get(0), written))
 }
 
 async fn callback_authorization_races(fixture: &CallbackRig) -> Result<()> {

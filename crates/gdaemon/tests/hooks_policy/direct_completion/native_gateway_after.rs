@@ -33,6 +33,9 @@ use crate::hooks_policy::inline_mcp::{NATIVE_TOOL, SUCCEEDED, SeenLog, recorded_
 use crate::hooks_policy::run_successor::{self, Break, FOREIGN_RUN, run_claims};
 use crate::hooks_policy::stored_step;
 
+#[path = "native_gateway_after/operator.rs"]
+mod operator;
+
 const READY: &str = "fixture_ready";
 const FAILURE: &str = "fixture execution failed";
 const PENDING_NOTICE: &str = "enforce_pending_step_transition_notice";
@@ -176,10 +179,13 @@ impl Harness {
     }
 
     fn seed_step(&self) -> Result<()> {
-        let mut admin = connect_readwrite_without_grant(self.hub.database.url())?;
+        Self::seed_step_in(&self.hub)
+    }
+
+    fn seed_step_in(hub: &Hub) -> Result<()> {
+        let mut admin = connect_readwrite_without_grant(hub.database.url())?;
         const PARENT: &str = "22222222-3333-4444-8555-6666666666f1";
-        self.hub
-            .session(PARENT, "fixture-after-parent", HUB, "claude", PROJECT)?;
+        hub.session(PARENT, "fixture-after-parent", HUB, "claude", PROJECT)?;
         admin.execute(
             "WITH run AS (
                  INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, prompt, status)

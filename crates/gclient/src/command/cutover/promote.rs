@@ -109,6 +109,6 @@ pub(super) fn promotion_error(error: &str, report: &SwapReport) -> String {
     message
 }
 
-fn recover_start(error: String) -> String {
+pub(super) fn recover_start(error: String) -> String {
     format!("{error}. After resolving this failure, run `gobby start`.")
 }

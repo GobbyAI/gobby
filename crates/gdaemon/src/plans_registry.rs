@@ -14,7 +14,10 @@ const DESCRIPTION: &str = "Plan management - DB-backed plan registry and coverag
 const PROJECT_FORMS: &str = "project name, UUID, or absolute path of a registered project's checkout (main checkout or linked worktree)";
 const PROJECT: &str = "Accepts a project name, UUID, or absolute path of a registered project's checkout (main checkout or linked worktree).";
 
-pub(crate) struct PlansTools(pub Arc<Pool>);
+pub(crate) struct PlansTools(
+    pub Arc<Pool>,
+    pub tokio::sync::watch::Receiver<gobby_core::family::ConfigEpoch>,
+);
 
 #[derive(Clone, Copy)]
 enum Verb {
@@ -26,11 +29,15 @@ enum Verb {
     Regenerate,
     Delete,
     Validate,
+    ListReviewEvidence,
 }
 
 impl Verb {
     fn is_write(self) -> bool {
-        !matches!(self, Self::Get | Self::List | Self::Validate)
+        !matches!(
+            self,
+            Self::Get | Self::List | Self::Validate | Self::ListReviewEvidence
+        )
     }
 
     fn default_error(self) -> &'static str {
@@ -43,6 +50,7 @@ impl Verb {
             Self::Regenerate => "regenerate_manifest_failed",
             Self::Delete => "invalid_ref",
             Self::Validate => "invalid_plan_path",
+            Self::ListReviewEvidence => "review_evidence_failed",
         }
     }
 
@@ -110,8 +118,19 @@ impl Verb {
                 "Validate a plan file against the Plan-Coverage Contract. Mirrors gobby-tasks-ops:validate_plan_file so plan-related callers do not have to cross server boundaries.",
                 json!({"type": "object", "properties": {
                     "plan_file": {"type": "string", "description":
-                        "Plan file path (absolute or relative to the caller project root)"}
+                        "Plan file path (absolute or relative to the caller project root)"},
+                    "project": project,
+                    "mode": {"type": "string", "enum": ["standard", "expansion"]}
                 }, "required": ["plan_file"]}),
+            ),
+            Self::ListReviewEvidence => (
+                "list_plan_review_evidence",
+                "List recent plan review evidence for the verified caller project.",
+                json!({"type": "object", "properties": {
+                    "plan_path": text,
+                    "live": {"type": "boolean", "default": false},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}
+                }}),
             ),
         }
     }
@@ -128,17 +147,25 @@ impl ToolFamily for PlansTools {
             Verb::Regenerate,
             Verb::Delete,
             Verb::Validate,
+            Verb::ListReviewEvidence,
         ]
         .into_iter()
         .map(|verb| {
             let pool = Arc::clone(&self.0);
+            let config = self.1.clone();
             let (name, description, schema) = verb.definition();
             ToolDefinition::from_input_schema(name, description, schema, move |context, args| {
-                service::dispatch(Arc::clone(&pool), verb, context, args)
+                let limit = gobby_core::config::plan_file_limit::effective(
+                    config
+                        .borrow()
+                        .active_values
+                        .get(gobby_core::config::plan_file_limit::KEY),
+                );
+                service::dispatch(Arc::clone(&pool), verb, context, args, limit)
             })
             .read_only(!verb.is_write())
         })
-        .chain(review_rounds::definitions(&self.0))
+        .chain(review_rounds::definitions(&self.0, &self.1))
         .collect();
         ToolServer::new(SERVER, DESCRIPTION, definitions)
     }

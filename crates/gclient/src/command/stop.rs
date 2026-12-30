@@ -120,7 +120,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
     .await
 }
 
-async fn run_with_admission(
+pub(super) async fn run_with_admission(
     arguments: &[String],
     context: &OperatorContext,
     admission: impl FnOnce() -> Option<&'static str>,
