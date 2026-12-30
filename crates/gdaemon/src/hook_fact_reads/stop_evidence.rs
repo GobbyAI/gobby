@@ -9,6 +9,7 @@ use gobby_runtime::classifier::ValidationDetectionConfig;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
+use gobby_tasks::git::registered_overlay;
 use gobby_workflows::engine::StopSessionRow;
 use gobby_workflows::engine::observers::Read;
 use gobby_workflows::evidence::{TranscriptEvidenceReads, TranscriptScope};
@@ -97,26 +98,40 @@ impl<B: NodeCheckoutBackend + Send + 'static> HookFactReads<B> {
         if !root.is_absolute() || Instant::now() >= deadline {
             return Read::Unavailable;
         }
-        let Ok(Ok(checkouts)) =
-            tokio::time::timeout_at(deadline.into(), checkouts_for_machine(&self.pool, machine))
-                .await
-        else {
+        let registered = tokio::time::timeout_at(
+            deadline.into(),
+            self.is_registered_root(machine, project_path),
+        );
+        let Ok(Some(true)) = registered.await else {
             return Read::Unavailable;
         };
         let project = self.project;
-        let Some(checkout) = checkouts.into_iter().find(|row| {
-            row.root_path == project_path && row.project_id.parse::<Uuid>() == Ok(project)
-        }) else {
-            return Read::Unavailable;
-        };
-        let work = tokio::task::spawn_blocking(move || {
-            read_registered_metadata(Path::new(&checkout.root_path), project, deadline)
-        });
+        let root = root.to_owned();
+        let work =
+            tokio::task::spawn_blocking(move || read_registered_metadata(&root, project, deadline));
         tokio::time::timeout_at(deadline.into(), work)
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or(Read::Unavailable)
+    }
+
+    /// Whether `path` is exactly a registered checkout, worktree or clone of this project on
+    /// `machine`; `None` when the hub did not answer.
+    async fn is_registered_root(&self, machine: Uuid, path: &str) -> Option<bool> {
+        let checkouts = checkouts_for_machine(&self.pool, machine).await.ok()?;
+        if checkouts
+            .iter()
+            .any(|row| row.root_path == path && row.project_id.parse::<Uuid>() == Ok(self.project))
+        {
+            return Some(true);
+        }
+        let client = self.pool.get().await.ok()?;
+        let (machine, project) = (machine.to_string(), self.project.to_string());
+        let overlay = registered_overlay(&client, &machine, &project, path)
+            .await
+            .ok()?;
+        Some(overlay.as_deref() == Some(path))
     }
 
     pub(super) async fn read_stop_transcript(
