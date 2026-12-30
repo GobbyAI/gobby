@@ -12271,3 +12271,10 @@ Differences from Python:
 Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
 
 Follow-up: #27597.
+
+### #27610 Project settings at a Stop
+
+- A Stop reads the project settings of the session's own folder: the main checkout, or a worktree or clone registered for the same project and machine, in any status.
+- **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
+- **No answer:** a deadline, a lock timeout or a database error leaves the facts unknown, and the rules block.
+- Warnings of `gobby_workflows` now reach the daemon log and the errors log.

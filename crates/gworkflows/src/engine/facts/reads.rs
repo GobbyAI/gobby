@@ -264,7 +264,8 @@ pub trait FactReads: Send + Sync {
     /// The host's typed validation settings with daemon defaults applied.
     fn found_work_validation_settings(&self) -> BoxFut<'_, Read<ValidationDetectionConfig>>;
 
-    /// Missing proves project metadata is absent. Unavailable includes admission refusal.
+    /// Missing means the validation defaults apply: the metadata is absent or cannot be used.
+    /// Unavailable means the read got no answer.
     fn found_work_project_metadata<'a>(
         &'a self,
         project_path: &'a str,
