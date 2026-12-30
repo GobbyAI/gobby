@@ -3,19 +3,19 @@
 //! Stricter than Python, which checks the chat, the message and the button but never the
 //! presser. A sender the channel admits may answer a decision only when:
 //!
-//! - they are the channel's operator: the one entry of `allow_from`, matched by the sender id
-//!   Telegram delivers and never by a name, on a channel with an operator project; or
+//! - the channel's `allow_from` names them, matched by the sender id Telegram delivers and never
+//!   by a name; `*` names nobody; or
 //! - the decision was asked by their own comms session, in their private chat.
 //!
-//! A decision whose asking session is gone is answered by nobody, because its answer would
-//! reach no one.
+//! A decision whose asking session is gone is answered by nobody: the answer would be stored
+//! under that session, which the database refuses, in Python too.
 
 use gobby_core::postgres_pool::{Pool, Transaction};
 use serde_json::{Map, json};
 use uuid::Uuid;
 
 use crate::adapter::InboundMessage;
-use crate::inbound_access::{allowed_senders, evaluate_group_message, operator_sender};
+use crate::inbound_access::{allowed_senders, evaluate_group_message};
 use crate::model::ChannelConfig;
 use crate::store::{self, StoreError};
 
@@ -70,7 +70,7 @@ impl Press {
         let Some(asker) = asker else {
             return Ok(false);
         };
-        if operator_sender(&channel).as_ref() == Some(&self.sender_id) {
+        if allowed_senders(&channel.config_json).contains(&self.sender_id) {
             return Ok(true);
         }
         if !is_private(&self.sender_id, &self.chat_id, self.in_topic)

@@ -81,7 +81,7 @@ async fn running_peer() -> (Scratch, Arc<RunningClients>, TurnIdentity, String) 
     let (scratch, options, target) = fixture(false);
     let clients = Arc::new(RunningClients::default());
     let watchdog = clients
-        .start(target.clone(), start_peer(options))
+        .start(target.clone(), move |_| start_peer(options))
         .await
         .expect("launch peer");
     (scratch, clients, target, watchdog)
@@ -218,14 +218,14 @@ async fn host_stop_sees_a_reserved_start_and_duplicate_never_launches() {
     let starting = {
         let clients = clients.clone();
         let target = target.clone();
-        tokio::spawn(async move { clients.start(target, start_peer(options)).await })
+        tokio::spawn(async move { clients.start(target, move |_| start_peer(options)).await })
     };
     observe_file(&scratch, "starts").await;
     let original = clients
         .get(&target)
         .expect("register the launch before spawn");
     let duplicate = clients
-        .start::<()>(target.clone(), async { panic!("duplicate launch ran") })
+        .start::<(), _>(target.clone(), |_| async { panic!("duplicate launch ran") })
         .await;
     assert!(duplicate.is_err());
     let first = timeout(Duration::from_millis(25), clients.stop(&target)).await;
@@ -263,7 +263,7 @@ async fn stale_retirement_cannot_remove_a_replacement() {
     ));
     let (replacement, options, _) = fixture(false);
     clients
-        .start(target.clone(), start_peer(options))
+        .start(target.clone(), move |_| start_peer(options))
         .await
         .expect("launch replacement");
     let current = clients.get(&target).unwrap();

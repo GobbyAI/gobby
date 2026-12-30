@@ -13,25 +13,34 @@ use super::inputs::{Agents, ParentTask};
 use super::prompt::render_compile_prompt;
 
 const FEATURE: &str = "gobby-tasks.expansion.";
-// Replace with guarded repository excerpts and verification commands before activation.
-const GUARDED_REPOSITORY_CONTEXT: Option<&str> = None;
+
+pub(super) fn check_enabled(epoch: &ConfigEpoch) -> Result<()> {
+    ensure!(
+        epoch
+            .active_values
+            .get("gobby-tasks.expansion.enabled")
+            .and_then(Value::as_bool)
+            != Some(false),
+        "task expansion is disabled"
+    );
+    Ok(())
+}
+
+pub(super) struct ModelContext<'a> {
+    pub epoch: &'a ConfigEpoch,
+    pub repository: &'a str,
+}
 
 pub(super) async fn compile_model(
     pool: &Pool,
     generation: &TextGenerationService,
-    epoch: &ConfigEpoch,
+    context: ModelContext<'_>,
     run: &ExpansionRun,
     parent: &ParentTask,
     agents: &Agents,
     cancelled: watch::Receiver<bool>,
 ) -> Result<Value> {
-    let setting = |key: &str| epoch.active_values.get(&format!("{FEATURE}{key}"));
-    ensure!(
-        setting("enabled").and_then(Value::as_bool) != Some(false),
-        "task expansion is disabled"
-    );
-    let repository_context = GUARDED_REPOSITORY_CONTEXT
-        .context("model-backed expansion requires guarded repository context")?;
+    let setting = |key: &str| context.epoch.active_values.get(&format!("{FEATURE}{key}"));
     let user_key = setting("prompt_path")
         .and_then(Value::as_str)
         .filter(|key| !key.is_empty())
@@ -48,7 +57,7 @@ pub(super) async fn compile_model(
         "title": parent.title,
         "description": parent.description,
         "tdd_mode": true,
-        "context_str": repository_context,
+        "context_str": context.repository,
         "research_str": "",
     });
     let context = values

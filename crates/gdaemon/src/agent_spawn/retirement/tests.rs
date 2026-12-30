@@ -69,6 +69,7 @@ impl SpawnIo for DeadTerminal {
 
     fn local_endpoint<'a>(
         &'a self,
+        _: Uuid,
         _: &'a str,
         _: &'a str,
     ) -> BoxFut<'a, Result<Option<crate::agent_spawn::SpawnEndpoint>, &'static str>> {

@@ -157,11 +157,13 @@ struct Fixture {
 }
 
 fn write_bootstrap(home: &Path, url: &str, http: u16, ws: u16) -> Result<()> {
-    fs::write(
-        home.join("bootstrap.yaml"),
+    gobby_core::durable_file::durable_replace(
+        &home.join("bootstrap.yaml"),
         format!(
             "datastore_mode: remote\nhub_daemon_url: {url}\napi_key: {KEY}\ndaemon_port: {http}\nwebsocket_port: {ws}\nbind_host: 127.0.0.1\n"
-        ),
+        )
+        .as_bytes(),
+        0o600,
     )?;
     fs::write(home.join("machine_id"), uuid::Uuid::new_v4().to_string())?;
     Ok(())

@@ -688,7 +688,6 @@ impl ChannelAdapter for TelegramAdapter {
         Box::pin(self.send_transcript_once(part))
     }
 
-    /// Called once without a retry: after a wait the typing state can be out of date.
     fn send_typing<'a>(
         &'a self,
         conversation: &'a str,
@@ -699,11 +698,16 @@ impl ChannelAdapter for TelegramAdapter {
             if let Some(thread) = thread {
                 payload["message_thread_id"] = json!(outbound_thread_id(thread)?);
             }
-            confirmed(self.http()?.as_ref(), "sendChatAction", &payload).await
+            let http = self.http()?;
+            let method = "sendChatAction";
+            let answer = http
+                .post_json(method, &payload, None, &|wait| self.rate_limited(wait))
+                .await;
+            confirmed(&http, method, answer)
         })
     }
 
-    /// Called once without a retry, like the typing state.
+    /// Called once without a retry.
     fn set_reaction<'a>(
         &'a self,
         conversation: &'a str,
@@ -720,7 +724,9 @@ impl ChannelAdapter for TelegramAdapter {
                 .collect();
             let payload =
                 json!({"chat_id": conversation, "message_id": message_id, "reaction": shown});
-            confirmed(self.http()?.as_ref(), "setMessageReaction", &payload).await
+            let http = self.http()?;
+            let method = "setMessageReaction";
+            confirmed(&http, method, http.call_once(method, Some(&payload)).await)
         })
     }
 
@@ -907,13 +913,12 @@ fn without_description(error: TelegramHttpError) -> TelegramHttpError {
     }
 }
 
-/// Makes one call whose answer says only whether it worked.
-async fn confirmed(
+/// Reads the answer of a call that says only whether it worked.
+fn confirmed(
     http: &TelegramHttp,
-    method: &'static str,
-    payload: &Value,
+    method: &str,
+    answer: Result<Map<String, Value>, TelegramHttpError>,
 ) -> Result<(), AdapterError> {
-    let answer = http.call_once(method, Some(payload)).await;
     let answer = answer.map_err(http_error)?;
     if answer.get("ok").is_some_and(truthy) {
         return Ok(());

@@ -1,7 +1,4 @@
-use super::{
-    BindingError, BindingKey, ConversationBindings, Refusal, TELEGRAM, attachable, managed_kind,
-    owns_channel,
-};
+use super::{BindingError, BindingKey, ConversationBindings, TELEGRAM, attachable, managed_kind};
 use crate::model::ChannelConfig;
 use std::sync::Arc;
 use tokio::sync::OwnedMutexGuard;
@@ -54,10 +51,11 @@ impl TranscriptBindingGuard<'_> {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let Ok(session) = attachable(self.bindings.comms.session(session_id).await?) else {
+        // The project was checked when the session was attached; a later move keeps the link, as
+        // in Python.
+        if attachable(self.bindings.comms.session(session_id).await?).is_err() {
             return Ok(None);
-        };
-        let mut denied_project = false;
+        }
         for (key, stamp) in candidates {
             let Some(channel) = self.bindings.comms.channel(key.channel_id).await? else {
                 continue;
@@ -81,14 +79,8 @@ impl TranscriptBindingGuard<'_> {
                 stamp,
             };
             if self.if_current(&binding, || ()).is_some() {
-                if owns_channel(&binding.channel, &session) {
-                    return Ok(Some(binding));
-                }
-                denied_project = true;
+                return Ok(Some(binding));
             }
-        }
-        if denied_project {
-            return Err(Refusal::ProjectOwnership.into());
         }
         Ok(None)
     }

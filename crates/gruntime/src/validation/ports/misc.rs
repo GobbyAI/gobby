@@ -41,6 +41,7 @@ fn sections(name: &str) -> Option<Port> {
         "config.persistence.MemoryConfig.reject_removed_keys" => reject_removed_memory_keys,
         "config.persistence.MemoryConfig.validate_backend" => validate_memory_backend,
         "config.sessions.ContextHandoffConfig.validate_threshold_order" => validate_threshold_order,
+        "config.sessions.WakeReplayDelayConfig.validate_delay_order" => validate_wake_delay_order,
         // The `Literal` check refuses first, so the validator only sees allowed values.
         "config.skills.SkillsConfig.validate_injection_format" => |value| Ok(value.clone()),
         "config.tasks.WorkflowConfig.validate_timeout" => validate_workflow_timeout,
@@ -449,6 +450,13 @@ fn validate_threshold_order(config: &Json) -> Result<Json, String> {
         return error(
             "extended_block_tokens must be greater than or equal to extended_warn_tokens",
         );
+    }
+    Ok(config.clone())
+}
+
+fn validate_wake_delay_order(config: &Json) -> Result<Json, String> {
+    if integer(config, "min_seconds") > integer(config, "max_seconds") {
+        return error("min_seconds must be less than or equal to max_seconds");
     }
     Ok(config.clone())
 }

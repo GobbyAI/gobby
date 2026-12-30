@@ -544,6 +544,9 @@ mod oneshot_handoff_guard;
 #[path = "oneshot_hub_backup.rs"]
 mod oneshot_hub_backup;
 
+#[path = "oneshot_auth_credentials.rs"]
+mod oneshot_auth_credentials;
+
 #[path = "oneshot_pack.rs"]
 mod oneshot_pack;
 
@@ -558,6 +561,10 @@ mod oneshot_start_proof;
 
 #[path = "oneshot_status_read.rs"]
 mod oneshot_status_read;
+
+mod oneshot_secrets;
+#[path = "oneshot_token_ledger.rs"]
+mod oneshot_token_ledger;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;

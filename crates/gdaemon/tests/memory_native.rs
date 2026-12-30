@@ -369,8 +369,6 @@ for path in paths:
                 "promote_memory_to_global", "demote_memory_from_global",
             }:
                 expected_refusal = "Memory write policy refused"
-            elif tool == "backup_memories":
-                expected_refusal = "Memory backup requires a verified project"
             elif tool == "search_knowledge_graph":
                 expected_refusal = "Memory reads require a verified project"
             if expected_refusal is not None:

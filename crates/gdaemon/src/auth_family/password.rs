@@ -1,7 +1,8 @@
-//! Argon2id password verification over the canonical encoded hash, as Python's
-//! `verify_password_hash` does it. The daemon writes no password, so it hashes none.
+//! Argon2id password hashing and verification in the canonical Python format.
 
 use argon2::{Algorithm, Argon2, Block, Params, Version};
+use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+use rand::{RngCore as _, rngs::OsRng};
 
 use crate::front_door::admission::browser::constant_time_eq;
 
@@ -51,6 +52,22 @@ impl PasswordKdf for Argon2idKdf {
             .expect("Argon2id accepts a canonical salt and a bounded password");
         digest
     }
+}
+
+/// Hash an installed user's password with the same encoding used by web login.
+pub fn hash_password(password: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(!password.is_empty(), "Password must not be blank");
+    let mut salt = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut salt)
+        .map_err(|_| anyhow::anyhow!("Cannot generate a password salt"))?;
+    let digest = Argon2idKdf.derive(password.as_bytes(), &salt);
+    Ok(format!(
+        "{}${}${}",
+        CANONICAL_PREFIX.join("$"),
+        STANDARD_NO_PAD.encode(salt),
+        STANDARD_NO_PAD.encode(digest),
+    ))
 }
 
 /// Whether `password` matches `stored_hash`, which must be the canonical Argon2id

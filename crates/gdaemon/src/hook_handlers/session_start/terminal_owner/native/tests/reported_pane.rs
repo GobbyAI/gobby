@@ -86,7 +86,7 @@ fn scope() -> HookMutationScope {
 }
 
 /// What a hook of `cli` reports when its environment names `TERMINAL`.
-fn reported(cli: &LocalCliProof) -> Map<String, Value> {
+pub(super) fn reported(cli: &LocalCliProof) -> Map<String, Value> {
     let mut context = unnamed(cli);
     context.insert("gobby_terminal_id".into(), json!(TERMINAL));
     context.insert("gobby_pane_ref".into(), json!(PANE_REF));
@@ -103,7 +103,7 @@ fn unnamed(cli: &LocalCliProof) -> Map<String, Value> {
 }
 
 /// Records `shell` as the process of `TERMINAL`, its stamp moved by `shift` seconds.
-async fn run_in_pane(
+pub(super) async fn run_in_pane(
     store: &NativeTerminalStore,
     shell: &PaneCli,
     shift: f64,

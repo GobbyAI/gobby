@@ -378,7 +378,11 @@ async fn no_worker_runs_hub_config_readiness_content_then_start_hooks() {
         "the no-worker order: {}",
         describe(&result)
     );
-    assert_eq!(body()["done"], json!(true), "the start finished");
+    assert_eq!(
+        body()["done"],
+        json!(false),
+        "family preparation alone does not complete leased startup"
+    );
 }
 
 #[tokio::test(start_paused = true)]

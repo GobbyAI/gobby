@@ -211,7 +211,10 @@ fn production_families_with_broker(
     if let Some(backend) = deps.services.get::<super::external::ExternalBackend>() {
         families.push(Box::new(super::resource::ResourceTools(backend)));
     }
-    let mut tools = sessions::tools(&deps.pool);
+    let processor = Arc::new(sessions::TranscriptProcessorSlot::default());
+    let mut tools =
+        sessions::tools(&deps.pool).with_transcript_flusher(processor.status_line_flusher());
+    deps.services.insert_shared(processor);
     if let Some(port) = deps.composer_release.clone() {
         tools = tools.with_composer_release(port);
     }
@@ -321,9 +324,10 @@ fn production_families_with_broker(
         memory,
     )));
     #[cfg(unix)]
-    families.push(Box::new(crate::plans_registry::PlansTools(Arc::clone(
-        &deps.pool,
-    ))));
+    families.push(Box::new(crate::plans_registry::PlansTools(
+        Arc::clone(&deps.pool),
+        crate::family_start::install_config_channel(deps.services),
+    )));
     families.push(Box::new(crate::feedback_tools::FeedbackTools::new(
         gobby_obs::feedback::FeedbackReviewService::new(Arc::clone(&deps.pool), Default::default()),
     )));

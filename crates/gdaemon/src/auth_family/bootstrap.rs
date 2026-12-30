@@ -161,7 +161,7 @@ where
         )
         .await;
         let user_id = match verified {
-            Ok(Some(user_id)) => user_id,
+            Ok(Some((user_id, _))) => user_id,
             Ok(None) => {
                 self.limiter.record_failure(&client_id);
                 return json_response(StatusCode::UNAUTHORIZED, INVALID_CREDENTIALS_BODY);

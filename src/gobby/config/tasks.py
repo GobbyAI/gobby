@@ -126,6 +126,18 @@ class TaskExpansionConfig(FeatureDefaultConfig):
         gt=0,
         description="Maximum time in seconds for entire task expansion (default: 5 minutes)",
     )
+    repository_context_file_max_bytes: int = Field(
+        default=16_384,
+        ge=1,
+        le=1_048_576,
+        description="Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt",
+    )
+    repository_context_total_max_bytes: int = Field(
+        default=65_536,
+        ge=1,
+        le=8_388_608,
+        description="Maximum combined source bytes contributed by repository files to an expansion prompt",
+    )
     pattern_criteria: PatternCriteriaConfig = Field(
         default_factory=PatternCriteriaConfig,
         description="Pattern-specific validation criteria templates",
@@ -486,6 +498,11 @@ class GobbyTasksConfig(BaseModel):
     show_result_on_create: bool = Field(
         default=False,
         description="Show full task result on create_task (False = minimal output with just id)",
+    )
+    plan_file_max_bytes: int = Field(
+        default=8_388_608,
+        ge=1,
+        description="Maximum bytes the native plan reader accepts for one plan file",
     )
     file_extraction: FileExtractionConfig = Field(
         default_factory=FileExtractionConfig,

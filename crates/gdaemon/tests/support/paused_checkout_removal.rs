@@ -11,7 +11,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 #[derive(Default)]
-pub(super) struct PausedRemoval {
+pub(crate) struct PausedRemoval {
     effects: OnceLock<Arc<dyn MachineEffects>>,
     pub(super) entered: Arc<Notify>,
     pub(super) resume: Arc<Notify>,

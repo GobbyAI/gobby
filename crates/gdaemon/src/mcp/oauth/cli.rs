@@ -1,6 +1,6 @@
 //! Explicit hub-side operator login. This command is outside the daemon's default routing.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
@@ -206,6 +206,11 @@ async fn open_browser(authorization: Url) -> io::Result<()> {
     // parameters stay in memory and go directly to the browser over loopback.
     let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let launch_url = format!("http://{}/", relay.local_addr()?);
+    {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "{launch_url}");
+        let _ = stdout.flush();
+    }
     let mut launcher = if cfg!(target_os = "macos") {
         tokio::process::Command::new("open")
     } else if cfg!(target_os = "windows") {
@@ -215,12 +220,13 @@ async fn open_browser(authorization: Url) -> io::Result<()> {
     } else {
         tokio::process::Command::new("xdg-open")
     };
-    launcher
+    // The operator can open the relay manually if the OS launcher is unavailable.
+    let _ = launcher
         .arg(launch_url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()?;
+        .spawn();
     loop {
         let (mut socket, peer) = relay.accept().await?;
         if !peer.ip().is_loopback() {

@@ -145,10 +145,13 @@ impl ChannelAdapter for Admitting {
         &'a self,
         delivery: VerifiedTeamsDelivery<'a>,
     ) -> AdapterCall<'a, Vec<InboundMessage>> {
-        match self.admit() {
-            Ok(()) => self.instance.inbound_verified_teams(delivery),
-            Err(refused) => Box::pin(async move { Err(refused) }),
-        }
+        Box::pin(async move {
+            // Queue verified observations before admitting them. Retirement can refuse queued
+            // work, and admitted writes complete in order before the next one starts.
+            let _observation = self.instance.teams_observations.lock().await;
+            self.admit()?;
+            self.instance.inbound_verified_teams(delivery).await
+        })
     }
 
     fn acknowledge<'a>(&'a self, stored: &'a [InboundMessage]) -> AdapterCall<'a, ()> {

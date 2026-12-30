@@ -4,10 +4,9 @@
 //! The worker hands the deleted messages' attachment paths from `comms-messages` to
 //! `comms-message-attachment-files` through its per-attempt pass, and a native attempt has
 //! no shared slot. So the `comms-messages` step runs both: it deletes the rows, then
-//! unlinks their files. `comms-message-attachment-files` binds in the same cohort as a step
-//! that does nothing, so both bind or the worker keeps both. `delete_paths` cannot fail, so
-//! the row's skip rule reads the same. The row's AG-3 and COMMS-2 steps stay with the
-//! worker.
+//! unlinks their files and sweeps aged unreferenced attachments. The attachment-files step
+//! binds in the same cohort, so both bind or the worker keeps both. The row's AG-3 and COMMS-2
+//! steps stay with the worker.
 //!
 //! Named difference (coordinator ruling on order 4868): Python's `AttachmentManager()`
 //! creates the storage directory; this step never creates it. Python's two info lines and
@@ -21,6 +20,7 @@ use std::time::SystemTime;
 use chrono::{DateTime, TimeDelta, Utc};
 use gobby_comms::retention::{self, BATCH_LIMIT, RETENTION_DAYS};
 use gobby_comms::store::StoreError;
+use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::periodic::{
     AttemptContext, NativeContext, NativeFuture, NativeOutcome, NativeStep, NativeStop,
@@ -42,6 +42,8 @@ pub(super) const COHORT: &[(&str, &str)] = &[(GROUP, MESSAGES), (GROUP, ATTACHME
 
 /// Python's attachment directory under the daemon home (`AttachmentManager.__init__`).
 const STORAGE_DIR: &str = "comms_attachments";
+const RETENTION_DAYS_KEY: &str = "communications.retention_days";
+const BATCH_LIMIT_KEY: &str = "communications.retention_batch_limit";
 
 /// Accepts only [`CUT`]; the communications family's Native backend activates it.
 pub(super) fn cut_active(id: &str, _context: &NativeContext<'_>) -> bool {
@@ -63,6 +65,7 @@ pub(super) fn messages(context: &NativeContext<'_>) -> io::Result<Arc<dyn Native
     })?;
     Ok(Arc::new(Messages {
         lease,
+        family: family.clone(),
         home: context.home.to_owned(),
         clock: context.clock.unwrap_or(SystemTime::now),
     }))
@@ -74,6 +77,7 @@ pub(super) fn attachment_files(_context: &NativeContext<'_>) -> io::Result<Arc<d
 
 struct Messages {
     lease: RunLease,
+    family: FamilyContext,
     home: PathBuf,
     clock: fn() -> SystemTime,
 }
@@ -84,7 +88,10 @@ impl NativeStep for Messages {
     }
 
     fn run_attempt(&self, stop: NativeStop, context: Option<&AttemptContext>) -> NativeFuture {
-        let anchor = context.map_or_else(|| (self.clock)(), |context| context.utc_anchor);
+        let (epoch, anchor) = context.map_or_else(
+            || (self.family.config_epoch(), (self.clock)()),
+            |context| (context.epoch.clone(), context.utc_anchor),
+        );
         let lease = self.lease.clone();
         let home = self.home.clone();
         Box::pin(self.lease.clone().run(async move {
@@ -92,33 +99,72 @@ impl NativeStep for Messages {
                 return outcome(Ok(None));
             }
             // Python's `comms_messages` reports no count.
-            outcome(sweep(lease.pool(), home, anchor).await.map(|()| None))
+            outcome(
+                sweep(lease.pool(), home, anchor, &epoch)
+                    .await
+                    .map(|()| None),
+            )
         }))
     }
 }
 
 /// The worker's `comms_messages` then `comms_message_attachment_files`, under one cutoff. The
-/// files of a committed batch are unlinked even if the lease is lost after the commit: no row
-/// names them any more, so no later run would find them.
-async fn sweep(pool: &Pool, home: PathBuf, anchor: SystemTime) -> Result<(), String> {
+/// files of a committed batch are unlinked even if the lease is lost after the commit, so
+/// freshly written files tied to that batch do not have to age before cleanup.
+async fn sweep(
+    pool: &Pool,
+    home: PathBuf,
+    anchor: SystemTime,
+    epoch: &ConfigEpoch,
+) -> Result<(), String> {
     let machine_id = read_machine_id_from_home(&home).map_err(|error| error.to_string())?;
     let machine_id = Uuid::parse_str(&machine_id).map_err(|error| error.to_string())?;
-    let cutoff = DateTime::<Utc>::from(anchor) - TimeDelta::days(RETENTION_DAYS);
-    let (messages, paths) =
-        retention::delete_messages_before(pool, cutoff, BATCH_LIMIT, machine_id)
-            .await
-            .map_err(|error| store_error(&error))?;
+    let days = retention_setting(epoch, RETENTION_DAYS_KEY, RETENTION_DAYS, 3650)?;
+    let limit = retention_setting(epoch, BATCH_LIMIT_KEY, BATCH_LIMIT, BATCH_LIMIT)?;
+    let file_limit = usize::try_from(limit).map_err(|error| error.to_string())?;
+    let cutoff = DateTime::<Utc>::from(anchor) - TimeDelta::days(days);
+    let (messages, paths) = retention::delete_messages_before(pool, cutoff, limit, machine_id)
+        .await
+        .map_err(|error| store_error(&error))?;
     if messages > 0 {
         tracing::info!(target: "gobby.communications", "Comms message cleanup: removed {messages} old messages");
     }
     let storage = home.join(STORAGE_DIR);
-    let files = tokio::task::spawn_blocking(move || retention::delete_paths(&storage, &paths))
+    let row_storage = storage.clone();
+    let files = tokio::task::spawn_blocking(move || retention::delete_paths(&row_storage, &paths))
         .await
         .map_err(|error| error.to_string())?;
     if files > 0 {
         tracing::info!(target: "gobby.communications", "Comms attachment cleanup: removed {files} files for retained messages");
     }
+    let references = retention::referenced_attachment_paths(pool)
+        .await
+        .map_err(|error| store_error(&error))?;
+    let orphans = tokio::task::spawn_blocking(move || {
+        retention::sweep_orphan_files(&storage, cutoff, file_limit, references)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
+    if orphans > 0 {
+        tracing::info!(target: "gobby.communications", "Comms attachment cleanup: removed {orphans} aged unreferenced files");
+    }
     Ok(())
+}
+
+fn retention_setting(
+    epoch: &ConfigEpoch,
+    key: &str,
+    default: i64,
+    max: i64,
+) -> Result<i64, String> {
+    match epoch.active_values.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_i64()
+            .filter(|value| (1..=max).contains(value))
+            .ok_or_else(|| format!("invalid communications retention setting: {key}")),
+    }
 }
 
 /// A store failure as Python's `str(e)` reads the driver error: the server's message.
