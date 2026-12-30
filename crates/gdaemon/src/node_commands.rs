@@ -57,6 +57,7 @@ literal_string!(StaleReportCode, "stale_report");
 
 pub(crate) mod checkout_read;
 mod frame_dispatch;
+pub mod mcp;
 pub mod skills;
 mod workspace;
 pub mod workspace_bind;
