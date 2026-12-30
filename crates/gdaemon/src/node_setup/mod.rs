@@ -2,3 +2,4 @@
 
 pub mod binaries;
 pub mod release;
+pub mod service;
