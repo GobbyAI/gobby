@@ -12089,6 +12089,15 @@ Native related-memory lookup uses the verified session or agent project for conf
 - Difference from Python: a stagnant session is quiet while it has a stored subscription to an agent run, pipeline or expansion that can still end, or that ended at most 600 seconds ago. Python asks its in-memory registry, which forgets the wait at the notice and after a restart. The 600 seconds are the stagnation threshold, counted from the end. They cover a notice that has not arrived yet, and one whose subscription was not deleted after it was stored; a leftover subscription protects no longer than that.
 - `find_stuck` takes the host's awake seconds from its caller, because Rust has no clock yet that leaves out host sleep (Python #23772). The step must supply it.
 
+### #27256 Termination retry and initialization timeout of the agent monitor
+
+- The native `reconcile-pending-terminations` and `initialization-timeout` steps are registered under `CP-WAVE2-CUT` and dormant. They may go live only together with `terminal-run-sessions`, `unhealthy-agents` and `completed-task-agents`: the unhealthy-run sweep carries out what they leave, and `terminal-run-sessions` frees the ended run's task, up to one pass later.
+- A recorded termination whose terminal has exited ends the run. Python logs a warning and leaves the run.
+- A recorded termination of a run without a terminal is left to the unhealthy-run sweep, with a warning.
+- An uninitialized run whose own process still runs and that has no terminal only gets the fail intent. The unhealthy-run sweep sends SIGTERM about 60 seconds later and then ends the run. Python sends SIGTERM and fails the run at once.
+- An uninitialized run whose own process still runs under an exited terminal gets no signal and no ending from the timeout step. On the usual path neither Python nor Rust stops such a process, because the health sweep ends the run first.
+- The retry counts the child session's transcript for at most 5 seconds. A transcript that cannot be counted raises no counter, so it never completes a run.
+
 ### #27264 Activation condition: the chat config host
 
 - Production supplies no chat config host (`ChatRuntime::with_config_host`), so a chat turn that carries a mode is refused. Native Telegram chat stays off until it does (#27506).
