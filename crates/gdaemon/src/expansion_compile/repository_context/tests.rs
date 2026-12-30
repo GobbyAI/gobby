@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -31,6 +32,11 @@ fn repo() -> Result<TempDir> {
     let dir = tempfile::tempdir()?;
     git(dir.path(), &["init", "--quiet"])?;
     Ok(dir)
+}
+
+fn hold_fixture_root(root: &Path) -> Result<OwnedFd> {
+    Target::hold_root(&root.canonicalize()?)
+        .map_err(|error| anyhow::anyhow!("could not hold fixture checkout: {error:?}"))
 }
 
 fn place(root: &Path, path: &str, content: &[u8], tracked: bool) -> Result<()> {
@@ -74,7 +80,7 @@ async fn only_tracked_regular_files_reach_context() -> Result<()> {
         .into_iter()
         .chain(omitted)
         .collect::<Vec<_>>();
-    let report = collect_files(&Target::hold_root(&root.canonicalize()?)?, &paths, ROOM).await?;
+    let report = collect_files(&hold_fixture_root(root)?, &paths, ROOM).await?;
     assert!(report.prompt.contains("accepted.rs"));
     assert!(report.prompt.contains("included_source"));
     assert!(report.prompt.contains("2 not tracked"));
@@ -121,12 +127,7 @@ async fn sensitive_path_groups_are_counted_without_names_or_bytes() -> Result<()
         place(root, path, b"omitted_fixture_bytes", true)?;
     }
     let candidates = ["script.rs"].into_iter().chain(paths).collect::<Vec<_>>();
-    let report = collect_files(
-        &Target::hold_root(&root.canonicalize()?)?,
-        &candidates,
-        ROOM,
-    )
-    .await?;
+    let report = collect_files(&hold_fixture_root(root)?, &candidates, ROOM).await?;
     assert!(report.prompt.contains("visible_source"));
     assert!(report.prompt.contains("16 sensitive name"));
     assert!(!report.prompt.contains("omitted_fixture_bytes"));
@@ -146,7 +147,7 @@ async fn caps_omit_whole_files_and_encoding_failures() -> Result<()> {
     place(root, "overflow.rs", b"last", true)?;
     place(root, "fits.rs", b"ok", true)?;
     let report = collect_files(
-        &Target::hold_root(&root.canonicalize()?)?,
+        &hold_fixture_root(root)?,
         &[
             "first.rs",
             "oversize.rs",
@@ -191,12 +192,7 @@ async fn repeated_mentions_do_not_take_a_file_slot() -> Result<()> {
         .into_iter()
         .chain(paths.iter().map(String::as_str))
         .collect::<Vec<_>>();
-    let report = collect_files(
-        &Target::hold_root(&root.canonicalize()?)?,
-        &candidates,
-        ROOM,
-    )
-    .await?;
+    let report = collect_files(&hold_fixture_root(root)?, &candidates, ROOM).await?;
     assert_eq!(report.prompt.matches("### ").count(), 8);
     assert!(report.prompt.contains("file-7.rs"));
     assert!(!report.prompt.contains("file-8.rs"));
