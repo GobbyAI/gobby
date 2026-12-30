@@ -360,6 +360,10 @@ fn a_kind_that_cannot_be_reinstalled_keeps_its_rows() -> anyhow::Result<()> {
     for kind in ["agents", "rules", "variables"] {
         others.push((kind, hub.owned(kind)?));
     }
+    // The trigger drifts the catalog. Under a daemon's claim the sync leaves the schema step out,
+    // so it reaches the reinstall.
+    let _daemon =
+        claim_pid_file(&hub.home.path().join("gobby.pid"), Role::Daemon)?.expect("free claim");
 
     let output = hub.sync(&["--reinstall", "all", "--force"])?;
 
@@ -478,7 +482,7 @@ fn templates_in_the_gobby_home_are_published_as_the_users_own() -> anyhow::Resul
 fn an_empty_hub_is_prepared_only_under_the_daemon_claim() -> anyhow::Result<()> {
     let mut hub = Hub::new(empty_database().expect("test hub"))?;
     let pid_file = hub.home.path().join("gobby.pid");
-    let mut claim = claim_pid_file(&pid_file, Role::Daemon)?.expect("free claim");
+    let claim = claim_pid_file(&pid_file, Role::Daemon)?.expect("free claim");
 
     let refused = hub.sync(&[])?;
 
@@ -486,7 +490,7 @@ fn an_empty_hub_is_prepared_only_under_the_daemon_claim() -> anyhow::Result<()> 
     let projects = "SELECT to_regclass('projects') IS NOT NULL";
     assert!(!hub.client.query_one(projects, &[])?.get::<_, bool>(0));
 
-    claim.release();
+    // Dropping the claim also removes gobby.pid, which names this live process.
     drop(claim);
     let output = hub.sync(&[])?;
 
