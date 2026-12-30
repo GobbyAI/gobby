@@ -556,9 +556,7 @@ fn allowed_relative(path: &Path) -> bool {
         && path.components().all(|component| match component {
             Component::Normal(name) => {
                 let name = name.as_encoded_bytes();
-                !name.eq_ignore_ascii_case(b".git")
-                    && !name.eq_ignore_ascii_case(b".gobby")
-                    && !name.iter().any(u8::is_ascii_control)
+                !name.eq_ignore_ascii_case(b".git") && !name.iter().any(u8::is_ascii_control)
             }
             _ => false,
         })

@@ -74,28 +74,60 @@ async fn only_tracked_regular_files_reach_context() -> Result<()> {
         "nested/child.rs",
         "../outside.rs",
         ".git/config",
-        ".gobby/private.rs",
     ];
-    let paths = ["accepted.rs"]
+    let paths = ["accepted.rs", ".gobby/private.rs"]
         .into_iter()
         .chain(omitted)
         .collect::<Vec<_>>();
     let report = collect_files(&hold_fixture_root(root)?, &paths, ROOM).await?;
     assert!(report.prompt.contains("accepted.rs"));
     assert!(report.prompt.contains("included_source"));
+    assert!(report.prompt.contains(".gobby/private.rs\ngobby_source"));
     assert!(report.prompt.contains("2 not tracked"));
     assert!(report.prompt.contains("2 unreadable"));
-    assert!(report.prompt.contains("3 excluded path"));
+    assert!(report.prompt.contains("2 excluded path"));
     for path in omitted {
         assert!(!report.prompt.contains(path));
     }
-    for content in [
-        "untracked_source",
-        "ignored_source",
-        "alternate_source",
-        "gobby_source",
-    ] {
+    for content in ["untracked_source", "ignored_source", "alternate_source"] {
         assert!(!report.prompt.contains(content));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gobby_files_still_require_tracking_and_a_non_sensitive_name() -> Result<()> {
+    let checkout = repo()?;
+    let root = checkout.path();
+    let plan = ".gobby/plans/implementation.md";
+    let untracked = ".gobby/plans/local-notes.md";
+    let sensitive = ".gobby/plans/SECRET.toml";
+    let git_metadata = ".GiT/config";
+    place(root, plan, b"tracked_plan_fixture", true)?;
+    place(root, untracked, b"untracked_plan_fixture", false)?;
+    place(root, sensitive, b"sensitive_plan_fixture", true)?;
+    let report = collect_files(
+        &hold_fixture_root(root)?,
+        &[plan, untracked, sensitive, git_metadata],
+        ROOM,
+    )
+    .await?;
+    assert!(
+        report
+            .prompt
+            .contains(".gobby/plans/implementation.md\ntracked_plan_fixture")
+    );
+    assert!(report.prompt.contains("1 not tracked"));
+    assert!(report.prompt.contains("1 sensitive name"));
+    assert!(report.prompt.contains("1 excluded path"));
+    for omitted in [
+        untracked,
+        sensitive,
+        git_metadata,
+        "untracked_plan_fixture",
+        "sensitive_plan_fixture",
+    ] {
+        assert!(!report.prompt.contains(omitted));
     }
     Ok(())
 }
