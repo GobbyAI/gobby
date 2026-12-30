@@ -58,6 +58,30 @@ pub enum SecretError {
     KeyFile(#[source] io::Error),
 }
 
+/// KEK postures supported by the shared secret envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KekPosture {
+    KeyFile,
+    Passphrase,
+}
+
+impl KekPosture {
+    fn from_storage(value: &str) -> Result<Self, SecretError> {
+        match value {
+            POSTURE_KEY_FILE => Ok(Self::KeyFile),
+            POSTURE_SCRYPT => Ok(Self::Passphrase),
+            _ => Err(SecretError::Unavailable),
+        }
+    }
+
+    fn storage_name(self) -> &'static str {
+        match self {
+            Self::KeyFile => POSTURE_KEY_FILE,
+            Self::Passphrase => POSTURE_SCRYPT,
+        }
+    }
+}
+
 fn unavailable<E>(_: E) -> SecretError {
     SecretError::Unavailable
 }
@@ -138,6 +162,100 @@ impl SecretStore {
     pub fn with_kek_passphrase(mut self, passphrase: impl Into<String>) -> Self {
         self.kek_passphrase = Some(passphrase.into());
         self
+    }
+
+    /// Read the current wrapper's posture without opening or initializing it.
+    pub async fn kek_posture(&self) -> Result<Option<KekPosture>, SecretError> {
+        self.stored_key_material()
+            .await?
+            .map(|material| KekPosture::from_storage(&material.posture))
+            .transpose()
+    }
+
+    /// Re-wrap the same DEK after checking the expected posture under a row lock.
+    pub async fn rekey(
+        self,
+        expected: Option<KekPosture>,
+        target: KekPosture,
+        passphrase: Option<String>,
+    ) -> Result<(), SecretError> {
+        if (target == KekPosture::Passphrase) != passphrase.is_some()
+            || passphrase.as_ref().is_some_and(String::is_empty)
+        {
+            return Err(SecretError::Unavailable);
+        }
+        self.pool
+            .transaction(None, async |tx| {
+                let current = tx
+                    .query_opt(
+                        &format!("{KEY_MATERIAL_QUERY} FOR UPDATE"),
+                        &[&KEY_MATERIAL_ID],
+                    )
+                    .await?
+                    .map(KeyMaterial::from_row)
+                    .transpose()?;
+                let actual = current
+                    .as_ref()
+                    .map(|material| KekPosture::from_storage(&material.posture))
+                    .transpose()?;
+                if actual != expected {
+                    return Err(SecretError::Unavailable);
+                }
+                let dek = match current {
+                    Some(material) => self.unwrap_dek(&material).await?,
+                    None if secrets_exist(tx).await? => return Err(SecretError::Unavailable),
+                    None => Fernet::generate_key(),
+                };
+                let (kek, salt, n, r, p) = match passphrase {
+                    Some(passphrase) => {
+                        let mut salt = [0; 16];
+                        openssl::rand::rand_bytes(&mut salt).map_err(unavailable)?;
+                        let kek = tokio::task::spawn_blocking(move || {
+                            derive_scrypt_kek(&passphrase, &salt, SCRYPT_N, SCRYPT_R, SCRYPT_P)
+                        })
+                        .await
+                        .map_err(unavailable)??;
+                        (
+                            kek,
+                            Some(URL_SAFE.encode(salt)),
+                            Some(i32::try_from(SCRYPT_N).map_err(unavailable)?),
+                            Some(i32::try_from(SCRYPT_R).map_err(unavailable)?),
+                            Some(i32::try_from(SCRYPT_P).map_err(unavailable)?),
+                        )
+                    }
+                    None => (self.kek_file_or_create().await?, None, None, None, None),
+                };
+                let wrapped = Fernet::new(&kek)
+                    .ok_or(SecretError::Unavailable)?
+                    .encrypt(dek.as_bytes());
+                // On first initialization, a concurrent insert owns the new DEK.
+                let updated = tx
+                    .query_opt(
+                        "INSERT INTO secret_key_material (
+                            id, wrapped_dek, kek_posture, kek_salt, kek_kdf_n, kek_kdf_r, kek_kdf_p
+                         ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                         ON CONFLICT (id) DO UPDATE SET
+                            wrapped_dek = EXCLUDED.wrapped_dek, kek_posture = EXCLUDED.kek_posture,
+                            kek_salt = EXCLUDED.kek_salt, kek_kdf_n = EXCLUDED.kek_kdf_n,
+                            kek_kdf_r = EXCLUDED.kek_kdf_r, kek_kdf_p = EXCLUDED.kek_kdf_p,
+                            updated_at = EXCLUDED.updated_at
+                         WHERE $8::boolean RETURNING id",
+                        &[
+                            &KEY_MATERIAL_ID,
+                            &wrapped,
+                            &target.storage_name(),
+                            &salt,
+                            &n,
+                            &r,
+                            &p,
+                            &actual.is_some(),
+                        ],
+                    )
+                    .await?;
+                updated.ok_or(SecretError::Unavailable)?;
+                Ok(())
+            })
+            .await
     }
 
     /// Loads the key material, or creates it on a hub that has none.
