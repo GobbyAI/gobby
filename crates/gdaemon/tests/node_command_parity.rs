@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use gobby_daemon::node_commands::{CONTRACT_VERSION, round_trip_json};
+use serde_json::{Value, json};
 
 /// The version 3 commands and one reply per outcome.
 const V3_MESSAGES: &[&str] = &[
@@ -87,6 +88,66 @@ fn v3_commands_round_trip() {
 #[test]
 fn v4_checkout_read_round_trips() {
     assert_eq!(assert_round_trips(V4_MESSAGES), V4_MESSAGES.len());
+}
+
+#[test]
+fn all_seven_transcript_contracts_round_trip() {
+    let corpus: Value =
+        serde_json::from_str(include_str!("fixtures/node_commands/transcript.json"))
+            .expect("transcript corpus");
+    let cases = corpus["cases"].as_array().expect("transcript cases");
+    let request_id = "c1111111-1111-4111-8111-111111111111";
+    let mut commands = Vec::new();
+    for case in cases {
+        let name = field(case, "command");
+        commands.push(name);
+        let mut payload = corpus["transcript"].as_object().expect("transcript").clone();
+        payload.extend(case["query"].as_object().expect("command query").clone());
+        let mut command = json!({
+            "type": "command",
+            "v": CONTRACT_VERSION,
+            "request_id": request_id,
+            "command": name,
+            "payload": payload,
+        });
+        let reply = json!({
+            "type": "reply",
+            "v": CONTRACT_VERSION,
+            "request_id": request_id,
+            "ok": true,
+            "result": case["result"],
+        });
+        for (kind, frame) in [("command", &command), ("reply", &reply)] {
+            let encoded = round_trip_json(kind, &frame.to_string())
+                .unwrap_or_else(|error| panic!("{name} {kind} rejected: {error}"));
+            let decoded: Value = serde_json::from_str(&encoded).expect("encoded frame");
+            assert_eq!(&decoded, frame, "{name} {kind}");
+        }
+        command["payload"]["machine_id"] = json!("11111111-1111-4111-8111-111111111111");
+        assert!(
+            round_trip_json("command", &command.to_string()).is_err(),
+            "{name} accepted a payload-selected machine"
+        );
+        let payload = command["payload"].as_object_mut().expect("payload");
+        payload.remove("machine_id");
+        payload.remove("transcript_path");
+        assert!(
+            round_trip_json("command", &command.to_string()).is_err(),
+            "{name} accepted a command without its required transcript path"
+        );
+    }
+    assert_eq!(
+        commands,
+        [
+            "transcript.read",
+            "transcript.window",
+            "transcript.search",
+            "transcript.status",
+            "transcript.restore",
+            "transcript.compact_boundary",
+            "transcript.process",
+        ]
+    );
 }
 
 /// The decode error for one invalid entry, or `None` when it names `expect`.

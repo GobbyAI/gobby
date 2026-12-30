@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from pydantic import ValidationError
 
 from gobby.hub.node_commands import (
@@ -84,6 +85,50 @@ def test_v4_checkout_read_round_trips() -> None:
         assert json.loads(message["json"])["v"] == CONTRACT_VERSION, name
         encoded = round_trip_message(message["kind"], message["json"])
         assert encoded == message["json"], name
+
+
+def test_all_seven_transcript_contracts_round_trip() -> None:
+    corpus = json.loads(_CORPUS.with_name("transcript.json").read_text(encoding="utf-8"))
+    commands = []
+    request_id = "c1111111-1111-4111-8111-111111111111"
+    for case in corpus["cases"]:
+        name = case["command"]
+        commands.append(name)
+        payload = {**corpus["transcript"], **case["query"]}
+        command = {
+            "type": "command",
+            "v": CONTRACT_VERSION,
+            "request_id": request_id,
+            "command": name,
+            "payload": payload,
+        }
+        reply = {
+            "type": "reply",
+            "v": CONTRACT_VERSION,
+            "request_id": request_id,
+            "ok": True,
+            "result": case["result"],
+        }
+        for kind, frame in (("command", command), ("reply", reply)):
+            assert json.loads(round_trip_message(kind, json.dumps(frame))) == frame, name
+
+        payload["machine_id"] = "11111111-1111-4111-8111-111111111111"
+        with pytest.raises(ValidationError, match="machine_id"):
+            round_trip_message("command", json.dumps(command))
+        del payload["machine_id"]
+        del payload["transcript_path"]
+        with pytest.raises(ValidationError, match="transcript_path"):
+            round_trip_message("command", json.dumps(command))
+
+    assert commands == [
+        "transcript.read",
+        "transcript.window",
+        "transcript.search",
+        "transcript.status",
+        "transcript.restore",
+        "transcript.compact_boundary",
+        "transcript.process",
+    ]
 
 
 def _named(entries: list[dict[str, Any]], name: str) -> dict[str, Any]:

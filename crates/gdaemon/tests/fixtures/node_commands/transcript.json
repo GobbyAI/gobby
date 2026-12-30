@@ -1,0 +1,97 @@
+{
+  "transcript": {
+    "source": "codex",
+    "external_id": "fixture-run",
+    "transcript_path": "/node/home/.codex/sessions/rollout-fixture.jsonl"
+  },
+  "cases": [
+    {
+      "command": "transcript.read",
+      "query": {
+        "offset": 0,
+        "length": 32
+      },
+      "result": {
+        "transcript_bytes_b64": "e30K",
+        "next_offset": 3,
+        "eof": true
+      }
+    },
+    {
+      "command": "transcript.window",
+      "query": {
+        "order": "tail",
+        "offset": 0,
+        "limit": 20,
+        "max_span": null
+      },
+      "result": {
+        "transcript_window": {
+          "groups": [],
+          "returned_count": 0,
+          "total_groups": 0,
+          "parsed_message_count": 0,
+          "degraded": false,
+          "degraded_reason": null
+        }
+      }
+    },
+    {
+      "command": "transcript.search",
+      "query": {
+        "query": "fixture",
+        "limit": 5,
+        "full_content": false
+      },
+      "result": {
+        "transcript_matches": []
+      }
+    },
+    {
+      "command": "transcript.status",
+      "query": {},
+      "result": {
+        "transcript_status": {
+          "exists": true,
+          "size_bytes": 3,
+          "archived": false
+        }
+      }
+    },
+    {
+      "command": "transcript.restore",
+      "query": {},
+      "result": {
+        "restored_bytes": 3
+      }
+    },
+    {
+      "command": "transcript.compact_boundary",
+      "query": {},
+      "result": {
+        "compact_boundary": null
+      }
+    },
+    {
+      "command": "transcript.process",
+      "query": {
+        "offset": 0
+      },
+      "result": {
+        "transcript_page": {
+          "message_stats": {
+            "message_count": 0,
+            "turn_count": 0,
+            "tool_call_count": 0,
+            "last_assistant_content": null
+          },
+          "token_events": [],
+          "unmodeled_observations": [],
+          "next_offset": 3,
+          "eof": true,
+          "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    }
+  ]
+}
