@@ -766,6 +766,43 @@ async fn an_owner_refusal_retires_a_cached_voice_prefill() {
 }
 
 #[tokio::test]
+async fn voice_broadcast_requires_a_live_binding_to_the_exact_target() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, output) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    let target = runtime
+        .bind_voice_chat(&connection, SHARED)
+        .await
+        .expect("stored target");
+    assert!(!runtime.voice_broadcast_recipient(connection.id, &target));
+    let admission = runtime
+        .capture_voice_admission(&connection, Some(SHARED))
+        .expect("first audio admission");
+    assert!(
+        runtime
+            .submit_voice_transcript(
+                &connection,
+                &admission,
+                json!({
+                    "request_id": "first-voice", "content": "first voice turn",
+                })
+            )
+            .await
+            .expect("submitted")
+    );
+    output.wait_for_done().await;
+    assert!(runtime.voice_broadcast_recipient(connection.id, &target));
+    assert!(!runtime.voice_broadcast_recipient(
+        connection.id,
+        &TurnIdentity {
+            project_id: "other-project".into(),
+            ..target
+        }
+    ));
+}
+
+#[tokio::test]
 async fn reset_ends_the_live_session_once() {
     let host = Arc::new(FakeHost::default());
     let runtime = runtime(&host);

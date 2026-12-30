@@ -22,6 +22,16 @@ impl VoiceChatAdmission {
 }
 
 impl ChatRuntime {
+    /// Whether this socket can receive speech status for the live target.
+    pub fn voice_broadcast_recipient(
+        &self,
+        connection: WsConnectionId,
+        target: &TurnIdentity,
+    ) -> bool {
+        self.connection_conversation(connection)
+            .is_some_and(|(id, _)| id == target.conversation_id)
+    }
+
     /// Prefill an audio target selected by the chat owner for this socket.
     pub async fn bind_voice_chat(
         &self,
