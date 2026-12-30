@@ -13,7 +13,15 @@ use assert_cmd::Command;
 use tempfile::TempDir;
 
 /// Each subcommand and the source of its module.
-const SUBCOMMANDS: [(&str, &str); 10] = [
+const SUBCOMMANDS: [(&str, &str); 12] = [
+    (
+        "project-init",
+        include_str!("../src/oneshot/project_init.rs"),
+    ),
+    (
+        "content-sync",
+        include_str!("../src/oneshot/content_sync.rs"),
+    ),
     (
         "handoff-guard",
         include_str!("../src/oneshot/handoff_guard.rs"),

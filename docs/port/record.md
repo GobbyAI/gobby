@@ -12105,3 +12105,14 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
 - The vector is written again under the target project. For the graph, only the pending mark is proven.
+
+### Native `gobby init` and `gobby sync` (#27601, dormant)
+
+- As D69 decides, gclient starts `gdaemon project-init` and `gdaemon content-sync` with inherited stdio. A missing gdaemon exits 3, and any other exit code is passed on.
+- The content is compiled into gdaemon. A plain `gobby sync` therefore publishes the installed binary's content from any folder, and Python's refusal of a foreign checkout is gone. A branch's content is published by that worktree's own build: `cargo run -p gobby-daemon -- content-sync --force`. It overwrites the shared rows until the next sync or daemon start.
+- There is no integrity check. `--verify-only`, with or without `--fail-on-verify`, answers "No integrity check performed (dev mode or --force)" and exits 0; a plain sync prints no line about it. `--force` only skips the question before `--reinstall`. The help text says both.
+- Both commands apply the schema and the `_personal` project only while they hold the daemon claim. Beside a running daemon they migrate nothing.
+- `--reinstall` deletes and publishes each kind in one transaction. A kind that fails keeps its old rows and is reported, and the other kinds go on. It deletes only the rows that kind's own sync manages. The rule delivery dispositions are migrated just before the rules transaction on a connection of their own; an error there fails the rules before anything is deleted.
+- Errors in a user's own template files are printed as warnings; Python only logged them. An MCP server file with a null or nested value is refused, and its shape is checked before its template is looked up. The live refresh asks the daemon directly, without a health call first.
+- `init` prints no clawcare hint any more; the clawhub hint stays. A database failure and the timeout of the first index are fixed texts. An isolated agent session named by `GOBBY_SESSION_ID` is refused, as in Python.
+- Activation condition: native `init` installs no Git hooks yet, and it does not warn about a folder inside another Git repository. It replaces Python's only after the native Git hook writer is in and both are added.

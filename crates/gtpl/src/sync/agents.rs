@@ -12,6 +12,7 @@ use crate::agent_store::{self, Publication, Template};
 use crate::yaml;
 
 use super::rule_store::RegexExtractor;
+use super::store_handle::StoreHandle;
 
 const AGENTS_ROOT: &str = "workflows/agents";
 
@@ -48,12 +49,12 @@ pub async fn sync_bundled_agents_with_extractor(
 ) -> AgentSyncReport {
     FenceCapture::current()
         .unwrap_or_else(|| pool.capture_fence())
-        .scope(sync_agents(pool, files, extract))
+        .scope(sync_agents(StoreHandle::Pool(pool), files, extract))
         .await
 }
 
-async fn sync_agents(
-    pool: &Pool,
+pub(super) async fn sync_agents(
+    store: StoreHandle<'_, '_>,
     files: &[AgentFile<'_>],
     extract: RegexExtractor,
 ) -> AgentSyncReport {
@@ -71,7 +72,7 @@ async fn sync_agents(
     candidates.sort_by_key(|file| file.relative_path);
     let mut on_disk = HashSet::new();
     for file in candidates {
-        match sync_file(pool, file, &mut on_disk, extract).await {
+        match sync_file(store, file, &mut on_disk, extract).await {
             Ok(Some(Publication::Created)) => report.synced += 1,
             Ok(Some(Publication::Updated)) => report.updated += 1,
             Ok(Some(Publication::Skipped)) => report.skipped += 1,
@@ -88,7 +89,7 @@ async fn sync_agents(
         }
     }
     if report.errors.is_empty() {
-        match agent_store::retire_missing(pool, &on_disk).await {
+        match agent_store::retire_missing(store, &on_disk).await {
             Ok(orphaned) => report.orphaned = orphaned,
             Err(error) => report
                 .errors
@@ -99,7 +100,7 @@ async fn sync_agents(
 }
 
 async fn sync_file(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     file: &AgentFile<'_>,
     on_disk: &mut HashSet<String>,
     extract: RegexExtractor,
@@ -142,7 +143,7 @@ async fn sync_file(
         parent,
         step_workflow,
     };
-    agent_store::publish(pool, template, normalized, extract)
+    agent_store::publish(store, template, normalized, extract)
         .await
         .map(Some)
         .map_err(|error| error.to_string())

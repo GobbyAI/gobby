@@ -10,6 +10,7 @@
 //! prints its own errors, as fixed texts: the text of a pool, driver or PostgreSQL error can
 //! hold the hub's address or row values.
 
+pub mod content_sync;
 pub mod datastores;
 pub mod handoff_guard;
 pub mod hub_backup;
@@ -17,6 +18,7 @@ pub mod managed_services;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
+pub mod project_init;
 pub mod start_proof;
 pub mod status_read;
 
@@ -88,6 +90,12 @@ pub enum Oneshot {
     /// Restore an archive of an installation.
     #[command(hide = true)]
     Unpack(pack::UnpackOptions),
+    /// Publish the bundled content and the user's own templates to the hub.
+    #[command(hide = true)]
+    ContentSync(content_sync::Options),
+    /// Register a checkout as a project and index its code.
+    #[command(hide = true)]
+    ProjectInit(project_init::Options),
 }
 
 impl Oneshot {
@@ -104,6 +112,8 @@ impl Oneshot {
             Self::HubBackup(options) => hub_backup::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
+            Self::ContentSync(options) => content_sync::run(options, caller),
+            Self::ProjectInit(options) => project_init::run(options, caller),
         }
     }
 }
