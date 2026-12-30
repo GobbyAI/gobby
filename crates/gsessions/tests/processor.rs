@@ -3181,6 +3181,8 @@ async fn a_replaced_transcript_is_history_until_it_is_read_again() {
 struct FakeMirror {
     trace: Arc<Mutex<Vec<Value>>>,
     start: Mutex<Option<MirrorStart>>,
+    /// The start cannot be read yet, as before a restarted daemon knows its chats.
+    start_unknown: Mutex<bool>,
     delivery: HashMap<String, Result<bool, MirrorError>>,
     fail_mirror: Option<String>,
     fail_hold: Option<String>,
@@ -3232,6 +3234,9 @@ impl TranscriptMirror for FakeMirror {
     ) -> Effect<'a, Option<MirrorStart>> {
         Box::pin(async move {
             self.record(json!(["floor", session_id]));
+            if *self.start_unknown.lock().unwrap() {
+                return Err(MirrorError::SeamUnavailable);
+            }
             Ok(*self.start.lock().unwrap())
         })
     }
@@ -3364,6 +3369,10 @@ impl MirrorFixture {
     /// The chat is attached anew, at the transcript's present size.
     fn attach_now(&self) {
         *self.mirror().start.lock().unwrap() = attached_at(self.size());
+    }
+
+    fn know_start(&self, known: bool) {
+        *self.mirror().start_unknown.lock().unwrap() = !known;
     }
 
     fn expire_start(&self) {
@@ -4489,6 +4498,53 @@ async fn a_dropped_pass_loses_no_reply() {
     );
     assert_eq!(fixture.position(), fixture.size());
     assert!(fixture.poll(&processor).await.is_empty());
+}
+
+/// A reply read before the start was known holds the saved position at its own beginning.
+#[tokio::test]
+async fn a_reply_read_before_the_start_is_known_survives_a_second_restart() {
+    let history = reply("history");
+    let fixture = MirrorFixture::attached(&history);
+    let first = fixture.register().await;
+    fixture.poll(&first).await;
+    drop(first);
+
+    fixture.append(&reply("down"));
+    fixture.know_start(false);
+    let second = fixture.register().await;
+    assert!(fixture.poll(&second).await.is_empty(), "the reply waits");
+    fixture.stick("down", MirrorError::Failed("hold failure".into()));
+    fixture.know_start(true);
+    assert!(fixture.poll(&second).await.contains(&sent("down")));
+    assert_eq!(fixture.position(), history.len());
+    drop(second);
+
+    fixture.unstick();
+    let third = fixture.register().await;
+    assert_eq!(fixture.poll(&third).await, [sent("down")]);
+}
+
+/// A completed reply that waited for the start belongs to the chat it was written for.
+#[tokio::test]
+async fn a_chat_attached_while_the_start_is_unknown_gets_no_earlier_reply() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    drop(fixture.register().await);
+    fixture.append(&mirror_record("assistant", "before", &["Text of before"]));
+    fixture.know_start(false);
+    let processor = fixture.register().await;
+    assert_eq!(
+        observed(
+            processor
+                .complete_turn(SESSION, Some("Text of before"))
+                .await,
+            "turn end"
+        ),
+        flush_result(true, None)
+    );
+    fixture.attach_now();
+    fixture.know_start(true);
+    fixture.append(&reply("after"));
+    assert_eq!(fixture.poll(&processor).await, [sent("after")]);
 }
 
 #[tokio::test]
