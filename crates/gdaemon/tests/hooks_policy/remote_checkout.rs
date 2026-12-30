@@ -459,7 +459,7 @@ fn remote_shell_path_facts_reach_the_admitted_checkout() -> Result<()> {
                 json!("deny"),
                 "node path condition {condition} must block {path}"
             );
-            assert!(outcome.response.to_string().contains(name));
+            assert!(serde_json::to_string(&outcome.response)?.contains(name));
         }
     }
     Ok(())
