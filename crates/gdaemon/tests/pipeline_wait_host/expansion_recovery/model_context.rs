@@ -166,7 +166,7 @@ fn model_expansion_collects_guarded_context_before_provider_access() -> Result<(
         waiter
             .wait(run.id, Some(Duration::from_secs(10)), &reads)
             .await
-            .map_err(anyhow::Error::msg)
+            .map_err(|error| anyhow::anyhow!("guarded context fixture did not settle: {error:?}"))
     })?;
     let requests = provider.0.lock().expect("provider requests");
     let messages =
