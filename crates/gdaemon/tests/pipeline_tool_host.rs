@@ -70,7 +70,7 @@ struct Seen {
 
 /// What the fixture tools and policy share.
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     seen: Mutex<Vec<Seen>>,
     policy_calls: AtomicUsize,
     control: OnceLock<Weak<RunControl>>,
@@ -226,7 +226,7 @@ impl ToolFamily for SpawningTools {
 }
 
 /// A policy that allows every call and counts the calls it is asked about.
-struct CountingPolicy(Arc<Shared>);
+pub(crate) struct CountingPolicy(pub(crate) Arc<Shared>);
 
 impl PreDispatch for CountingPolicy {
     fn deadline(&self) -> Duration {
@@ -244,7 +244,7 @@ impl PreDispatch for CountingPolicy {
 }
 
 /// No call names a caller session reference.
-struct NoSessions;
+pub(crate) struct NoSessions;
 
 impl CallerSessions for NoSessions {
     fn resolve<'a>(
@@ -258,7 +258,7 @@ impl CallerSessions for NoSessions {
 }
 
 /// No fixture tool is sent upstream.
-struct NoUpstream;
+pub(crate) struct NoUpstream;
 
 impl Upstream for NoUpstream {
     fn send<'a>(
@@ -272,9 +272,18 @@ impl Upstream for NoUpstream {
 }
 
 /// Answers each run's launcher from `answer`, noting the runs asked about.
-struct Launchers {
+pub(crate) struct Launchers {
     answer: Option<Caller>,
     asked: Mutex<Vec<Uuid>>,
+}
+
+impl Launchers {
+    pub(crate) fn new(answer: Option<Caller>) -> Self {
+        Self {
+            answer,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl RunLaunchers for Launchers {
@@ -300,7 +309,7 @@ impl RunLaunchers for Launchers {
 }
 
 /// An API key of [`LAUNCHING_USER`].
-fn api_key_launcher() -> Caller {
+pub(crate) fn api_key_launcher() -> Caller {
     Caller::ApiKey {
         user_id: LAUNCHING_USER.into(),
         machine_id: "7b000000-0000-4000-8000-000000000002".into(),
@@ -318,10 +327,7 @@ struct Gateway {
 impl Gateway {
     fn new(fx: &Fixture, launcher: Option<Caller>) -> Self {
         let (entry, shared) = Self::entry();
-        let launchers = Arc::new(Launchers {
-            answer: launcher,
-            asked: Mutex::new(Vec::new()),
-        });
+        let launchers = Arc::new(Launchers::new(launcher));
         let host = PipelineToolHost::new(
             entry,
             Arc::clone(&fx.pool),
@@ -390,12 +396,12 @@ fn run_in(fx: &Fixture, project: Uuid, status: &str) -> (Uuid, i32) {
 }
 
 /// A running step of a run in [`PROJECT`].
-fn running(fx: &Fixture) -> (Uuid, i32) {
+pub(crate) fn running(fx: &Fixture) -> (Uuid, i32) {
     run_in(fx, PROJECT, "running")
 }
 
 /// A call of `server:tool` from step `row` of `execution` under `session`.
-fn call(
+pub(crate) fn call(
     server: &str,
     tool: &str,
     arguments: Value,

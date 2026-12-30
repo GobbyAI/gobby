@@ -9,35 +9,47 @@ use super::StartExpansion;
 
 pub(super) async fn task_project(
     tx: &Transaction<'_>,
-    caller: Uuid,
     task: Uuid,
     lock: bool,
 ) -> Result<Option<Uuid>, TransactionError> {
     let sql = if lock {
-        "SELECT t.project_id FROM tasks t JOIN sessions s ON s.project_id = t.project_id
-         WHERE t.id = $1 AND s.id = $2 FOR NO KEY UPDATE OF t"
+        "SELECT project_id FROM tasks WHERE id = $1 FOR NO KEY UPDATE"
     } else {
-        "SELECT t.project_id FROM tasks t JOIN sessions s ON s.project_id = t.project_id
-         WHERE t.id = $1 AND s.id = $2"
+        "SELECT project_id FROM tasks WHERE id = $1"
     };
-    let row = tx.query_opt(sql, &[&task, &caller]).await?;
+    let row = tx.query_opt(sql, &[&task]).await?;
     Ok(row.as_ref().map(|row| row.try_get(0)).transpose()?)
 }
 
-pub(super) async fn admitted_run(
+pub(super) async fn locked_run(
     tx: &Transaction<'_>,
-    caller: Uuid,
     id: Uuid,
-    lock: bool,
 ) -> Result<Option<ExpansionRun>, TransactionError> {
-    let sql = if lock {
-        "SELECT r.* FROM expansion_runs r JOIN sessions s ON s.project_id = r.project_id
-         WHERE r.id = $1 AND s.id = $2 FOR UPDATE OF r"
+    tx.query_opt_as(
+        "SELECT * FROM expansion_runs WHERE id = $1 FOR UPDATE",
+        &[&id],
+    )
+    .await
+}
+
+/// Puts a failed run back to where its worker continues: a run that has a spec applies it
+/// again without another model call, any other compiles from the start.
+pub(super) async fn retry(
+    tx: &Transaction<'_>,
+    run: &ExpansionRun,
+) -> Result<ExpansionRun, TransactionError> {
+    let status = if run.compiled_spec.is_some() {
+        "compiled"
     } else {
-        "SELECT r.* FROM expansion_runs r JOIN sessions s ON s.project_id = r.project_id
-         WHERE r.id = $1 AND s.id = $2"
+        "running"
     };
-    tx.query_opt_as(sql, &[&id, &caller]).await
+    tx.query_opt_as(
+        "UPDATE expansion_runs SET status = $2, error = NULL, completed_at = NULL,
+                updated_at = NOW() WHERE id = $1 RETURNING *",
+        &[&run.id, &status],
+    )
+    .await?
+    .ok_or(TransactionError::Aborted)
 }
 
 pub(super) async fn active_run(
@@ -97,15 +109,15 @@ pub(super) async fn subscribe(
     let rows = tx
         .query(
             "WITH RECURSIVE lineage(id, parent_session_id) AS (
-             SELECT id, parent_session_id FROM sessions WHERE id = $2 AND project_id = $3
+             SELECT id, parent_session_id FROM sessions WHERE id = $2
              UNION
              SELECT s.id, s.parent_session_id FROM sessions s
-             JOIN lineage ON s.id = lineage.parent_session_id WHERE s.project_id = $3
+             JOIN lineage ON s.id = lineage.parent_session_id
          )
          INSERT INTO completion_subscribers (completion_id, session_id)
          SELECT $1, id FROM lineage ORDER BY id
          ON CONFLICT (completion_id, session_id) DO NOTHING RETURNING session_id",
-            &[&run.id, &caller, &run.project_id],
+            &[&run.id, &caller],
         )
         .await?;
     Ok(rows

@@ -63,8 +63,8 @@ impl ExpansionCompiler {
     }
 
     /// Reconcile a previously prepared plan without consulting the model or configuration.
-    /// The runtime entry point must first admit the caller in the run's project and treat a
-    /// different project's run the same as an unknown run.
+    /// The runtime entry point must first admit the caller, who may be of another project
+    /// (ruling 50).
     pub async fn recover_prepared(
         &self,
         run_id: Uuid,
@@ -119,7 +119,7 @@ impl ExpansionCompiler {
     }
 
     /// Compile a running expansion or resume its pending publication after the runtime admits
-    /// the caller in the run's project. A different project's run must look like an unknown run.
+    /// the caller, who may be of another project (ruling 50).
     pub async fn compile(
         &self,
         run_id: Uuid,
