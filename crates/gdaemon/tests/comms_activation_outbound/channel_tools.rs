@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::channel_fixtures::{
-    ChannelRig, PRIVATE, Seen, answered, path, same_channel, secret_names,
+    ChannelRig, FAILURE_SECRET, PRIVATE, RAW_FAILURE, REDACTED_FAILURE, Seen, answered, path,
+    same_channel, secret_names,
 };
 use super::fixtures::{supersede, take_lease};
 use super::report;
@@ -107,38 +108,33 @@ async fn add_channel_stores_its_secrets_and_connects() -> Result<()> {
     Ok(())
 }
 
-/// Neither the platform's own text nor a secret reaches an answer: each failure is one of a few
-/// classes.
+/// The failure's own text, with every secret in it redacted, as in Python.
 #[tokio::test]
-async fn a_failed_connect_stores_the_channel_and_answers_a_fixed_class() -> Result<()> {
+async fn a_failed_connect_stores_the_channel_and_answers_the_redacted_reason() -> Result<()> {
     let rig = ChannelRig::open().await?;
     let mut wrong = Vec::new();
-    for (name, error, class) in [
+    for (name, error, reason) in [
         (
             "tool-config",
-            AdapterError::Config(PRIVATE.into()),
-            "configuration",
+            AdapterError::Config(RAW_FAILURE.into()),
+            REDACTED_FAILURE,
         ),
         (
             "tool-platform",
-            AdapterError::Platform(PRIVATE.into()),
-            "refused",
+            AdapterError::Platform(RAW_FAILURE.into()),
+            REDACTED_FAILURE,
         ),
         (
             "tool-transient",
-            AdapterError::Transient(PRIVATE.into()),
-            "unreachable",
+            AdapterError::Transient(RAW_FAILURE.into()),
+            REDACTED_FAILURE,
         ),
         (
             "tool-unresolved",
             AdapterError::Config(UNRESOLVED.into()),
-            "credentials",
+            UNRESOLVED,
         ),
-        (
-            "tool-empty",
-            AdapterError::Config(EMPTY.into()),
-            "credentials",
-        ),
+        ("tool-empty", AdapterError::Config(EMPTY.into()), EMPTY),
     ] {
         rig.platform.fail(name, error);
         let arguments = json!({"channel_type": "slack", "name": name, "config": {},
@@ -158,9 +154,9 @@ async fn a_failed_connect_stores_the_channel_and_answers_a_fixed_class() -> Resu
             ("added channel", &added["channel"]["init_error"]),
             ("list", &listed["status"]["init_error"]),
         ] {
-            if answer != class {
+            if answer != reason {
                 wrong.push(format!(
-                    "{name}: expected {class} from {from}, got {answer}"
+                    "{name}: expected {reason} from {from}, got {answer}"
                 ));
             }
         }
@@ -170,8 +166,9 @@ async fn a_failed_connect_stores_the_channel_and_answers_a_fixed_class() -> Resu
         {
             wrong.push(format!("{name}: {added}"));
         }
-        if format!("{added}{listed}").contains(PRIVATE) {
-            wrong.push(format!("{name}: an answer carries private text"));
+        let answers = format!("{added}{listed}");
+        if answers.contains(PRIVATE) || answers.contains(FAILURE_SECRET) {
+            wrong.push(format!("{name}: an answer carries a secret"));
         }
     }
     report(&wrong);

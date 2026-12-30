@@ -173,10 +173,13 @@ async fn the_stored_route_follows_the_model() -> Result<()> {
     let stored = hub.stored(&hub.target).await?.context("variables")?.0;
     assert!(!stored.to_string().contains(KEY));
     // An agent launched on the endpoint gets the same route.
-    let idle = Box::pin(async { false });
-    let launch = prepare_launch(&hub.port.ai, "claude", "endpoint:fixture", idle).await;
-    let launch = launch.map_err(anyhow::Error::msg)?.context("an endpoint")?;
-    assert_eq!(launch.stored_route(), Some(route));
+    // One on another machine gets none, because the hub knows nothing of that server.
+    for (elsewhere, route) in [(false, Some(route)), (true, None)] {
+        let (ai, idle) = (&hub.port.ai, Box::pin(async { false }));
+        let launch = prepare_launch(ai, "claude", "endpoint:fixture", elsewhere, idle).await;
+        let launch = launch.map_err(anyhow::Error::msg)?.context("an endpoint")?;
+        assert_eq!(launch.stored_route(), route);
+    }
 
     for (selector, endpoint, model) in [
         ("endpoint:fixture/other", "endpoint:fixture", "other"),

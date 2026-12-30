@@ -16,6 +16,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::{
+    composer_ledger::ComposerLedger,
     control::{ControlClient, ControlError, SpawnPrepared, SpawnRequest},
     host::HostFailure,
     reconcile::same_attempt,
@@ -145,6 +146,7 @@ pub struct LocalSpawner<D> {
     dial: Arc<D>,
     ready: watch::Receiver<Option<Ready>>,
     launching: Launching,
+    composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
 }
 
 impl<D: Dial> LocalSpawner<D> {
@@ -154,7 +156,20 @@ impl<D: Dial> LocalSpawner<D> {
             dial,
             ready,
             launching: Launching::default(),
+            composer: None,
         }
+    }
+
+    /// Shares the running launches with the settler, which leaves their rows alone.
+    pub fn with_launching(mut self, launching: Launching) -> Self {
+        self.launching = launching;
+        self
+    }
+
+    /// Records every committed launch in the daemon's composer ledger.
+    pub fn with_composer(mut self, ledger: Arc<tokio::sync::Mutex<ComposerLedger>>) -> Self {
+        self.composer = Some(ledger);
+        self
     }
 
     pub fn launching(&self) -> Launching {
@@ -178,6 +193,8 @@ impl<D: Dial> LocalSpawner<D> {
             pool: Arc::clone(&self.pool),
             dial: Arc::clone(&self.dial),
             ready,
+            current: self.ready.clone(),
+            composer: self.composer.clone(),
             caller,
             spawn,
         };
@@ -214,6 +231,9 @@ struct Launch<D> {
     pool: Arc<Pool>,
     dial: Arc<D>,
     ready: Ready,
+    /// The host as the settler sees it now; `ready` is the one this launch started on.
+    current: watch::Receiver<Option<Ready>>,
+    composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
     /// Closed once the caller is gone.
     caller: oneshot::Sender<()>,
     spawn: LocalSpawn,
@@ -415,12 +435,35 @@ impl<D: Dial> Launch<D> {
                     maybe_sent,
                 )
                 .await?;
+                self.record_composer(deadline - PROMOTION_MARGIN).await;
                 let key = format!("native:{epoch}:{slot}");
                 let live = repository::promote_live_in(tx, row.id, slot, &key, epoch).await?;
                 ensure!(live, "the committed terminal could not go live");
                 Ok(())
             })
             .await
+    }
+
+    /// Starts the committed child on an empty composer, before anyone can type into it. A pane
+    /// that is not recorded stays untracked, so nothing is delivered into it.
+    async fn record_composer(&self, by: Instant) {
+        let Some(composer) = &self.composer else {
+            return;
+        };
+        let terminal_id = self.spawn.terminal_id;
+        let Ok(mut ledger) = timeout_at(by, composer.lock()).await else {
+            tracing::warn!(%terminal_id, "the composer ledger was busy; the new pane stays untracked");
+            return;
+        };
+        // Recording an older host would clear every pane of the current one.
+        let epoch = self.ready.host_epoch.as_str();
+        let current = self.current.borrow();
+        if current
+            .as_ref()
+            .is_some_and(|host| host.host_epoch == epoch)
+        {
+            ledger.record_spawn(&terminal_id.to_string(), epoch);
+        }
     }
 
     /// Sends the commit, and once more to the same child if no byte of it was sent.

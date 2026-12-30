@@ -309,6 +309,18 @@ class TestGobbyTasksConfigDefaults:
         assert config.validation is not None
         assert config.validation.enabled is True
 
+    def test_plan_file_max_bytes_default_and_minimum(self) -> None:
+        from gobby.config.tasks import GobbyTasksConfig
+
+        assert GobbyTasksConfig().model_dump().get("plan_file_max_bytes") == 8_388_608
+        for limit in (1, 64 * 1024 * 1024 + 1, 2**64):
+            config = GobbyTasksConfig.model_validate({"plan_file_max_bytes": limit})
+            assert config.model_dump().get("plan_file_max_bytes") == limit
+        for limit in (0, -1):
+            with pytest.raises(ValidationError) as exc:
+                GobbyTasksConfig.model_validate({"plan_file_max_bytes": limit})
+            assert exc.value.errors()[0]["loc"] == ("plan_file_max_bytes",)
+
 
 class TestGobbyTasksConfigCustom:
     """Test GobbyTasksConfig with custom values."""

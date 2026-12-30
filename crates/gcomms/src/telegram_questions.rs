@@ -180,13 +180,11 @@ pub trait QuestionComms: Send + Sync {
     ) -> BoxFut<'a, Result<(), AdapterError>>;
 }
 
-/// One message a prompt was delivered on, and the binding it was delivered under.
+/// One message a prompt was delivered on.
 struct Delivery {
     channel_id: Uuid,
     channel_name: String,
     message_id: Uuid,
-    /// The attached destination as `attached_destination` named it at delivery.
-    destination: String,
     chat_id: String,
     thread_id: Option<String>,
 }
@@ -212,8 +210,8 @@ struct Prompt {
 
 type Registry = Arc<Mutex<HashMap<Uuid, Arc<Prompt>>>>;
 
-/// The prompt a typed answer names, if still open, and the question message it replies to.
-type TypedTarget = (Option<Arc<Prompt>>, Option<CommsMessage>);
+/// The prompt a typed answer names, if still open.
+type TypedTarget = Option<Arc<Prompt>>;
 
 fn registry(prompts: &Registry) -> MutexGuard<'_, HashMap<Uuid, Arc<Prompt>>> {
     prompts.lock().unwrap_or_else(PoisonError::into_inner)
@@ -357,7 +355,6 @@ impl TelegramQuestionController {
                 channel_id: channel.id,
                 channel_name: channel.name.clone(),
                 message_id: sent.id,
-                destination: destination.clone(),
                 chat_id: chat_id.to_owned(),
                 thread_id,
             });
@@ -445,7 +442,7 @@ impl TelegramQuestionController {
             return Ok(true);
         };
         let mut state = prompt.state.lock().await;
-        if state.resolved || !self.bound(&channel, message, &prompt, &state).await? {
+        if state.resolved || routing::channel_delivery(&channel, message, &state).is_none() {
             self.feedback(&channel, message, ALREADY_RESOLVED).await;
             return Ok(true);
         }
@@ -546,7 +543,7 @@ impl TelegramQuestionController {
             .filter(|value| truthy(Some(value)));
         if let Some(interaction) = interaction {
             let prompt = interaction.as_str().and_then(|id| self.prompt(id));
-            return Ok(Some((prompt, source)));
+            return Ok(Some(prompt));
         }
         let Some(chat_id) = chat_id else {
             return Ok(None);
@@ -560,27 +557,10 @@ impl TelegramQuestionController {
                 && attached == Some(prompt.session_id)
                 && prompt.state.lock().await.other.is_some()
             {
-                return Ok(Some((Some(prompt), None)));
+                return Ok(Some(Some(prompt)));
             }
         }
         Ok(None)
-    }
-
-    /// Whether the message comes from where the prompt was delivered and the session is still
-    /// attached there: the same channel, chat and topic, the callback's own source message and
-    /// session when the callback names them, the replied-to question message for a reply, and
-    /// the session's current attachment unchanged since delivery.
-    async fn bound(
-        &self,
-        channel: &ChannelConfig,
-        message: &CommsMessage,
-        prompt: &Prompt,
-        state: &PromptState,
-    ) -> Result<bool, QuestionError> {
-        let Some(delivery) = routing::bound_delivery(channel, message, prompt, state, None) else {
-            return Ok(false);
-        };
-        self.current_binding(prompt, delivery).await
     }
 
     /// Acknowledges an inbound answer without speaking for the session. A failure is
@@ -717,11 +697,9 @@ fn outcome(
 }
 
 /// Replaces the buttons after a partial answer; retires them when `resolution` is given.
-/// Only a delivery whose channel is still the same enabled Telegram channel and whose chat or
-/// topic is still the session's attachment gets the prompt and answers; any other delivery is
-/// retired with the resolution text alone (the window-closed text before resolution), carrying
-/// no question or answer. An edit failure is swallowed: the resolution stays authoritative and
-/// a stale tap is consumed as resolved.
+/// Every copy gets the prompt and its answers, also where the session is no longer attached. An
+/// edit failure is swallowed: the resolution stays authoritative and a stale tap is consumed as
+/// resolved.
 async fn refresh(
     comms: &dyn QuestionComms,
     prompt: &Prompt,
@@ -734,21 +712,14 @@ async fn refresh(
         content.push_str(resolution);
     }
     let keyboard = resolution.is_none().then_some(keyboard);
-    let retirement = resolution.unwrap_or(WINDOW_CLOSED);
     for delivery in &state.deliveries {
-        let attached = still_attached(comms, prompt.session_id, delivery).await;
-        let (text, buttons) = if attached {
-            (content.as_str(), keyboard.clone())
-        } else {
-            (retirement, None)
-        };
         let edited = comms
             .edit_keyboard_message(
                 &delivery.channel_name,
                 delivery.message_id,
-                text,
+                &content,
                 &delivery.chat_id,
-                buttons,
+                keyboard.clone(),
             )
             .await;
         if edited.is_err() {
@@ -764,19 +735,6 @@ fn same_live_channel(channel: &ChannelConfig, delivery: &Delivery) -> bool {
         && channel.name == delivery.channel_name
         && channel.enabled
         && channel.channel_type == TELEGRAM
-}
-
-/// Whether the delivery's channel is still the same enabled Telegram channel and the session
-/// is still attached to the delivery's chat or topic. A failed lookup counts as detached.
-async fn still_attached(comms: &dyn QuestionComms, session_id: Uuid, delivery: &Delivery) -> bool {
-    let channel = comms.channel_by_name(&delivery.channel_name).await;
-    if !matches!(&channel, Ok(Some(channel)) if same_live_channel(channel, delivery)) {
-        return false;
-    }
-    let current = comms
-        .attached_destination(delivery.channel_id, session_id)
-        .await;
-    matches!(&current, Ok(Some(destination)) if *destination == delivery.destination)
 }
 
 /// The questions of a valid prompt: one to four, each with a text and two to four labelled

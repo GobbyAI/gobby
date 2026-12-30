@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::approval_policy::global_approval_rules;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::turn_hooks::TurnPolicy;
@@ -27,6 +27,7 @@ mod droid;
 pub mod interactions;
 pub mod launch;
 pub mod ports;
+mod serving;
 pub mod state;
 
 use launch::ProviderLaunch;
@@ -123,6 +124,7 @@ struct Registry {
     // A provider can be evicted while its turn still owns final writes.
     storage_generations: Mutex<HashMap<TurnIdentity, Arc<()>>>,
     gates: Mutex<HashMap<TurnIdentity, Weak<AsyncMutex<()>>>>,
+    serving_stops: serving::ServingStops,
 }
 
 impl Registry {
@@ -171,32 +173,6 @@ impl Registry {
             .await
             .map_err(|_| UNAVAILABLE)?
             .map_err(|_| UNAVAILABLE)?;
-        Ok(())
-    }
-
-    async fn end_serving(&self, target: &TurnIdentity, deadline: Instant) -> Result<(), String> {
-        let live = self.sessions().get(target).cloned();
-        if let Some(live) = live {
-            live.revoke(true, None);
-            live.state().must_stop = true;
-        }
-        // A retained serving retirement stays queued behind any in-flight target operation.
-        let _gate = self.lock(target).await;
-        self.storage_generations().remove(target);
-        let session = self.sessions().get(target).cloned();
-        if let Some(session) = session {
-            session.revoke(true, None);
-            session.state().must_stop = true;
-            let now = Instant::now();
-            let settle = now + deadline.saturating_duration_since(now) / 3;
-            let _ = timeout_at(settle, async {
-                session.join_interrupt().await;
-                session.wait_for_writes().await;
-            })
-            .await;
-            session.provider.stop_serving(target, deadline).await?;
-            self.sessions().remove(target);
-        }
         Ok(())
     }
 
@@ -371,6 +347,7 @@ impl ChatHosts {
                 sessions: Mutex::default(),
                 storage_generations: Mutex::default(),
                 gates: Mutex::default(),
+                serving_stops: serving::ServingStops::default(),
             }),
         }
     }
@@ -536,9 +513,14 @@ impl ChatHosts {
             .or(launch.reasoning_effort);
         launch.reasoning_effort = effort.as_deref().and_then(launch_effort).map(str::to_owned);
         let effective_mode = launch.permission_mode;
+        if self.registry.serving_stops.lock().contains(&session.target) {
+            return Err(UNAVAILABLE.into());
+        }
         starting.gate = gate;
         let result = session.provider.start(&request, launch).await;
+        let ending = session.state().ending;
         if let Ok(started) = result
+            && !ending
             && started.config.provider.as_deref() == Some(name)
         {
             if let Err(error) = self
@@ -550,6 +532,10 @@ impl ChatHosts {
             }
             {
                 let mut state = session.state();
+                if state.ending {
+                    starting.gate.take();
+                    return Err(UNAVAILABLE.into());
+                }
                 if state
                     .started
                     .as_ref()
@@ -580,6 +566,9 @@ impl ChatHosts {
     ) -> Result<(TurnSession, bool), String> {
         let target = &request.target;
         let gate = self.registry.lock(target).await;
+        if self.registry.serving_stops.lock().contains(target) {
+            return Err(UNAVAILABLE.into());
+        }
         let mut current = self.registry.current(target).await?;
         let row = self.read_for_target(target).await?;
         if let Some(live) = &current {
@@ -660,6 +649,10 @@ impl ChatHosts {
             Arc::downgrade(&self.registry),
         ));
         {
+            let serving_stops = self.registry.serving_stops.lock();
+            if serving_stops.contains(target) {
+                return Err(UNAVAILABLE.into());
+            }
             let mut sessions = self.registry.sessions();
             self.registry.storage_generations().remove(target);
             sessions.insert(target.clone(), session.clone());
@@ -678,6 +671,10 @@ impl ChatHosts {
             starting.gate.take();
             return Err(UNAVAILABLE.into());
         };
+        if session.state().ending {
+            starting.gate.take();
+            return Err(UNAVAILABLE.into());
+        }
         if started.config.provider.as_deref() != Some(name) {
             let stopped = self.registry.stop(&session).await;
             starting.gate.take();
@@ -693,6 +690,10 @@ impl ChatHosts {
         }
         {
             let mut state = session.state();
+            if state.ending {
+                starting.gate.take();
+                return Err(UNAVAILABLE.into());
+            }
             state.started = Some(started.clone());
             state.reasoning_effort = effort;
             if web && let Some(model) = &request.model {

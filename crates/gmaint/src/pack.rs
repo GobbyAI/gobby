@@ -49,6 +49,10 @@ pub enum ArchiveError {
     FailedStage,
     #[error("{0}")]
     Postgres(String),
+    #[error(transparent)]
+    Bootstrap(#[from] gobby_core::local_api_key::AdoptionError),
+    #[error("{0}")]
+    BootstrapLock(String),
 }
 
 fn require_claim(home: &Path, claim: &HomeClaim) -> Result<(), ArchiveError> {

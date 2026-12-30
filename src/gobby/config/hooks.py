@@ -152,6 +152,15 @@ class HookTimeoutConfig(BaseModel):
             "back in place of its notice. A larger result keeps the notice."
         ),
     )
+    edit_claim_wait_ms: int = Field(
+        default=250,
+        gt=0,
+        description=(
+            "Milliseconds per attempt to hold a claimed task row for structured edit "
+            "attribution in the native hook door. Each attempt is capped by the hook "
+            "settlement cutoff."
+        ),
+    )
     blocking_call_reserve: float = Field(
         default=2.0,
         ge=0,

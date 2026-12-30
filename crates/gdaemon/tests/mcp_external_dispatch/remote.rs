@@ -181,6 +181,10 @@ async fn handle(State(peer): State<Arc<Peer>>, request: Request) -> Response<Bod
     };
     let mut answer = json!({"jsonrpc": "2.0", "id": id});
     match message["method"].as_str() {
+        // This peer knows only the initialize handshake.
+        Some("server/discover") => {
+            answer["error"] = json!({"code": -32601, "message": "method not found"});
+        }
         Some("initialize") if hang_connect => {
             peer.connect_started.notify_one();
             return std::future::pending().await;

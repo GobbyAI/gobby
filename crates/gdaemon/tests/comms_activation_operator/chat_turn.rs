@@ -39,7 +39,7 @@ use tokio::time::{Duration, Instant, timeout};
 use uuid::Uuid;
 
 use super::approvals::chatting_with;
-use super::chat_replies::{Comms, Place, context};
+use super::chat_replies::{Comms, PROVIDER_FAILURES, Place, context};
 use super::native_actions::{Loss, Native, eventually};
 use super::questions::{PERSONAL, approval, message_of, session_after, stored_session};
 use super::{WAIT, deliver_telegram_update, telegram_channel};
@@ -193,7 +193,13 @@ impl TurnHost for Host {
                 std::mem::forget(waiting);
             }
             if request.content.contains("fail") {
-                return Err(TurnStreamError::Internal);
+                return Err(match request.content.as_str() {
+                    "fail: rate limit" => TurnStreamError::RateLimited,
+                    "fail: sign-in" => TurnStreamError::Auth,
+                    "fail: timeout" => TurnStreamError::Timeout,
+                    "fail: connection" => TurnStreamError::Connection,
+                    _ => TurnStreamError::Internal,
+                });
             }
             let answer = TurnChunk {
                 content: format!("answer: {}", request.content),
@@ -726,16 +732,25 @@ async fn a_chat_reaches_no_other_session_or_project() -> Result<()> {
     Ok(())
 }
 
-/// The chat runtime tells a caller's turn one fixed text, whatever failed.
+/// The chat runtime tells a caller's turn the fixed text for the kind of failure.
 #[tokio::test]
-async fn a_failed_turn_is_told_once() -> Result<()> {
-    let private = "Chat provider unavailable";
-    for (place, text) in [(Place::Private, private), (Place::Topic, GROUP_ERROR)] {
-        let chat = Chat::new().await?;
-        let mut failing = context(place, "fail");
-        failing.responder_config = helper().as_object().cloned().unwrap_or_default();
-        chat.backend.run_turn(failing).await?;
-        assert_eq!(chat.comms.texts(), [text], "{place:?}");
+async fn a_failed_turn_is_told_once_by_its_kind() -> Result<()> {
+    let other = "An error occurred. Check daemon logs for details.";
+    let [rate, sign_in, time, connection] = PROVIDER_FAILURES.map(|(_, text)| text);
+    for (content, private, topic) in [
+        ("fail", other, GROUP_ERROR),
+        ("fail: rate limit", rate, rate),
+        ("fail: sign-in", sign_in, sign_in),
+        ("fail: timeout", time, time),
+        ("fail: connection", connection, connection),
+    ] {
+        for (place, text) in [(Place::Private, private), (Place::Topic, topic)] {
+            let chat = Chat::new().await?;
+            let mut failing = context(place, content);
+            failing.responder_config = helper().as_object().cloned().unwrap_or_default();
+            chat.backend.run_turn(failing).await?;
+            assert_eq!(chat.comms.texts(), [text], "{content} in {place:?}");
+        }
     }
     Ok(())
 }
