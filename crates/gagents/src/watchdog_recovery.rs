@@ -14,6 +14,8 @@ use crate::runs::{AgentRunRow, RunStatus};
 use crate::session_port::{AgentRunLookup, recover_agent_run};
 use crate::termination_execution::{Execution, finish_idle_run};
 
+pub mod provider;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Reprompt,
@@ -27,12 +29,18 @@ pub enum Failure {
     UnansweredReprompt,
     Exhausted,
     UndeliverableReprompt,
+    ProviderCapacity,
+    ProviderQuota,
+    TerminalProvider,
 }
 
 impl Failure {
     /// A fixed diagnostic safe to store without including provider or pane text.
     pub const fn reason(self) -> &'static str {
         match self {
+            Self::ProviderCapacity => "provider capacity after max reprompt attempts",
+            Self::ProviderQuota => "provider_quota_exhausted",
+            Self::TerminalProvider => "provider_error",
             Self::GobbyMcpStartup => {
                 "Gobby MCP proxy startup failed and no successful call was observed"
             }
@@ -266,13 +274,19 @@ impl NativeRecovery<'_> {
         if applied == Some(Action::Reprompt)
             && let Some(task) = self.run.task_id
         {
-            record_reprompt(pool, task, self.run.id, session).await;
+            record_reprompt(pool, task, self.run.id, session, Retry::CompletedTurn).await;
         }
         applied
     }
 }
 
-async fn record_reprompt(pool: &Pool, task: Uuid, run: Uuid, session: Uuid) {
+enum Retry {
+    CompletedTurn,
+    Capacity,
+    Reasoning,
+}
+
+async fn record_reprompt(pool: &Pool, task: Uuid, run: Uuid, session: Uuid, retry: Retry) {
     let state = projected_state();
     let statement = format!(
         "INSERT INTO task_lifecycle_events (task_id, from_state, to_state, reason, by_actor)
@@ -280,9 +294,12 @@ async fn record_reprompt(pool: &Pool, task: Uuid, run: Uuid, session: Uuid) {
          FROM tasks t JOIN agent_runs r ON r.task_id = t.id
          WHERE t.id = $1 AND r.id = $2 AND r.child_session_id = $4"
     );
-    let reason = format!(
-        "agent_idle_watchdog:completed_turn_reprompt run_id={run} session_id={session} latest_turn_kind=completed"
-    );
+    let (action, detail) = match retry {
+        Retry::CompletedTurn => ("completed_turn_reprompt", " latest_turn_kind=completed"),
+        Retry::Capacity => ("capacity_reprompt", ""),
+        Retry::Reasoning => ("reasoning_interrupt", " latest_activity_kind=reasoning"),
+    };
+    let reason = format!("agent_idle_watchdog:{action} run_id={run} session_id={session}{detail}");
     if pool
         .fenced_transaction(None, async |tx| {
             tx.execute(&statement, &[&task, &run, &reason, &session])
@@ -305,14 +322,18 @@ impl Observation<'_> {
             && (self.now - self.completed_at)
                 .to_std()
                 .is_ok_and(|age| age >= self.idle_timeout)
-            && self.composer.is_none_or(|composer| {
-                composer.blocked_reason.is_none()
-                    && composer.open_turn_fingerprint.is_none()
-                    && match composer.state {
-                        ComposerState::Empty => true,
-                        ComposerState::Held { .. } => !self.remote,
-                        ComposerState::Draft | ComposerState::Unknown => false,
-                    }
-            })
+            && self
+                .composer
+                .is_none_or(|composer| allows_composer(composer, self.remote))
     }
+}
+
+fn allows_composer(composer: &ComposerActivity, remote: bool) -> bool {
+    composer.blocked_reason.is_none()
+        && composer.open_turn_fingerprint.is_none()
+        && match composer.state {
+            ComposerState::Empty => true,
+            ComposerState::Held { .. } => !remote,
+            ComposerState::Draft | ComposerState::Unknown => false,
+        }
 }

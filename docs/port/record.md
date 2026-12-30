@@ -12164,3 +12164,17 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### #27558 Native Plans archive replies
 
 - The native archived-plan reply can add `retained_source_links` to Python’s reply shape on retry. The field lists matching checkout-relative hard links as candidates. The retry leaves those links in place.
+
+### #27530 Exhaustion decision (B1)
+
+- B1 has no production caller. Before binding one, prove run, focus, composer and turn eligibility at the point Complete, Fail or Reprompt takes effect, including the gap before fenced capture.
+- Keep MCP step and run-task context separate from exhaustion session claims. Verify that idle completion works without a terminal and that parked or ended runs are refused.
+
+### #27530 Transcript watchdog provider recovery (B2)
+
+- The dormant Rust recovery passes fixed `provider_error` or `provider_quota_exhausted` reasons to the existing termination owner. The native error uses the fixed reason where Python records `<Provider> provider error: <reason>`. Before activation, persist the classified `terminal_reason` on failed runs so Python and run listings can read it. The current Fail arm in `crates/gagents/src/capture.rs:611` drops that field.
+- Prove that the run, turn, composer and focus remain eligible through fenced capture and every terminal dispatch, including after the reasoning settle delay. Verify parked-run quota handling against Python and refuse future-dated quota evidence.
+- Bind standalone composer-wait attention to the observed error fingerprint. Show that an operator draft receives no input, that the waiting item appears, and that a delivered retry or superseding transcript clears the matching item.
+- Prove that a provider transcript is available only once its native run is Running. If startup failures can reach the watchdog while a run is Pending, port that case through the shared finish fence before activation.
+- Let spawned capacity exhaustion finish a run whose retry budget is already spent while a draft or unknown composer is held. Require a clean composer for reprompting and preserve all operator input.
+- Before live use, verify that the classified error text includes the provider name and that `terminal_reason` persists alongside it.
