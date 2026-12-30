@@ -161,15 +161,6 @@ impl Fixture {
             hold_token,
             now: moment(),
         };
-        let source_commits: BTreeMap<&str, &str> = names
-            .iter()
-            .map(|name| {
-                let commit = self.manifest["members"][*name]["source_commit"]
-                    .as_str()
-                    .unwrap();
-                (*name, commit)
-            })
-            .collect();
         let seams = Seams {
             stage_set: &|request, _identity| {
                 stage_with(request, |_| Ok(()), |_| Ok((2, Vec::new())), |_| Ok(()))
@@ -185,11 +176,21 @@ impl Fixture {
                 generation_id: GENERATION,
                 hold_token,
                 now: moment(),
-                source_commits: &source_commits,
             },
             || {
                 let members = preflight_with_probe(request, version)?;
-                stage_checked_restore(&self.bin, GENERATION, members, version)
+                let mut stage = stage_checked_restore(&self.bin, GENERATION, members, version)?;
+                stage.metadata.source_commits = stage
+                    .members()
+                    .iter()
+                    .map(|member| {
+                        let commit = self.manifest["members"][member.name]["source_commit"]
+                            .as_str()
+                            .unwrap();
+                        (member.name, commit.to_owned())
+                    })
+                    .collect();
+                Ok(stage)
             },
             |stage| match control.release_refusal {
                 Some(refusal) => Err(refusal.to_owned()),
@@ -206,7 +207,7 @@ impl Fixture {
                     })
                     .collect()),
             },
-            |candidate| {
+            |candidate, _| {
                 events.borrow_mut().push("start check");
                 let seen = candidate.map(|path| (path.to_path_buf(), fs::read(path).unwrap()));
                 *control.candidate.borrow_mut() = Some(seen);
