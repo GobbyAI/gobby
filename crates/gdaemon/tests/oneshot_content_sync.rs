@@ -1,8 +1,11 @@
 //! `gdaemon content-sync`, which `gobby sync` runs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::Output;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use assert_cmd::Command;
@@ -508,5 +511,112 @@ fn a_running_daemon_does_not_stop_a_sync_of_a_current_hub() -> anyhow::Result<()
 
     assert_succeeded(&output);
     assert!(!hub.owned("rules")?.is_empty());
+    Ok(())
+}
+
+const OPERATOR_KEY: &str = "fixture-operator-key";
+
+/// Listens where the hub's daemon would, answers every request with success and passes it on.
+fn serve_daemon_port(hub: &Hub) -> anyhow::Result<Receiver<String>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut bootstrap = std::fs::OpenOptions::new()
+        .append(true)
+        .open(hub.home.path().join("bootstrap.yaml"))?;
+    writeln!(
+        bootstrap,
+        "bind_host: 127.0.0.1\ndaemon_port: {}\napi_key: {OPERATOR_KEY}",
+        listener.local_addr()?.port()
+    )?;
+    let (sender, requests) = channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accepted connection");
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            // Each body is one JSON object.
+            while !request.ends_with(b"}") {
+                match stream.read(&mut chunk).expect("request bytes") {
+                    0 => break,
+                    count => request.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let request = String::from_utf8(request).expect("UTF-8 request");
+            if sender.send(request).is_err() {
+                return;
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .expect("response written");
+        }
+    });
+    Ok(requests)
+}
+
+/// Syncs a home that holds one server file and returns the output and the server's stored ID.
+fn sync_a_server_file(hub: &mut Hub) -> anyhow::Result<(Output, String)> {
+    let mcp = hub.home.path().join("mcp");
+    for (folder, text) in [
+        (
+            "templates",
+            "name: fixture-template\ndescription: Fixture\nversion: 1\nenabled: true\n\
+             transport: stdio\ncommand: fixture-command\n",
+        ),
+        (
+            "servers",
+            "name: fixture-server\ntemplate: fixture-template\n",
+        ),
+    ] {
+        std::fs::create_dir_all(mcp.join(folder))?;
+        std::fs::write(mcp.join(folder).join("fixture.yaml"), text)?;
+    }
+    // A session or project of the caller would change the credential the command picks.
+    let output = command(hub.home.path(), hub.database.url(), &[])?
+        .env_remove("GOBBY_SESSION_ID")
+        .env_remove("GOBBY_PROJECT_ID")
+        .output()?;
+    assert_succeeded(&output);
+    let id = hub
+        .client
+        .query_one(
+            "SELECT id::text FROM mcp_servers WHERE name = 'fixture-server'",
+            &[],
+        )?
+        .get(0);
+    Ok((output, id))
+}
+
+#[test]
+fn a_foreign_listener_on_the_daemon_port_receives_nothing() -> anyhow::Result<()> {
+    let mut hub = Hub::new(ready_database().expect("test hub"))?;
+    let requests = serve_daemon_port(&hub)?;
+
+    let (output, _) = sync_a_server_file(&mut hub)?;
+
+    assert_eq!(requests.try_iter().count(), 0, "the listener was contacted");
+    assert!(stdout(&output).contains("MCP live reconcile skipped: daemon not running\n"));
+    Ok(())
+}
+
+#[test]
+fn the_running_daemon_is_told_to_reconnect_a_published_server() -> anyhow::Result<()> {
+    let mut hub = Hub::new(ready_database().expect("test hub"))?;
+    let requests = serve_daemon_port(&hub)?;
+    let _daemon =
+        claim_pid_file(&hub.home.path().join("gobby.pid"), Role::Daemon)?.expect("free claim");
+
+    let (output, id) = sync_a_server_file(&mut hub)?;
+
+    let requests: Vec<String> = requests.try_iter().collect();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("POST /api/mcp/refresh HTTP/1.1\r\n"));
+    assert!(
+        requests[0].contains(&id),
+        "the request names another server"
+    );
+    assert!(
+        requests[0].contains(OPERATOR_KEY),
+        "the operator key is missing"
+    );
+    assert!(!stdout(&output).contains("MCP live reconcile skipped"));
     Ok(())
 }
