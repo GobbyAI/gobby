@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gobby_core::bootstrap::{HubDatabaseBootstrap, read_hub_database_bootstrap_file};
 use gobby_core::json::Json;
-use gobby_core::postgres_pool::Pool;
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_core::tailscale::serve::{
     ExposureRoute, McpMode, RouteStatus, remove_route, replace_route, route_status,
 };
@@ -354,7 +354,9 @@ impl Hub {
                     .await?;
                 let mut pairs = Vec::<(String, String)>::with_capacity(rows.len());
                 for row in &rows {
-                    pairs.push((row.try_get(0)?, row.try_get(1)?));
+                    let key = row.try_get(0).map_err(TransactionError::from)?;
+                    let value = row.try_get(1).map_err(TransactionError::from)?;
+                    pairs.push((key, value));
                 }
                 Ok(pairs)
             }))
