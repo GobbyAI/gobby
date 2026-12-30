@@ -1,23 +1,27 @@
 //! Select stale node-owned roots for the existing per-run reap and diagnostic retention.
 
 use super::{
-    SandboxReap, SandboxReaper, StartupAdmission, current_uid, managed_execution_root,
-    registered_run_tmp,
+    RUN_TMP_REGISTRATION, SandboxReap, SandboxReaper, StartupAdmission, copy_startup_diagnostic,
+    current_uid, grace, managed_execution_root,
 };
-use gobby_core::{durable_file::durable_replace, held_directory};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, mkdirat, openat, statat};
+use gobby_core::held_directory;
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, Stat, fstat, mkdirat, openat, renameat, statat, unlinkat,
+};
 use rustix::io::Errno;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 #[cfg(target_os = "macos")]
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
+
+mod tree;
 
 #[cfg(test)]
 mod tests;
@@ -130,6 +134,9 @@ impl SandboxReaper {
             })
             .transpose()?;
         for (run, candidates) in grouped {
+            let Some(retention) = retention.as_ref() else {
+                break;
+            };
             if !owns_startup() {
                 tracing::warn!(target: "gobby.nodes.agents.sandbox", "Node startup ownership lost; stopped sandbox sweep");
                 break;
@@ -137,9 +144,7 @@ impl SandboxReaper {
             let admit = |path: &Path| {
                 owns_startup()
                     && held_directory::still_names(&self.gobby_home, &home)
-                    && retention.as_ref().is_some_and(|directory| {
-                        held_directory::still_names(&self.retention_root(), directory)
-                    })
+                    && held_directory::still_names(&self.retention_root(), retention)
                     && candidates
                         .iter()
                         .any(|entry| entry.path == path && entry.still_eligible())
@@ -157,6 +162,9 @@ impl SandboxReaper {
                 &roots,
                 Some(StartupAdmission {
                     is_current: &admit,
+                    roots: &candidates,
+                    owns_startup: &owns_startup,
+                    retention,
                     remaining_artifact_bytes: &mut remaining_artifact_bytes,
                     remaining_entries: &mut remaining_entries,
                 }),
@@ -170,6 +178,7 @@ impl SandboxReaper {
 
     pub(super) fn record_startup_retention(
         &self,
+        directory: &File,
         run_id: &str,
         reap: &SandboxReap,
     ) -> io::Result<()> {
@@ -187,22 +196,61 @@ impl SandboxReaper {
             .and_then(Path::file_name)
             .and_then(OsStr::to_str);
         let record = json!({ "violation_log": log_file, "settings": settings_file });
-        let directory = owned_directory(held_directory::open(&self.retention_root())?)?;
-        if !held_directory::still_names(&self.retention_root(), &directory) {
+        if !held_directory::still_names(&self.retention_root(), directory) {
             return Err(io::Error::other(
                 "sandbox diagnostic directory changed before recording retention",
             ));
         }
         let name = format!("{run_id}.retention.json");
-        durable_replace(
-            &self.retention_root().join(name),
-            &serde_json::to_vec(&record)?,
-            0o600,
-        )
+        let temporary = format!(".{run_id}.{}.record", Uuid::new_v4());
+        let bytes = serde_json::to_vec(&record)?;
+        directory.sync_all()?;
+        write_new(directory, &temporary, |file| file.write_all(&bytes))?;
+        if let Err(error) = renameat(directory, temporary.as_str(), directory, name.as_str()) {
+            discard(directory, &temporary);
+            return Err(error.into());
+        }
+        directory.sync_all()
     }
 }
 
-struct RootCandidate<'a> {
+pub(super) fn publish_diagnostic(
+    directory: &File,
+    name: &str,
+    input: File,
+    budget: &mut u64,
+) -> io::Result<()> {
+    write_new(directory, name, |file| {
+        copy_startup_diagnostic(input, file, budget)
+    })
+}
+
+fn write_new(
+    directory: &File,
+    name: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut file: File = openat(
+        directory,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?
+    .into();
+    let result = write(&mut file).and_then(|()| file.sync_all());
+    if result.is_err() {
+        discard(directory, name);
+    }
+    result
+}
+
+fn discard(directory: &File, name: &str) {
+    if let Err(error) = unlinkat(directory, name, AtFlags::empty()) {
+        tracing::warn!(%name, %error, "Could not discard unpublished sandbox evidence");
+    }
+}
+
+pub(super) struct RootCandidate<'a> {
     directory: &'a File,
     path: PathBuf,
     name: String,
@@ -235,6 +283,21 @@ impl<'a> RootCandidate<'a> {
             && matches!(admitted_stat(self.directory, &self.name, self.cutoff), Ok(Some(stat))
                 if stat.st_dev == self.identity.st_dev && stat.st_ino == self.identity.st_ino)
     }
+
+    fn still_names_root(&self) -> bool {
+        statat(
+            self.directory,
+            self.name.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .is_ok_and(|live| tree::same_entry(&self.identity, &live).is_ok())
+    }
+
+    fn hold(&self) -> io::Result<File> {
+        let root = open_owned_child(self.directory, &self.name)?;
+        tree::same_entry(&self.identity, &fstat(&root)?)?;
+        Ok(root)
+    }
 }
 
 fn admitted_stat(directory: &File, name: &str, cutoff: SystemTime) -> io::Result<Option<Stat>> {
@@ -256,36 +319,122 @@ fn admitted_stat(directory: &File, name: &str, cutoff: SystemTime) -> io::Result
     )
 }
 
-pub(super) fn checked_size(root: &Path, scope: &mut StartupAdmission<'_>) -> io::Result<u64> {
+pub(super) enum RootReap {
+    Removed(u64),
+    Retained,
+}
+
+pub(super) fn cleanup_root(root: &Path, scope: &mut StartupAdmission<'_>) -> io::Result<RootReap> {
+    let candidate = scope
+        .roots
+        .iter()
+        .find(|candidate| candidate.path == root)
+        .ok_or_else(|| io::Error::other("sandbox root was not selected"))?;
+    let held = candidate.hold()?;
     if !(scope.is_current)(root) {
-        return Err(io::Error::other("sandbox root changed before sizing"));
+        return Err(io::Error::other("sandbox root changed before cleanup"));
     }
-    let mut pending = vec![root.to_owned()];
-    if let Some(temporary) = registered_run_tmp(root)? {
-        pending.push(temporary);
+    let still_owned = || (scope.owns_startup)() && candidate.still_names_root();
+    let temporary_bytes =
+        remove_registered_tmp(&held, root, &still_owned, scope.remaining_entries)?;
+    let mut work = tree::Walk::new(scope.remaining_entries, &still_owned);
+    let held = held.into();
+    work.check_ownership()?;
+    if grace::prune_and_mark_held(&held, |directory, keep| work.prune(directory, keep))? {
+        return Ok(RootReap::Retained);
     }
-    let mut bytes = 0_u64;
-    while let Some(path) = pending.pop() {
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        bytes = bytes.saturating_add(metadata.len());
-        if metadata.is_dir() {
-            for entry in fs::read_dir(path)? {
-                *scope.remaining_entries = scope
-                    .remaining_entries
-                    .checked_sub(1)
-                    .ok_or_else(|| io::Error::other("sandbox startup tree work limit reached"))?;
-                pending.push(entry?.path());
-            }
-        }
+    work.prune(&held, &[])?;
+    work.remove_empty_root(candidate.directory, &candidate.name, &candidate.identity)?;
+    Ok(RootReap::Removed(
+        temporary_bytes.saturating_add(work.removed_bytes),
+    ))
+}
+
+fn remove_registered_tmp(
+    root: &File,
+    root_path: &Path,
+    still_owned: &dyn Fn() -> bool,
+    entries: &mut usize,
+) -> io::Result<u64> {
+    const REGISTRATION_LIMIT: u64 = 4096;
+    let Some(mut registration) = open_artifact(root, RUN_TMP_REGISTRATION)? else {
+        return Ok(0);
+    };
+    let mut contents = String::new();
+    (&mut registration)
+        .take(REGISTRATION_LIMIT + 1)
+        .read_to_string(&mut contents)?;
+    let path = Path::new(&contents);
+    let parent = fs::canonicalize(std::env::temp_dir())?;
+    let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    if contents.len() as u64 > REGISTRATION_LIMIT
+        || path.parent() != Some(parent.as_path())
+        || !name.starts_with("gobby-")
+        || name.len() != 14
+        || path == root_path
+    {
+        return Err(io::Error::other("invalid sandbox temp registration"));
     }
-    if !(scope.is_current)(root) {
-        return Err(io::Error::other("sandbox root changed before reaping"));
+    // The system temp parent may be writable to other users. Hold the child and
+    // authenticate its ownership and identity before walking it.
+    let parent = held_directory::open(&parent)?;
+    let temporary = match open_owned_child(&parent, name) {
+        Ok(temporary) => temporary,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let identity = fstat(&temporary)?;
+    let owns_temporary = || {
+        still_owned()
+            && statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|live| tree::same_entry(&identity, &live).is_ok())
+    };
+    let mut work = tree::Walk::new(entries, &owns_temporary);
+    work.prune(&temporary, &[])?;
+    work.remove_empty_root(&parent, name, &identity)?;
+    Ok(work.removed_bytes)
+}
+
+fn open_artifact(root: &File, name: &str) -> io::Result<Option<File>> {
+    let file: File = match openat(
+        root,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => file.into(),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let stat = fstat(&file)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        || stat.st_uid != current_uid()
+    {
+        return Err(io::Error::other("invalid sandbox artifact"));
     }
-    Ok(bytes)
+    Ok(Some(file))
+}
+
+pub(super) fn run_artifact(
+    root: &Path,
+    relative: &str,
+    scope: &StartupAdmission<'_>,
+) -> io::Result<Option<File>> {
+    let candidate = scope
+        .roots
+        .iter()
+        .find(|candidate| candidate.path == root)
+        .ok_or_else(|| io::Error::other("sandbox root was not selected"))?;
+    let root = candidate.hold()?;
+    let (directory, filename) = relative
+        .split_once('/')
+        .ok_or_else(|| io::Error::other("invalid sandbox diagnostic path"))?;
+    let directory = match open_owned_child(&root, directory) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    open_artifact(&directory, filename)
 }
 
 fn open_parent(home: &File, namespace: &str, leaf: &str) -> io::Result<Option<File>> {

@@ -455,3 +455,33 @@ fn node_startup_preserves_published_pair_when_second_copy_exceeds_budget() -> Te
     assert_eq!(fs::read_to_string(retained_settings)?, "{}");
     Ok(())
 }
+
+#[test]
+fn node_startup_limits_the_cleanup_walk() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let run: Uuid = RUN.parse()?;
+    let root = home.sandbox_root(RUN);
+    write(&root.join("cache/first"), "first")?;
+    write(&root.join("cache/second"), "second")?;
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    File::open(&root)?.set_modified(now - min_age - Duration::from_secs(1))?;
+    let limits = StartupReapLimits::from_settings(&BTreeMap::new());
+    let reaped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::new(),
+        now,
+        min_age,
+        StartupReapLimits {
+            entries: 2,
+            ..limits
+        },
+        || true,
+    )?;
+    assert_eq!(reaped[&run].removed_roots, 0);
+    assert_eq!(reaped[&run].skipped_roots, 1);
+    assert_eq!(fs::read_to_string(root.join("cache/first"))?, "first");
+    assert_eq!(fs::read_to_string(root.join("cache/second"))?, "second");
+    Ok(())
+}

@@ -10,7 +10,7 @@ pub use startup::StartupReapLimits;
 
 use std::{
     collections::BTreeMap,
-    fs::{self, DirBuilder, Metadata, OpenOptions},
+    fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{self, ErrorKind, Read},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     os::unix::io::AsRawFd,
@@ -20,8 +20,32 @@ use std::{
 
 struct StartupAdmission<'a> {
     is_current: &'a dyn Fn(&Path) -> bool,
+    roots: &'a [startup::RootCandidate<'a>],
+    owns_startup: &'a dyn Fn() -> bool,
+    retention: &'a File,
     remaining_artifact_bytes: &'a mut u64,
     remaining_entries: &'a mut usize,
+}
+
+enum Artifact {
+    Path(PathBuf),
+    Held(File),
+}
+
+fn select_artifact(
+    root: &Path,
+    relative: &str,
+    startup: Option<&StartupAdmission<'_>>,
+) -> io::Result<Option<(Artifact, Metadata)>> {
+    if let Some(scope) = startup {
+        return startup::run_artifact(root, relative, scope)?
+            .map(|file| {
+                let info = file.metadata()?;
+                Ok((Artifact::Held(file), info))
+            })
+            .transpose();
+    }
+    Ok(run_artifact(root, relative)?.map(|(path, info)| (Artifact::Path(path), info)))
 }
 
 use gobby_agents::{release::SandboxRetention, retained_violation_count};
@@ -123,7 +147,7 @@ impl SandboxReaper {
     ) -> SandboxReap {
         let mut reap = SandboxReap::default();
         let mut to_remove: Vec<&PathBuf> = Vec::new();
-        let mut logs: Vec<(PathBuf, Metadata, &PathBuf)> = Vec::new();
+        let mut logs: Vec<(Artifact, Metadata, &PathBuf)> = Vec::new();
         for root in roots {
             if startup
                 .as_ref()
@@ -132,10 +156,14 @@ impl SandboxReaper {
                 skip(&mut reap, root);
                 continue;
             }
-            let artifact = lstat(root).and_then(|found| match found {
-                None => Ok(None),
-                Some(_) => run_artifact(root, SRT_VIOLATIONS_RELATIVE_PATH).map(Some),
-            });
+            let artifact = if startup.is_some() {
+                select_artifact(root, SRT_VIOLATIONS_RELATIVE_PATH, startup.as_ref()).map(Some)
+            } else {
+                lstat(root).and_then(|found| match found {
+                    None => Ok(None),
+                    Some(_) => select_artifact(root, SRT_VIOLATIONS_RELATIVE_PATH, None).map(Some),
+                })
+            };
             match artifact {
                 Ok(None) => {}
                 Ok(Some(log)) => {
@@ -157,7 +185,7 @@ impl SandboxReaper {
         if let Some((source, _, source_root)) = newest {
             // Retention is all or nothing per run: a partial copy would advertise
             // diagnostics the record cannot pair, so a failure keeps the root.
-            match self.retain_log_and_settings(run_id, &source, source_root, startup.as_mut()) {
+            match self.retain_log_and_settings(run_id, source, source_root, startup.as_mut()) {
                 Ok((log, settings)) => {
                     reap.retained_violation_log = Some(log);
                     reap.retained_settings = settings;
@@ -170,8 +198,11 @@ impl SandboxReaper {
         }
 
         if let Some(scope) = startup.as_ref()
-            && (!to_remove.iter().any(|root| (scope.is_current)(root))
-                || self.record_startup_retention(run_id, &reap).is_err())
+            && (failed_root.is_some()
+                || !to_remove.iter().any(|root| (scope.is_current)(root))
+                || self
+                    .record_startup_retention(scope.retention, run_id, &reap)
+                    .is_err())
         {
             for root in to_remove
                 .into_iter()
@@ -186,32 +217,25 @@ impl SandboxReaper {
             if Some(root) == failed_root {
                 continue;
             }
-            let checked_size = match startup.as_mut() {
-                Some(scope) => match startup::checked_size(root, scope) {
-                    Ok(bytes) => Some(bytes),
-                    Err(_) => {
-                        skip(&mut reap, root);
-                        continue;
+            if let Some(scope) = startup.as_mut() {
+                match startup::cleanup_root(root, scope) {
+                    Ok(startup::RootReap::Removed(bytes)) => {
+                        reap.removed_roots += 1;
+                        reap.removed_bytes = reap.removed_bytes.saturating_add(bytes);
                     }
-                },
-                None => None,
-            };
+                    Ok(startup::RootReap::Retained) => reap.retained_roots += 1,
+                    Err(error) => {
+                        tracing::warn!(%error, root = %root.display(), "Could not clean up admitted sandbox root");
+                        skip(&mut reap, root);
+                    }
+                }
+                continue;
+            }
             if retain_for_exec_grace(root) {
                 reap.retained_roots += 1;
                 continue;
             }
-            if startup
-                .as_ref()
-                .is_some_and(|scope| !(scope.is_current)(root))
-            {
-                skip(&mut reap, root);
-                continue;
-            }
-            let removal = match checked_size {
-                Some(bytes) => remove_root(root, true).map(|removed| removed.then_some(bytes)),
-                None => remove_sized(root),
-            };
-            match removal {
+            match remove_sized(root) {
                 Ok(Some(bytes)) => {
                     reap.removed_roots += 1;
                     reap.removed_bytes += bytes;
@@ -229,14 +253,16 @@ impl SandboxReaper {
     fn retain_log_and_settings(
         &self,
         run_id: &str,
-        source: &Path,
+        source: Artifact,
         source_root: &Path,
         startup: Option<&mut StartupAdmission<'_>>,
     ) -> io::Result<(PathBuf, Option<PathBuf>)> {
-        let (is_current, mut budget) = startup.map_or((None, None), |scope| {
+        let settings =
+            select_artifact(source_root, SRT_SETTINGS_RELATIVE_PATH, startup.as_deref())?;
+        let (is_current, mut retention) = startup.map_or((None, None), |scope| {
             (
                 Some(scope.is_current),
-                Some(&mut *scope.remaining_artifact_bytes),
+                Some((scope.retention, &mut *scope.remaining_artifact_bytes)),
             )
         });
         let check = || {
@@ -248,8 +274,7 @@ impl SandboxReaper {
             Ok(())
         };
         check()?;
-        let settings = run_artifact(source_root, SRT_SETTINGS_RELATIVE_PATH)?;
-        let generation = budget
+        let generation = retention
             .as_ref()
             .map(|_| format!("{run_id}.{}", Uuid::new_v4()));
         let stem = generation.as_deref().unwrap_or(run_id);
@@ -257,23 +282,29 @@ impl SandboxReaper {
             source,
             run_id,
             &format!("{stem}.jsonl"),
-            budget.as_deref_mut(),
+            retention
+                .as_mut()
+                .map(|(directory, budget)| (*directory, &mut **budget)),
         )?;
         let settings = match settings {
             Some((settings, _)) => {
                 let result = check().and_then(|()| {
                     self.retain_artifact(
-                        &settings,
+                        settings,
                         run_id,
                         &format!("{stem}.settings.json"),
-                        budget,
+                        retention
+                            .as_mut()
+                            .map(|(directory, budget)| (*directory, &mut **budget)),
                     )
                 });
                 match result {
                     Ok(path) => Some(path),
                     Err(error) => {
-                        if generation.is_some()
-                            && let Err(cleanup) = fs::remove_file(&log)
+                        if let Some((directory, _)) = retention
+                            && let Some(name) = log.file_name()
+                            && let Err(cleanup) =
+                                rustix::fs::unlinkat(directory, name, rustix::fs::AtFlags::empty())
                         {
                             tracing::warn!(%cleanup, %run_id, "Could not discard unpublished sandbox log");
                         }
@@ -290,38 +321,39 @@ impl SandboxReaper {
     /// over `<retention>/<filename>`.
     fn retain_artifact(
         &self,
-        source: &Path,
+        source: Artifact,
         run_id: &str,
         filename: &str,
-        budget: Option<&mut u64>,
+        startup: Option<(&File, &mut u64)>,
     ) -> io::Result<PathBuf> {
         let retention = self.retention_root();
-        make_retention_directory(&retention)?;
+        if startup.is_none() {
+            make_retention_directory(&retention)?;
+        }
         let destination = retention.join(filename);
         // Python follows a link swapped in after its lstat; this open refuses one, and
         // does not block on a FIFO swapped in.
-        let mut input = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(source)?;
+        let mut input = match source {
+            Artifact::Path(path) => OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?,
+            Artifact::Held(file) => file,
+        };
         if !input.metadata()?.file_type().is_file() {
             return Err(io::Error::other("retained sandbox artifact is not a file"));
+        }
+        if let Some((directory, budget)) = startup {
+            startup::publish_diagnostic(directory, filename, input, budget)?;
+            return Ok(destination);
         }
         let mut temporary = tempfile::Builder::new()
             .prefix(&format!(".{run_id}."))
             .tempfile_in(&retention)?;
-        let startup = budget.is_some();
-        if let Some(budget) = budget {
-            copy_startup_diagnostic(input, temporary.as_file_mut(), budget)?;
-        } else {
-            io::copy(&mut input, temporary.as_file_mut())?;
-        }
+        io::copy(&mut input, temporary.as_file_mut())?;
         temporary
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
-        if startup {
-            temporary.as_file().sync_all()?;
-        }
         temporary
             .persist(&destination)
             .map_err(|error| error.error)?;
@@ -348,17 +380,28 @@ impl SandboxReaper {
         if lstat(&source)?.is_none() {
             return Ok(None);
         }
+        let open_flags = libc::O_NOFOLLOW
+            | if budget.is_some() {
+                libc::O_NONBLOCK
+            } else {
+                0
+            };
         let lock = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(open_flags)
             .open(self.socket_directory.join(LOCK_NAME))?;
         owned_regular(&lock.metadata()?, "unsafe monitor recovery lock")?;
+        let lock_flags = if budget.is_some() {
+            libc::LOCK_EX | libc::LOCK_NB
+        } else {
+            libc::LOCK_EX
+        };
         // SAFETY: `lock` owns a valid descriptor for this call; flock only reads it. The
         // lock is released when `lock` is dropped at the end of this function.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        if unsafe { libc::flock(lock.as_raw_fd(), lock_flags) } != 0 {
             return Err(io::Error::last_os_error());
         }
         let Some(info) = lstat(&source)? else {
@@ -371,14 +414,14 @@ impl SandboxReaper {
         make_retention_directory(&self.retention_root())?;
         let mut evidence = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(open_flags)
             .open(&source)?;
         owned_regular(&evidence.metadata()?, "unsafe monitor backlog")?;
         let mut retained = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(open_flags)
             .open(&destination)?;
         owned_regular(&retained.metadata()?, "unsafe monitor retention")?;
         retained.set_permissions(fs::Permissions::from_mode(0o600))?;
