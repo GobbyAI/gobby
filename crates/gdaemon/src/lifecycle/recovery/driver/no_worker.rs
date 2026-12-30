@@ -8,7 +8,7 @@ use gobby_core::recovery_step::{RecoverySlot, StepOutput};
 
 use super::{
     BARRIER_DEGRADED, Carry, MISSING_NATIVE_OWNER, OrderState, WRONG_OUTPUT, arm_restart_policy,
-    delivers_wakes,
+    delivers_wakes, hold_queued_sessions,
 };
 use crate::lifecycle::ownership::OwnerSelection;
 use crate::lifecycle::recovery::driver::{
@@ -164,6 +164,7 @@ impl RecoveryDriver {
                     let carry = Carry::returned(outcome);
                     let complete = carry.complete;
                     order.carry = Some(carry);
+                    hold_queued_sessions(wake_host.as_deref(), order.carry.as_ref());
                     if !complete {
                         retryable = true;
                         self.fail(
