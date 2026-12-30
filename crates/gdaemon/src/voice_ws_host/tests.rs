@@ -122,7 +122,7 @@ async fn voice_submits_exactly_one_chat_message_to_the_resolved_conversation() {
         &connection,
         &target,
         VoiceDestination::Conversation {
-            project_id: Some("selected-project"),
+            project_id: Some("project"),
         },
         "voice-request",
         "scripted transcript",
@@ -137,7 +137,8 @@ async fn voice_submits_exactly_one_chat_message_to_the_resolved_conversation() {
             json!({
                 "type": "chat_message",
                 "conversation_id": CHAT,
-                "project_id": "selected-project",
+                "session_id": SESSION,
+                "project_id": "project",
                 "request_id": "voice-request",
                 "content": "scripted transcript",
             }),
