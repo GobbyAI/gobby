@@ -768,68 +768,68 @@ async fn settle_prompt_failure_in(
     failure: &RemotePromptFailure<'_>,
     remote: bool,
 ) -> Result<RemotePromptFailureOutcome, RunReadError> {
-        let Some(row) = tx
-            .query_opt(
-                "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
+    let Some(row) = tx
+        .query_opt(
+            "SELECT status, terminal_id, child_session_id, id, machine_id FROM agent_runs
                  WHERE id = $1 AND machine_id = $2 FOR UPDATE",
-                &[&failure.run_id, &failure.machine_id],
-            )
-            .await?
-        else {
-            return Ok(RemotePromptFailureOutcome::NotFound);
-        };
-        let status = status_from_stored(row.get(0))?;
-        let Some(child_id) = row.get::<_, Option<Uuid>>(2) else {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        };
-        if !matches!(status, RunStatus::Pending | RunStatus::Running) {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        }
+            &[&failure.run_id, &failure.machine_id],
+        )
+        .await?
+    else {
+        return Ok(RemotePromptFailureOutcome::NotFound);
+    };
+    let status = status_from_stored(row.get(0))?;
+    let Some(child_id) = row.get::<_, Option<Uuid>>(2) else {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    };
+    if !matches!(status, RunStatus::Pending | RunStatus::Running) {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    }
 
-        // Keep the termination owner's run, terminal, session lock order. Hold the
-        // child row so a concurrent provider bind cannot overtake the failure.
-        let terminal_id: Option<Uuid> = row.get(1);
-        let terminal = match terminal_id {
-            Some(id) => get_for_update(tx, id).await?,
-            None => None,
-        };
-        if tx
-            .query_opt(
-                "SELECT id FROM sessions WHERE id = $1 AND external_id = id::text FOR UPDATE",
-                &[&child_id],
-            )
-            .await?
-            .is_none()
-        {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        }
-        let terminal = terminal.as_ref().filter(|terminal| {
-            terminal.machine_id == failure.machine_id
-                && terminal.agent_run_id == Some(failure.run_id)
-                && matches!(terminal.state, State::Pending | State::Live)
-        });
-        if terminal_id.is_some() && terminal.is_none() {
-            return Ok(RemotePromptFailureOutcome::Ineligible);
-        }
-        if remote && let Some(terminal) = terminal {
-            crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
-        }
-        let ending = RunEnding {
-            run_id: failure.run_id,
-            terminal_id,
-            status: RunStatus::Error,
-            error: Some(failure.reason),
-            result: None,
-            terminal_reason: None,
-            counters: None,
-            sandbox_violations: None,
-            held_terminals: failure.held_terminals,
-            composed: None,
-        };
-        store_ending(tx, sessions, &ending).await?;
-        if remote {
-            crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
-        }
-        let terminal = terminal.map(TerminalIncarnation::from);
-        Ok(RemotePromptFailureOutcome::Settled { terminal })
+    // Keep the termination owner's run, terminal, session lock order. Hold the
+    // child row so a concurrent provider bind cannot overtake the failure.
+    let terminal_id: Option<Uuid> = row.get(1);
+    let terminal = match terminal_id {
+        Some(id) => get_for_update(tx, id).await?,
+        None => None,
+    };
+    if tx
+        .query_opt(
+            "SELECT id FROM sessions WHERE id = $1 AND external_id = id::text FOR UPDATE",
+            &[&child_id],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    }
+    let terminal = terminal.as_ref().filter(|terminal| {
+        terminal.machine_id == failure.machine_id
+            && terminal.agent_run_id == Some(failure.run_id)
+            && matches!(terminal.state, State::Pending | State::Live)
+    });
+    if terminal_id.is_some() && terminal.is_none() {
+        return Ok(RemotePromptFailureOutcome::Ineligible);
+    }
+    if remote && let Some(terminal) = terminal {
+        crate::remote_stop::hold_prompt_failure_in(tx, failure.run_id, terminal).await?;
+    }
+    let ending = RunEnding {
+        run_id: failure.run_id,
+        terminal_id,
+        status: RunStatus::Error,
+        error: Some(failure.reason),
+        result: None,
+        terminal_reason: None,
+        counters: None,
+        sandbox_violations: None,
+        held_terminals: failure.held_terminals,
+        composed: None,
+    };
+    store_ending(tx, sessions, &ending).await?;
+    if remote {
+        crate::remote_stop::record_prompt_failure_in(tx, row.get(3), row.get(4)).await?;
+    }
+    let terminal = terminal.map(TerminalIncarnation::from);
+    Ok(RemotePromptFailureOutcome::Settled { terminal })
 }
