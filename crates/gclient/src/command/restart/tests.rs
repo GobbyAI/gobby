@@ -332,6 +332,9 @@ fi
                     "GET /api/health" => ("200 OK", r#"{"status":"healthy"}"#),
                     "GET /api/admin/cron/protected-runs" => ("200 OK", r#"{"runs":[]}"#),
                     "GET /api/admin/startup-progress" => ("200 OK", r#"{"done":true}"#),
+                    "POST /api/runtime/signed-request/nonce" => {
+                        ("200 OK", r#"{"nonce":"fixture-nonce"}"#)
+                    }
                     "POST /api/admin/restart" => restart,
                     _ => ("404 Not Found", "{}"),
                 };
@@ -441,6 +444,51 @@ async fn a_restart_without_a_worker_waits_for_readiness() -> anyhow::Result<()> 
     );
     assert_eq!(fixture.sent("/api/admin/restart"), 1);
     fixture.assert_left_running();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_seat_without_a_readable_record_cannot_confirm_a_restart() -> anyhow::Result<()> {
+    const CHILD: &str = "GOBBY_TEST_RESTART_SEAT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // The seat's own home holds no daemon record.
+        let home = tempfile::tempdir()?;
+        let context = context(home.path(), std::env::var("GOBBY_DAEMON_URL")?);
+        let output = timeout(Duration::from_secs(20), run(&[], &context)).await?;
+        let text = format!("{}{}", output.stdout, output.stderr);
+        assert!(!text.contains(SIGNATURE), "credential leaked");
+        assert_eq!(output.exit, 1, "{text}");
+        assert!(
+            output
+                .stderr
+                .contains("requested but could not be confirmed"),
+            "{text}"
+        );
+        assert!(!text.to_ascii_lowercase().contains("fail"), "{text}");
+        return Ok(());
+    }
+    let fixture = Fixture::new(("200 OK", RESTARTING), false).await?;
+    let url = fixture.context.daemon_url.as_deref().expect("fixture URL");
+    // A subprocess is a spawned seat without changing the environment of other rows.
+    let status = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "command::restart::tests::a_seat_without_a_readable_record_cannot_confirm_a_restart",
+        ])
+        .env(CHILD, "1")
+        .env("GOBBY_DAEMON_URL", url)
+        .env(
+            gobby_core::local_token::AGENT_API_TOKEN_ENV,
+            format!("gobby-agent-v1.{PAYLOAD}.{SIGNATURE}"),
+        )
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    assert!(status.success());
+    assert_eq!(fixture.sent("/api/admin/restart"), 1);
+    assert_eq!(fixture.sent("/api/admin/shutdown"), 0);
+    assert_eq!(fixture.current().as_ref(), Some(&fixture.identity));
     Ok(())
 }
 
