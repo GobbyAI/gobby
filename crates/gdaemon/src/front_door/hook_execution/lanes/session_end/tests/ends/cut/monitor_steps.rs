@@ -249,24 +249,40 @@ fn a_recorded_termination_is_carried_out_and_handed_off_once() -> anyhow::Result
     })
 }
 
-/// The run's own counters are zero here, and a retry that read only them would fail the run.
+/// Neither run has counters of its own. The session row shows the activity of one, and only the
+/// transcript shows that of the other. A retry that read less would fail a finished run.
 #[test]
 fn a_run_whose_session_ended_with_activity_is_completed() -> anyhow::Result<()> {
     run(async |fixture| {
         seed_runs(&fixture).await?;
         bind_pane(&fixture, RUN, PANE, "live").await?;
+        bind_pane(&fixture, OTHER_RUN, OTHER_PANE, "live").await?;
+        let transcript = fixture.homes.transcript.with_file_name("other.jsonl");
+        let call = json!({
+            "type": "assistant",
+            "timestamp": "2026-01-02T03:04:05Z",
+            "message": {"id": "call", "role": "assistant", "content": [
+                {"type": "tool_use", "id": "call-1", "name": "Read", "input": {}}
+            ]},
+        });
+        std::fs::write(&transcript, format!("{call}\n"))?;
         fixture
             .sql(&format!(
                 "UPDATE sessions SET status = 'expired', tool_call_count = 3
-                 WHERE id = '{SESSION}'"
+                 WHERE id = '{SESSION}';
+                 UPDATE sessions SET status = 'expired', transcript_path = '{}'
+                 WHERE id = '{OTHER}'",
+                transcript.display()
             ))
             .await?;
         let steps = Steps::new(&fixture, Host::default())?;
 
-        assert_eq!(passed(&steps.reconcile).await?, Some(1));
+        assert_eq!(passed(&steps.reconcile).await?, Some(2));
 
-        assert_eq!(held(&fixture, RUN).await?["status"], "success");
-        assert_eq!(steps.handed_off(RUN), 1);
+        for run in [RUN, OTHER_RUN] {
+            assert_eq!(held(&fixture, run).await?["status"], "success");
+            assert_eq!(steps.handed_off(run), 1);
+        }
         Ok(())
     })
 }
@@ -406,6 +422,30 @@ fn an_uninitialized_process_is_ended_by_the_sweep_with_the_timeouts_error() -> a
         assert_eq!(held(&fixture, OTHER_RUN).await?, nothing("error"));
         assert_eq!(verdict(&fixture, OTHER_RUN).await?["error"], reason);
         assert_eq!(steps.handed_off(OTHER_RUN), 1);
+        Ok(())
+    })
+}
+
+/// The sweep judges a run whose terminal has exited, so the timeout step leaves it alone.
+#[test]
+fn a_matched_process_with_an_exited_terminal_is_left_unchanged() -> anyhow::Result<()> {
+    run(async |fixture| {
+        seed_runs(&fixture).await?;
+        bind_pane(&fixture, RUN, PANE, "live").await?;
+        uninitialized(&fixture, RUN, None).await?;
+        let agent = Agent::spawn(OTHER)?;
+        bind_pane(&fixture, OTHER_RUN, OTHER_PANE, "exited").await?;
+        uninitialized(&fixture, OTHER_RUN, Some(agent.0.id())).await?;
+        let steps = Steps::new(&fixture, Host::default())?;
+
+        assert_eq!(passed(&steps.timeout).await?, Some(1), "only the control");
+
+        assert_eq!(
+            held(&fixture, OTHER_RUN).await?,
+            everything("running", OTHER_RUN)
+        );
+        assert_eq!(verdict(&fixture, OTHER_RUN).await?["action"], Value::Null);
+        assert!(agent.running());
         Ok(())
     })
 }
