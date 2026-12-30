@@ -11980,6 +11980,19 @@ Native related-memory lookup uses the verified session or agent project for conf
 - A failed or declined collection keeps the refusal. The time the collection takes is subtracted from the launch limit. A model that changes between the check and the admission refuses the launch.
 - A provider without an authoritative catalog launches as before, unless another spawn provider serves the model; then the launch is refused, as in Python.
 
+### #26001 A resumed seat follows Python's recorded cases
+
+Replaying Python's recorded spawn cases against `crates/gdaemon/src/agent_spawn` found six places where the native spawn differed. All six now follow Python (gobby#23332, 2026-12-30):
+
+- **Machine:** a resume goes to the machine that owns the seat, whatever `machine` says. An unknown machine is refused with `machine_not_found`, one of another owner with `machine_not_owned`. Native used the caller's machine.
+- **Other definition:** a resume under another agent definition is allowed when that enabled definition holds the capability `accept_resume_retype`. Native read a field that no definition has and always refused.
+- **Task and claim choice:** a resume without `task_id` keeps the open task and the claim choice of the seat's last run. Native kept neither.
+- **Refusal fields:** a refused task answers with `skipped` and `task_id`, a reached project cap with `cap_reached`. On the way to another machine, task, cap and resume refusals also carry `error_code` and `stage`; local ones carry only the error.
+- **Own task still held:** a resumed seat that still holds its task is accepted. Native refused it as claimed by another session.
+- **Stored claim choice:** a launch stores `claim` in its resume metadata, so the next resume can read it. Native never stored it.
+
+The native refusals for a task claimed by another session and for a spawn already in progress keep their own shape.
+
 ### #26001 Native launches run on generation endpoints
 
 - `prepare_launch` (`crates/gai/src/llm/endpoint_prepare.rs`) ports `resolve_spawn_generation_endpoint`. The run row stores the resolved model. The resume metadata keeps the selector, so a relaunch selects the endpoint again.
