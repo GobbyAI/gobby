@@ -6,6 +6,12 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(unix)]
+use rustix::fs::RawMode;
+
+#[cfg(windows)]
+type RawMode = u32;
+
+#[cfg(unix)]
 #[path = "posix.rs"]
 mod platform;
 #[cfg(windows)]
@@ -122,7 +128,7 @@ impl Directory {
         )
     }
 
-    pub(super) fn create(&self, name: &OsStr, mode: u32) -> io::Result<File> {
+    pub(super) fn create(&self, name: &OsStr, mode: RawMode) -> io::Result<File> {
         at(
             &self.path.join(name),
             platform::create_file(&self.file, name, mode),

@@ -6,8 +6,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, fstat, linkat, mkdirat, open, openat, renameat, statat,
-    unlinkat,
+    AtFlags, FileType, Mode, OFlags, RawMode, fstat, linkat, mkdirat, open, openat, renameat,
+    statat, unlinkat,
 };
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -111,7 +111,7 @@ fn checked_file(parent: &File, name: &OsStr, access: OFlags) -> io::Result<File>
     Ok(file)
 }
 
-pub(super) fn create_file(parent: &File, name: &OsStr, mode: u32) -> io::Result<File> {
+pub(super) fn create_file(parent: &File, name: &OsStr, mode: RawMode) -> io::Result<File> {
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     Ok(openat(parent, name, flags, Mode::from_raw_mode(mode))?.into())
 }
