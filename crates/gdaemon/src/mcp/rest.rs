@@ -705,7 +705,7 @@ async fn dispatch_call(
         )
         .await;
         if let Ok(reply) = &mut context {
-            match settle_operator_project(ready.pool, parts, &body, external, reply).await {
+            match settle_operator_project(ready.pool, parts, &body, reply).await {
                 Ok(project) => request_project = Some(project),
                 Err(refused) => context = Err(refused),
             }
@@ -731,7 +731,7 @@ async fn dispatch_call(
     } else {
         None
     };
-    let reply = match resolved {
+    let mut reply = match resolved {
         Some(Ok(reply)) => Some(reply),
         // A failed verdict-only ask leaves the call as it stands without one.
         Some(Err(_)) if !contextual => None,
@@ -747,8 +747,10 @@ async fn dispatch_call(
     {
         return Outcome::Answer(answer);
     }
-    let project = reply.as_ref().and_then(|reply| reply.project_id.as_deref());
     if rest.server_id.is_some() {
+        let project = request_project
+            .as_deref()
+            .or_else(|| reply.as_ref().and_then(|reply| reply.project_id.as_deref()));
         let named_internal = !rest.caller_server.is_empty()
             && ready
                 .tools
@@ -769,10 +771,15 @@ async fn dispatch_call(
     }
     let backend = rest.backend(ready.tools.table(), per_tool);
     let external = ready.tools.external_for(&rest.server).is_some();
+    if external && let (Some(project), Some(reply)) = (&request_project, &mut reply) {
+        reply.project_id = Some(project.clone());
+        reply.dispatch_project_id = Some(project.clone());
+    }
     if rest.native_only && !(backend == Backend::Native || external) {
         return Outcome::Relay;
     }
     if let Some(refusal) = rest.shape_refusal {
+        let project = reply.as_ref().and_then(|reply| reply.project_id.as_deref());
         let answer = rest
             .shape_answer(refusal, ready.tools, ready.pool, project, external)
             .await;

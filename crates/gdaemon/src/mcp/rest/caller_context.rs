@@ -134,7 +134,6 @@ pub(super) async fn settle_operator_project(
     pool: &Pool,
     parts: &Parts,
     body: &Value,
-    external: bool,
     reply: &mut ContextReply,
 ) -> Result<String, NoContext> {
     let selector = |name: &str| {
@@ -182,7 +181,7 @@ pub(super) async fn settle_operator_project(
     } else {
         GLOBAL_PROJECT_ID.to_owned()
     };
-    if external || fills_ambient {
+    if fills_ambient {
         reply.project_id = Some(project.clone());
         reply.dispatch_project_id = Some(project.clone());
     }
