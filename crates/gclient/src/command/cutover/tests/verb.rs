@@ -674,9 +674,18 @@ fn a_refused_stop_or_admission_leaves_the_old_set() {
     assert_eq!(bench.take_trace().last().map(String::as_str), Some("stop"));
     assert_eq!(bench.bin_state(), before);
 
-    // Admission is asked again after the stop. Nothing is promoted yet, so the old daemon returns.
+    // Admission is asked again right before the stop.
     let host = BenchHost {
         admitted: Cell::new(1),
+        ..BenchHost::new(&bench)
+    };
+    let expected = "refusing to promote: spawned_agent_refused: bench seat";
+    let trace = refuses(&bench, &[], &host, expected);
+    assert_eq!(trace.last().map(String::as_str), Some(CATALOG_TEST));
+
+    // And after it. Nothing is promoted yet, so the old daemon returns.
+    let host = BenchHost {
+        admitted: Cell::new(2),
         ..BenchHost::new(&bench)
     };
     let actual = bench.cutover(&[], &host);

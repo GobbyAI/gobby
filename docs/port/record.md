@@ -12113,4 +12113,5 @@ Native memory reads over REST still depend on Python for verified Session caller
 - The candidate `gdaemon` runs its own `start-proof` and `handoff-guard`. A failed gmcp, gterm or gclient promotion after the start exits 0 and names `gobby install <name>`.
 - Cargo gets the resolved target directory explicitly: `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, relative to the working directory, else `target` in the workspace. Python's sandbox route is left out, because a spawned agent may not cut over.
 - An invalid `bootstrap.yaml` refuses before the build. Python goes on and is refused later.
+- The caller's authority is checked before the build, right before the stop and after it.
 - A gmcp, gterm or gclient that already came from the built artifact is left alone. Python also writes its hash and version stamps again.

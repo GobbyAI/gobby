@@ -602,6 +602,10 @@ fn cutover(
     require_unchanged(root, build.set.iter().chain(&build.companions))?;
 
     let stop = || {
+        // The authority can be gone since the build began, and the host's stop does not ask for it.
+        if let Some(refusal) = host.admission() {
+            return Err(refuse(refusal.into()));
+        }
         host.stop().map_err(|error| {
             refuse(format!(
                 "daemon stop failed: {error}; installed binaries unchanged"
@@ -684,9 +688,9 @@ impl Host for LiveHost {
     }
 
     fn protected_runs(&self, wait: bool) -> Result<(), String> {
-        // A daemon that does not run has no runs to protect.
+        // Only a proven daemon gets the operator key. Stop judges every other state by itself.
         let pid_file = self.context.gobby_home.join("gobby.pid");
-        if matches!(probe_daemon_lock(&pid_file), Ok(ProbeState::Absent)) {
+        if !matches!(probe_daemon_lock(&pid_file), Ok(ProbeState::Daemon)) {
             return Ok(());
         }
         let client = self.context.client().map_err(|error| error.message)?;
