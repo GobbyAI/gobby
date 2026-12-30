@@ -9,6 +9,7 @@ const WAIT: Duration = Duration::from_secs(2);
 const SHARED: &str = "shared";
 const OTHER: &str = "another conversation";
 pub(super) const STAGED_STREAM: &str = "rebind during stream";
+pub(super) const WAKE_PROMPT: &str = "[Gobby] Check messages";
 
 pub(super) async fn staged_stream(
     host: &FakeHost,
@@ -247,4 +248,49 @@ async fn in_process_turn_keeps_even_a_bound_socket_out_of_its_output() {
     assert_eq!(stream.len(), 2);
     assert!(stream[1].1);
     assert!(socket_frames.take().is_empty());
+}
+
+#[tokio::test]
+async fn web_chat_wake_waits_for_the_user_turn_and_keeps_its_output_hidden() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = ChatRuntime::default().with_turn_host(host.clone());
+    register(&runtime, SHARED, SESSION);
+    let (socket, socket_frames) = peer(1, PROJECT, Some(SESSION));
+    bind(&runtime, &socket, SHARED).await;
+    dispatch(&runtime, &socket, turn("user-turn", STAGED_STREAM)).await;
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("user stream started");
+
+    let expected = target(SHARED, SESSION);
+    assert!(runtime.queue_web_chat_wake(expected.clone()));
+    assert!(runtime.queue_web_chat_wake(expected));
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [Event::Prepared("user-turn".into())]
+    );
+
+    host.resume_recipients.notify_one();
+    socket_frames.wait_for_done().await;
+    tokio::time::timeout(WAIT, host.started.notified())
+        .await
+        .expect("hidden wake streamed");
+
+    let frames = socket_frames.take();
+    assert_eq!(
+        stream_content(&frames),
+        [
+            ("before rebind", false),
+            ("after rebind", false),
+            ("", true)
+        ]
+    );
+    assert_eq!(
+        *host.events.lock().expect("events"),
+        [
+            Event::Prepared("user-turn".into()),
+            Event::WakePrepared,
+            Event::WakeStream,
+        ]
+    );
 }
