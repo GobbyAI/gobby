@@ -622,8 +622,11 @@ fn operator_error_escapes_daemon_code_and_message() {
 
 const DEP_TREE: &str = "/api/mcp/gobby-tasks/tools/get_dependency_tree";
 const DEP_CYCLES: &str = "/api/mcp/gobby-tasks/tools/check_dependency_cycles";
+const DEP_ADD: &str = "/api/mcp/gobby-tasks/tools/add_dependency";
+const DEP_REMOVE: &str = "/api/mcp/gobby-tasks/tools/remove_dependency";
 const BLOCKER: &str = "c2000000-0000-4000-8000-000000000001";
 const CHILD: &str = "c2000000-0000-4000-8000-000000000002";
+const DEP_TARGET: &str = "c2000000-0000-4000-8000-000000000006";
 const NO_COMMITS: &str = "c2000000-0000-4000-8000-000000000003";
 const ONE_COMMIT: &str = "c2000000-0000-4000-8000-000000000004";
 const MISSING: &str = "c2000000-0000-4000-8000-0000000000ff";
@@ -633,7 +636,7 @@ async fn replay_task_relation(
     name: &str,
     calls: &[(&str, Value, Value)],
     substitutions: &[(&str, &str)],
-) {
+) -> usize {
     let golden = CliGolden::load(name).expect("recorded Tasks CLI case");
     let daemon = MockDaemon::start("operator").await;
     for (tool, _, response) in calls {
@@ -660,24 +663,30 @@ async fn replay_task_relation(
         &replace(output.stderr),
     );
     let requests = daemon.requests();
-    assert_eq!(requests.len(), calls.len(), "{name}: request count");
     for (request, (tool, arguments, _)) in requests.iter().zip(calls) {
         assert_eq!(request.method, "POST");
         assert_eq!(request.target, *tool);
         assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
         assert_eq!(request.body.as_ref(), Some(arguments));
     }
+    requests.len()
 }
 
 #[tokio::test]
 async fn task_dep_group_replays_help_and_unknown_command_without_requests() {
-    replay_task_relation("cli_v2_tasks_dep_help", &[], &[]).await;
-    replay_task_relation("cli_v2_tasks_dep_unknown_subcommand", &[], &[]).await;
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_dep_help", &[], &[]).await,
+        0
+    );
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_dep_unknown_subcommand", &[], &[]).await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn task_dep_tree_replays_blocked_child() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_dep_tree_blocked_child",
         &[
             (
@@ -694,11 +703,12 @@ async fn task_dep_tree_replays_blocked_child() {
         &[],
     )
     .await;
+    assert_eq!(requests, 2);
 }
 
 #[tokio::test]
 async fn task_dep_tree_replays_missing_reference_without_reading_tree() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_dep_tree_unknown_task",
         &[(
             TOOL_PATH,
@@ -708,11 +718,153 @@ async fn task_dep_tree_replays_missing_reference_without_reading_tree() {
         &[],
     )
     .await;
+    assert_eq!(requests, 1);
+}
+
+fn resolved_dependency_end(reference: &str, id: &str) -> (&'static str, Value, Value) {
+    (
+        TOOL_PATH,
+        json!({"task_id": reference, "brief": true}),
+        json!({"success": true, "result": {"id": id, "title": "Synthetic task"}}),
+    )
+}
+
+#[tokio::test]
+async fn task_dep_add_replays_blocks() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_add_blocks",
+        &[
+            resolved_dependency_end("#6", DEP_TARGET),
+            resolved_dependency_end("#3", BLOCKER),
+            (
+                DEP_ADD,
+                json!({"task_id": DEP_TARGET, "depends_on": BLOCKER, "dep_type": "blocks"}),
+                json!({"success": true, "result": {
+                    "added": true, "task_id": DEP_TARGET, "depends_on": BLOCKER, "dep_type": "blocks"
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 3);
+}
+
+#[tokio::test]
+async fn task_dep_add_replays_unknown_blocker_without_writing() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_add_unknown_blocker",
+        &[
+            resolved_dependency_end("#6", DEP_TARGET),
+            (
+                TOOL_PATH,
+                json!({"task_id": "#99", "brief": true}),
+                json!({"success": false, "result": {
+                    "found": false, "error": "Task #99 not found in project"
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 2);
+}
+
+#[tokio::test]
+async fn task_dep_add_reports_self_dependency_and_cycle() {
+    let cycle = format!("Adding dependency {DEP_TARGET} blocks {BLOCKER} would create a cycle");
+    for (blocker_ref, blocker, status, response, exit, diagnostic) in [
+        (
+            "#6",
+            DEP_TARGET,
+            200,
+            json!({"success": true, "result": {"error": "Task cannot depend on itself"}}),
+            0,
+            "Error: Task cannot depend on itself\n",
+        ),
+        (
+            "#3",
+            BLOCKER,
+            500,
+            json!({"code": "EXECUTION_ERROR", "message": cycle}),
+            1,
+            cycle.as_str(),
+        ),
+    ] {
+        let daemon = MockDaemon::start("operator").await;
+        for (_, _, response) in [
+            resolved_dependency_end("#6", DEP_TARGET),
+            resolved_dependency_end(blocker_ref, blocker),
+        ] {
+            daemon.enqueue("POST", TOOL_PATH, 200, response);
+        }
+        daemon.enqueue("POST", DEP_ADD, status, response);
+        let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+        let cwd = project_dir();
+        let output = tasks::run(
+            &["dep".into(), "add".into(), "#6".into(), blocker_ref.into()],
+            cwd.path(),
+            &client,
+        )
+        .await;
+        assert_eq!(output.exit, exit, "{}", output.stderr);
+        assert!(output.stdout.is_empty(), "{}", output.stdout);
+        assert!(output.stderr.contains(diagnostic), "{}", output.stderr);
+        let requests = daemon.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[2].target, DEP_ADD);
+        assert_eq!(
+            requests[2].body.as_ref(),
+            Some(&json!({"task_id": DEP_TARGET, "depends_on": blocker, "dep_type": "blocks"}))
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_dep_remove_replays_linked_edge() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_remove_linked",
+        &[
+            resolved_dependency_end("#2", CHILD),
+            resolved_dependency_end("#3", BLOCKER),
+            (
+                DEP_REMOVE,
+                json!({"task_id": CHILD, "depends_on": BLOCKER}),
+                json!({"success": true, "result": {
+                    "removed": true, "task_id": CHILD, "depends_on": BLOCKER
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 3);
+}
+
+#[tokio::test]
+async fn task_dep_remove_replays_absent_edge_as_success() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_remove_not_linked",
+        &[
+            resolved_dependency_end("#6", DEP_TARGET),
+            resolved_dependency_end("#3", BLOCKER),
+            (
+                DEP_REMOVE,
+                json!({"task_id": DEP_TARGET, "depends_on": BLOCKER}),
+                json!({"success": true, "result": {
+                    "removed": true, "task_id": DEP_TARGET, "depends_on": BLOCKER
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 3);
 }
 
 #[tokio::test]
 async fn task_dep_cycles_replays_no_cycles() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_dep_cycles_none",
         &[(
             DEP_CYCLES,
@@ -722,11 +874,15 @@ async fn task_dep_cycles_replays_no_cycles() {
         &[],
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn task_dep_cycles_replays_extra_argument_without_request() {
-    replay_task_relation("cli_v2_tasks_dep_cycles_extra_argument", &[], &[]).await;
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_dep_cycles_extra_argument", &[], &[]).await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -751,8 +907,14 @@ async fn task_dep_cycles_prints_short_ids_to_stderr() {
 
 #[tokio::test]
 async fn task_commit_group_replays_help_and_unknown_command_without_requests() {
-    replay_task_relation("cli_v2_tasks_commit_help", &[], &[]).await;
-    replay_task_relation("cli_v2_tasks_commit_unknown_subcommand", &[], &[]).await;
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_help", &[], &[]).await,
+        0
+    );
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_unknown_subcommand", &[], &[]).await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -761,7 +923,7 @@ async fn task_commit_list_replays_linked_and_unlinked_tasks() {
         ("list_linked", ONE_COMMIT, json!([COMMIT_SHA])),
         ("list_none_linked", NO_COMMITS, json!([])),
     ] {
-        replay_task_relation(
+        let requests = replay_task_relation(
             &format!("cli_v2_tasks_commit_{case}"),
             &[(
                 TOOL_PATH,
@@ -771,12 +933,13 @@ async fn task_commit_list_replays_linked_and_unlinked_tasks() {
             &[(task, "@uuid:1@"), (COMMIT_SHA, "@sha:1@")],
         )
         .await;
+        assert_eq!(requests, 1);
     }
 }
 
 #[tokio::test]
 async fn task_commit_list_replays_missing_reference() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_commit_list_unknown_task",
         &[(
             TOOL_PATH,
@@ -786,6 +949,7 @@ async fn task_commit_list_replays_missing_reference() {
         &[(MISSING, "@uuid:1@")],
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
