@@ -213,7 +213,11 @@ pub(crate) async fn hook_extensions_for_backend(
     extensions.insert(receipt_store(Arc::clone(&pool)));
     extensions.insert(grok_sessions_root(user_home));
     extensions.insert(session_codex_observations(user_home));
-    extensions.insert(claude_projects_root(user_home));
+    let claude_config_dir = environment
+        .iter()
+        .find(|(name, _)| name == "CLAUDE_CONFIG_DIR")
+        .map(|(_, value)| value.as_os_str());
+    extensions.insert(claude_projects_root(user_home, claude_config_dir));
     extensions.insert(crate::cwd_marker_checkouts::extension(Arc::clone(&pool), &home).await);
     extensions
         .insert(ThreadCredentialDoor::new(Arc::clone(&pool), hub.to_string(), home.clone()).port());

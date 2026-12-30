@@ -92,26 +92,15 @@ fn child(env: BTreeMap<String, String>) -> ChildEnvironment {
         .collect()
 }
 
-/// The entries of a queue. Nothing if one of them is malformed.
-fn pieces(queue: Vec<Value>) -> Option<Vec<ContextPiece>> {
-    let entries = queue.len();
-    let read = |()| Ok::<_, ()>(Value::Array(queue));
-    carried_context(Some(()), read, |()| {}).filter(|pieces| pieces.len() == entries)
+fn pieces(queue: &[Value]) -> Vec<ContextPiece> {
+    let read = |()| Ok::<_, ()>(Value::Array(queue.to_vec()));
+    carried_context(Some(()), read, |()| {}).unwrap_or_default()
 }
 
 /// How many of the last `left` entries each part left waiting. Only the first entry of a queue
 /// is ever split, so every other part waits whole or not at all.
-fn waiting_entries(parts: &[String], pending: &[ContextPiece], mut left: usize) -> Vec<usize> {
-    let queued = |body: &str| {
-        pending
-            .iter()
-            .any(|piece| piece.number == 0 && piece.part == PART && piece.body == body)
-    };
-    let mut waiting: Vec<usize> = parts
-        .iter()
-        .map(|body| usize::from(!body.is_empty() && !queued(body)))
-        .collect();
-    let first = if pending.is_empty() {
+fn waiting_entries(mut waiting: Vec<usize>, pending_is_empty: bool, mut left: usize) -> Vec<usize> {
+    let first = if pending_is_empty {
         waiting.iter().position(|entries| *entries > 0)
     } else {
         None
@@ -371,7 +360,7 @@ impl ClaudeChatPort {
         }
     }
 
-    /// The stored queue. Nothing if it cannot be read, is no list or is another chat's.
+    /// The stored queue. Nothing if it cannot be read or belongs to another chat.
     async fn queue(&self, target: &TurnIdentity) -> Option<Vec<Value>> {
         let (session, scope) = self.session(target)?;
         let stored = self
@@ -384,11 +373,11 @@ impl ClaudeChatPort {
                 Ok(Some(stored.unwrap_or_default()))
             })
             .await;
-        match stored.ok()?? {
-            Value::Null => Some(Vec::new()),
-            Value::Array(entries) => Some(entries),
-            _ => None,
-        }
+        let stored = stored.ok()??;
+        Some(match stored {
+            Value::Array(entries) => entries,
+            _ => Vec::new(),
+        })
     }
 
     async fn paged(
@@ -398,29 +387,56 @@ impl ClaudeChatPort {
         owed: &[Value],
         parts: Vec<String>,
     ) -> Result<Paged, &'static str> {
-        let (stored, mut queue) = match staged {
-            Some(staged) => (staged.stored.clone(), staged.rest.clone()),
+        let (stored, mut pending) = match staged {
+            Some(staged) => {
+                let pending = pieces(&staged.rest);
+                if pending.len() != staged.rest.len() {
+                    return Err(QUEUE_UNREADABLE);
+                }
+                (staged.stored.clone(), pending)
+            }
             None => {
                 let stored = self.queue(target).await.ok_or(QUEUE_UNREADABLE)?;
-                (stored.clone(), stored)
+                let mut pending = pieces(&stored);
+                pending.retain(|piece| {
+                    if piece.can_page(ADDITIONAL_CONTEXT_LIMIT) {
+                        return true;
+                    }
+                    tracing::warn!(session_id = %target.session_id, "Skipped an unsplittable stored chat context entry");
+                    false
+                });
+                // Keep the original rows for the compare at delivery acknowledgement.
+                (stored, pending)
             }
         };
-        queue.extend_from_slice(owed);
-        // A dropped entry would be lost with the next commit.
-        let pending = pieces(queue.clone()).ok_or(QUEUE_UNREADABLE)?;
+        let owed_pieces = pieces(owed);
+        if owed_pieces.len() != owed.len() {
+            return Err(QUEUE_UNREADABLE);
+        }
+        pending.extend(owed_pieces);
+        let pending_is_empty = pending.is_empty();
+        let is_queued = |body: &str| {
+            pending
+                .iter()
+                .any(|piece| piece.number == 0 && piece.part == PART && piece.body == body)
+        };
+        let waiting = parts
+            .iter()
+            .map(|body| usize::from(!body.is_empty() && !is_queued(body)))
+            .collect();
         let fresh: Vec<_> = parts
             .iter()
             .map(|body| (PART.to_owned(), body.clone()))
             .collect();
         let mut rest = Vec::new();
-        let text = page_context(&fresh, pieces(queue), ADDITIONAL_CONTEXT_LIMIT, |effect| {
+        let text = page_context(&fresh, Some(pending), ADDITIONAL_CONTEXT_LIMIT, |effect| {
             if let ContextEffect::Stage(waiting) = effect {
                 rest = waiting.iter().map(|piece| json!(piece)).collect();
             }
             Ok(())
         })
         .map_err(|_| NOT_PAGED)?;
-        let waiting = waiting_entries(&parts, &pending, rest.len());
+        let waiting = waiting_entries(waiting, pending_is_empty, rest.len());
         // Once queued, a part that cannot be split would end every later turn.
         let mut queued = parts.iter().zip(&waiting).filter(|(_, left)| **left > 0);
         if !queued.all(|(body, _)| deliverable(body)) {
@@ -457,11 +473,10 @@ impl ClaudeChatPort {
                 &[CARRIED_CONTEXT_VARIABLE],
                 false,
                 |variables| {
-                    let queue: &[Value] = match variables.get(CARRIED_CONTEXT_VARIABLE) {
-                        None | Some(Value::Null) => &[],
-                        Some(Value::Array(entries)) => entries.as_slice(),
-                        Some(_) => return (Err(QUEUE_CHANGED), false),
-                    };
+                    let queue = variables
+                        .get(CARRIED_CONTEXT_VARIABLE)
+                        .and_then(Value::as_array)
+                        .map_or(&[][..], Vec::as_slice);
                     match committed(queue, staged) {
                         Ok(Some(queue)) => {
                             variables.insert(CARRIED_CONTEXT_VARIABLE.into(), Value::Array(queue));
