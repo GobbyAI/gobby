@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 
 use tokio::process::Child;
+use tokio::sync::oneshot;
 
 use super::super::super::protected_runs::clear_proved_runs;
 use super::*;
@@ -79,6 +80,71 @@ async fn assert_no_request(listener: &MockListener, case: &str) {
             .is_err(),
         "{case}: the listener was dialled"
     );
+}
+
+fn block_worker() -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+    let (release, released) = oneshot::channel();
+    let (started, entered) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let _ = started.send(());
+        let _ = released.blocking_recv();
+    });
+    (release, entered)
+}
+
+#[test]
+fn an_identity_change_during_listener_inspection_gets_no_shutdown() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async {
+            let home = tempfile::tempdir()?;
+            let (claim, identity) = holder(home.path())?;
+            let (listener, context, port) = daemon(home.path()).await?;
+            let pid_file = home.path().join("gobby.pid");
+            let (_, client) = local_daemon(&context).map_err(anyhow::Error::msg)?;
+            let mut output = OperatorOutput::default();
+            let options = Options::default();
+            let mut request = std::pin::pin!(request_stop(
+                &context,
+                &client,
+                &pid_file,
+                &identity,
+                &options,
+                &mut output,
+                async || prove_serving(&pid_file, port, &identity).await,
+            ));
+
+            let (mut release, entered) = block_worker();
+            entered.await?;
+            // Drain the request's identity check and then the proof's first read.
+            // A queued blocker follows each read on the single blocking worker.
+            for _ in 0..2 {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                let (next, entered) = block_worker();
+                drop(release);
+                entered.await?;
+                release = next;
+            }
+            // Start the listener inspection, then replace the claim before it can finish.
+            assert!(futures_util::poll!(request.as_mut()).is_pending());
+            drop(claim);
+            let (_replacement, current) = holder(home.path())?;
+            assert_ne!(current, identity);
+            drop(release);
+
+            let result = tokio::select! {
+                result = &mut request => result,
+                accepted = listener.accept() => anyhow::bail!("shutdown dialled the listener: {accepted:?}"),
+            };
+            assert_eq!(
+                result.as_ref().map_err(String::as_str),
+                Err("the daemon identity changed during the listener check"),
+            );
+            assert_no_request(&listener, "identity changed during listener inspection").await;
+            Ok(())
+        })
 }
 
 /// Receives a request to `path` that carries the operator key.
