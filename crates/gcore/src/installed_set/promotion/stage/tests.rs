@@ -559,10 +559,11 @@ mod windows_sweep {
 
     use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_LIST_DIRECTORY, FILE_TRAVERSE};
 
-    use super::super::sweep_stale_stages;
+    use super::super::{StagingDirectory, sweep_stale_stages};
     use crate::files_home::windows::nt;
     use crate::windows_security::test_fixtures::{
-        dir_with_dacl, foreign_owned_dir, held_handle, junction,
+        assert_owner_only, dir_with_dacl, foreign_owned_dir, held_handle, junction,
+        with_group_default_owner,
     };
 
     const HEX: &str = "0123456789abcdef0123456789abcdef";
@@ -679,6 +680,44 @@ mod windows_sweep {
         assert!(!moved.exists());
         assert_eq!(fs::read(replacement.join("payload")).unwrap(), b"staged");
         assert_eq!(fs::read(outside.join("payload")).unwrap(), b"staged");
+    }
+
+    #[test]
+    fn a_staging_directory_is_owner_only_and_the_sweep_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        // The parent grants an inheritable entry that a new directory must not take.
+        let bin_dir = root.path().join("bin");
+        dir_with_dacl(
+            "shared bin directory",
+            &bin_dir,
+            "D:P(A;OICI;FA;;;OW)(A;OICI;FR;;;WD)",
+        );
+        let dropped = StagingDirectory::create(&bin_dir, "ghook.exe-staging").unwrap();
+        let path = dropped.path().to_owned();
+        assert_owner_only(&path);
+        fs::write(path.join("payload"), b"staged").unwrap();
+        drop(dropped);
+        assert!(!path.exists());
+
+        let mut kept = with_group_default_owner("staging default owner", || {
+            StagingDirectory::create(&bin_dir, "ghook.exe-staging").unwrap()
+        });
+        assert_owner_only(kept.path());
+        kept.keep_for_exec_scan();
+        let path = kept.path().to_owned();
+        drop(kept);
+        assert_eq!(sweep_stale_stages(&bin_dir, after_grace()).unwrap(), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stage_that_others_may_read_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join(format!(".ghook.exe-staging-{HEX}"));
+        dir_with_dacl("shared stage", &shared, "D:P(A;;FA;;;OW)(A;;FR;;;WD)");
+
+        assert_eq!(sweep_stale_stages(root.path(), after_grace()).unwrap(), 0);
+        assert!(shared.exists());
     }
 
     #[test]
