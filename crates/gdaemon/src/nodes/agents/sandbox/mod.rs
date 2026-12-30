@@ -26,6 +26,8 @@ mod ps_shim;
 #[cfg(unix)]
 pub mod reaper;
 #[cfg(unix)]
+pub mod run_temp;
+#[cfg(unix)]
 pub mod runner_reap;
 pub mod runtime;
 #[cfg(unix)]
