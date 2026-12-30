@@ -107,6 +107,17 @@ pub trait SttEngine: Send + Sync {
     /// Check runtime availability without spawning a child or accessing model files or the network.
     fn is_available(&self) -> bool;
 
+    /// Load the configured model without requiring a recorded utterance.
+    fn warm_model<'a>(
+        &'a self,
+        _settings: WhisperSettings<'a>,
+    ) -> BoxFut<'a, Result<(), SttError>> {
+        Box::pin(async { Err(SttError::Unavailable) })
+    }
+
+    /// Evict the idle model while retaining the engine for future requests.
+    fn unload_model(&self) {}
+
     /// Decode the request audio and perform its requested speech-to-text task.
     fn transcribe<'a>(
         &'a self,
