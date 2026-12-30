@@ -8,9 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gobby_core::mcp::{
-    LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer,
-};
+use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_plans::expansion_runs::{ExpansionRun, ExpansionStatus};
