@@ -134,6 +134,37 @@ async fn admitted_add_warms_the_committed_server_and_reports_health() -> Result<
 }
 
 #[tokio::test]
+async fn add_reports_missing_secret_names_from_warmup() -> Result<()> {
+    let world = World::new().await?;
+    let mut router = management_router(&world)?;
+    let (status, body) = send(
+        &mut router,
+        Caller::BreakGlass,
+        Method::POST,
+        COLLECTION,
+        json!({
+            "name": SERVER,
+            "transport": "http",
+            "url": "http://127.0.0.1:1/rpc",
+            "headers": {"Fixture-Header": "$secret:mux_fixture_absent"}
+        }),
+    )
+    .await?;
+    world.backend.shutdown().await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["success"], true);
+    assert_eq!(body["connected"], false);
+    assert_eq!(body["needs_configuration"], true);
+    assert_eq!(body["missing_secrets"], json!(["mux_fixture_absent"]));
+    assert_eq!(
+        body["configure"],
+        json!(["gobby secrets set mux_fixture_absent"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn add_persists_the_server_when_the_fake_warmup_fails() -> Result<()> {
     let world = World::new().await?;
     let mut router = management_router(&world)?;
