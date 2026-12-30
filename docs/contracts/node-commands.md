@@ -750,6 +750,7 @@ Reports:
   `--git-dir`, and `--work-tree` when they name an admitted path. The node
   admits the following arguments per verb and emits accepted options by their
   full spelling. Scoped query paths appear after an explicit `--` boundary.
+  Every `diff` invocation emits this boundary, including revision-only calls.
 
   | Verb | Accepted arguments |
   | --- | --- |
