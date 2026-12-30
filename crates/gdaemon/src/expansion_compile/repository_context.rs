@@ -14,7 +14,7 @@ use gobby_core::held_directory;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::project_metadata::{self, MAX_LOCK_WAIT};
 use gobby_plans::expansion_runs::ExpansionRun;
-use gobby_plans::guarded_files::MAX_PLAN_BYTES;
+use gobby_plans::guarded_files::MAX_CHECKOUT_SOURCE_BYTES;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
@@ -57,7 +57,7 @@ impl HeldRepository {
         let guard = project_metadata::lock_in(&root, &canonical, MAX_LOCK_WAIT)
             .map_err(|_| anyhow::anyhow!(REQUIRED))?;
         let marker = guard
-            .read_bounded(MAX_PLAN_BYTES)
+            .read_bounded(MAX_CHECKOUT_SOURCE_BYTES)
             .map_err(|_| anyhow::anyhow!(REQUIRED))?
             .context(REQUIRED)?;
         let project = project.to_string();

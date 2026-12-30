@@ -3029,6 +3029,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 16384,
+      "description": "Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt",
+      "key": "gobby-tasks.expansion.repository_context_file_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 65536,
+      "description": "Maximum combined source bytes contributed by repository files to an expansion prompt",
+      "key": "gobby-tasks.expansion.repository_context_total_max_bytes",
+      "machineExport": false,
+      "namespace": "gobby-tasks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": null,
       "description": "Path to custom system prompt template (e.g., 'expansion/system')",
       "key": "gobby-tasks.expansion.system_prompt_path",
@@ -4360,6 +4384,30 @@
       "key": "mcp_client_proxy.top_k",
       "machineExport": false,
       "namespace": "mcp_client_proxy",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 5000,
+      "description": "Maximum time in milliseconds to produce a failure suggestion in native MCP discovery.",
+      "key": "mcp_discovery.failure_suggestion_timeout_ms",
+      "machineExport": false,
+      "namespace": "mcp_discovery",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 100,
+      "description": "Number of upstream vector results requested per page in native MCP discovery.",
+      "key": "mcp_discovery.vector_page_size",
+      "machineExport": false,
+      "namespace": "mcp_discovery",
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"
