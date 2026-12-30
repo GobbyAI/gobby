@@ -770,7 +770,7 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
             "src/context.rs",
             &[
                 (0, 1, "before context line"),
-                (1, 2, "prefilterneedle in second chunk"),
+                (1, 2, "prefilterneedle in second chunk\nanother scopedneedle"),
             ],
         ),
     ];
@@ -895,5 +895,44 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
     assert_eq!(
         insensitive.scanned_chunks, 4,
         "case-insensitive greps keep the full chunk load"
+    );
+
+    // Shadow only this connection's chunk relation. The sequence records reads
+    // of the unrelated file's content without changing the content returned.
+    conn.batch_execute(
+        "CREATE TEMP SEQUENCE grep_unrelated_content_reads;
+         CREATE TEMP VIEW code_content_chunks AS
+         SELECT project_id, file_path, content_hash, line_start, chunk_index,
+                CASE WHEN file_path = 'src/miss.rs'
+                     THEN content || repeat('', nextval('pg_temp.grep_unrelated_content_reads')::int)
+                     ELSE content END AS content
+           FROM code_content_chunks;",
+    )
+    .expect("instrument unrelated chunk content reads");
+
+    let scoped = grep_repo(
+        &ctx,
+        &mut conn,
+        &GrepOptions {
+            paths: &["src/context.rs".to_owned()],
+            max_count: Some(1),
+            ..prefilter_options("needle", true, false)
+        },
+    )
+    .expect("grep one file for a literal");
+    assert_eq!(scoped.matches.len(), 1, "honor the match limit");
+    let scoped_match = &scoped.matches[0];
+    assert_eq!(scoped_match.path, "src/context.rs");
+    assert_eq!(scoped_match.before, context_match.before);
+    let unrelated_content_read: bool = conn
+        .query_one(
+            "SELECT is_called FROM pg_temp.grep_unrelated_content_reads",
+            &[],
+        )
+        .expect("read the unrelated chunk probe")
+        .get(0);
+    assert!(
+        !unrelated_content_read,
+        "a one-file literal grep evaluated another file's chunk content"
     );
 }
