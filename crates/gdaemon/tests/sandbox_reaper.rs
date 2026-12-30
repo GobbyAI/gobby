@@ -485,3 +485,39 @@ fn node_startup_limits_the_cleanup_walk() -> TestResult {
     assert_eq!(fs::read_to_string(root.join("cache/second"))?, "second");
     Ok(())
 }
+
+#[test]
+fn node_startup_leaves_recovered_run_temp_intact() -> TestResult {
+    use std::collections::BTreeSet;
+
+    let home = Home::new()?;
+    let stale_id: Uuid = RUN.parse()?;
+    let recovered_id = Uuid::new_v4();
+    let stale = home.sandbox_root(RUN);
+    let recovered = home.sandbox_root(&recovered_id.to_string());
+    let temporary = tempfile::Builder::new()
+        .prefix("gobby-")
+        .rand_bytes(8)
+        .tempdir_in(fs::canonicalize(std::env::temp_dir())?)?;
+    let registration = temporary.path().to_str().unwrap();
+    write(&recovered.join("tmp-path"), registration)?;
+    write(&stale.join("tmp-path"), registration)?;
+    let payload = temporary.path().join("recovered-data");
+    write(&payload, "owned by the recovered run")?;
+    let now = SystemTime::now();
+    let min_age = Duration::from_secs(3600);
+    for root in [&stale, &recovered] {
+        File::open(root)?.set_modified(now - min_age - Duration::from_secs(1))?;
+    }
+    let reaped = home.reaper().reap_node_startup_roots(
+        &BTreeSet::from([recovered_id]),
+        now,
+        min_age,
+        StartupReapLimits::from_settings(&BTreeMap::new()),
+        || true,
+    )?;
+    assert_eq!(reaped[&stale_id].removed_roots, 1);
+    assert!(recovered.is_dir());
+    assert_eq!(fs::read_to_string(payload)?, "owned by the recovered run");
+    Ok(())
+}
