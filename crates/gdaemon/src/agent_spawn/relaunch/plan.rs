@@ -20,7 +20,7 @@ use crate::node_commands::{
 use crate::nodes::agents::commands::PREPARE_TIMEOUT;
 
 use super::super::safety::canonical_roots;
-use super::super::{SpawnError, SpawnHost, preflight};
+use super::super::{OWN_CREDENTIALS, SpawnError, SpawnHost, dispatch, preflight};
 
 const PROVIDERS: [&str; 5] = ["agy", "claude", "grok", "codex", "droid"];
 const CONTINUATION: &str = concat!(
@@ -121,6 +121,8 @@ pub(super) struct Plan {
     pub(super) thread: String,
     pub(super) prompt: String,
     sandbox: Sandbox,
+    /// The agent definition as it is now, null without one.
+    pub(super) definition: Value,
 }
 
 impl Plan {
@@ -241,7 +243,7 @@ impl SpawnHost {
         if !Path::new(cwd).is_absolute() {
             return refuse("resume_cwd_not_absolute");
         }
-        let (project_name, defined) = self
+        let (project_name, definition) = self
             .pool
             .read_snapshot(async |tx| {
                 let name: Option<String> = tx
@@ -249,18 +251,18 @@ impl SpawnHost {
                     .await?
                     .map(|row| row.try_get(0))
                     .transpose()?;
-                let defined = match parked.agent.as_deref() {
+                let definition = match parked.agent.as_deref() {
                     Some(agent) => preflight::definition(tx, agent, Some(project))
                         .await
                         .map_err(|_| anyhow::anyhow!("agent definition could not be read"))?
-                        .is_some_and(|(enabled, _)| enabled),
-                    None => true,
+                        .and_then(|(enabled, body)| enabled.then_some(body)),
+                    None => Some(Value::Null),
                 };
-                Ok::<_, anyhow::Error>((name, defined))
+                Ok::<_, anyhow::Error>((name, definition))
             })
             .await
             .map_err(|_| SpawnError::Failed)?;
-        if !defined {
+        let Some(definition) = definition else {
             let error = format!(
                 "resume_agent_definition_unavailable:{}",
                 parked.agent.as_deref().unwrap_or_default()
@@ -272,6 +274,9 @@ impl SpawnHost {
                 self.deliver_failed_completion(parked.run).await;
             }
             return Ok(Err(error));
+        };
+        if dispatch::names_daemon_credentials(&definition) {
+            return refuse(OWN_CREDENTIALS);
         }
         let Some(project_name) = project_name else {
             return refuse("resume_metadata_incomplete");
@@ -301,6 +306,7 @@ impl SpawnHost {
                 .clone()
                 .unwrap_or_else(|| CONTINUATION.to_owned()),
             sandbox,
+            definition,
         }))
     }
 

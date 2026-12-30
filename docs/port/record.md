@@ -11965,6 +11965,8 @@ Native related-memory lookup uses the verified session or agent project for conf
 - **Difference from Python, masked keys:** the sandbox sends the endpoint's key only to the endpoint's host and every other key only to the provider's hosts. Python sends each key to both.
 - **Difference from Python, relaunch:** a relaunch prepares the endpoint after its checks of the provider session, folder and definition, so no model is loaded for a run that is refused anyway. It repeats the checks after the model is loaded. Python prepares the endpoint first and checks once.
 - **Difference from Python, relaunch rows:** the successor's `is_local` comes from the endpoint as it is now, and the local context stands only in its initial variables. Python copies the first run's `is_local` and also writes the context at the top of the resume metadata.
+- **Difference from Python, relaunch on a definition's own server:** a relaunch uses the `api_base` and `api_token` that its agent definition names now, with the same refusals as a fresh launch. Python passes neither, so the run resumes on the provider's own server.
+- **Launch under way:** a fresh launch or a relaunch keeps the endpoint address and key it has read, also when the endpoint is changed, disabled or given a new key meanwhile.
 - **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
 - **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on. Both are built; they still have to land.
 
