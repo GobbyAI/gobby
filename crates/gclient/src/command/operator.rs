@@ -348,6 +348,22 @@ impl OperatorClient {
         Self::read_reply(response).await
     }
 
+    /// Read gateway error details within the same body limit as other HTTP errors.
+    pub(super) async fn request_bounded(
+        &self,
+        method: Method,
+        path: &[&str],
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
+        let response = self.send(method, path, &[], None, body, deadline).await?;
+        if is_gateway_failure(response.status()) {
+            Self::bounded_reply(response).await
+        } else {
+            Self::read_reply(response).await
+        }
+    }
+
     /// Send one request and hand back a successful response unread, so its body can stream.
     /// Any other status is read like `request`.
     pub(crate) async fn fetch(

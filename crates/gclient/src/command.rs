@@ -8,6 +8,7 @@ pub mod cron;
 pub mod cutover;
 pub mod daemon_probe;
 pub mod datastores;
+mod embeddings;
 mod feedback;
 pub mod gdaemon_exec;
 pub mod health;

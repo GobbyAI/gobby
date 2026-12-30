@@ -158,6 +158,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
+        "embeddings" => super::embeddings::run_operator(rest, context).await,
         "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
