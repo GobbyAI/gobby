@@ -26,6 +26,9 @@ mod client_loop;
 #[path = "command_mode.rs"]
 mod command_mode;
 
+#[path = "node_pane_refusal.rs"]
+mod node_pane_refusal;
+
 #[path = "config_verb.rs"]
 mod config_verb;
 
