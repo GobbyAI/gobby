@@ -29,7 +29,13 @@ pub(super) fn install(
         return config.commit();
     }
 
-    let before = read_json(&path)?.unwrap_or_default();
+    let (before, corrupt) = match read_json(&path) {
+        Ok(settings) => (settings.unwrap_or_default(), false),
+        Err(error) if provider == Provider::Codex && error.is::<serde_json::Error>() => {
+            (Object::new(), true)
+        }
+        Err(error) => return Err(error),
+    };
     let mut after = before.clone();
     if provider == Provider::Agy {
         after.retain(|_, events| !contains_gobby_hook(events));
@@ -60,10 +66,14 @@ pub(super) fn install(
                 &path,
                 &before,
                 &after,
+                home,
                 true,
             )
         })
         .transpose()?;
+    if corrupt {
+        quarantine_codex_hooks(&path)?;
+    }
     if after != before || matches!(provider, Provider::Claude | Provider::Codex) {
         write_json(&path, &after, false)?;
     }
@@ -91,6 +101,7 @@ pub(super) fn uninstall(provider: Provider, home: &Path) -> Result<()> {
                 &path,
                 &before,
                 &after,
+                home,
                 false,
             )
         })
@@ -181,6 +192,22 @@ fn write_json(path: &Path, object: &Object, write_through: bool) -> Result<()> {
     publish(path, &data, write_through)
 }
 
+fn quarantine_codex_hooks(path: &Path) -> Result<()> {
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+    let salt = uuid::Uuid::new_v4().simple();
+    let preserved = path.with_file_name(format!("hooks.json.{stamp}.{salt}.corrupt"));
+    drop(fs::File::create_new(&preserved).context("reserve corrupt Codex hook backup")?);
+    if let Err(error) = fs::rename(path, &preserved) {
+        let _ = fs::remove_file(&preserved);
+        return Err(error).context("preserve unusable Codex hooks");
+    }
+    eprintln!(
+        "Preserved unusable Codex hooks at {}. Recover any user hooks from this file.",
+        preserved.display()
+    );
+    Ok(())
+}
+
 pub(super) fn publish(path: &Path, data: &[u8], write_through: bool) -> Result<()> {
     let metadata = fs::symlink_metadata(path);
     let destination = match metadata.as_ref() {
@@ -242,6 +269,7 @@ fn render(provider: Provider, ghook: &Path, settings: &ProviderHookSettings) -> 
         rewrite_commands(handlers, &prefix, &command);
         let timeout = match (provider, event.as_str()) {
             (Provider::Claude, "SessionEnd") => settings.provider_timeout.min(60),
+            (Provider::Codex, "Interrupt" | "SessionEnd") => 3,
             (Provider::Agy, "PreToolUse") => {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let hold_timeout =

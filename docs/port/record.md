@@ -5776,6 +5776,14 @@ Differences from Python's `embed_all_tools`:
 - `CLI gobby ui unexpose`
 - `CLI gobby uninstall`
 
+#### Provider hook activation
+
+The native named provider hook installer and remover land dormant. Keep Python's
+named install and uninstall active until the corresponding native component
+steps are ready, including statusline, auto memory, MCP entries, skills and
+commands, home trust, version checks, and settings backups. The current
+completion message applies to the provider hook component.
+
 #### Debt not to port
 
 <!-- gport:kept debt:V1B -->

@@ -1,5 +1,8 @@
 //! Hook ownership and JSON transformations shared by provider installers.
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -105,6 +108,52 @@ pub fn shell_quote(value: &str) -> String {
         value.to_owned()
     } else {
         format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+}
+
+/// Identify deleted workspace paths eligible for provider trust cleanup.
+pub fn is_stale_generated_path(path: &Path, home: Option<&Path>) -> bool {
+    if path.exists() {
+        return false;
+    }
+    let resolved = realpath(path);
+    let mut roots = vec![std::env::temp_dir()];
+    if let Some(home) = home {
+        let gobby = home.join(".gobby");
+        roots.push(gobby.join("worktrees"));
+        roots.push(gobby.join("clones"));
+    }
+    if roots
+        .iter()
+        .any(|root| root.is_dir() && resolved.starts_with(realpath(root)))
+    {
+        return true;
+    }
+    [realpath(Path::new("/tmp")), PathBuf::from("/private/tmp")]
+        .iter()
+        .any(|tmp_root| {
+            resolved.strip_prefix(tmp_root).is_ok_and(|rest| {
+                rest.components()
+                    .next()
+                    .is_some_and(|first| first.as_os_str().to_string_lossy().starts_with("gobby-"))
+            })
+        })
+}
+
+fn realpath(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    loop {
+        if let Ok(real) = fs::canonicalize(&existing) {
+            return missing.iter().rev().fold(real, |acc, name| acc.join(name));
+        }
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name.to_os_string());
+                existing = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
     }
 }
 

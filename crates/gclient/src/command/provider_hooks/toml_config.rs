@@ -1,10 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use gobby_core::provider_hook_config::contains_gobby_hook;
+use gobby_core::provider_hook_config::{contains_gobby_hook, is_stale_generated_path};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use toml_edit::{value, DocumentMut, Item, Table, TableLike};
@@ -70,6 +70,7 @@ pub(super) fn codex(
     hook_path: &Path,
     before: &Object,
     after: &Object,
+    home: &Path,
     installing: bool,
 ) -> Result<Edit> {
     let mut edit = Edit::read(path)?;
@@ -82,6 +83,7 @@ pub(super) fn codex(
         let new = trust_entries(hook_path, after)?;
         let hooks = table(edit.document.as_table_mut(), "hooks")?;
         let state = table(hooks, "state")?;
+        remove_stale_generated_trust(state, home);
         for key in old.keys().filter(|key| !new.contains_key(*key)) {
             state.remove(key);
         }
@@ -110,6 +112,44 @@ fn set_bool(table: &mut dyn TableLike, key: &str, setting: bool) {
     if table.get(key).and_then(Item::as_bool) != Some(setting) {
         table.insert(key, value(setting));
     }
+}
+
+fn remove_stale_generated_trust(state: &mut dyn TableLike, home: &Path) {
+    let mut stale_files = HashMap::new();
+    let stale_keys: Vec<_> = state
+        .iter()
+        .filter_map(|(key, _)| {
+            let path = trust_key_path(key)?;
+            let stale = stale_files
+                .entry(path)
+                .or_insert_with(|| is_stale_generated_path(Path::new(path), Some(home)));
+            (*stale).then(|| key.to_owned())
+        })
+        .collect();
+    for key in stale_keys {
+        state.remove(&key);
+    }
+}
+
+fn trust_key_path(key: &str) -> Option<&str> {
+    let mut parts = key.rsplitn(4, ':');
+    let (handler, group, event, path) =
+        (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let is_index = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !is_index(handler) || !is_index(group) || !EVENTS.iter().any(|&(_, label, _)| label == event)
+    {
+        return None;
+    }
+    // Codex can carry a Windows identity in a config shared with this host.
+    if path.starts_with("\\\\")
+        || matches!(
+            path.as_bytes(),
+            [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\' | b'/', ..]
+        )
+    {
+        return None;
+    }
+    Some(path)
 }
 
 fn remove_trust(document: &mut DocumentMut, old: &BTreeMap<String, String>) {
