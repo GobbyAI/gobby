@@ -862,10 +862,12 @@ Before enabling external native routing, enforce the configured origin for every
 **Open under Q26 (Windows, #27627).** The native writer skips unchanged hooks
 and creates fresh hooks atomically. It refuses a rewrite of an existing hook
 and names the file, leaving the original intact. Full removal requires proof
-of a single unnamed data stream on the held delete handle. The Windows
-promotion remains open until a conditional rename or equivalent namespace
-exclusion is verified on Windows. The POSIX writer has a separate review and
-validation path.
+of a single unnamed data stream on the held delete handle. A hook from a
+normal fresh install retains its generated shebang after section removal.
+That uninstall requires a rewrite and is refused, leaving the hook intact.
+The Windows promotion remains open until a conditional rename or equivalent
+namespace exclusion is verified on Windows. The POSIX writer has a separate
+review and validation path.
 
 **Resolved by:** none recorded
 

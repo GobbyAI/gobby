@@ -537,6 +537,24 @@ fn git_hooks_refuse_changed_windows_hooks_until_conditional_rename_is_available(
 }
 
 #[cfg(windows)]
+#[test]
+fn git_hooks_refuse_windows_uninstall_when_a_fresh_hook_would_leave_its_shebang() {
+    let repo = repo();
+    let install = install_git_hooks(repo.path());
+    assert!(install.success(), "{install:?}");
+    let hook = repo.path().join(".git/hooks/pre-commit");
+    let original = fs::read_to_string(&hook).unwrap();
+    assert_eq!(remove_sections(&original), "#!/usr/bin/env bash\n");
+
+    let report = uninstall_git_hooks(repo.path());
+    let error = report.error.unwrap();
+    assert!(error.contains("pre-commit"));
+    assert!(error.contains("conditional rename"));
+    assert!(report.removed.is_empty());
+    assert_eq!(fs::read_to_string(hook).unwrap(), original);
+}
+
+#[cfg(windows)]
 fn hook_stream(path: &Path) -> PathBuf {
     let mut stream = path.as_os_str().to_os_string();
     stream.push(":gobby-fixture");
