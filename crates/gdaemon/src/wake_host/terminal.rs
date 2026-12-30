@@ -11,14 +11,15 @@ use gobby_agents::host::{
     WakeTerminal, WakeWrite,
 };
 use gobby_agents::messaging::wake::WAKE_PROMPT;
-use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::leases::Registry;
-use gobby_terminals::repository::{State, Terminal};
+use gobby_terminals::repository::{RepositoryError, State, Terminal};
 use gobby_terminals::write::verified_submit::{
-    ComposerProbe, VerifiedSubmitLease, VerifiedSubmitOutcome, VerifiedSubmitRequest,
-    VerifiedWrite, VerifiedWriteGuard,
+    ComposerProbe, SpawnWakeOutcome, VerifiedSubmitLease, VerifiedSubmitOutcome,
+    VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard, retire_spawned_wake_in,
+    spawned_wake_pending,
 };
 use gobby_terminals::write::{Coordinator, Refusal, Stage};
 use gobby_terminals::ws::TerminalHandle;
@@ -42,6 +43,31 @@ const ACTION: &str = "live_wake";
 const UNCONFIRMED: &str = "send_keys_target_unconfirmed";
 /// Python's COMPOSER_BLOCKED_REASON and ATTENTION_BLOCKS (composer_attention.py:23-25).
 const COMPOSER_BLOCKED: &str = "composer_blocked";
+const WAKE_SUBMIT_UNCERTAIN: &str = "wake_submit_uncertain";
+
+fn wake_action(session: Uuid) -> String {
+    format!("{ACTION}:{session}")
+}
+
+pub(crate) async fn retire_wake_submission_in(
+    tx: &Transaction<'_>,
+    terminal: Uuid,
+    session: Uuid,
+    human_enter_at: Option<f64>,
+) -> Result<bool, RepositoryError> {
+    let action = wake_action(session);
+    if !retire_spawned_wake_in(tx, terminal, session, &action, human_enter_at).await? {
+        return Ok(false);
+    }
+    tx.execute(
+        "UPDATE attention_states SET state = NULL, reason = NULL, kind = NULL,
+             payload = '{}'::jsonb, since = NULL, seen_at = NULL, updated_at = now()
+         WHERE entry_id = $1 AND reason = $2",
+        &[&format!("session:{session}"), &WAKE_SUBMIT_UNCERTAIN],
+    )
+    .await?;
+    Ok(true)
+}
 
 /// Whether a session's transcript shows a turn in flight. `None` when it cannot be read.
 pub trait TurnProbe: Send + Sync {
@@ -301,7 +327,13 @@ impl WakeTerminal for LocalWake<'_> {
                 WakeWrite::WipeThenPrompt { prompt, .. } => (prompt, true),
                 WakeWrite::EnterOnly => (WAKE_PROMPT, false),
             };
-            let action_key = format!("{ACTION}:{}", request.session());
+            let session = request.session();
+            let action_key = wake_action(session);
+            let enter_only = matches!(request.effect(), WakeWrite::EnterOnly);
+            let pending = spawned_wake_pending(&self.terminal, &action_key);
+            let spawned_run = request
+                .spawned_run_id()
+                .filter(|_| text == WAKE_PROMPT && (wipe || pending));
             let guard = WakeGuard {
                 host: self.host,
                 handles: self.handles,
@@ -311,6 +343,8 @@ impl WakeTerminal for LocalWake<'_> {
                 withheld: self.withheld.clone(),
                 text,
                 action_key: &action_key,
+                spawned_run,
+                enter_only,
                 admitted: AtomicBool::new(false),
                 refusal: StdMutex::new(None),
             };
@@ -320,8 +354,29 @@ impl WakeTerminal for LocalWake<'_> {
                 idempotency_key: action_key.clone(),
                 text: text.to_owned(),
             };
-            let submitted = if wipe {
-                self.lease.submit_after_wipe(submit, &guard).await
+            let submitted = if spawned_run.is_some() {
+                match self
+                    .lease
+                    .submit_spawned_wake(submit, &guard, enter_only)
+                    .await
+                {
+                    Ok(SpawnWakeOutcome::Quarantined) => {
+                        if let Err(error) = sync_attention(
+                            &self.host.pool,
+                            &self.handles.attention,
+                            session,
+                            Some(WAKE_SUBMIT_UNCERTAIN),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, %session, "failed to raise wake submission attention");
+                        }
+                        return WakeEffect::Refused(WAKE_SUBMIT_UNCERTAIN);
+                    }
+                    outcome => outcome.map(|outcome| outcome == SpawnWakeOutcome::Delivered),
+                }
+            } else if pending {
+                return WakeEffect::Refused(WAKE_SUBMIT_UNCERTAIN);
             } else {
                 self.lease
                     .submit(submit, &*self.handles.probe, Some(&guard))
@@ -360,6 +415,8 @@ struct WakeGuard<'w, 'a> {
     withheld: Option<PaneIdentity>,
     text: &'w str,
     action_key: &'w str,
+    spawned_run: Option<Uuid>,
+    enter_only: bool,
     /// Set once any write was let through.
     admitted: AtomicBool,
     /// Why the last check refused.
@@ -374,8 +431,7 @@ impl WakeGuard<'_, '_> {
             .read_state(session)
             .await
             .map_err(|_| UNCONFIRMED)?;
-        let effect = self
-            .wake
+        self.wake
             .revalidate(current.as_ref(), self.wake.activity())?;
         // Write authority is the row's own binding: a terminal-context route only names it.
         if !self.locked.is_live(terminal)
@@ -399,14 +455,21 @@ impl WakeGuard<'_, '_> {
         if self.handles.turn.turn_open(session).await != Some(false) {
             return Err("composer_unconfirmed");
         }
-        let admitted = if let WakeWrite::WipeThenPrompt { run_id, .. } = effect {
+        let admitted = if let Some(run_id) = self.spawned_run.filter(|_| !self.enter_only) {
             terminal.agent_run_id == Some(run_id)
+                && current.as_ref().and_then(|state| state.spawned_run_id) == Some(run_id)
                 && matches!(
                     write,
                     VerifiedWrite::Drain | VerifiedWrite::Paste | VerifiedWrite::Enter
                 )
         } else {
             let composer = self.handles.composer(terminal.id).await;
+            if let Some(run_id) = self.spawned_run
+                && (terminal.agent_run_id != Some(run_id)
+                    || current.as_ref().and_then(|state| state.spawned_run_id) != Some(run_id))
+            {
+                return Err(UNCONFIRMED);
+            }
             match write {
                 // Only the empty composer the dispatcher saw takes the text.
                 VerifiedWrite::Paste => {
@@ -489,9 +552,15 @@ async fn sync_attention(
         return Ok(());
     };
     let depth: i32 = seat.try_get(0)?;
-    if depth != 0 {
+    let uncertain = block == Some(WAKE_SUBMIT_UNCERTAIN);
+    if (depth != 0) != uncertain {
         return Ok(());
     }
+    let reason = if uncertain {
+        WAKE_SUBMIT_UNCERTAIN
+    } else {
+        COMPOSER_BLOCKED
+    };
     let seat_ref: String = seat.try_get(1)?;
     let current = client
         .query_opt(
@@ -512,11 +581,12 @@ async fn sync_attention(
         .transpose()?;
     let ours = current
         .as_ref()
-        .is_some_and(|(_, _, reason, _)| reason.as_deref() == Some(COMPOSER_BLOCKED));
+        .is_some_and(|(_, _, current_reason, _)| current_reason.as_deref() == Some(reason));
     let cause = match block {
         Some("cursor") => "a cursor or control key",
         Some("gap") => "a terminal host event gap",
         Some("interrupt") => "an interrupt",
+        Some(WAKE_SUBMIT_UNCERTAIN) => "an uncertain wake submission",
         _ => {
             if let Some((id, _, _, fingerprint)) = current.as_ref().filter(|_| ours) {
                 store
@@ -539,9 +609,9 @@ async fn sync_attention(
         return Ok(());
     }
     let block = block.unwrap_or_default();
-    let fingerprint = format!("{COMPOSER_BLOCKED}:{block}");
+    let fingerprint = format!("{reason}:{block}");
     let payload = json!({
-        "label": "Composer blocked",
+        "label": if uncertain { "Wake submission uncertain" } else { "Composer blocked" },
         "message": format!(
             "Check pane has no draft; run release_composer(session_id=\"{seat_ref}\"). \
              A wake is withheld after {cause} left its composer unconfirmed."
@@ -553,7 +623,7 @@ async fn sync_attention(
             entry_id: &entry_id,
             session_id: Some(&session_id),
             state: Some("blocked"),
-            reason: Some(COMPOSER_BLOCKED),
+            reason: Some(reason),
             kind: Some("actionable"),
             fingerprint: Some(&fingerprint),
             payload: Some(&payload),

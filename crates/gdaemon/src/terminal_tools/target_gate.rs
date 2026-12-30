@@ -197,13 +197,23 @@ impl NativeTargetGate {
                     return Ok::<_, repository::RepositoryError>(Err(refused));
                 }
                 let mut ledger = shared.lock().await;
-                let routes = self.routes.read().ok();
-                if !routes
-                    .as_ref()
-                    .and_then(|slot| slot.as_ref())
-                    .is_some_and(|live| Arc::ptr_eq(live, &route))
+                let same_route = || self.route().is_some_and(|live| Arc::ptr_eq(&live, &route));
+                if !same_route()
                     || ledger.host_cursor().map(|(epoch, _)| epoch) != bound.host_epoch.as_deref()
-                    || matches!(
+                {
+                    return Ok(Err(unavailable()));
+                }
+                let read = ledger.tracked_read_for_delivery(&terminal_id);
+                let retired = if read.is_some() {
+                    crate::wake_host::retire_wake_submission_in(tx, bound.id, target, None).await?
+                } else {
+                    false
+                };
+                if !same_route() {
+                    return Err(TransactionError::Aborted.into());
+                }
+                if !retired
+                    && matches!(
                         ledger.read_for_delivery(&terminal_id),
                         ComposerRead::Blocked(BlockReason::Gap)
                     )

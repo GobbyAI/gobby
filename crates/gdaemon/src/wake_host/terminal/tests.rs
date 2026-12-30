@@ -1409,6 +1409,74 @@ async fn a_spawned_wake_quarantines_when_human_activity_proof_is_lost() -> Resul
 }
 
 #[tokio::test]
+async fn an_authorized_composer_release_retires_quarantine_and_allows_the_next_wake() -> Result<()>
+{
+    use gobby_sessions::composer::{ComposerRelease, VerifiedComposerCaller};
+
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let (session, terminal) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_enter.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let before = rig.pane.writes();
+    // Even an edit that does not change the visible text invalidates retry proof.
+    rig.pane.ledger.lock().await.observe_write(
+        &terminal.to_string(),
+        Origin::Operator,
+        &Step {
+            kind: Kind::Key,
+            payload: "left".into(),
+            submit: false,
+        },
+        true,
+        1.0,
+    );
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
+    assert_eq!(rig.pane.writes(), before);
+    assert_eq!(
+        rig.attention(session)
+            .await?
+            .and_then(|(_, reason, _)| reason)
+            .as_deref(),
+        Some("wake_submit_uncertain")
+    );
+
+    let slot = &rig.published.as_ref().context("published route")?.slot;
+    let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
+        Arc::clone(&rig.hub.pool),
+        Arc::clone(slot),
+    );
+    assert!(gate.attach_ledger(Arc::clone(&rig.pane.ledger)));
+    let caller = id(620);
+    let principal = VerifiedComposerCaller {
+        session: caller,
+        project: PROJECT,
+    };
+    assert_eq!(
+        gate.release_verified(
+            &session.to_string(),
+            Some(&caller.to_string()),
+            Some(principal)
+        )
+        .await?,
+        terminal.to_string()
+    );
+    assert!(
+        rig.attention(session)
+            .await?
+            .and_then(|(state, _, _)| state)
+            .is_none()
+    );
+    rig.pane.uncertain_enter.store(false, Ordering::SeqCst);
+    rig.pane.unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    let mut expected = before;
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_spawned_wake_stops_wiping_when_approval_opens() -> Result<()> {
     let rig = Rig::new().await?;
     let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;

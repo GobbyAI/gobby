@@ -195,6 +195,11 @@ impl<'a> GuardedWake<'a> {
         self.effect
     }
 
+    /// The positively bound native run at admission, if this is a spawned seat.
+    pub fn spawned_run_id(&self) -> Option<Uuid> {
+        self.state.spawned_run_id
+    }
+
     /// The composer activity the dispatcher read before authorizing the write.
     pub fn activity(&self) -> &'a ComposerActivity {
         self.activity
