@@ -773,6 +773,55 @@ fn a_superseded_run_whose_intent_was_rewritten_keeps_the_rewritten_intent() {
     });
 }
 
+/// Another writer's intent takes the run over. Before the stop is sent nothing is stopped, and
+/// after it the run is not ended with this stop's reason. The other intent stays either way.
+#[test]
+fn a_rival_intent_during_an_init_timeout_stop_takes_the_run_over() {
+    fixture(async |pool| {
+        for n in [1, 2] {
+            seed_with_terminal(pool, run_id(n), "live").await;
+        }
+        let rival = |run: Uuid| {
+            format!(
+                "UPDATE agent_runs
+                   SET pending_terminal_action = 'cancel',
+                       pending_terminal_reason = 'synthetic rival reason',
+                       termination_requested_at = termination_requested_at + interval '1 second'
+                 WHERE id = '{run}'"
+            )
+        };
+        let first = selection_of(pool, run_id(1)).await;
+        let second = selection_of(pool, run_id(2)).await;
+        let captured = Pane::meanwhile("capture", pool, rival(run_id(1)));
+        let stopped = Pane::queuing("stop", pool, rival(run_id(2)));
+
+        let before = stop(pool, &captured, &first).await;
+        let after = stop(pool, &stopped, &second).await;
+        let landed = stopped.landed().await;
+
+        assert!(matches!(before, Ok(None)), "{before:?}");
+        assert_eq!(captured.effects(), ["capture"]);
+        assert!(
+            matches!(
+                after,
+                Ok(Some(EndedRun {
+                    status: RunStatus::Running,
+                    ended_here: false,
+                    effect: StopEffect::Killed,
+                }))
+            ),
+            "{after:?}"
+        );
+        assert_eq!(landed, 1);
+        for run in [run_id(1), run_id(2)] {
+            let (action, reason, _) = stored_intent(pool, run).await;
+            assert_eq!(action.as_deref(), Some("cancel"));
+            assert_eq!(reason.as_deref(), Some("synthetic rival reason"));
+            assert_eq!(status(pool, run).await, "running");
+        }
+    });
+}
+
 #[test]
 fn a_capture_conflict_on_the_same_run_is_reported_as_a_conflict_and_keeps_the_intent() {
     fixture(async |pool| {

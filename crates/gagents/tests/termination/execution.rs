@@ -654,6 +654,28 @@ fn an_attempt_that_appears_during_a_stop_is_not_ended() {
     fixture.teardown();
 }
 
+/// With the terminal exited under the lock there is no host call, and an attempt that
+/// replaces it before the ending is stored is still not exited by that ending.
+#[test]
+fn an_attempt_that_replaces_an_exited_terminal_is_not_ended() {
+    for tool in [Tool::Stop, CANCEL, FAIL] {
+        let (fixture, run) = seeded("running", "exited");
+        retry_the_attempt_after_the_intent(&fixture);
+        let terminal = FakeTerminal::live();
+        let (outcome, deliveries) = Call::new(&terminal, tool).on(&fixture, &run);
+        assert!(
+            matches!(outcome, Err(StopFailure::CaptureConflict)),
+            "{tool:?}: {outcome:?}"
+        );
+        assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
+        assert_eq!(stored_run(&fixture, RUN)["status"], "running");
+        let row = fixture.stored(TERMINAL_ROW, terminal_for(RUN));
+        assert_eq!(row["state"], "pending");
+        assert_eq!(deliveries, []);
+        fixture.teardown();
+    }
+}
+
 #[test]
 fn a_delivery_refused_while_the_daemon_stops_keeps_the_ending() {
     let (fixture, run) = seeded("running", "live");

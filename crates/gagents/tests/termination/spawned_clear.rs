@@ -129,6 +129,33 @@ fn a_retry_of_a_recorded_clear_leaves_a_replacement() {
     fixture.teardown();
 }
 
+/// A clear recorded before the run had a terminal is for the first one a retry finds, and stays
+/// with that one when the retry is cut short.
+#[test]
+fn a_clear_recorded_before_any_terminal_is_kept_for_the_first_one() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let session_external = external(RUN);
+    let outcome = runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear");
+        schedule_spawned_clear(&pool, &cleared(session_for(RUN), &session_external))
+            .await
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(outcome, Ok(SpawnedClear::Scheduled { run_id: RUN }));
+    fixture.seed_terminal(RUN, "live");
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let selected = candidates(&fixture, 10);
+    let (first, _) = retry(&fixture, &stuck, &selected[0], [0, 0], false);
+    assert!(matches!(first, Err(StopFailure::Stop(_))), "{first:?}");
+    assert_eq!(stuck.effects().last(), Some(&"stop"));
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Cancel);
+    fixture.teardown();
+}
+
 #[test]
 fn a_changed_or_missing_session_schedules_nothing() {
     let fixture = Fixture::new();

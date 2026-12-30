@@ -3152,6 +3152,57 @@ fn retry(
     })
 }
 
+/// Starts a new pending attempt on the run's terminal, as `bump_attempt_generation` in
+/// `src/gobby/storage/terminal_settlement.py` does for a same-row retry.
+fn retried_attempt() -> String {
+    format!(
+        "UPDATE terminals SET state = 'pending', attempt_generation = attempt_generation + 1,
+             locator = NULL, locator_key = NULL, host_epoch = NULL
+         WHERE id = '{}'",
+        terminal_for(RUN)
+    )
+}
+
+/// Lands [`retried_attempt`] once an intent is stored, after the terminal was read under the
+/// lock.
+fn retry_the_attempt_after_the_intent(fixture: &Fixture) {
+    connect_readwrite_without_grant(fixture.database.url())
+        .expect("retry connection")
+        .batch_execute(&format!(
+            "CREATE FUNCTION retry_attempt() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN {}; RETURN NULL; END $$;
+             CREATE TRIGGER retry_attempt AFTER UPDATE ON agent_runs FOR EACH ROW
+               WHEN (OLD.pending_terminal_action IS NULL
+                     AND NEW.pending_terminal_action IS NOT NULL)
+               EXECUTE FUNCTION retry_attempt();",
+            retried_attempt()
+        ))
+        .expect("retry the attempt after the intent");
+}
+
+/// The intent a retry stores itself, for a run whose session ended, is for the attempt that
+/// retry admitted.
+#[test]
+fn a_retry_of_a_cut_short_retry_leaves_a_replacement() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET status = 'expired' WHERE id = '{}'",
+        session_for(RUN)
+    ));
+    let selected = candidates(&fixture, 10);
+    assert_eq!(selected[0].action, None);
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let (outcome, _) = retry(&fixture, &stuck, &selected[0], [0, 0], false);
+    assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Fail);
+    fixture.teardown();
+}
+
 /// Replaces the terminal attempt [`RUN`] was on when its intent was stored, then retries. The
 /// intent must be withdrawn, and the replacement neither asked nor ended.
 #[track_caller]
