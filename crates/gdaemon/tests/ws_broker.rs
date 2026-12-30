@@ -15,7 +15,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::Sink;
 use gobby_daemon::websocket::broker::{
-    Batch, BroadcastBroker, ConnectionId, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES, Registration,
+    Batch, BroadcastBroker, ConnectionId, MAX_QUEUED_BYTES, Registration,
 };
 use gobby_daemon::websocket::subscriptions::EntryMode;
 use gobby_terminals::{WorkspaceEventScope, WorkspaceSubscription};
@@ -24,6 +24,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::{Instant, advance, sleep};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+use super::native_ws_transport::queue_config;
 
 /// Paused time only advances once every task is idle, so sleeping this long
 /// lets each writer finish whatever it can do without waiting on a timer.
@@ -589,45 +591,43 @@ async fn acknowledgement_precedes_newly_selected_events() {
 #[tokio::test(start_paused = true)]
 async fn slow_client_isolated_and_bounded() {
     let broker = BroadcastBroker::default();
+    broker.configure_queue(&queue_config(1024));
     let event = json!({"type": "config_event", "revision": 1});
     let one = batch(&[CONFIG_EVENT]);
     let mut healthy = connect(&broker, 1, EntryMode::Browser, false);
 
-    // Batch limit: the first batch is in flight on the stalled socket and the
-    // queue fills to its limit without delaying the healthy client.
-    let mut by_count = connect(&broker, 2, EntryMode::Browser, true);
-    broker.publish(&event, &one);
-    assert_eq!(texts(&healthy.drain().await), vec![CONFIG_EVENT]);
-    for _ in 0..MAX_QUEUED_BATCHES {
-        broker.publish(&event, &one);
-    }
-    let received = healthy.drain().await;
-    assert_eq!(texts(&received), vec![CONFIG_EVENT; MAX_QUEUED_BATCHES]);
-    assert!(by_count.drain().await.is_empty());
-    assert_eq!(by_count.cleanups(), 0, "a full queue is not an overflow");
-    let overflowed = Instant::now();
-    broker.publish(&event, &one);
-    assert_eq!(texts(&healthy.drain().await), vec![CONFIG_EVENT]);
-    assert_closed_1011(&by_count.drain().await, "batch overflow");
-    assert!(overflowed.elapsed() < Duration::from_secs(1));
-    assert_eq!(by_count.cleanups(), 1);
+    let trace = tempfile::NamedTempFile::new().expect("capture overflow log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(trace.reopen().expect("log writer")))
+        .finish();
+    let _trace = tracing::subscriber::set_default(subscriber);
+    let mut stalled = connect(&broker, 2, EntryMode::Browser, true);
+    let marker = "private fixture payload";
+    broker.publish(&event, &batch(&[marker]));
+    assert_eq!(texts(&healthy.drain().await), vec![marker]);
+    assert!(stalled.drain().await.is_empty(), "first write is in flight");
 
-    // Byte limit, reached below the batch limit. Recipients share one copy of
-    // each frame, so the healthy client holds no extra 8 MiB per batch.
-    let mut by_bytes = connect(&broker, 3, EntryMode::Browser, true);
-    let large = "x".repeat(MAX_QUEUED_BYTES / 8);
-    let large = batch(&[&large]);
-    broker.publish(&event, &large);
-    assert!(by_bytes.drain().await.is_empty());
-    for _ in 0..8 {
-        broker.publish(&event, &large);
+    let overflow_started = Instant::now();
+    let empty = batch(&[""]);
+    for _ in 0..32 {
+        broker.publish(&event, &empty);
+        assert_eq!(texts(&healthy.drain().await), vec![""]);
+        if broker.connection_count() == 1 {
+            break;
+        }
     }
-    assert!(by_bytes.drain().await.is_empty());
-    assert_eq!(by_bytes.cleanups(), 0, "exactly the byte limit fits");
-    broker.publish(&event, &one);
-    assert_closed_1011(&by_bytes.drain().await, "byte overflow");
-    assert_eq!(by_bytes.cleanups(), 1);
-    assert_eq!(healthy.drain().await.len(), 10);
+    assert_closed_1011(&stalled.drain().await, "empty frames consume queue storage");
+    assert!(overflow_started.elapsed() < Duration::from_secs(1));
+    assert_eq!(stalled.cleanups(), 1);
+    broker.disconnect(&stalled.registration);
+    broker.publish(&event, &empty);
+    assert_eq!(texts(&healthy.drain().await), vec![""]);
+    let log = std::fs::read_to_string(trace.path()).expect("overflow log");
+    assert_eq!(log.matches("Broadcast queue overflow").count(), 1, "{log}");
+    assert!(log.contains("attempted_queue_bytes="), "{log}");
+    assert!(log.contains("limit_bytes=1024"), "{log}");
+    assert!(!log.contains(marker), "{log}");
 
     // A batch that could never fit is refused before reaching any queue.
     let oversize = "x".repeat(MAX_QUEUED_BYTES + 1);
@@ -651,6 +651,7 @@ async fn slow_client_isolated_and_bounded() {
 #[tokio::test(start_paused = true)]
 async fn retirement_is_once_and_reconnect_is_fresh() {
     let broker = BroadcastBroker::default();
+    broker.configure_queue(&queue_config(1024));
     let event = json!({"type": "config_event", "revision": 1});
     let one = batch(&[CONFIG_EVENT]);
 
@@ -658,7 +659,7 @@ async fn retirement_is_once_and_reconnect_is_fresh() {
     let mut failing = connect(&broker, 1, EntryMode::Browser, true);
     broker.publish(&event, &one);
     assert!(failing.drain().await.is_empty());
-    for _ in 0..=MAX_QUEUED_BATCHES {
+    for _ in 0..32 {
         broker.publish(&event, &one);
     }
     broker.disconnect(&failing.registration);
@@ -818,8 +819,12 @@ async fn typed_batches_keep_order_and_opcode() {
     broker.reply(&stalled.registration, half);
     assert_closed_1011(&stalled.drain().await, "binary byte overflow");
     assert_eq!(stalled.cleanups(), 1);
-    assert!(
-        Batch::binary(Bytes::from(vec![0_u8; MAX_QUEUED_BYTES + 1])).is_err(),
-        "a binary batch larger than a whole queue is refused"
+    let oversized = Bytes::from(vec![0_u8; MAX_QUEUED_BYTES + 1]);
+    let largest = oversized.slice(..MAX_QUEUED_BYTES);
+    assert!(Batch::binary(oversized).is_err(), "ingress bound");
+    broker.reply(
+        &client.registration,
+        Batch::binary(largest.clone()).expect("maximum ingress batch"),
     );
+    assert_eq!(client.drain().await, vec![Message::Binary(largest)]);
 }

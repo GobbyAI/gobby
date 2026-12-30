@@ -12179,3 +12179,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 - Prove that a provider transcript is available only once its native run is Running. If startup failures can reach the watchdog while a run is Pending, port that case through the shared finish fence before activation.
 - Let spawned capacity exhaustion finish a run whose retry budget is already spent while a draft or unknown composer is held. Require a clean composer for reprompting and preserve all operator input.
 - Before live use, verify that the classified error text includes the provider name and that `terminal_reason` persists alongside it.
+
+### #27566 Native WebSocket queue budget
+
+- The native batch-count limit retired responsive WebSocket clients. The broker now uses a startup-configured per-connection byte budget and retains close code 1011 for an overflowing connection.
