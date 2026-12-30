@@ -83,6 +83,50 @@ async fn assert_unverified_listener_refusal(context: &OperatorContext) {
     }
 }
 
+async fn assert_default_client_refuses(context: &OperatorContext) {
+    let client = context.client().expect("valid local daemon URL");
+    let error = client
+        .request(reqwest::Method::GET, &["test-listener"], &[], None, None)
+        .await
+        .err()
+        .expect("refuse unverified listener before sending HTTP");
+    assert_eq!(error.code, 1);
+    assert_eq!(
+        error.message,
+        "Error: Cannot verify the local Gobby daemon listener"
+    );
+}
+
+#[tokio::test]
+async fn default_client_accepts_the_checked_listener() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    let _claim = claim_daemon(home.path());
+    let context = context(home.path(), daemon.url());
+    daemon.enqueue("GET", "/test-listener", 200, json!({"ok": true}));
+
+    let reply = context
+        .client()
+        .expect("valid local daemon URL")
+        .request(reqwest::Method::GET, &["test-listener"], &[], None, None)
+        .await
+        .expect("contact checked listener");
+    assert_eq!(reply.status, reqwest::StatusCode::OK);
+    assert_eq!(daemon.http_request_count(), 1);
+}
+
+#[tokio::test]
+async fn default_client_refuses_an_unreadable_listener_proof() {
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    std::fs::create_dir(home.path().join("gobby.pid")).expect("unreadable pid file fixture");
+    let context = context(home.path(), daemon.url());
+    daemon.enqueue("GET", "/test-listener", 200, json!({"ok": true}));
+
+    assert_default_client_refuses(&context).await;
+    assert_eq!(daemon.http_request_count(), 0);
+}
+
 #[tokio::test]
 async fn worktree_reads_refuse_without_a_checked_daemon() {
     let home = tempfile::tempdir().expect("temporary home");
@@ -126,7 +170,9 @@ async fn worktree_reads_refuse_a_listener_owned_by_another_process() {
             .expect("read fixture daemon claim")
             .expect("fixture daemon identity is checked");
         assert_eq!(identity.pid, std::process::id());
-        assert_unverified_listener_refusal(&context(&home, &url)).await;
+        let context = context(&home, &url);
+        assert_unverified_listener_refusal(&context).await;
+        assert_default_client_refuses(&context).await;
         return;
     }
 
@@ -138,6 +184,7 @@ async fn worktree_reads_refuse_a_listener_owned_by_another_process() {
         .expect("fixture URL has a port");
     assert_eq!(listening_on(port), [std::process::id()]);
     foreign.enqueue("GET", LIST, 200, json!({"worktrees": []}));
+    foreign.enqueue("GET", "/test-listener", 200, json!({"ok": true}));
     let mut command = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
     command
         .args([
