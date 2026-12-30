@@ -186,6 +186,8 @@ fn parse_read_command<'args>(
 ) -> Result<ReadCommand<'args>, GitArgsError> {
     let (before_paths, pathspecs) = match tail.iter().position(|arg| arg == "--") {
         Some(index) => (&tail[..index], Some(&tail[index + 1..])),
+        // Keep diff's revision operands ahead of an explicit pathspec boundary.
+        None if name == "diff" => (tail, Some(&[])),
         None => (tail, None),
     };
     if pathspecs.is_some_and(|paths| !paths.is_empty())
