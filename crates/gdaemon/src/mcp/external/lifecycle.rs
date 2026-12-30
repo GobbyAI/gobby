@@ -43,6 +43,10 @@ impl ExternalBackend {
             }
             LifecycleEffect::Disconnect(id) => {
                 self.note_configuration(id, None);
+                self.empty_inventory
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
                 let mut current = None;
                 if let Ok(Some(row)) = registry::get_by_id(&self.db, project, id).await
                     && row.enabled
