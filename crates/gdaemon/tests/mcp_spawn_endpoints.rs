@@ -10,8 +10,8 @@ use super::*;
 pub(super) const SELECTOR: &str = "endpoint:fixture/wanted";
 const BASE: &str = "http://127.0.0.1:9123/v1";
 const KEY: &str = "synthetic-endpoint-key";
-const OWN_BASE: &str = "https://definition.example.test/v1";
-const OWN_KEY: &str = "synthetic-definition-key";
+pub(super) const OWN_BASE: &str = "https://definition.example.test/v1";
+pub(super) const OWN_KEY: &str = "synthetic-definition-key";
 
 /// What a provider that takes an address and a key gets.
 pub(super) fn served() -> SpawnEndpoint {
@@ -69,7 +69,7 @@ pub(super) fn uses(payload: &SpawnPayload, base: Option<&str>, key: Option<&str>
     assert!(payload.api_token.as_deref() == key, "another key is used");
 }
 
-async fn define(pool: &Pool, fields: Value) -> Result<()> {
+pub(super) async fn define(pool: &Pool, fields: Value) -> Result<()> {
     let changed = pool
         .get()
         .await?
