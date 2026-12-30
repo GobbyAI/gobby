@@ -102,9 +102,14 @@ class ReplayEvidence(httpx.HTTPTransport):
         self.exchange = {"status": None}
         self.seeded_read = None
         self.seeded_read_verified = False
+        self.project_scope = None
 
     def handle_request(self, request):
         self.exchange = {"method": request.method, "path": request.url.path, "status": None}
+        if self.project_scope is not None:
+            requests, project_id = self.project_scope
+            if (request.method, request.url.path) in requests:
+                request.headers["x-gobby-project-id"] = project_id
         if self.seeded_read is not None and request.method == "POST":
             path, kind, project_id, database_url = self.seeded_read
             if request.url.path == path:
@@ -238,6 +243,13 @@ refusal_tables = (
     ("memory_dream_snapshots", ["id"]),
     ("memory_crossrefs", ["source_id", "target_id"]),
 )
+project_scoped_tools = {
+    "create_memory", "delete_memory", "move_memory", "restore_memory", "update_memory",
+    "promote_memory_to_global", "demote_memory_from_global", "restore_memories",
+    "list_check_keys", "recall_review_context", "recall_review_lessons_by_class",
+    "recall_review_lessons_for_files", "record_review_lesson", "retire_review_lesson",
+    "densify_knowledge_graph_cooccurrence", "recluster_knowledge_graph_entities",
+}
 for path in paths:
     case = json.loads(Path(path).read_text())
     name = case["name"]
@@ -363,13 +375,18 @@ for path in paths:
                         step["credential"] = mcp_caller
         expected_refusal = None
         if mcp_caller in {"api_key:minted", "cookie:caller"} and case["kind"] == "mcp":
-            tool = case["invocation"]["tool"]
-            if tool in {
-                "create_memory", "delete_memory", "move_memory", "restore_memory",
-                "promote_memory_to_global", "demote_memory_from_global",
-            }:
-                expected_refusal = "Memory write policy refused"
-            elif tool == "backup_memories":
+            invocation = case["invocation"]
+            tool = invocation["tool"]
+            if name == f"memory_mcp_{tool}_ok" and tool in project_scoped_tools:
+                # Replay the original session's project for both the call and its HTTP seeds.
+                requests = {("POST", f"/api/mcp/{invocation['server']}/tools/{tool}")}
+                requests.update(
+                    (step["method"], step["path"])
+                    for seed in case.get("seed", [])
+                    if (step := seed.get("http")) is not None
+                )
+                evidence.project_scope = (requests, case_project_id(name))
+            if tool == "backup_memories":
                 expected_refusal = "Memory backup requires a verified project"
             elif tool == "search_knowledge_graph":
                 expected_refusal = "Memory reads require a verified project"
@@ -489,6 +506,13 @@ for path in paths:
                 and response.get("body") == {"detail": "Not Found"}
             ):
                 result["outcome"] = "unclaimed_memory_http"
+        if (result["outcome"] == "passed" and mcp_caller == "api_key:minted"
+                and name == "memory_mcp_densify_knowledge_graph_cooccurrence_ok"):
+            with httpx.Client(base_url=url, timeout=20, trust_env=False) as client:
+                projectless = send_mcp_rest(client, case["invocation"], operator=operator)
+            if (projectless.get("success") is not True
+                    or projectless.get("result", {}).get("project_id", "missing") is not None):
+                result["outcome"] = "operator_projectless_densify_scope"
     except Exception as error:
         frames = traceback.extract_tb(error.__traceback__)
         seed = any(frame.name in {"seed_http", "send_seed_http"} for frame in frames)
@@ -1890,7 +1914,7 @@ fn replay_without_worker(
 
 fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
     let failures = if let ReplayScope::Matrix(caller) = scope {
-        replay_workerless_groups(hub, caller)?
+        replay_workerless_groups(hub, caller, None)?
     } else {
         let database =
             ready_database().context("Memory replay requires the isolated test database")?;
@@ -1917,8 +1941,12 @@ fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
             invalidate.then_some(&*dependencies.vectors),
         )?
     };
+    assert_workerless_receipts(&failures)
+}
+
+fn assert_workerless_receipts(failures: &[Value]) -> Result<()> {
     let mut counts = BTreeMap::new();
-    for receipt in &failures {
+    for receipt in failures {
         let outcome = receipt["outcome"]
             .as_str()
             .context("memory receipt outcome")?;
@@ -1931,11 +1959,36 @@ fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
     Ok(())
 }
 
-fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value>> {
+const HUB_API_KEY_GROUPS: [&str; 4] = [
+    "memory/mcp",
+    "memory/mcp_global",
+    "memory/mcp_reindex",
+    "memory/mcp_stats",
+];
+
+fn replay_workerless_groups(
+    hub: bool,
+    caller: Option<&str>,
+    only_group: Option<&str>,
+) -> Result<Vec<Value>> {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = checkout_python(&repo);
+    let mut groups = recorder_groups(ReplayScope::Matrix(caller))?;
+    if let Some(selected) = only_group {
+        let group_names: BTreeSet<_> = groups.iter().map(|(group, _)| group.as_str()).collect();
+        let expected: BTreeSet<_> = HUB_API_KEY_GROUPS.into_iter().collect();
+        ensure!(
+            group_names == expected,
+            "API-key rows must cover all recorder groups"
+        );
+        groups.retain(|(group, _)| group == selected);
+        ensure!(
+            groups.len() == 1,
+            "missing API-key recorder group {selected}"
+        );
+    }
     let mut failures = Vec::new();
-    for (group, names) in recorder_groups(ReplayScope::Matrix(caller))? {
+    for (group, names) in groups {
         let database =
             ready_database().context("Memory replay requires the isolated test database")?;
         let database_url = database.url();
@@ -1982,9 +2035,29 @@ fn workerless_hub_managed_agent() -> Result<()> {
     assert_workerless_replay(true, ReplayScope::Matrix(Some("agent_run:caller")))
 }
 
+fn replay_hub_api_key_group(group: &str) -> Result<()> {
+    let failures = replay_workerless_groups(true, Some("api_key:minted"), Some(group))?;
+    assert_workerless_receipts(&failures)
+}
+
 #[test]
-fn workerless_hub_api_key() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(Some("api_key:minted")))
+fn workerless_hub_api_key_mcp() -> Result<()> {
+    replay_hub_api_key_group("memory/mcp")
+}
+
+#[test]
+fn workerless_hub_api_key_mcp_global() -> Result<()> {
+    replay_hub_api_key_group("memory/mcp_global")
+}
+
+#[test]
+fn workerless_hub_api_key_mcp_reindex() -> Result<()> {
+    replay_hub_api_key_group("memory/mcp_reindex")
+}
+
+#[test]
+fn workerless_hub_api_key_mcp_stats() -> Result<()> {
+    replay_hub_api_key_group("memory/mcp_stats")
 }
 
 #[test]
