@@ -458,3 +458,44 @@ fn release_workflows_sign_checksums() {
         assert!(upload.contains(GH_RELEASE_CREATE), "{name}");
     }
 }
+
+#[test]
+fn release_gmcp_builds_and_uploads_six_targets() {
+    let workflow = include_str!("../../../.github/workflows/release-gmcp.yml");
+    for required in [
+        "- \"gmcp-v*\"",
+        "Verify tag matches Cargo.toml version",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-pc-windows-msvc",
+        "x86_64-pc-windows-msvc",
+        "cargo publish -p gobby-mcp",
+        "gmcp-*.tar.gz.sha256 gmcp-*.zip.sha256",
+        GH_RELEASE_CREATE,
+    ] {
+        assert!(
+            workflow.contains(required),
+            "missing gmcp release contract {required}"
+        );
+    }
+}
+
+#[test]
+fn release_client_depends_on_current_terminal_version() {
+    let client = include_str!("../../gclient/Cargo.toml");
+    let terminal = include_str!("../../gterminal/Cargo.toml");
+    let (_, version) = terminal
+        .lines()
+        .find_map(|line| line.split_once("version = "))
+        .unwrap();
+    let dependency = client
+        .lines()
+        .find(|line| line.starts_with("gobby-terminal = "))
+        .unwrap();
+    assert!(
+        dependency.contains(&format!("version = {version},")),
+        "gclient must publish against gterm's manifest version {version}"
+    );
+}

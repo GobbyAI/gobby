@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 #[test]
-fn release_workflow_builds_publishes_and_packages_gdaemon() {
+fn release_workflow_builds_and_packages_gdaemon() {
     let workflow_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release-gdaemon.yml");
     let workflow = fs::read_to_string(&workflow_path)
@@ -12,7 +12,6 @@ fn release_workflow_builds_publishes_and_packages_gdaemon() {
         "tags:\n      - \"gdaemon-v*\"",
         "cargo clippy -p gobby-daemon --all-targets -- -D warnings",
         "cargo nextest run --profile ci -p gobby-daemon",
-        "cargo publish -p gobby-daemon",
         "cargo build --release --target ${{ matrix.target }} -p gobby-daemon",
         "gh release create \"$tag\"",
         ".sha256",
@@ -27,6 +26,10 @@ fn release_workflow_builds_publishes_and_packages_gdaemon() {
         !workflow.contains("--no-default-features"),
         "release-gdaemon.yml must check gdaemon with its default features only"
     );
+    assert!(!workflow.contains("cargo publish"));
+    assert!(!workflow.contains("\n  publish:"));
+    let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.lines().any(|line| line == "publish = false"));
 
     for target in [
         "x86_64-unknown-linux-gnu",
