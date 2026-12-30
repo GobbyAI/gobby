@@ -1,6 +1,6 @@
 [package]
 name = "gobby-client"
-version = "0.1.180"
+version = "0.1.182"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Josh Wilhelmi <hello@gobby.ai>"]
@@ -29,6 +29,7 @@ anyhow = "1"
 base64 = "0.22.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crossterm = "0.29"
+console = { version = "0.16", default-features = false, features = ["std"] }
 dark-light = { version = "3", default-features = false, features = ["tokio"] }
 futures-util = "0.3"
 gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process", "vite-process"] }
@@ -40,6 +41,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
 serde_stacker = "0.1"
+serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 thiserror = "2"
 toml = "1"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

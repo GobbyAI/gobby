@@ -336,6 +336,87 @@ async fn shutdown_stops_the_provider_when_the_conversation_gate_is_busy() {
 }
 
 #[tokio::test]
+async fn serving_stop_reaches_a_provider_reserved_after_its_first_probe() {
+    #[derive(Default)]
+    struct DelayedReservation {
+        entered: Notify,
+        first_probe: Notify,
+        reserved: AtomicBool,
+        stopped: Notify,
+    }
+
+    impl ProviderHost for DelayedReservation {
+        fn start<'a>(
+            &'a self,
+            _: &'a TurnRequest,
+            _: ProviderLaunch,
+        ) -> BoxFut<'a, Result<TurnSession, String>> {
+            Box::pin(async {
+                self.entered.notify_one();
+                self.first_probe.notified().await;
+                self.reserved.store(true, Ordering::SeqCst);
+                self.stopped.notified().await;
+                Err("scripted startup interrupted".into())
+            })
+        }
+
+        fn stop<'a>(&'a self, _: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
+            Box::pin(async {
+                if self.reserved.load(Ordering::SeqCst) {
+                    return Err("scripted provider still reserved".into());
+                }
+                Ok(StopOutcome::AlreadyGone)
+            })
+        }
+
+        fn stop_serving<'a>(
+            &'a self,
+            _: &'a TurnIdentity,
+            _: Instant,
+        ) -> BoxFut<'a, Result<StopOutcome, String>> {
+            Box::pin(async {
+                if self.reserved.swap(false, Ordering::SeqCst) {
+                    self.stopped.notify_one();
+                    Ok(StopOutcome::Stopped)
+                } else {
+                    self.first_probe.notify_one();
+                    Ok(StopOutcome::AlreadyGone)
+                }
+            })
+        }
+    }
+
+    let provider = Arc::new(DelayedReservation::default());
+    let hosts = ChatHosts::with_providers(
+        Arc::new(Fake::default()),
+        [("claude", provider.clone() as Arc<dyn ProviderHost>)].into(),
+    );
+    let incoming = request("claude");
+    let target = target();
+    let mut preparing = hosts.prepare(&incoming);
+    tokio::select! {
+        _ = &mut preparing => panic!("preparation returned before the serving stop"),
+        result = timeout(WAIT, provider.entered.notified()) => result.unwrap(),
+    }
+
+    let (prepared, stopped) = tokio::join!(timeout(WAIT, preparing), async {
+        hosts
+            .registry
+            .end_serving(&target, Instant::now() + Duration::from_millis(600))
+            .await
+    });
+
+    stopped.expect("serving stop confirms the delayed reservation before the cutoff");
+    assert!(
+        prepared
+            .expect("interrupted preparation must return")
+            .is_err()
+    );
+    assert!(!provider.reserved.load(Ordering::SeqCst));
+    assert!(!hosts.registry.sessions().contains_key(&target));
+}
+
+#[tokio::test]
 async fn caller_reset_stops_the_provider_without_session_end() {
     let (rig, ends) = recorded_runtime();
     rig.start().await;

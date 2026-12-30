@@ -73,13 +73,21 @@ pub(super) async fn supply(
             write_facts(facts, shirk, shirk_confirmed, &terminal_validation_failures);
         }
         StopAnalysis::Unavailable(reason) => {
-            // Keep the fact names unknown so the rule pass applies its conservative policy.
+            // Keep the fact names unknown so the rule pass applies its conservative policy. The
+            // daemon log takes this target, not the crate's own.
             match reason {
                 StopAnalysisUnavailable::MetadataReadRefused => {
-                    tracing::warn!("Stop analysis project metadata read refused");
+                    tracing::warn!(
+                        target: "gobby.workflows",
+                        "Stop analysis project metadata read refused"
+                    );
                 }
                 StopAnalysisUnavailable::InvalidDetectionField(field) => {
-                    tracing::warn!(field, "Stop analysis validation settings are invalid");
+                    tracing::warn!(
+                        target: "gobby.workflows",
+                        field,
+                        "Stop analysis validation settings are invalid"
+                    );
                 }
             }
         }

@@ -32,6 +32,8 @@ mod direct;
 const USAGE: &str = "Usage: gobby start [OPTIONS]";
 #[cfg(unix)]
 const READINESS_TIMEOUT: Duration = Duration::from_secs(90);
+#[cfg(unix)]
+pub(super) const NODE_REFUSAL: &str = "datastore_mode: remote is a node; a node runs no Python daemon and never takes the hub lease. See docs/guides/shared-stack.md (Client setup).";
 
 fn parse(arguments: &[String]) -> Result<bool, OperatorOutput> {
     use super::operator::escape_terminal_text;
@@ -135,28 +137,34 @@ async fn start_on_host(
         fail(&mut output, &format!("Refusing to start: {reason}"));
         return output;
     }
-    if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
-        fail(&mut output, reason);
-        return output;
-    }
-    let bootstrap =
-        match gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml")) {
-            Ok(bootstrap) => bootstrap,
-            Err(error) => {
-                fail(&mut output, &format!("Invalid bootstrap.yaml: {error}"));
-                return output;
-            }
-        };
-    if bootstrap.mode == RunMode::Node {
-        fail(&mut output, "datastore_mode: remote is a node; a node runs no Python daemon and never takes the hub lease. See docs/guides/shared-stack.md (Client setup).");
-        return output;
-    }
+    let bootstrap = match host_bootstrap(context) {
+        Ok(bootstrap) => bootstrap,
+        Err(error) => {
+            fail(&mut output, &error);
+            return output;
+        }
+    };
     if let Err(error) =
         start_checked(context, &bootstrap, verbose, dependency_errors, &mut output).await
     {
         fail(&mut output, &error);
     }
     output
+}
+
+/// The private bootstrap of a host that may run the daemon.
+#[cfg(unix)]
+pub(super) fn host_bootstrap(context: &OperatorContext) -> Result<HubDatabaseBootstrap, String> {
+    if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
+        return Err(reason.into());
+    }
+    let bootstrap =
+        gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml"))
+            .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    if bootstrap.mode == RunMode::Node {
+        return Err(NODE_REFUSAL.into());
+    }
+    Ok(bootstrap)
 }
 
 #[cfg(unix)]
@@ -407,7 +415,7 @@ fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
 }
 
 #[cfg(unix)]
-async fn oneshot(
+pub(super) async fn oneshot(
     daemon: &Path,
     context: &OperatorContext,
     bootstrap: &HubDatabaseBootstrap,
@@ -459,7 +467,7 @@ async fn oneshot(
 }
 
 #[cfg(unix)]
-fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> String {
+pub(super) fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> String {
     use reqwest::Url;
 
     let mut safe = text.to_owned();

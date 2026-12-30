@@ -167,11 +167,17 @@ impl Public {
 
     pub(super) async fn next(&mut self, context: &str) -> Message {
         loop {
-            match within(context, self.ws.next()).await {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(message)) => return message,
-                other => panic!("{context}: public stream ended: {other:?}"),
+            match self.next_frame(context).await {
+                Message::Ping(_) | Message::Pong(_) => {}
+                message => return message,
             }
+        }
+    }
+
+    pub(super) async fn next_frame(&mut self, context: &str) -> Message {
+        match within(context, self.ws.next()).await {
+            Some(Ok(message)) => message,
+            other => panic!("{context}: public stream ended: {other:?}"),
         }
     }
 
@@ -2246,12 +2252,30 @@ impl OpenSocket {
 }
 
 /// Reuse the scripted Python leg while allowing a test-specific front-door table.
+pub(super) fn queue_config(limit: usize) -> gobby_core::family::ConfigEpoch {
+    gobby_core::family::ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(
+            [(
+                "websocket.broadcast_queue_max_bytes".to_owned(),
+                json!(limit),
+            )]
+            .into_iter()
+            .collect(),
+        ),
+    }
+}
+
 pub(super) struct SeamBridge {
     h: Harness,
     address: SocketAddr,
 }
 
 impl SeamBridge {
+    pub(super) fn configure_queue(&self, config: &gobby_core::family::ConfigEpoch) {
+        self.h.broker.configure_queue(config);
+    }
+
     pub(super) fn address(&self) -> SocketAddr {
         self.address
     }

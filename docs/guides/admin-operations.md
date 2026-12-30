@@ -351,17 +351,19 @@ or fence writes. A normal SIGTERM to `gdaemon` drains its backend before
 releasing native ownership. Native Windows local daemon operation is unsupported;
 install and run Gobby inside WSL 2. Remote-mode Windows remains supported.
 
-Lease administration uses these native routes with an operator bearer key:
+Lease administration uses an operator bearer key. The operator switch ships
+the native `gobby lease` commands for these routes.
 
-| Method | Route | Behavior |
-| --- | --- | --- |
-| GET | `/api/admin/lease/status` | Reports active/standby mode, holder PID and heartbeat age. |
-| POST | `/api/admin/lease/promote` | Promotes a standby when the lease is free; a held lease returns 409, and so does a call while this daemon's own lease lifetime has not ended. |
-| POST | `/api/admin/lease/recover?stale_after_seconds=30` | Recovers a verified stale owner and attempts promotion; a fresh owner returns 409, and so does a call while this daemon's own lease lifetime has not ended. |
+| Command | Method | Route | Behavior |
+| --- | --- | --- | --- |
+| `gobby lease status [--json]` | GET | `/api/admin/lease/status` | Reports active/standby mode, holder PID and heartbeat age. |
+| `gobby lease promote [--json]` | POST | `/api/admin/lease/promote` | Promotes a standby when the lease is free. A held lease or a still-open lease lifetime on this daemon returns HTTP `409`. |
+| `gobby lease recover --yes [--stale-after SECONDS] [--json]` | POST | `/api/admin/lease/recover?stale_after_seconds=30` | Recovers a verified stale owner and attempts promotion. A fresh owner or a still-open lease lifetime on this daemon returns HTTP `409`. |
 
-The recovery threshold defaults to 30 seconds and must be greater than zero
-and at most 86,400 seconds. A refused runtime requires a full restart, and
-node mode has no singleton lease. The Python `gobby lease` command is retired.
+The recovery threshold defaults to 30 seconds and can be fractional. It must
+be greater than zero and at most 86,400 seconds. The CLI exits `2` before
+sending a request if `--yes` is missing or the threshold is invalid. A refused
+runtime requires a full restart. Node mode runs without a singleton lease.
 
 Stop/restart can be refused by maintenance ownership, protected cron runs, or
 pending handoffs. Inspect the reported blocker. `--wait` defers eligible work;
@@ -375,6 +377,12 @@ For schema disagreement, use the coherent [cutover procedure](release-guide.md#l
 Every promotion of a managed binary first keeps the outgoing installed binaries as a
 generation under `~/.gobby/bin/generations/`. A generation is named by its id or its
 sequence number.
+
+The native `gobby rollback` command manages these generations with `list`,
+`pin GENERATION`, `pin extend GENERATION`, `unpin`, `burn`, and `hold`. These
+verbs ship with the operator switch. Use the checkout CLI for the restore
+procedure below while the Python CLI is available. Native restore is tracked
+as a separate port step.
 
 ```bash
 uv run gobby rollback list [--json]

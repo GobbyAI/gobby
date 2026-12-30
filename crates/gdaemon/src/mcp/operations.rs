@@ -298,7 +298,7 @@ async fn run(
                 .await
                 .map_err(|error| failure_text(&error))
         } else {
-            Err("server_disabled")
+            Err("server_disabled".into())
         };
         match changes {
             Ok(changes) => {

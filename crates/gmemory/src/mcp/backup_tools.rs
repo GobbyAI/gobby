@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use gobby_core::mcp::ToolContext;
+use gobby_core::mcp::{ToolCaller, ToolContext};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -60,7 +60,7 @@ impl BackupTool {
             Self::Backup => &manager.backup_target,
             Self::Restore => &manager.restore_source,
         };
-        self.run(path, manager.backup_project, state, store, None)
+        self.run(path, Some(manager.backup_project), state, store, None)
             .await
     }
 
@@ -75,12 +75,14 @@ impl BackupTool {
         if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
             return failure("Memory backup tools take no arguments");
         }
-        let Some(project) = context
-            .project_id
-            .as_deref()
-            .filter(|_| context.caller.is_some())
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
+        // An unconfined operator without a project covers every project; an unreadable
+        // project is a refusal for every caller.
+        let verified = match (&context.caller, context.project_id.as_deref()) {
+            (Some(_), Some(id)) => Uuid::parse_str(id).ok().map(Some),
+            (Some(ToolCaller::ApiKey { .. } | ToolCaller::Browser { .. }), None) => Some(None),
+            _ => None,
+        };
+        let Some(project) = verified else {
             return failure("Memory backup requires a verified project");
         };
         let family = store.family_context();
@@ -102,10 +104,10 @@ impl BackupTool {
                 Ok(caller) => caller,
                 Err(error) => return error,
             };
-            if caller.current_project != Some(project) {
+            if caller.current_project != project {
                 return failure("Memory restore project is outside the verified scope");
             }
-            Some(RestoreScope {
+            project.map(|project| RestoreScope {
                 project,
                 allow_global: !caller.confined,
             })
@@ -119,7 +121,7 @@ impl BackupTool {
         };
         let path = if matches!(self, Self::Backup) && configured == DEFAULT_RESTORE_PATH {
             let home = family.home();
-            backup::default_backup_path(home, startup_directory.unwrap_or(home), Some(project))
+            backup::default_backup_path(home, startup_directory.unwrap_or(home), project)
         } else {
             match configured_path(
                 store,
@@ -143,14 +145,15 @@ impl BackupTool {
     async fn run(
         self,
         path: &Path,
-        project: Uuid,
+        project: Option<Uuid>,
         state: &Arc<OnceLock<MemoryStore>>,
         store: &MemoryStore,
         scope: Option<RestoreScope>,
     ) -> Value {
         let count = match self {
             Self::Backup => {
-                backup::export(store, path, Some(&project.to_string()), ready(())).await
+                let project = project.map(|id| id.to_string());
+                backup::export(store, path, project.as_deref(), ready(())).await
             }
             Self::Restore => {
                 match backup::restore_with_scope(Arc::clone(state), path, scope).await {
@@ -168,6 +171,12 @@ impl BackupTool {
             (Self::Backup, Ok(count)) => json!({"success": true, "backed_up": count}),
             (Self::Restore, Ok(count)) => json!({"success": true, "restored": count}),
             (_, Err(backup::Error::Store(StoreError::RestoreScope(reason)))) => failure(reason),
+            (_, Err(backup::Error::OtherProject(path))) => failure(&format!(
+                "Memory backup refused: {} holds another project's memories or lines whose \
+                 project cannot be read. Move the file away, or unset \
+                 memory_backup.backup_path to give each project its own backup file.",
+                path.display()
+            )),
             (_, Err(_)) => failure("Memory backup operation failed"),
         }
     }
@@ -176,18 +185,18 @@ impl BackupTool {
 async fn configured_path(
     store: &MemoryStore,
     context: &ToolContext,
-    project: Uuid,
+    project: Option<Uuid>,
     startup_directory: Option<&Path>,
     configured: &Path,
 ) -> Option<PathBuf> {
     if configured.is_absolute() {
         return Some(configured.to_owned());
     }
-    if let Some(machine) = context
+    let machine = context
         .machine_id
         .as_deref()
-        .and_then(|id| Uuid::parse_str(id).ok())
-    {
+        .and_then(|id| Uuid::parse_str(id).ok());
+    if let (Some(project), Some(machine)) = (project, machine) {
         let connection = store.pool().get().await.ok()?;
         let row = connection
             .query_opt(
@@ -204,6 +213,6 @@ async fn configured_path(
     startup_directory.map(|root| root.join(configured))
 }
 
-fn failure(error: &'static str) -> Value {
+fn failure(error: &str) -> Value {
     json!({"success": false, "error": error})
 }

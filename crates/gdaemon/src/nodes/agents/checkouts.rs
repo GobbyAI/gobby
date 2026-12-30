@@ -109,26 +109,39 @@ pub(crate) fn hold_registered_root(
     home: &Path,
     root: &Path,
     project: uuid::Uuid,
+    marker_limit: std::num::NonZeroU32,
 ) -> Option<std::os::fd::OwnedFd> {
     use gobby_core::checkout_paths::Target;
-    use std::io::Read as _;
 
     if !root.is_absolute() || managed_workspace(home, root) {
         return None;
     }
     let held = Target::hold_root(root).ok()?;
-    const MAX_MARKER_BYTES: u64 = 1024 * 1024;
-    let file = Target::below(&held, Path::new(PROJECT_MARKER))
-        .ok()?
-        .open_file()
-        .ok()?;
+    let marked = held_marker_project(&held, Path::new(PROJECT_MARKER), marker_limit).ok()??;
+    (marked.parse::<uuid::Uuid>().ok()? == project).then_some(held)
+}
+
+#[cfg(unix)]
+pub(crate) fn held_marker_project(
+    held: &std::os::fd::OwnedFd,
+    marker: &Path,
+    marker_limit: std::num::NonZeroU32,
+) -> Result<Option<String>, gobby_core::checkout_paths::PathError> {
+    use gobby_core::checkout_paths::{PathError, Target};
+    use std::io::Read as _;
+
+    let marker_limit = u64::from(marker_limit.get());
+    let file = match Target::below(held, marker)?.open_file() {
+        Ok(file) => file,
+        Err(PathError::Missing) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut bytes = Vec::new();
-    file.take(MAX_MARKER_BYTES + 1)
+    file.take(marker_limit + 1)
         .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_MARKER_BYTES {
-        return None;
+        .map_err(|_| PathError::Unopened(rustix::io::Errno::IO))?;
+    if bytes.len() as u64 > marker_limit {
+        return Err(PathError::Outside);
     }
-    let marked = marker_project(&bytes)?.parse::<uuid::Uuid>().ok()?;
-    (marked == project).then_some(held)
+    marker_project(&bytes).map(Some).ok_or(PathError::Outside)
 }

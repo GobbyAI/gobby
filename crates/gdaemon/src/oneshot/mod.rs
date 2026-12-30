@@ -10,6 +10,7 @@
 //! prints its own errors, as fixed texts: the text of a pool, driver or PostgreSQL error can
 //! hold the hub's address or row values.
 
+mod auth_credentials;
 pub mod datastores;
 pub mod handoff_guard;
 pub mod hub_backup;
@@ -17,8 +18,11 @@ pub mod managed_services;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
+pub mod secrets;
 pub mod start_proof;
 pub mod status_read;
+pub mod stop_signal;
+pub mod token_ledger;
 pub mod ui;
 
 use clap::Subcommand;
@@ -59,15 +63,27 @@ impl Caller {
 
 #[derive(Debug, Subcommand)]
 pub enum Oneshot {
+    /// Reset the installed user's web password using stdin.
+    #[command(hide = true)]
+    AuthCredentials,
     /// Report whether a pending handoff blocks a daemon stop.
     #[command(hide = true)]
     HandoffGuard(handoff_guard::Options),
+    /// Stop a daemon whose shutdown route is unavailable.
+    #[command(hide = true)]
+    StopSignal(stop_signal::Options),
     /// Prove that a daemon start would succeed.
     #[command(hide = true)]
     StartProof(start_proof::Options),
     /// Print the hub's status rows.
     #[command(hide = true)]
     StatusRead(status_read::Options),
+    /// Print retained token event ledger statistics.
+    #[command(hide = true)]
+    TokenLedgerStats(token_ledger::StatsOptions),
+    /// Audit or repair the token event ledger from session transcripts.
+    #[command(hide = true)]
+    TokenLedgerAudit(token_ledger::AuditOptions),
     /// Repair indexes, and list or revoke scoped roles.
     #[command(hide = true)]
     PostgresAdmin(postgres_admin::Options),
@@ -77,6 +93,9 @@ pub enum Oneshot {
     /// Back up or restore the hub database.
     #[command(hide = true)]
     PostgresBackup(postgres_backup::Options),
+    /// Inspect or modify the offline secret store.
+    #[command(hide = true)]
+    Secrets(secrets::Options),
     /// Expose the datastores, or rotate a datastore password.
     #[command(hide = true)]
     Datastores(datastores::Options),
@@ -98,12 +117,17 @@ impl Oneshot {
     /// Runs the subcommand and returns its exit code.
     pub fn run(self, caller: Caller) -> i32 {
         match self {
+            Self::AuthCredentials => auth_credentials::run(caller),
             Self::HandoffGuard(options) => handoff_guard::run(options, caller),
+            Self::StopSignal(options) => stop_signal::run(options, caller),
             Self::StartProof(options) => start_proof::run(options, caller),
             Self::StatusRead(options) => status_read::run(options, caller),
+            Self::TokenLedgerStats(options) => token_ledger::stats(options),
+            Self::TokenLedgerAudit(options) => token_ledger::audit(options),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
+            Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),

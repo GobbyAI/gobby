@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use chrono::DateTime;
+use gobby_agents::messaging::mailbox::{read_pending, store_without_wake_fenced};
 use gobby_core::family::{
     ConfigEpoch, ConfigEpochPublisher, ContextParts, DegradedServices, Extensions, FamilyContext,
     FramePublisher, PublishRefused, config_channel,
@@ -25,6 +27,7 @@ use gobby_daemon::mcp::task_close_candidate;
 use gobby_daemon::task_candidates::{
     TaskCandidateSeams, bind_task_candidates, task_write_fragments,
 };
+use gobby_sessions::register::{Registration, register_session_in};
 use gobby_tasks::closure::{
     ClosureDecision, ClosureEvaluationError, ClosureEvaluator, ClosureSnapshot,
 };
@@ -174,6 +177,135 @@ async fn call(registry: &ToolRegistry, tool: &str, session: &str, arguments: Val
         Ok(answer) => answer,
         Err(error) => json!({"raised": error.to_string()}),
     }
+}
+
+#[tokio::test]
+async fn compact_candidate_times_keep_project_scope_and_earliest_event() -> Result<()> {
+    let hub = Hub::open().await?;
+    let (registry, _) = assembled(&hub.pool)?;
+    let project = Uuid::new_v4();
+    let client = hub.pool.get().await?;
+    client
+        .execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'other-candidate-project')",
+            &[&project],
+        )
+        .await?;
+    drop(client);
+    let registration = Registration {
+        external_id: "other-candidate-sender",
+        source: "codex",
+        machine_id: MACHINE.parse()?,
+        project_id: project,
+        transcript_path: None,
+        git_branch: None,
+        parent_session_id: None,
+        agent_run_id: None,
+        agent_depth: 0,
+        sandbox_enabled: None,
+        sandbox_policy_hash: None,
+    };
+    let foreign = hub
+        .pool
+        .fenced_transaction(None, async |tx| -> Result<_> {
+            Ok(register_session_in(tx, &registration).await?)
+        })
+        .await?;
+    assert_eq!(foreign.project_id, project);
+    let foreign_context = ToolContext {
+        session_id: Some(foreign.id.to_string()),
+        project_id: Some(project.to_string()),
+        machine_id: Some(MACHINE.to_owned()),
+        caller: Some(ToolCaller::Session {
+            session_id: foreign.id.to_string(),
+            project_id: project.to_string(),
+            user_id: None,
+        }),
+        ..Default::default()
+    };
+    let other = registry
+        .call(
+            TASKS,
+            "create_task",
+            foreign_context.clone(),
+            json!({"title": "task in other project", "category": "code"}),
+        )
+        .await?;
+    assert_eq!(other["ref"], "#1", "{other}");
+
+    let from = CALLER.parse()?;
+    let to = HOLDER.parse()?;
+    let foreign_event = "EVENT=CANDIDATE TASK=#1 foreign";
+    let first = "Event received:\nEVENT=CANDIDATE TASK=#1 earliest";
+    let later = "EVENT=CANDIDATE TASK=#1 later";
+    let second = "EVENT=CANDIDATE TASK=#2";
+    let invalid = "EVENT=CANDIDATE TASK=#3.invalid";
+    for (sender, content) in [
+        (foreign.id, foreign_event),
+        (from, first),
+        (from, later),
+        (from, second),
+        (from, invalid),
+    ] {
+        store_without_wake_fenced(&hub.pool, sender, to, content).await?;
+    }
+    let inbox = read_pending(&hub.pool, to).await?;
+    let sent_at = |content: &str| {
+        inbox
+            .iter()
+            .find(|message| message.content == content)
+            .map(|message| message.sent_at)
+            .with_context(|| format!("missing fixture message: {content}"))
+    };
+    assert!(sent_at(foreign_event)? < sent_at(first)?);
+    assert!(sent_at(first)? < sent_at(later)?);
+
+    let page = call(
+        &registry,
+        "list_tasks",
+        CALLER,
+        json!({"closed": false, "view": "compact", "limit": 2}),
+    )
+    .await;
+    assert_eq!(page["count"], 2, "{page}");
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["next_offset"], 2);
+    assert_eq!(page["columns"][10], "candidate_sent_at");
+    for (index, reference, content) in [(0usize, "#1", first), (1, "#2", second)] {
+        let row = &page["rows"][index];
+        assert_eq!(row[0], reference);
+        let actual = row[10].as_str().context("candidate timestamp")?;
+        assert_eq!(DateTime::parse_from_rfc3339(actual)?, sent_at(content)?);
+    }
+
+    let tail = call(
+        &registry,
+        "list_tasks",
+        CALLER,
+        json!({"closed": false, "view": "compact", "limit": 2, "offset": 2}),
+    )
+    .await;
+    assert_eq!(tail["count"], 1, "{tail}");
+    assert_eq!(tail["next_offset"], Value::Null);
+    assert_eq!(tail["rows"][0][0], "#3");
+    assert_eq!(tail["rows"][0][10], Value::Null);
+
+    let other_card = registry
+        .call(
+            TASKS,
+            "get_task",
+            foreign_context,
+            json!({"task_id": "#1", "brief": false}),
+        )
+        .await?;
+    let actual = other_card["candidate_sent_at"]
+        .as_str()
+        .context("foreign candidate timestamp")?;
+    assert_eq!(
+        DateTime::parse_from_rfc3339(actual)?,
+        sent_at(foreign_event)?
+    );
+    Ok(())
 }
 
 /// One isolated hub seeded with [`PROJECT`], its sessions and tasks, and a fenced pool.

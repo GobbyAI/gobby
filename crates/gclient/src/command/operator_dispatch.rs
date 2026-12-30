@@ -23,7 +23,7 @@ use super::rollback::python_repr;
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
-    service, sessions, skills, start, status, stop, CommandError,
+    service, sessions, skills, start, status, stop, worktrees, CommandError,
 };
 
 #[cfg(test)]
@@ -46,6 +46,8 @@ pub struct OperatorContext {
     pub session: Option<String>,
     /// The daemon to ask, instead of the one that the environment and bootstrap file name.
     pub daemon_url: Option<String>,
+    /// Where Cargo is told to build, as Python's `cargo_release_dir`. Relative to `cwd`.
+    pub cargo_target_dir: Option<OsString>,
 }
 
 impl OperatorContext {
@@ -62,6 +64,15 @@ impl OperatorContext {
             search_path: std::env::var_os("PATH"),
             session: std::env::var("GOBBY_SESSION_ID").ok(),
             daemon_url: None,
+            cargo_target_dir: ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                // Only spaces count as unset. A name that is not UTF-8 is taken as it is.
+                .map(|value| match value.to_str() {
+                    Some(text) => text.trim().into(),
+                    None => value,
+                })
+                .find(|value| !value.is_empty()),
         })
     }
 
@@ -143,6 +154,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         };
     }
     match verb.as_str() {
+        "auth" => super::auth::run(rest, context).await,
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
@@ -150,6 +162,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "lease" => lease::run(rest, context).await,
+        "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
@@ -170,6 +183,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
             SystemTime::now(),
         ),
         "schema" => schema::run(rest, context).await,
+        "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,
         "start" => start::run(rest, context).await,
         "status" => status::run(rest, context).await,
@@ -178,8 +192,9 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "ui" => super::ui::run(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
-        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "plans" | "projects" | "rules"
-        | "sessions" | "skills" | "tasks" => match context.client() {
+        "worktrees" => worktrees::run(rest, context).await,
+        "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
+        | "skills" | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -204,7 +219,6 @@ async fn run_with_client(
         },
         "cron" => cron::run(arguments, cwd, client).await,
         "hooks" => hooks::run(arguments, cwd, client).await,
-        "mcp-proxy" => mcp_proxy::run(arguments, cwd, client).await,
         "memory" => memory::run(arguments, cwd, client).await,
         "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,

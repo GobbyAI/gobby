@@ -143,6 +143,11 @@ fn session_label(row: &Row) -> anyhow::Result<String> {
 }
 
 impl HeldLease for HeldHandoff {
+    // The lock ends with its transaction, and the transaction ends with this connection.
+    fn still_held(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async { self.statement("SELECT 1").await.is_ok() })
+    }
+
     fn release(
         self: Box<Self>,
         deadline: Instant,

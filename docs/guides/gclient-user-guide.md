@@ -46,6 +46,25 @@ Remote daemons are covered in the development guide's
 
 Logs go to `~/.gobby/logs/gclient.log`.
 
+## Operator commands
+
+The operator switch ships these Rust commands under `gobby`. They are for
+operators. Daemon requests use the local operator API key from the Gobby
+home's `bootstrap.yaml`. Agents use the MCP proxy for project and task work.
+
+| Command | Example | Exit codes |
+| --- | --- | --- |
+| `status` | `gobby status` prints the local status dashboard. | `0` prints the dashboard, including when the daemon is stopped. `2` indicates invalid arguments. `3` indicates the CLI could not resolve the working directory or home. |
+| `projects` | `gobby projects list --json` lists registered projects as JSON. Add `--all` to include names starting with `_`. | `0` succeeds, `1` reports a refusal or daemon error, `2` indicates invalid arguments, and `3` reports a connection, authentication, or response error. |
+| `tasks` | Run `gobby tasks show '#42'` from its project checkout to display task 42. | `0` displays the task or prints a missing-reference message on stderr. `1` reports a failed lookup or daemon error, `2` indicates invalid arguments, and `3` reports a connection, authentication, or response error. |
+| `config` | `gobby config get logging.level --json` reads the current log level. Use `gobby config set KEY VALUE` to update a setting. | `0` succeeds, `1` reports a rejected operation such as an unknown key or invalid value, `2` indicates invalid arguments, and `3` reports a connection, authentication, or response error. |
+
+For the daemon-backed examples, exit `3` includes HTTP `401`. A structured
+HTTP `403` refusal exits `1`. Use `--help` for each command's options.
+`config set` accepts a JSON value or a string. Put `--` before a value starting
+with a dash and use `gobby secrets set` for secrets because command arguments
+are visible in the process list.
+
 ## Layout
 
 ```text

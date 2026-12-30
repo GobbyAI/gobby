@@ -24,7 +24,7 @@ Seat status as of December 2, 2026 Central.
 | GET /api/admin/startup-progress | Delivered by R2 (#25951, closed). CP-RUNNER-CUT carries activation and smoke proof. | R2 closed, coordinator owns the cut | CP-RUNNER-CUT includes the native claim and first gobby start poll. The Python worker does not start the tracker. |
 | Native sync applies_when validation | RULE-2 (#26021) binds RULE-1H's validator | Unseated | TPL syncs embedded bundles with its existing dry-run proof. Python validates authored rule bodies through sync_rules.py:377–389, rule_validation.py:178 and definitions.py:509–521. Native CRUD takes over at CP-WAVE3-CUT. Python CLI user-rule sync continues until CP-PREDELETE-CUT commit A, when the native writer must use the RULE-2 admission binding. |
 | Proxy schema route shape | GW-2 (#25964), verification by MCP-FLIP (#26041) | GW-2 in flight (gobby#22962), MCP-FLIP unseated | CP-WAVE5-CUT. GW-2 commit 47 records the Proxy schema route shape. GW-2 owns REST schema and its response shape, currently fed by CompatClient::schema for Proxy. |
-| MCP discovery and failure fallback | #27514, blocks MCP-FLIP (#26041) | Native read slice remains dormant under the Proxy default | The search-triggered fill, its `embeddings_generating` answer and the embed route are part of #27531. Before selecting Native, complete the classified tool reranker with shadow and enforce modes and persisted decisions. Make the five-second suggestion limit and 100-result cap configurable or remove them. The read slice returns empty results for an empty catalog and refuses configured reranking until that implementation is ready. Native fallback leaves the suggestion list empty when a timed-out call may have been submitted. |
+| MCP discovery and failure fallback | #27514, #27531 and #27573, blocking MCP-FLIP (#26041) | Native discovery remains dormant under the Proxy default | The search-triggered fill and embed route belong to #27531. #27573 supplies classified shadow and enforce reranking and persisted decisions. Before #26041 selects Native, expose and validate `mcp_discovery.vector_page_size` (default 100) and `mcp_discovery.failure_suggestion_timeout_ms` (default 5000) through gobby-config. The page size bounds each vector request and search preserves the requested result count. Failure suggestions use the earlier of the caller deadline and the configured timeout. Native fallback leaves the suggestion list empty when a timed-out call may have been submitted. Native tool-rerank shadow JSONL writes are disabled on non-Unix hosts pending an owner-only storage implementation. |
 | Same-host and cross-machine successor settlement | S4-NODE (#26058) | Unseated | CP-NODE-CUT. Carry the successor verification boundary recorded by R6 F4 into node takeover work. |
 | Packaged web UI directory | CP-PREDELETE-CUT packaging and service unit refresh (macOS, Linux, Windows) | Coordinator gobby#23088 until the checkpoint has a lead | When Python is deleted, cutover packaging supplies `GOBBY_PACKAGE_WEB_DIR` with the installed web UI path and refreshes the service units. |
 | Native service stop hold coexistence | V1A service activation (#27362, rulings `6577a901` and `476ba2a2`) | V1A activation owner | Keep native service verbs inactive while Python start or stop can act on the same hold. The Python stop gate refuses a transitioning record. Its live-reservation branch clears a reservation without proving manager settlement or process identity ([Python stop gate](../../src/gobby/cli/daemon_singleton.py#L77-L90)). Activation requires retiring those Python paths for the shared home and landing recovery tied to the kernel boot session. Windows retains an indeterminate hold on reboot. |
@@ -3871,6 +3871,7 @@ after the cut. The task-detail case reuses the existing browser recording.
   commits and before its worker starts. The stale sweep checks `running` and `applying`.
   A later start with reuse enabled returns the pending run. Call `resume_expansion_run` with
   that run ID to schedule a worker.
+- Recorded differences (#27583, `start_expansion_run`, `resume_expansion_run` and `cancel_expansion_run`, dormant): (1) A start with `reset_output` deletes the old output in the transaction that creates the run, so a refused start keeps it. A start that answers an active run also keeps it; Python deletes it first in both cases. If a run appears or ends while such a start is under way, the start is refused and nothing changes. (2) After that reset the expanded task and the tasks below it stay open. Python may close a task that lost its last child. Other parents the reset leaves without children are closed before the worker starts, and a close that fails is logged. (3) Resume runs a failed run again: from its spec when it has one, without another model call, else from the start. A cancelled run stays cancelled and answers `cancelled`, where Python answers `running`. A run whose worker is still active keeps its status. (4) A symlinked plan file and a pending project metadata recovery are refused at the start. Plan paths are compared as written, without following links. (5) A caller the gateway did not verify is refused by all three tools; a verified caller without a session can only cancel.
 - Before activating native expansion, prove that revoking or changing the caller's project
   after the initial read prevents the separate parent-scoped stale sweep from writing under
   stale authority. Also prove that an indeterminate cancel which committed still settles live
@@ -4217,6 +4218,10 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:SES-3B -->
+- #27298 measured startup transcript registration for 1,001 rows at 48.755 s,
+  46.931 s, 34.055 s, and 55.902 s across four isolated Mac runs. These timings
+  cover registration and exclude fixture setup and transcript seeding. Review
+  the startup cost before enabling the native processor. The cut remains off.
 <!-- gport:end debt:SES-3B -->
 
 ### AG-4: Worktrees and clones
@@ -4451,7 +4456,7 @@ after the cut. The task-detail case reuses the existing browser recording.
   - Owed (caller): when `ended_here` is true, recover the run's task and then clean up its resources, as src/gobby/agents/agent_cleanup.py:422-437 does for a cancelled run. When it is false, do neither.
   - Owed (activation): Python's `record_termination_intent` keeps the first request time (src/gobby/storage/agents/_termination.py:49), and admission retries a run only while its stored request time is the one selected. Before activation, Python's writer writes no run this pass retries, or advances the time as the Rust writer does.
   - Owed (activation): revoke the managed credentials of each run this pass ends, after commit, as Python's terminal transition does.
-  - Owed by TERM-HOST (#26036), with the binding of the run-scoped port: the host keeps one stop in flight per incarnation (terminal id and attempt generation), and that key survives a caller's retry, a reconnect and a host restart. While an earlier stop can still take effect, a later call dispatches nothing and answers that stop's outcome; `Cancelled` is answered only once no late effect is possible (security clear 09c7a415). No test covers the real host yet.
+  - TERM-HOST (#26036) keeps one stop in flight per terminal ID and attempt generation within a daemon. After a daemon restart, a retry can dispatch again, but only to the recorded slot in its host epoch or to the recorded process group after checking the leader's birth immediately before the signal. An older binding returns `OtherAttempt` without dispatch. The host keeps a slot in flight through the stop and allocates a different slot ID for its successor within the epoch. A host-path stop is confirmed only after the group is dead and the host proves the slot is absent. A process-group fallback must prove the group is dead. Uncertain stops do not permit a `Cancelled` outcome (security clear eed019c4, restart proof #27588).
 - Known difference (retry admission, `admit` in crates/gagents/src/retry.rs): a stored intent with the candidate's action, reason and request time is adopted as stored, with no new request time. Python's writer also keeps the first time.
 - Known difference (retry admission): a candidate selected for its ended session requalifies on the run's child session when the run has one, and on a session linked by `agent_run_id` only when it has none, locking that session. Python's candidate query takes either session (src/gobby/storage/agents/_termination.py:139-142), so a moved child's old linked session still qualifies there (coordinator ruling 77ac3a12).
 - Unpinned (retry admission): a retry answers `Ok(None)` when its ending is refused because another instance holds the run after the terminal was rebound, and when a candidate's required-absent child or null request time is adopted. No test reaches either.
@@ -6071,6 +6076,7 @@ Differences from Python's `embed_all_tools`:
 - kind: `verbs`
 - depends on: `MCP-FLIP`, `REC-CLI`, `COMMS-2`, `PROJ-2`, `MUX-2`
 - python edits: None.
+- MCP registry CLI activation requires a real GitHub import, a real query import, and proof that registry requests are served without the Python worker.
 
 #### Owned rows
 
@@ -9534,6 +9540,8 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 - **Record-route caller class parity (#26993, landing 1342).** Lane merge `decf92105c15c9df2e8c63e9b2368691274d764b` fast-forwarded on `0.9.0`. The lane merge carries RED 5187 (`89210a6258`) and GREEN 5188 (`5579fd638a`). The coordinator recorded MATCH 143/143 and receipt `3a98021a`; task closed.
 - **Native malformed-query refusal and personal fallback for no-project record reads (#26005, landing 1367).** Candidate `becb24b62b2a2f9e8ab1e393d89b73964d46661d` landed at `44bf9a91e3ac53b30d3d8e01dbd0e9c0ce3eb220`. GREEN 5209 records the native 422 behavior and the personal fallback for no-project MCP reads. Coordinator receipt `35263593`; main-tip check passed.
 - **Installed-session scope for native memory writes (#26979, landing 1411).** Candidate `a55069b31da2da52c29652a5005f1ecf2aea55b1` landed at `6c55b525ba293dfed6a410f4743e0b2efca15951`. GREEN 5159 r4 requires the installed-session classification at the gateway and inline hook and refuses unavailable hub, deadline expiry and owner drift. Python scope is schema-only. Python-worker preflight stays `NotEvaluated`, so the native write refuses. Coordinator receipt `40520e3b`.
+- **Memory backup and restore without a project (#27586).** An API key or browser operator without a project backs up and restores every project, as in Python (`src/gobby/sync/memories.py`). An unreadable project and every other caller without a project are refused.
+- **A project's backup keeps another project's file (#27586, intentional difference).** With one absolute `memory_backup.backup_path` for several projects, Python lets each project's export replace the previous one without reading it (`src/gobby/sync/memories.py:404-405`), so only the last project's memories survive and a damaged file is lost. The native export of one project reads the existing file under the export lock and refuses when any record in it belongs to another project. A nonblank line that cannot be read or has no `project_id` counts as possibly another project's. This also protects a file that holds every project. An empty file and the project's own file are replaced. The refusal names the file and the setting, and says to move the file away. An export of every project still replaces any file. Josh approved the refusal (Telegram `4933f7b7`).
 <!-- gport:end found:MEM-1 -->
 
 ### MEM-2
@@ -9570,6 +9578,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Managed browser graph routes (#26006, landing 1369).** Candidate `822664017844e9d5df70153c4c77990eb4cec059` landed at `cbdd8515018c26dc54f7dd430bbcc77cf9bc0c78`. GREEN 5207 r4 carries the graph read routes and fixes the 500 response when a backing query fails. The coordinator recorded MATCH 210/210 before landing, receipt `2b4fd66b`, and a passing main-tip check.
 - **Graph card whitespace and selector parity (#26006, landing 1381).** `460695b4698e3e1b3bc128cec199e433bea5d285` fast-forwarded on `0.9.0`. RED 5250 and GREEN 5251 cover selector behavior and match Python `str.split` whitespace handling. Coordinator receipt `9bc610f4`.
+- **Projectless graph search (#27554).** Native `search_knowledge_graph` returns global entities to verified unconfined operators with their stored `GLOBAL_PROJECT_ID`. The Python reader drops those rows because it expects a null owner.
 <!-- gport:end found:MEM-2 -->
 
 ### MEM-3
@@ -10497,6 +10506,8 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - HOOK-3 (registration): the frozen `crates/gdaemon/src/front_door/registry.rs` gains one FAMILIES line and its `use` for `WebhooksFamily` (crates/gingress/src/webhooks.rs). The default backend stays Proxy. The browser scope names only `GET /api/webhooks`.
 - HOOK-3 (webhook test transport): by operator decision, `POST /api/webhooks/test` sends through webhook delivery's guarded transport and ignores environment proxy settings. Python's test route uses the environment proxy. The native route makes one attempt and follows no redirects. It reads at most 64 KiB of the reply and answers "Request failed" for a longer one; Python sets no limit.
 - HOOK-3 (webhook list URLs): by operator decision, `GET /api/webhooks` returns scheme, host and explicit port to every caller. A URL without a scheme and host is `null`. Python lists the configured URL verbatim.
+- HOOK-3 (#27248): `WebhooksFamily` now defaults to Native for both routes. The front-door tests in `crates/gdaemon/tests/hooks_webhooks.rs` exercise the compiled default with the backend down.
+- HOOK-3 (#27248, lead ruling a6a589ce): publication of the DR8 pass counters is retired. `.gobby/plans/rust-rule-evaluation.md:254–257,1064–1065` called for counts by event type and outcome to measure the zero-match share. No production reader preserves both dimensions. The driver keeps `outcome_snapshot()` for tests. The OBS reader at `GET /api/metrics/current` sums counters by name and drops labels. Per-rule metrics and the rule audit stay in place.
 - HOOK-3 (v2 HTTP recorder): the documented recorder (`GOBBY_RECORD_HTTP_CONTRACTS=1`, tests/contracts/http/README.md, "Re-recording") writes the Rust runner's `gdaemon` health block into `health_ok`. The replay (`test_case_replays_equal` in tests/contracts/test_http_corpus.py) expects the recording without it: it checks that block against `RUST_MODE_HEALTH` and removes it before the comparison. A re-record must leave the block out of tests/contracts/http/health_ok.json (ruling 131, gobby#23299).
 - HOOK-3 (denial with context that cannot be carried): a denial stands when its context cannot be carried (failing test 8349f829ce66, `a_denial_stands_when_its_context_cannot_be_carried` in crates/gdaemon/tests/hook_execution.rs; Droid's rows fb8a032b2e11). The binding reads no carried queue, so context that does not fit one page fails the render. `render_decision` (crates/gdaemon/src/front_door/hook_execution.rs) then renders only the decision, reason and permission decision, and returns that answer if it denies. Any other answer keeps the error, which the door answers as before (crates/gingress/src/hook_responses.rs, `exception`). For a session whose queue it can read, Python ships the denial with the first page and queues the rest (src/gobby/adapters/degradation.py:168-221). Without one it raises (degradation.py:197-200) and lets the tool run (src/gobby/servers/routes/mcp/hooks.py:863-882), so an unbound denial that stands is a correction. The context, system message and session metadata of such a denial are not shown, and session variable changes staged by that pass are not written. One warning names the context parts without their text. Owed before activation: queue-backed context paging, which restores the context for bound sessions.
 - Activation refusal: AGY stays inactive. The binding (crates/gdaemon/src/front_door/hook_execution.rs) runs Claude, Codex, Grok, Droid and AGY (Grok and Droid: failing tests fb8a032b2e11, `grok_and_droid_run_the_pass_and_render_its_answer`; AGY: failing tests 26391fb6067f, module `agy`, both in crates/gdaemon/tests/hook_execution.rs) and answers Unavailable for every other source, which the door renders as 503 "HookManager not initialized" (crates/gingress/src/execute.rs, `settle`). Every PreInvocation but a first-prompt help route runs a synthesized start pass and then its own, merged into one answer with the original's decision (src/gobby/adapters/agy.py:146-204; `AgyAdapter::dispatches` and `merge_start`, crates/gingress/src/adapters/agy.rs). The start pass leaves the delivery's admission held; a start pass past its deadline ends the run, and any other start failure is answered as an allow, so the original runs. The binding passes `AgyAdmission::default()`, so no startup claim is carried and no hint is rejected. The flip was refused until AGY's adapter was bound (coordinator ruling e764e5f9, gobby#23291). It is now bound, and AGY's flip stays refused until its owed rows clear: the help routing, merged-start, queued-success, transcript and diagnostics, and admission and effects rows (HOOK-ADAPT-2), and the transcript refusal below (the fresh-session first prompt). Also, the readers' roots are not yet bound in production: `droid_sessions_root` and `agy_brain_root` have no caller in serve.rs, so no Droid or AGY transcript is read until activation binds them.
@@ -10806,6 +10817,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 - **C6 L4b turn composer skips closes with no work owed (#26902, landing 1295).** Candidate `c85acad5e5576832285942830d17de7c7fa3edd6` landed at `54c894fe0e4858602d884911e327c4db215eaf92`. GREEN 5032 keeps the composer worker and skips those closes. Coordinator receipt `926c31f0`.
 - **C6 L10 seat 2 dormant hold-open interactions binding (#26936, landing 1296).** Candidate `a6c4899bb8e55ec9ac5bab5091ab4405789239b0` landed at `a78be2f9c32f87800e275718d19799e8f31aca9f`. GREEN 5044 (`3fbfbdea8c`) adds the binding, and GREEN 5056 (`0d3a6dbdbe`) keeps database error text out of the timeout warning. The coordinator recorded 5056 MATCH 25/25 and receipt `996b594e`; activation work remained open.
 - **C6 L1b claim fence for recorded edits (#26906, landing 1301).** Candidate `2153ff8475aa10194c688d429868f6457808b416` landed at `f88e28e478c9e6faec24f08e95cf67ee0538bd4c`. The lane merge carries GREEN 5046 (`48345ac7bb`) and its claim-fence witnesses. Coordinator receipt `81d5b641` leaves RED-2b open.
+- **C6 L1b structured edit contention (#27477).** Rust retries the ledger transaction once within the hook delivery budget when a claimed task row stays locked. `hooks.edit_claim_wait_ms` sets the wait per attempt and defaults to 250 ms. The retry checks the original tool binding and unchanged file content, then holds the task row before crediting a current claim. Persistent contention or expiry at the delivery cutoff leaves the edit unsettled and reports the refusal in AfterTool context. Python uses the tool-start binding and the session-variable mutation lock without taking a task row lock.
 - **C6 L1a tool turns through the turn composer (#26890, landing 1303).** Lane merge `026ac508312fa9a95cf5d09eff86912aff1c12a1` fast-forwarded on `0.9.0`. The lane merge contains GREEN 5036 (`8552931ac7`) and RED coverage for the tool-wait token (`6916b7b256`).
 - **Shared edit-call key for denial and ownership paths (#26948, landing 1304).** Candidate `8b10bd83c6643778385d0153bcb406894ea37fd2` landed at `77075bde79faaec2b7183240b2f502e716c8c606`. Order 5091 shares the edit-call key after the settlement changes at 1287 and 1294.
 - **C6 S-b2a door rule driver, delivery facts and unlocked compaction (#26897, landing 1309).** Candidate `f2a6fe63d9b26e268a6771164e01763d3bbff838` landed at `aec571019e1f3c6791eb1d8193108e1cea06b71b`. The lane merge contains GREEN 5012 (`13a6406e88`) and the overlapping-scan ordering fix (`63834916ed`). The coordinator recorded rerun MATCH 712/712 before the lane merge and landing receipt `34dfb761`.
@@ -10946,9 +10958,11 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   - **Lost context page.** An answer can announce a further page of context although the write of its delivery receipt fails (`prepare_delivery_receipt` in `crates/gingress/src/pipeline/receipt.rs` logs the failure and returns no receipt). The rest of that delivery's context is then lost. Pages queued earlier stay queued. Python does the same. A fix is open for after the port.
   - **Failed cancel.** The connection of a cut-off statement is never used again, and the daemon cancels the statement on the server. When the cancel fails, that server process waits on until its lock is released. Each failed cancel is logged and counted; nothing caps how many can wait.
   - **Session start on a blocked database.** A start makes at least ten limited waits in a row, so at the defaults it can take 44 seconds or more. The client has its answer at 26 seconds. The session's slot stays taken to the end, and its tool calls are refused meanwhile. Stopping the start at the client's answer is open; a replay would then repeat the steps already done.
-  - **Lost session start.** A start that runs out of time is not run later; Python does not run it later either. It skips the start rules, the agent's instructions and the claim at startup. A rule that is strict only through a variable set at the start is not in force for that session. #27483 closes this and is a condition of switching on the native session start.
+  - **Unfinished session start (#27483).** A start that runs out of time or fails is run once more by the first live hook after the starting hook's deadline. Python does not repeat it. Until that deadline other hooks leave the start alone. A start that a rule blocks counts as finished. When the repeat does not finish either, one error names the session, and later hooks run without the start's rules, instructions and claim. The mark is the session variable `_session_start_unfinished`. The native session start may be switched on only with this repeat in place.
+    - Not covered by a test: the agent instructions and the startup claim of a repeated start; a stop or session-end hook as the next hook; a second `SessionStart`; a start that a rule blocks; a start that fails before its time is up; a help prompt, a replay or a refused caller as the next hook; a delivery without a receipt.
+    - The first runs proved only that the start was missing. That the next tool call goes through is proven by the runs with the fix.
   - **Variable defaults.** The rule engine adds the enabled variable defaults, global and of the session's project, at every read, as Python does. Reading stores nothing. Defaults that cannot be read are an error, and a tool decision is then refused.
-  - **Agent definition never stored.** A session whose named definition was never stored runs only with the general rules until a repair succeeds. A failed repair is logged as a warning with the session. #27483 covers this too.
+  - **Agent definition never stored.** A session whose named definition was never stored runs only with the general rules until a repair succeeds. A failed repair is logged as a warning with the session. #27483 does not change this: Python does the same.
   - **What the tests leave unproven.** The full selection on `803ddfd2` failed 4 of 1202 rows and stays recorded as failed; `f69acde4` passed all 1202, and `bf00893e` passed all 138 limit and hook ingress rows. A measured round on `803ddfd2` was refused at the 2-second cutoff its test set. It proves that slowness can cause such a refusal, and leaves the cause of the earlier failure open. That the busy machine caused the failures of the cleanup row, the absent-session row and the command allowance row is not proven.
     - The session end rows on `827a2e37` failed in 2 of 10 rounds at load 42 to 46, always in the three rows whose flush or count hangs. Those rows now run with a reserve of 4 seconds, so they no longer prove that the default is enough.
     - The second debugger pass of the stack measurement on `bf00893e` failed at `write_limit/gate.rs:819`. Its cause is not proven.
@@ -11530,6 +11544,9 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 
 <!-- gport:kept found:V1B -->
 - S11-SINGLETON producer contract: the daemon sidecar record becomes visible before `gobby.pid`. The producer detaches only after the sidecar records the designated child at generation + 1 and `gobby.pid` contains that child's PID. If the child exits after detach, the start has failed. The direct producer stays dormant until V1B; Windows keeps the service reservation route pending S18.
+- **Native token audit (#26045).** The native one-shot reports a truncated transcript line on stderr with its position and size. Python writes that diagnostic to its parser log. A repair rolls back and reports the skipped session when it moves projects or its session row is busy.
+- **Q27, machine-local token repair (#26045).** Josh answered “Yes” (Telegram 54097290, Dec 28 at about 10:13 PM Central). Preview can still report a foreign-machine session. Native `--fix` requires a readable local machine UUID and refuses repairs for another machine, naming where to run them. A named foreign session exits 1. With `--all`, foreign sessions are reported and skipped while local repairs continue. The repair rolls back if the row changes machines during the audit.
+- **Offline secrets scope (#26045).** When a config setting references a secret by name, Python can replace the global value during a project-scoped save and still report project scope. Native saves at the selected project scope leave the global value and config revision intact. Global saves retain the config writer path.
 <!-- gport:end found:V1B -->
 
 ### V2
@@ -11615,6 +11632,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### S4-NODE
 
 <!-- gport:kept found:S4-NODE -->
+- For `checkout.read` (#26062), the R0 grant covers its subtree, including nested checkouts. The node classifies the resolved operand. The local Python read admits both a direct path and a symlink resolving inside that subtree (coordinator ruling b6390cd3, confirmed by parity review adf7d3a2).
 - From R0, optional: store the node key in the OS keystore (a port reading of the operator's 2026-11-18 22:40 CT message).
 - From R0: the local-hop credential stays separate from the hub credential. This is a port-session decision, not an operator ruling; S4-NODE owns it.
 - S16 platform legs (#26174, ruling 31; coordinator ruling a00dea38, option a): the shared Windows FilesHome carrier that S4-NODE re-pins on Windows (`crates/gcore/src/files_home/windows.rs`, `windows/nt.rs`, `windows/tree.rs`, `windows_grammar.rs`, at 57d3d51585c2) is desk-checked only and not compiled for either MSVC target. `cargo check -p gobby-core --target x86_64-pc-windows-msvc` stops in ring 0.17.14's C build script ('assert.h' file not found) before any gobby-core code, the same failure recorded under R2 (Unproven platform legs, the personal marker line), and aarch64-pc-windows-msvc stops the same way. macOS is the only leg run. The Windows compile and `files_home/windows_tests.rs` wait for the final-validation Windows list under R2.
@@ -11885,6 +11903,13 @@ Native related-memory lookup uses the verified session or agent project for conf
 - The audited startup, runtime, node ingress and receipt, and lease diagnostics use fixed text and safe error classes. The bootstrap YAML parser reports a fixed error and a line and column when available. Pool errors keep their typed sources and endpoint fields while their Display and Debug omit the endpoint. The schema command retains its sanitized operator-facing address. Provider probe reports keep their existing diagnostic text and retry behavior. Optional probe warnings use the probe name and a safe failure class.
 - Node hook lease renewal and cancelled receipt claim restoration fall outside the hub error audit. Lease renewal uses the file-backed ledger and returns `io::Result`. Cancelled receipt claim restoration calls `fs::rename` and returns `io::Result`.
 
+### #27500 Wire native transcript processing into startup, status lines and wakes
+
+- Startup uses #27298's registration barrier. It revalidates local transcripts under the captured generation fence before starting the first poll, then publishes a weak reference to the successful processor for both callers.
+- A nonblank status line flushes through that processor before the store write. An unregistered session can still write its line. An unavailable processor leaves the previous line intact, and a blank line can still clear it.
+- An active wake requests a transcript flush before retrying through the normal live dispatcher. A flush error skips the immediate retry. The same per-session scheduler backs off on a retryable decision, with live defaults of 15 to 240 seconds under `session_lifecycle.wake_replay_delay`. Pause and shutdown cancel the scheduler's outstanding work. Every retry checks the generation fence and uses unread mailbox admission and the native dispatcher, including its guarded idle reconciliation for supported transcript sources.
+- The processor and wake replay bindings remain dormant until their native owners are selected. The processor cut also requires #27502's liveness-driven session unregistration.
+
 ### #27367 Native start readiness
 
 - A readiness timeout after the daemon adopts its singleton returns exit 1 and leaves the daemon running. The diagnostic prints its PID and directs the operator to `gobby status`.
@@ -11895,9 +11920,12 @@ Native related-memory lookup uses the verified session or agent project for conf
 
 - `crates/gagents/src/runs/relaunch.rs` ports the refusal, finalization, prepared rollback and failure count of `src/gobby/storage/agent_resume.py`, the relaunch half that D78 gives to AG-WAIT. The waiter registration of that file is already native in the wait tool (`crates/gdaemon/src/agent_tools/wait/agent.rs`). `crates/gdaemon/src/agent_spawn/relaunch.rs` and `relaunch/plan.rs` port `resume_executor.py` on top of it. No production caller is bound before the cutover (D78).
 - **Failed successors, a difference from Python:** a successor that never ran, or whose process is proved dead before the hand-off, is parked. It carries the failure count and the original parked time, so the limit of three attempts and the 24-hour window hold across successors.
-- **Unconfirmed prompt:** the new process is stopped and the successor is parked. This includes a daemon stop at any point between the launch and the confirmation. Text that an operator typed in that terminal is lost.
-- **Open before a production caller:** tests for a relaunch in a native checkout and for a session start that finalizes the relaunch through ingress, the current project and definition authority of the plan after a rebind, and the operator draft above.
-- **Model endpoints:** a parked run on a model endpoint is refused with `resume_endpoint_unavailable` until the native endpoint launch is connected.
+- **Unconfirmed prompt:** the new process is stopped and the successor is parked. This includes a daemon stop at any point between the launch and the confirmation.
+- **Operator draft:** a pane that holds text an operator typed stays open, and the parent is told, as after a fresh launch. The process goes on without its prompt. After a daemon stop before the prompt was sent, the pane also stays unless its composer is proven empty within 5 seconds. That run ends with an error and does not relaunch by itself.
+- **First hook before the launch reply:** the hook can finish the hand-off first. The start is still recorded, the prompt is still delivered, and a prompt that fails still parks the run. `settle_relaunches` also picks up such a run after a daemon stop.
+- **Definition authority:** the agent definition is read again in the transaction that writes the successor, behind locks that keep every definition unchanged until its commit. A definition deleted or disabled in between, or hidden by a disabled row of the project, refuses the relaunch. While another session is writing definitions, the relaunch fails without a successor, stays parked and counts as one failed attempt.
+- **Open before a production caller:** a test for a session start that finalizes the relaunch through ingress.
+- **Model endpoints:** a parked run on a model endpoint prepares it again, as a fresh launch does. The differences from Python stand with the native endpoint launch.
 - **Rollback and waiters, a difference from Python:** sessions waiting on the deleted successor move back to the original. Python leaves them on the deleted run, where nobody answers them.
 - **Rollback and credentials, a difference from Python:** a successor with an unrevoked credential keeps its row, and the caller revokes and retries. Python deletes the run and leaves the credential valid.
 - **Rollback and remote stops, a difference from Python:** a successor whose remote stop is still held keeps its row. Python deletes it.
@@ -11956,13 +11984,27 @@ Native related-memory lookup uses the verified session or agent project for conf
 
 - `prepare_launch` (`crates/gai/src/llm/endpoint_prepare.rs`) ports `resolve_spawn_generation_endpoint`. The run row stores the resolved model. The resume metadata keeps the selector, so a relaunch selects the endpoint again.
 - **Difference from Python, Codex:** a Responses endpoint with a loopback address counts as local. Python never counts one.
+- **Difference from Python, Codex with LM Studio or Ollama:** Codex gets a provider entry of ours with the endpoint's address and, when it has one, its key's variable, as for vLLM. The launch adds the endpoint's host to the sandbox's allowed domains, also for vLLM and Responses endpoints. Python passes `--oss --local-provider`, which knows only the address on Codex's own machine, and allows no host (Josh, 2026-12-28 3:17 PM Central, through gobby#23332).
 - **Difference from Python, definitions:** an agent definition whose `api_base` or `api_token` names `DATABASE_URL` or a `GOBBY_` name, as a variable or as a secret, is refused before anything is read (Josh, 2026-12-28 3:08 PM Central, through gobby#23332).
 - **Difference from Python, secrets:** `$secret:NAME` as the `api_token` of an agent definition reads the global secret, as in an endpoint's configuration. A missing or empty secret refuses the launch before any row is written (same answer).
 - **Difference from Python, the daemon's own key:** a run on another server address gets that server's key or, without one, a placeholder. The provider's other key and sign-in variables are unset for that run. Python leaves the daemon's own there. A run on the provider's own server is unchanged (same answer).
+- **Difference from Python, another machine:** for an agent on another machine, a loopback address is that machine's own server. The hub asks its own server nothing, passes a named model on unchecked and stores no local route (Josh, 2026-12-28 3:17 PM Central, through gobby#23332). Python checks and loads the model on the hub.
+- **Difference from Python, `auto` on another machine:** with a loopback address the agent's machine asks its own vLLM, LM Studio or Ollama server for the loaded model before it accepts the run (`model_lookup` in `docs/contracts/node-commands.md`). The name goes into the run row. Without a loaded model, without a server, or on a machine whose Gobby cannot look it up, the launch fails with the reason. Python takes the hub's own loaded model (Josh, 2026-12-28 5:58 PM Central, through gobby#23332). When the machine's answer is lost, the run row keeps `auto`.
 - **Difference from Python, masked keys:** the sandbox sends the endpoint's key only to the endpoint's host and every other key only to the provider's hosts. Python sends each key to both.
-- **Difference from Python, relaunch:** a relaunch prepares the endpoint as a fresh launch does, including the check that its model is served or loaded.
+- **Difference from Python, relaunch:** a relaunch prepares the endpoint after its checks of the provider session, folder and definition, so no model is loaded for a run that is refused anyway. It repeats the checks after the model is loaded. Python prepares the endpoint first and checks once.
+- **Difference from Python, relaunch rows:** the successor's `is_local` comes from the endpoint as it is now, and the local context stands only in its initial variables. Python copies the first run's `is_local` and also writes the context at the top of the resume metadata.
+- **Difference from Python, relaunch on a definition's own server:** a relaunch uses the `api_base` and `api_token` that its agent definition names now, with the same refusals as a fresh launch. Python passes neither, so the run resumes on the provider's own server.
+- **Launch under way:** a fresh launch or a relaunch keeps the endpoint address and key it has read, also when the endpoint is changed, disabled or given a new key meanwhile.
 - **Difference from Python, admission:** a launch is refused when its selected model, or the address or key text of its definition, changes while it is admitted.
-- **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on.
+- **Activation condition:** native spawn does not go live before Codex reaches the hub's Ollama and LM Studio from another machine, and before `auto` with a loopback address is answered by the machine the agent runs on. Both are built; they still have to land.
+
+### #26001 Names that start with `GOBBY_` belong to Gobby
+
+- **Difference from Python, names:** Rust refuses to save a secret or an MCP server's environment key whose name starts with `GOBBY_`, without regard to case (Josh, 2026-12-28 3:08 PM Central, through gobby#23332). The check on agent definitions above ignores case too.
+- **Difference from Python, placeholders:** Rust refuses to save an MCP server whose arguments or environment values use `${DATABASE_URL}` or `${GOBBY_...}`, also with a default (Josh, 2026-12-28 4:21 PM Central, through gobby#23332). Every other placeholder keeps working. The checks cover direct saves, templates, the template refresh and the import from another project.
+- **Difference from Python, secret values:** a stdio server does not start when filling in its secrets adds one of these placeholders. The error names the setting, never the value.
+- Existing entries keep running and can be switched on and off or removed. Saving one again is refused, and the error names the key. An import from another project drops that reason: its answer lists the server under `failed` with the fixed text "Invalid stored MCP server configuration".
+- Session variables are outside the rule: they live in the database and never reach a process environment.
 
 ### CIX-2 hourly prune (#27219)
 
@@ -11980,6 +12022,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 ### Native MCP transport (#27504)
 
 - Failed opens retain the Python SDK's status and body. Native MCP issues a session ID only after it accepts initialization and creates an owned entry. A failed open omits the provisional session header the SDK can issue.
+- An unbound operator or browser call that carries `X-Gobby-Session-Id` or `X-Gobby-Project-Id` goes to Python, which takes the call's project from `X-Gobby-Project-Id` alone. Its lookup by `X-Gobby-Session-Id` (`src/gobby/servers/middleware/project_context.py`) never runs, because nothing sets `app.state.session_manager`, so a call with only that header has no project. Without either header Rust answers the call.
 - Memory activation requires #26026 and #27504 to close. On the named integrated tip with #27503 and #26966, verify untracked operator Memory over an initialized native transport makes zero native before-tool, Python policy and Python tool calls, and verify the bound control runs its expected hook.
 
 ### #27521 Native external MCP servers in serve (dormant)
@@ -12016,8 +12059,25 @@ Native related-memory lookup uses the verified session or agent project for conf
   - A failure of the port itself is the fixed text "Tool call failed", with no exception text in the frame or the log. A tool that panics gets the fixed failure "Tool call ended without a result", put in before the after-tool step. The other routes still name the panic text, as Python does.
   - Results have the shape of the native REST route: a successful one carries no added top-level `success: true`.
   - Arguments that do not match a tool's schema are refused with that schema.
-  - Only Native tools run. Any other target gets "Tool call failed" until external tools follow. `SERVER_NOT_FOUND` is answered only where no external or worker backend could know the server.
+  - Native tools and the tools of external MCP servers (#27539) run. A tool that a native server does not have, and any target only the worker could serve, gets "Tool call failed".
+  - An external call that fails answers a `tool_result` with the gateway's own error code and text. Python sends an error frame with the exception text.
 - **Dropped connection:** a call that has started finishes after its socket is gone, and a frame queued behind it never runs.
+
+### #27539 The project of an operator's REST tool call
+
+- `settle_operator_project` (`crates/gdaemon/src/mcp/rest/caller_context.rs`) settles the request scope as Python's `resolve_request_scope` does: an explicit `scope: global`, the session's or header's project, an existing `project_id`, then the global project. The body's selectors come before the query's. An unknown project, or `scope: project` without one, answers 400 `project_scope_unresolved`.
+- **External servers** are looked up and run in that project.
+- **Native tools** keep the project values of the session and the headers. When those name none, only a `project_id` in the body fills them, so a call without a project never resolves `#N` in the global project. As in Python, a body with both `scope: global` and a `project_id` gives a Native tool the global project.
+- Agents keep their own project, and a browser session confined to one project is refused before this step.
+
+### #27539 Answers of external MCP servers (dormant)
+
+- **Result shape:** on the REST tool routes and the socket message `tool_call`, a result carries every field of Python's MCP models, with Python's defaults for the unset ones (`crates/gdaemon/src/mcp/external/result_defaults.rs`). `/mcp` and calls made in process keep the shorter form without them. The recordings `mux_ws_tool_call_stdio.json` and `mux_rest_call_stdio_fixed.json` are compared in full.
+- **Resource reads** carry every field of Python's `ReadResourceResult` in every form, over both handshakes: unset fields as null, `ttlMs` 0, `cacheScope` private and `resultType` complete. The expected value comes from Python's own model as its MCP server writes it; no Python call is recorded.
+- **Missing server:** a name with no server row in the project answers `SERVER_NOT_FOUND` with Python's text, and with its "Did you mean" suggestion everywhere except on the socket. A disabled server, and one replaced during the call, stay `SERVER_UNAVAILABLE`. A resource read of a missing server also answers `SERVER_NOT_FOUND`, with the same answer for a server of another project.
+- **Tool suggestions** for a failed external call are left out on the socket, as in Python.
+- **Protocol probe** (`crates/gdaemon/src/mcp_client/probe.rs`): on stdio and streamable HTTP the client sends `server/discover` at 2026-07-28 first and gives it 10 seconds. As in Python, it then initializes at 2025-11-25 unless the server proves that it speaks the newer version, or names only versions that this client does not know, which fails the connect. A 401 and a transport error also fail the connect, a JSON answer that breaks off included; an event stream that breaks off and a redirect that is not followed lead to `initialize`. The legacy SSE transport always initializes. The client names itself `gobby`.
+- **Probe, differences from Python:** the one server kind that Python exempts from the probe is probed too; it answers with a refusal and is then initialized. When `initialize` itself is refused with -32022, there is no second probe; the connect retry covers it. A silent server uses up the 10 seconds first, so its connect fails when the connect timeout is about that long or shorter.
 
 ### #27256 Dispatch lease renewal by the agent monitor
 
@@ -12074,13 +12134,19 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### Native operator Memory MCP writes (#27541 slice 1)
 
 - The API-key write path is dormant. Before the web client loses its Python route, native Memory writes must serve ordinary logged-in browsers. Before removing the Python MCP path, native Memory writes must serve every agent call Python permits under the applicable policy, and native `surface_memories` must serve every caller class Python serves.
+- Slice 2 preserves operator tool dispatch to an ended session or a session on another machine and skips its native after effect. Python's source and run filter can still select a direct after event for those sessions.
+- Q24 approved this difference for operator-key calls that name an ended session or a session on another machine. Josh approved it on Telegram (`629956d7`, 2026-12-28 at about 9:58 PM Central), relayed by the coordinator in `167c7b27`.
+- Slice 2 runs native after rules for a live local spawned session when the operator's admitted run binding still matches. Native provider completion marks require agent authority so the agent's later provider hook can still run. Python can mark any processed direct after step by provider source and call fingerprint (`src/gobby/mcp_proxy/services/result_handling.py:279–289`, `src/gobby/workflows/tool_context.py:243–260`).
 
 ### Portable archive library (#27377, operator lifecycle 6.8)
 
 - Native pack refuses source symlinks and identifies the path. Python can write a symlink entry that its unpack command refuses. Native pack writes both names of a hard-linked pair as regular file data.
 - Unpack validates one private decoded copy before writing. Its PostgreSQL payload comes from that copy, and the operator's maintenance claim covers the database restore and the final file write.
-- Activation requires fd-relative custody for the Gobby home and bootstrap, including locked atomic bootstrap publication, and uses the resolved claimed home as the Docker invocation's working directory. The archive library is dormant.
-- Before activation, unpack must refuse normalized maintenance control paths and roots that alias those paths. Until their restore paths exist, the caller must report that bootstrap and Docker volume members were skipped or refuse the request.
+- Unpack refuses normalized maintenance control paths and archive members whose resolved parent aliases the held Gobby home and whose name resolves to a control file. The archive library is dormant.
+- Native unpack follows filesystem permission checks for project directories and resolves an existing project `.gobby` link before holding its destination. It checks the prepared destination identity before applying the archive and opens member paths without following links. The Gobby home and files home retain private directory permissions.
+- Bootstrap restores merge under the existing bootstrap lock and publish atomically at mode 0600. Unpack checks the held home's identity after locking and immediately before the existing path-based atomic publisher. The interval between the last identity check and that publication remains path-based. A refusal or write failure before rename preserves the preceding bootstrap. Directory sync and readback errors can occur after the replacement is visible.
+- Before publishing a bootstrap that retains the archived key, an activated unpack command must finish ordinary file restoration and verify that the held destination has the matching archived machine ID under the same maintenance claim. It must stop before bootstrap publication if ordinary restoration fails.
+- Activation requires fd-relative custody for ordinary home writes and uses the resolved claimed home as the Docker invocation's working directory. Until Docker volume restore exists, the caller must report that those members were skipped or refuse the request.
 
 ### #27571 Commit links under a claim manager's grant
 
@@ -12093,15 +12159,131 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 ### #27548 Native launch on this machine's terminal host
 
-- `LocalSpawner` launches the child of a pending terminal row on the owned gterm host: reserve, prepare, record the process, commit, make the row live. The commit and the live row share one hold of the deployment fence, bounded to 4 seconds, so a successor cannot start in between. The commit is sent once more only if no byte of it was sent and the host still lists the same prepared child. All of it is dormant: nothing selects `launch_natively`.
+- `LocalSpawner` launches the child of a pending terminal row on the owned gterm host: reserve, prepare, record the process, commit, make the row live. The commit and the live row share one hold of the deployment fence, bounded to 4 seconds, so a successor cannot start in between. The commit is sent once more only if no byte of it was sent and the host still lists the same prepared child. All of it is dormant: hub launches go through `route_launch`, which uses the worker as long as no production code installs the `NativeLaunches` extension.
 - A launch is refused before it reaches the host while the settler is not ready or the fence is not this daemon's. A launch whose commit may have arrived stays pending and in doubt. The settler asks the host before it settles that row; time alone ends no row whose child the host still lists. A child that was not committed is ended only when terminal, spawn key and reservation match and the host still calls it prepared.
 - The launch outlives its caller. If the caller is gone before the commit, the prepared child is ended and the row exits.
 - This changes #27524: an exit event now settles the row of a launch that is still running. The host reports an exit once, so skipping it could leave a terminal live without a process.
 - The daemon restores `SpawnOccupancy` from the persisted spawn claims before it publishes readiness, once per process, and releases a claim when its row settles. The two claims of a workspace placement are released together, after the placement has settled. This happens only where `SpawnOccupancy` is installed.
-- Agent launches apply Python's native environment policy, including the removal of an inherited `GOBBY_AGENT_API_TOKEN` when the managed bootstrap is set. A child takes its spawner's colours only within the same host epoch.
-- Conditions for whoever installs `NativeRuntime`: write the composer ledger's `record_spawn` after a commit, as Python's `commit_spawn` does, and share the spawner's `Launching` with the settler. `terminal_theme` for web terminals is still open and comes with the web route.
+- If the placement read in `release_claims` fails, it is repeated until the claims are released or the daemon loses its lease. A successor restores the claims for itself.
+- With `NativeLaunches` installed, the owner of the terminal host binds its spawner while it runs. A launch on this machine while no owner is bound is not dispatched and never falls back to the worker. Launches on other machines still go to their node.
+- After an accepted commit the pane starts with an empty composer in the daemon's ledger, as Python's `commit_spawn` records it. A commit that arrives after the host was replaced records nothing. If the ledger is busy, the launch goes live without a record and nothing is typed into that pane blindly. The settler shares the spawner's running launches.
+- Agent launches, on this machine and on a node, apply Python's native environment policy, including the removal of an inherited `GOBBY_AGENT_API_TOKEN` when the managed bootstrap is set. A child takes its spawner's colours only within the same host epoch.
+- Before activating by installing `NativeLaunches`, install `SpawnOccupancy` and meet the activation conditions of #27524, #26001, #27256 and #27435. `terminal_theme` for web terminals is still open and comes with the web route.
 
 ### Native memory moves follow Python (#27561)
 
 - `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
 - The vector is written again under the target project. For the graph, only the pending mark is proven.
+
+### Workerless active configuration (#27559, ruling 8019db1a)
+
+- The admitted Rust writer reconciles the registry and publishes the deployment's seven-field configuration document before readiness. When its initial upsert fails, readiness proceeds and dependent reads retain the existing row or return unavailable if absent. The publisher retries on the 30-second poll. Worker mode leaves publication to Python.
+
+### #27558 Native Plans archive replies
+
+- The native archived-plan reply can add `retained_source_links` to Python’s reply shape on retry. The field lists matching checkout-relative hard links as candidates. The retry leaves those links in place.
+
+### #27530 Exhaustion decision (B1)
+
+- B1 has no production caller. Before binding one, prove run, focus, composer and turn eligibility at the point Complete, Fail or Reprompt takes effect, including the gap before fenced capture.
+- Keep MCP step and run-task context separate from exhaustion session claims. Verify that idle completion works without a terminal and that parked or ended runs are refused.
+
+### #27530 Transcript watchdog provider recovery (B2)
+
+- The dormant Rust recovery passes fixed `provider_error` or `provider_quota_exhausted` reasons to the existing termination owner. The native error uses the fixed reason where Python records `<Provider> provider error: <reason>`. Before activation, persist the classified `terminal_reason` on failed runs so Python and run listings can read it. The current Fail arm in `crates/gagents/src/capture.rs:611` drops that field.
+- Prove that the run, turn, composer and focus remain eligible through fenced capture and every terminal dispatch, including after the reasoning settle delay. Verify parked-run quota handling against Python and refuse future-dated quota evidence.
+- Bind standalone composer-wait attention to the observed error fingerprint. Show that an operator draft receives no input, that the waiting item appears, and that a delivered retry or superseding transcript clears the matching item.
+- Prove that a provider transcript is available only once its native run is Running. If startup failures can reach the watchdog while a run is Pending, port that case through the shared finish fence before activation.
+- Let spawned capacity exhaustion finish a run whose retry budget is already spent while a draft or unknown composer is held. Require a clean composer for reprompting and preserve all operator input.
+- Before live use, verify that the classified error text includes the provider name and that `terminal_reason` persists alongside it.
+
+### #27566 Native WebSocket queue budget
+
+- The native batch-count limit retired responsive WebSocket clients. The broker now uses a startup-configured per-connection byte budget and retains close code 1011 for an overflowing connection.
+
+### #26047 Worktree reads
+
+- `worktrees show` reports a worktree on another owner's machine as not found. For a worktree on another machine owned by the caller, it keeps Python's machine-mismatch diagnostic.
+- The native worktree reads require proof that the checked daemon owns the loopback listener before sending the operator key, an intentional difference from Python.
+
+### #27576 Native Memory and its graph
+
+- Memory keeps serving while the graph or its credential is unavailable, as in Python. A PostgreSQL, write-fence or lease failure still keeps admission closed. The repair that a graph outage skipped is started by the retry in the reconcile job (gobby#23479's part of #27576), so this change does not go live without that retry.
+- Difference from Python: graph search checks every entity against PostgreSQL. It drops an entity whose links lead to no current memory the caller may see; an entity of the caller's project without a memory link stays.
+- Difference from Python: graph search returns a global entity once PostgreSQL confirms a current global memory for it. Python asks the graph for global entities and then loses them, because its filter expects a null project.
+
+### Native `gobby cutover` (#27375)
+
+- The verb is dormant: Python's `gobby cutover` stays the live path until the coordinator switches it. It builds, proves, stops, promotes and starts in the order of `src/gobby/cli/cutover.py`.
+- Every refusal prints `Error: <message>` with exit 1. Python 0.9.0 at the recorded head let `CutoverError` escape as a traceback.
+- The candidate `gdaemon` runs its own `start-proof` and `handoff-guard`. A failed gmcp, gterm or gclient promotion after the start exits 0 and names `gobby install <name>`.
+- Cargo gets the resolved target directory explicitly: `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, relative to the working directory, else `target` in the workspace. Python's sandbox route is left out, because a spawned agent may not cut over.
+- An invalid `bootstrap.yaml` refuses before the build. Python goes on and is refused later.
+- The caller's authority is checked before the build, right before the stop and after it.
+- A gmcp, gterm or gclient that already came from the built artifact is left alone. Python also writes its hash and version stamps again.
+
+### #27587 Open panes across a daemon restart
+
+- `open_panes_outlive_the_daemon_that_started_them` stops the daemon's services and starts them again over one real gterm host, with the next lease epoch. The new services adopt the same host. The open pane keeps its process and its terminal row, and the new services read it, write to it and settle its end. A pane that exited in between is settled as exited after the start.
+- The test does not cover a pane that Python started. That is proven once in the isolated activation run.
+- Panes on another node come with the store activation of #26033. Until then no node pane is typed into, and its wake stays queued.
+
+### Guarded repository context for native model expansion (#27584)
+
+- Josh approved three differences from Python on Dec 29 at 7:25 PM Central, relayed by the coordinator in `2f671a76`. Native expansion omits files Git does not track, files whose names match the sensitive-name rules above, and files over the per-file or aggregate byte limit. The limits are `gobby-tasks.expansion.repository_context_file_max_bytes` and `gobby-tasks.expansion.repository_context_total_max_bytes`. Omitted candidates appear as counts with fixed reasons. The prompt and logs do not name those candidates or carry their contents. Task-authored title and description are rendered as supplied.
+- Native expansion selects from the stored run checkout and accepts stage-zero regular entries through a held root. On Dec 29 at about 9:10 PM Central, Josh approved skipping and counting links within the checkout (Q5, Telegram `0ac33f00`). Python can follow those links. At about 9:12 PM Central, Josh approved including tracked `.gobby` files under the same sensitive-name and size rules (Q6, Telegram `241b1d51`). The coordinator relayed both decisions in `712c6f0b`. Q6 supersedes the earlier `.gobby` exclusion in the #27392 activation conditions. `.git` remains excluded in any letter case. Native orders explicit file mentions in text order, then ranks related `tests/test_*.py` and `tests/*_test.py` candidates, including nested tests. Python's explicit matches originate in a set. The native eight-file limit counts accepted files. Python can spend a slot before it reads a file.
+- The native prompt renders verification commands and one copy of the collected source as untrusted repository context. Python also repeats the source under additional research. Native project commands take precedence over daemon defaults. Native renders string-valued commands, while Python stringifies other truthy project values. Expansion executes neither source text nor verification commands.
+- The native model path requires a valid stored checkout pin. A run lacking one settles before provider access. The default route remains Python pending the separate PLANS activation task.
+- The synthetic Python prompt probe used task `Improve widget`, tracked-equivalent `src/widget.rs` and `tests/test_widget.py`, a related in-checkout symlink, and different project and default verification commands. Python selected the source and both related files, repeated them under additional research, and rendered only the project command. The native served row checks the same source and regular related test at the provider stub, the same command precedence, and one `unreadable` omission without the symlink name or target contents in the model input or trace.
+
+### Spawned terminal composer wakes (#27592)
+
+Dec 29, 2026, 7:25 PM Central, Josh, Telegram `8d7baf6a`:
+
+> Q3. Why can’t we constantly tell when the input line has text? For spawned agents, we should just erase their composer. We may do that for all agents, or create a way to specify a pane that doesn’t get wakes.
+
+Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
+
+> Q7. Add the switch. Would this be on the right-click menu of a pane? Would we make it only store one pane at a time for blocking wakes?
+
+- The ordinary native wake of an idle spawned seat may use the existing bounded handoff wipe key sequence. The running spawn must own both the session and the local terminal. The same terminal lock and write-ahead latches cover the wipe and submit. Every physical write rechecks terminal identity, the foreground CLI, idle and wait state, and human focus. A failed guard or uncertain write stops the sequence. The wipe receipt says `wiped, emptiness not proven`. Hand-started panes retain draft protection. The switch is tracked in #27593.
+- An exact held wake takes Enter alone. A wipe or paste that stopped before Enter can restart from the bounded wipe. Once Enter may have reached the pane, the daemon reserves at most one retry in the terminal row before sending another key. The reservation binds the session, spawn and terminal incarnation. Each retry write checks the same continuously tracked human input revision. A real daemon restart can retry only after the host feed has restored that proof from its checkpoint and replay. An unavailable proof or a second uncertain Enter quarantines the wake under `wake_submit_uncertain`. A later authenticated provider submit corroborated by human Enter, or an authorized composer release, clears the latch and its attention in one transaction.
+- At 6:58:33 PM Central, #23499 deferred wake `80726359` with `composer_unconfirmed` (`daemon.log` lines 39638–39639). Its fresh `composer.close_wait` refusals followed at 6:59:45–46 PM (39721 and 39727). The gterm cutover log records the same host epoch and checkpoint with `resume_gap=false` (`gterm.log` line 7675). Later ordinary wake `724a1395` delivered at 7:07:54 PM after manual input (`daemon.log` line 40273).
+- `composer.close_wait` makes one worker admission attempt and keeps an owed close for a later hook when admission fails. Transcript recovery uses the same serial worker and can report `seam_unavailable` for its own unwritten request. At 6:59:38 PM the logs show close-wait queue pressure alongside transcript recovery failures (`daemon.log` lines 39702–39708). The earlier wake refusal precedes the observed close refusals, so the logs leave the cause of that individual wake unresolved.
+
+### `gobby stop` signals an unavailable daemon (#27452)
+
+- When the daemon answers a stop request with 503, `gobby stop` runs `gdaemon stop-signal`. It opens its own connection, proves that the recorded process owns the server side of that connection, and only then sends its request. If the answer on the same connection is 503 again, it sends SIGTERM to the recorded PID. `--force` skips only the handoff guard, never the proof.
+- The handoff guard is held from its check through the signal. A staged handoff holds the signal, and `gobby stop` waits for it as it does for a handoff that holds the route.
+- **Accepted limit:** macOS has no signal call bound to a process birth. PID, birth and singleton are read immediately before SIGTERM. If the process exits and its PID is reused between that read and the call, the signal reaches the new process.
+- SIGKILL follows only after 75 seconds. It checks PID and birth again and leaves out the singleton, because a stopping daemon may already have released it.
+- Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
+
+### Native `gobby restart` (#27373, dormant)
+
+Differences from Python:
+
+- Every 503 on the restart route refuses. Python falls through to a full stop and start.
+- Before the operator key is sent, the client proves that the daemon holding the singleton is the only listener on its port. It repeats the proof before every protected-run poll and every restart request, and a failed proof refuses also under `--force`.
+- When the daemon names no worker to retire, a restart counts as done only under a higher singleton generation and after readiness. Without one it exits 1, requested but unconfirmed. The old daemon can still answer as ready right after it accepted.
+- The operator's real `--force` value reaches the route. Python's CLI always sends true, because it holds the handoff guard itself.
+- When the protected-run list cannot be read, `--force` says so and goes on, for stop and restart alike, as in Python. Without it, also with `--wait`, both refuse (Josh, December 29, 2026).
+
+Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
+
+Follow-up: #27597.
+
+### #27603 Terminal binding after a refused session start
+
+- A pane can be orphaned while its shell and CLI still run, for example after its terminal host was lost. A session start from that CLI kept no binding: native released it without comparing the terminals. Now native compares them. The binding stays when the pane is still the CLI's own, or when its shell cannot be read. It is released when the CLI runs on another terminal or the shell's process ID was reused.
+- An orphaned pane never takes a new binding. An exited pane releases as before.
+- A CLI on a different terminal than its pane's shell, such as one nested in another terminal program, stays refused as in Python. It gets no binding and no typed delivery, and its start still releases an earlier one.
+- This does not cover the binding that session gobby#23464 lost. That session ran in the nested layout.
+- Source only. It takes effect with the native session start.
+
+### #27610 Project settings at a Stop
+
+- A Stop reads the project settings of the session's own folder: the main checkout, or a worktree or clone registered for the same project and machine, in any status.
+- **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
+- **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
+- The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.

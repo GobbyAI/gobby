@@ -80,6 +80,7 @@ mod summary_options;
 pub mod summary_validity;
 pub mod tail_cursor;
 pub mod terminal_kill;
+pub mod token_audit;
 pub mod token_events;
 pub mod transcript_check;
 pub mod transcript_mirror;

@@ -22,15 +22,15 @@ use gobby_runtime::managed::ManagedCredentials;
 use gobby_runtime::managed_credentials_for_home;
 use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::spawn_grant::{SpawnGrantRequest, issue_spawn_grant};
+use gobby_terminals::local_spawn::ThemeSource;
 use gobby_terminals::repository;
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use crate::hub_launch::composition::{
-    AdmittedLaunch, LaunchOutcome, LaunchReceipt, dispatch_launch,
-};
+use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt, LaunchRoute};
+use crate::hub_launch::native::{NativeLaunches, Surroundings, route_launch};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
 use crate::node_commands::SpawnPayload;
@@ -44,6 +44,7 @@ use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
 use crate::nodes::code_index_warning::append_warning;
 use crate::nodes::{HubNodes, NativeRoutes};
 use crate::run_terminal::{GtermRunHost, RunTerminals};
+use crate::terminal_tools::terminal_for_session;
 
 use super::{LaunchPlan, SpawnEndpoint, SpawnHost, SpawnIo, TerminalHealth, dispatch, isolation};
 
@@ -159,6 +160,7 @@ impl Binding {
         let terminals = RunTerminals::new(Arc::clone(pool), Arc::new(hub), Arc::new(System));
         let io = HostIo {
             worker,
+            native: context.extension(),
             nodes: Arc::clone(nodes),
             machine,
             home: home.to_owned(),
@@ -214,6 +216,7 @@ impl Binding {
 
 struct HostIo {
     worker: Arc<WorkerOps>,
+    native: Option<Arc<NativeLaunches>>,
     nodes: Arc<HubNodes>,
     machine: Uuid,
     home: PathBuf,
@@ -271,6 +274,31 @@ fn credential_authority_roots(home: &Path, bound_bootstrap: &Path) -> io::Result
         .collect()
 }
 
+/// The spawning session's own native pane, as Python's `spawner_theme_source` finds it.
+async fn spawner_pane(pool: &Pool, spawner: Uuid) -> anyhow::Result<Option<ThemeSource>> {
+    let session = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT project_id, session_type, terminal_context FROM sessions WHERE id = $1",
+            &[&spawner],
+        )
+        .await?;
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let terminal = terminal_for_session(
+        pool,
+        &spawner.to_string(),
+        session.try_get(0)?,
+        session.try_get(1)?,
+        session.try_get::<_, Option<Value>>(2)?.as_ref(),
+        true,
+    )
+    .await?;
+    Ok(terminal.as_ref().and_then(ThemeSource::of))
+}
+
 async fn compensate_spawn(
     pool: &Arc<Pool>,
     credentials: &ManagedCredentials,
@@ -316,6 +344,7 @@ impl SpawnIo for HostIo {
 
     fn local_endpoint<'a>(
         &'a self,
+        machine: Uuid,
         provider: &'a str,
         model: &'a str,
     ) -> BoxFut<'a, Result<Option<SpawnEndpoint>, &'static str>> {
@@ -325,7 +354,8 @@ impl SpawnIo for HostIo {
                 return if selector { Err(UNKNOWN) } else { Ok(None) };
             };
             let busy = Box::pin(local_model_in_use(&self.pool, self.machine));
-            let Some(launch) = prepare_launch(ai, provider, model, busy).await? else {
+            let elsewhere = machine != self.machine;
+            let Some(launch) = prepare_launch(ai, provider, model, elsewhere, busy).await? else {
                 return Ok(None);
             };
             let mut observed = None;
@@ -358,14 +388,33 @@ impl SpawnIo for HostIo {
         deadline: Instant,
     ) -> BoxFut<'a, LaunchReceipt> {
         Box::pin(async move {
-            let Some(worker) = self.worker.under_lease(&self.pool).current() else {
-                return LaunchReceipt {
-                    identity: launch.identity,
-                    outcome: LaunchOutcome::NotDispatched,
-                };
+            let native = match (self.native.as_deref(), &launch.route) {
+                (Some(native), LaunchRoute::Hub(request)) => {
+                    let pane = async {
+                        spawner_pane(&self.pool, request.parent_session_id.parse()?).await
+                    };
+                    let Ok(Ok(theme_from)) = timeout_at(deadline, pane).await else {
+                        tracing::warn!(stage = "spawner_pane", "Native launch not dispatched");
+                        return LaunchReceipt {
+                            identity: launch.identity,
+                            outcome: LaunchOutcome::NotDispatched,
+                        };
+                    };
+                    let ambient = &self.launch.ambient;
+                    Some((
+                        native,
+                        Surroundings {
+                            ambient,
+                            theme_from,
+                        },
+                    ))
+                }
+                _ => None,
             };
-            dispatch_launch(
-                &worker,
+            let worker = self.worker.under_lease(&self.pool).current();
+            route_launch(
+                native,
+                worker.as_ref(),
                 &self.nodes.registry,
                 self.machine,
                 launch,

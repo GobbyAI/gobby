@@ -28,6 +28,7 @@ use crate::front_door::hook_execution::lanes::{LaneHandles, LaneOverrides, Lanes
 use crate::hook_handlers::{
     composer::provider_recovery::{RecoveryJobs, WakeBinding},
     shell_receipts::ShellReceiptOwner,
+    test_support::logged,
 };
 use crate::hook_skill_metadata::HubSkillMetadata;
 use crate::lifecycle::stop::control::StopControl;
@@ -236,6 +237,49 @@ async fn a_remote_shell_event_never_reads_the_hub() -> anyhow::Result<()> {
         .await
         .expect("an event without checkout reads normalizes");
     assert_eq!(lookup.data.get("tool_name"), Some(&json!("sample_lookup")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_normalization_logs_its_reason_once_without_the_input() -> anyhow::Result<()> {
+    const SECRET: &str = "private-fixture-text";
+    let fixture = Fixture::new().await?;
+    register(&fixture, MACHINE).await?;
+    let lanes = lanes(&fixture, None);
+    let services = lanes.tool_attribution(REMOTE).services;
+    // A runtime that shut down cancels the blocking task before it starts.
+    let gone = tokio::runtime::Runtime::new()?;
+    let stopped = gone.handle().clone();
+    gone.shutdown_background();
+
+    for (stop, reason) in [
+        (false, "checkout read failed"),
+        (true, "blocking task lost"),
+    ] {
+        let mut merge = event(
+            &fixture,
+            SessionSource::Claude,
+            bash(&format!("git merge {SECRET}")),
+        )?;
+        merge
+            .metadata
+            .insert("_platform_session_id".into(), json!(OWNER));
+        let entered = stop.then(|| stopped.enter());
+        let (answer, lines) =
+            logged(services.normalize(EpochScope::Remote(FAR_MACHINE), &mut merge)).await;
+        drop(entered);
+
+        assert!(answer.is_err(), "{reason}: {:?}", merge.data);
+        assert_eq!(lines.len(), 1, "{reason}: {lines:?}");
+        for part in [
+            "WARN",
+            &format!("session_id={OWNER}"),
+            &format!("reason={reason}"),
+        ] {
+            assert!(lines[0].contains(part), "{part}: {lines:?}");
+        }
+        assert!(!lines[0].contains(SECRET), "{reason}: {lines:?}");
+    }
     Ok(())
 }
 
