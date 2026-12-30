@@ -81,6 +81,17 @@ fn answer(project: &Path, name: &str) -> (u16, Value) {
     )
 }
 
+/// The reason of each refused spawn activation in the daemon log, and nothing else of it.
+fn activation_refusals(home: &Path) -> Vec<String> {
+    fs::read_to_string(home.join("logs/daemon.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("Native spawn host unavailable"))
+        .filter_map(|line| line.split("reason=").nth(1)?.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
 const MASK: &str = "[masked]";
 
 /// The answer without the value of any field that names a token, key or secret.
@@ -150,20 +161,29 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
         ("x-gobby-caller-project-id", parent.project_id.clone()),
         ("x-gobby-session-id", parent.session_id.clone()),
     ];
-    let (status, spawned) = post(
-        &daemon,
-        CALL_PATH,
-        &headers,
-        &json!({
-            "server_name": "gobby-agents",
-            "tool_name": "spawn_agent",
-            "arguments": {
-                "agent": AGENT,
-                "prompt": "Synthetic prompt.",
-                "parent_session_id": parent.session_id,
-            },
-        }),
-    );
+    let request = json!({
+        "server_name": "gobby-agents",
+        "tool_name": "spawn_agent",
+        "arguments": {
+            "agent": AGENT,
+            "prompt": "Synthetic prompt.",
+            "parent_session_id": parent.session_id,
+        },
+    });
+    // The harness is ready once the worker is attached; the spawn host is published later.
+    let (status, spawned) = poll_fixture(Instant::now() + LAUNCHED, || {
+        let answer = post(&daemon, CALL_PATH, &headers, &request);
+        if answer.1["error_code"] != "native_spawn_unavailable" {
+            return Some(answer);
+        }
+        let reasons = activation_refusals(&daemon.gobby_home());
+        assert!(
+            reasons.is_empty(),
+            "the daemon refused native spawn: {reasons:?}"
+        );
+        None
+    })
+    .expect("native spawn stays unavailable and the daemon logged no reason");
     let shown = masked(&spawned).to_string().replace(&parent.token, MASK);
     assert_eq!(status, 200, "the spawn answered {shown}");
     let spawned = &spawned["result"];
