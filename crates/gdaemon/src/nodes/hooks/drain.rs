@@ -22,6 +22,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use gobby_core::durable_file::FileLock;
+use gobby_ingress::inbox::retention::{QUARANTINE_PRUNE_MAX_ENTRIES, prune_quarantine};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -113,6 +114,39 @@ pub fn register_jobs(host: &mut HeartbeatHost, node: Arc<NodeServices>) -> Resul
         let ledger = node.hook_ledger.clone();
         async move { prune(&ledger).await }
     })?;
+    Ok(())
+}
+
+/// Registration for the node cut. The existing node startup keeps its current jobs.
+pub fn register_quarantine_job(host: &mut HeartbeatHost, ledger: &Ledger) -> Result<()> {
+    let ledger = ledger.clone();
+    host.register(
+        "node-hook-quarantine-prune",
+        Duration::from_secs(3600),
+        move || {
+            let ledger = ledger.clone();
+            async move { prune_quarantined_hooks(&ledger, SystemTime::now()).await }
+        },
+    )
+}
+
+async fn prune_quarantined_hooks(ledger: &Ledger, now: SystemTime) -> Result<()> {
+    let quarantine = ledger.inbox.join("quarantine");
+    let result = tokio::task::spawn_blocking(move || {
+        prune_quarantine(&quarantine, now, QUARANTINE_PRUNE_MAX_ENTRIES)
+    })
+    .await
+    .context("node hook quarantine prune task failed")?;
+    if result.deleted > 0 {
+        tracing::info!(
+            target: "gobby.hooks",
+            event = "hook_quarantine_pruned",
+            examined = result.examined,
+            deleted = result.deleted,
+            backlog_remaining = result.truncated,
+            "Pruned expired node hook quarantine files"
+        );
+    }
     Ok(())
 }
 
