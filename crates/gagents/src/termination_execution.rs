@@ -199,8 +199,11 @@ enum Locked {
 struct Recorded {
     state: CaptureState,
     admitted: Admitted,
-    /// The attempt the host calls are bound to; `None` when the terminal exited.
-    host: Option<TerminalIncarnation>,
+    /// The attempt read under the lock, which the host calls and the ending are bound to;
+    /// `None` without a terminal.
+    incarnation: Option<TerminalIncarnation>,
+    /// The terminal had exited under the lock, so the host is not called.
+    exited: bool,
     counters: [i32; 2],
 }
 
@@ -243,8 +246,8 @@ async fn execute(
         }
         Locked::Recorded(recorded) => *recorded,
     };
-    let stopped = match &recorded.host {
-        Some(bound) => {
+    let stopped = match &recorded.incarnation {
+        Some(bound) if !recorded.exited => {
             stop_recorded(
                 execution.pool,
                 execution.terminal,
@@ -255,7 +258,7 @@ async fn execute(
             )
             .await?
         }
-        None => StoppedTerminal {
+        _ => StoppedTerminal {
             effect: StopEffect::AlreadyAbsent,
             captured: None,
         },
@@ -276,7 +279,7 @@ async fn execute(
         None,
         Some(&recorded.admitted),
         recorded
-            .host
+            .incarnation
             .as_ref()
             .map_or(EndBinding::Run, EndBinding::Terminal),
     )
@@ -358,23 +361,24 @@ async fn lock(
         return Ok(Locked::Refused(Refusal::NotPorted(NotPorted::ParkedRun)));
     }
     let signal = Locked::Refused(Refusal::NotPorted(NotPorted::ProcessSignal));
-    let host = match (terminal_id, terminal) {
+    let (incarnation, exited) = match (terminal_id, terminal) {
         (Some(_), Some(terminal)) => {
             if terminal.machine_id != execution.machine_id || terminal.agent_run_id != Some(run.id)
             {
                 return Ok(Locked::Conflict);
             }
-            match terminal.state {
-                State::Exited => None,
-                State::Pending | State::Live => Some(TerminalIncarnation::from(&terminal)),
+            let exited = match terminal.state {
+                State::Exited => true,
+                State::Pending | State::Live => false,
                 State::Orphaned => return Ok(signal),
-            }
+            };
+            (Some(TerminalIncarnation::from(&terminal)), exited)
         }
-        (None, None) if request.idle_reason.is_some() => None,
+        (None, None) if request.idle_reason.is_some() => (None, false),
         _ => return Ok(signal),
     };
     if !active {
-        return Ok(if host.is_none() {
+        return Ok(if exited || incarnation.is_none() {
             Locked::Finished(status)
         } else {
             signal
@@ -392,7 +396,8 @@ async fn lock(
             child_session: Some(child),
             requested_at: Some(requested_at),
         },
-        host,
+        incarnation,
+        exited,
         counters: [
             row.get::<_, Option<i32>>("tool_calls_count")
                 .unwrap_or_default(),

@@ -18,8 +18,8 @@ use crate::capture::{
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, store_intent,
-    superseded, withdraw_replaced_intent,
+    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
+    store_intent, superseded, withdraw_replaced_intent,
 };
 
 /// An active run whose termination was recorded, or whose session ended under a terminal that
@@ -358,12 +358,14 @@ async fn admit(
             capture_id: row.get(6),
             capture_revision: row.get(7),
         };
+        // What the intent did not name yet is now this attempt's, for every later pass.
+        bind_intent(tx, candidate.run_id).await?;
         return Ok(Some(Admission::Recorded(state, requested_at, incarnation)));
     }
     record(tx, intent, incarnation).await.map(Some)
 }
 
-/// Writes the intent, then reads back the request time it stamped.
+/// Writes the intent for the locked attempt, with the request time it stamped.
 async fn record(
     tx: &Transaction<'_>,
     intent: &TerminationIntent<'_>,
@@ -371,13 +373,7 @@ async fn record(
 ) -> Result<Admission, RunReadError> {
     Ok(match store_intent(tx, intent).await? {
         IntentOutcome::Recorded(state) => {
-            let requested_at = tx
-                .query_one(
-                    "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-                    &[&intent.run_id],
-                )
-                .await?
-                .get(0);
+            let requested_at = bind_intent(tx, intent.run_id).await?;
             Admission::Recorded(state, requested_at, incarnation)
         }
         IntentOutcome::NotActive { status } => Admission::Refused(status),

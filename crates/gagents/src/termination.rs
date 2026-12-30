@@ -515,9 +515,10 @@ const INTENT_ATTEMPT: &str = "jsonb_build_object(
     'attempt_generation',
         (SELECT attempt_generation FROM terminals WHERE id = run.terminal_id))";
 
-/// Names the run's current attempt beside the intent just stored, and returns the intent's
-/// request time. Whoever finds the intent later asks [`withdraw_replaced_intent`] first. The
-/// caller holds the run's and the terminal's locks.
+/// Names the run's current attempt beside its stored intent, and returns the intent's request
+/// time. Whoever finds the intent later asks [`withdraw_replaced_intent`] first, then names
+/// the attempt again, which keeps what the intent could not name before. The caller holds the
+/// run's and the terminal's locks.
 pub(crate) async fn bind_intent(
     tx: &Transaction<'_>,
     run_id: Uuid,

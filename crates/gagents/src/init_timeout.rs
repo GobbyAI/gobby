@@ -213,9 +213,10 @@ pub async fn fail_uninitialized_run(
 /// a terminal intent is refused there and its intent is left as it is, where Python
 /// overwrites the action and reason. The intent stored here therefore carries this
 /// transaction's own request time. The capture and the ending that follow are bound to
-/// that admitted instance (start time, child session, terminal): a capture for another
-/// instance is not stored and nothing is stopped; an ending for another instance is not
-/// made, and the run's stored status comes back with `ended_here` false. Either way the
+/// that admitted instance (start time, child session, terminal) and to this intent's request
+/// time: a capture for another instance or intent is not stored and nothing is stopped; an
+/// ending for one is not made, and the run's stored status comes back with `ended_here`
+/// false. Either way the
 /// intent is cleared only while its action, reason and request time are still the ones
 /// stored here. A capture refused while the run is still the admitted instance is
 /// [`StopFailure::CaptureConflict`] and keeps the intent. Counters are zero, as the child
@@ -242,12 +243,6 @@ pub async fn stop_uninitialized_run(
 ) -> Result<Option<EndedRun>, StopFailure> {
     let InitExit::Terminal(terminal_id) = run.exit else {
         return Ok(None);
-    };
-    let admitted = Admitted {
-        terminal_id: Some(terminal_id),
-        started_at: Some(run.started_at),
-        child_session: Some(Some(run.child_session)),
-        requested_at: None,
     };
     let intent = TerminationIntent {
         run_id: run.id,
@@ -281,6 +276,12 @@ pub async fn stop_uninitialized_run(
         Some((IntentOutcome::Recorded(_) | IntentOutcome::NotFound, ..)) => {
             return Err(StopFailure::NotFound);
         }
+    };
+    let admitted = Admitted {
+        terminal_id: Some(terminal_id),
+        started_at: Some(run.started_at),
+        child_session: Some(Some(run.child_session)),
+        requested_at: Some(Some(requested_at)),
     };
     let release = |superseded_only| {
         release_intent(
@@ -330,7 +331,7 @@ pub async fn stop_uninitialized_run(
         bound.map_or(EndBinding::Run, EndBinding::Terminal),
     )
     .await?;
-    // Still active: the run or its terminal's attempt was replaced.
+    // Still active: the run, its intent or its terminal's attempt was replaced.
     if !ended.ended_here && matches!(ended.status, RunStatus::Pending | RunStatus::Running) {
         release(false).await.map_err(StopFailure::Ending)?;
     }

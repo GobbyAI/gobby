@@ -55,8 +55,8 @@ use crate::capture::{
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, TerminationIntent, status_from_stored, store_intent,
-    withdraw_replaced_intent,
+    Admitted, CaptureState, IntentOutcome, TerminationIntent, bind_intent, status_from_stored,
+    store_intent, withdraw_replaced_intent,
 };
 
 pub mod process;
@@ -664,7 +664,7 @@ async fn admit(
             return Ok(None);
         }
         let selected = run.intent.as_ref().map(|intent| intent.requested_at);
-        return Ok(current
+        let admission = current
             .intent
             .filter(|intent| Some(intent.requested_at) == selected)
             .and_then(|intent| {
@@ -676,7 +676,12 @@ async fn admit(
                     incarnation,
                     counters,
                 })
-            }));
+            });
+        if admission.is_some() {
+            // What the intent did not name yet is now this attempt's, for every later pass.
+            bind_intent(tx, run.id).await?;
+        }
+        return Ok(admission);
     };
     if current.intent != run.intent {
         return Ok(None);
@@ -690,13 +695,7 @@ async fn admit(
     let IntentOutcome::Recorded(state) = store_intent(tx, &intent).await? else {
         return Ok(None);
     };
-    let requested_at = tx
-        .query_one(
-            "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-            &[&run.id],
-        )
-        .await?
-        .get(0);
+    let requested_at = bind_intent(tx, run.id).await?;
     Ok(Some(Admission {
         action: *action,
         reason: Some(reason.clone()),
