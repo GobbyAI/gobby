@@ -7,6 +7,7 @@
 //! `get_transcript_delivery` (communications/manager.py:252-261,339-363), and
 //! `hold_transcript_message` (communications/transcript_order.py:18).
 
+use chrono::TimeDelta;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
@@ -36,6 +37,9 @@ pub struct MirrorStart {
     /// The attachment is older than sent messages are kept, so a reply from its first days could
     /// be sent again.
     pub expired: bool,
+    /// How long sent messages are kept. A reply that could not be handed over for that long is
+    /// given up, because the replies after it could be sent again.
+    pub kept_for: TimeDelta,
 }
 
 /// The mirror owner's effects, in Python's call shape. A replayed delivery is a no-op.

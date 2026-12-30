@@ -2,12 +2,13 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 use gobby_comms::adapter::{OutboundMessage, TranscriptSendError};
 use gobby_comms::attachments::{ConversationBindings, TranscriptBinding, TranscriptBindingGuard};
 use gobby_comms::model::{CommsMessage, Direction};
 use gobby_comms::outbound::{rate_limits, transcript as ledger};
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
+use gobby_comms::retention::RETENTION_DAYS;
 use gobby_comms::runtime::ChannelRuntime;
 use gobby_comms::store;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
@@ -439,6 +440,7 @@ impl TranscriptMirror for NativeTranscriptMirror {
                 .map(|offset| MirrorStart {
                     offset,
                     expired: false,
+                    kept_for: TimeDelta::days(RETENTION_DAYS),
                 }))
         })
     }

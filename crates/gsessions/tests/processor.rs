@@ -3247,6 +3247,7 @@ fn attached_at(offset: usize) -> Option<MirrorStart> {
     Some(MirrorStart {
         offset: u64::try_from(offset).unwrap(),
         expired: false,
+        kept_for: TimeDelta::days(30),
     })
 }
 

@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use chrono::TimeDelta;
+use gobby_comms::retention::RETENTION_DAYS;
 use gobby_core::postgres_pool::Pool;
 use gobby_sessions::transcript_mirror::{Effect, MirrorError, MirrorStart, TranscriptMirror};
 use serde::de::DeserializeOwned;
@@ -104,6 +106,7 @@ impl<C: WorkerChannel + Send + Sync + 'static> TranscriptMirror for WorkerTransc
                 .map(|offset| MirrorStart {
                     offset,
                     expired: false,
+                    kept_for: TimeDelta::days(RETENTION_DAYS),
                 }))
         })
     }

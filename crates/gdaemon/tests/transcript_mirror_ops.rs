@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::TimeDelta;
+use gobby_comms::retention::RETENTION_DAYS;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::lifecycle::worker_exchange::ExchangeDriver;
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
@@ -124,6 +126,7 @@ async fn transcript_mirror_ops_send_python_call_shapes() {
         Ok(Some(MirrorStart {
             offset: 42,
             expired: false,
+            kept_for: TimeDelta::days(RETENTION_DAYS),
         }))
     );
     assert_eq!(
