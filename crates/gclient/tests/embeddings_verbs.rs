@@ -321,3 +321,86 @@ async fn switch_preserves_empty_http_error_detail() {
     assert!(output.stdout.is_empty());
     assert_eq!(text(&output.stderr), "Error: \n");
 }
+
+#[tokio::test]
+async fn switch_distinguishes_oversized_http_error_from_empty_detail() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    let operator = OperatorProgram::new();
+    for status in [409, 503] {
+        daemon.enqueue(
+            "GET",
+            "/api/embeddings/switch/status",
+            status,
+            json!({"detail": "oversized response marker ".repeat(1024)}),
+        );
+        let output = operator
+            .run(
+                daemon.url(),
+                Some(TOKEN),
+                &["embeddings", "switch", "--status"],
+            )
+            .await;
+        assert_exit(&output, 1);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            text(&output.stderr),
+            "Error: daemon response exceeds the error body limit\n"
+        );
+    }
+    assert_eq!(daemon.http_request_count(), 2);
+}
+
+#[tokio::test]
+async fn switch_redacts_its_credential_from_http_errors() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    let operator = OperatorProgram::new();
+    let detail = format!("rejected credential {TOKEN}, try again\u{1b}[31m");
+    for (status, reply) in [
+        (401, json!({"detail": detail.as_str()})),
+        (502, json!({"detail": {"message": detail.as_str()}})),
+        (503, json!({"message": detail.as_str()})),
+    ] {
+        daemon.enqueue("GET", "/api/embeddings/switch/status", status, reply);
+        let output = operator
+            .run(
+                daemon.url(),
+                Some(TOKEN),
+                &["embeddings", "switch", "--status"],
+            )
+            .await;
+        assert_exit(&output, 1);
+        assert!(output.stdout.is_empty());
+        let stderr = text(&output.stderr);
+        assert!(stderr.contains("rejected credential"));
+        assert!(stderr.contains("[REDACTED]"));
+        assert!(stderr.contains("try again"));
+        assert!(!stderr.contains(TOKEN));
+        assert!(!stderr.contains('\u{1b}'));
+    }
+    assert_eq!(daemon.http_request_count(), 3);
+}
+
+#[tokio::test]
+async fn switch_preserves_python_output_for_3xx() {
+    let daemon = MockDaemon::start(TOKEN).await;
+    daemon.enqueue(
+        "GET",
+        "/api/embeddings/switch/status",
+        302,
+        json!({"status": "redirect response"}),
+    );
+    let output = OperatorProgram::new()
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["embeddings", "switch", "--status"],
+        )
+        .await;
+    assert_exit(&output, 0);
+    assert_eq!(
+        text(&output.stdout),
+        "{\n  \"status\": \"redirect response\"\n}\n"
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(daemon.http_request_count(), 1);
+}
