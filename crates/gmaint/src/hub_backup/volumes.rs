@@ -517,6 +517,8 @@ impl Capture<'_> {
             "none",
             "--cap-drop",
             "ALL",
+            "--cap-add",
+            "DAC_READ_SEARCH",
             "--security-opt",
             "no-new-privileges",
             "--read-only",
@@ -542,9 +544,7 @@ impl Capture<'_> {
         .collect();
         match self.run(args, ARCHIVE_LIMIT, self.cancel).await {
             Ok(output) if output.code == 0 => Ok(()),
-            Ok(_) if !self.cancel.is_cancelled() => {
-                Err(io::Error::other("Docker volume archive command failed"))
-            }
+            Ok(output) if !self.cancel.is_cancelled() => Err(volume_archive_error(&output)),
             Ok(_) | Err(DockerError::Interrupted | DockerError::TimedOut) => {
                 let error = if self.cancel.is_cancelled() {
                     interrupted()
@@ -631,6 +631,27 @@ impl Capture<'_> {
             })
             .await
     }
+}
+
+fn volume_archive_error(output: &Output) -> io::Error {
+    // Docker captures bounded stderr. Report only known reasons, since tar can print file names.
+    let reason = output
+        .stderr
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| {
+            let reason = line.rsplit(|&byte| byte == b':').next()?.trim_ascii();
+            match reason {
+                b"Permission denied" => Some("permission denied"),
+                b"No space left on device" => Some("no space left on device"),
+                b"No such file or directory" => Some("missing path"),
+                _ => None,
+            }
+        })
+        .unwrap_or("other error");
+    io::Error::other(format!(
+        "Docker volume archive command failed (exit {}: {reason})",
+        output.code
+    ))
 }
 
 fn publish(
