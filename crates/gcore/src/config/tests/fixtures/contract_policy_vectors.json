@@ -2028,6 +2028,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "gobby-tasks.expansion.repository_context_file_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "gobby-tasks.expansion.repository_context_total_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "gobby-tasks.expansion.system_prompt_path",
       "public": "plain",
       "removed": false
