@@ -82,9 +82,6 @@ const INIT_TIMEOUT_KEY: &str = "terminals.init_timeout_seconds";
 /// The setting's own default, so that a missing value never means no waiting at all.
 const INIT_TIMEOUT_DEFAULT: u64 = 120;
 
-/// How long one run's transcript may take to count.
-const TRANSCRIPT_WAIT: Duration = Duration::from_secs(5);
-
 /// A step's error when it could not read its runs. The read's own error can quote a row.
 const PASS_FAILED: &str = "the agent monitor could not read the runs to end";
 
@@ -299,7 +296,6 @@ impl Endings {
                  FROM agent_runs AS r
                  LEFT JOIN sessions AS s ON s.id = r.child_session_id
                  LEFT JOIN tasks AS t ON t.id = r.task_id AND t.closed_at IS NOT NULL
-                     AND t.project_id = s.project_id
                  WHERE r.id = $1",
                 &[&candidate.run_id],
             )
@@ -313,10 +309,9 @@ impl Endings {
         raise([row.try_get("tools")?, row.try_get("turns")?]);
         if let Some(session) = candidate.child_session_id {
             let config = self.config.borrow().clone();
-            let counts = activity_counts(&self.transcripts, Some(&config), session);
-            match tokio::time::timeout(TRANSCRIPT_WAIT, counts).await {
-                Ok(Ok(counts)) => raise(counts.unwrap_or_default()),
-                Ok(Err(_)) | Err(_) => tracing::warn!(
+            match activity_counts(&self.transcripts, Some(&config), session).await {
+                Ok(counts) => raise(counts.unwrap_or_default()),
+                Err(_) => tracing::warn!(
                     target: TARGET,
                     run_id = %candidate.run_id,
                     "a termination's transcript could not be counted"

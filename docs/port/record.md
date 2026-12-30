@@ -12096,7 +12096,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 - A recorded termination of a run without a terminal is left to the unhealthy-run sweep, with a warning.
 - An uninitialized run whose own process still runs and that has no terminal only gets the fail intent. The unhealthy-run sweep sends SIGTERM about 60 seconds later and then ends the run. Python sends SIGTERM and fails the run at once.
 - An uninitialized run whose own process still runs under an exited terminal gets no signal and no ending from the timeout step. On the usual path neither Python nor Rust stops such a process, because the health sweep ends the run first.
-- The retry counts the child session's transcript for at most 5 seconds. A transcript that cannot be counted raises no counter, so it never completes a run.
+- The retry counts the child session's transcript without a time limit, as Python does. A transcript that cannot be counted raises no counter, so it never completes a run.
 
 ### #27264 Activation condition: the chat config host
 

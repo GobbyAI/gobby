@@ -250,9 +250,11 @@ fn a_recorded_termination_is_carried_out_and_handed_off_once() -> anyhow::Result
 }
 
 /// Neither run has counters of its own. The session row shows the activity of one, and only the
-/// transcript shows that of the other. A retry that read less would fail a finished run.
+/// transcript shows that of the other. A retry that read less would fail a finished run. The first
+/// run's closed task belongs to another project and still lends its close details.
 #[test]
 fn a_run_whose_session_ended_with_activity_is_completed() -> anyhow::Result<()> {
+    const ELSEWHERE: &str = "5e5d0000-0000-4000-8000-0000000000e1";
     run(async |fixture| {
         seed_runs(&fixture).await?;
         bind_pane(&fixture, RUN, PANE, "live").await?;
@@ -271,7 +273,12 @@ fn a_run_whose_session_ended_with_activity_is_completed() -> anyhow::Result<()> 
                 "UPDATE sessions SET status = 'expired', tool_call_count = 3
                  WHERE id = '{SESSION}';
                  UPDATE sessions SET status = 'expired', transcript_path = '{}'
-                 WHERE id = '{OTHER}'",
+                 WHERE id = '{OTHER}';
+                 INSERT INTO projects (id, name) VALUES ('{ELSEWHERE}', 'end-lane-elsewhere');
+                 UPDATE tasks SET project_id = '{ELSEWHERE}', closed_at = now(),
+                     closed_reason = 'completed'
+                 WHERE id = '{TASK}';
+                 UPDATE agent_runs SET task_id = '{TASK}' WHERE id = '{RUN}'",
                 transcript.display()
             ))
             .await?;
@@ -283,6 +290,15 @@ fn a_run_whose_session_ended_with_activity_is_completed() -> anyhow::Result<()> 
             assert_eq!(held(&fixture, run).await?["status"], "success");
             assert_eq!(steps.handed_off(run), 1);
         }
+        let result = fixture
+            .json("SELECT to_jsonb(result) FROM agent_runs WHERE id = $1", RUN)
+            .await?;
+        assert!(
+            result
+                .as_str()
+                .is_some_and(|text| text.contains("Task completion: task=#7;")),
+            "{result}"
+        );
         Ok(())
     })
 }
