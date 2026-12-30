@@ -11,6 +11,18 @@
       "secrecy": "none",
       "type": "integer",
       "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 15,
+      "description": "Maximum seconds for one node setup service manager command",
+      "key": "node.service_command_timeout_seconds",
+      "machineExport": true,
+      "namespace": "node",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
     }
   ],
   "patterns": []

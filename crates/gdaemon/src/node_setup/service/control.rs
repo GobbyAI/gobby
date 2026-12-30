@@ -5,8 +5,11 @@ use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 
 use gobby_core::service_manager::{LAUNCHCTL, SYSTEMCTL, launchd_domain, local_systemd_runtime};
+use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::process::Command;
+
+use crate::node_setup::config::{NodeSetupConfigError, service_command_timeout};
 
 use super::paths::replace_definition;
 use super::{NodeService, ServiceBackend};
@@ -26,6 +29,8 @@ pub enum LingerStatus {
 
 #[derive(Debug, Error)]
 pub enum ServiceInstallError {
+    #[error(transparent)]
+    Config(#[from] NodeSetupConfigError),
     #[error("the requested node service manager is unavailable on this platform")]
     UnsupportedBackend,
     #[error("could not install the node service file {path}: {source}")]
@@ -66,12 +71,13 @@ pub(super) enum BackendProgram<'a> {
 
 impl NodeService {
     /// Replace the unit and start it in the operator's current user service manager.
-    /// The caller holds the node install lock and supplies the command timeout.
+    /// The caller holds the node install lock and supplies trusted effective values.
     pub async fn install(
         &self,
         user: &str,
-        command_timeout: Duration,
+        active_values: Option<&Map<String, Value>>,
     ) -> Result<LingerStatus, ServiceInstallError> {
+        let command_timeout = service_command_timeout(active_values)?;
         let domain;
         let runtime_dir;
         let program = match self.backend {
