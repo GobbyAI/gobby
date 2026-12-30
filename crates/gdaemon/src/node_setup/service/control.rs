@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
 use std::time::Duration;
 
-use gobby_core::durable_file::durable_replace;
 use gobby_core::service_manager::{LAUNCHCTL, SYSTEMCTL, launchd_domain, local_systemd_runtime};
 use thiserror::Error;
 use tokio::process::Command;
 
+use super::paths::replace_definition;
 use super::{NodeService, ServiceBackend};
 
 const NODE_LABEL: &str = "com.gobby.node";
@@ -176,21 +176,14 @@ async fn write_definition(service: &NodeService) -> Result<(), ServiceInstallErr
     let path = service.unit_path.clone();
     let bytes = service.contents.as_bytes().to_vec();
     let log_dir = service.log_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let directory = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        std::fs::create_dir_all(directory)?;
-        if let Some(directory) = log_dir {
-            std::fs::create_dir_all(directory)?;
-        }
-        durable_replace(&path, &bytes, 0o644)
-    })
-    .await
-    .map_err(io::Error::other)
-    .and_then(|result| result)
-    .map_err(|source| ServiceInstallError::Write {
-        path: service.unit_path.clone(),
-        source,
-    })
+    tokio::task::spawn_blocking(move || replace_definition(&path, &bytes, log_dir.as_deref()))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result)
+        .map_err(|source| ServiceInstallError::Write {
+            path: service.unit_path.clone(),
+            source,
+        })
 }
 
 async fn run(

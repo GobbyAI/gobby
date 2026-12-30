@@ -8,6 +8,8 @@ use thiserror::Error;
 #[cfg(unix)]
 mod control;
 #[cfg(unix)]
+mod paths;
+#[cfg(unix)]
 pub use control::{LingerStatus, ServiceInstallError};
 
 /// Service manager controlling a node's user service.

@@ -123,14 +123,14 @@ async fn installs_the_systemd_user_unit_and_only_advises_about_linger() {
     let service = NodeService::render(
         ServiceBackend::Systemd,
         home.as_path(),
-        &home.as_path().join(".gobby"),
+        &home.join(".gobby"),
         OsStr::new("/usr/bin"),
         None,
     )
     .unwrap();
-    let commands = home.as_path().join("commands");
-    let systemctl = home.as_path().join("systemctl");
-    let loginctl = home.as_path().join("loginctl");
+    let commands = home.join("commands");
+    let systemctl = home.join("systemctl");
+    let loginctl = home.join("loginctl");
     fs::write(
         &systemctl,
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${0%/*}/commands\"\n",
@@ -187,7 +187,7 @@ async fn bootstraps_the_launch_agent_after_an_unloaded_result() {
 
     let temporary = tempfile::tempdir().unwrap();
     let home = temporary.path().canonicalize().unwrap();
-    let gobby_home = home.as_path().join("Gobby & Tools");
+    let gobby_home = home.join("Gobby & Tools");
     let service = NodeService::render(
         ServiceBackend::Launchd,
         home.as_path(),
@@ -196,7 +196,7 @@ async fn bootstraps_the_launch_agent_after_an_unloaded_result() {
         Some(gobby_home.as_os_str()),
     )
     .unwrap();
-    let launchctl = home.as_path().join("launchctl");
+    let launchctl = home.join("launchctl");
     fs::write(
         &launchctl,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"${0%/*}/commands\"\nif [ \"$1\" = bootout ]; then\n  printf 'No such process\\n' >&2\n  exit 3\nfi\n",
@@ -218,7 +218,7 @@ async fn bootstraps_the_launch_agent_after_an_unloaded_result() {
     assert_eq!(result, LingerStatus::NotApplicable);
     assert!(gobby_home.join("logs").is_dir());
     assert_eq!(
-        fs::read_to_string(home.as_path().join("commands")).unwrap(),
+        fs::read_to_string(home.join("commands")).unwrap(),
         format!(
             "bootout\ngui/502/com.gobby.node\nbootstrap\ngui/502\n{}\n",
             service.unit_path.display()
@@ -237,11 +237,11 @@ async fn refuses_a_symlinked_unit_parent_before_writing() {
     let temporary = tempfile::tempdir().unwrap();
     let home = temporary.path().canonicalize().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    symlink(outside.path(), home.as_path().join("Library")).unwrap();
+    symlink(outside.path(), home.join("Library")).unwrap();
     let service = NodeService::render(
         ServiceBackend::Launchd,
         home.as_path(),
-        &home.as_path().join(".gobby"),
+        &home.join(".gobby"),
         OsStr::new("/usr/bin"),
         None,
     )
@@ -249,7 +249,7 @@ async fn refuses_a_symlinked_unit_parent_before_writing() {
     let error = install_with(
         &service,
         BackendProgram::Launchd {
-            launchctl: &home.as_path().join("unused-manager"),
+            launchctl: &home.join("unused-manager"),
             domain: "gui/502",
         },
         Duration::from_secs(3),
@@ -270,11 +270,11 @@ async fn failed_manager_command_can_be_retried_with_a_fresh_unit() {
 
     let temporary = tempfile::tempdir().unwrap();
     let home = temporary.path().canonicalize().unwrap();
-    let gobby_home = home.as_path().join(".gobby");
-    let systemctl = home.as_path().join("systemctl");
+    let gobby_home = home.join(".gobby");
+    let systemctl = home.join("systemctl");
     fs::write(&systemctl, "#!/bin/sh\nexit 1\n").unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
-    let loginctl = home.as_path().join("loginctl");
+    let loginctl = home.join("loginctl");
     let manager = || BackendProgram::Systemd {
         systemctl: &systemctl,
         loginctl: &loginctl,
