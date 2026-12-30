@@ -134,6 +134,15 @@ fn generated_validation_carrier_matches_checked_in_bytes() -> Result<()> {
 }
 
 #[test]
+fn generated_web_codec_vectors_match_checked_in_bytes() -> Result<()> {
+    let registry = Registry::load()?;
+    registry.validate()?;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/runtimeConfigCodecVectors.gen.ts");
+    check_artifact(&path, &render::web_codec_vectors(&registry)?)
+}
+
+#[test]
 fn generated_key_reference_matches_checked_in_bytes() -> Result<()> {
     let registry = Registry::load()?;
     registry.validate()?;

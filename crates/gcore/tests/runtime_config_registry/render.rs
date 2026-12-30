@@ -16,6 +16,10 @@ fn compact(value: &Json) -> String {
     .expect("configuration values are JSON")
 }
 
+pub fn web_codec_vectors(_registry: &Registry) -> anyhow::Result<String> {
+    Ok(String::new())
+}
+
 fn select(value: &Json, keys: &[&str]) -> Vec<(String, Json)> {
     keys.iter()
         .filter_map(|key| value.get(key).map(|item| ((*key).into(), item.clone())))
