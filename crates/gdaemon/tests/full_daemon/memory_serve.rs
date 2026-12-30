@@ -13,6 +13,8 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
 use crate::mcp_gw2_harness::create_rule;
 
+#[path = "memory_serve/backend_change.rs"]
+mod backend_change;
 #[path = "memory_serve/read_tools.rs"]
 mod read_tools;
 
@@ -201,13 +203,18 @@ fn memory_serve(native: bool, tools: &[&str]) -> GatewayHarness {
     memory_serve_seeded(native, tools, |_| Ok(()))
 }
 
-fn select_native_fixture_route(context: &SeedContext<'_>, family: &str) -> Result<(), String> {
-    let path = context.home.join("bootstrap.yaml");
+/// Names `family`'s backend in the fixture's bootstrap file, or removes the entry.
+fn write_fixture_route(home: &Path, family: &str, backend: Option<&str>) -> Result<(), String> {
+    let path = home.join("bootstrap.yaml");
     let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     let yaml = gobby_runtime::yaml::load(&contents).map_err(|error| error.to_string())?;
     let mut bootstrap: Value = serde_json::from_str(&gobby_runtime::json::dumps(&yaml))
         .map_err(|error| error.to_string())?;
-    bootstrap["front_door"]["routes"][family] = json!("native");
+    match (backend, &mut bootstrap["front_door"]["routes"]) {
+        (Some(backend), routes) => routes[family] = json!(backend),
+        (None, Value::Object(routes)) => drop(routes.remove(family)),
+        (None, _) => {}
+    }
     fs::write(path, bootstrap.to_string()).map_err(|error| error.to_string())
 }
 
@@ -277,9 +284,8 @@ fn start_memory_serve(
     GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
-                if native {
-                    select_native_fixture_route(context, "memory")?;
-                }
+                let backend = if native { "native" } else { "proxy" };
+                write_fixture_route(context.home, "memory", Some(backend))?;
                 seed(context)
             })),
             backend_script: Some(POLICY_PROBE_BOOTSTRAP),
@@ -717,7 +723,7 @@ const BACKUP_TOOLS: [&str; 2] = [
 
 fn memory_backup_configurable_serve() -> GatewayHarness {
     memory_serve_seeded(true, &BACKUP_TOOLS, |context| {
-        select_native_fixture_route(context, "runtime")
+        write_fixture_route(context.home, "runtime", Some("native"))
     })
 }
 
