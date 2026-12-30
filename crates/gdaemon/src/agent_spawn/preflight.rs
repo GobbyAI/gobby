@@ -358,8 +358,8 @@ pub(super) async fn select(
         },
         None => None,
     };
-    let (provider, model, effort) = if let Some(resumed) = &resume {
-        if tx
+    if let Some(resumed) = &resume
+        && tx
             .query_opt(
                 "SELECT s.id FROM sessions s JOIN machines m ON m.id = s.machine_id
                  WHERE s.id = $1 AND m.id = $2 AND m.owner_user_id = $3",
@@ -367,73 +367,83 @@ pub(super) async fn select(
             )
             .await?
             .is_none()
-        {
-            return Ok(Err(super::request::routed_refusal(
-                "resume_refused",
-                "Resume target is unavailable on the launch machine",
-            )));
-        }
-        let defaults = resumed.launch_defaults(&resume_request);
-        (
-            defaults.provider.to_owned(),
-            defaults.model.map(str::to_owned),
-            defaults.reasoning_effort.map(str::to_owned),
-        )
-    } else {
-        let policy = match read_model_policy_in(tx, Some(project)).await {
-            Ok(policy) => policy,
-            Err(_) => return Ok(Err(refusal("Could not read project launch model policy"))),
-        };
-        let default = policy
-            .defaults
-            .get(&args.agent)
-            .map(|default| &default.primary);
-        let agent = Some(LaunchModelAgent {
-            name: &args.agent,
-            provider: body["provider"].as_str(),
-            model: body["model"].as_str(),
-            policy: default.map(|default| LaunchModelPolicy {
-                provider: &default.provider,
-                model: &default.model,
-            }),
-        });
-        let provider = match resolve_spawn_provider(SpawnProviderInput {
-            explicit_provider: args.provider.as_deref(),
-            model: args.model.as_deref(),
-            agent_provider: agent_provider_for_spawn(agent, args.model.as_deref()),
-            caller_source: Some(&authority.actor.source),
-            parent_source: Some(&authority.parent.source),
-        }) {
-            Ok(provider) => provider,
-            Err(_) => return Ok(Err(refusal("Could not resolve launch provider"))),
-        };
-        let denylist: Vec<_> = policy.denylist.iter().map(String::as_str).collect();
-        let choice = match select_launch_model(LaunchModelInput {
-            provider: &provider,
-            explicit_model: args.model.as_deref(),
-            agent,
-            denylist: &denylist,
-        }) {
-            Ok(choice) => choice,
-            Err(_) => return Ok(Err(refusal("Could not resolve launch model"))),
-        };
-        let model = Some(choice.model.to_owned());
-        let effort = launch_reasoning_request(
-            &choice.source,
-            LaunchReasoning {
-                effort: args.reasoning_effort.as_deref(),
-                required: args.reasoning_required,
-            },
-            default.and_then(|default| default.reasoning_effort.as_deref()),
-            LaunchReasoning {
-                effort: body["reasoning_effort"].as_str(),
-                required: body["reasoning_required"].as_bool(),
-            },
-        )
-        .effort
-        .map(str::to_owned);
-        (provider, model, effort)
+    {
+        return Ok(Err(super::request::routed_refusal(
+            "resume_refused",
+            "Resume target is unavailable on the launch machine",
+        )));
+    }
+    let policy = match read_model_policy_in(tx, Some(project)).await {
+        Ok(policy) => policy,
+        Err(_) => return Ok(Err(refusal("Could not read project launch model policy"))),
     };
+    let default = policy
+        .defaults
+        .get(&args.agent)
+        .map(|default| &default.primary);
+    let agent = Some(LaunchModelAgent {
+        name: &args.agent,
+        provider: body["provider"].as_str(),
+        model: body["model"].as_str(),
+        policy: default.map(|default| LaunchModelPolicy {
+            provider: &default.provider,
+            model: &default.model,
+        }),
+    });
+    // A resumed seat keeps its provider and stands in for what the caller leaves open. What
+    // neither names is chosen as for a fresh launch.
+    let (provider, requested_model, requested_effort) = match &resume {
+        Some(resumed) => {
+            let defaults = resumed.launch_defaults(&resume_request);
+            (
+                defaults.provider.to_owned(),
+                defaults.model,
+                defaults.reasoning_effort,
+            )
+        }
+        None => {
+            let provider = match resolve_spawn_provider(SpawnProviderInput {
+                explicit_provider: args.provider.as_deref(),
+                model: args.model.as_deref(),
+                agent_provider: agent_provider_for_spawn(agent, args.model.as_deref()),
+                caller_source: Some(&authority.actor.source),
+                parent_source: Some(&authority.parent.source),
+            }) {
+                Ok(provider) => provider,
+                Err(_) => return Ok(Err(refusal("Could not resolve launch provider"))),
+            };
+            (
+                provider,
+                args.model.as_deref(),
+                args.reasoning_effort.as_deref(),
+            )
+        }
+    };
+    let denylist: Vec<_> = policy.denylist.iter().map(String::as_str).collect();
+    let choice = match select_launch_model(LaunchModelInput {
+        provider: &provider,
+        explicit_model: requested_model,
+        agent,
+        denylist: &denylist,
+    }) {
+        Ok(choice) => choice,
+        Err(_) => return Ok(Err(refusal("Could not resolve launch model"))),
+    };
+    let model = Some(choice.model.to_owned());
+    let effort = launch_reasoning_request(
+        &choice.source,
+        LaunchReasoning {
+            effort: requested_effort,
+            required: args.reasoning_required,
+        },
+        default.and_then(|default| default.reasoning_effort.as_deref()),
+        LaunchReasoning {
+            effort: body["reasoning_effort"].as_str(),
+            required: body["reasoning_required"].as_bool(),
+        },
+    )
+    .effort
+    .map(str::to_owned);
     let root = tx.query_opt(
         "SELECT c.root_path, p.name FROM project_checkouts c JOIN projects p ON p.id = c.project_id
          WHERE c.project_id = $1 AND c.machine_id = $2 AND p.deleted_at IS NULL
