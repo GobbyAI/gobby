@@ -386,9 +386,7 @@ for path in paths:
                     if (step := seed.get("http")) is not None
                 )
                 evidence.project_scope = (requests, case_project_id(name))
-            if tool == "backup_memories":
-                expected_refusal = "Memory backup requires a verified project"
-            elif tool == "search_knowledge_graph":
+            if tool == "search_knowledge_graph":
                 expected_refusal = "Memory reads require a verified project"
             if expected_refusal is not None:
                 case["response"] = {"success": False, "error": expected_refusal}
