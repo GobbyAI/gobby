@@ -1,10 +1,13 @@
 use std::io::{self, IsTerminal, Read};
 
 use super::operator::OperatorOutput;
-use super::operator_dispatch::{not_ported, OperatorContext};
+use super::operator_dispatch::OperatorContext;
 use super::rollback::python_repr;
 use super::CommandError;
 
+mod rekey;
+
+const MAX_PASSPHRASE_BYTES: usize = 1024 * 1024;
 const USAGE: &str = "Usage: gobby secrets [OPTIONS] COMMAND [ARGS]...\n";
 const HELP: &str = "\
 Usage: gobby secrets [OPTIONS] COMMAND [ARGS]...\n\n  \
@@ -42,7 +45,7 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
             },
             Err(error) => OperatorOutput::from_error(error),
         },
-        "rekey" => not_ported("secrets rekey"),
+        "rekey" => rekey::run(&arguments[1..], context).await,
         _ => {
             let error = if verb.starts_with('-') {
                 let option = verb.split_once('=').map_or(verb, |(option, _)| option);
@@ -129,12 +132,7 @@ async fn forward(arguments: &[String], context: &OperatorContext) -> Result<i32,
 fn input_frame(passphrase: Option<String>, prompt: bool) -> io::Result<Vec<u8>> {
     let mut frame = Vec::new();
     if let Some(passphrase) = passphrase {
-        let length = u32::try_from(passphrase.len())
-            .ok()
-            .filter(|length| *length <= 1024 * 1024)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "passphrase is too long"))?;
-        frame.extend(length.to_be_bytes());
-        frame.extend(passphrase.into_bytes());
+        append_passphrase(&mut frame, &passphrase)?;
     }
     if prompt {
         let terminal = console::Term::stderr();
@@ -150,6 +148,16 @@ fn input_frame(passphrase: Option<String>, prompt: bool) -> io::Result<Vec<u8>> 
         io::stdin().read_to_end(&mut frame)?;
     }
     Ok(frame)
+}
+
+fn append_passphrase(frame: &mut Vec<u8>, passphrase: &str) -> io::Result<()> {
+    let length = u32::try_from(passphrase.len())
+        .ok()
+        .filter(|_| passphrase.len() <= MAX_PASSPHRASE_BYTES)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "passphrase is too long"))?;
+    frame.extend(length.to_be_bytes());
+    frame.extend_from_slice(passphrase.as_bytes());
+    Ok(())
 }
 
 #[cfg(not(windows))]

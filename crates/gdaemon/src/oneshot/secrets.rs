@@ -9,7 +9,7 @@ use gobby_core::bootstrap::postgres_database_url_from_bootstrap_file;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::{GLOBAL_PROJECT_ID, parse_project_id};
 use gobby_runtime::secret_write::normalize_secret_name;
-use gobby_runtime::secrets::SecretStore;
+use gobby_runtime::secrets::{KekPosture, SecretStore};
 use gobby_runtime::{OfflineSecretDeletion, delete_offline_secret, save_offline_secret};
 use uuid::Uuid;
 
@@ -67,17 +67,19 @@ enum Operation {
         #[command(flatten)]
         scope: ScopeOptions,
     },
+    /// Re-wrap the data encryption key.
+    Rekey(RekeyOptions),
 }
 
-impl Operation {
-    fn scope(&self) -> &ScopeOptions {
-        match self {
-            Self::Set { scope, .. }
-            | Self::List { scope }
-            | Self::Get { scope, .. }
-            | Self::Delete { scope, .. } => scope,
-        }
-    }
+#[derive(Args, Debug)]
+struct RekeyOptions {
+    #[arg(long, default_value = "key-file", value_parser = ["key-file", "passphrase"])]
+    posture: String,
+    #[arg(long, hide = true, conflicts_with = "expect_posture")]
+    current_posture: bool,
+    #[arg(long, hide = true, required_unless_present = "current_posture",
+        value_parser = ["uninitialized", "key-file", "passphrase"])]
+    expect_posture: Option<String>,
 }
 
 struct Scope {
@@ -108,6 +110,16 @@ pub fn run(options: Options) -> i32 {
 }
 
 async fn execute(options: Options) -> Result<i32> {
+    let scope_options = match &options.operation {
+        Operation::Set { scope, .. }
+        | Operation::List { scope }
+        | Operation::Get { scope, .. }
+        | Operation::Delete { scope, .. } => scope,
+        Operation::Rekey(rekey) => {
+            anyhow::ensure!(!options.passphrase_stdin, "unexpected set input flag");
+            return run_rekey(rekey).await;
+        }
+    };
     let (passphrase, value) = if let Operation::Set {
         stdin,
         prompted_stdin,
@@ -117,7 +129,10 @@ async fn execute(options: Options) -> Result<i32> {
         if !stdin && !prompted_stdin {
             return Ok(refuse("Error: Secret input requires --stdin."));
         }
-        let passphrase = options.passphrase_stdin.then(read_passphrase).transpose()?;
+        let passphrase = options
+            .passphrase_stdin
+            .then(|| read_passphrase(&mut io::stdin().lock()))
+            .transpose()?;
         let mut value = String::new();
         io::stdin().read_to_string(&mut value)?;
         if *stdin {
@@ -137,7 +152,6 @@ async fn execute(options: Options) -> Result<i32> {
     } else {
         (None, None)
     };
-    let scope_options = options.operation.scope();
     if scope_options.global && scope_options.project.is_some() {
         return Ok(refuse("Choose either --project or --global."));
     }
@@ -185,12 +199,12 @@ async fn execute(options: Options) -> Result<i32> {
             writeln!(io::stdout(), "Secret '{name}' exists.")?;
         }
         Operation::Delete { name, yes, .. } => return delete(&pool, &scope, &name, yes).await,
+        Operation::Rekey(_) => unreachable!("rekey is handled without project scope"),
     }
     Ok(0)
 }
 
-fn read_passphrase() -> Result<String> {
-    let mut stdin = io::stdin().lock();
+fn read_passphrase(stdin: &mut impl Read) -> Result<String> {
     let mut length = [0; 4];
     stdin.read_exact(&mut length)?;
     let length = usize::try_from(u32::from_be_bytes(length))?;
@@ -198,6 +212,68 @@ fn read_passphrase() -> Result<String> {
     let mut bytes = vec![0; length];
     stdin.read_exact(&mut bytes)?;
     Ok(String::from_utf8(bytes)?)
+}
+
+async fn run_rekey(options: &RekeyOptions) -> Result<i32> {
+    let home = gobby_core::gobby_home()?;
+    if options.current_posture {
+        let store = SecretStore::new(Arc::new(open_pool(&home)?), home);
+        let posture = match store.kek_posture().await? {
+            None => "uninitialized",
+            Some(KekPosture::KeyFile) => "key-file",
+            Some(KekPosture::Passphrase) => "passphrase",
+        };
+        writeln!(io::stdout(), "{posture}")?;
+        return Ok(0);
+    }
+    let expected = match options.expect_posture.as_deref() {
+        Some("uninitialized") => None,
+        Some(posture) => Some(rekey_posture(posture)?),
+        None => return Err(anyhow::anyhow!("expected posture required")),
+    };
+    let target = rekey_posture(&options.posture)?;
+    let (current, next) = {
+        let mut stdin = io::stdin().lock();
+        let current = read_passphrase(&mut stdin)?;
+        let next = read_passphrase(&mut stdin)?;
+        anyhow::ensure!(stdin.read(&mut [0; 1])? == 0, "trailing rekey input");
+        (
+            (!current.is_empty()).then_some(current),
+            (!next.is_empty()).then_some(next),
+        )
+    };
+    anyhow::ensure!(
+        current.is_some() == (expected == Some(KekPosture::Passphrase))
+            && next.is_some() == (target == KekPosture::Passphrase),
+        "invalid passphrase input for posture"
+    );
+    let mut store = SecretStore::new(Arc::new(open_pool(&home)?), home);
+    if let Some(current) = current {
+        store = store.with_kek_passphrase(current);
+    }
+    store.rekey(expected, target, next).await?;
+    writeln!(
+        io::stdout(),
+        "Re-wrapped secret DEK: {} -> {}",
+        displayed_posture(expected.unwrap_or(KekPosture::KeyFile)),
+        displayed_posture(target)
+    )?;
+    Ok(0)
+}
+
+fn rekey_posture(value: &str) -> Result<KekPosture> {
+    match value {
+        "key-file" => Ok(KekPosture::KeyFile),
+        "passphrase" => Ok(KekPosture::Passphrase),
+        _ => Err(anyhow::anyhow!("unknown key posture")),
+    }
+}
+
+fn displayed_posture(posture: KekPosture) -> &'static str {
+    match posture {
+        KekPosture::KeyFile => "key-file",
+        KekPosture::Passphrase => "scrypt-passphrase",
+    }
 }
 
 fn open_pool(home: &Path) -> Result<Pool> {

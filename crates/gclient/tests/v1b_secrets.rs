@@ -110,3 +110,99 @@ printf '%s\n' 'Received 19 characters.' "Stored secret 'cli_v1b_stored' (scope: 
     written.context("write synthetic value to operator stdin")?;
     Ok(())
 }
+
+#[test]
+fn rekey_rejects_arguments_and_missing_hidden_input_before_launch() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let help = operator(home.path())?
+        .args(["secrets", "rekey", "--help"])
+        .output()?;
+    assert_eq!(help.status.code(), Some(0));
+    assert!(std::str::from_utf8(&help.stdout)?.starts_with("Usage: gobby secrets rekey"));
+    assert!(help.stderr.is_empty());
+    for (arguments, code, message) in [
+        (
+            &["rekey", "--posture", "passphrase", "unexpected-value"][..],
+            2,
+            "Error: Invalid secrets rekey arguments.\n",
+        ),
+        (
+            &["rekey", "--posture", "passphrase"][..],
+            1,
+            "Error: Could not read secret KEK passphrase.\n",
+        ),
+    ] {
+        let home = tempfile::tempdir()?;
+        let output = operator(home.path())?
+            .arg("secrets")
+            .args(arguments)
+            .stdin(Stdio::null())
+            .output()?;
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::str::from_utf8(&output.stderr)?, message);
+    }
+    Ok(())
+}
+
+fn rekey_spy(home: &std::path::Path) -> Result<Command> {
+    let command = operator(home)?;
+    let daemon = home.join("bin/gdaemon");
+    std::fs::write(
+        &daemon,
+        r#"#!/bin/sh
+[ -z "${GOBBY_SECRET_KEK_PASSPHRASE+x}${GOBBY_NEW_SECRET_KEK_PASSPHRASE+x}" ] || exit 7
+[ "$1" = secrets ] && [ "$2" = rekey ] || exit 8
+shift 2
+if [ "$#" -eq 1 ] && [ "$1" = --current-posture ]; then
+    printf '%s\n' passphrase
+    exit 0
+fi
+[ "$#" -eq 4 ] && [ "$1" = --posture ] && [ "$2" = passphrase ] && \
+    [ "$3" = --expect-posture ] && [ "$4" = passphrase ] || exit 9
+printf '\000\000\000\017current-fixture\000\000\000\014next-fixture' > expected
+/usr/bin/cmp -s expected - || exit 10
+printf '%s\n' 'Re-wrapped secret DEK: scrypt-passphrase -> scrypt-passphrase'
+"#,
+    )?;
+    std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755))?;
+    Ok(command)
+}
+
+#[test]
+fn rekey_passes_environment_and_piped_passphrases_only_on_child_stdin() -> Result<()> {
+    for from_environment in [true, false] {
+        let home = tempfile::tempdir()?;
+        let mut command = rekey_spy(home.path())?;
+        command
+            .args(["secrets", "rekey", "--posture", "passphrase"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if from_environment {
+            command
+                .env("GOBBY_SECRET_KEK_PASSPHRASE", "current-fixture")
+                .env("GOBBY_NEW_SECRET_KEK_PASSPHRASE", "next-fixture");
+        }
+        let mut child = command.spawn()?;
+        let mut input = child.stdin.take().context("piped rekey inputs")?;
+        let written = if from_environment {
+            Ok(())
+        } else {
+            input.write_all(b"next-fixture\nnext-fixture\ncurrent-fixture\n")
+        };
+        drop(input);
+        let output = child.wait_with_output()?;
+        for stream in [&output.stdout, &output.stderr] {
+            let text = std::str::from_utf8(stream)?;
+            assert!(!text.contains("current-fixture") && !text.contains("next-fixture"));
+        }
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            output.stdout,
+            b"Re-wrapped secret DEK: scrypt-passphrase -> scrypt-passphrase\n"
+        );
+        written.context("write synthetic rekey inputs")?;
+    }
+    Ok(())
+}
