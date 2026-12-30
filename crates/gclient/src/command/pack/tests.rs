@@ -51,7 +51,7 @@ mod lifecycle {
 
     use anyhow::{Context as _, Result};
     use gobby_core::activation;
-    use gobby_core::pid_file::{Role, claim_pid_file};
+    use gobby_core::pid_file::{claim_pid_file, Role};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::TcpListener;
 
@@ -338,6 +338,212 @@ exit 1
             fs::read_to_string(trace)?,
             "daemon stopped\nunpack began\nunpack ended\ndaemon started\n"
         );
+        Ok(())
+    }
+
+    fn recovery_fixture(root: &Path, child: &str) -> Result<OperatorContext> {
+        let home = root.join("home");
+        let bin = root.join("bin");
+        fs::create_dir(&home)?;
+        fs::create_dir(&bin)?;
+        let bootstrap = home.join("bootstrap.yaml");
+        fs::write(&bootstrap, b"datastore_mode: local\n")?;
+        fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o600))?;
+        let gdaemon = bin.join("gdaemon");
+        let wrapper = r#"#!/bin/sh
+case "$1" in
+    start-proof|handoff-guard) exit 0 ;;
+esac
+case " $* " in
+    *' --dry-run '*) exit 0 ;;
+esac
+[ "$1" = unpack ] || exit 98
+"#;
+        fs::write(&gdaemon, format!("{wrapper}{child}"))?;
+        fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o755))?;
+        Ok(OperatorContext {
+            cwd: root.to_path_buf(),
+            gobby_home: home,
+            bin_dir: bin,
+            search_path: Some(root.join("empty-path").into_os_string()),
+            session: None,
+            daemon_url: Some("http://127.0.0.1:0".into()),
+            cargo_target_dir: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_stop_does_not_restart_a_live_original() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let context = recovery_fixture(root.path(), "exit 98\n")?;
+        let claim = claim_pid_file(&context.gobby_home.join("gobby.pid"), Role::Daemon)?
+            .context("fixture daemon lock")?;
+        let started = context.cwd.join("started");
+        let output = unpack_with_lifecycle(
+            &[archive(root.path())?, "--no-postgres".to_owned()],
+            &context,
+            async || {
+                // The live test process represents the daemon that released the singleton.
+                drop(claim);
+                OperatorOutput {
+                    exit: 1,
+                    ..OperatorOutput::default()
+                }
+            },
+            async || {
+                fs::write(&started, b"unexpected start").expect("record fixture start");
+                OperatorOutput::default()
+            },
+        )
+        .await;
+        assert_eq!(output.exit, 1, "{output:?}");
+        assert!(
+            !started.exists(),
+            "restarted beside the living original daemon"
+        );
+        assert!(output.stderr.contains("gobby start"), "{output:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_partial_restore_leaves_the_daemon_stopped() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let context = recovery_fixture(
+            root.path(),
+            "printf 'fixture partial restore failure\\n' >&2\nexit 4\n",
+        )?;
+        let claim = claim_pid_file(&context.gobby_home.join("gobby.pid"), Role::Daemon)?
+            .context("fixture daemon lock")?;
+        let started = context.cwd.join("started");
+        let output = unpack_with_lifecycle(
+            &[archive(root.path())?, "--no-postgres".to_owned()],
+            &context,
+            async || {
+                drop(claim);
+                OperatorOutput::default()
+            },
+            async || {
+                fs::write(&started, b"unexpected start").expect("record fixture start");
+                OperatorOutput::default()
+            },
+        )
+        .await;
+        assert_eq!(output.exit, 4, "{output:?}");
+        assert!(
+            output.stderr.contains("fixture partial restore failure"),
+            "{output:?}"
+        );
+        assert!(
+            !started.exists(),
+            "restarted after a partial archive restore"
+        );
+        assert!(output.stderr.contains("gobby start"), "{output:?}");
+        Ok(())
+    }
+
+    const SIGNAL_FIXTURE: &str = "GOBBY_TEST_ARCHIVE_SIGNAL_FIXTURE";
+
+    #[tokio::test]
+    async fn archive_signal_fixture() -> Result<()> {
+        let Some(root) = std::env::var_os(SIGNAL_FIXTURE) else {
+            return Ok(());
+        };
+        let root = Path::new(&root);
+        let context = recovery_fixture(
+            root,
+            r#"
+trap 'printf "child cleaned up\n" > "${0%/*}/terminated"; exit 17' TERM
+printf '%s\n' "$$" > "${0%/*}/child-pid"
+count=0
+while [ "$count" -lt 200 ]; do
+    /bin/sleep 0.05
+    count=$((count + 1))
+done
+exit 98
+"#,
+        )?;
+        let claim = claim_pid_file(&context.gobby_home.join("gobby.pid"), Role::Daemon)?
+            .context("fixture daemon lock")?;
+        let started = context.bin_dir.join("started");
+        let terminated = context.bin_dir.join("terminated");
+        let output = unpack_with_lifecycle(
+            &[archive(root)?, "--no-postgres".to_owned()],
+            &context,
+            async || {
+                drop(claim);
+                OperatorOutput::default()
+            },
+            async || {
+                assert!(
+                    terminated.exists(),
+                    "restart began before the archive child cleaned up"
+                );
+                fs::write(&started, b"daemon restarted").expect("record fixture start");
+                OperatorOutput::default()
+            },
+        )
+        .await;
+        assert_eq!(output.exit, 17, "{output:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupt_reaps_archive_child_before_restarting() -> Result<()> {
+        let (_, module) = module_path!()
+            .split_once("::")
+            .context("test module path")?;
+        for signal in ["-TERM", "-INT", "-HUP"] {
+            let root = tempfile::tempdir()?;
+            let bin = root.path().join("bin");
+            let child_pid_file = bin.join("child-pid");
+            let mut fixture = tokio::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "--nocapture"])
+                .arg(format!("{module}::archive_signal_fixture"))
+                .env(SIGNAL_FIXTURE, root.path())
+                .kill_on_drop(true)
+                .spawn()?;
+            let fixture_pid = fixture.id().context("fixture process ID")?.to_string();
+            let child_pid = tokio::time::timeout(REQUEST_LIMIT, async {
+                loop {
+                    let pid = fs::read_to_string(&child_pid_file)
+                        .ok()
+                        .and_then(|contents| contents.strip_suffix('\n')?.parse::<u32>().ok())
+                        .filter(|pid| *pid > 1);
+                    if let Some(pid) = pid {
+                        break pid.to_string();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("fixture archive child never became ready")?;
+            assert!(
+                Command::new("/bin/kill")
+                    .args([signal, &fixture_pid])
+                    .status()?
+                    .success(),
+                "could not deliver {signal} to the isolated fixture"
+            );
+            let status = tokio::time::timeout(REQUEST_LIMIT, fixture.wait())
+                .await
+                .context("archive fixture did not exit")??;
+            let cleaned = bin.join("terminated").exists();
+            if !cleaned {
+                // On RED the fixture's archive child can outlive its parent.
+                let _ = Command::new("/bin/kill")
+                    .args(["-TERM", &child_pid])
+                    .status();
+            }
+            assert!(
+                cleaned,
+                "{signal}: archive child never completed its TERM cleanup"
+            );
+            assert!(
+                bin.join("started").exists(),
+                "{signal}: the daemon was not restarted"
+            );
+            assert!(status.success(), "{signal}: {status}");
+        }
         Ok(())
     }
 

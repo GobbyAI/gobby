@@ -275,3 +275,47 @@ fn unpack_disposes_of_docker_volume_members_explicitly() -> anyhow::Result<()> {
     assert!(!home.join("docker-volumes").exists());
     Ok(())
 }
+
+#[test]
+fn pack_refuses_unusable_output_before_postgres_probe() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let account = root.path().join("operator");
+    fs::create_dir(&home)?;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(account.join(".gobby"))?;
+    fs::write(account.join(".gobby/bootstrap.yaml"), b"{}\n")?;
+    let bootstrap = home.join("bootstrap.yaml");
+    fs::write(&bootstrap, format!("database_url: {FIXTURE_DATABASE}\n"))?;
+    fs::set_permissions(bootstrap, fs::Permissions::from_mode(0o600))?;
+    let existing_directory = root.path().join("a-directory.tar.gz");
+    fs::create_dir(&existing_directory)?;
+    for output in [
+        root.path().join("missing-parent/backup.tar.gz"),
+        existing_directory,
+    ] {
+        let arguments = [
+            "pack".to_owned(),
+            "--dry-run".to_owned(),
+            output.display().to_string(),
+        ];
+        let child = fixture_process(&account, &home, root.path(), &arguments)?
+            .env("GOBBY_ARCHIVE_PREFLIGHT", "1")
+            .output()?;
+        let stderr = String::from_utf8(child.stderr)?;
+        assert_eq!(child.status.code(), Some(1));
+        assert!(
+            stderr.contains("archive output") && stderr.contains("directory"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("PostgreSQL"),
+            "preflight probed PostgreSQL: {stderr}"
+        );
+        assert!(
+            !home.join("gobby.pid").exists(),
+            "preflight acquired a maintenance claim"
+        );
+    }
+    Ok(())
+}
