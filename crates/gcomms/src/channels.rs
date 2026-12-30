@@ -77,7 +77,7 @@ pub struct ChannelUpdate {
 }
 
 /// The owner of stored channels and their adapters. A channel answer is Python's
-/// `channel_to_dict` with plain credentials masked and a fixed `init_error` class.
+/// `channel_to_dict` with plain credentials masked; its `init_error` is redacted and bounded.
 pub trait CommsChannels: Send + Sync {
     fn list(&self) -> ChannelCall<'_, Vec<Map<String, Value>>>;
     fn add(&self, channel: NewChannel, by: AddedBy) -> ChannelCall<'_, Map<String, Value>>;
