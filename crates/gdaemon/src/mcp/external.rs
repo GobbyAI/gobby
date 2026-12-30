@@ -168,7 +168,7 @@ impl ExternalBackend {
     }
 
     /// Supplies the configuration stream for native tool and background callers.
-    pub(crate) fn bind_config(&self, config: tokio::sync::watch::Receiver<ConfigEpoch>) {
+    pub fn bind_config(&self, config: tokio::sync::watch::Receiver<ConfigEpoch>) {
         let _ = self.config.set(config);
     }
 

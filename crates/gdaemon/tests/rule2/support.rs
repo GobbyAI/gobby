@@ -210,16 +210,20 @@ impl Fixture {
     pub async fn open_with_agent_inventory(
         inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
     ) -> Result<Self> {
-        Self::open_with_inventory_mode(inventory, false).await
+        Self::open_with_inventory_mode(inventory, None).await
     }
 
     pub async fn open_with_external_inventory() -> Result<Self> {
-        Self::open_with_inventory_mode(None, true).await
+        Self::open_with_external_inventory_timeout(Duration::from_secs(30)).await
+    }
+
+    pub async fn open_with_external_inventory_timeout(timeout: Duration) -> Result<Self> {
+        Self::open_with_inventory_mode(None, Some(timeout)).await
     }
 
     async fn open_with_inventory_mode(
         inventory: Option<Arc<dyn AgentMcpInventoryReader>>,
-        external_inventory: bool,
+        external_inventory: Option<Duration>,
     ) -> Result<Self> {
         let run = tokio::task::spawn_blocking(fixture_database::ready_database)
             .await?
@@ -277,23 +281,32 @@ impl Fixture {
             .copied()
             .find(|family| family.name() == "rules")
             .context("registered RulesFamily")?;
+        let mut active_values = serde_json::Map::from_iter([(
+            "workflow.definition_regex_max_length".into(),
+            Value::from(2048),
+        )]);
+        if let Some(timeout) = external_inventory {
+            active_values.insert(
+                "mcp_client_proxy.refresh_timeout".into(),
+                Value::from(timeout.as_secs_f64()),
+            );
+        }
         let (config_publisher, config) = config_channel(ConfigEpoch {
             revision: 1,
-            active_values: Arc::new(serde_json::Map::from_iter([(
-                "workflow.definition_regex_max_length".into(),
-                Value::from(2048),
-            )])),
+            active_values: Arc::new(active_values),
         });
         let frames = Arc::new(PublishedFrames::default());
         let mut services = Extensions::new();
-        let inventory_owner = if external_inventory {
+        let inventory_owner = if external_inventory.is_some() {
             let owner = crate::ag4_checkouts_fence::arm(&run, &pool).await?;
-            services.insert(ExternalBackend::new(
+            let backend = ExternalBackend::new(
                 Arc::clone(&pool),
                 &export_home,
                 Default::default(),
                 Arc::new(InventoryPolicy),
-            ));
+            );
+            backend.bind_config(config.clone());
+            services.insert(backend);
             Some(owner)
         } else {
             None

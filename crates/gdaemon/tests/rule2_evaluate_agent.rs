@@ -646,6 +646,10 @@ struct ExternalInventory {
 
 impl ExternalInventory {
     async fn serve(tool: Option<&'static str>) -> Result<Self> {
+        Self::serve_with_stall(tool, false).await
+    }
+
+    async fn serve_with_stall(tool: Option<&'static str>, stall: bool) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}/mcp", listener.local_addr()?);
         let requests = Arc::new(InventoryRequests::default());
@@ -675,6 +679,9 @@ impl ExternalInventory {
                         }),
                         Some("tools/list") => {
                             observed.lists.fetch_add(1, Ordering::Relaxed);
+                            if stall {
+                                std::future::pending::<()>().await;
+                            }
                             let Some(tool) = tool else {
                                 return reply(
                                     StatusCode::OK,
@@ -928,6 +935,38 @@ async fn native_inventory_keeps_healthy_servers_after_one_discovery_fails() -> R
         inventory_findings(&result)?,
         [("UNKNOWN_MCP_TOOL", "synthetic-broken:known")]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_inventory_keeps_cached_and_internal_tools_after_the_deadline() -> Result<()> {
+    let fixture =
+        Fixture::open_with_external_inventory_timeout(std::time::Duration::from_secs(4)).await?;
+    let cached = ExternalInventory::serve(Some("known")).await?;
+    cached
+        .register(&fixture, "synthetic-cached", CALLER_PROJECT)
+        .await?;
+    seed_inventory_gates(&fixture, &["synthetic-cached:known"]).await?;
+    assert!(inventory_findings(&evaluate_inventory(&fixture).await?)?.is_empty());
+
+    let stalled = ExternalInventory::serve_with_stall(None, true).await?;
+    stalled
+        .register(&fixture, "synthetic-a-stalled", CALLER_PROJECT)
+        .await?;
+    fixture.pool.get().await?.execute(
+        "UPDATE agent_definitions SET definition_json = jsonb_set(definition_json, '{blocked_mcp_tools}', $2::jsonb)
+         WHERE name = $1",
+        &[&NO_STEPS, &json!(["synthetic-a-stalled:known", "synthetic-cached:known", format!("{SERVER}:{TOOL}")])],
+    ).await?;
+
+    let result = evaluate_inventory(&fixture).await?;
+    assert_eq!(
+        inventory_findings(&result)?,
+        [("UNKNOWN_MCP_TOOL", "synthetic-a-stalled:known")]
+    );
+    assert_eq!((stalled.lists(), cached.lists()), (1, 1));
+    stalled.assert_no_dispatch();
+    cached.assert_no_dispatch();
     Ok(())
 }
 
