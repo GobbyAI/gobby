@@ -28,7 +28,7 @@ pub(super) async fn publish(store: &DreamStore, run: &mut DreamRun, roots: &Repo
         return;
     };
     if publish_to_root(store, run, root).await.is_err() {
-        log::warn!(target: "gobby.memory", "Could not publish dream report for {}", run.id);
+        tracing::warn!(target: "gobby.memory", "Could not publish dream report for {}", run.id);
     }
 }
 
@@ -231,7 +231,7 @@ pub(super) async fn previous_narrative(store: &DreamStore, run: &DreamRun) -> Op
     match daily_runs(store, run).await {
         Ok(runs) => earlier_narrative(&runs, run).map(str::to_owned),
         Err(_) => {
-            log::warn!(target: "gobby.memory", "Could not read dream report history for {}", run.id);
+            tracing::warn!(target: "gobby.memory", "Could not read dream report history for {}", run.id);
             None
         }
     }

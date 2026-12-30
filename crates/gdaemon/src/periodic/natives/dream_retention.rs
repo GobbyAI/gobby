@@ -75,10 +75,7 @@ impl NativeStep for Retention {
     }
 
     fn run_attempt(&self, stop: NativeStop, attempt: Option<&AttemptContext>) -> NativeFuture {
-        let (epoch, anchor) = attempt.map_or_else(
-            || (self.family.config_epoch(), (self.clock)()),
-            |attempt| (attempt.epoch.clone(), attempt.utc_anchor),
-        );
+        let anchor = attempt.map_or_else(self.clock, |attempt| attempt.utc_anchor);
         let job = self.job;
         let family = self.family.clone();
         let pool = Arc::clone(&self.pool);
@@ -94,8 +91,10 @@ impl NativeStep for Retention {
                 capture
                     .scope(async move {
                         match job {
-                            Job::Purge => purge_hidden(&store, family, epoch, anchor, stop).await,
-                            Job::Prune => prune_history(&store, &epoch, anchor).await,
+                            Job::Purge => purge_hidden(&store, family, anchor, stop).await,
+                            Job::Prune => {
+                                prune_history(&store, &family.config_epoch(), anchor).await
+                            }
                         }
                     })
                     .await
@@ -115,7 +114,6 @@ impl NativeStep for Retention {
 async fn purge_hidden(
     store: &DreamStore,
     family: FamilyContext,
-    epoch: ConfigEpoch,
     anchor: SystemTime,
     stop: NativeStop,
 ) -> Result<u64, ()> {
@@ -135,18 +133,13 @@ async fn purge_hidden(
         if *stop.0.borrow() {
             break;
         }
+        let epoch = family.config_epoch();
         let Some(days) = retention_days(&epoch, key, default) else {
             tracing::warn!(?action, "Invalid dream purge window");
             continue;
         };
         match store
-            .purge_dream_hidden_with_projections(
-                action,
-                days,
-                anchor,
-                family.clone(),
-                epoch.clone(),
-            )
+            .purge_dream_hidden_with_projections(action, days, anchor, family.clone(), epoch)
             .await
         {
             Ok(removed) => {
@@ -191,6 +184,9 @@ async fn prune_history(
 }
 
 fn retention_days(epoch: &ConfigEpoch, key: &str, default: i32) -> Option<i32> {
+    if epoch.revision <= 0 {
+        return None;
+    }
     match epoch.active_values.get(key) {
         None => Some(default),
         Some(value) => value

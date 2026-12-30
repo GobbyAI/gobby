@@ -16,6 +16,8 @@ use super::recovery::RECOVERY_ORDER;
 use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
+use crate::agent_tools::coordination_wait::WaitsOwner;
+use crate::mcp::registry_hook::ServeMemory;
 use crate::periodic::{GroupSpec, SegmentSpec, natives, steps};
 
 /// A unit of worker work that a native family can replace.
@@ -57,6 +59,12 @@ const PENDING_INTERACTION: &[OwnerKey] = &[
 
 /// Production claims are contributed by the cuts that transfer ownership.
 pub const OWNER_TABLE: &[OwnerRow] = &[
+    // The terminal-host cut activates the native monitor once the worker retires it.
+    OwnerRow {
+        keys: &[crate::session_liveness::OWNER],
+        family: gobby_terminals::FAMILY_NAME,
+        cut: crate::session_liveness::owner_cut,
+    },
     // The family's backend is the activation gate. Reserve the whole cohort
     // even on a degraded start so the worker cannot take over part of it.
     OwnerRow {
@@ -79,6 +87,16 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         },
     },
     OwnerRow {
+        keys: &[OwnerKey::Start(StartEntry::CoordinationWaits)],
+        family: "agents",
+        cut: |ctx| {
+            matches!(
+                ctx.extension::<WaitsOwner>().as_deref(),
+                Some(WaitsOwner::Native)
+            )
+        },
+    },
+    OwnerRow {
         keys: &[
             OwnerKey::PeriodicStep(crate::periodic::natives::dream_retention::PURGE),
             OwnerKey::PeriodicStep(crate::periodic::natives::dream_retention::PRUNE),
@@ -86,7 +104,7 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         family: crate::periodic::natives::dream_retention::FAMILY,
         cut: crate::periodic::natives::dream_retention::owner_cut_active,
     },
-    // The dream-run reconcile (#26007). Dormant: CP-WAVE3-CUT activates it.
+    // Native Memory HTTP reserves dream reconciliation for its request gate.
     OwnerRow {
         keys: &[OwnerKey::Recovery(RecoverySlot::MemoryDreamReconcile)],
         family: "memory",
@@ -98,6 +116,11 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
         )],
         family: "agents",
         cut: crate::completion_delivery::native::cut_active,
+    },
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::PipelineRecovery)],
+        family: crate::pipeline_host::recovery::FAMILY,
+        cut: crate::pipeline_host::recovery::cut_active,
     },
     OwnerRow {
         keys: &[
@@ -167,9 +190,12 @@ pub(crate) enum ProcessorOwner {
     Unavailable(&'static str),
 }
 
-/// CP-WAVE3-CUT has not flipped at this head.
-fn dream_reconcile_cut(_ctx: &FamilyContext) -> bool {
-    false
+/// Whether this serve selected native Memory HTTP.
+fn dream_reconcile_cut(ctx: &FamilyContext) -> bool {
+    // Tool-only activation also starts the Memory family. Reserve the recovery
+    // slot only for its HTTP composition, even if registration failed.
+    ctx.extension::<ServeMemory>()
+        .is_some_and(|memory| memory.0.serves_native_http())
 }
 
 /// CP-WAVE3-CUT has not flipped at this head.
@@ -264,6 +290,17 @@ impl OwnerSnapshot {
             {
                 return Err(OwnerTableError(
                     "native message processor ownership unavailable",
+                ));
+            }
+            _ => {}
+        }
+        match ctx.extension::<WaitsOwner>().as_deref() {
+            Some(WaitsOwner::Unavailable(reason)) => return Err(OwnerTableError(reason)),
+            Some(WaitsOwner::Native)
+                if !snapshot.native_owns(OwnerKey::Start(StartEntry::CoordinationWaits)) =>
+            {
+                return Err(OwnerTableError(
+                    "native coordination wait ownership unavailable",
                 ));
             }
             _ => {}
@@ -414,10 +451,7 @@ impl OwnerSnapshot {
 fn validate_key(key: OwnerKey) -> Result<(), OwnerTableError> {
     let known = match key {
         OwnerKey::Start(
-            StartEntry::OwnerLoopBindings
-            | StartEntry::CoordinationWaits
-            | StartEntry::HttpServe
-            | StartEntry::StartupReady,
+            StartEntry::OwnerLoopBindings | StartEntry::HttpServe | StartEntry::StartupReady,
         ) => return Err(OwnerTableError("mandatory worker entry")),
         OwnerKey::Start(start) => SERVICE_START_ORDER.contains(&start),
         OwnerKey::Lifespan(start) => LIFESPAN_START_ORDER.contains(&start),

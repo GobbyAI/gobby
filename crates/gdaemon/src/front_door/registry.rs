@@ -23,6 +23,7 @@ use gobby_ingress::family::HooksFamily;
 use gobby_ingress::webhooks::WebhooksFamily;
 use gobby_memory::MEMORY;
 use gobby_obs::OBS;
+use gobby_obs::feedback::http::FeedbackFamily;
 use gobby_projects::PROJECTS;
 use gobby_runtime::{RUNTIME_SIGNED, RuntimeFamily};
 use gobby_sessions::SESSIONS;
@@ -63,7 +64,11 @@ static TEMPLATES: TemplatesFamily = TemplatesFamily::new(cap_patterns);
 /// One value for the daemon, because it holds the lock that answers each entry once.
 static ATTENTION: MountedAttention<FrontDoorState> =
     MountedAttention::new(|state| state.context.as_ref());
+static OBS_FEEDBACK: FeedbackFamily<FrontDoorState> =
+    FeedbackFamily::new(|state| state.context.as_ref());
 static PIPELINES: workflow_reload::WorkflowReloadFamily = workflow_reload::WorkflowReloadFamily;
+static TASKS: gobby_tasks::family::TasksFamily =
+    gobby_tasks::family::TasksFamily::production(gobby_tasks::family::TasksActivation::Close);
 
 /// Every route family, one per line, in alphabetical order.
 #[rustfmt::skip]
@@ -83,7 +88,7 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &MEMORY,
     &NodeHubFamily,
     &OBS,
-    &gobby_obs::feedback::http::FeedbackFamily::new(|state: &FrontDoorState| state.context.as_ref()),
+    &OBS_FEEDBACK,
     &PIPELINES,
     &PROJECTS,
     &PROVIDERS,
@@ -93,12 +98,14 @@ pub static FAMILIES: &[&dyn RouteFamily<FrontDoorState>] = &[
     &SKILLS,
     &SOURCE_CONTROL,
     &StartupProgressFamily,
+    &TASKS,
     &TEMPLATES,
     &TerminalFamily,
     &UI,
     &VOICE,
     &WebhooksFamily::new(|state: &FrontDoorState| state.context.as_ref()),
     &crate::mcp::bridge::MCP_BRIDGE,
+    &crate::mcp::operations::MCP_OPERATIONS,
     &crate::mcp::registry::management::MCP_REGISTRY,
 ];
 

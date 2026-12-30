@@ -15,7 +15,7 @@ autotests = false
 [features]
 default = []
 # The one shared child-process launcher and its private watchdog.
-child-process = ["dep:tokio", "dep:tempfile", "tokio/process", "tokio/io-util", "tokio/net"]
+child-process = ["dep:tokio", "dep:tempfile", "tokio/fs", "tokio/process", "tokio/io-util", "tokio/net"]
 acp-client = ["child-process", "dep:tokio-tungstenite", "dep:futures-util"]
 # Test support: the shared fake child driver consumers' tests launch in place of a provider CLI.
 # Only test targets and dev-dependency edges turn it on; it is not part of `full`.
@@ -57,9 +57,10 @@ crc32fast = "1"
 dirs = "6"
 libc = "0.2"
 log = "0.4"
+tracing = { version = "0.1", features = ["log"] }
 # The PID record's generations, which Python writes as unbounded integers.
 num-bigint = "0.4"
-uuid = { version = "1", features = ["v4", "v5"] }
+uuid = { version = "1", features = ["serde", "v4", "v5"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 schemars = "1.2"
@@ -69,6 +70,7 @@ serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 # which serde hides; the version yaml_serde already locks.
 libyaml-rs = "0.3.0"
 regex = "1"
+form_urlencoded = "1.2.2"
 toml = "1"
 thiserror = "2"
 

@@ -62,7 +62,7 @@ impl FeedbackReviewService {
                             "SELECT to_jsonb(r) FROM feedback_review_runs r
                                   WHERE r.id = $5 AND r.status = 'running'
                                     AND r.actions->>'reviewer_agent_run_id' = $1::uuid::text
-                                    AND EXISTS ({LIVE_REVIEWER})"
+                                    AND EXISTS ({LIVE_REVIEWER} AND a.machine_id = $4)"
                         ),
                         &[
                             &reviewer.agent_run_id,

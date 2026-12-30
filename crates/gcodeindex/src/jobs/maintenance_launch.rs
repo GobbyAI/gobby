@@ -37,6 +37,7 @@ pub struct LaunchLease {
     env: ProviderEnvironment,
     release: Option<Release>,
     expires_at: Option<SystemTime>,
+    managed_project_id: Option<String>,
 }
 
 impl LaunchLease {
@@ -46,6 +47,7 @@ impl LaunchLease {
             env,
             release: None,
             expires_at: None,
+            managed_project_id: None,
         }
     }
 
@@ -55,6 +57,7 @@ impl LaunchLease {
             env,
             release: Some(release),
             expires_at: None,
+            managed_project_id: None,
         }
     }
 
@@ -85,15 +88,20 @@ impl From<ProviderEnvironment> for LaunchLease {
 
 impl Drop for LaunchLease {
     /// The backstop for a caller that unwinds before its explicit release. It never panics: a
-    /// failed or panicking revoke is logged with the release's own redacted text.
+    /// failed or panicking revoke is logged with fixed diagnostics.
     fn drop(&mut self) {
         let Some(release) = self.release.take() else {
             return;
         };
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(release)) {
             Ok(Ok(())) => {}
-            Ok(Err(error)) => log::warn!("Maintenance launch lease dropped: {error}"),
-            Err(_) => log::warn!("Maintenance launch lease dropped: its revocation panicked"),
+            Ok(Err(_)) => match &self.managed_project_id {
+                Some(project_id) => tracing::warn!(
+                    "Maintenance launch lease dropped: revocation failed for project {project_id}"
+                ),
+                None => tracing::warn!("Maintenance launch lease dropped: revocation failed"),
+            },
+            Err(_) => tracing::warn!("Maintenance launch lease dropped: its revocation panicked"),
         }
     }
 }
@@ -192,7 +200,7 @@ impl<I: MaintenanceIssuer> MaintenanceLaunch for ManagedMaintenanceLaunch<I> {
             if let Err(mpsc::SendError(Ok(abandoned))) = sent.send(issued)
                 && issuer.revoke(abandoned).await.is_err()
             {
-                log::warn!("Maintenance grant for {project} was abandoned and not revoked");
+                tracing::warn!("Maintenance grant for {project} was abandoned and not revoked");
             }
         });
         let issued = match received.recv_timeout(timeout) {
@@ -232,6 +240,7 @@ impl<I: MaintenanceIssuer> MaintenanceLaunch for ManagedMaintenanceLaunch<I> {
             }),
         );
         lease.expires_at = expires_at;
+        lease.managed_project_id = gobby_core::session_ref::python_uuid(project_id);
         Ok(lease)
     }
 }

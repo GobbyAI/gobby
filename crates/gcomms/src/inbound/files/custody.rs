@@ -423,4 +423,32 @@ impl AdmittedFile {
     pub fn read(self, max_bytes: u64) -> Result<Vec<u8>, AttachmentError> {
         read_bounded(self.0, max_bytes)
     }
+
+    /// Read a file whose held identity has exactly the supplied pathname and no hard links.
+    /// Use this when the pathname is also the key of a record protecting the bytes.
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    pub fn read_named(self, path: &Path, max_bytes: u64) -> Result<Vec<u8>, AttachmentError> {
+        if fs::fstat(&self.0).map_err(refusal)?.st_nlink != 1 {
+            return Err(AttachmentError::Refused);
+        }
+        #[cfg(target_vendor = "apple")]
+        let held = PathBuf::from(OsStr::from_bytes(
+            fs::getpath(&self.0).map_err(refusal)?.as_bytes(),
+        ));
+        #[cfg(target_os = "linux")]
+        let held = {
+            use std::os::fd::AsRawFd;
+            std::fs::read_link(format!("/proc/self/fd/{}", self.0.as_raw_fd())).map_err(refusal)?
+        };
+        if held.as_os_str() != path.as_os_str() {
+            return Err(AttachmentError::Refused);
+        }
+        self.read(max_bytes)
+    }
+
+    /// Refuse pathname-keyed reads on platforms without the held-path check.
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    pub fn read_named(self, _: &Path, _: u64) -> Result<Vec<u8>, AttachmentError> {
+        Err(AttachmentError::Refused)
+    }
 }

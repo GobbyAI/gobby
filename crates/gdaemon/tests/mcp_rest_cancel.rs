@@ -12,7 +12,7 @@
 //! another session's cancel touches only its own namespace. A call with no namespace or no
 //! call id registers nothing.
 //!
-//! Each row counts, separately, the caller-context requests, the op frames, the admits, the
+//! Each row counts, separately, the worker context requests, the op frames, the admits, the
 //! Native effects and the endpoint sends. A Compare read's admitted call is one admit with
 //! one effect on each leg. The admits of a call id are read from its namespace: an admitted
 //! id is Completed, so admitting it again answers `DUPLICATE_CALL_ID`; a refused id is still
@@ -33,7 +33,7 @@ use axum::routing::post;
 use gobby_core::admission::{Admission, AgentClaims, Caller, Confinement, LauncherScope};
 use gobby_core::family::{BackendStatus, ConfigEpoch, Extensions};
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolFamily, ToolRegistry, ToolServer};
-use gobby_core::postgres_pool::{Pool, PoolSettings};
+use gobby_core::postgres_pool::{Pool, PoolSettings, PooledClient};
 use gobby_core::route_family::BoxFut;
 use gobby_daemon::front_door::admission::matrix::capability_allows;
 use gobby_daemon::front_door::auth::AuthState;
@@ -57,14 +57,18 @@ use gobby_daemon::mcp::runtime::NativeRuntime;
 use gobby_daemon::mcp::serve_proxy;
 use gobby_daemon::mcp::surface::GatewayMount;
 use gobby_test_support::credentials::{AgentTokenClaims, mint_agent_token};
+use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 
+use crate::common::rest_fixture::{
+    AGENT_MACHINE, AGENT_SESSION, EveryAgentLive, SIGNING_KEY, credential_home, seed_agent_sessions,
+};
+use crate::fixture_database::ready_database;
 use crate::mcp_intercept::{
     CALLER_PROJECT, FixedKey, FixtureSessions, auth, bearer_key, json_response,
 };
-use crate::mcp_rest::{AGENT_SESSION, EveryAgentLive, SIGNING_KEY, credential_home};
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 /// The registry server: a Native tool and a read-only Compare tool.
@@ -100,6 +104,10 @@ impl Column {
             Self::Proxy => (REMOTE, REMOTE_TOOL),
             Self::Compare => (SERVER, COMPARE_TOOL),
         }
+    }
+
+    fn worker_contexts(self) -> usize {
+        usize::from(self != Self::Native)
     }
 
     /// The Native effects and endpoint sends of one admitted call.
@@ -346,7 +354,7 @@ impl Who {
                 &AgentTokenClaims {
                     session_id: session,
                     project_id: CALLER_PROJECT,
-                    machine_id: "4c000000-0000-4000-8000-0000000000dd",
+                    machine_id: AGENT_MACHINE,
                     iat: 1_700_000_000,
                     exp: 4_000_000_000,
                     agent_run_id: None,
@@ -382,6 +390,8 @@ struct Fixture {
     _worker: ExchangeDriver,
     _endpoint: tokio::task::JoinHandle<()>,
     _status: watch::Sender<BackendStatus>,
+    pool: Arc<Pool>,
+    _database: RunDatabase,
 }
 
 impl Fixture {
@@ -432,22 +442,36 @@ impl Fixture {
         let mut extensions = Extensions::new();
         extensions.insert(tools);
         extensions.insert(Arc::new(Barrier(Arc::clone(&shared))) as Arc<dyn ContextBarrier>);
-        // The serve pool is read for the tool timeout and an agent's machine owner, and both
-        // fall back to their defaults; no dispatch project here is stored, so nothing is
-        // written to it.
-        let url = gobby_test_support::hub_guard::database_url_for_tests().unwrap();
-        let pool = Pool::build(
-            &url,
-            PoolSettings {
-                application_name: "gobby-gdaemon-rest-cancel-test".into(),
-                max_size: 2,
-                acquire_timeout: Duration::from_secs(5),
-            },
-        )
-        .unwrap();
+        let database = tokio::task::spawn_blocking(ready_database)
+            .await
+            .expect("the database setup task completes")
+            .expect("a migrated run database");
+        let pool = Arc::new(
+            Pool::build(
+                database.url(),
+                PoolSettings {
+                    application_name: "gobby-gdaemon-rest-cancel-test".into(),
+                    max_size: 4,
+                    acquire_timeout: Duration::from_secs(5),
+                },
+            )
+            .unwrap(),
+        );
+        pool.get()
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'fixture-caller')",
+                &[&CALLER_PROJECT],
+            )
+            .await
+            .unwrap();
+        seed_agent_sessions(&pool, &[SESSION_A, SESSION_B])
+            .await
+            .unwrap();
         let (status, receiver) = watch::channel(BackendStatus::Starting { pid: 100 });
         let mut handles = ContextHandles::new(Some(receiver), ConfigEpoch::unpublished());
-        handles.serve_pool = Some(Arc::new(pool));
+        handles.serve_pool = Some(Arc::clone(&pool));
         let context = handles
             .install(extensions, GatewayMount::Native, no_node_name())
             .await;
@@ -479,13 +503,15 @@ impl Fixture {
             _worker: worker,
             _endpoint: endpoint,
             _status: status,
+            pool,
+            _database: database,
         })
     }
 
     async fn send(&self, who: Who, path: &str, body: &Value, call_id: Option<&str>) -> Value {
         let call_id = call_id.map(|call_id| HeaderValue::from_str(call_id).unwrap());
         let (status, answer) = self.answer(who, path, body, call_id).await;
-        assert_eq!(status, 200, "{path} answers 200");
+        assert_eq!(status, 200, "{path} answers 200: {answer}");
         answer
     }
 
@@ -541,6 +567,40 @@ impl Fixture {
     ) -> tokio::task::JoinHandle<Value> {
         let fixture = Arc::clone(self);
         tokio::spawn(async move { fixture.call(who, column, Some(call_id)).await })
+    }
+
+    /// Suspend the Native caller query without parking admission or the worker.
+    async fn lock_native_context(&self) -> PooledClient {
+        let client = self.pool.get().await.unwrap();
+        client
+            .batch_execute("BEGIN; LOCK TABLE sessions IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn wait_for_native_context(&self) {
+        let observer = self.pool.get().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting = observer
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks
+                         WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                           AND relation = 'sessions'::regclass AND NOT granted)",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get::<_, bool>(0);
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the Native caller query waits on the fixture lock");
     }
 
     /// `who` cancels `call_id`: the cancel route's answer.
@@ -626,7 +686,8 @@ async fn c_a_a_cancel_before_the_call_refuses_it_before_its_context() {
 }
 
 /// A cancel that lands while the call is inside context resolution is seen once the context
-/// is resolved and before the pass: one context request, no op frame, no admit.
+/// is resolved and before the pass. Proxy and Compare ask the worker for context. None
+/// reaches the op frame or admit.
 #[tokio::test]
 async fn c_b_a_cancel_during_context_resolution_refuses_it_before_the_pass() {
     let fixture = Fixture::new().await;
@@ -635,16 +696,29 @@ async fn c_b_a_cancel_during_context_resolution_refuses_it_before_the_pass() {
         .zip(["b-native", "b-proxy", "b-compare"])
     {
         let before = fixture.shared.counts();
-        fixture.shared.context.arm();
+        let native_lock = if column == Column::Native {
+            Some(fixture.lock_native_context().await)
+        } else {
+            fixture.shared.context.arm();
+            None
+        };
         let call = fixture.spawn_call(Who::AgentA, column, id);
-        fixture.shared.context.reached().await;
+        if native_lock.is_some() {
+            fixture.wait_for_native_context().await;
+        } else {
+            fixture.shared.context.reached().await;
+        }
         assert_eq!(fixture.cancel(Who::AgentA, id).await, cancelled(true));
-        fixture.shared.context.open();
+        if let Some(client) = native_lock {
+            client.batch_execute("ROLLBACK").await.unwrap();
+        } else {
+            fixture.shared.context.open();
+        }
         let answer = call.await.unwrap();
         assert_eq!(answer, refused(column, Refused::Cancelled), "{column:?}");
         assert_eq!(
             delta(before, fixture.shared.counts()),
-            (1, 0, 0, 0),
+            (column.worker_contexts(), 0, 0, 0),
             "{column:?}"
         );
         assert_eq!(fixture.admits(id), 0, "{column:?}");
@@ -656,20 +730,20 @@ async fn wrapper_gets_a_typed_deadline_before_context_can_authorize_dispatch() {
     let fixture = Fixture::new().await;
     let id = "4b000000-0000-4000-8000-0000000000b1";
     let before = fixture.shared.counts();
-    fixture.shared.context.arm();
+    let client = fixture.lock_native_context().await;
     let mut call = fixture.spawn_call(Who::WrappedAgentA, Column::Native, id);
-    fixture.shared.context.reached().await;
+    fixture.wait_for_native_context().await;
 
     tokio::time::pause();
     let reply = tokio::time::timeout(Duration::from_secs(29), &mut call).await;
     tokio::time::resume();
-    fixture.shared.context.open();
+    client.batch_execute("ROLLBACK").await.unwrap();
     let answer = reply
         .expect("the gateway must answer before the 30-second wrapper timeout")
         .expect("the gateway call must complete");
 
     assert_eq!(answer["error_code"], "DEADLINE_EXCEEDED", "{answer}");
-    assert_eq!(delta(before, fixture.shared.counts()), (1, 0, 0, 0));
+    assert_eq!(delta(before, fixture.shared.counts()), (0, 0, 0, 0));
     assert_eq!(fixture.admits(id), 0);
 }
 
@@ -691,7 +765,7 @@ async fn wrapper_gets_a_typed_deadline_while_before_policy_is_held() {
         .expect("the gateway call must complete");
 
     assert_eq!(answer["error_code"], "DEADLINE_EXCEEDED", "{answer}");
-    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 0, 0));
+    assert_eq!(delta(before, fixture.shared.counts()), (0, 1, 0, 0));
     assert_eq!(fixture.admits(id), 0);
 }
 
@@ -717,7 +791,7 @@ async fn wrapper_gets_dispatch_unknown_while_an_admitted_handler_finishes_once()
     tokio::time::timeout(Duration::from_secs(5), fixture.shared.completed.notified())
         .await
         .expect("the admitted handler must finish after the reply deadline");
-    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 1, 0));
+    assert_eq!(delta(before, fixture.shared.counts()), (0, 1, 1, 0));
     assert_eq!(fixture.admits(id), 1);
 }
 
@@ -871,7 +945,7 @@ async fn wrapper_gets_the_known_handler_result_while_completion_is_held() {
     tokio::time::timeout(Duration::from_secs(5), fixture.shared.completed.notified())
         .await
         .expect("the held completion must finish after its release");
-    assert_eq!(delta(before, fixture.shared.counts()), (1, 1, 1, 0));
+    assert_eq!(delta(before, fixture.shared.counts()), (0, 1, 1, 0));
     assert_eq!(fixture.admits(id), 1);
 }
 
@@ -894,7 +968,7 @@ async fn c_c_a_cancel_during_the_pass_is_refused_by_the_admit() {
         assert_eq!(answer, refused(column, Refused::Cancelled), "{column:?}");
         assert_eq!(
             delta(before, fixture.shared.counts()),
-            (1, 1, 0, 0),
+            (column.worker_contexts(), 1, 0, 0),
             "{column:?}"
         );
         assert_eq!(fixture.admits(id), 0, "{column:?}");
@@ -923,7 +997,7 @@ async fn c_d_a_cancel_of_a_running_call_answers_false_and_it_completes() {
         let (effects, sends) = column.admitted();
         assert_eq!(
             delta(before, fixture.shared.counts()),
-            (1, 1, effects, sends),
+            (column.worker_contexts(), 1, effects, sends),
             "{column:?}"
         );
         assert_eq!(fixture.admits(id), 1, "{column:?}");
@@ -967,7 +1041,11 @@ async fn a_call_outlives_its_dropped_connection() {
             fixture.admits("dropped"),
         ));
         let (effects, sends) = column.admitted();
-        wanted.push(((column, true, true, proxied), (1, 1, effects, sends), 1));
+        wanted.push((
+            (column, true, true, proxied),
+            (column.worker_contexts(), 1, effects, sends),
+            1,
+        ));
     }
     assert_eq!(observed, wanted);
 }
@@ -1019,7 +1097,7 @@ async fn c_e_a_late_cancel_leaves_no_tombstone() {
             fixture.settle(column).await;
             assert_eq!(
                 delta(before, fixture.shared.counts()),
-                (1, 1, effects, sends),
+                (column.worker_contexts(), 1, effects, sends),
                 "{column:?}"
             );
             if call_id == id {
@@ -1060,7 +1138,7 @@ async fn c_f_a_reused_id_is_refused_while_running_and_after_completion() {
         assert_eq!(second, duplicate, "{column:?} after completion");
         assert_eq!(
             delta(before, fixture.shared.counts()),
-            (2, 2, effects, sends),
+            (2 * column.worker_contexts(), 2, effects, sends),
             "{column:?}"
         );
 
@@ -1077,7 +1155,7 @@ async fn c_f_a_reused_id_is_refused_while_running_and_after_completion() {
         fixture.settle(column).await;
         assert_eq!(
             delta(before, fixture.shared.counts()),
-            (2, 2, effects, sends),
+            (2 * column.worker_contexts(), 2, effects, sends),
             "{column:?}"
         );
         assert_eq!(
@@ -1112,7 +1190,7 @@ async fn c_g_another_sessions_cancel_touches_only_its_own_namespace() {
         fixture.settle(column).await;
         assert_eq!(
             delta(before, fixture.shared.counts()),
-            (1, 1, effects, sends),
+            (column.worker_contexts(), 1, effects, sends),
             "{column:?}"
         );
 
@@ -1131,7 +1209,7 @@ async fn c_g_another_sessions_cancel_touches_only_its_own_namespace() {
         fixture.settle(column).await;
         assert_eq!(
             delta(before, fixture.shared.counts()),
-            (1, 1, effects, sends),
+            (column.worker_contexts(), 1, effects, sends),
             "{column:?}"
         );
         assert_eq!(
@@ -1155,9 +1233,14 @@ async fn c_h_a_call_with_no_namespace_or_no_id_registers_nothing() {
             let answer = fixture.call(who, column, call_id).await;
             assert_eq!(answer["success"], true, "{column:?}: {answer}");
             fixture.settle(column).await;
+            let contexts = if ops == 0 {
+                1
+            } else {
+                column.worker_contexts()
+            };
             assert_eq!(
                 delta(before, fixture.shared.counts()),
-                (1, ops, effects, sends),
+                (contexts, ops, effects, sends),
                 "{column:?}"
             );
             assert_eq!(

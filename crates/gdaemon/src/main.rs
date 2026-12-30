@@ -27,6 +27,10 @@ use gobby_daemon::startup::hub::{
 use gobby_sessions::transcript_check::{self, CheckError, Report};
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 
+#[cfg(all(test, unix))]
+#[path = "main/tests.rs"]
+mod tests;
+
 #[derive(Debug, Parser)]
 #[command(name = "gdaemon", version, about = "Gobby schema authority")]
 struct Cli {

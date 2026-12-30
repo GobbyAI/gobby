@@ -392,10 +392,7 @@ fn assert_relayed(path: &str) {
     }
 }
 
-/// A managed browser reads the graph and the rebuild status as the operator does for the
-/// same request, as Python serves it: native code confines no browser to its project, and
-/// the door has already refused a selector naming another project. Classes Python refuses
-/// a read get admit_read's answer before any graph or job state is read.
+/// Graph reads that use selectors and rebuild status for a managed browser.
 mod managed_browser_reads_as_python {
     use super::*;
 
@@ -496,23 +493,44 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn graph_without_selector_reads_every_project() {
+    async fn graph_without_selector_reads_all_projects_for_the_browser() {
         let fixture = fixture().await;
-        let graph = as_operator(&fixture.router, GRAPH).await;
+        let operator = get(
+            &fixture.router,
+            GRAPH,
+            Admission::Admitted(Caller::BreakGlass),
+        )
+        .await;
+        assert_eq!(operator.0, StatusCode::OK);
         assert!(
-            keys(&graph["memories"], "id").contains(&FOREIGN_MEMORY.to_owned()),
-            "/graph with no selector reads every project: {graph}"
+            keys(&operator.1["memories"], "id").contains(&FOREIGN_MEMORY.to_owned()),
+            "the operator still reads every project: {}",
+            operator.1
+        );
+        assert_eq!(
+            get(&fixture.router, GRAPH, confined_browser()).await,
+            operator,
         );
     }
 
     #[tokio::test]
-    async fn counts_without_selector_are_unfiltered() {
+    async fn counts_without_selector_include_all_projects_for_the_browser() {
         let fixture = fixture().await;
-        let counts = as_operator(&fixture.router, COUNTS).await;
+        let (status, counts) = get(
+            &fixture.router,
+            COUNTS,
+            Admission::Admitted(Caller::BreakGlass),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(counts["total_nodes"], 8, "every node is counted: {counts}");
         assert_eq!(
             counts["relationships"], 7,
             "every edge is counted: {counts}"
+        );
+        assert_eq!(
+            get(&fixture.router, COUNTS, confined_browser()).await,
+            (StatusCode::OK, counts),
         );
     }
 
@@ -684,9 +702,7 @@ mod managed_browser_reads_as_python {
         );
     }
 
-    /// The memory browser scope serves a managed browser the five reads with its selectors,
-    /// as Python does, and names no graph write. The door consults it on a claimed request
-    /// only, so this is where the scope is pinned while the graph routes stay relayed.
+    /// Graph reads and rebuild status use front-door project selector checks.
     #[test]
     fn browser_scope_serves_the_graph_reads() {
         let family: &dyn RouteFamily<()> = &gobby_memory::MEMORY;
@@ -727,11 +743,14 @@ mod managed_browser_reads_as_python {
     }
 
     #[tokio::test]
-    async fn status_reads_any_job_as_operator() {
+    async fn status_without_project_selector_reads_all_jobs_for_the_browser() {
         assert_relayed(REBUILD_STATUS);
         let fixture = fixture().await;
         seed_rebuild_prompts(&fixture.context).await;
         let router = maintenance_fixture(&fixture.context);
+        let idle = get(&router, REBUILD_STATUS, confined_browser()).await;
+        assert_eq!(idle.0, StatusCode::OK);
+        assert_eq!(idle.1["status"], "idle");
         let connection = fixture
             .context
             .serve_pool()
@@ -742,7 +761,7 @@ mod managed_browser_reads_as_python {
         // Every answer is collected first, each lock released and each job drained, so one
         // mismatch cannot hide the rest of the matrix.
         let mut reads = Vec::new();
-        for selector in [Some(FOREIGN_PROJECT), None] {
+        for selector in [Some(PROJECT), Some(FOREIGN_PROJECT), None] {
             connection
                 .batch_execute(LOCK)
                 .await
@@ -782,10 +801,7 @@ mod managed_browser_reads_as_python {
                 }
                 None => assert_eq!(operator.0, StatusCode::NOT_FOUND, "{label}: {}", operator.1),
             }
-            assert_eq!(
-                browser, operator,
-                "the browser reads {label} as the operator"
-            );
+            assert_eq!(browser, operator, "confined browser: {label}");
         }
     }
 
@@ -1439,18 +1455,21 @@ mod internal_errors_are_safe_and_waived {
         check_public_error(case_name, &case, status.as_u16(), &body)
     }
 
-    async fn project_read_error(case_name: &str, path: &str) -> Result<(), String> {
+    async fn project_read_error(
+        db: &RunDatabase,
+        context: &FamilyContext,
+        case_name: &str,
+        path: &str,
+    ) -> Result<(), String> {
         let case = waiver(case_name);
-        let db = database().await;
-        let context = context(&db, json!({}));
         fail_select(
-            &db,
-            &context,
+            db,
+            context,
             ReadSource::Projects,
             case["sentinel"].as_str().expect("injected error text"),
         )
         .await;
-        let router = maintenance_fixture(&context);
+        let router = maintenance_fixture(context);
         let (status, body) = request(
             &router,
             Method::POST,
@@ -1517,16 +1536,27 @@ mod internal_errors_are_safe_and_waived {
 
     #[tokio::test]
     async fn s4_http_reindex() {
+        let db = database().await;
+        let vectors = VectorFixture::start(VectorOperation::None, "").await;
+        let context = vectors.context(&db, json!({})).await;
         assert_eq!(
-            project_read_error("http_reindex", "/api/memories/embeddings/reindex").await,
+            project_read_error(
+                &db,
+                &context,
+                "http_reindex",
+                "/api/memories/embeddings/reindex"
+            )
+            .await,
             Ok(())
         );
     }
 
     #[tokio::test]
     async fn s4_http_invalidate() {
+        let db = database().await;
+        let context = context(&db, json!({}));
         assert_eq!(
-            project_read_error("http_invalidate", "/api/memories/invalidate").await,
+            project_read_error(&db, &context, "http_invalidate", "/api/memories/invalidate").await,
             Ok(())
         );
     }
@@ -1576,16 +1606,9 @@ mod internal_errors_are_safe_and_waived {
 
     #[tokio::test]
     async fn s4_mcp_graph_search() {
-        let case_name = "mcp_graph_search";
-        let case = waiver(case_name);
+        const SENTINEL: &str = "S4_MCP_GRAPH_SEARCH";
         let db = database().await;
-        let mut graph = FailingGraph::start(
-            case["sentinel"]
-                .as_str()
-                .expect("injected error text")
-                .to_owned(),
-        )
-        .await;
+        let mut graph = FailingGraph::start(SENTINEL.to_owned()).await;
         let context = context(&db, graph.settings.clone());
         let body = read_tool_fixture(
             &context,
@@ -1599,7 +1622,8 @@ mod internal_errors_are_safe_and_waived {
             graph.faults.try_recv().is_ok(),
             "graph search reaches the injected error"
         );
-        assert_eq!(check_public_error(case_name, &case, 200, &body), Ok(()));
+        assert!(!body.to_string().contains(SENTINEL));
+        assert_eq!(body, json!({"success": true, "results": []}));
     }
 
     #[tokio::test]

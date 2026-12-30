@@ -26,11 +26,15 @@ enum Verb {
     Regenerate,
     Delete,
     Validate,
+    ListReviewEvidence,
 }
 
 impl Verb {
     fn is_write(self) -> bool {
-        !matches!(self, Self::Get | Self::List | Self::Validate)
+        !matches!(
+            self,
+            Self::Get | Self::List | Self::Validate | Self::ListReviewEvidence
+        )
     }
 
     fn default_error(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Verb {
             Self::Regenerate => "regenerate_manifest_failed",
             Self::Delete => "invalid_ref",
             Self::Validate => "invalid_plan_path",
+            Self::ListReviewEvidence => "review_evidence_failed",
         }
     }
 
@@ -110,8 +115,19 @@ impl Verb {
                 "Validate a plan file against the Plan-Coverage Contract. Mirrors gobby-tasks-ops:validate_plan_file so plan-related callers do not have to cross server boundaries.",
                 json!({"type": "object", "properties": {
                     "plan_file": {"type": "string", "description":
-                        "Plan file path (absolute or relative to the caller project root)"}
+                        "Plan file path (absolute or relative to the caller project root)"},
+                    "project": project,
+                    "mode": {"type": "string", "enum": ["standard", "expansion"]}
                 }, "required": ["plan_file"]}),
+            ),
+            Self::ListReviewEvidence => (
+                "list_plan_review_evidence",
+                "List recent plan review evidence for the verified caller project.",
+                json!({"type": "object", "properties": {
+                    "plan_path": text,
+                    "live": {"type": "boolean", "default": false},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}
+                }}),
             ),
         }
     }
@@ -128,6 +144,7 @@ impl ToolFamily for PlansTools {
             Verb::Regenerate,
             Verb::Delete,
             Verb::Validate,
+            Verb::ListReviewEvidence,
         ]
         .into_iter()
         .map(|verb| {

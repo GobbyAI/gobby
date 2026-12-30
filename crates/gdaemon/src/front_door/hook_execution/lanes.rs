@@ -64,6 +64,7 @@ use crate::websocket::broker::BroadcastBroker;
 
 mod agent;
 mod compaction;
+pub(crate) use compaction::summary_scheduler;
 mod composition;
 mod continuation;
 mod hold_open;
@@ -95,7 +96,7 @@ mod worktree;
 pub use composition::DeliveryOwners;
 pub(super) use composition::DoorPass;
 pub use inline_mcp::BoundCallError;
-pub(in crate::front_door) use inline_mcp::InlineMcpPort;
+pub(in crate::front_door) use inline_mcp::{INLINE_CALLER, InlineCaller, InlineMcpPort};
 pub(super) use observation::HubSessionRefs;
 pub use observation::{DoorLifecycle, ObservationLane};
 #[cfg(test)]
@@ -104,6 +105,7 @@ pub(super) use project_reads::resolve_project;
 pub use prompt::catalog::installed_catalog;
 pub use prompt::effects::{PromptEffects, effects};
 pub use rule_driver::DoorRuleDriver;
+pub(in crate::front_door) use rule_driver::claimed_run_matches;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 pub(crate) use session_end::complete_dead_run;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -412,6 +414,10 @@ pub trait WorkerHandoff: Send + Sync {
     fn stop<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
     fn compact_boundary<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
     fn codex_compact_watch<'a>(&'a self, binding: WakeBinding<'a>) -> BoxFut<'a, ()>;
+    /// True when this lane owns continuation, even if delivery is unavailable.
+    fn continue_native<'a>(&'a self, _: WakeBinding<'a>) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// The prompt lane's ports.
@@ -502,6 +508,7 @@ pub struct Lanes {
     hold_open: Arc<dyn HoldOpen>,
     attribution: Arc<dyn ToolAttribution + Send>,
     worker_handoff: Arc<dyn WorkerHandoff>,
+    native_handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
     help_routing: Arc<dyn HelpRoutingSource>,
     startup_claim_commit: Arc<dyn StartupClaimCommit>,
     processor: Option<Arc<Processor>>,
@@ -518,22 +525,51 @@ pub struct Lanes {
     pub(super) launch_attention: Option<Arc<crate::wake_host::NativeAttentionHost>>,
 }
 
+struct OwnedComposer {
+    turns: Arc<dyn TurnComposer>,
+    handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
+}
+
 impl Lanes {
+    pub(super) fn build_owned_composer(
+        handles: LaneHandles,
+        ledger: Option<Arc<crate::wake_host::NativeComposerLedger>>,
+        handoff: Option<Arc<crate::hook_handoff_delivery::ProductionHandoff>>,
+    ) -> Self {
+        let turns = turns::native_composer(&handles, ledger);
+        Self::assemble(handles, None, Some(OwnedComposer { turns, handoff }))
+    }
+
     /// Asks every lane for its part; an override replaces that lane's part.
     pub fn build(handles: LaneHandles, overrides: Option<Arc<dyn LaneOverrides>>) -> Self {
-        let swap = overrides.as_deref();
+        Self::assemble(handles, overrides.as_deref(), None)
+    }
+
+    fn assemble(
+        handles: LaneHandles,
+        swap: Option<&dyn LaneOverrides>,
+        owned_composer: Option<OwnedComposer>,
+    ) -> Self {
         tool::bind(&handles);
         let start = session_start::bind(&handles);
         let worktree = worktree::bind(&handles);
-        continuation::bind(&handles);
-        // Attribution schedules its handoffs through this lane's worker handoff.
-        let worker_handoff = swap
-            .and_then(LaneOverrides::worker_handoff)
-            .unwrap_or_else(|| worker_handoff::worker_handoff(&handles));
-        // The stop runtime shares these three parts.
-        let turns = swap
-            .and_then(LaneOverrides::turns)
-            .unwrap_or_else(|| turns::composer(&handles));
+        // Attribution, stop, and compaction share the selected lane owners.
+        let (turns, worker_handoff, native_handoff) = match owned_composer {
+            Some(OwnedComposer { turns, handoff }) => {
+                let worker: Arc<dyn WorkerHandoff> =
+                    Arc::new(worker_handoff::NativeLane(handoff.clone()));
+                (turns, worker, handoff)
+            }
+            None => {
+                let worker_handoff = swap
+                    .and_then(LaneOverrides::worker_handoff)
+                    .unwrap_or_else(|| worker_handoff::worker_handoff(&handles));
+                let turns = swap
+                    .and_then(LaneOverrides::turns)
+                    .unwrap_or_else(|| turns::composer(&handles));
+                (turns, worker_handoff, None)
+            }
+        };
         let processor = swap
             .and_then(LaneOverrides::processor)
             .or_else(|| session_end::processor(&handles));
@@ -549,9 +585,9 @@ impl Lanes {
             background_waits: swap
                 .and_then(LaneOverrides::background_waits)
                 .unwrap_or_else(|| agent::background_waits(&handles)),
-            agent_host: swap.and_then(LaneOverrides::agent_host).unwrap_or_else(|| {
-                agent::agent_host(&handles, compaction::summary_scheduler(&handles))
-            }),
+            agent_host: swap
+                .and_then(LaneOverrides::agent_host)
+                .unwrap_or_else(|| agent::agent_host(&handles, summary_scheduler())),
             prompt: swap
                 .and_then(LaneOverrides::prompt)
                 .unwrap_or_else(|| prompt::ports(&handles)),
@@ -599,6 +635,7 @@ impl Lanes {
             ),
             turns,
             worker_handoff,
+            native_handoff,
             worktree,
             start,
             launch_attention: None,
@@ -749,8 +786,7 @@ impl Lanes {
     }
 }
 
-/// The automatic terminal repair a Codex terminal hook runs: the terminal domain's native seat
-/// repair, or the one a test seam put in its place.
+/// Automatic native seat repair for eligible terminal hooks, with an override for tests.
 enum TerminalRepair {
     Native(NativeSeatRepair),
     Override(Arc<dyn AutomaticTerminalRepair>),

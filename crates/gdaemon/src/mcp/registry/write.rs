@@ -1,20 +1,49 @@
 //! Transactional external MCP registry mutations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use gobby_core::embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind};
 use gobby_core::postgres_pool::Transaction;
+use gobby_runtime::reserved_names::mcp_refusal;
 use gobby_runtime::validation::validate_endpoint_url;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::ServerRow;
+use super::{ServerRow, spec};
+
+/// Why Gobby refuses to save this row's names and placeholders. The settings are read as the
+/// start reads them, so what does not parse here does not start either.
+pub(super) fn reserved_refusal(server: &ServerRow) -> Option<String> {
+    let args = spec::stored(server.args.as_ref())
+        .ok()
+        .flatten()
+        .and_then(spec::string_list)
+        .unwrap_or_default();
+    let env = spec::stored(server.env.as_ref())
+        .ok()
+        .and_then(spec::string_map)
+        .unwrap_or_default();
+    mcp_refusal(
+        args.iter().map(String::as_str),
+        env.iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+}
 
 pub struct CachedTool {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: Option<Value>,
+}
+
+/// What storing a server's inventory changed. A tool keeps its ID while its name stays.
+#[derive(Debug, Default)]
+pub struct ToolChanges {
+    pub new: Vec<Uuid>,
+    pub changed: Vec<Uuid>,
+    pub unchanged: Vec<Uuid>,
+    pub removed: usize,
 }
 
 /// Insert a storage-ready configuration. Env and headers carry protected references.
@@ -60,7 +89,7 @@ pub async fn remove(
     if !lock_exact(transaction, project, name, expected_id).await? {
         return Ok(false);
     }
-    delete_tools(transaction, journal, expected_id).await?;
+    delete_tools(transaction, journal, expected_id, &[]).await?;
     let removed = transaction
         .execute("DELETE FROM mcp_servers WHERE id = $1", &[&expected_id])
         .await
@@ -68,13 +97,15 @@ pub async fn remove(
     Ok(removed == 1)
 }
 
-/// Replace the cached executable tool names for one server and journal each change.
+/// Store one server's inventory and journal only what differs from the stored one. Vectors
+/// point to tool IDs, so an unchanged tool keeps its row.
 pub async fn replace_tools(
     transaction: &Transaction<'_>,
     journal: &EmbeddingGenerationState,
     server: Uuid,
     tools: &[CachedTool],
-) -> Result<usize> {
+) -> Result<ToolChanges> {
+    let mut changes = ToolChanges::default();
     if transaction
         .query_opt(
             "SELECT id FROM mcp_servers WHERE id = $1 FOR UPDATE",
@@ -84,20 +115,71 @@ pub async fn replace_tools(
         .context("lock MCP server for tool replacement")?
         .is_none()
     {
-        return Ok(0);
+        return Ok(changes);
     }
-    delete_tools(transaction, journal, server).await?;
+    let mut stored = HashMap::new();
+    for row in transaction
+        .query(
+            "SELECT id, name, description, input_schema FROM tools WHERE mcp_server_id = $1",
+            &[&server],
+        )
+        .await
+        .context("read cached MCP tools")?
+    {
+        let id: Uuid = row.try_get("id")?;
+        let tool = CachedTool {
+            name: row.try_get("name")?,
+            description: row.try_get("description")?,
+            input_schema: row.try_get("input_schema")?,
+        };
+        stored.insert(tool.name.to_lowercase(), (id, tool));
+    }
     let mut seen = HashSet::new();
+    let mut kept = Vec::new();
+    let mut offered = Vec::new();
     for tool in tools {
         let name = tool.name.trim();
-        if name.is_empty() || !seen.insert(name.to_lowercase()) {
+        let key = name.to_lowercase();
+        if name.is_empty() || !seen.insert(key.clone()) {
             continue;
         }
-        let id = Uuid::new_v4();
+        let previous = stored.remove(&key);
+        kept.extend(previous.as_ref().map(|(id, _)| *id));
+        offered.push((name, tool, previous));
+    }
+    changes.removed = delete_tools(transaction, journal, server, &kept).await?;
+    for (name, tool, previous) in offered {
+        let (id, statement) = match previous {
+            Some((id, old))
+                if old.name == name
+                    && old.description == tool.description
+                    && old.input_schema == tool.input_schema =>
+            {
+                changes.unchanged.push(id);
+                continue;
+            }
+            Some((id, _)) => {
+                changes.changed.push(id);
+                (
+                    id,
+                    "UPDATE tools SET name = $3, description = $4, input_schema = $5,
+                         updated_at = now()
+                     WHERE id = $1 AND mcp_server_id = $2",
+                )
+            }
+            None => {
+                let id = Uuid::new_v4();
+                changes.new.push(id);
+                (
+                    id,
+                    "INSERT INTO tools (id, mcp_server_id, name, description, input_schema)
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+            }
+        };
         transaction
             .execute(
-                "INSERT INTO tools (id, mcp_server_id, name, description, input_schema)
-                 VALUES ($1, $2, $3, $4, $5)",
+                statement,
                 &[&id, &server, &name, &tool.description, &tool.input_schema],
             )
             .await
@@ -111,7 +193,7 @@ pub async fn replace_tools(
             )
             .await?;
     }
-    Ok(seen.len())
+    Ok(changes)
 }
 
 async fn lock_exact(
@@ -134,15 +216,16 @@ async fn delete_tools(
     transaction: &Transaction<'_>,
     journal: &EmbeddingGenerationState,
     server: Uuid,
-) -> Result<()> {
+    kept: &[Uuid],
+) -> Result<usize> {
     let removed = transaction
         .query(
-            "DELETE FROM tools WHERE mcp_server_id = $1 RETURNING id",
-            &[&server],
+            "DELETE FROM tools WHERE mcp_server_id = $1 AND id <> ALL($2) RETURNING id",
+            &[&server, &kept],
         )
         .await
         .context("delete cached MCP tools")?;
-    for row in removed {
+    for row in &removed {
         let id: Uuid = row.try_get("id")?;
         journal
             .append_change(
@@ -153,7 +236,7 @@ async fn delete_tools(
             )
             .await?;
     }
-    Ok(())
+    Ok(removed.len())
 }
 
 async fn write_config(

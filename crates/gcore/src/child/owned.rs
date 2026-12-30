@@ -200,6 +200,15 @@ impl OwnedChild {
         }
     }
 
+    /// Allow a watched stop to finish after the caller's first confirmation deadline.
+    /// This still requires the watchdog's receipt, even if its leader has exited.
+    pub async fn finish_watched_stop(&mut self, ladder: StopLadder) -> Result<(), ChildError> {
+        match &mut self.holder {
+            Holder::Watched(watched) => watched.finish_stop(ladder).await,
+            Holder::Survivable(_) => Err(ChildError::InvalidSpec),
+        }
+    }
+
     /// Hands an [`OwnerLoss::Survive`] tree over so it outlives this handle; this process still
     /// reaps the direct child when it exits. Take any piped stream first: the handle's own ends
     /// close here. A watched tree, or a survivable one already asked to stop (even by a dropped

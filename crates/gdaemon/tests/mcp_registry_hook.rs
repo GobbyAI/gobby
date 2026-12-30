@@ -349,6 +349,12 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
         vec!["patch_config_values".to_owned()],
     ));
     expected.push((
+        "gobby-results".to_owned(),
+        ["search_tool_result", "get_tool_result"]
+            .map(str::to_owned)
+            .to_vec(),
+    ));
+    expected.push((
         "gobby-metrics".to_owned(),
         METRICS_TOOLS.map(str::to_owned).to_vec(),
     ));
@@ -382,6 +388,13 @@ fn the_production_hook_contributes_task_session_and_rule_tools_on_proxy() {
             "validate_plan_review_coverage",
             "finalize_plan_review_evidence",
             "checkpoint_plan_review_lesson_mint",
+            "derive_plan_review_manifest",
+            "apply_plan_review_manifest",
+            "derive_plan_handoff_manifest",
+            "apply_plan_handoff_manifest",
+            "apply_plan_review_repairs",
+            "render_plan_changelog_round",
+            "append_plan_changelog_round",
         ]
         .map(str::to_owned)
         .to_vec(),

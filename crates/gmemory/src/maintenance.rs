@@ -37,7 +37,7 @@ use crate::{
         VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
     },
 };
-pub(crate) use http::{invalidate_claims, invalidate_router};
+pub(crate) use http::{maintenance_claims, maintenance_router, status_claims};
 
 /// Points deleted under one confirmation. A lease lost after it costs at most this many.
 const DELETE_BATCH: usize = 500;
@@ -140,7 +140,7 @@ impl Maintenance {
                 Ok(count) => report["falkordb"]["entity_vectors_reembedded"] = json!(count),
                 Err(error @ StoreError::Transaction(_)) => return Err(error),
                 Err(_) => {
-                    log::warn!("Graph entity vector repair failed");
+                    tracing::warn!("Graph entity vector repair failed");
                     report["falkordb"]["error"] = json!("Entity vector re-embedding failed");
                 }
             }
@@ -174,7 +174,7 @@ impl Maintenance {
                     }
                     Ok(false) => {}
                     Err(_) => {
-                        log::warn!("Memory projection-intent repair failed");
+                        tracing::warn!("Memory projection-intent repair failed");
                         errors += 1;
                     }
                 }
@@ -215,7 +215,7 @@ impl Maintenance {
             // A failed delete may still have removed points, so mark in both cases.
             mark_recreated(pool, &removed).await?;
             if result.is_err() {
-                log::warn!("Memory vector orphan cleanup failed");
+                tracing::warn!("Memory vector orphan cleanup failed");
                 break;
             }
             deleted += count;
@@ -243,11 +243,11 @@ impl Maintenance {
                     "vector upsert failed: vector store operation failed"
                 }
                 Err(VectorRepairError::Load(_)) => {
-                    log::warn!("Memory vector refill failed");
+                    tracing::warn!("Memory vector refill failed");
                     "memory load failed: database operation failed"
                 }
                 Err(VectorRepairError::Store(_)) => {
-                    log::warn!("Memory vector refill failed");
+                    tracing::warn!("Memory vector refill failed");
                     "Memory vector backfill failed"
                 }
             };
@@ -302,7 +302,7 @@ impl Maintenance {
                 match rebuild_links(&self.store, row).await {
                     Ok(count) => created += count,
                     Err(_) => {
-                        log::warn!("Memory cross-reference rebuild failed");
+                        tracing::warn!("Memory cross-reference rebuild failed");
                         failed += 1;
                     }
                 }
@@ -312,27 +312,51 @@ impl Maintenance {
             }
             offset += PAGE;
         }
-        Ok(json!({
-            "memories_processed": processed, "crossrefs_created": created, "crossrefs_failed": failed,
-        }))
+        let mut report = json!({"memories_processed": processed, "crossrefs_created": created});
+        // Python only logs failures; without one the report equals Python's.
+        if failed > 0 {
+            report["crossrefs_failed"] = json!(failed);
+        }
+        Ok(report)
     }
 
     async fn project(&self, reference: &str) -> Result<Uuid> {
-        let absent = || StoreError::Rejected(format!("Project {reference} is absent or deleted"));
-        let id = Uuid::parse_str(reference).map_err(|_| absent())?;
+        self.existing_project(reference)
+            .await?
+            .ok_or_else(|| absent_project(reference))
+    }
+
+    /// `None` when no project row has this id. A malformed id and a deleted project,
+    /// which can still own memories, are refused.
+    async fn existing_project(&self, reference: &str) -> Result<Option<Uuid>> {
+        let id = Uuid::parse_str(reference).map_err(|_| absent_project(reference))?;
         let connection = self.store.pool().get().await?;
-        if connection
+        let row = connection
             .query_opt(
-                "SELECT id FROM projects WHERE id = $1 AND deleted_at IS NULL",
+                "SELECT deleted_at IS NULL FROM projects WHERE id = $1",
                 &[&id],
             )
-            .await?
-            .is_some()
-        {
-            Ok(id)
-        } else {
-            Err(absent())
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) if row.try_get(0)? => Ok(Some(id)),
+            Some(_) => Err(absent_project(reference)),
         }
+    }
+
+    /// Python's report for a project that does not exist. It names the configured stores;
+    /// nothing is cleared and no rebuild starts.
+    fn absent_invalidation(&self) -> Value {
+        let mut report = json!({"crossrefs_cleared": 0, "rebuild_status": "started"});
+        if self.store.settings().graph_store().is_some() {
+            report["graph_cleared"] = json!({"memories_deleted": 0, "entities_deleted": 0});
+        }
+        match Vectors::capture(&self.store) {
+            Ok(Some(_)) => report["vectors_cleared"] = json!(true),
+            Ok(None) => {}
+            Err(_) => vector_error_into_clear(&mut report),
+        }
+        report
     }
 
     async fn invalidate(
@@ -348,7 +372,7 @@ impl Maintenance {
             None => Ok(None),
         };
         let graph_run = match &graph {
-            Ok(Some(graph)) if self.has_graph_memories(project).await? => Some(
+            Ok(Some(graph)) if self.has_graph_memories(project, true).await? => Some(
                 self.prepare_graph_run(graph.clone(), epoch.active_values)
                     .await?,
             ),
@@ -399,7 +423,7 @@ impl Maintenance {
                 | gobby_core::postgres_pool::TransactionError::Unfenced),
             ) => return Err(StoreError::from(error).into()),
             Err(_) => {
-                log::warn!("Memory cross-reference clear failed");
+                tracing::warn!("Memory cross-reference clear failed");
                 report["crossrefs_cleared"] = json!(0);
                 report["crossrefs_error"] = json!("Cross-reference clear failed");
             }
@@ -424,13 +448,13 @@ impl Maintenance {
                     }
                     Ok(None) => Some(json!({"embeddings": embeddings, "crossrefs": links})),
                     Err(_) => {
-                        log::warn!("Invalidated graph rebuild failed");
+                        tracing::warn!("Invalidated graph rebuild failed");
                         None
                     }
                 },
                 Ok(_) => None,
                 Err(_) => {
-                    log::warn!("Background memory rebuild failed");
+                    tracing::warn!("Background memory rebuild failed");
                     None
                 }
             };
@@ -442,20 +466,24 @@ impl Maintenance {
     }
 }
 
+fn absent_project(reference: &str) -> StoreError {
+    StoreError::Rejected(format!("Project {reference} is absent or deleted"))
+}
+
 fn row_ids(rows: &[Value]) -> BTreeSet<String> {
     rows.iter()
         .filter_map(|row| row["id"].as_str().map(str::to_owned))
         .collect()
 }
 
-fn vector_error(report: &mut Value, public: &str) {
-    log::warn!("{public}");
+fn vector_error(report: &mut Value, public: &'static str) {
+    tracing::warn!("{public}");
     report["error"] = json!(public);
     report["errors"] = json!(1);
 }
 
 fn vector_error_into_clear(report: &mut Value) {
-    log::warn!("Memory vector clear failed");
+    tracing::warn!("Memory vector clear failed");
     report["vectors_cleared"] = json!(false);
     report["vectors_error"] = json!("Vector clear failed");
 }
@@ -466,7 +494,8 @@ pub(super) fn fixture_router(context: &FamilyContext) -> Router {
 
 pub(super) fn fixture_with_queue(context: &FamilyContext) -> Option<(Router, GraphQueue)> {
     let service = Maintenance::new(context)?;
-    let router = http::router(Arc::clone(&service)).merge(graph_jobs::router(Arc::clone(&service)));
+    let binding = Arc::new(OnceLock::from(Arc::clone(&service)));
+    let router = maintenance_router(binding, None);
     Some((router, GraphQueue(service)))
 }
 
@@ -502,7 +531,7 @@ impl GraphQueue {
     /// Run one graph queue pass. A clear or rebuild takes priority over the next item.
     pub async fn run_once(&self) -> std::result::Result<usize, &'static str> {
         self.0.run_queue().await.map_err(|_| {
-            log::warn!("Graph queue pass failed");
+            tracing::warn!("Graph queue pass failed");
             "Graph queue pass failed"
         })
     }
@@ -525,7 +554,7 @@ pub(super) async fn fixture_tool(
                     report
                 }
                 Err(_) => {
-                    log::warn!("Memory cross-reference rebuild failed");
+                    tracing::warn!("Memory cross-reference rebuild failed");
                     json!({"success": false, "error": "Cross-reference rebuild failed"})
                 }
             })

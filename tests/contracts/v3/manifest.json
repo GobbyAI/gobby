@@ -283,9 +283,12 @@
     "tasks_http_de_escalate_cookie.json",
     "tasks_http_de_escalate_cookie_revoked.json",
     "tasks_http_get_browser_cross_project.json",
+    "tasks_http_dependencies_foreign_browser_root.json",
+    "tasks_http_comments_list_browser_cross_project.json",
     "tasks_http_get_browser.json",
     "tasks_http_comments_list_browser.json",
     "tasks_http_dependencies_list_browser.json",
+    "tasks_http_dependencies_foreign_browser_branch.json",
     "tasks_http_create_browser.json",
     "tasks_http_update_browser.json",
     "tasks_http_delete_browser.json",
@@ -5252,6 +5255,14 @@
     },
     "mux": {
       "parity": "proxy",
+      "origin": "python"
+    },
+    "mcp-bridge": {
+      "parity": "native",
+      "origin": "python"
+    },
+    "mcp-operations": {
+      "parity": "native",
       "origin": "python"
     },
     "mcp-registry": {

@@ -291,7 +291,7 @@ pub fn vector_search(
         gobby_core::qdrant::search(config, collection, request)
     })?;
     if let Some(message) = vector_search_degradation_warning(&state) {
-        log::warn!("{message}");
+        tracing::warn!("{message}");
     }
     Ok(hits
         .into_iter()
@@ -322,9 +322,9 @@ fn vector_search_degradation_warning(state: &ServiceState) -> Option<String> {
         ServiceState::NotConfigured => {
             Some("semantic vector search skipped: Qdrant is not configured".to_string())
         }
-        ServiceState::Unreachable { message } => Some(format!(
-            "semantic vector search skipped: Qdrant is unreachable: {message}"
-        )),
+        ServiceState::Unreachable { .. } => {
+            Some("semantic vector search skipped: Qdrant is unreachable".to_string())
+        }
     }
 }
 
@@ -625,10 +625,7 @@ mod tests {
             vector_search_degradation_warning(&ServiceState::Unreachable {
                 message: "connection refused".to_string()
             }),
-            Some(
-                "semantic vector search skipped: Qdrant is unreachable: connection refused"
-                    .to_string()
-            )
+            Some("semantic vector search skipped: Qdrant is unreachable".to_string())
         );
     }
 }

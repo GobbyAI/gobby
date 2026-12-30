@@ -162,8 +162,9 @@ pub enum StartOutcome {
 /// The worker form runs the read-only schema verify, then reads the configuration and runs
 /// readiness; a verify refusal is sticky and leaves every predecessor connected. It then runs
 /// the family start hooks. The no-worker form runs the hub step, the configuration read and
-/// readiness, the content phase and the family start hooks, then finishes the progress state. A
-/// hub refusal ends it before anything else runs.
+/// readiness, the content phase and the family start hooks. Workerless startup progress finishes
+/// after bind, admitted runtime services and spawn binding. A hub refusal ends startup before any
+/// later step runs.
 pub async fn before_bind<H, R, P, K>(
     form: StartForm,
     inputs: BeforeBind<'_, H, R, P, K>,
@@ -225,12 +226,7 @@ where
     prepare.extensions.insert_shared(shared().clone());
     prepare.extensions.insert(form);
     match family_start::prepare(prepare).await {
-        Ok(families) => {
-            if form == StartForm::NoWorker {
-                progress.finish();
-            }
-            Ok(StartOutcome::Admitted(families))
-        }
+        Ok(families) => Ok(StartOutcome::Admitted(families)),
         Err(failure) => match disposition(&failure) {
             Disposition::Exit => anyhow::bail!(
                 "family {} failed to start: {}",

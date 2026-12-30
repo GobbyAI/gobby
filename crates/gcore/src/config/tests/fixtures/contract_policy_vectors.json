@@ -3273,6 +3273,30 @@
       "removed": false
     },
     {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_initial_delay_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "node_reports.reconcile_stop_timeout_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
       "activation": "live",
       "export": "plain",
       "identityField": null,
@@ -3588,6 +3612,14 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "session_lifecycle.liveness_poll_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "session_lifecycle.stale_session_timeout_hours",
       "public": "plain",
       "removed": false
@@ -3613,22 +3645,6 @@
       "export": "plain",
       "identityField": null,
       "key": "session_lifecycle.transcript_processing_interval_minutes",
-      "public": "plain",
-      "removed": false
-    },
-    {
-      "activation": "live",
-      "export": "plain",
-      "identityField": null,
-      "key": "session_lifecycle.wake_replay_delay.max_seconds",
-      "public": "plain",
-      "removed": false
-    },
-    {
-      "activation": "live",
-      "export": "plain",
-      "identityField": null,
-      "key": "session_lifecycle.wake_replay_delay.min_seconds",
       "public": "plain",
       "removed": false
     },

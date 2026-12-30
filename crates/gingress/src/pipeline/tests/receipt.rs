@@ -79,6 +79,7 @@ fn request(effects: &StagedEffects) -> ReceiptRequest<'_> {
         agy_turn_budget: Some(AgyTurnBudget::Continue),
         staged_effects: effects,
         skip_empty_receipt: true,
+        finished_start: None,
     }
 }
 

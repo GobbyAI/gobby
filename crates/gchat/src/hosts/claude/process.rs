@@ -15,7 +15,6 @@ use super::ports::{ClaudeProcess, SandboxLists};
 use crate::hosts::launch::{ProviderLaunch, SandboxPolicy};
 use crate::turn_output::TurnStreamError;
 use crate::ws_config::ChatMode;
-use crate::ws_turn::TurnIdentity;
 
 /// Longer than the 600 seconds a user has for a decision.
 const HOOK_TIMEOUT_SECONDS: u32 = 660;
@@ -38,28 +37,41 @@ pub(super) struct Process {
     _prompt: PromptFile,
 }
 
+pub(super) enum StartError {
+    Failed(TurnStreamError),
+    ResumeUnconfirmed(TurnStreamError),
+}
+
+impl StartError {
+    pub(super) fn into_stream(self) -> TurnStreamError {
+        match self {
+            Self::Failed(error) | Self::ResumeUnconfirmed(error) => error,
+        }
+    }
+}
+
 impl Process {
     /// A failed or cancelled start leaves neither a process nor a prompt file.
     pub async fn start(
         inputs: ClaudeProcess,
-        target: &TurnIdentity,
+        chat: &super::Chat,
         launch: &ProviderLaunch,
         control: ClaudeControlCallback,
-    ) -> Result<Self, TurnStreamError> {
-        let internal = TurnStreamError::Internal;
+    ) -> Result<Self, StartError> {
+        let internal = || StartError::Failed(TurnStreamError::Internal);
         let mut sandboxed_by_settings = false;
         let settings = match &inputs.settings {
             Some(file) => {
-                let text = fs::read(file).map_err(|_| internal)?;
-                let checked: Value = serde_json::from_slice(&text).map_err(|_| internal)?;
+                let text = fs::read(file).map_err(|_| internal())?;
+                let checked: Value = serde_json::from_slice(&text).map_err(|_| internal())?;
                 if !allows_nothing(&checked) {
-                    return Err(internal);
+                    return Err(internal());
                 }
                 // The check permits this key only with the sandbox switched on.
                 if let Some(sandbox) = checked.get("sandbox") {
-                    let lists = inputs.sandbox_lists.as_ref().ok_or(internal)?;
+                    let lists = inputs.sandbox_lists.as_ref().ok_or_else(internal)?;
                     if !confines(sandbox, lists) {
-                        return Err(internal);
+                        return Err(internal());
                     }
                     sandboxed_by_settings = true;
                 }
@@ -69,11 +81,11 @@ impl Process {
             }
             None => None,
         };
-        let prompt = PromptFile::create(&inputs.system_prompt).map_err(|_| internal)?;
+        let prompt = PromptFile::create(&inputs.system_prompt).map_err(|_| internal())?;
         let prepared_launch = match &launch.sandbox.policy {
             SandboxPolicy::Disabled => None,
             SandboxPolicy::Enabled(policy) => {
-                let prepare = inputs.sandbox_prepare.as_ref().ok_or(internal)?;
+                let prepare = inputs.sandbox_prepare.as_ref().ok_or_else(internal)?;
                 let mut env = inputs.parent_env.clone();
                 env.extend(inputs.env_overrides.clone());
                 env.extend(inputs.required_env.clone());
@@ -81,7 +93,7 @@ impl Process {
                 let request = SandboxRequest {
                     options: SandboxOptions {
                         policy: policy.clone(),
-                        run_id: Some(target.session_id.clone()),
+                        run_id: Some(chat.target.session_id.clone()),
                     },
                     provider: "claude".into(),
                     workspace: launch.cwd.clone(),
@@ -92,15 +104,25 @@ impl Process {
                     argv: argv.clone(),
                     env,
                 };
-                let prepared = prepare(request).await.map_err(|_| internal)?;
+                let prepared = chat
+                    .unless_stopped(prepare(request))
+                    .await
+                    .ok_or_else(internal)?
+                    .map_err(|_| internal())?;
                 if prepared.argv == argv && !sandboxed_by_settings {
                     // Nothing would confine the process.
                     (prepared.cleanup)();
-                    return Err(internal);
+                    return Err(internal());
                 }
                 Some(prepared)
             }
         };
+        if chat.is_stopped() {
+            if let Some(prepared) = prepared_launch {
+                (prepared.cleanup)();
+            }
+            return Err(internal());
+        }
         let hooks: Map<String, Value> = HOOKS
             .iter()
             .map(|name| {
@@ -110,6 +132,14 @@ impl Process {
                 ((*name).to_owned(), json!([matcher]))
             })
             .collect();
+        let prompt_file = prepared_launch
+            .as_ref()
+            .and_then(|prepared| {
+                prepared
+                    .environment_overlay
+                    .get(std::ffi::OsStr::new("GOBBY_PROMPT_FILE"))
+            })
+            .map_or_else(|| prompt.path(), PathBuf::from);
         let options = ClaudeLaunchOptions {
             cli_path: Some(inputs.cli_path),
             cwd: launch.cwd.clone(),
@@ -119,7 +149,7 @@ impl Process {
             required_env: inputs.required_env,
             model: inputs.model.map(|model| model.name),
             effort: launch.reasoning_effort.clone(),
-            system_prompt_file: Some(prompt.path()),
+            system_prompt_file: Some(prompt_file),
             permission_mode: Some(permission_mode(launch.permission_mode).into()),
             mcp_servers: Some(inputs.mcp_servers),
             strict_mcp_config: true,
@@ -133,9 +163,24 @@ impl Process {
         let callbacks = ClaudeCallbacks {
             control: Some(control),
         };
+        let resuming = options.resume.is_some();
         let client = ClaudeClient::connect(options, callbacks)
             .await
-            .map_err(|error| failure(&error))?;
+            .map_err(|error| {
+                let stream = failure(&error);
+                if resuming
+                    && matches!(
+                        error,
+                        ClientError::UnexpectedEof(_)
+                            | ClientError::Protocol { .. }
+                            | ClientError::Io(_)
+                    )
+                {
+                    StartError::ResumeUnconfirmed(stream)
+                } else {
+                    StartError::Failed(stream)
+                }
+            })?;
         Ok(Self {
             client: RwLock::new(client),
             mode: Mutex::new(Some(permission_mode(launch.permission_mode))),
@@ -225,7 +270,10 @@ fn confines(sandbox: &Value, lists: &SandboxLists) -> bool {
         && !lists.allowed_domains.iter().any(|domain| domain == "*")
         && files["denyRead"] == json!(lists.deny_read)
         && files["denyWrite"] == json!(lists.deny_write)
-        && files["allowWrite"] == json!(lists.allow_write)
+        && files.get("allowWrite").map_or_else(
+            || lists.allow_write.is_empty(),
+            |grants| *grants == json!(lists.allow_write),
+        )
         && sandbox["network"]["allowedDomains"] == json!(lists.allowed_domains)
 }
 

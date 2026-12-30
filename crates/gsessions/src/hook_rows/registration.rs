@@ -156,6 +156,10 @@ impl HookRows<'_> {
                     let registered =
                         register_with_details(tx, registration, MissingTranscript::Clear, details)
                             .await?;
+                    // A detached replay locks its row ahead of the variables and runs no start.
+                    if details.bound_session.is_none() {
+                        self.mark_start(tx, registered.row.id).await?;
+                    }
                     dispatch_after_commit(
                         tx,
                         self.status.clone(),

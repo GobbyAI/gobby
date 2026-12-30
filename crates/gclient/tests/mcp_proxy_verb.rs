@@ -8,6 +8,14 @@ use crate::command::operator::cli_golden::CliGolden;
 use crate::command::operator::{OperatorClient, OperatorOutput};
 use crate::mock_daemon::{MockDaemon, RequestRecord};
 
+#[path = "mcp_proxy_discovery_verb.rs"]
+mod discovery;
+#[cfg(unix)]
+#[path = "mcp_proxy_oauth_verb.rs"]
+mod oauth;
+#[path = "mcp_proxy_registry_verb.rs"]
+mod registry;
+
 const PROJECT: &str = "c5b00000-0000-4000-8000-000000000003";
 const SERVER: &str = "cli-v5b-fixture";
 const OUTSIDE: &str =
@@ -43,6 +51,15 @@ fn registered() -> Reply {
         format!("/api/projects/{PROJECT}"),
         200,
         json!({"id": PROJECT, "name": "cli-v5b-project"}),
+    )
+}
+
+fn healthy() -> Reply {
+    (
+        "GET",
+        "/api/health".to_owned(),
+        200,
+        json!({"status": "ok"}),
     )
 }
 
@@ -162,6 +179,208 @@ async fn usage_cases_match_recorded_cli_without_a_request() {
             "{case_name} sent {:?}",
             targets(&requests)
         );
+    }
+}
+
+#[tokio::test]
+async fn group_option_terminator_preserves_recorded_subcommand_usage() {
+    let golden = CliGolden::load("cli_v5b_mcp_proxy_get_schema_missing_tool")
+        .expect("recorded missing-tool case");
+    let mut arguments = words(&["--"]);
+    arguments.extend(golden.invocation.argv.iter().skip(1).cloned());
+    let checkout = marked(PROJECT);
+    let (output, requests) = run_with(&arguments, checkout.path(), Vec::new()).await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert!(requests.is_empty());
+}
+
+#[tokio::test]
+async fn call_tool_matches_recorded_output_with_the_short_option() {
+    let case = "cli_v5b_mcp_proxy_call_tool";
+    let golden = CliGolden::load(case).expect("recorded call-tool case");
+    let result: Value = serde_json::from_str(&golden_stdout(case)).expect("recorded tool result");
+    let checkout = marked(PROJECT);
+    let (output, requests) = run_words(
+        &["call-tool", SERVER, "echo", "-a", "text=cli-v5b"],
+        checkout.path(),
+        vec![
+            healthy(),
+            registered(),
+            (
+                "POST",
+                "/api/mcp/tools/call".to_owned(),
+                200,
+                json!({"success": true, "result": result}),
+            ),
+        ],
+    )
+    .await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert_eq!(
+        targets(&requests),
+        [
+            "GET /api/health".to_owned(),
+            format!("GET /api/projects/{PROJECT}"),
+            "POST /api/mcp/tools/call".to_owned(),
+        ]
+    );
+    assert_eq!(
+        requests[2].body,
+        Some(json!({
+            "server_name": SERVER, "tool_name": "echo", "project_id": PROJECT,
+            "arguments": {"text": "cli-v5b"},
+        }))
+    );
+}
+
+#[tokio::test]
+async fn malformed_call_tool_argument_matches_the_recording_without_a_request() {
+    let golden = CliGolden::load("cli_v5b_mcp_proxy_call_tool_bad_argument")
+        .expect("recorded bad-argument case");
+    let checkout = marked(PROJECT);
+    let (output, requests) = run_words(
+        &["call-tool", SERVER, "echo", "--arg=text"],
+        checkout.path(),
+        Vec::new(),
+    )
+    .await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert!(requests.is_empty());
+}
+
+#[tokio::test]
+async fn call_tool_raw_disables_offloading_and_repeated_args_override_json() {
+    let checkout = marked(PROJECT);
+    let reply = json!({"success": true, "result": "echoed"});
+    let (output, requests) = run_words(
+        &[
+            "call-tool",
+            "-j{\"count\":1,\"keep\":null}",
+            "--arg=count=2",
+            "--arg",
+            "enabled=true",
+            "--raw",
+            "--",
+            SERVER,
+            "echo",
+        ],
+        checkout.path(),
+        vec![
+            healthy(),
+            registered(),
+            ("POST", "/api/mcp/tools/call".to_owned(), 200, reply.clone()),
+        ],
+    )
+    .await;
+    let expected = serde_json::to_string_pretty(&reply).expect("raw reply JSON");
+    printed(&output, &format!("{expected}\n"));
+    assert_eq!(
+        requests.last().and_then(|request| request.body.as_ref()),
+        Some(&json!({
+            "server_name": SERVER, "tool_name": "echo", "project_id": PROJECT,
+            "offload": false, "arguments": {"count": 2, "keep": null, "enabled": true},
+        }))
+    );
+}
+
+#[tokio::test]
+async fn call_tool_help_lists_the_python_short_options() {
+    let checkout = unmarked();
+    let (output, requests) = run_words(&["call-tool", "--help"], checkout.path(), vec![]).await;
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    assert!(output.stdout.contains("-a, --arg TEXT"));
+    assert!(output.stdout.contains("-j, --json-args TEXT"));
+    assert!(requests.is_empty());
+}
+
+#[tokio::test]
+async fn call_tool_invalid_json_does_not_contact_the_daemon() {
+    let checkout = unmarked();
+    for json in ["malformed\x1b", "[]", "null"] {
+        let (output, requests) = run_words(
+            &["call-tool", SERVER, "echo", "--json-args", json],
+            checkout.path(),
+            vec![],
+        )
+        .await;
+        assert_eq!(output.exit, 1);
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.starts_with("Error: Invalid JSON arguments:"));
+        assert!(!output.stderr.contains('\x1b'));
+        assert!(requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn call_tool_failure_is_escaped_and_raw_preserves_the_reply() {
+    let checkout = unmarked();
+    let reply = json!({"success": false, "error": "refused\x1b\nsecond line"});
+    for raw in [false, true] {
+        let mut args = vec!["call-tool", SERVER, "echo"];
+        if raw {
+            args.push("--raw");
+        }
+        let (output, requests) = run_words(
+            &args,
+            checkout.path(),
+            vec![
+                healthy(),
+                ("POST", "/api/mcp/tools/call".to_owned(), 200, reply.clone()),
+            ],
+        )
+        .await;
+        assert_eq!(requests.len(), 2);
+        let body = requests[1].body.as_ref().expect("call payload");
+        if raw {
+            assert_eq!(body["offload"], false);
+            assert_eq!(output.exit, 0);
+            assert!(output.stderr.is_empty());
+            assert_eq!(
+                serde_json::from_str::<Value>(&output.stdout).expect("raw JSON"),
+                reply
+            );
+        } else {
+            assert!(body.get("offload").is_none());
+            assert_eq!(output.exit, 1);
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.stderr, "Error: refused\\u{1b}\\nsecond line\n");
+        }
+    }
+}
+
+#[tokio::test]
+async fn call_tool_escapes_text_and_hides_a_server_error_body() {
+    let checkout = unmarked();
+    for (status, reply, expected_exit, expected_stdout, expected_stderr) in [
+        (
+            200,
+            json!({"success": true, "result": "first\x1b\nsecond"}),
+            0,
+            "first\\u{1b}\nsecond\n",
+            "",
+        ),
+        (
+            500,
+            json!({"detail": "private backend output"}),
+            1,
+            "",
+            "Error: daemon returned HTTP 500\n",
+        ),
+    ] {
+        let (output, requests) = run_words(
+            &["call-tool", SERVER, "echo"],
+            checkout.path(),
+            vec![
+                healthy(),
+                ("POST", "/api/mcp/tools/call".to_owned(), status, reply),
+            ],
+        )
+        .await;
+        assert_eq!(output.exit, expected_exit);
+        assert_eq!(output.stdout, expected_stdout);
+        assert_eq!(output.stderr, expected_stderr);
+        assert_eq!(requests.len(), 2);
     }
 }
 
@@ -339,8 +558,10 @@ async fn status_prints_failures_and_omits_an_empty_health_section() {
         vec![("GET", "/api/mcp/status".to_owned(), 200, reply)],
     )
     .await;
-    printed(
-        &output,
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
         "MCP Proxy Status:\n  Servers: 1\n  Connected: 0\n  Tools cached: 0\n\nServer \
          Health:\n  ○ cli-v5b-fixture: failed (unhealthy) - 3 failures\n",
     );
@@ -586,7 +807,9 @@ async fn an_unreachable_daemon_exits_three() {
         OperatorClient::new(&format!("http://{address}"), Some("operator")).expect("client");
     let checkout = unmarked();
     let output = run_verb(&words(&["status"]), checkout.path(), &client).await;
-    failed(&output, 3, "Error: daemon request failed\n");
+    assert_eq!(output.exit, 3);
+    assert_eq!(output.stderr, "Error: daemon request failed\n");
+    assert!(output.stdout.is_empty());
 }
 
 #[tokio::test]
@@ -676,7 +899,9 @@ async fn empty_replies_print_python_notices() {
         )],
     )
     .await;
-    printed(&output, "\ncli-v5b-fixture:\n  (no tools)\n");
+    assert_eq!(output.stdout, "\ncli-v5b-fixture:\n  (no tools)\n");
+    assert_eq!(output.exit, 0);
+    assert!(output.stderr.is_empty());
 
     let (output, _) = run_words(
         &["list-templates", "--global"],

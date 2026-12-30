@@ -521,20 +521,19 @@ async def _mark_task_worktree(
     return {**result, "worktree_id": row.id, "worktree_merged": merged}
 
 
-async def _refresh_index(
+async def refresh_landed_paths(
     main: Path,
-    sha: str,
     project_id: str,
     paths: set[str],
     code_index: CodeIndexContext | None,
-) -> None:
-    """Re-index the landed paths in the main checkout; a failure never fails the landing.
+) -> bool:
+    """Re-index landed paths in the main checkout or hand them to its retry trigger.
 
     The refresh runs under the same managed launch the code-index trigger uses, read
     when the landing runs because the daemon binds its launch factory after startup.
     """
     if not paths:
-        return
+        return True
     factory = code_index.launch_factory if code_index is not None else None
     try:
         # Waits for a busy index lock: a skipped refresh exits 3 without indexing, and
@@ -557,36 +556,29 @@ async def _refresh_index(
                     env=launch.env,
                     lock=GcodeIndexLock.WAIT,
                 )
-    except Exception as exc:  # Launch and gateway faults never fail a landed commit.
-        logger.warning("Index refresh failed after landing %s: %s", sha, exc)
-        _hand_to_trigger(code_index, main, project_id, paths, sha)
-        return
-    if not result.success:
-        logger.warning(
-            "Index refresh exited %s after landing %s: %s", result.returncode, sha, result.stderr
-        )
-        _hand_to_trigger(code_index, main, project_id, paths, sha)
+    except Exception:  # Launch and gateway faults never fail a landed commit.
+        indexed = False
+    else:
+        indexed = result.success
+    if not indexed:
+        queue_landed_paths(code_index, main, project_id, paths)
+    return indexed
 
 
-def _hand_to_trigger(
+def queue_landed_paths(
     code_index: CodeIndexContext | None,
     main: Path,
     project_id: str,
     paths: set[str],
-    sha: str,
-) -> None:
-    """Queue the landed paths the refresh did not index; the trigger retries them."""
+) -> bool:
+    """Submit landed paths to the index trigger and report whether it was available."""
     trigger = code_index.index_trigger if code_index is not None else None
     if trigger is None:
-        logger.warning(
-            "Landing %s left %d path(s) unindexed: no code index trigger to retry them",
-            sha,
-            len(paths),
-        )
-        return
+        return False
     root = str(main)
     for path in sorted(paths):
         trigger.notify_file_changed(str(main / path), project_id, root)
+    return True
 
 
 async def land_candidate(
@@ -825,7 +817,8 @@ async def land_candidate(
                     landed = await _record_and_notify(
                         db, current_task, caller_session_id, sha, facts
                     )
-                    await _refresh_index(main, sha, task.project_id, paths, code_index)
+                    if not await refresh_landed_paths(main, task.project_id, paths, code_index):
+                        logger.warning("Index refresh incomplete after landing %s", sha)
                     return await _mark_task_worktree(db, current_task, main, landed)
                 if observed_tip != tip:
                     continue

@@ -321,7 +321,7 @@
           {"step": "expire-stale-sessions", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:331-333", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true},
           {"step": "retire-hook-effects", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:334-340", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": false, "error_scope": "expire-pass", "hub_only": true},
           {"step": "prune-startup-marks", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:341-345", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "caught": ["psycopg.Error"], "error_scope": "expire-pass", "hub_only": true},
-          {"step": "prune-thread-hosts", "owner": "unowned", "cut": null, "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:346-349", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "caught": ["psycopg.Error"], "error_scope": "expire-pass", "hub_only": true, "note": "No chunk owns it yet; it stays a Python op until the chunk that ports src/gobby/storage/codex_thread_hosts.py:151 takes it."},
+          {"step": "prune-thread-hosts", "owner": "HOOK-3", "cut": "CP-WAVE4-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:346-349", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "caught": ["psycopg.Error"], "error_scope": "expire-pass", "hub_only": true},
           {"step": "expire-empty-sessions", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:353", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true},
           {"step": "prune-empty-sessions", "owner": "SES-3B", "cut": "CP-WAVE2-CUT", "kind": "op", "cite": "src/gobby/sessions/lifecycle.py:354", "census": "task|gobby.sessions.lifecycle:SessionLifecycleManager.start|gobby.sessions.lifecycle:SessionLifecycleManager._expire_loop", "skip_rest_on_error": true, "error_scope": "expire-pass", "hub_only": true}
         ]},
@@ -500,6 +500,20 @@
       "segments": [
         {"segment": 0, "kind": "python", "steps": [
           {"step": "code-index-maintenance", "owner": "CIX-2", "cut": "CP-WAVE3-CUT", "kind": "op", "cite": "src/gobby/code_index/maintenance.py:88-98", "census": "unobserved|code-index-maintenance", "skip_rest_on_error": false, "error_scope": "pass"}
+        ]}
+      ]
+    },
+    {
+      "group": "remote-run-reconcile",
+      "module": "native",
+      "starter": "crates/gdaemon/src/nodes/remote_reconcile_job.rs:47-48",
+      "cadence": {"first_run": "delay", "first_run_ms": 5000, "next": "after_finish", "next_ms": 30000, "config_key": null, "cite": "crates/gdaemon/src/nodes/remote_reconcile_job.rs:50-68"},
+      "iteration_timeout_ms": null,
+      "gates": {"slots": [], "hub_only": true, "config": [], "run_changing": true, "needs_worker": false},
+      "seams": {"clocks": ["attempt UTC anchor"], "effects": ["run and terminal state", "authenticated node commands"], "state": ["report inbox", "absence and sweep history"]},
+      "segments": [
+        {"segment": 0, "kind": "native", "steps": [
+          {"step": "remote-run-reconcile", "owner": "NODEHUB", "cut": "CP-WAVE5-CUT", "kind": "native", "cite": "crates/gdaemon/src/nodes/remote_reconcile_job.rs:47-68", "census": null, "reason": {"code": "not-censused", "cite": "crates/gdaemon/src/nodes/remote_reconcile_job.rs:47-48"}, "skip_rest_on_error": true, "error_scope": "remote-run-reconcile", "note": "The native job starts at the cut. Before then the unhealthy-agents worker op owns remote reconciliation."}
         ]}
       ]
     },

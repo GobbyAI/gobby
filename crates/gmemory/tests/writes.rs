@@ -182,9 +182,12 @@ async fn write_corpus(db: RunDatabase, source: &str) -> (WriteReply, WriteReply)
             } else {
                 assert!(
                     transport.writes.lock().unwrap().iter().any(|write| {
-                        write.action == "upsert" && write.body["points"][0]["id"] == id
+                        let point = &write.body["points"][0];
+                        write.action == "upsert"
+                            && point["id"] == id
+                            && point["payload"]["project_id"] == body["project_id"]
                     }),
-                    "successful memory reconciliation must write the vector for {id}"
+                    "successful memory reconciliation must write the vector for {id} under its project"
                 );
             }
         }
@@ -819,6 +822,16 @@ async fn projection_transport(db: Arc<RunDatabase>) -> ProjectionTransport {
         .route(
             "/collections/{collection}/points/search",
             post(|| async { Json(json!({"result": []})) }),
+        )
+        .route(
+            "/collections/{collection}/points/count",
+            post(
+                |RoutePath(collection): RoutePath<String>, Json(request): Json<Value>| async move {
+                    assert_eq!(collection, super::search::SERVING_COLLECTION);
+                    assert_eq!(request, json!({"exact": true}));
+                    Json(json!({"result": {"count": 7}, "status": "ok", "time": 0.0}))
+                },
+            ),
         )
         .route(
             "/collections/{collection}/points/{action}",

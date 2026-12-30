@@ -155,7 +155,8 @@ pub(crate) const BLOCKER: &str = concat!(
 )"
 );
 
-pub(crate) fn projected_state() -> String {
+/// SQL expression for a task row aliased as `t`, including external blockers.
+pub fn projected_state() -> String {
     format!(
         "CASE
         WHEN t.state_bucket IN ('ready', 'open', 'in_progress')

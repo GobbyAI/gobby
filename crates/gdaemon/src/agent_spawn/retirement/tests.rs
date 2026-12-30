@@ -66,6 +66,15 @@ impl SpawnIo for DeadTerminal {
     fn sandbox_settings(&self) -> Option<Arc<Map<String, Value>>> {
         None
     }
+
+    fn local_endpoint<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<crate::agent_spawn::SpawnEndpoint>, &'static str>> {
+        panic!("recovery prepares no endpoint");
+    }
 }
 
 #[derive(Default)]

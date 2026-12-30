@@ -978,7 +978,7 @@ mod cutover {
         assert_eq!(effects, Effects::default());
         assert_eq!(harness.rows().await, rows, "no refused request wrote");
 
-        // A managed browser naming no project reads every project's records, natively.
+        // A managed browser naming no project reads its verified project's records.
         let (status, reply, effects) = harness
             .send_as(&door, Method::GET, RECORDS, &cookie, None)
             .await;
@@ -990,7 +990,7 @@ mod cutover {
             .map(|row| row["id"].as_str().expect("a record id").to_owned())
             .collect();
         ids.sort();
-        assert_eq!(ids, [FIRST, SECOND, FOREIGN]);
+        assert_eq!(ids, [FIRST, SECOND]);
         assert_eq!(effects, Effects::default(), "the native leg answered");
         let (status, reply, effects) = harness
             .send_as(
@@ -1001,7 +1001,10 @@ mod cutover {
                 None,
             )
             .await;
-        assert_eq!((status, &reply["id"]), (StatusCode::OK, &json!(FOREIGN)));
+        assert_eq!(
+            (status, reply),
+            (StatusCode::NOT_FOUND, json!({"detail": "Memory not found"}))
+        );
         assert_eq!(effects, Effects::default(), "the native leg answered");
 
         // The door decides a record row on the decoded path: an encoded literal route is never

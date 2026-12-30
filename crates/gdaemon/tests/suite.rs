@@ -4,10 +4,14 @@
 //! single integration test binary. A module that needs a feature carries its `cfg`
 //! here, where its former `required-features` gated a separate binary.
 
+#![recursion_limit = "256"]
+
 // Shared helpers load once here; every test module reaches them through `super`.
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod acknowledged_stale_sweep;
 #[cfg(unix)]
 mod admin_lifecycle;
 #[cfg(unix)]
@@ -16,6 +20,7 @@ mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod agent_workspaces_routed;
 mod chat_launch;
+mod dispatch_mutex_refresh;
 mod fixture_database;
 mod hook_session_end_termination;
 
@@ -355,6 +360,8 @@ mod mcp_gateway;
 mod mem2_dispatch_gateway;
 mod memory_cutover;
 mod memory_dream;
+#[cfg(unix)]
+mod memory_native;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -409,7 +416,10 @@ mod mcp_proxy_compat;
 mod mcp_registry_hook;
 #[path = "mcp_registry_management.rs"]
 mod mcp_registry_management;
+mod mcp_spawn_capabilities;
 mod mcp_spawn_preview;
+#[path = "mcp_tool_results.rs"]
+mod mcp_tool_results;
 
 #[path = "mcp_resolve.rs"]
 mod mcp_resolve;
@@ -548,6 +558,10 @@ mod oneshot_start_proof;
 
 #[path = "oneshot_status_read.rs"]
 mod oneshot_status_read;
+
+mod oneshot_secrets;
+#[path = "oneshot_token_ledger.rs"]
+mod oneshot_token_ledger;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;

@@ -39,6 +39,12 @@ pub fn prepare_deferred_grok_pretool_flush(
 pub trait DeferredMaterialization: Send + Sync {
     fn has_deferred_help_activation<'a>(&'a self, event: &'a HookEvent) -> BoxFut<'a, bool>;
 
+    /// Takes the start an earlier hook of the session left unfinished. On `true` the caller
+    /// activates, which is that start's one repeat.
+    fn take_unfinished_start<'a>(&'a self, _event: &'a HookEvent) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
+
     fn activate<'a>(
         &'a self,
         event: &'a mut HookEvent,
@@ -90,7 +96,10 @@ pub fn flush_deferred_session_materialization<'a>(
     Box::pin(async move {
         const MATERIALIZED: &str = "_session_just_materialized";
         let just_materialized = event.metadata.remove(MATERIALIZED) == Some(Value::Bool(true));
-        if !just_materialized && !cx.has_deferred_help_activation(event).await {
+        if !just_materialized
+            && !cx.has_deferred_help_activation(event).await
+            && !cx.take_unfinished_start(event).await
+        {
             return Ok(None);
         }
 

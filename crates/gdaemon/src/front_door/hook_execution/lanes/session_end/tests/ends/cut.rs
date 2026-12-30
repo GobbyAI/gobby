@@ -36,6 +36,7 @@ use crate::hook_handlers::composer::end_ports::{
 use crate::hook_handlers::session_end::SessionEndTerminal;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::hook_receipt_ack::HubReceiptAck;
+use crate::lifecycle::ownership::ProcessorOwner;
 use crate::lifecycle::stop::control::StopControl;
 #[cfg(unix)]
 use crate::lifecycle::worker_exchange::ExchangeDriver;
@@ -49,6 +50,8 @@ use crate::periodic::unhealthy_agents::SweepHost;
 use crate::startup::progress::StartupProgress;
 use crate::unhealthy_ports;
 
+mod held_run;
+mod run_cleanup;
 #[cfg(unix)]
 mod snapshot;
 mod stop_join;
@@ -470,6 +473,16 @@ struct SweepPanes {
 }
 
 impl UnhealthyPorts for SweepPanes {
+    fn prepare_session_retirement(
+        &self,
+        session_id: Uuid,
+    ) -> Option<Box<dyn FnOnce() + Send + '_>> {
+        self.host
+            .as_ref()?
+            .ports
+            .prepare_session_retirement(session_id)
+    }
+
     fn terminal(&self, run: Uuid, terminal: Uuid) -> Box<dyn RunTerminal + '_> {
         assert_eq!((run, terminal), (uuid(RUN), uuid(PANE)));
         Box::new(SweepPane {
@@ -503,7 +516,7 @@ async fn sweep_with_pane(
     deliveries: Arc<Deliveries>,
 ) -> anyhow::Result<Vec<Uuid>> {
     let handles = handles(Arc::clone(&fixture.pool), &fixture.homes);
-    sweep_over(fixture, present, deliveries, handles).await
+    sweep_over(fixture, present, deliveries, handles, None).await
 }
 
 async fn sweep_over(
@@ -511,10 +524,14 @@ async fn sweep_over(
     present: bool,
     deliveries: Arc<Deliveries>,
     handles: LaneHandles,
+    processor: Option<Arc<Processor>>,
 ) -> anyhow::Result<Vec<Uuid>> {
     let mut extensions = Extensions::new();
     extensions.insert(handles);
     extensions.insert::<Arc<dyn CompletionDelivery>>(deliveries);
+    if let Some(processor) = processor {
+        extensions.insert(ProcessorOwner::Native(processor));
+    }
     unhealthy_ports::install(&mut extensions);
     let host = extensions.get::<SweepHost>().context("the sweep's host")?;
     let sessions = host.sessions.clone();
@@ -2292,7 +2309,7 @@ fn an_archived_end_leaves_the_dead_runs_settlement_to_the_sweep() -> anyhow::Res
         let (drain, _) = archive_end_after_a_later_turn(&fixture).await?;
         let deliveries = Arc::new(Deliveries::default());
         let (ended, _) = with_spawn_worker(&fixture, async |handles| {
-            sweep_over(&fixture, false, Arc::clone(&deliveries), handles).await
+            sweep_over(&fixture, false, Arc::clone(&deliveries), handles, None).await
         })
         .await?;
         let settled = rows(&fixture).await?;

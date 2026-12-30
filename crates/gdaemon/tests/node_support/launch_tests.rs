@@ -2,7 +2,9 @@
 #[cfg(unix)]
 use super::*;
 #[cfg(unix)]
-use gobby_daemon::node_commands::{CONTRACT_VERSION, PromptTransport, SpawnPayload};
+use gobby_daemon::chat_hosts::claude::NO_ENDPOINT_KEY;
+#[cfg(unix)]
+use gobby_daemon::node_commands::{CONTRACT_VERSION, DroidMode, PromptTransport, SpawnPayload};
 #[cfg(unix)]
 use gobby_daemon::nodes::agents::{
     agy_gate::ensure_agy_support_within,
@@ -16,6 +18,8 @@ use gobby_daemon::nodes::agents::{
 #[cfg(unix)]
 use std::collections::BTreeMap;
 #[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -25,6 +29,10 @@ mod command_tests;
 #[cfg(unix)]
 #[path = "codex_prompt_tests.rs"]
 mod codex_prompt_tests;
+
+#[cfg(unix)]
+#[path = "model_lookup_tests.rs"]
+mod model_lookup_tests;
 
 #[cfg(unix)]
 #[test]
@@ -203,7 +211,7 @@ macro_rules! command_case {
         fn $test() -> Result<()> {
             let case = CommandCase::new($name)?;
             let environment = case.environment()?;
-            let mut actual = build_command(
+            let actual = build_command(
                 &case.payload,
                 &case.cwd,
                 &case.home,
@@ -211,9 +219,6 @@ macro_rules! command_case {
                 &environment.env,
             )?;
             let expected = serde_json::from_value::<Vec<String>>(case.expected["command"].clone())?;
-            if case.payload.provider == "claude" {
-                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
-            }
             assert_eq!(
                 actual, expected,
                 "{} command differs from the frozen oracle",
@@ -287,16 +292,13 @@ fn unmarked_python_remote_launch_matches_the_legacy_argv_for_each_mode() -> Resu
                 *flag = "--prompt-interactive".to_owned();
             }
             let environment = case.environment()?;
-            let mut actual = build_command(
+            let actual = build_command(
                 &case.payload,
                 &case.cwd,
                 &case.home,
                 &case.sandbox,
                 &environment.env,
             )?;
-            if provider == "claude" {
-                check_claude_settings(&mut actual, &expected, &case.home, &environment.env)?;
-            }
             if actual != expected {
                 mismatches.push((provider, mode, name, expected, actual));
             }
@@ -367,14 +369,28 @@ fn provider_env_layers() -> Result<()> {
         let name = entry["name"].as_str().context("case name")?;
         let case = CommandCase::new(name)?;
         let actual = case.environment()?;
-        assert_eq!(
-            actual.env,
-            serde_json::from_value::<BTreeMap<String, String>>(case.expected["env"].clone())?,
-            "{name}: environment"
+        let mut env: BTreeMap<String, String> =
+            serde_json::from_value(case.expected["env"].clone())?;
+        // The frozen corpus predates the host-owned terminal values in the launch map.
+        env.extend(
+            ["TERM", "COLORTERM", "GTERM_ENV"]
+                .into_iter()
+                .zip(TERMINAL_ENVIRONMENT)
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
         );
+        let mut argv_prefix: Vec<String> =
+            serde_json::from_value(case.expected["argv_prefix"].clone())?;
+        if case.payload.api_base.is_some() {
+            // Python leaves the daemon's other credentials with a run on another server.
+            for key in other_credentials(&case.payload.provider) {
+                env.remove(*key);
+                let end = argv_prefix.len() - 1;
+                argv_prefix.splice(end..end, ["-u".to_owned(), (*key).to_owned()]);
+            }
+        }
+        assert_eq!(actual.env, env, "{name}: environment");
         assert_eq!(
-            actual.argv_prefix,
-            serde_json::from_value::<Vec<String>>(case.expected["argv_prefix"].clone())?,
+            actual.argv_prefix, argv_prefix,
             "{name}: denied ambient unsets"
         );
         assert!(!actual.env.contains_key("GOBBY_AGENT_API_TOKEN"), "{name}");
@@ -383,6 +399,137 @@ fn provider_env_layers() -> Result<()> {
             Some("reserved-session")
         );
     }
+    Ok(())
+}
+
+/// What a provider reads a key or a sign-in from besides the variable of its server's key.
+#[cfg(unix)]
+fn other_credentials(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        "codex" => &["CODEX_API_KEY"],
+        "grok" => &["GROK_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// The daemon's own key goes only to the provider's own server.
+#[cfg(unix)]
+#[test]
+fn a_run_on_another_server_gets_only_that_servers_key() -> Result<()> {
+    const OWN: &str = "synthetic-server-key";
+    const DAEMON: &str = "synthetic-daemon-key";
+    for (name, variable) in [
+        ("claude-fresh", "ANTHROPIC_AUTH_TOKEN"),
+        ("codex-fresh", "OPENAI_API_KEY"),
+        ("grok-agent", "XAI_API_KEY"),
+        ("droid-exec", "FACTORY_API_KEY"),
+    ] {
+        for (token, expected) in [
+            (Some(OWN), OWN),
+            (Some(""), NO_ENDPOINT_KEY),
+            (None, NO_ENDPOINT_KEY),
+        ] {
+            let mut case = CommandCase::new(name)?;
+            case.payload.api_token = token.map(str::to_owned);
+            let others = other_credentials(&case.payload.provider);
+            let names: Vec<&str> = others.iter().copied().chain([variable]).collect();
+            for key in &names {
+                case.sandbox.env.insert((*key).into(), DAEMON.into());
+                case.fixture["ambient"][*key] = json!(DAEMON);
+            }
+            let actual = case.environment()?;
+            let report = r#"for k in "$@"; do /usr/bin/printenv "$k" || echo absent; done"#;
+            // The host's child inherits the daemon's environment below the launch's own.
+            let output = std::process::Command::new(&actual.argv_prefix[0])
+                .args(&actual.argv_prefix[1..])
+                .args(["/bin/sh", "-c", report, "report"])
+                .args(&names)
+                .env_clear()
+                .envs(names.iter().map(|key| (*key, DAEMON)))
+                .envs(&actual.env)
+                .output()?;
+            assert!(output.status.success(), "{name}: the report failed");
+            assert_eq!(
+                String::from_utf8(output.stdout)?,
+                "absent\n".repeat(others.len()) + expected + "\n",
+                "{name}: {names:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const TERMINAL_ENVIRONMENT: [&str; 3] = ["xterm-256color", "truecolor", "1"];
+
+#[cfg(unix)]
+fn terminal_environment(case_name: &str) -> Result<[Option<String>; 3]> {
+    let mut case = CommandCase::new(case_name)?;
+    case.payload.extra_env.extend([
+        ("TERM".into(), "fixture-term".into()),
+        ("COLORTERM".into(), "fixture-colorterm".into()),
+        ("GTERM_ENV".into(), "fixture-host-marker".into()),
+    ]);
+    let mut env = case.environment()?.env;
+    let expected_path = case.expected["env"]["PATH"]
+        .as_str()
+        .context("fixture PATH")?;
+    assert_eq!(
+        env.get("PATH").map(String::as_str),
+        Some(expected_path),
+        "{case_name}: provider launch PATH"
+    );
+    Ok(["TERM", "COLORTERM", "GTERM_ENV"].map(|name| env.remove(name)))
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("claude-fresh")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("codex-fresh")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn grok_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("grok-terminal")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn droid_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("droid-interactive")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_launch_supplies_terminal_environment() -> Result<()> {
+    assert_eq!(
+        terminal_environment("agy-fresh")?,
+        TERMINAL_ENVIRONMENT.map(|value| Some(String::from(value)))
+    );
     Ok(())
 }
 
@@ -561,6 +708,8 @@ fn codex_prompt_placement() -> Result<()> {
 fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
     for name in ["claude-fresh", "claude-resume"] {
         let mut case = CommandCase::new(name)?;
+        case.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+        case.payload.prompt.clear();
         case.payload.provider_args = vec![
             "--add-dir".into(),
             "/opt/shared".into(),
@@ -621,28 +770,6 @@ fn claude_settings_fold_into_one_managed_payload() -> Result<()> {
 }
 
 #[cfg(unix)]
-fn check_claude_settings(
-    actual: &mut [String],
-    expected: &[String],
-    home: &Path,
-    launch: &BTreeMap<String, String>,
-) -> Result<()> {
-    let at = expected
-        .iter()
-        .position(|arg| arg == "--settings")
-        .context("oracle settings argument")?
-        + 1;
-    let expected_settings = expected.get(at).context("oracle settings payload")?;
-    let mut settings: Value = serde_json::from_str(expected_settings)?;
-    settings["disableAllHooks"] = json!(false);
-    settings["env"] = expected_claude_settings_env(home, launch)?;
-    let actual_settings = actual.get_mut(at).context("native settings payload")?;
-    assert_eq!(serde_json::from_str::<Value>(actual_settings)?, settings);
-    actual_settings.clone_from(expected_settings);
-    Ok(())
-}
-
-#[cfg(unix)]
 fn expected_claude_settings_env(home: &Path, launch: &BTreeMap<String, String>) -> Result<Value> {
     Ok(json!({
         "GOBBY_IS_SPAWNED_AGENT": launch.get("GOBBY_IS_SPAWNED_AGENT").context("spawn identity")?,
@@ -688,6 +815,8 @@ fn claude_settings_after_caller_override(
     inline_equals: bool,
 ) -> Result<(Value, Value)> {
     let mut case = CommandCase::new(name)?;
+    case.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    case.payload.prompt.clear();
     let mut environment = case.environment()?.env;
     let mut expected_env = expected_claude_settings_env(&case.home, &environment)?;
     let mut alternatives: serde_json::Map<String, Value> = expected_env
@@ -1066,6 +1195,21 @@ impl LaunchFixture {
             platform: srt_host_platform().into(),
         };
         let home = tree.path("gobby_home");
+        // These tests start after isolated workspace preparation registered the managed server.
+        let workspace_path = tree.path("workspace");
+        let entry = json!({"command": home.join("bin/gmcp"), "args": []});
+        fs::write(
+            workspace_path.join(".mcp.json"),
+            serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
+        )?;
+        if payload.provider == "claude" {
+            fs::write(
+                context.home.join(".claude.json"),
+                serde_json::to_vec(&json!({
+                    "projects": {workspace_path.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
+                }))?,
+            )?;
+        }
         let host = fake_gterm::FakeGterm::start(&home).await?;
         let agents = Arc::new(NodeAgents::open(&home)?);
         {
@@ -1157,19 +1301,7 @@ async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() ->
     let mut fixture = LaunchFixture::new().await?;
     let (gcode, _) = fixture.code_index_probe_paths()?;
     let home = &fixture.agents.home;
-    let workspace = fixture.tree.path("workspace");
     fixture.payload.workspace.mode = gobby_daemon::node_commands::SpawnMode::Worktree;
-    let entry = json!({"command": home.join("bin/gmcp"), "args": []});
-    fs::write(
-        workspace.join(".mcp.json"),
-        serde_json::to_vec(&json!({"mcpServers": {"gobby": entry}}))?,
-    )?;
-    fs::write(
-        fixture.context.home.join(".claude.json"),
-        serde_json::to_vec(&json!({
-            "projects": {workspace.to_string_lossy(): {"mcpServers": {"gobby": entry}}}
-        }))?,
-    )?;
     let probe = home.join("probe-ran");
     let raw_output = "private fixture probe output";
     executable(
@@ -1216,7 +1348,9 @@ async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() ->
 #[cfg(unix)]
 #[tokio::test]
 async fn launch_spawns_and_commits() -> Result<()> {
-    let fixture = LaunchFixture::new().await?;
+    let mut fixture = LaunchFixture::new().await?;
+    fixture.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    fixture.payload.prompt.clear();
     fixture.launch().await?;
     let requests = fixture.host.requests();
     let spawn = requests
@@ -1287,6 +1421,279 @@ async fn launch_spawns_and_commits() -> Result<()> {
     ] {
         assert!(!fs::read_to_string(path)?.contains(token));
     }
+    Ok(())
+}
+
+/// The run may reach its endpoint. The sandbox sends the endpoint's key only there and the
+/// daemon's own key only to the provider. Python sends each key to both.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_opens_and_masks_the_endpoint_it_runs_on() -> Result<()> {
+    const HOST: &str = "models.example.test";
+    let mut fixture = LaunchFixture::new().await?;
+    for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] {
+        fixture
+            .context
+            .ambient
+            .insert(key.into(), "synthetic-provider-key".into());
+    }
+    let base = format!("https://{}:8443/v1", HOST.to_uppercase());
+    let key = "synthetic-endpoint-key";
+    // The daemon's own address does not replace the endpoint's.
+    let other = "https://ambient.example.test".to_owned();
+    fixture
+        .context
+        .ambient
+        .insert("ANTHROPIC_BASE_URL".into(), other);
+    fixture.payload.api_base = Some(base.clone());
+    fixture.payload.api_token = Some(key.into());
+    fixture.launch().await?;
+    let requests = fixture.host.requests();
+    let spawn = requests
+        .iter()
+        .find(|request| request["method"] == "spawn")
+        .context("a spawn request")?;
+    assert_eq!(spawn["env"]["ANTHROPIC_BASE_URL"], base);
+    assert!(
+        spawn["env"]["ANTHROPIC_AUTH_TOKEN"] == key,
+        "the provider gets another key"
+    );
+    let settings = fixture.tree.path("run_root").join("assets/settings.json");
+    let settings: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    let domains = settings["network"]["allowedDomains"]
+        .as_array()
+        .context("allowed domains")?;
+    assert!(domains.contains(&json!(HOST)), "the endpoint is blocked");
+    assert_eq!(
+        settings["credentials"]["envVars"],
+        json!([
+            {
+                "name": "ANTHROPIC_API_KEY",
+                "mode": "mask",
+                "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
+            },
+            {
+                "name": "ANTHROPIC_AUTH_TOKEN",
+                "mode": "mask",
+                "injectHosts": [HOST],
+            },
+        ])
+    );
+    assert!(spawn["env"].get("ANTHROPIC_API_KEY").is_none());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_without_an_endpoint_masks_its_keys_for_the_provider() -> Result<()> {
+    let mut fixture = LaunchFixture::new().await?;
+    // The fixture's payload names an endpoint.
+    fixture.payload.api_base = None;
+    fixture.payload.api_token = None;
+    fixture.context.ambient.remove("ANTHROPIC_API_KEY");
+    fixture.context.ambient.insert(
+        "ANTHROPIC_AUTH_TOKEN".into(),
+        "synthetic-provider-key".into(),
+    );
+    fixture.launch().await?;
+    let settings = fixture.tree.path("run_root").join("assets/settings.json");
+    let settings: Value = serde_json::from_slice(&fs::read(settings)?)?;
+    assert_eq!(
+        settings["credentials"]["envVars"],
+        json!([{
+            "name": "ANTHROPIC_AUTH_TOKEN",
+            "mode": "mask",
+            "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
+        }])
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn droid_launch_fixture(mode: DroidMode, resume: Option<&str>) -> Result<LaunchFixture> {
+    let mut fixture = LaunchFixture::new().await?;
+    executable(&fixture.tree.path("bin").join("droid"), "exit 0")?;
+    fixture.payload.provider = "droid".into();
+    fixture.payload.droid_mode = mode;
+    fixture.payload.resume_session_id = resume.map(str::to_owned);
+    Ok(fixture)
+}
+
+#[cfg(unix)]
+fn droid_settings_path(fixture: &LaunchFixture) -> PathBuf {
+    fixture
+        .tree
+        .path("run_root")
+        .join("assets/droid-settings.json")
+}
+
+#[cfg(unix)]
+fn droid_settings_fixture(path: &Path) -> Result<()> {
+    // Seed only the node-owned asset. The regular launch fixture drives the
+    // shared host lifecycle while Droid admission remains closed.
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path.parent().context("settings directory")?)?;
+    fs::write(path, br#"{"hooks":{"hooksDisabled":false}}"#)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn check_droid_refusal(fixture: &LaunchFixture, detail: &str) -> Result<()> {
+    let failure = launch_with(
+        &fixture.agents,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.tree.path("workspace"),
+    )
+    .await
+    .expect_err("unwitnessed Droid launch must refuse");
+    assert_eq!(failure.reason, ExitReason::PrepareFailed);
+    assert_eq!(failure.detail, detail);
+    assert!(!droid_settings_path(fixture).exists());
+    assert!(
+        !fixture
+            .host
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "spawn")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_exec_refuses_while_prompt_transport_is_unverified() -> Result<()> {
+    let mut fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.set_private_prompt();
+    check_droid_refusal(&fixture, "droid_exec_stdin_unverified").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_exec_with_empty_private_prompt_still_refuses() -> Result<()> {
+    let mut fixture = droid_launch_fixture(DroidMode::Exec, None).await?;
+    fixture.payload.prompt_transport = Some(PromptTransport::PrivateV1);
+    fixture.payload.prompt.clear();
+    check_droid_refusal(&fixture, "droid_exec_stdin_unverified").await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_interactive_refuses_before_contacting_terminal_host() -> Result<()> {
+    for (resume, prompt) in [
+        (None, ""),
+        (None, "synthetic initial prompt"),
+        (Some("fixture-resume"), ""),
+        (Some("fixture-resume"), "synthetic follow-up prompt"),
+    ] {
+        for transport in [None, Some(PromptTransport::PrivateV1)] {
+            let mut fixture = droid_launch_fixture(DroidMode::Interactive, resume).await?;
+            fixture.payload.prompt = prompt.into();
+            fixture.payload.prompt_transport = transport;
+            check_droid_refusal(&fixture, "droid_interactive_settings_unverified").await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_refused_commit_removes_settings_after_aborting_child() -> Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let path = droid_settings_path(&fixture);
+    droid_settings_fixture(&path)?;
+    fixture.host.reject_next_commit();
+    let failure = launch_with(
+        &fixture.agents,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.tree.path("workspace"),
+    )
+    .await
+    .expect_err("fake host refused commit");
+    assert_eq!(failure.reason, ExitReason::LaunchFailed);
+    assert!(
+        fixture
+            .host
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "spawn")
+    );
+    assert!(!path.exists(), "remove settings after the aborted start");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_ambiguous_start_keeps_settings_until_exact_absence() -> Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let path = droid_settings_path(&fixture);
+    droid_settings_fixture(&path)?;
+    fixture.host.lose_next_commit_reply();
+    let failure = launch_with(
+        &fixture.agents,
+        &fixture.context,
+        &fixture.payload.run_id,
+        &fixture.payload,
+        &fixture.tree.path("workspace"),
+    )
+    .await
+    .expect_err("fake host lost the commit reply and refused the retry");
+    assert_eq!(failure.reason, ExitReason::LaunchFailed);
+    assert!(path.exists(), "an ambiguous start must retain ownership");
+    {
+        let mut state = fixture.agents.state.lock().await;
+        state.acknowledge_exit(&fixture.payload.run_id);
+        state.commit(&fixture.agents.home, &fixture.agents.changed)?;
+    }
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    assert!(path.exists(), "report acknowledgement does not prove exit");
+    reconcile(&reopened).await?;
+    assert!(!path.exists(), "exact inventory absence permits cleanup");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_lost_exit_event_retires_settings_on_reconcile() -> Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let path = droid_settings_path(&fixture);
+    droid_settings_fixture(&path)?;
+    fixture.launch().await?;
+    fixture.host.clear_inventory();
+
+    let reopened = NodeAgents::open(&fixture.agents.home)?;
+    assert!(
+        path.exists(),
+        "startup keeps an owned artifact before inventory"
+    );
+    reconcile(&reopened).await?;
+    assert!(!path.exists(), "inventory recovers the missing exit event");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn droid_startup_sweep_removes_orphan_settings_and_preserves_owned_settings() -> Result<()> {
+    let fixture = LaunchFixture::new().await?;
+    let owned = droid_settings_path(&fixture);
+    droid_settings_fixture(&owned)?;
+    fixture.launch().await?;
+    let orphan = fixture
+        .agents
+        .home
+        .join("run/sandbox/orphan-run_01/assets/droid-settings.json");
+    droid_settings_fixture(&orphan)?;
+
+    NodeAgents::open(&fixture.agents.home)?;
+
+    assert!(!orphan.exists(), "startup sweeps unowned runtime settings");
+    assert!(owned.is_file(), "startup keeps settings owned by a run");
     Ok(())
 }
 
@@ -1776,6 +2183,52 @@ async fn record_grok_terminal_exit(fixture: &LaunchFixture) -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn launch_cancelled_during_preflight_removes_the_original_prompt() -> Result<()> {
+    let fixture = LaunchFixture::build(true).await?;
+    let (entered, release) = fixture.policy.as_ref().context("preflight barrier")?;
+    let prompt = fixture
+        .agents
+        .home
+        .join(format!("node/prompts/{}.md", fixture.payload.run_id));
+    let cancel = async {
+        let result = tokio::time::timeout(Duration::from_secs(45), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(10));
+            while !entered.try_exists()? {
+                poll.tick().await;
+            }
+            let mode = file_mode(&prompt);
+            fixture
+                .agents
+                .state
+                .lock()
+                .await
+                .cancelled
+                .insert(fixture.payload.run_id.clone(), u64::MAX);
+            mode
+        })
+        .await;
+        fs::write(release, [])?;
+        result.context("waiting for sandbox preflight")?
+    };
+
+    let (launched, mode) = tokio::join!(fixture.launch(), cancel);
+
+    assert!(!prompt.try_exists()?, "remove the cancelled prompt");
+    assert_eq!(mode?, 0o600);
+    let error = launched.expect_err("cancelled launch must refuse before host contact");
+    assert!(error.to_string().contains("preparation cancelled"));
+    assert!(
+        !fixture
+            .host
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "spawn")
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn launch_removes_prompt_file() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
     fixture.launch().await?;
@@ -1871,8 +2324,8 @@ async fn launch_aborts_prepared_child_on_commit_failure() -> Result<()> {
 #[tokio::test]
 async fn launch_trust_failure_only_warns() -> Result<()> {
     let fixture = LaunchFixture::new().await?;
-    // A directory at the store path forces a real I/O failure without chmod/root assumptions.
-    fs::create_dir_all(fixture.context.home.join(".claude.json"))?;
+    // Block the trust write while leaving the registered project readable by launch preflight.
+    fs::write(fixture.context.home.join(".claude.json.lock"), [])?;
     fixture.launch().await?;
     assert!(
         fixture

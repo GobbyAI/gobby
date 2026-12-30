@@ -130,7 +130,7 @@ pub fn semantic_search(ctx: &Context, query: &str, limit: usize) -> Vec<(String,
         return Vec::new();
     }
     let Some(embedding_source) = embedding_source_from_context(ctx) else {
-        log::warn!(
+        tracing::warn!(
             "semantic vector search skipped: {}",
             SearchError::MissingEmbeddingConfig
         );
@@ -149,14 +149,14 @@ pub(crate) fn semantic_search_with_source(
     limit: usize,
 ) -> Vec<(String, f64)> {
     let Some(qdrant_config) = &ctx.qdrant else {
-        log::warn!(
+        tracing::warn!(
             "semantic vector search skipped: {}",
             SearchError::MissingQdrantConfig
         );
         return Vec::new();
     };
     let Some(embedding) = embed_query_with_source(embedding_source, query) else {
-        log::warn!(
+        tracing::warn!(
             "semantic vector search skipped: {}",
             SearchError::QueryEmbeddingFailed
         );
@@ -175,7 +175,7 @@ pub(crate) fn semantic_search_with_source(
 
     for (project_id, error) in failures {
         if hits.is_empty() || project_id != ctx.project_id {
-            log::warn!("semantic vector search degraded for project {project_id}: {error}");
+            tracing::warn!("semantic vector search degraded");
         } else {
             log::debug!("overlay semantic vectors unavailable for project {project_id}: {error}");
         }

@@ -8,7 +8,7 @@ use super::{
     Adoption, CONNECT_RETRY, HostFailure, HostInfo, HostOptions, Inner, OwnedHost, READY_DEADLINE,
     SpawnedHost, control_failure, pre_io, spawn,
 };
-use crate::control::ControlClient;
+use crate::control::{ControlClient, ControlError};
 
 /// Dial and authenticate a running host's control socket within `READY_DEADLINE`.
 /// It never spawns a host.
@@ -55,6 +55,7 @@ pub(super) async fn adopt_or_spawn(
             // Never launch a second candidate while that process is alive.
             if child.is_none() {
                 *child = Some(spawn(inner).await?);
+                inner.record_spawn();
             }
             let Some(host) = child.as_ref().filter(|host| host.is_owned()) else {
                 return Err(HostFailure::Stopped);
@@ -114,6 +115,9 @@ async fn authenticate(
     spawned_pid: Option<u32>,
 ) -> Result<Adoption, HostFailure> {
     let adoption = handshake(&inner.options, stream, adopted, spawned_pid).await?;
+    if let Some(client) = &adoption.0 {
+        inner.record_greeting(client.frame_protocol_version(), client.capabilities());
+    }
     let bindings = inner.authority.bindings(&adoption.1.epoch).await?;
     if bindings
         .iter()
@@ -131,17 +135,12 @@ pub(super) async fn handshake(
     adopted: bool,
     spawned_pid: Option<u32>,
 ) -> Result<Adoption, HostFailure> {
-    let token = tokio::fs::read_to_string(options.socket_dir.join("gterm-control.token"))
+    let (mut client, hello) = ControlClient::hello_local(&options.socket_dir, stream)
         .await
-        .map_err(|_| HostFailure::TokenMismatch)?;
-    if token.trim().is_empty() {
-        return Err(HostFailure::TokenMismatch);
-    }
-    let mut client = ControlClient::new(stream);
-    let hello = client
-        .hello(token.trim())
-        .await
-        .map_err(|error| control_failure(error, false))?;
+        .map_err(|error| match error {
+            ControlError::NotAuthenticated => HostFailure::TokenMismatch,
+            error => control_failure(error, false),
+        })?;
     let ping = client
         .ping()
         .await

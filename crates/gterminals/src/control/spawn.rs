@@ -42,6 +42,15 @@ pub struct SpawnPrepared {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
     pub async fn spawn(&mut self, request: &SpawnRequest) -> Result<SpawnPrepared, ControlError> {
+        self.spawn_themed(request, None).await
+    }
+
+    /// [`Self::spawn`] for a child that starts on the colours of the host's pane `theme_from`.
+    pub async fn spawn_themed(
+        &mut self,
+        request: &SpawnRequest,
+        theme_from: Option<&str>,
+    ) -> Result<SpawnPrepared, ControlError> {
         if request.clear_env
             && self.host_epoch.is_some()
             && !self
@@ -51,8 +60,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         {
             return Err(ControlError::UnsupportedCleanSpawnEnvironment);
         }
-        let fields = serde_json::to_value(request)
+        let mut fields = serde_json::to_value(request)
             .map_err(|err| ControlError::Malformed(err.to_string()))?;
+        if let Some(pane) = theme_from {
+            fields["theme_from"] = json!(pane);
+        }
         let reply = self.mutating("spawn", fields).await?;
         Ok(SpawnPrepared {
             host_terminal_id: reply_str(&reply, "host_terminal_id")?,

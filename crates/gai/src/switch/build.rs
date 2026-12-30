@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use gobby_core::{
     config::EmbeddingConfig,
-    embedding_generation::{CollectionNameResolver, ProjectionChangeKind, SwitchJournal},
+    embedding_generation::{
+        CollectionNameResolver, ProjectionChangeKind, SwitchJournal, SwitchPhase,
+    },
     qdrant::{self, VectorCollectionSchema},
 };
 
@@ -23,14 +25,17 @@ impl NativeSwitchRunner {
         control: &SwitchControl,
     ) -> Result<(), String> {
         let expected = named_collections(names);
-        if !journal.physical_names.is_empty() && journal.physical_names != expected {
+        if journal.physical_names.is_empty() {
+            // Arm the durable writer targets before reading the replay baseline.
+            journal.physical_names = expected;
+            self.persist(journal).await?;
+            journal.caught_up_watermark = self.state.watermark().await.map_err(message)?;
+            self.persist(journal).await?;
+        } else if journal.physical_names != expected {
             return Err("Embedding switch recorded unexpected staging names".into());
         }
-        // Arm the durable writer targets before waiting for the protected watermark.
-        journal.physical_names = expected;
-        self.persist(journal).await?;
-        journal.caught_up_watermark = self.state.watermark().await.map_err(message)?;
-        self.persist(journal).await?;
+        // A resumed fill reuses staged collections, so their older points
+        // still need tombstones after the persisted watermark.
 
         for name in names.physical_names.values() {
             if control.is_abort_requested() {
@@ -38,7 +43,7 @@ impl NativeSwitchRunner {
             }
             let collection = name.clone();
             let size = journal.target_dim as usize;
-            self.qdrant(move |qdrant| {
+            self.qdrant(SwitchPhase::Building, move |qdrant| {
                 let aliases = qdrant::list_aliases(qdrant).map_err(message)?;
                 require_unaliased(&aliases, &collection)?;
                 let expected = VectorCollectionSchema {

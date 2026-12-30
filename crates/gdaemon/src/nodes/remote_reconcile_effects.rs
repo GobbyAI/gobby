@@ -311,31 +311,68 @@ pub async fn apply_absent_started(
     attempt_generation: i32,
     _inputs: DeadReasonInputs,
 ) -> Result<Option<AbsentSettled>, RunReadError> {
+    hold_absent(pool, row, attempt_generation, AbsentHold::Started).await?;
+    Ok(None)
+}
+
+/// A pending attempt without a recorded launch epoch needs a hold even if the node cannot reply.
+pub(crate) async fn hold_absent_without_epoch(
+    pool: &Pool,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+) -> Result<bool, RunReadError> {
+    hold_absent(
+        pool,
+        row,
+        attempt_generation,
+        AbsentHold::PendingWithoutEpoch,
+    )
+    .await
+}
+
+enum AbsentHold {
+    Started,
+    PendingWithoutEpoch,
+}
+
+async fn hold_absent(
+    pool: &Pool,
+    row: AbsentTerminal,
+    attempt_generation: i32,
+    reason: AbsentHold,
+) -> Result<bool, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
         let Some(run) = lock_run(tx, row.run_id).await? else {
-            return Ok(None);
+            return Ok(false);
         };
         if run.recovery_protected
             || !run.active
             || run.machine_id != row.machine_id
             || run.terminal_id != Some(row.terminal_id)
         {
-            return Ok(None);
+            return Ok(false);
         }
         let Some(terminal) = get_for_update(tx, row.terminal_id).await? else {
-            return Ok(None);
+            return Ok(false);
+        };
+        let eligible = match reason {
+            AbsentHold::Started => matches!(
+                terminal.state,
+                State::Live | State::Orphaned | State::Exited
+            ),
+            AbsentHold::PendingWithoutEpoch => {
+                terminal.state == State::Pending && terminal.host_epoch.is_none()
+            }
         };
         if terminal.machine_id == row.machine_id
             && terminal.agent_run_id == Some(row.run_id)
             && terminal.attempt_generation == attempt_generation
-            && matches!(
-                terminal.state,
-                State::Live | State::Orphaned | State::Exited
-            )
+            && eligible
         {
             gobby_agents::remote_stop::hold_in(tx, row.run_id, &terminal).await?;
+            return Ok(true);
         }
-        Ok(None)
+        Ok(false)
     })
     .await
 }
@@ -635,11 +672,10 @@ async fn settle_exact_stop(
             return Ok(None);
         }
         let held = run_workspace_held_in(tx, row.run_id).await?;
-        if held {
-            let matched = record_terminal_stopped_in(tx, row.run_id, &terminal).await?;
-            if !matched || !authority.permits_release() {
-                return Ok(None);
-            }
+        // A released marker no longer holds, but its checkout still waits for this proof.
+        let matched = record_terminal_stopped_in(tx, row.run_id, &terminal).await?;
+        if held && (!matched || !authority.permits_release()) {
+            return Ok(None);
         }
         let (dead, run_state) = if run.active {
             let dead_run = dead_terminal_run(tx, row.run_id, &inputs).await?;

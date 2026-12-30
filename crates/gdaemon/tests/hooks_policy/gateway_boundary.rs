@@ -7,17 +7,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, ensure};
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::route_family::BoxFut;
-use gobby_daemon::front_door::hook_runtime::policy::{PolicySeams, rule_pass};
+use gobby_daemon::front_door::hook_runtime::policy::{PolicySeams, adapter_execution, rule_pass};
 use gobby_daemon::mcp::dispatch::{CallContext, CanonicalCall, PolicyError, PolicyOutcome};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::{ProxyContext, ProxyHooks, ProxyResult};
 use gobby_workflows::engine::pass::DeferredProxyHook;
 use serde_json::{Map, Value, json};
 
-use super::{GATE, GATEWAY_TOOL, MCP_SERVER, seams, seed_rule};
-use crate::hook_execution::{EXTERNAL, HUB, Hub, PROJECT, SESSION, uuid};
+use super::{GATE, GATEWAY_TOOL, MCP_SERVER, context, seams, seed_rule, tool};
+use crate::hook_execution::{Delivery, EXTERNAL, HUB, Hub, NODE_PROJECT, PROJECT, SESSION, uuid};
 
 const FAILURE_RULE: &str = "proxy-evaluation-failure";
 const FAILURE: &str = "Workflow evaluation failed: SeamUnavailable";
@@ -183,6 +184,154 @@ fn gateway_refuses_a_non_object_rewrite() -> Result<()> {
         matches!(decided, Err(PolicyError::Refused)),
         "non-object rewritten arguments are refused: {decided:?}"
     );
+    Ok(())
+}
+
+/// An agent that calls a tool of another project stays under the blocks of the global rules, of
+/// that project's rules and of its own agent definition.
+#[test]
+fn gateway_blocks_an_agents_call_into_another_project() -> Result<()> {
+    const AGENT_BLOCKED: &str = "fixture-agent-blocked-tool";
+    const GLOBAL_RULE: &str = "fixture-global-block";
+    const GLOBAL_BLOCKED: &str = "fixture-globally-blocked-tool";
+    const TARGET_RULE: &str = "fixture-target-block";
+    const TARGET_BLOCKED: &str = "fixture-target-blocked-tool";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", NODE_PROJECT)?;
+    for (rule, tool) in [(GLOBAL_RULE, GLOBAL_BLOCKED), (TARGET_RULE, TARGET_BLOCKED)] {
+        seed_rule(
+            &hub,
+            rule,
+            10,
+            json!({"event": "before_tool", "effects": [{
+                "type": "block",
+                "mcp_tools": [format!("{MCP_SERVER}:{tool}")],
+                "reason": "a synthetic block",
+            }]}),
+        )?;
+    }
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE rule_definitions SET project_id = NULL WHERE name = $1",
+        &[&GLOBAL_RULE],
+    )?;
+    seed_seat(
+        &hub,
+        &json!([]),
+        &json!([format!("{MCP_SERVER}:{AGENT_BLOCKED}")]),
+    )?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let decide = |tool: &str| {
+        let caller = CallContext::new(SESSION, Some(PROJECT.to_owned()));
+        let call = CanonicalCall {
+            tool: tool.to_owned(),
+            ..call()
+        };
+        runtime.block_on(passes.gateway.before(&caller, &call))
+    };
+
+    let free = decide(GATEWAY_TOOL);
+    assert!(matches!(free, Ok(PolicyOutcome::Allow)), "{free:?}");
+    for (tool, source) in [
+        (GLOBAL_BLOCKED, GLOBAL_RULE),
+        (TARGET_BLOCKED, TARGET_RULE),
+        (AGENT_BLOCKED, "agent-enforcement:fixture-seat"),
+    ] {
+        let decided = decide(tool);
+        let Ok(PolicyOutcome::Deny(payload)) = &decided else {
+            return Err(anyhow!("{source} blocks {tool}: {decided:?}"));
+        };
+        assert_eq!(payload["error_code"], "TOOL_BLOCKED", "{payload}");
+        let error = payload["error"].as_str().unwrap_or_default();
+        assert!(error.contains(&format!("[{source}]")), "{payload}");
+    }
+    Ok(())
+}
+
+/// The discovery routes check no rules, in Python either. An agent's search or recommendation is
+/// blocked at its PreToolUse hook, before any request, whatever `cwd` it names.
+#[test]
+fn hook_blocks_an_agents_tool_discovery_in_another_project() -> Result<()> {
+    const SEARCH: &str = "mcp__gobby__search_tools";
+    const RECOMMEND: &str = "mcp__gobby__recommend_tools";
+    const OWN_RULE: &str = "fixture-own-project-block";
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", NODE_PROJECT)?;
+    seed_rule(
+        &hub,
+        OWN_RULE,
+        10,
+        json!({"event": "before_tool", "effects": [{
+            "type": "block", "tools": [SEARCH], "reason": "a synthetic block",
+        }]}),
+    )?;
+    connect_readwrite_without_grant(hub.database.url())?.execute(
+        "UPDATE rule_definitions SET project_id = $1::text::uuid WHERE name = $2",
+        &[&NODE_PROJECT, &OWN_RULE],
+    )?;
+    seed_seat(&hub, &json!([RECOMMEND]), &json!([]))?;
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(
+        &hub,
+        &Arc::default(),
+        &Arc::default(),
+        passes.hook,
+    )?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    for (name, source) in [
+        (SEARCH, Some(OWN_RULE)),
+        (RECOMMEND, Some("agent-enforcement:fixture-seat")),
+        ("mcp__gobby__list_tools", None),
+    ] {
+        let mut input = tool(name, &hub);
+        input["tool_input"] = json!({"query": "inspect", "cwd": hub.project_dir});
+        let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, input).header(SESSION);
+        let hooked = runtime
+            .block_on(port.0.execute(delivery.admitted()))
+            .map_err(|error| anyhow!("the {name} delivery failed: {error:?}"))?;
+        let output = json!(hooked.response)["hookSpecificOutput"].clone();
+        match source {
+            Some(source) => {
+                assert_eq!(output["permissionDecision"], "deny", "{name}: {output}");
+                let reason = output["permissionDecisionReason"]
+                    .as_str()
+                    .unwrap_or_default();
+                assert!(reason.contains(&format!("[{source}]")), "{name}: {output}");
+            }
+            None => assert_ne!(output["permissionDecision"], "deny", "{name}: {output}"),
+        }
+    }
+    Ok(())
+}
+
+/// Puts the session on an agent definition that blocks these tools.
+fn seed_seat(hub: &Hub, tools: &Value, mcp_tools: &Value) -> Result<()> {
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    admin.execute(
+        "INSERT INTO agent_definitions (id, project_id, name, definition_json, enabled)
+         VALUES (gen_random_uuid(), NULL, 'fixture-seat', $1::text::jsonb, true)",
+        &[
+            &json!({"name": "fixture-seat", "prompts": {"agent": "fixture prompt"},
+                    "blocked_tools": tools, "blocked_mcp_tools": mcp_tools,
+                    "workflows": {"rule_selectors": {}}})
+            .to_string(),
+        ],
+    )?;
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)",
+        &[
+            &SESSION,
+            &json!({"_agent_type": "fixture-seat", "_agent_blocked_tools": tools,
+                    "_agent_blocked_mcp_tools": mcp_tools})
+            .to_string(),
+        ],
+    )?;
     Ok(())
 }
 

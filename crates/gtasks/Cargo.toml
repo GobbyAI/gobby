@@ -23,6 +23,7 @@ deadpool-postgres = { version = "0.14.2", features = ["rt_tokio_1"] }
 gobby-core = { path = "../gcore", features = ["daemon-git", "postgres-pool", "route-family", "search"] }
 gobby-plans = { path = "../gplans" }
 gobby-templates = { path = "../gtpl" }
+percent-encoding = "2.3"
 postgres = "0.19"
 regex = "1"
 schemars = "1.2"

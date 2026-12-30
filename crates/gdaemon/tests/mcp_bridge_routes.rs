@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use tower_service::Service;
 
 mod admission;
+mod operations;
 
 const BRIDGE: &str = "mcp-bridge";
 const TIMEOUTS: &str = "/api/mcp/bridge/tool-timeouts";

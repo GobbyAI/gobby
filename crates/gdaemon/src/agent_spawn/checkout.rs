@@ -1,3 +1,4 @@
+use gobby_agents::remote_stop::checkout_blocked_in;
 use gobby_agents::spawn_resume::ResolvedResume;
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use uuid::Uuid;
@@ -5,6 +6,8 @@ use uuid::Uuid;
 use crate::node_commands::SpawnMode;
 
 use super::request::SpawnArgs;
+
+const STOP_NOT_PROVEN: &str = "Checkout waits for the proven stop of an earlier run";
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Checkout {
@@ -78,9 +81,13 @@ pub(super) async fn resolve(
         if owner.is_some_and(|owner| owner != scope.actor && Some(owner) != resumed) {
             return Ok(Err("Existing checkout is owned by another session"));
         }
+        let cwd: String = row.try_get(0).map_err(RowError::from)?;
+        if checkout_blocked_in(tx, scope.machine, &cwd).await? {
+            return Ok(Err(STOP_NOT_PROVEN));
+        }
         return Ok(Ok(Checkout {
             mode: SpawnMode::Existing,
-            cwd: row.try_get(0).map_err(RowError::from)?,
+            cwd,
             worktree: worktree.map(|_| id),
             clone: clone.map(|_| id),
             branch: row.try_get(1).map_err(RowError::from)?,
@@ -98,6 +105,9 @@ pub(super) async fn resolve(
             .and_then(|resume| resume.target.workspace_path.as_deref())
             .unwrap_or(root)
     };
+    if mode == SpawnMode::None && checkout_blocked_in(tx, scope.machine, cwd).await? {
+        return Ok(Err(STOP_NOT_PROVEN));
+    }
     Ok(Ok(Checkout {
         mode,
         cwd: cwd.to_owned(),

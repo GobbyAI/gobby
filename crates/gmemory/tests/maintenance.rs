@@ -3,7 +3,10 @@
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -57,6 +60,16 @@ const CROSSREFS: &str =
 const CROSSREFS_EMPTY: &str =
     include_str!("../../../tests/contracts/v3/memory_crossrefs_rebuild_ok.json");
 const INVALIDATE: &str = include_str!("../../../tests/contracts/v3/memory_invalidate_ok.json");
+const INVALIDATE_ABSENT: &str = include_str!(
+    "../../../tests/contracts/v3/memory_admission_post_api_memories_invalidate_api_key.json"
+);
+const GRAPH_CLEAR_ABSENT: &str = include_str!(
+    "../../../tests/contracts/v3/memory_admission_post_api_memories_graph_clear_api_key.json"
+);
+const GRAPH_REBUILD_EMPTY: &str =
+    include_str!("../../../tests/contracts/v3/memory_graph_rebuild_ok.json");
+const GRAPH_REBUILD_INVALID: &str =
+    include_str!("../../../tests/contracts/v3/memory_graph_rebuild_background_invalid.json");
 const MCP_CROSSREFS: &str =
     include_str!("../../../tests/contracts/v3/memory_mcp_rebuild_crossrefs_ok.json");
 const MCP_CROSSREFS_SEED: &str =
@@ -826,12 +839,13 @@ async fn reconcile_and_reindex_match_python() {
     let db = Arc::new(database().await);
     let (unconfigured, _) = fixture(&db, None).await;
     let mut differences = Vec::new();
-    for case in [RECONCILE_DRY, RECONCILE_INVALID, REINDEX_ABSENT] {
+    for case in [RECONCILE_DRY, RECONCILE_INVALID] {
         compare(&unconfigured, case, &[], &mut differences).await;
     }
     let empty_vectors = Vectors::start(Arc::clone(&db), &[]).await;
     let (configured, context) = fixture(&db, Some(&empty_vectors)).await;
     compare(&configured, REINDEX, &[], &mut differences).await;
+    compare(&configured, REINDEX_ABSENT, &[], &mut differences).await;
     compare_mcp(&context, MCP_REINDEX, &[], &mut differences).await;
     assert!(
         differences.is_empty(),
@@ -998,14 +1012,13 @@ async fn native_mcp_crossrefs_rebuild_persists_edge() {
         ..ToolContext::default()
     };
     let memory = Mem2Tools::new(family);
-    let result = timeout(BUDGET, memory.invoke(tool, &caller, arguments))
+    let result = timeout(BUDGET, memory.invoke(tool, &caller, arguments.clone()))
         .await
         .expect("MCP crossrefs deadline")
         .expect("native MCP crossrefs");
     let mut expected = recording["response"]["result"].clone();
     expected["success"] = recording["response"]["success"].clone();
     expected["crossrefs_created"] = json!(1);
-    expected["crossrefs_failed"] = json!(0);
     assert_eq!(result, expected);
 
     let edge = conn
@@ -1015,6 +1028,24 @@ async fn native_mcp_crossrefs_rebuild_persists_edge() {
     assert_eq!(edge.get::<_, &str>(0), SOURCE);
     assert_eq!(edge.get::<_, &str>(1), TARGET);
     assert_eq!(edge.get::<_, f32>(2), 0.75);
+
+    execute(
+        &db,
+        "
+        CREATE FUNCTION reject_crossref_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'fixture crossref failure'; END; $$;
+        CREATE TRIGGER reject_crossref_write BEFORE INSERT OR DELETE ON memory_crossrefs
+        FOR EACH STATEMENT EXECUTE FUNCTION reject_crossref_write();
+    ",
+    )
+    .await;
+    let result = timeout(BUDGET, memory.invoke(tool, &caller, arguments))
+        .await
+        .expect("failed MCP crossrefs deadline")
+        .expect("native MCP crossrefs report");
+    expected["crossrefs_created"] = json!(0);
+    expected["crossrefs_failed"] = json!(1);
+    assert_eq!(result, expected);
 }
 
 async fn successful_report(router: &Router, path: &str) -> Value {
@@ -1239,14 +1270,13 @@ async fn crossrefs_and_invalidate_report_progress() {
     let db = Arc::new(database().await);
     let (router, context) = fixture(&db, None).await;
     let mut differences = Vec::new();
-    let additive_fields = [("crossrefs_failed", json!(0))];
-    compare(&router, CROSSREFS_EMPTY, &additive_fields, &mut differences).await;
+    compare(&router, CROSSREFS_EMPTY, &[], &mut differences).await;
     execute(&db, "INSERT INTO projects (id, name) VALUES ('3c8704a1-bf61-5f03-8578-ba9bfaa15eb3', 'Maintenance cross-reference corpus')").await;
     execute(&db, CROSSREFS_SEED).await;
-    compare(&router, CROSSREFS, &additive_fields, &mut differences).await;
+    compare(&router, CROSSREFS, &[], &mut differences).await;
     execute(&db, "INSERT INTO projects (id, name) VALUES ('87067d4c-38e2-5760-ba7d-4977516907aa', 'Maintenance MCP corpus')").await;
     execute(&db, MCP_CROSSREFS_SEED).await;
-    compare_mcp(&context, MCP_CROSSREFS, &additive_fields, &mut differences).await;
+    compare_mcp(&context, MCP_CROSSREFS, &[], &mut differences).await;
     assert!(
         differences.is_empty(),
         "Python cross-reference and invalidate parity:\n{}",
@@ -1333,6 +1363,105 @@ async fn crossrefs_and_invalidate_report_progress() {
 }
 
 #[tokio::test]
+async fn absent_project_clears_nothing_and_a_deleted_one_is_refused() {
+    let db = Arc::new(database().await);
+    let vectors = Vectors::start(Arc::clone(&db), &[LIVE]).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind graph fixture");
+    let port = listener.local_addr().expect("graph fixture address").port();
+    let graph_calls = Arc::new(AtomicUsize::new(0));
+    let accepted = Arc::clone(&graph_calls);
+    let graph = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            accepted.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    let (router, _) = fixture_with_graph(&db, Some(&vectors), Some(port)).await;
+
+    // The empty rebuild needs no prompts and leaves a finished job to compare below.
+    let mut differences = Vec::new();
+    compare(&router, GRAPH_REBUILD_INVALID, &[], &mut differences).await;
+    compare(&router, GRAPH_REBUILD_EMPTY, &[], &mut differences).await;
+
+    execute(&db, SEED).await;
+    execute(
+        &db,
+        "
+        INSERT INTO projects (id, name)
+        VALUES ('773304b9-2156-4146-83c2-0479d99b5371', 'Maintenance second project');
+        INSERT INTO memories (id, project_id, content, is_global)
+        VALUES ('e277e834-545d-4f72-b566-c6c8381a723e', '773304b9-2156-4146-83c2-0479d99b5371',
+                'A global memory of the second project', true);
+        INSERT INTO memory_crossrefs (source_id, target_id, similarity)
+        VALUES ('9d28e546-58b4-4d6c-a6f9-7233cbb297a2', 'e277e834-545d-4f72-b566-c6c8381a723e', 0.5);
+    ",
+    )
+    .await;
+    let rows = stored_memories(&db).await;
+    assert!(rows.contains(LIVE) && rows.contains("similarity"), "{rows}");
+    let job = request(&router, Method::GET, JOB_STATUS).await;
+    assert_eq!(job.1.as_ref().expect("finished job")["status"], "completed");
+
+    compare(&router, INVALIDATE_ABSENT, &[], &mut differences).await;
+    compare(&router, GRAPH_CLEAR_ABSENT, &[], &mut differences).await;
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
+
+    execute(
+        &db,
+        "UPDATE projects SET deleted_at = now() WHERE id = '773304b9-2156-4146-83c2-0479d99b5371'",
+    )
+    .await;
+    let invalidate = format!("/api/memories/invalidate?project_id={SECOND_PROJECT}");
+    let refusal = format!("Project {SECOND_PROJECT} is absent or deleted");
+    assert_eq!(
+        post(&router, &invalidate).await,
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some(json!({"detail": refusal}))
+        )
+    );
+    let clear = format!("/api/memories/graph/clear?project_id={SECOND_PROJECT}");
+    assert_eq!(
+        post(&router, &clear).await,
+        (
+            StatusCode::NOT_FOUND,
+            Some(json!({"detail": "Project not found"}))
+        )
+    );
+
+    assert_eq!(stored_memories(&db).await, rows);
+    assert_eq!(request(&router, Method::GET, JOB_STATUS).await, job);
+    assert_eq!(graph_calls.load(Ordering::SeqCst), 0);
+    {
+        let state = vectors.state.lock().expect("mock state");
+        assert!(state.mutations.is_empty(), "{:?}", state.mutations);
+        assert_eq!(state.embedding_calls, 0);
+        assert!(state.points.contains(LIVE));
+    }
+    graph.abort();
+}
+
+/// Every memory and cross-reference row, as text.
+async fn stored_memories(db: &RunDatabase) -> String {
+    let url = db.url().to_owned();
+    tokio::task::spawn_blocking(move || {
+        connect_readwrite_without_grant(&url)
+            .expect("query the private fixture database")
+            .query_one(
+                "SELECT concat((SELECT json_agg(m ORDER BY m.id) FROM memories m),
+                               (SELECT json_agg(c) FROM memory_crossrefs c))",
+                &[],
+            )
+            .expect("read stored memories")
+            .get(0)
+    })
+    .await
+    .expect("join stored memory lookup")
+}
+
+#[tokio::test]
 async fn invalidate_requeue_failure_restores_previous_job() {
     let db = Arc::new(database().await);
     let vectors = Vectors::start(Arc::clone(&db), &[]).await;
@@ -1348,10 +1477,8 @@ async fn invalidate_requeue_failure_restores_previous_job() {
     let (router, _) = fixture_with_graph(&db, Some(&vectors), Some(port)).await;
     let path = "/api/memories/invalidate";
     let report = successful_report(&router, path).await;
-    assert_eq!(
-        report["graph_cleared"],
-        json!({"memories_deleted": 0, "entities_deleted": 0})
-    );
+    assert!(report.get("graph_cleared").is_none());
+    assert_eq!(report["graph_error"], "Graph clear failed");
     let previous = timeout(BUDGET, async {
         let mut poll = tokio::time::interval(Duration::from_millis(10));
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

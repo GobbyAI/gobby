@@ -413,6 +413,230 @@ fn assert_refused(reply: &Value, why: &str) {
 }
 
 #[test]
+fn plans_registry_registers_checkout_root_files_with_legacy_metadata() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("create_plan_ok")?;
+    let project = case["invocation"]["arguments"]["project"]
+        .as_str()
+        .context("fixture project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    fs::write(fixture.root().join("README.md"), "# Example checkout\n")?;
+    fs::remove_dir_all(fixture.root().join(".gobby/plans"))?;
+    let call = |tool, args| {
+        hub.runtime
+            .block_on(registry.call(SERVER, tool, fixture.context.clone(), args))
+    };
+    let explicit = call(
+        "create_plan",
+        json!({"plan_id": "cli-v2-readme", "plan_path": "README.md",
+            "plan_kind": "strategy", "root_task_ref": "#1"}),
+    )?;
+    assert_eq!(explicit["ok"], true, "{explicit}");
+    assert_eq!(explicit["plan"]["plan_path"], "README.md");
+    assert_eq!(explicit["plan"]["root_task_ref"], "1");
+
+    fs::create_dir(fixture.root().join("docs"))?;
+    fs::write(
+        fixture.root().join("docs/roadmap.md"),
+        "---\nroot_task_ref: '#1'\n---\n# Roadmap\n",
+    )?;
+    let inferred = call(
+        "create_plan",
+        json!({"plan_id": "roadmap", "plan_path": "docs/roadmap.md", "plan_kind": "strategy"}),
+    )?;
+    assert_eq!(inferred["ok"], true, "{inferred}");
+    let stored = call("get_plan", json!({"plan_id_or_ref": "roadmap"}))?;
+    assert_eq!(stored["plan"]["plan_path"], "docs/roadmap.md", "{stored}");
+    assert_eq!(stored["plan"]["root_task_ref"], "1");
+    let outside = tempfile::tempdir()?;
+    let outside_file = outside.path().join("outside.md");
+    fs::write(&outside_file, "# Outside the checkout\n")?;
+    let refused = call(
+        "create_plan",
+        json!({"plan_id": "outside", "plan_path": outside_file,
+            "plan_kind": "strategy", "root_task_ref": "#1"}),
+    )?;
+    assert_refused(&refused, "outside the checkout");
+    assert_eq!(fixture.rows(&hub.harness).len(), 2);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_manages_implementation_plans_outside_the_managed_folder() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("create_plan_ok")?;
+    let project = case["invocation"]["arguments"]["project"]
+        .as_str()
+        .context("fixture project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let source = "docs/task-1-synthetic.md";
+    let file = fixture.root().join(source);
+    fs::create_dir(fixture.root().join("docs"))?;
+    fs::copy(fixture.root().join(FILE), &file)?;
+    let call = |tool, args| {
+        hub.runtime
+            .block_on(registry.call(SERVER, tool, fixture.context.clone(), args))
+    };
+    let created = call(
+        "create_plan",
+        json!({"plan_id": PLAN, "plan_path": source, "root_task_ref": "#1"}),
+    )?;
+    assert_eq!(created["ok"], true, "{created}");
+    assert_eq!(created["plan"]["plan_path"], source);
+
+    let edited = fs::read_to_string(&file)?.replace("Body.", "Updated deliverable.");
+    fs::write(&file, &edited)?;
+    let selector = json!({"plan_id": PLAN});
+    let updated = call("update_plan_hash", selector.clone())?;
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert_ne!(updated["plan"]["plan_hash"], created["plan"]["plan_hash"]);
+    let regenerated = call("regenerate_coverage_manifest", selector.clone())?;
+    let manifest = PathBuf::from(
+        regenerated["manifest_path"]
+            .as_str()
+            .with_context(|| format!("regenerate coverage: {regenerated}"))?,
+    );
+    assert!(manifest.starts_with(fixture.root().join(COVERAGE)));
+    assert!(manifest.is_file());
+
+    let alias = Path::new(".gobby/plans").join(source);
+    fs::create_dir_all(fixture.root().join(alias.parent().context("alias parent")?))?;
+    fs::hard_link(&file, fixture.root().join(&alias))?;
+    let archived = call("archive_plan", selector.clone())?;
+    assert_eq!(archived["ok"], true, "{archived}");
+    let destination = ".gobby/plans/completed/docs/task-1-synthetic.md";
+    assert_eq!(archived["plan"]["plan_path"], destination);
+    assert_eq!(archived["plan"]["state"], "archived");
+    assert_eq!(
+        fs::read_to_string(fixture.root().join(destination))?,
+        edited
+    );
+    assert!(!file.exists());
+    assert!(!manifest.exists());
+    let retried = call("archive_plan", selector)?;
+    assert_eq!(retried["plan"], archived["plan"]);
+    assert_eq!(retried["ok"], true, "{retried}");
+    assert_eq!(retried["retained_source_links"], json!([alias]));
+    assert_eq!(fs::read_to_string(fixture.root().join(alias))?, edited);
+    assert!(!file.exists());
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_archives_missing_original_and_removes_coverage() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("archive_plan_ok")?;
+    let arguments = case["invocation"]["arguments"].clone();
+    let project = arguments["project"].as_str().context("fixture project")?;
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let call = |tool| {
+        hub.runtime.block_on(registry.call(
+            SERVER,
+            tool,
+            fixture.context.clone(),
+            arguments.clone(),
+        ))
+    };
+    let updated = call("update_plan_hash")?;
+    assert_eq!(updated["ok"], true, "{updated}");
+    let regenerated = call("regenerate_coverage_manifest")?;
+    let manifest = PathBuf::from(
+        regenerated["manifest_path"]
+            .as_str()
+            .with_context(|| format!("regenerate coverage: {regenerated}"))?,
+    );
+    assert!(manifest.is_file());
+    fs::remove_file(fixture.root().join(FILE))?;
+    let archived = call("archive_plan")?;
+    assert_eq!(archived["ok"], true, "{archived}");
+    assert_eq!(archived["plan"]["state"], "archived");
+    let destination = ".gobby/plans/completed/task-1-synthetic.md";
+    assert_eq!(archived["plan"]["plan_path"], destination);
+    assert!(!fixture.root().join(destination).exists());
+    assert!(!manifest.exists());
+    assert_eq!(call("archive_plan")?, archived);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn plans_registry_validates_checkout_root_with_standard_and_expansion_modes() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("validate_plan_valid")?;
+    let project = "041b5ff2-183a-5a19-816b-5397d33fe9d2";
+    let fixture = Fixture::seed(&hub.harness, project, &case)?;
+    let path = "cli-fixture-plan.md";
+    fs::copy(fixture.root().join(FILE), fixture.root().join(path))?;
+    fs::remove_dir_all(fixture.root().join(".gobby/plans"))?;
+    let call = |args| {
+        hub.runtime
+            .block_on(registry.call(SERVER, "validate_plan", fixture.context.clone(), args))
+    };
+    let standard = call(json!({"plan_file": path, "mode": "standard"}))?;
+    assert_eq!(standard["valid"], true, "{standard}");
+    let expansion = call(json!({"plan_file": path, "mode": "expansion"}))?;
+    assert_eq!(expansion["valid"], false, "{expansion}");
+    assert!(expansion["errors"].to_string().contains("missing manifest"));
+    let selected = call(json!({"plan_file": path, "mode": "standard", "project": fixture.root()}))?;
+    assert_eq!(
+        selected["symbol_validation"]["status"], "failed",
+        "{selected}"
+    );
+
+    use std::os::unix::fs::symlink;
+    symlink(path, fixture.root().join("linked.md"))?;
+    let linked = call(json!({"plan_file": "linked.md", "mode": "standard"}))?;
+    assert_eq!(
+        linked["errors"],
+        json!(["Plan file path contains a symlink"])
+    );
+    let foreign_project = Uuid::new_v4().to_string();
+    let foreign = Fixture::seed(
+        &hub.harness,
+        &foreign_project,
+        &json!({"name": "other-validation-project", "seed": []}),
+    )?;
+    fs::copy(fixture.root().join(path), foreign.root().join(path))?;
+    let outside = call(json!({"plan_file": foreign.root().join(path), "mode": "standard"}))?;
+    assert_eq!(outside["valid"], false, "{outside}");
+    assert!(
+        outside["errors"].to_string().contains("outside"),
+        "{outside}"
+    );
+    let mut agent = fixture.context.clone();
+    let Some(ToolCaller::Session {
+        session_id,
+        user_id,
+        project_id,
+    }) = agent.caller.take()
+    else {
+        bail!("fixture requires a verified caller");
+    };
+    agent.caller = Some(ToolCaller::Agent {
+        session_id,
+        user_id,
+        project_id,
+        agent_run_id: None,
+    });
+    let foreign_selection = hub.runtime.block_on(registry.call(
+        SERVER,
+        "validate_plan",
+        agent,
+        json!({"plan_file": path, "project": foreign_project, "mode": "standard"}),
+    ))?;
+    assert_eq!(foreign_selection["valid"], false, "{foreign_selection}");
+    assert!(foreign_selection["errors"].to_string().contains("project"));
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn plans_registry_path_and_metadata_refusals_have_no_effects() -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, symlink};
 

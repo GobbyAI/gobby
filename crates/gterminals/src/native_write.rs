@@ -35,11 +35,23 @@ use crate::write::Kind;
 use crate::write::{
     BatchResult, BatchRuntime, BatchTarget, BoxFuture, Delivery, Runtime, Stage, Step, WriteFailure,
 };
+#[cfg(unix)]
+use crate::write_api::MAX_PASTE_BYTES;
 
 /// `TEXT_ENTER_DELAY_SECONDS` (`src/gobby/terminals/native_runtime.py`): the
 /// pause between submitted text and its Enter.
 #[cfg(unix)]
 const ENTER_DELAY: Duration = Duration::from_secs(1);
+
+/// `NATIVE_PASTE_THRESHOLD_CHARS` (`native_runtime.py`): batch text with more
+/// characters goes out as one paste.
+#[cfg(unix)]
+const PASTE_THRESHOLD_CHARS: usize = 2_000;
+
+/// `PASTE_SUBMIT_DELAY_MS` (`native_runtime.py`): a Return that submits a
+/// paste arrives in its own read, after the paste.
+#[cfg(unix)]
+const PASTE_SUBMIT_DELAY_MS: u64 = 15;
 
 #[cfg(unix)]
 const COMPOSER_RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -314,13 +326,7 @@ impl Runtime for NativeWrite {
                     "row has no host terminal id",
                 )
             })?;
-            let request = |kind, data: &[u8], submit| WriteRequest {
-                host_terminal_id: host_terminal_id.into(),
-                kind,
-                data: data.to_vec(),
-                submit,
-            };
-            let data = step_bytes(step.kind, &step.payload)?;
+            let request = write_request(host_terminal_id, step)?;
             let admission = Instant::now() + self.options.write_ack_timeout;
             let terminal_id = terminal.id.to_string();
             let submit_text = step.kind == Kind::Text && step.submit;
@@ -335,21 +341,19 @@ impl Runtime for NativeWrite {
                 )
                 .await?;
             let guarded = guard.as_ref().map(|guard| (guard, terminal_id.as_str()));
-            let submit = (step.kind == Kind::Text).then_some(false);
             let first = self
-                .send(
-                    terminal,
-                    request(write_kind(step.kind), &data, submit),
-                    Stage::None,
-                    guarded,
-                    admission,
-                )
+                .send(terminal, request, Stage::None, guarded, admission)
                 .await;
             let outcome = if submit_text && first == Ok(Delivery::Delivered) {
                 tokio::time::sleep(ENTER_DELAY).await;
                 self.send(
                     terminal,
-                    request(WriteKind::Key, b"enter", None),
+                    WriteRequest {
+                        host_terminal_id: host_terminal_id.into(),
+                        kind: WriteKind::Key,
+                        data: b"enter".to_vec(),
+                        submit: None,
+                    },
                     Stage::Partial,
                     guarded,
                     Instant::now() + self.options.write_ack_timeout,
@@ -399,12 +403,7 @@ impl NativeWrite {
                 "expected one write",
             ));
         }
-        let request = WriteRequest {
-            host_terminal_id: slot.into(),
-            kind: write_kind(step.kind),
-            data: step_bytes(step.kind, &step.payload)?,
-            submit: (step.kind == Kind::Text).then_some(false),
-        };
+        let request = write_request(slot, step)?;
         let limits = WriteLimits {
             admission: Instant::now() + self.options.write_ack_timeout,
             acknowledgement: self.options.write_ack_timeout,
@@ -697,15 +696,58 @@ fn key_bytes(name: &str) -> Option<&'static [u8]> {
     Some(bytes)
 }
 
+/// The request for one single write. Text of any length is one paste, as in
+/// `NativeTerminalRuntime.write_text`; its Enter is always a write of its own.
+/// A paste over the limit refuses before any byte.
+#[cfg(unix)]
+fn write_request(host_terminal_id: &str, step: &Step) -> Result<WriteRequest, WriteFailure> {
+    let kind = match step.kind {
+        Kind::Text => WriteKind::Paste,
+        kind => write_kind(kind),
+    };
+    let data = step_bytes(step.kind, &step.payload)?;
+    if kind == WriteKind::Paste && data.len() > MAX_PASTE_BYTES {
+        return Err(refused(
+            Stage::None,
+            "request_too_large",
+            format!("a paste is limited to {MAX_PASTE_BYTES} bytes"),
+        ));
+    }
+    Ok(WriteRequest {
+        host_terminal_id: host_terminal_id.into(),
+        kind,
+        data,
+        submit: None,
+    })
+}
+
 /// One target's operations with each payload encoded. A failed encoding
-/// refuses the whole target before any of it is sent.
+/// refuses the whole target before any of it is sent. Long text becomes one
+/// paste, and its trailing Return a key of its own (`_host_text_operations`).
 #[cfg(unix)]
 fn batch_operations(target: &BatchTarget) -> Result<Vec<WriteBatchOp>, WriteFailure> {
     let mut operations = Vec::with_capacity(target.operations.len());
     for operation in &target.operations {
+        let text = operation.payload.as_str();
+        let body = text.strip_suffix('\r').unwrap_or(text);
+        if operation.kind == Kind::Text && body.chars().count() > PASTE_THRESHOLD_CHARS {
+            operations.push(WriteBatchOp {
+                kind: WriteKind::Paste,
+                data: body.into(),
+                delay_ms: operation.delay_ms,
+            });
+            if body != text {
+                operations.push(WriteBatchOp {
+                    kind: WriteKind::Key,
+                    data: b"\r".to_vec(),
+                    delay_ms: PASTE_SUBMIT_DELAY_MS,
+                });
+            }
+            continue;
+        }
         operations.push(WriteBatchOp {
             kind: write_kind(operation.kind),
-            data: step_bytes(operation.kind, &operation.payload)?,
+            data: step_bytes(operation.kind, text)?,
             delay_ms: operation.delay_ms,
         });
     }

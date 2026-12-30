@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::adapter::{
     AdapterCall, AdapterError, ChannelAdapter, FetchedAttachment, InboundAttachment,
     InboundDelivery, InboundMessage, OutboundAttachment, OutboundMessage, RateLimitReporter,
-    RateLimitSink, SecretLookup,
+    RateLimitSink, SecretLookup, TranscriptPart, TranscriptRender, TranscriptSendError,
 };
 use crate::commands::telegram_bot_commands;
 use crate::model::ChannelConfig;
@@ -32,6 +32,7 @@ use crate::telegram_proxy::resolve_telegram_proxy_url;
 use crate::webhook::verify_telegram;
 
 mod callback_admission;
+mod chunks;
 pub(crate) use callback_admission::CallbackOrigin;
 pub use callback_admission::{CallbackAdmission, CallbackCandidate, CallbackGrant};
 
@@ -583,56 +584,6 @@ impl TelegramAdapter {
         Ok(Some(root.clone()))
     }
 
-    async fn send_chunks(
-        &self,
-        http: &TelegramHttp,
-        message: &OutboundMessage,
-        chunks: &[String],
-        link_preview_options: Option<&Map<String, Value>>,
-        reply_markup: Option<&Value>,
-        thread_id: Option<i64>,
-    ) -> Result<Vec<String>, AdapterError> {
-        let mut message_ids = Vec::with_capacity(chunks.len());
-        for (index, chunk) in chunks.iter().enumerate() {
-            let mut payload = json!({
-                "chat_id": message.platform_destination,
-                "text": chunk,
-                "parse_mode": "HTML",
-            });
-            if let Some(options) = link_preview_options {
-                payload["link_preview_options"] = Value::Object(options.clone());
-            }
-            if let Some(markup) = reply_markup.filter(|_| index + 1 == chunks.len()) {
-                payload["reply_markup"] = markup.clone();
-            }
-            if let Some(thread_id) = thread_id {
-                payload["message_thread_id"] = json!(thread_id);
-            }
-            let answer = http
-                .post_json("sendMessage", &payload, message.id.as_deref(), &|wait| {
-                    self.rate_limited(wait)
-                })
-                .await
-                .map_err(http_error)?;
-            if !answer.get("ok").is_some_and(truthy) {
-                let description = answer
-                    .get("description")
-                    .map_or_else(|| "unknown Telegram API error".to_owned(), py_str);
-                return Err(AdapterError::Platform(format!(
-                    "Telegram sendMessage failed: {}",
-                    http.clean_description(&description)
-                )));
-            }
-            let message_id = answer
-                .get("result")
-                .and_then(|result| result.get("message_id"))
-                .filter(|id| !id.is_null())
-                .ok_or_else(|| platform_error("Telegram sendMessage returned no message_id"))?;
-            message_ids.push(py_str(message_id));
-        }
-        Ok(message_ids)
-    }
-
     /// Report a Telegram rate limit, including the native transcript sender's one-shot reply.
     pub fn rate_limited(&self, wait: Duration) {
         tracing::warn!(
@@ -722,7 +673,21 @@ impl ChannelAdapter for TelegramAdapter {
         Box::pin(self.send(message))
     }
 
-    /// Called once without a retry: after a wait the typing state can be out of date.
+    fn render_transcript(
+        &self,
+        message: &OutboundMessage,
+        saved_previews: Option<&Value>,
+    ) -> Result<TranscriptRender, TranscriptSendError> {
+        self.render_transcript_parts(message, saved_previews)
+    }
+
+    fn send_transcript_part<'a>(
+        &'a self,
+        part: &'a TranscriptPart,
+    ) -> BoxFut<'a, Result<String, TranscriptSendError>> {
+        Box::pin(self.send_transcript_once(part))
+    }
+
     fn send_typing<'a>(
         &'a self,
         conversation: &'a str,
@@ -733,11 +698,16 @@ impl ChannelAdapter for TelegramAdapter {
             if let Some(thread) = thread {
                 payload["message_thread_id"] = json!(outbound_thread_id(thread)?);
             }
-            confirmed(self.http()?.as_ref(), "sendChatAction", &payload).await
+            let http = self.http()?;
+            let method = "sendChatAction";
+            let answer = http
+                .post_json(method, &payload, None, &|wait| self.rate_limited(wait))
+                .await;
+            confirmed(&http, method, answer)
         })
     }
 
-    /// Called once without a retry, like the typing state.
+    /// Called once without a retry.
     fn set_reaction<'a>(
         &'a self,
         conversation: &'a str,
@@ -754,7 +724,9 @@ impl ChannelAdapter for TelegramAdapter {
                 .collect();
             let payload =
                 json!({"chat_id": conversation, "message_id": message_id, "reaction": shown});
-            confirmed(self.http()?.as_ref(), "setMessageReaction", &payload).await
+            let http = self.http()?;
+            let method = "setMessageReaction";
+            confirmed(&http, method, http.call_once(method, Some(&payload)).await)
         })
     }
 
@@ -941,13 +913,12 @@ fn without_description(error: TelegramHttpError) -> TelegramHttpError {
     }
 }
 
-/// Makes one call whose answer says only whether it worked.
-async fn confirmed(
+/// Reads the answer of a call that says only whether it worked.
+fn confirmed(
     http: &TelegramHttp,
-    method: &'static str,
-    payload: &Value,
+    method: &str,
+    answer: Result<Map<String, Value>, TelegramHttpError>,
 ) -> Result<(), AdapterError> {
-    let answer = http.call_once(method, Some(payload)).await;
     let answer = answer.map_err(http_error)?;
     if answer.get("ok").is_some_and(truthy) {
         return Ok(());

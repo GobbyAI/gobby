@@ -34,8 +34,7 @@ from the saved client registration.
 
 Servers must support dynamic client registration and the authorization-code flow
 for this login command. Provider-specific API keys remain configurable through
-headers. OAuth is supported on HTTP/SSE transports; stdio and WebSocket servers do
-not use this authorization flow.
+headers. Use HTTP or SSE for OAuth authorization.
 
 If login reports that credentials were saved but updating the daemon failed,
 repair the daemon connection and rerun login. Saved tokens alone do not prove

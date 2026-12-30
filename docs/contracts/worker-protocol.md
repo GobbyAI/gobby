@@ -329,6 +329,11 @@ and it fails only the call that hit it.
   D41 registers `evaluate_closure_policy` (`gobby.worker.closure_ops`), dormant until a close
   binds it: it takes the closing transaction's `snapshot` and `agent` objects and its `rules`
   rows, runs no query and reads no owner state, and answers Python's `ClosureDecision`.
+  While Code Index is proxied, the daemon invokes `refresh_landed_index` after the landing ref and
+  receipt are durable. It sends `project_id`, the full `commit` and a bounded array of relative
+  `paths`. The worker resolves the registered checkout, uses the managed WAIT refresh and
+  hands a failed refresh to its retry trigger. The reply's `indexed` flag reports immediate
+  success. The daemon sends each batch once and leaves the landing outcome intact.
 - Resolution is lazy: the `"module:qualname"` path is resolved on first invoke, so importing
   `ops.py` loads no module an op names.
 - Each parameter has a decoder: `Str`, `Int`, `Bool`, `Optional`, `IsoDatetime`,

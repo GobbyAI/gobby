@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use crate::hook_execution::{HUB, Hub, uuid};
 
 /// Both hooks through the composed door (#27259).
-mod door;
+pub(super) mod door;
 
 /// The router's installed folder (exemption Q5).
 const ROUTER_FOLDER: &str = "gobby";

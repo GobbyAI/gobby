@@ -197,13 +197,13 @@ impl MaintenanceLog {
             *fallback = opened.is_err();
             match opened.and_then(|file| self.append(file, &line)) {
                 Ok(()) => return Ok(()),
-                Err(error) => log::warn!(
-                    "Failed to write code-index maintenance log file {}: {error}",
-                    self.path.display()
+                Err(error) => tracing::warn!(
+                    "Failed to write code-index maintenance log file: {}",
+                    error.kind()
                 ),
             }
         }
-        log::warn!("{}", line.trim_end());
+        tracing::warn!("Code-index maintenance record could not be stored ({size} bytes)");
         Ok(())
     }
 

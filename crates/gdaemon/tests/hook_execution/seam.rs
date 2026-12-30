@@ -355,6 +355,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
             "session_start",
             "session_start_response",
             "stop",
+            "test_speech",
             "tool",
             "tool_attribution",
             "turns",
@@ -473,6 +474,7 @@ fn only_the_door_and_its_lanes_name_the_built_lanes() -> Result<()> {
         ("/lanes/composition.rs", 0),
         ("/lanes/composition/chain.rs", 0),
         ("/lanes/composition/native.rs", 0),
+        ("/lanes/composition/native/session_end/durable.rs", 0),
         ("/lanes/prompt/effects.rs", 0),
         ("/lanes/rule_driver.rs", 0),
         ("/lanes/tool_attribution/delivery.rs", 0),
@@ -489,8 +491,9 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     assert_eq!(
         install,
         concat!(
-            "pub(super)asyncfninstall(ctx:&FamilyContext,parts:&mutContextParts){",
-            "install_with_processor(ctx,parts,NATIVE_PROCESSOR_CUT).await;}"
+            "pub(super)asyncfninstall(ctx:&FamilyContext,parts:&mutContextParts,native_chat:bool,)",
+            "->std::io::Result<()>{",
+            "install_with_processor(ctx,parts,NATIVE_PROCESSOR_CUT,NATIVE_CUT,native_chat).await}"
         )
     );
     let install = squeezed(body(&door, "async fn install_with_processor(")?);
@@ -500,9 +503,11 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         "lane_handles(ctx,parts,&inputs)",
         "hook_extensions_with_backend(inputs,&mutparts.extensions,backend).await",
         "bind_drain_consumers(ctx,parts,door,",
+        "lifecycle_feeds(ctx,parts,door)",
+        "crate::chat_hosts::runtime::publish(ctx,parts)?",
         "lethold_open_interactions=interactions(ctx,parts).await;",
         "parts.extensions.insert(LaneHandles{drain:lane_drain,hold_open_interactions,..handles})",
-        "lifecycle_feeds(ctx,parts,door)",
+        "publish_waits(&mutserved,parts,hub,waits)",
         "publish_door(served,parts,native).await",
     ] {
         let at = install

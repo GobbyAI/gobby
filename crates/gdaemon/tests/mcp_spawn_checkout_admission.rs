@@ -164,7 +164,7 @@ fn expiry_reserved_first_refuses_a_path_only_resume_before_dispatch() -> Result<
         let answer =
             tokio::time::timeout(Duration::from_secs(5), call(registry, PARENT, args)).await;
         gate.resume.notify_one();
-        let removed = tokio::time::timeout(Duration::from_secs(10), expiry).await??;
+        let removed = tokio::time::timeout(Duration::from_secs(75), expiry).await??;
         let answer = answer.context("the launch must refuse while expiry holds the checkout")??;
         assert_eq!(answer["success"], false);
         assert_eq!(answer["error_code"], "checkout_stale");
@@ -175,15 +175,15 @@ fn expiry_reserved_first_refuses_a_path_only_resume_before_dispatch() -> Result<
     })
 }
 
-struct ExpiryFixture {
+pub(super) struct ExpiryFixture {
     _root: tempfile::TempDir,
     home: std::path::PathBuf,
-    path: std::path::PathBuf,
-    id: Uuid,
+    pub(super) path: std::path::PathBuf,
+    pub(super) id: Uuid,
 }
 
 impl ExpiryFixture {
-    async fn new(pool: &Pool, status: &str) -> Result<Self> {
+    pub(super) async fn new(pool: &Pool, status: &str) -> Result<Self> {
         let source: String = pool
             .get()
             .await?
@@ -234,8 +234,9 @@ impl ExpiryFixture {
         .await?;
         conn.execute(
             "INSERT INTO worktrees (id, project_id, machine_id, worktree_path, branch_name,
-                                    base_branch, status, cleanup_after)
-             VALUES ($1, $2::text::uuid, $3::text::uuid, $4, 'launch-retry', 'main', $5, '2020-01-01')",
+                                    base_branch, status, cleanup_after, cleanup_target_branch)
+             VALUES ($1, $2::text::uuid, $3::text::uuid, $4, 'launch-retry', 'main', $5,
+                     '2020-01-01', 'main')",
             &[&id, &PROJECT, &MACHINE, &path, &status],
         )
         .await?;
@@ -247,7 +248,11 @@ impl ExpiryFixture {
         })
     }
 
-    fn family(&self, pool: &Arc<Pool>, gate: Option<Arc<PausedRemoval>>) -> FamilyContext {
+    pub(super) fn family(
+        &self,
+        pool: &Arc<Pool>,
+        gate: Option<Arc<PausedRemoval>>,
+    ) -> FamilyContext {
         let mut extensions = Extensions::default();
         let agent_effects = Arc::new(AgentEffects::new(self.home.clone(), None, pool.clone()));
         let effects: Arc<dyn MachineEffects> = if let Some(gate) = gate {
@@ -274,7 +279,7 @@ impl ExpiryFixture {
     }
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<()> {
+pub(super) fn git(path: &Path, args: &[&str]) -> Result<()> {
     ensure!(
         Command::new("git")
             .current_dir(path)

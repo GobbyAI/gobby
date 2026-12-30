@@ -378,37 +378,35 @@ fn install_when_node_modules_missing() {
     );
 }
 
-/// The texts are what `_npm_install_plan` (`src/gobby/cli/utils_ui.py:247-253`) returns for
-/// the same files. It names three differences at most.
+/// Lock differences trigger installation and log only the difference count.
 #[test]
 fn install_when_lock_differs() {
     let cases = [
         (
             r#"{"packages": {"node_modules/a": {"version": "2.0.0"}}}"#,
             r#"{"packages": {"node_modules/a": {"version": "1.0.0"}}}"#,
-            "(1: node_modules/a installed 1.0.0, locked 2.0.0)",
+            1,
         ),
         (
             r#"{"packages": {"node_modules/a": {"version": "2.0.0"}}}"#,
             r#"{"packages": {"node_modules/a": {}}}"#,
-            "(1: node_modules/a installed None, locked 2.0.0)",
+            1,
         ),
         (
             r#"{"packages": {}}"#,
             r#"{"packages": {"node_modules/a": {"version": "1.0.0"}}}"#,
-            "(1: node_modules/a installed but not locked)",
+            1,
         ),
         (
             r#"{"packages": {"node_modules/a": {"optional": false}}}"#,
             r#"{"packages": {}}"#,
-            "(1: node_modules/a locked but not installed)",
+            1,
         ),
         (
             r#"{"packages": {"node_modules/a": {"version": "2.0.0"},
                 "node_modules/c": {}, "node_modules/d": {}}}"#,
             r#"{"packages": {"node_modules/a": {"version": "1.0.0"}, "node_modules/b": {}}}"#,
-            "(4: node_modules/a installed 1.0.0, locked 2.0.0; \
-             node_modules/b installed but not locked; node_modules/c locked but not installed)",
+            4,
         ),
     ];
     for (locked, installed, differences) in cases {
@@ -417,7 +415,7 @@ fn install_when_lock_differs() {
             (
                 vec!["ci".to_owned()],
                 vec![format!(
-                    "node_modules is out of sync with package-lock.json {differences}"
+                    "node_modules is out of sync with package-lock.json ({differences} differences)"
                 )]
             ),
             "{locked} against {installed}"
@@ -480,10 +478,13 @@ fn install_failure_logged_no_spawn() {
 
     assert_eq!(fixture.calls(&started), ["install"]);
     assert!(started.server.is_none());
-    assert_eq!(
-        started.lines.last().map(String::as_str),
-        Some("ERROR: Failed to install UI dependencies: install err\n")
-    );
+    let warning = started
+        .lines
+        .last()
+        .expect("installation failure diagnostic");
+    assert!(warning.starts_with("ERROR: Failed to install UI dependencies"));
+    assert!(warning.contains("exit_code=1"));
+    assert!(!warning.contains("install err"));
     assert!(!fixture.pid_file().exists());
     assert!(!fixture.log_file().exists());
 }
@@ -502,7 +503,7 @@ fn missing_npm_is_logged() {
     assert!(started.server.is_none());
     let last = started.lines.last().map(String::as_str);
     assert!(
-        last.is_some_and(|line| line.starts_with("ERROR: Failed to spawn UI server: ")),
+        last.is_some_and(|line| line.starts_with("ERROR: Failed to spawn UI server")),
         "{:?}",
         started.lines
     );
@@ -554,7 +555,7 @@ fn install_timeout_120s() {
 
     assert_eq!(
         lines.last().map(String::as_str),
-        Some("ERROR: npm ci timed out after 120s")
+        Some("ERROR: UI dependency installation timed out after 120s")
     );
     assert!(server.is_none());
     assert_eq!(fixture.recorded_calls(), ["ci"]);
@@ -666,14 +667,10 @@ fn early_exit_is_logged_and_leaves_no_pid_file() {
 
     assert_eq!(fixture.calls(&started), ["run"]);
     assert!(started.server.is_none());
-    let log = fixture.log_file();
-    assert_eq!(
-        started.lines.last(),
-        Some(&format!(
-            "ERROR: UI server process exited immediately with code 3. Check logs: {}",
-            log.display()
-        ))
-    );
+    let warning = started.lines.last().expect("early exit diagnostic");
+    assert!(warning.starts_with("ERROR: UI server process exited immediately"));
+    assert!(warning.contains("exit_code=3"));
+    assert!(!warning.contains(fixture.log_file().to_str().unwrap()));
     assert!(!fixture.pid_file().exists());
 }
 
@@ -694,14 +691,9 @@ fn an_exit_the_table_reports_before_the_wait_is_an_early_exit() {
     );
 
     assert!(started.server.is_none());
-    let log = fixture.log_file();
-    assert_eq!(
-        started.lines.last(),
-        Some(&format!(
-            "ERROR: UI server process exited immediately with code 3. Check logs: {}",
-            log.display()
-        ))
-    );
+    let warning = started.lines.last().expect("early exit diagnostic");
+    assert!(warning.starts_with("ERROR: UI server process exited immediately"));
+    assert!(warning.contains("exit_code=3"));
     assert!(!fixture.pid_file().exists());
 }
 
@@ -783,7 +775,7 @@ fn unwritable_pid_file_ends_vite() {
     );
     let last = started.lines.last().map(String::as_str);
     assert!(
-        last.is_some_and(|line| line.starts_with("ERROR: Failed to spawn UI server: ")),
+        last.is_some_and(|line| line.starts_with("ERROR: Could not record UI server PID")),
         "{:?}",
         started.lines
     );
@@ -813,7 +805,9 @@ exit 3
     assert!(started.server.is_none());
     let last = started.lines.last().map(String::as_str);
     assert!(
-        last.is_some_and(|line| line.contains("exited immediately with code 3.")),
+        last.is_some_and(|line| {
+            line.contains("UI server process exited immediately") && line.contains("exit_code=3")
+        }),
         "{:?}",
         started.lines
     );

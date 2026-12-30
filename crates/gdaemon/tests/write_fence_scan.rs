@@ -57,8 +57,8 @@ const ALLOWED: [(&str, &str); 5] = [
         "read only: checks whether the captured deployment lease still holds",
     ),
     (
-        "gdaemon/src/mcp/external.rs::prepare",
-        "read only: checks the captured authority and rolls back",
+        "gdaemon/src/serve/embedding_generation/switch.rs::journal",
+        "read only: one SELECT after the captured authority is checked",
     ),
     (
         "gmemory/src/dream/related.rs::keyword",

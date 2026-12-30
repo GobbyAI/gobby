@@ -205,9 +205,10 @@ struct FailingNativeAfter(AtomicUsize);
 impl NativeAfter for FailingNativeAfter {
     fn authorize<'a>(
         &'a self,
+        _context: &'a CallContext,
         _scope: &'a AuthorizedScope,
         _deadline: Instant,
-    ) -> BoxFut<'a, Result<AfterOrigin, NativeAfterFailure>> {
+    ) -> BoxFut<'a, Result<Option<AfterOrigin>, NativeAfterFailure>> {
         unreachable!("the fixture dispatch is already armed")
     }
 
@@ -238,6 +239,8 @@ async fn native_after_deadline_or_error_keeps_the_result_without_a_worker_or_mar
                 project: scope.project,
                 machine: scope.machine,
                 created_at: chrono::DateTime::<chrono::Utc>::UNIX_EPOCH,
+                agent_run_id: None,
+                agent_matches: false,
             },
         );
         assert_eq!(
@@ -255,9 +258,10 @@ struct RefusingNativeAfter;
 impl NativeAfter for RefusingNativeAfter {
     fn authorize<'a>(
         &'a self,
+        _context: &'a CallContext,
         _scope: &'a AuthorizedScope,
         _deadline: Instant,
-    ) -> BoxFut<'a, Result<AfterOrigin, NativeAfterFailure>> {
+    ) -> BoxFut<'a, Result<Option<AfterOrigin>, NativeAfterFailure>> {
         Box::pin(async { Err(NativeAfterFailure::Authority) })
     }
 

@@ -7,9 +7,11 @@ use std::time::Instant;
 
 use gobby_core::hook_ledger::EpochScope;
 use gobby_core::json::{CANONICAL, Json, dumps};
-use gobby_core::postgres_pool::{Pool, PoolError, Transaction, TransactionError};
+use gobby_core::postgres_pool::{FenceCapture, Pool, PoolError, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
-use gobby_core::session_variables::{SessionVariableError, SessionVariableMutation, mutate_in};
+use gobby_core::session_variables::{
+    SELECT_DEFAULTS, SessionVariableError, SessionVariableMutation, decode_defaults, mutate_in,
+};
 use gobby_tasks::detail::{ReadError, read_rule_task};
 use gobby_tasks::git::{registered_overlay, require_root};
 use serde_json::{Map, Value, json};
@@ -315,6 +317,13 @@ pub(super) fn statement_error(sqlstate: Option<&str>) -> DriverError {
     }
 }
 
+/// A read outside a transaction, ended at the hook's cutoff when one is in force.
+async fn cut<T>(read: impl Future<Output = Result<T, DriverError>>) -> Result<T, DriverError> {
+    FenceCapture::cut(read)
+        .await
+        .unwrap_or(Err(DriverError::DeadlineExceeded))
+}
+
 /// A claim merge that rolled back.
 enum MergeFailure {
     /// The stored session row is not the admitted binding's.
@@ -534,7 +543,7 @@ impl DriverStore for HubDriverStore<'_> {
         project_id: Uuid,
         overlay: Option<&'a str>,
     ) -> BoxFut<'a, Result<CheckoutRoots, DriverError>> {
-        Box::pin(async move {
+        Box::pin(cut(async move {
             let machine = match origin {
                 EpochScope::Local => self.machine_id,
                 EpochScope::Remote(machine) => Some(machine),
@@ -559,11 +568,11 @@ impl DriverStore for HubDriverStore<'_> {
                 None => None,
             };
             Ok(CheckoutRoots { primary, overlay })
-        })
+        }))
     }
 
     fn project(&self, project_id: Uuid) -> BoxFut<'_, Result<Option<ProjectRecord>, DriverError>> {
-        Box::pin(project::read(self.pool, self.machine_id, project_id))
+        Box::pin(cut(project::read(self.pool, self.machine_id, project_id)))
     }
 
     fn target_task_commit_presence(
@@ -571,7 +580,7 @@ impl DriverStore for HubDriverStore<'_> {
         project_id: Uuid,
         task_id: Uuid,
     ) -> BoxFut<'_, Result<Option<bool>, DriverError>> {
-        Box::pin(async move {
+        Box::pin(cut(async move {
             if !self.task_commit_presence_bound {
                 return Ok(None);
             }
@@ -589,7 +598,7 @@ impl DriverStore for HubDriverStore<'_> {
                     _ => DriverError::SeamUnavailable,
                 })?;
             Ok(task.map(|task| task.has_linked_commits))
-        })
+        }))
     }
 
     /// commit_guard.py:731-754: one transaction per owner, in order. A failed owner is warned
@@ -618,8 +627,10 @@ impl DriverStore for HubDriverStore<'_> {
         })
     }
 
+    /// state_manager.py:147-159 `get_variables`: the stored variables over the enabled defaults,
+    /// which a session has even when nothing is stored for it. It writes nothing.
     fn load(&self, session_id: Uuid) -> BoxFut<'_, Result<Map<String, Value>, DriverError>> {
-        Box::pin(async move {
+        Box::pin(cut(async move {
             let client = self
                 .pool
                 .get()
@@ -629,15 +640,21 @@ impl DriverStore for HubDriverStore<'_> {
                 .query_opt(LOAD_VARIABLES, &[&session_id.to_string()])
                 .await
                 .map_err(|error| statement_error(error.code().map(|code| code.code())))?;
-            let Some(row) = row else {
-                return Ok(Map::new());
-            };
-            match serde_json::from_str(&row.get::<_, String>(0)) {
-                Ok(Value::Object(variables)) => Ok(variables),
-                Ok(_) => Ok(Map::new()),
-                Err(_) => Err(DriverError::SeamUnavailable),
+            let defaults = client
+                .query(SELECT_DEFAULTS, &[&session_id])
+                .await
+                .map_err(|error| statement_error(error.code().map(|code| code.code())))?;
+            let mut variables =
+                decode_defaults(defaults).map_err(|_| DriverError::SeamUnavailable)?;
+            if let Some(row) = row {
+                match serde_json::from_str(&row.get::<_, String>(0)) {
+                    Ok(Value::Object(stored)) => variables.extend(stored),
+                    Ok(_) => {}
+                    Err(_) => return Err(DriverError::SeamUnavailable),
+                }
             }
-        })
+            Ok(variables)
+        }))
     }
 
     /// state_manager.py:563-574 `merge_variables`: a merge that reconciles or carries an observed

@@ -12,7 +12,7 @@ use super::{CompletionInput, DISPATCH_SCOPE_MISMATCH, Finish};
 use crate::front_door::hook_runtime::gateway_slot::GatewaySlot;
 use crate::mcp::authority::AuthorizedScope;
 use crate::mcp::call_tool::failure;
-use crate::mcp::dispatch::CanonicalCall;
+use crate::mcp::dispatch::{CallContext, CanonicalCall};
 use crate::mcp::preflight::PREFLIGHT_TIMEOUT;
 
 /// The answer to a caller authority the after phase refuses, as Python's refusal of it
@@ -41,6 +41,11 @@ pub struct AfterOrigin {
     pub(crate) project: Uuid,
     pub(crate) machine: Uuid,
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    /// The run the session named when `agent_matches` was decided.
+    pub(crate) agent_run_id: Option<Uuid>,
+    /// Whether the verified caller is the stored session's own agent, decided with the origin.
+    /// It holds only while the session names the same run.
+    pub(crate) agent_matches: bool,
 }
 
 #[derive(Debug)]
@@ -59,9 +64,10 @@ pub struct NativeAfterOutcome {
 pub trait NativeAfter: Send + Sync {
     fn authorize<'a>(
         &'a self,
+        context: &'a CallContext,
         scope: &'a AuthorizedScope,
         deadline: Instant,
-    ) -> BoxFut<'a, Result<AfterOrigin, NativeAfterFailure>>;
+    ) -> BoxFut<'a, Result<Option<AfterOrigin>, NativeAfterFailure>>;
 
     fn evaluate<'a>(
         &'a self,
@@ -83,7 +89,10 @@ impl ArmedNativeAfter {
         Self { driver, origin }
     }
 
-    pub(super) async fn arm(slot: &GatewaySlot, finish: &Finish<'_>) -> Result<Self, Value> {
+    pub(super) async fn arm(
+        slot: &GatewaySlot,
+        finish: &Finish<'_>,
+    ) -> Result<Option<Self>, Value> {
         Self::arm_with(slot.native_after(), finish).await
     }
 
@@ -92,9 +101,15 @@ impl ArmedNativeAfter {
     pub(super) async fn arm_with(
         driver: Option<Arc<dyn NativeAfter>>,
         finish: &Finish<'_>,
-    ) -> Result<Self, Value> {
-        let driver = driver.ok_or_else(|| failure("policy evaluation unavailable"))?;
+    ) -> Result<Option<Self>, Value> {
         let context = finish.context;
+        let Some(driver) = driver else {
+            return if context.operator_after.is_some() {
+                Ok(None)
+            } else {
+                Err(failure("policy evaluation unavailable"))
+            };
+        };
         let scope = context
             .authorized_scope
             .get()
@@ -106,17 +121,22 @@ impl ArmedNativeAfter {
             return Err(not_dispatched(finish.fin));
         }
         let deadline = context.policy_deadline(PREFLIGHT_TIMEOUT);
-        let origin = driver
-            .authorize(scope, deadline)
-            .await
-            .map_err(|error| match error {
-                NativeAfterFailure::Authority => authority_refused(),
-                _ => failure("policy evaluation unavailable"),
-            })?;
-        if Instant::now() >= deadline {
-            return Err(failure("policy evaluation unavailable"));
+        let origin =
+            driver
+                .authorize(context, scope, deadline)
+                .await
+                .map_err(|error| match error {
+                    NativeAfterFailure::Authority => authority_refused(),
+                    _ => failure("policy evaluation unavailable"),
+                })?;
+        if origin.is_some() && Instant::now() >= deadline {
+            return if context.operator_after.is_some() {
+                Ok(None)
+            } else {
+                Err(failure("policy evaluation unavailable"))
+            };
         }
-        Ok(Self { driver, origin })
+        Ok(origin.map(|origin| Self { driver, origin }))
     }
 
     pub(super) async fn evaluate(

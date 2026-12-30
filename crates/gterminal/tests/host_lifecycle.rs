@@ -11,6 +11,7 @@ use host_support::{
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -574,6 +575,9 @@ fn kill_in_flight_stays_listed() {
     wait_until_host(&_dir, "TERM-ignoring sleep leader", || {
         process_name(pgid).as_deref() == Some("sleep")
     });
+    send_json(&mut stream, &json!({"method": "list"}));
+    let epoch = recv_json(&mut stream)["epoch"].clone();
+    assert!(epoch.is_string());
     let grace = Duration::from_millis(600);
     send_json(
         &mut stream,
@@ -621,6 +625,32 @@ fn kill_in_flight_stays_listed() {
     );
     assert!(listings > 0, "no listing landed inside the grace window");
     assert_no_terminals(&mut stream);
+
+    let (next_terminal, next_spawn, next_slot, _) = prepare_terminal(
+        &mut stream,
+        &mut host,
+        3,
+        "kill-listed-successor",
+        &["/bin/sleep", "30"],
+        BTreeMap::new(),
+    );
+    let committed = commit_terminal(&mut stream, &next_terminal, &next_spawn, 1_000);
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_ne!(next_slot, host_terminal_id);
+
+    send_json(
+        &mut stream,
+        &json!({"method": "kill", "operation_seq": 4, "host_terminal_id": host_terminal_id}),
+    );
+    let stale = recv_json(&mut stream);
+    assert_eq!(stale["ok"], true, "{stale}");
+    assert_eq!(stale["killed"], false, "{stale}");
+    send_json(&mut stream, &json!({"method": "list"}));
+    let inventory = recv_json(&mut stream);
+    assert_eq!(inventory["epoch"], epoch);
+    let slots = inventory["terminals"].as_array().expect("terminal rows");
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0]["host_terminal_id"], next_slot);
 }
 
 #[test]
@@ -853,6 +883,85 @@ fn fast_exit_after_exec_is_committed_then_exited() {
         assert_ne!(response["error"], "exec_failed", "{response}");
         assert_no_terminals(&mut stream);
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn stopped_pane_stays_listed_until_its_leader_exits() {
+    let token = "control-token-stopped-pane";
+    let dir = temp_socket_dir();
+    write_token(dir.path(), token);
+    let mut host = host_support::spawn_host_in_own_session(&host_support::gterm_bin(), dir.path());
+    let socket = dir.path().join(CONTROL_SOCKET);
+    wait_socket(&socket);
+    let mut stream = connect(&socket);
+    assert_eq!(hello(&mut stream, token)["ok"], true);
+    let mut events = connect(&socket);
+    assert_eq!(hello(&mut events, token)["ok"], true);
+    send_json(&mut events, &json!({"method": "subscribe_events"}));
+    assert_eq!(recv_json(&mut events)["gap"], false);
+
+    let pane = host_support::committed_pane(
+        &mut host,
+        &mut stream,
+        1,
+        "stopped-pane",
+        "read -r trigger || exit 8; kill -STOP $$; exit 7",
+    );
+    let written = host_support::write_text(&mut stream, 2, &pane.host_terminal_id, "stop\n");
+    assert_eq!(written["ok"], true, "{written}");
+    let input = recv_json(&mut events);
+    assert_eq!(input["event"], "control_write", "{input}");
+    assert_eq!(input["host_terminal_id"], pane.host_terminal_id, "{input}");
+    wait_until_host(dir.path(), "pane leader stopped", || {
+        let state = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pane.pgid.to_string()])
+            .output()
+            .expect("inspect pane leader");
+        state.status.success()
+            && String::from_utf8_lossy(&state.stdout)
+                .trim_start()
+                .starts_with('T')
+    });
+
+    events
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("bound stopped pane observation");
+    let mut event = String::new();
+    let error = BufReader::with_capacity(1, &mut events)
+        .read_line(&mut event)
+        .expect_err("no event should arrive while the pane is stopped");
+    assert!(
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) && event.is_empty(),
+        "unexpected stopped pane event or read error: {event:?}, {error}"
+    );
+    events
+        .set_read_timeout(None)
+        .expect("clear observation timeout");
+    send_json(&mut stream, &json!({"method": "list"}));
+    let listed = recv_json(&mut stream);
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert!(
+        listed["terminals"]
+            .as_array()
+            .expect("terminal rows")
+            .iter()
+            .any(|row| row["host_terminal_id"] == pane.host_terminal_id),
+        "stopped pane disappeared from the host: {listed}"
+    );
+    // SAFETY: the host's spawn reply identifies this test's stopped pane leader.
+    assert_eq!(unsafe { libc::kill(pane.pgid, libc::SIGCONT) }, 0);
+    let exited = recv_json(&mut events);
+    assert_eq!(exited["event"], "terminal_exited", "{exited}");
+    assert_eq!(
+        exited["host_terminal_id"], pane.host_terminal_id,
+        "{exited}"
+    );
+    assert_eq!(exited["exit_code"], 7, "{exited}");
+    wait_for_no_terminals(dir.path(), &mut stream);
 }
 
 #[test]
@@ -1105,8 +1214,21 @@ fn refusal_reply_is_read_after_the_host_closes() {
         &mut stream,
         &json!({"method": "host_shutdown", "grace_ms": 20}),
     );
-    // The host closes within microseconds of refusing; read only after that.
-    std::thread::sleep(Duration::from_millis(200));
+    wait_until_host(dir.path(), "refusing control peer to close", || {
+        let mut socket = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `socket` describes the live stream and is writable for one pollfd.
+        let ready = unsafe { libc::poll(&mut socket, 1, 0) };
+        assert!(
+            ready >= 0,
+            "poll control peer: {}",
+            std::io::Error::last_os_error()
+        );
+        socket.revents & libc::POLLHUP != 0
+    });
     let reply = recv_json(&mut stream);
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["error"], "unauthenticated");

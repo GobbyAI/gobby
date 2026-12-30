@@ -14,8 +14,8 @@
 //!   literal Python reads exactly and serde_json holds as a float (`-0`, or one beyond
 //!   64 bits);
 //! - the inner server:tool (for `list_tools`, the server) is compiled Native, or, for
-//!   `call_tool` with a Proxy backend bound, any other backend, and the caller session the
-//!   call names resolves;
+//!   `call_tool` with a Proxy backend bound, any other backend. The caller session resolves,
+//!   or a verified API-key operator calls a Native wrapper without a session or project;
 //! - a `call_tool` of a Native tool does not carry the argument its definition is marked to
 //!   relay with;
 //! - the liveness probe of the session passes.
@@ -27,12 +27,12 @@
 //! The checks up to the caller session are reads; the probe is the first upstream effect.
 //! Discovery is then answered as [`super::discovery`] describes. A
 //! served call then runs Python's `/mcp` `call_tool` in order: the wrapper's refusal, the
-//! fence check, one policy pass under its deadline, the cancel admission (which, with no
-//! namespace on `/mcp`, admits every call), the fence commit (a session that died
-//! since the probe gets the SDK's 404 once), the dispatch under the client guard, the
-//! post-dispatch hook for a call past Python's argument check, the schema lease latch, and
-//! the answer in Python's shapes. From the dispatch to the latch a call runs in its own
-//! task, so a request that goes away stops none of it.
+//! fence check, one policy pass under its deadline for a bound caller, cancel admission
+//! (with no namespace on `/mcp`, it admits every call), and the fence commit (a session
+//! that died since the probe gets the SDK's 404 once). The call then dispatches under
+//! the client guard, completes the result and any session-bound post-dispatch hook and
+//! schema lease, and answers in Python's shape. Dispatch through completion runs in a
+//! separate task so disconnecting the request leaves it running.
 //!
 //! The listener's [`NativeRuntime`] holds the [`NativeTools`] the gateway dispatches to,
 //! with the host policy and the session table, all built once at start.
@@ -43,9 +43,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, Request, Response};
+use axum::http::{Method, Request, Response};
 use futures_util::FutureExt;
 use gobby_core::admission::Admission;
 use gobby_core::mcp::{ToolCaller, ToolContext, ToolError, ToolRegistry};
@@ -55,11 +54,12 @@ use gobby_core::tool_results::envelope::ResultForm;
 use serde_json::{Map, Value, json};
 
 use super::argument_check;
-use super::authority::{AuthorityClass, DispatchedPair, EffectAuthority};
+use super::authority::{AuthorityClass, AuthorizedScope, DispatchedPair, EffectAuthority};
 use super::call_tool::{self, ClientGuard, WrapperRead};
 use super::caller_sessions::HubCallerSessions;
 mod operator_caller;
 mod policy_route;
+mod transport;
 use super::cancel::{CALL_ID_HEADER, Registry, Running, Scope};
 use super::completion::{self, Finish};
 use super::discovery;
@@ -68,6 +68,8 @@ use super::error_code;
 use super::external::{self, GatewayCall};
 use super::guards::{self, Era, HostPolicy, Verdict};
 use super::in_process::{self, BoundDispatch};
+pub(super) use super::invoked::Invoked;
+use super::invoked::{failed, invalid_arguments, no_result};
 use super::metrics::Recorder;
 use super::preflight::Served;
 use super::proxy_backend::{self, McpAnswer, McpLeg, ProxyCall, RestForm};
@@ -83,6 +85,7 @@ use super::variable_doors;
 pub(super) use policy_route::{
     Target, admits_effect, policy_pass, policy_route, policy_route_where,
 };
+pub(super) use transport::{TransportCall, sse, sse_body, sse_message};
 
 /// The principal a Native handler is given for a caller Python reads as the operator.
 const OPERATOR_PRINCIPAL: &str = "operator";
@@ -166,6 +169,7 @@ pub async fn intercept(runtime: &NativeRuntime, request: Request<Body>) -> Inter
                 table,
                 parts: &parts,
                 session,
+                native_ticket: None,
             };
             call.serve(&bytes).await
         }
@@ -192,13 +196,15 @@ pub(super) struct Call<'a> {
     pub(super) table: &'a Arc<SessionTable>,
     pub(super) parts: &'a Parts,
     pub(super) session: &'a str,
+    native_ticket: Option<Ticket>,
 }
 
 impl Call<'_> {
     /// The native answer to the request with `body`, or `None` when it relays.
     async fn serve(&self, body: &[u8]) -> Option<Response<Body>> {
-        if guards::legacy(self.policy, &self.parts.method, &self.parts.headers, body)
-            != Verdict::Pass
+        if self.native_ticket.is_none()
+            && guards::legacy(self.policy, &self.parts.method, &self.parts.headers, body)
+                != Verdict::Pass
         {
             return None;
         }
@@ -216,7 +222,8 @@ impl Call<'_> {
             Some(_) => return None,
         };
         let name = params.get("name").and_then(Value::as_str)?;
-        if let Some(compare) = &self.tools.compare
+        if self.native_ticket.is_none()
+            && let Some(compare) = &self.tools.compare
             && let Some(response) = compare.discovery(self, &id, name, &parameters).await
         {
             return Some(response);
@@ -246,6 +253,9 @@ impl Call<'_> {
             "status" if self.tools.table().backend("gobby", "status") == Backend::Native => Some(
                 super::status::serve(self.status, self.parts, &id, self.session, &parameters),
             ),
+            "search_tools" | "recommend_tools" => {
+                super::tool_discovery::gateway_read(self, &id, name, parameters).await
+            }
             _ => None,
         }
     }
@@ -285,7 +295,8 @@ impl Call<'_> {
             }
             // A closed tool is never relayed, through the Proxy backend either.
             Dispatch::Proxy
-                if !direct
+                if self.native_ticket.is_none()
+                    && !direct
                     && !variable_doors::closed_tools(self.tools.table())
                         .iter()
                         .any(|closed| *closed == read.tool) =>
@@ -311,11 +322,23 @@ impl Call<'_> {
             None => None,
         };
         let operator_resolved = operator.is_some();
-        let context = match operator {
-            Some(Ok(context)) if context.session_id.is_empty() => return None,
-            Some(Ok(context)) => context,
+        let (context, pass_runs) = match operator {
+            Some(Ok(context)) if context.session_id.is_empty() => {
+                if !native || !reference.is_empty() || context.project_id.is_some() {
+                    return None;
+                }
+                let authority = context
+                    .effect_authority
+                    .as_ref()
+                    .filter(|authority| authority.class() == AuthorityClass::ApiKey)?;
+                // Python skips session workflow rules when no logical caller was resolved.
+                let scope = AuthorizedScope::new(authority.clone(), None, None, None);
+                let _ = context.authorized_scope.set(scope);
+                (context, false)
+            }
+            Some(Ok(context)) => (context, true),
             Some(Err(error)) => return failure(error),
-            None => {
+            None => (
                 self.tools
                     .sessions()
                     .resolve(
@@ -323,10 +346,11 @@ impl Call<'_> {
                         read.session_id.as_deref()?,
                         read.project_id.as_deref(),
                     )
-                    .await?
-            }
+                    .await?,
+                true,
+            ),
         };
-        let ProbeOutcome::Proceed(ticket) = self.table.probe(self.parts, self.session).await else {
+        let Some(ticket) = self.ticket().await else {
             if operator_resolved {
                 return Some(session_not_found());
             }
@@ -364,6 +388,7 @@ impl Call<'_> {
                 cli_internal: false,
                 intent: read.intent,
                 timeout: guard.timeout,
+                discovery: super::tool_discovery::selected(self.parts),
             };
             let result = external::dispatch(
                 Arc::clone(self.tools),
@@ -384,15 +409,23 @@ impl Call<'_> {
             context.preserve_failure_identity(&call);
         }
         super::session_argument::rewrite(pool, &*policy, &context, &mut call.arguments).await;
-        let proxy = self.tools.proxy().filter(|_| !direct);
-        let routed = policy_route(
-            self.tools.table(),
-            &*policy,
-            &context,
-            call,
-            proxy.is_some(),
-        );
-        let (call, target) = match routed.await {
+        let proxy = self
+            .tools
+            .proxy()
+            .filter(|_| self.native_ticket.is_none() && !direct);
+        let routed = if pass_runs {
+            policy_route(
+                self.tools.table(),
+                &*policy,
+                &context,
+                call,
+                proxy.is_some(),
+            )
+            .await
+        } else {
+            Ok((call, Target::Native))
+        };
+        let (call, target) = match routed {
             Ok(decided) => decided,
             Err(payload) => {
                 // An invalid-call answer's lease derives from the policy's reply, so it is
@@ -440,12 +473,18 @@ impl Call<'_> {
             return Some(session_not_found());
         };
         let bound = if matches!(&target, Target::Native) {
-            let Ok(bound) =
-                in_process::bind_native_dispatch(self.parts, &context, &call, Some(&*policy)).await
-            else {
-                return failure("policy evaluation unavailable".into());
-            };
-            bound
+            match in_process::bind_native_dispatch(
+                self.parts,
+                &context,
+                &call,
+                pass_runs.then_some(&*policy),
+                self.metrics_pool.map(Arc::as_ref),
+            )
+            .await
+            {
+                Ok(bound) => bound,
+                Err(error) => return failure(error.text().into()),
+            }
         } else {
             None
         };
@@ -505,16 +544,20 @@ impl Call<'_> {
                             session_id: pair.0.as_deref(),
                             project_id: pair.1.as_deref(),
                         },
-                        enforce: true,
+                        enforce: pass_runs,
                         offload: true,
                         cli_internal: false,
                         intent: read.intent.as_deref(),
                         form: ResultForm::Plain,
                     };
                     let hook = &**tools.post_dispatch();
-                    let armed = match hook.arm_native(&finish).await {
-                        Ok(armed) => armed,
-                        Err(refusal) => return McpAnswer::Shaped(refusal),
+                    let armed = if pass_runs {
+                        match hook.arm_native(&finish).await {
+                            Ok(armed) => armed,
+                            Err(refusal) => return McpAnswer::Shaped(refusal),
+                        }
+                    } else {
+                        None
                     };
                     let tool_context = ToolContext {
                         session_id: pair.0.clone(),
@@ -524,7 +567,7 @@ impl Call<'_> {
                             .as_ref()
                             .and_then(EffectAuthority::verified_machine),
                         principal: handler_principal(&context),
-                        caller: handler_caller(&context),
+                        caller: handler_caller(&context, bound.as_ref()),
                         machine_id: tools.machine().map(str::to_owned),
                         intent: read.intent.clone(),
                         dispatch_authority: bound.as_ref().map(|bound| bound.authority().clone()),
@@ -539,9 +582,22 @@ impl Call<'_> {
                         metrics_pool.as_ref(),
                         direct,
                     );
-                    let (invoked, handler_reply) = dispatched.await;
+                    let DispatchOutcome {
+                        invoked,
+                        handler_reply,
+                        completed,
+                    } = dispatched.await;
                     let result = match invoked {
-                        Invoked::Dispatched(result) => {
+                        Invoked::Dispatched(mut result) | Invoked::Panicked(mut result) => {
+                            if completed {
+                                super::tool_discovery::enrich_failure(
+                                    super::tool_discovery::selected(&inbound).as_deref(),
+                                    tools.registry(),
+                                    &finish,
+                                    &mut result,
+                                )
+                                .await;
+                            }
                             completion::finish_native(hook, finish, result, armed).await
                         }
                         Invoked::Refused(refusal) => refusal,
@@ -575,16 +631,6 @@ impl Call<'_> {
     }
 }
 
-/// What [`invoke`] made of one call.
-pub(super) enum Invoked {
-    /// The call reached the dispatch, and this is what it answered, success or not. The
-    /// post-dispatch hook runs for it.
-    Dispatched(Value),
-    /// Python's own argument check refused the call before the dispatch, so no metrics are
-    /// recorded and no post-dispatch hook runs (tool_execution.py:520-543, 570-626).
-    Refused(Value),
-}
-
 /// Records the schema lease `result` unlocks for the caller session, while the MCP session
 /// `ticket` names still lives.
 async fn latch_schema_lease(
@@ -595,7 +641,8 @@ async fn latch_schema_lease(
     call: &CanonicalCall,
     result: &Value,
 ) {
-    if let Some(leases) = tools.leases()
+    if !context.session_id.is_empty()
+        && let Some(leases) = tools.leases()
         && latches_schema_lease(result)
     {
         match table.fence(ticket).await {
@@ -622,22 +669,6 @@ pub(super) async fn detached<T: Send + 'static>(
     running
         .await
         .map_err(|error| no_result(server, tool, &error))
-}
-
-/// The failure of a call whose task ended without a result.
-fn no_result(server: &str, tool: &str, error: &tokio::task::JoinError) -> Value {
-    let error_class = if error.is_panic() {
-        "panic"
-    } else {
-        "cancelled"
-    };
-    tracing::warn!(server, tool, error_class, "call ended without a result");
-    failed(
-        server,
-        tool,
-        "EXECUTION_ERROR",
-        "Tool call ended without a result".to_owned(),
-    )
 }
 
 /// Whether `result` latches the tool's schema lease for the caller session: an
@@ -679,9 +710,16 @@ pub(super) fn handler_principal(context: &CallContext) -> Option<String> {
     authority_principal(handler_authority(context)?)
 }
 
-/// The verified caller a Native handler is given, from its [`handler_authority`].
-pub(super) fn handler_caller(context: &CallContext) -> Option<ToolCaller> {
-    handler_authority(context).map(EffectAuthority::tool_caller)
+/// The verified caller a Native handler is given: the one its dispatch was bound for, which
+/// after a rebind is the run's successor, else its [`handler_authority`]'s.
+pub(super) fn handler_caller(
+    context: &CallContext,
+    bound: Option<&BoundDispatch>,
+) -> Option<ToolCaller> {
+    match bound {
+        Some(bound) => Some(bound.caller().clone()),
+        None => handler_authority(context).map(EffectAuthority::tool_caller),
+    }
 }
 
 /// The principal a Native handler running under `authority` is given: the operator for an
@@ -692,6 +730,12 @@ pub(super) fn authority_principal(authority: &EffectAuthority) -> Option<String>
         AuthorityClass::ApiKey | AuthorityClass::Browser => Some(OPERATOR_PRINCIPAL.to_owned()),
         AuthorityClass::Agent | AuthorityClass::DaemonOwned => None,
     }
+}
+
+struct DispatchOutcome {
+    invoked: Invoked,
+    handler_reply: bool,
+    completed: bool,
 }
 
 /// Dispatches `call` with the handler's `tool_context`, holding the session `effect`, the
@@ -707,11 +751,11 @@ async fn dispatch(
     effect: (EffectGuard, Running, Option<BoundDispatch>),
     metrics_pool: Option<&Arc<Pool>>,
     direct: bool,
-) -> (Invoked, bool) {
+) -> DispatchOutcome {
     let arguments = Value::Object(call.arguments.clone());
     let (Some(limit), Some(timeout)) = (guard.limit(), guard.timeout) else {
         let _effect = effect;
-        return invoke_with_result_shape(
+        let (invoked, handler_reply) = invoke_with_result_shape(
             tools.registry(),
             &call.server,
             &call.tool,
@@ -721,6 +765,11 @@ async fn dispatch(
             direct,
         )
         .await;
+        return DispatchOutcome {
+            invoked,
+            handler_reply,
+            completed: true,
+        };
     };
     let running = {
         let tools = Arc::clone(tools);
@@ -742,11 +791,21 @@ async fn dispatch(
         }))
     };
     let failure = match tokio::time::timeout(limit, running).await {
-        Ok(Ok(result)) => return result,
+        Ok(Ok((invoked, handler_reply))) => {
+            return DispatchOutcome {
+                invoked,
+                handler_reply,
+                completed: true,
+            };
+        }
         Ok(Err(error)) => no_result(&call.server, &call.tool, &error),
         Err(_) => call_tool::wrapper_timeout(&guard.tool, timeout),
     };
-    (Invoked::Dispatched(failure), false)
+    DispatchOutcome {
+        invoked: Invoked::Dispatched(failure),
+        handler_reply: false,
+        completed: false,
+    }
 }
 
 /// The tool's result, or Python's except-path payload for its error. Python checks the
@@ -800,9 +859,7 @@ pub(super) async fn invoke_with_result_shape(
             return (Invoked::Refused(refusal), false);
         }
     }
-    let (result, handler_reply) =
-        dispatched(registry, server, tool, context, arguments, metrics, direct).await;
-    (Invoked::Dispatched(result), handler_reply)
+    dispatched(registry, server, tool, context, arguments, metrics, direct).await
 }
 
 /// The result of the dispatch of a call past Python's check, recorded in `metrics_pool`.
@@ -814,7 +871,7 @@ async fn dispatched(
     arguments: Value,
     metrics: NativeCallMetrics<'_>,
     direct: bool,
-) -> (Value, bool) {
+) -> (Invoked, bool) {
     let recorder = metrics.pool.and_then(|pool| Recorder::new(pool, &context));
     let started = Instant::now();
     let call = AssertUnwindSafe(registry.call(server, tool, context, arguments)).catch_unwind();
@@ -847,7 +904,7 @@ async fn dispatched(
                     message.to_owned(),
                 )
             };
-            return (failure, false);
+            return (Invoked::Panicked(failure), false);
         }
     };
     let result = match result {
@@ -869,67 +926,7 @@ async fn dispatched(
         }
         Err(ToolError::Failed { code, message }) => failed(server, tool, &code, message),
     };
-    (result, handler_reply)
-}
-
-/// Python's schema guidance for an argument error (schema_guidance.py:68-96), with the
-/// tool's input schema when the registry holds the tool.
-fn invalid_arguments(registry: &ToolRegistry, server: &str, tool: &str, message: String) -> Value {
-    let schema = registry
-        .tool(server, tool)
-        .map(|registered| registered.input_schema().clone());
-    let mut payload = json!({
-        "success": false,
-        "error": message,
-        "error_code": "INVALID_ARGUMENTS",
-        "validation_errors": [message],
-        "server_name": server,
-        "tool_name": tool,
-        "hint": "Review the schema for the accepted arguments.",
-    });
-    if let (Some(schema), Value::Object(map)) = (schema, &mut payload) {
-        map.insert("schema".into(), schema);
-    }
-    if let Value::Object(map) = &mut payload {
-        map.insert("fallback_suggestions".into(), json!([]));
-    }
-    payload
-}
-
-/// Python's except-path payload for a tool call that raised.
-fn failed(server: &str, tool: &str, code: &str, error: String) -> Value {
-    json!({
-        "success": false,
-        "error": error,
-        "error_code": code,
-        "server_name": server,
-        "tool_name": tool,
-        "fallback_suggestions": [],
-    })
-}
-
-/// The SDK's answer to `tools/call` request `id` in `session`: one server-sent event
-/// carrying the call's `result`.
-pub(super) fn sse(id: &Value, session: &str, result: Value) -> Response<Body> {
-    let message = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    });
-    let mut response = Response::new(Body::from(format!(
-        "event: message\r\ndata: {message}\r\n\r\n"
-    )));
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, no-transform"),
-    );
-    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
-    if let Ok(session) = HeaderValue::from_str(session) {
-        headers.insert(SESSION_HEADER, session);
-    }
-    response
+    (Invoked::Dispatched(result), handler_reply)
 }
 
 #[cfg(test)]

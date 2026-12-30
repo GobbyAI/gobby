@@ -28,15 +28,19 @@ use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::executions::{
-    CompletionSubscriberStore, CreateExecution, ExecutionStatus, ExecutionStore, PipelineExecution,
-    StepStatus, StepUpdate,
+    CompletionSubscriberStore, ExecutionStatus, ExecutionStore, PipelineExecution, StepStatus,
+    StepUpdate, check_lease,
 };
 use crate::executor::{
     Approved, BoxFuture, CompletionDelivery, ExecError, ExecuteRequest, Executor, PipelineLoader,
     PipelineSessions, execution_missing, python_json, token_refused,
 };
 use crate::model;
-use crate::render::input_refusal;
+
+mod scheduled;
+pub use scheduled::{LaunchLink, ScheduledPipeline};
+
+mod recovery;
 
 /// An agent run a cancel would stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +118,7 @@ pub struct ResumeRequest {
 
 /// The collaborators of [`RunControl`].
 pub struct RunPorts {
+    pub machine_id: Uuid,
     pub executor: Executor,
     pub loader: Arc<dyn PipelineLoader>,
     pub sessions: Arc<dyn PipelineSessions>,
@@ -143,6 +148,7 @@ type Turns = Mutex<HashMap<Uuid, Weak<TurnMutex<()>>>>;
 /// Starts, resumes and cancels pipeline runs, and owns the ones it started.
 pub struct RunControl {
     pool: Arc<Pool>,
+    lease: Option<FenceCapture>,
     store: Arc<ExecutionStore>,
     subscribers: CompletionSubscriberStore,
     executor: Arc<Executor>,
@@ -214,11 +220,24 @@ impl Drop for Leave {
 
 impl RunControl {
     pub fn new(pool: Arc<Pool>, ports: RunPorts) -> Self {
+        Self::with_lease(pool, ports, None)
+    }
+
+    /// Binds a composed runtime to the authority under which it was constructed.
+    pub fn new_bound(pool: Arc<Pool>, ports: RunPorts) -> Self {
+        let lease = pool.effective_capture();
+        Self::with_lease(pool, ports, Some(lease))
+    }
+
+    fn with_lease(pool: Arc<Pool>, ports: RunPorts, lease: Option<FenceCapture>) -> Self {
         Self {
-            store: Arc::new(ExecutionStore::new(Arc::clone(&pool), None)),
+            store: Arc::new(
+                ExecutionStore::new(Arc::clone(&pool), None).on_machine(ports.machine_id),
+            ),
             subscribers: CompletionSubscriberStore::new(Arc::clone(&pool)),
+            lease,
             pool,
-            executor: Arc::new(ports.executor),
+            executor: Arc::new(ports.executor.for_runtime(ports.machine_id)),
             loader: ports.loader,
             sessions: ports.sessions,
             delivery: ports.delivery,
@@ -262,44 +281,28 @@ impl RunControl {
         request: RunRequest,
         reply: Option<oneshot::Sender<RunResult>>,
     ) -> Result<Uuid, RunStartError> {
-        let RunRequest {
-            name,
-            inputs,
-            project_id,
-            session_id,
-            continuation_prompt,
-            launcher,
-        } = request;
-        let pipeline = self.enabled(&name, project_id).await?;
-        if let Some(refusal) = input_refusal(&pipeline, &inputs) {
-            return Err(RunStartError::Inputs(refusal));
-        }
-        let execution = self
-            .store
-            .create_execution(CreateExecution {
-                pipeline_name: name,
-                inputs_json: Some(python_json(&Value::Object(inputs.clone()))),
-                session_id,
-                continuation_prompt,
-                definition_json: Some(python_json(&pipeline)),
-                project_id: Some(project_id),
-                ..CreateExecution::default()
-            })
+        self.run_lease()
+            .map_err(RunStartError::Storage)?
+            .scope(self.launch_bound(request, reply))
             .await
-            .map_err(RunStartError::Storage)?;
-        // A cancel that came before this turn has settled the row, and the run then claims nothing.
-        let _turn = self.turn(execution.id).await;
-        self.store_subscription(execution.id, session_id).await;
-        let mut request = ExecuteRequest::new(pipeline, inputs, project_id);
-        request.session_id = session_id;
-        request.launcher = launcher;
-        self.execute(execution.id, request, reply);
-        Ok(execution.id)
+    }
+
+    async fn launch_bound(
+        &self,
+        request: RunRequest,
+        reply: Option<oneshot::Sender<RunResult>>,
+    ) -> Result<Uuid, RunStartError> {
+        let prepared = self.prepare_launch(request).await?;
+        self.admit_launch(prepared, reply, None).await
     }
 
     /// Resumes a failed execution from its failure point, on the definition it was launched with.
     /// The current definition decides only whether the pipeline still exists and is enabled.
     pub async fn resume(&self, request: ResumeRequest) -> Result<Value, DomainError> {
+        self.run_lease()?.scope(self.resume_bound(request)).await
+    }
+
+    async fn resume_bound(&self, request: ResumeRequest) -> Result<Value, DomainError> {
         let id = request.execution_id;
         // Held until the run is on the list, so a cancel meets either a failed row or a listed run.
         let _turn = self.turn(id).await;
@@ -356,16 +359,21 @@ impl RunControl {
             _ => Map::new(),
         };
         // Another daemon may have read the run as failed too. Only the one that claims it goes on.
-        if self
-            .store
-            .claim_failed_execution_for_resume(id)
-            .await?
-            .is_none()
-        {
-            return Ok(refused(format!(
-                "Execution '{id}' is already being resumed or is no longer failed"
-            )));
-        }
+        let scoped_store = self.store.for_project(Some(execution.project_id));
+        let original = match scoped_store.claim_failed_with_launcher(id).await {
+            Ok(Some((_, Some(original)))) => original,
+            Ok(Some((_, None))) => unreachable!("RunControl has a local machine"),
+            Ok(None) => {
+                return Ok(refused(format!(
+                    "Execution '{id}' is already being resumed or is no longer failed"
+                )));
+            }
+            Err(error) if crate::executions::launch_scope::is_unavailable(&error) => {
+                use crate::executions::launch_scope::{CODE, MESSAGE};
+                return Ok(json!({"success": false, "error_code": CODE, "error": MESSAGE}));
+            }
+            Err(error) => return Err(error),
+        };
         let reset = match self.store.reset_steps_from(id, &from).await {
             Ok(reset) => reset,
             Err(error) => {
@@ -375,10 +383,11 @@ impl RunControl {
                 return Err(error);
             }
         };
+        self.store.check_run_lease()?;
         self.store_subscription(id, request.session_id).await;
-        let mut execute = ExecuteRequest::new(pipeline, inputs, execution.project_id);
-        execute.session_id = request.session_id.or(execution.session_id);
-        execute.launcher = request.launcher;
+        self.store.check_run_lease()?;
+        let mut execute = ExecuteRequest::new(pipeline, inputs, execution.project_id, original);
+        execute.session_id = execution.session_id;
         self.execute(id, execute, None);
         Ok(json!({
             "success": true,
@@ -402,20 +411,33 @@ impl RunControl {
         approved_by: Option<&str>,
         launcher: LauncherScope,
     ) -> Result<PipelineExecution, ExecError> {
+        self.run_lease()?
+            .scope(self.approve_bound(token, approved_by, launcher))
+            .await
+    }
+
+    async fn approve_bound(
+        &self,
+        token: &str,
+        approved_by: Option<&str>,
+        launcher: LauncherScope,
+    ) -> RunResult {
         let Some(step) = self.store.get_step_by_approval_token(token).await? else {
             return Err(token_refused(token));
         };
         let id = step.execution_id;
         let finished = {
             let _turn = self.turn(id).await;
+            let store = self.decision_store(id, token).await?;
             let admitted = self
                 .executor
-                .admit_approval(token, approved_by, launcher)
+                .admit_approval(&store, token, approved_by, launcher)
                 .await?;
             let request = match admitted {
                 Approved::Continue(request) => *request,
                 Approved::Settled(execution) => return Ok(*execution),
             };
+            self.store.check_run_lease()?;
             let executor = Arc::clone(&self.executor);
             let (reply, finished) = oneshot::channel();
             self.start(id, async move {
@@ -428,14 +450,37 @@ impl RunControl {
 
     /// Rejects a waiting approval under the same execution turn as approve and cancel.
     pub(crate) async fn reject(&self, token: &str, rejected_by: &str) -> RunResult {
+        self.run_lease()?
+            .scope(self.reject_bound(token, rejected_by))
+            .await
+    }
+
+    async fn reject_bound(&self, token: &str, rejected_by: &str) -> RunResult {
         let Some(step) = self.store.get_step_by_approval_token(token).await? else {
             return Err(token_refused(token));
         };
         let _turn = self.turn(step.execution_id).await;
-        self.executor.reject(token, Some(rejected_by)).await
+        let store = self.decision_store(step.execution_id, token).await?;
+        self.executor
+            .reject_in(&store, token, Some(rejected_by))
+            .await
     }
 
-    async fn wait_for_run(&self, id: Uuid, finished: oneshot::Receiver<RunResult>) -> RunResult {
+    async fn decision_store(&self, id: Uuid, token: &str) -> Result<ExecutionStore, ExecError> {
+        let execution = self
+            .store
+            .get_execution(id)
+            .await?
+            .ok_or_else(|| token_refused(token))?;
+        // The consume statement rechecks this project against the locked execution and step.
+        Ok(self.store.for_project(Some(execution.project_id)))
+    }
+
+    async fn wait_for_run(
+        &self,
+        id: Uuid,
+        finished: impl Future<Output = Result<RunResult, oneshot::error::RecvError>>,
+    ) -> RunResult {
         if let Ok(result) = finished.await {
             return result;
         }
@@ -451,6 +496,18 @@ impl RunControl {
     /// execution and every agent listed before the stop is refused before anything changes. The
     /// reply says what the cancel left behind; agents of other owners are only counted.
     pub async fn cancel(
+        &self,
+        execution_id: Uuid,
+        caller: Option<&dyn MachineOwner>,
+    ) -> Result<Value, DomainError> {
+        let lease = match self.run_lease() {
+            Ok(lease) => lease,
+            Err(error) => return Ok(refused(error.to_string())),
+        };
+        lease.scope(self.cancel_bound(execution_id, caller)).await
+    }
+
+    async fn cancel_bound(
         &self,
         execution_id: Uuid,
         caller: Option<&dyn MachineOwner>,
@@ -482,6 +539,9 @@ impl RunControl {
         }
 
         // The run is gone before its rows are written, so it cannot write over the cancel.
+        if let Err(error) = self.store.check_run_lease() {
+            return Ok(refused(error.to_string()));
+        }
         self.drop_run(execution_id).await;
         // Best effort, as in Python: the execution's own status decides.
         if let Ok(steps) = self.store.get_steps_for_execution(execution_id).await {
@@ -542,6 +602,7 @@ impl RunControl {
         }
         let mut not_killed = Vec::new();
         for agent in agents {
+            self.store.check_run_lease()?;
             if self.host.kill(agent.id).await.is_err() {
                 not_killed.push(agent.id.to_string());
             }
@@ -638,8 +699,10 @@ impl RunControl {
             let result = executor.execute(request).await;
             if let Err(error) = &result
                 && !matches!(error, ExecError::ApprovalRequired(_))
+                && !FenceCapture::current_refused()
+                && store.check_run_lease().is_ok()
             {
-                fail_unfinished(&store, execution_id, &error.to_string()).await;
+                let _ = fail_unfinished(&store, execution_id, &error.to_string()).await;
             }
             if let Some(reply) = reply {
                 let _ = reply.send(result);
@@ -662,14 +725,22 @@ impl RunControl {
             let _leave = leave;
             work.await;
         };
-        let fence =
-            FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
+        let fence = self.pool.effective_capture();
         let task = tokio::spawn(fence.scope(work)).abort_handle();
         // Not locked across the spawn: a runtime that is shutting down drops the run in it.
         let mut active = lock(&self.active);
         if ended.has_changed().is_ok() {
             active.insert(execution_id, Run { task, ended });
         }
+    }
+
+    fn run_lease(&self) -> Result<FenceCapture, DomainError> {
+        let lease = self.pool.effective_capture();
+        check_lease(&self.pool, &lease)?;
+        if let Some(bound) = &self.lease {
+            check_lease(&self.pool, bound)?;
+        }
+        Ok(lease)
     }
 
     /// Drops an execution's run and waits until it is gone. A step that cancels its own run is
@@ -763,7 +834,7 @@ impl RunControl {
         let Some(row) = self.store.get_execution(execution_id).await? else {
             return Ok(());
         };
-        if !terminal(row.status)
+        if !(terminal(row.status) || row.status == ExecutionStatus::Interrupted)
             || self
                 .subscribers
                 .get_completion_subscribers(execution_id)
@@ -794,12 +865,16 @@ impl RunControl {
 
 /// Marks a run failed whose executor refused it before it could mark it itself. Best effort:
 /// what stays running is left to restart recovery.
-async fn fail_unfinished(store: &ExecutionStore, execution_id: Uuid, error: &str) {
-    let Ok(Some(row)) = store.get_execution(execution_id).await else {
-        return;
+async fn fail_unfinished(
+    store: &ExecutionStore,
+    execution_id: Uuid,
+    error: &str,
+) -> Result<(), DomainError> {
+    let Some(row) = store.get_execution(execution_id).await? else {
+        return Ok(());
     };
     if terminal(row.status) {
-        return;
+        return Ok(());
     }
     for step in store
         .get_steps_for_execution(execution_id)
@@ -816,7 +891,8 @@ async fn fail_unfinished(store: &ExecutionStore, execution_id: Uuid, error: &str
         }
     }
     let outputs = python_json(&json!({"error": error}));
-    let _ = store
+    store
         .fail_execution(execution_id, Some(&outputs), error)
-        .await;
+        .await?;
+    Ok(())
 }

@@ -145,6 +145,7 @@ mod lanes {
     mod worker_handoff;
     mod worktree;
     mod worktree_replay;
+    mod write_limit;
 }
 
 pub(crate) const HUB: &str = "7a1e2b3c-4d5e-4f60-8172-839405162738";
@@ -229,6 +230,12 @@ impl Hub {
             transcripts: TranscriptHost::new(Arc::clone(&pool), home_path),
             pool,
         })
+    }
+
+    /// Keeps the door and transcript reads on the same pool when a fixture adds a fence.
+    pub(crate) fn replace_pool(&mut self, pool: Pool) {
+        self.pool = Arc::new(pool);
+        self.transcripts = TranscriptHost::new(Arc::clone(&self.pool), self.home.clone());
     }
 
     pub(crate) fn session(
@@ -2368,10 +2375,12 @@ fn taken_audit_rows(hub: &Hub) -> Result<Vec<[Option<String>; 8]>> {
 }
 
 /// Rule-pass failures follow Python's policy except that a Stop state-load failure continues
-/// with an allow audit row. Blocked decisions are audited under the bound session.
+/// with an allow audit row, and a database limit before the delivery's own deadline blocks a tool
+/// decision. Blocked decisions are audited under the bound session.
 #[test]
 fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
     const SAFETY: &str = "hook-before-tool-safety";
+    const DATABASE: &str = "The database did not answer in time. Try again.";
     const DEFINITIONS: &str =
         "Workflow evaluation failed; blocking tool call for safety: DefinitionsUnavailable";
     const INPUT: &str =
@@ -2401,7 +2410,13 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
     let mut expected = Vec::new();
     let mut observed = Vec::new();
     for (name, (hook_type, event_name, fields), reply, bound, failing) in [
-        ("tool deadline", tool, deadline, true, Failing::Retries),
+        (
+            "tool database limit",
+            tool,
+            deadline,
+            true,
+            Failing::Blocks(DATABASE, SAFETY, "Read"),
+        ),
         (
             "tool definitions",
             tool,
@@ -2438,11 +2453,11 @@ fn a_rule_pass_error_answers_as_python_does() -> Result<()> {
             Failing::Blocks(SEAM, SAFETY, "Read"),
         ),
         (
-            "permission deadline",
+            "permission database limit",
             permission,
             deadline,
             true,
-            Failing::Retries,
+            Failing::Blocks(DATABASE, SAFETY, "Read"),
         ),
         (
             "permission seam",
@@ -2599,7 +2614,8 @@ fn carrying(
 /// a carried queue that context is not shown, and the pass's staged effects go with it: a
 /// receipt must not mark unseen messages delivered. Python keeps such a denial only for a
 /// session whose queue it can read (degradation.py:168-221) and otherwise lets the tool run
-/// (degradation.py:197-200, hooks.py:863-882). An allow keeps that answer. A bound Droid
+/// (degradation.py:197-200, hooks.py:863-882). An allow goes out without its context too, and
+/// its effects stay unstaged in the same way. A bound Droid
 /// delivery with a receipt store carries its queue: page 1 renders with the denial and the
 /// remainder is staged with the pass's effects, though this store prepares no receipt.
 #[test]
@@ -2643,17 +2659,6 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
         "hookSpecificOutput": {
             "hookEventName": "PermissionRequest",
             "decision": {"behavior": "deny", "message": DENY_REASON},
-        },
-    });
-    // The graceful answer renders in the provider's grammar: Claude's PreToolUse has a context
-    // channel, so the message is its additionalContext (hook_responses.py:57-68).
-    let proceeds = json!({
-        "continue": true,
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "additionalContext": "Gobby hook error (non-fatal): additionalContext queue unavailable; \
-                                  parts not carried labels=['response.context (page 1/2)', \
-                                  'response.context (page 2/2)']. Tool execution will proceed normally.",
         },
     });
 
@@ -2744,7 +2749,7 @@ fn a_denial_stands_when_its_context_cannot_be_carried() -> Result<()> {
             claude_tool,
             claude,
             allowed,
-            proceeds.clone(),
+            json!(claude_render(HookResponse::default())),
         ),
     ] {
         let receipts = Receipts::new(no_receipt);
@@ -6392,9 +6397,10 @@ fn invalid(message: &str) -> AdapterExecutionError {
     }
 }
 
-/// Python's RuntimeError refusals answer at hooks.py:863.
+/// Python's RuntimeError refusals answer at hooks.py:863. Here they refuse the tool, with the
+/// writer's own text.
 fn failure(message: &str) -> AdapterExecutionError {
-    AdapterExecutionError::Failed {
+    AdapterExecutionError::Unavailable {
         message: message.to_owned(),
     }
 }

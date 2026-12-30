@@ -7,12 +7,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     thread::sleep,
     time::{Duration, Instant},
 };
 
 use gobby_core::process_identity::table;
+use uuid::Uuid;
 
 use super::paths::managed_execution_root;
 use super::runtime::{SRT_SETTINGS_RELATIVE_PATH, SRT_VIOLATIONS_RELATIVE_PATH};
@@ -42,24 +43,37 @@ impl Default for RunnerWaits {
 /// `reap_srt_runner_process_tree`: ends the process tree of every runner of `run_id`
 /// under `gobby_home`, returning how many processes it signalled.
 pub fn reap_runner_tree(gobby_home: &Path, run_id: &str, waits: RunnerWaits) -> usize {
+    let Ok(run_id) = Uuid::parse_str(run_id) else {
+        return 0;
+    };
     discover_runners(gobby_home)
-        .remove(run_id)
+        .0
+        .remove(&run_id)
         .map_or(0, |roots| reap_roots(&roots, waits))
 }
 
-/// `reap_orphaned_srt_runner_process_trees`: ends the trees of runners under
-/// `gobby_home` whose run is not in `active_run_ids`, returning how many processes it
-/// signalled.
+/// The runners one [`discover_runners`] found, by run.
+pub struct Runners(BTreeMap<Uuid, Vec<Seen>>);
+
+/// `reap_orphaned_srt_runner_process_trees`: ends the trees of `runners` whose run is not in
+/// `active_run_ids`, returning how many processes it signalled. The caller reads the active
+/// runs after it discovered the runners: a run spawned in between is then in neither set, or
+/// in the active one.
+///
+/// Python waits for each run in turn. Here all of them share one `waits`, because the caller
+/// holds the deployment fence meanwhile.
 pub fn reap_orphaned_runner_trees(
-    gobby_home: &Path,
-    active_run_ids: &BTreeSet<String>,
+    runners: Runners,
+    active_run_ids: &BTreeSet<Uuid>,
     waits: RunnerWaits,
 ) -> usize {
-    discover_runners(gobby_home)
+    let orphans: Vec<Seen> = runners
+        .0
         .into_iter()
         .filter(|(run_id, _)| !active_run_ids.contains(run_id))
-        .map(|(_, roots)| reap_roots(&roots, waits))
-        .sum()
+        .flat_map(|(_, roots)| roots)
+        .collect();
+    reap_roots(&orphans, waits)
 }
 
 /// A process seen at discovery, with the start time that tells it from a later process
@@ -92,28 +106,51 @@ impl Seen {
     }
 }
 
-/// `_discover_runner_roots`: runner pids by the run their argv names.
-fn discover_runners(gobby_home: &Path) -> BTreeMap<String, Vec<u32>> {
-    let prefixes = [
+/// `_discover_runner_roots`: the runners under `gobby_home` that this user owns, by the run
+/// their argv names.
+pub fn discover_runners(gobby_home: &Path) -> Runners {
+    let roots = [
         gobby_home.join("run").join("sandbox"),
         managed_execution_root(gobby_home),
-    ]
-    .map(|root| format!("{}/", root.to_string_lossy().trim_end_matches('/')));
-    let mut runners: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    ];
+    // SAFETY: geteuid takes nothing and cannot fail.
+    let user = unsafe { libc::geteuid() };
+    let mut runners: BTreeMap<Uuid, Vec<Seen>> = BTreeMap::new();
     for pid in table::process_ids().unwrap_or_default() {
+        // The start time comes first, so a pid reused since then no longer matches it.
+        let Some(process) = Seen::observe(pid) else {
+            continue;
+        };
         let Some(argv) = table::cmdline(pid) else {
             continue;
         };
-        if let Some(run_id) = run_id_from_cmdline(&argv, &prefixes) {
-            runners.entry(run_id).or_default().push(pid);
+        if let Some(run_id) = run_id_from_cmdline(&argv, &roots)
+            && table::effective_uid(pid) == Some(user)
+        {
+            runners.entry(run_id).or_default().push(process);
         }
     }
-    runners
+    Runners(runners)
+}
+
+/// The run whose settings or violation log `path` is under `root`, compared by path
+/// component. The run folder's name must be a run id as Gobby writes it.
+fn run_id_from_policy_path(path: &Path, root: &Path) -> Option<Uuid> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut components = relative.components();
+    let name = components.next()?.as_os_str().to_str()?;
+    let run_id = Uuid::parse_str(name).ok()?;
+    let policy = components.as_path();
+    (run_id.to_string() == name
+        && [SRT_SETTINGS_RELATIVE_PATH, SRT_VIOLATIONS_RELATIVE_PATH]
+            .iter()
+            .any(|known| policy == Path::new(known)))
+    .then_some(run_id)
 }
 
 /// `_run_id_from_cmdline`: the one run whose settings or violation log a `runner.mjs`
-/// argv names under either prefix, or `None` for no run or more than one.
-fn run_id_from_cmdline(argv: &[String], prefixes: &[String; 2]) -> Option<String> {
+/// argv names under either root, or `None` for no run or more than one.
+fn run_id_from_cmdline(argv: &[String], roots: &[PathBuf; 2]) -> Option<Uuid> {
     let args: Vec<String> = argv.iter().map(|arg| arg.replace('\\', "/")).collect();
     if !args
         .iter()
@@ -124,18 +161,11 @@ fn run_id_from_cmdline(argv: &[String], prefixes: &[String; 2]) -> Option<String
     let mut run_ids = BTreeSet::new();
     for arg in &args {
         let policy_path = arg.split_once('=').map_or(arg.as_str(), |(_, value)| value);
-        let Some(relative) = prefixes
-            .iter()
-            .find_map(|prefix| policy_path.strip_prefix(prefix.as_str()))
-        else {
-            continue;
-        };
-        if let Some((run_id, policy_relative)) = relative.split_once('/')
-            && !run_id.is_empty()
-            && [SRT_SETTINGS_RELATIVE_PATH, SRT_VIOLATIONS_RELATIVE_PATH].contains(&policy_relative)
-        {
-            run_ids.insert(run_id.to_owned());
-        }
+        run_ids.extend(
+            roots
+                .iter()
+                .find_map(|root| run_id_from_policy_path(Path::new(policy_path), root)),
+        );
     }
     let mut run_ids = run_ids.into_iter();
     match (run_ids.next(), run_ids.next()) {
@@ -146,14 +176,15 @@ fn run_id_from_cmdline(argv: &[String], prefixes: &[String; 2]) -> Option<String
 
 /// `_reap_roots`: SIGTERM to every process of the runners' trees, a wait, SIGKILL to the
 /// survivors, a last wait. Returns how many processes were collected.
-fn reap_roots(roots: &[u32], waits: RunnerWaits) -> usize {
+fn reap_roots(roots: &[Seen], waits: RunnerWaits) -> usize {
     let mut seen: BTreeMap<u32, Seen> = BTreeMap::new();
     for &root in roots {
-        for pid in table::children_recursive(root)
-            .unwrap_or_default()
-            .into_iter()
-            .chain([root])
-        {
+        // A pid that no longer is the runner discovered says nothing about its children.
+        if !root.running() {
+            continue;
+        }
+        seen.insert(root.pid, root);
+        for pid in table::children_recursive(root.pid).unwrap_or_default() {
             if !seen.contains_key(&pid)
                 && let Some(process) = Seen::observe(pid)
             {

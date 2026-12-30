@@ -628,7 +628,9 @@ mod tests {
         // if it contracts the declared answer as `observe` does.
         let round_trip = vector("RT_PREFIX");
         let placeholder = round_trip["placeholder"].clone();
-        let case = echo_case(&placeholder, &json!("synthetic description"));
+        let mut case = echo_case(&placeholder, &json!("synthetic description"));
+        // The proxy override names the registered family, not the recording group.
+        case.family = "tasks".to_owned();
         let window = open_window();
         let mut answer = case.response.clone().expect("a response");
         answer["body"]["title"] = round_trip["encoded"].clone();

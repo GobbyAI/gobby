@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::Utc;
 use gobby_comms::adapter::{AdapterError, OutboundAttachment, OutboundMessage};
-use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
+use gobby_comms::model::{ChannelConfig, CommsMessage, Direction, python_isoformat};
 use gobby_comms::outbound::{
     OutboundFile, OutboundResult, agent_metadata, effective_metadata, finish_outbound,
     identity_reference, insert_outbound_in, rate_limits, session_exists, stored_channel_matches,
@@ -19,11 +19,11 @@ use gobby_comms::store::StoreError;
 use gobby_comms::telegram_callbacks::bounded_callback_ttl;
 use gobby_comms::telegram_decisions::StoredEdit;
 use gobby_comms::threads::ThreadMap;
-use gobby_core::family::ConfigEpoch;
+use gobby_core::family::{ConfigEpoch, FramePublisher};
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::StaleAuthority;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -32,8 +32,10 @@ use super::telegram;
 /// The answer to a text send whose pending row could not be stored. Nothing was sent.
 pub const NOT_RECORDED: &str = "The message could not be recorded, so it was not sent";
 
+type EventResult = Result<(), Box<dyn Error + Send + Sync>>;
+
 /// What an event port answers; a failure is logged and changes nothing else.
-pub type EventCall<'a> = BoxFut<'a, Result<(), Box<dyn Error + Send + Sync>>>;
+pub type EventCall<'a> = BoxFut<'a, EventResult>;
 
 /// Hears about every send that reached its delivery step, sent or failed (Python's
 /// `event_callback`). Each call follows the attempt to store the result.
@@ -73,6 +75,75 @@ impl OutboundEvents for NoEvents {
 
     fn attachment_sent<'a>(&'a self, _: &'a CommsMessage, _: &'a OutboundFile) -> EventCall<'a> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+/// Publishes Python's `communications_event`, the whole message included, to every
+/// subscribed socket.
+pub struct BrowserEvents {
+    publisher: Option<Arc<dyn FramePublisher>>,
+}
+
+impl BrowserEvents {
+    pub fn new(publisher: Option<Arc<dyn FramePublisher>>) -> Self {
+        Self { publisher }
+    }
+
+    /// Python's `comms.message_received`. The caller has stored the message.
+    pub fn message_received(&self, message: &CommsMessage) -> EventResult {
+        self.publish("comms.message_received", message, None)
+    }
+
+    /// Subscriptions filter on the frame itself. Without a publisher nobody listens.
+    fn publish(
+        &self,
+        event: &str,
+        message: &CommsMessage,
+        attachment: Option<Value>,
+    ) -> EventResult {
+        let Some(publisher) = &self.publisher else {
+            return Ok(());
+        };
+        let mut frame = json!({
+            "type": "communications_event",
+            "event": event,
+            "timestamp": python_isoformat(&Utc::now()),
+            "message": message,
+        });
+        frame["message"]["created_at"] = json!(message.python_created_at());
+        if let Some(attachment) = attachment {
+            frame["attachment"] = attachment;
+        }
+        publisher
+            .publish_frames(&frame, vec![frame.to_string()])
+            .map_err(|_| "the event could not be published".into())
+    }
+}
+
+impl OutboundEvents for BrowserEvents {
+    fn message_sent<'a>(&'a self, message: &'a CommsMessage) -> EventCall<'a> {
+        Box::pin(async move { self.publish("comms.message_sent", message, None) })
+    }
+
+    fn attachment_sent<'a>(
+        &'a self,
+        message: &'a CommsMessage,
+        attachment: &'a OutboundFile,
+    ) -> EventCall<'a> {
+        Box::pin(async move {
+            let attachment = json!({
+                "id": attachment.id,
+                "message_id": message.id,
+                "filename": attachment.filename,
+                "content_type": attachment.content_type,
+                "size_bytes": attachment.size_bytes,
+                "machine_id": attachment.machine_id,
+                "local_path": null,
+                "platform_url": null,
+                "created_at": python_isoformat(&Utc::now()),
+            });
+            self.publish("comms.attachment_sent", message, Some(attachment))
+        })
     }
 }
 
@@ -295,8 +366,7 @@ impl NativeSend {
     pub(super) async fn edit(&self, channel: &ActiveChannel, edit: StoredEdit<'_>) -> bool {
         let parts = &self.0;
         if !parts.wait_for_turn(&channel.config).await
-            || parts.confirm_lease().await.is_err()
-            || !parts.is_current(channel)
+            || !parts.admits(channel).await.unwrap_or(false)
         {
             return false;
         }
@@ -339,24 +409,14 @@ impl NativeSendParts {
             }
         }
         let result = if self.wait_for_turn(&channel.config).await {
-            // The final guarded read admits the stored binding after the limiter wait.
-            // An edit committed before that read is visible; a later edit may overlap the send.
-            // After the transaction, check the lease and active adapter before calling the provider.
-            let checked = self
-                .pool
-                .transaction(None, async |tx| {
-                    stored_channel_matches(tx, &channel.config).await
-                })
-                .await
-                .and_then(|binding| self.still_leased().map(|()| binding));
-            let still_bound = match checked {
-                Ok(binding) => binding,
+            let admitted = match self.admits(channel).await {
+                Ok(admitted) => admitted,
                 Err(error) => {
                     self.withhold(&mut message, &error).await;
                     return Err(Unsent::Unavailable);
                 }
             };
-            if !still_bound || !self.is_current(channel) {
+            if !admitted {
                 Err(INACTIVE)
             } else if outgoing.proactive && channel.config.channel_type != "teams" {
                 Err(UNSUPPORTED)
@@ -405,17 +465,18 @@ impl NativeSendParts {
         self.limiter.wait_if_needed(channel.id).await.is_ok()
     }
 
-    /// Any failure of this empty guarded transaction, or a lease the pool gave up since, stops
-    /// the send.
-    async fn confirm_lease(&self) -> Result<(), StoreError> {
-        self.pool
-            .transaction(None, async |_| Ok::<_, StoreError>(()))
+    /// The last check before the provider is called, after the limiter wait: the stored, enabled
+    /// channel still has this id, the lease holds, and the adapter is the active one. A change
+    /// committed before the guarded read is visible; a later one may overlap the call.
+    async fn admits(&self, channel: &ActiveChannel) -> Result<bool, StoreError> {
+        let stored = self
+            .pool
+            .transaction(None, async |tx| {
+                stored_channel_matches(tx, &channel.config).await
+            })
             .await?;
-        self.still_leased()
-    }
-
-    fn still_leased(&self) -> Result<(), StoreError> {
-        still_leased(&self.pool)
+        still_leased(&self.pool)?;
+        Ok(stored && self.is_current(channel))
     }
 
     /// Whether the channel is still active with the same id and adapter.

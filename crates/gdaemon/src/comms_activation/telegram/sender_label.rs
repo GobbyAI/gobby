@@ -7,7 +7,7 @@ use super::TELEGRAM;
 
 const SYSTEM: &str = "System (gobby)";
 
-pub(super) async fn resolve(
+pub(in crate::comms_activation) async fn resolve(
     pool: &Pool,
     machine_id: Uuid,
     channel: &ChannelConfig,

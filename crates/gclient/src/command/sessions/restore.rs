@@ -44,6 +44,9 @@ pub(super) async fn run(
         Ok(request) => request,
         Err(output) => return output,
     };
+    if !client.has_credential() {
+        return failure(LOGIN_HINT);
+    }
     let Some(reference) = reference else {
         return restore_every(client, json_format).await;
     };

@@ -19,9 +19,9 @@ use uuid::Uuid;
 use crate::agent_spawn_facts::{ParentFacts, active_spawn_counts, resolve_parent, slot_cap};
 use crate::agent_spawn_preview::{SpawnPreviewAgent, SpawnPreviewInput, read_spawn_preview};
 
-use super::{execution_error, normalize_success};
+use super::{PreviewCapabilities, execution_error, normalize_success};
 
-pub(super) fn tools(pool: Arc<Pool>) -> [ToolDefinition; 2] {
+pub(super) fn tools(pool: Arc<Pool>, capabilities: PreviewCapabilities) -> [ToolDefinition; 2] {
     let eligibility_pool = Arc::clone(&pool);
     [
         ToolDefinition::from_input_schema(
@@ -53,7 +53,7 @@ pub(super) fn tools(pool: Arc<Pool>) -> [ToolDefinition; 2] {
                 },
                 "required": [],
             }),
-            move |ctx, args| preview(Arc::clone(&pool), ctx, args),
+            move |ctx, args| preview(Arc::clone(&pool), capabilities.clone(), ctx, args),
         )
         .read_only(true),
     ]
@@ -119,7 +119,12 @@ async fn eligibility(pool: &Pool, ctx: &ToolContext, args: &Value) -> Result<Val
     .map_err(read_error)
 }
 
-async fn preview(pool: Arc<Pool>, ctx: ToolContext, args: Value) -> Result<Value, ToolError> {
+async fn preview(
+    pool: Arc<Pool>,
+    capabilities: PreviewCapabilities,
+    ctx: ToolContext,
+    args: Value,
+) -> Result<Value, ToolError> {
     let reference = parent_reference(&ctx, &args);
     let caller_project = context_project(&ctx);
     let parent = if let Some(reference) = reference {
@@ -168,7 +173,7 @@ async fn preview(pool: Arc<Pool>, ctx: ToolContext, args: Value) -> Result<Value
         agent: None,
     };
     let Some(body) = body else {
-        return read_spawn_preview(&pool, project_id, input)
+        return read_spawn_preview(&pool, capabilities.current(), project_id, input)
             .await
             .map_err(preview_error);
     };
@@ -238,7 +243,7 @@ async fn preview(pool: Arc<Pool>, ctx: ToolContext, args: Value) -> Result<Value
         // The served native worker runtime is configured on Unix, even while it reconnects.
         terminal_available: cfg!(unix),
     });
-    read_spawn_preview(&pool, project_id, input)
+    read_spawn_preview(&pool, capabilities.current(), project_id, input)
         .await
         .map_err(preview_error)
 }

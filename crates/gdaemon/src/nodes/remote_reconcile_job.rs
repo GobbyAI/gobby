@@ -26,7 +26,7 @@ use super::remote_reconcile::{
 };
 use super::remote_reconcile_effects::{
     AbsentTerminal, DeadReasonInputs, apply_absent_started, apply_fence_stopped,
-    apply_pending_unlaunched_exit, apply_spawn_identity,
+    apply_pending_unlaunched_exit, apply_spawn_identity, hold_absent_without_epoch,
 };
 use super::report_inbox::{NodeReportInbox, TakenReport};
 use crate::node_commands::{
@@ -42,7 +42,7 @@ use crate::periodic::run_lease::RunLease;
 
 const JOB: &str = "remote-run-reconcile";
 const CUT: &str = "CP-WAVE5-CUT";
-const STOP_TIMEOUT_MS: u64 = 5_000;
+const STOP_TIMEOUT_SECONDS: u64 = 5;
 
 pub(crate) const ENTRY: NativeEntry =
     NativeEntry::generation(JOB, JOB, None, true, group, construct).cut(CUT, |_, _| false);
@@ -126,6 +126,13 @@ struct History {
     sweep: RemoteSweep,
 }
 
+#[derive(Clone, Copy)]
+struct Timing {
+    now: DateTime<Utc>,
+    in_doubt: TimeDelta,
+    stop_timeout_ms: u64,
+}
+
 impl NativeStep for Step {
     fn run(&self, stop: NativeStop) -> NativeFuture {
         self.run_attempt(stop, None)
@@ -163,7 +170,11 @@ impl Job {
         now: DateTime<Utc>,
         epoch: &ConfigEpoch,
     ) -> Result<u64> {
-        let in_doubt = in_doubt(epoch)?;
+        let timing = Timing {
+            now,
+            in_doubt: in_doubt(epoch)?,
+            stop_timeout_ms: stop_timeout_ms(epoch)?,
+        };
         let mut history = self.history.lock().await;
         if *stop.0.borrow() {
             return Ok(0);
@@ -182,7 +193,7 @@ impl Job {
                 continue;
             }
             match self
-                .reconcile(machine, report, &mut history, now, in_doubt, stop)
+                .reconcile(machine, report, &mut history, timing, stop)
                 .await
             {
                 Ok(count) => settled += count,
@@ -208,8 +219,7 @@ impl Job {
         machine: Uuid,
         report: TakenReport,
         history: &mut History,
-        now: DateTime<Utc>,
-        in_doubt: TimeDelta,
+        timing: Timing,
         stop: &NativeStop,
     ) -> Result<u64> {
         let pool = self.lease.pool();
@@ -247,9 +257,7 @@ impl Job {
                 }
                 ReconcileDecision::SettleAbsent(key) => {
                     if let Some(candidate) = by_key.get(&key) {
-                        settled += self
-                            .settle_absent(machine, candidate, now, in_doubt, stop)
-                            .await?;
+                        settled += self.settle_absent(machine, candidate, timing, stop).await?;
                     }
                 }
             }
@@ -269,8 +277,7 @@ impl Job {
         &self,
         machine: Uuid,
         candidate: &Candidate<'_>,
-        now: DateTime<Utc>,
-        in_doubt: TimeDelta,
+        timing: Timing,
         stop: &NativeStop,
     ) -> Result<u64> {
         let terminal = candidate.terminal;
@@ -285,8 +292,8 @@ impl Job {
             candidate.key(),
             candidate.state,
             terminal.attempt_started_at,
-            now,
-            in_doubt,
+            timing.now,
+            timing.in_doubt,
         ) {
             AbsentSettlement::Wait => Ok(0),
             AbsentSettlement::MarkExited => {
@@ -305,6 +312,12 @@ impl Job {
                 if *stop.0.borrow() {
                     return Ok(0);
                 }
+                if terminal.host_epoch.is_none() {
+                    self.lease.capture()?;
+                    if !hold_absent_without_epoch(pool, row, attempt).await? {
+                        return Ok(0);
+                    }
+                }
                 let current = pool
                     .fenced_transaction(None, async |tx| repository::get(tx, row.terminal_id).await)
                     .await?;
@@ -319,7 +332,10 @@ impl Job {
                     return Ok(0);
                 }
                 self.lease.capture()?;
-                let Some(reply) = self.stop_exact(row, terminal.host_epoch.as_deref()).await else {
+                let Some(reply) = self
+                    .stop_exact(row, terminal.host_epoch.as_deref(), timing.stop_timeout_ms)
+                    .await
+                else {
                     return Ok(0);
                 };
                 let settled = apply_fence_stopped(
@@ -368,6 +384,7 @@ impl Job {
         &self,
         row: AbsentTerminal,
         expected_epoch: Option<&str>,
+        timeout_ms: u64,
     ) -> Option<crate::node_commands::ReplyResult> {
         let request_id = Uuid::new_v4();
         let reply = super::internal_api::dispatch(
@@ -386,7 +403,7 @@ impl Job {
                     signal: CancelSignal::Kill,
                 },
             }),
-            STOP_TIMEOUT_MS,
+            timeout_ms,
         )
         .await;
         let ReplyFrame::Ok(reply) = reply else {
@@ -424,6 +441,20 @@ fn in_doubt(epoch: &ConfigEpoch) -> Result<TimeDelta> {
     };
     ensure!(seconds > 0.0, "spawn in-doubt seconds must be positive");
     Ok(TimeDelta::from_std(Duration::try_from_secs_f64(seconds)?)?)
+}
+
+fn stop_timeout_ms(epoch: &ConfigEpoch) -> Result<u64> {
+    let seconds = match epoch
+        .active_values
+        .get("node_reports.reconcile_stop_timeout_seconds")
+    {
+        Some(value) => value.as_u64().context("invalid reconcile stop timeout")?,
+        None => STOP_TIMEOUT_SECONDS,
+    };
+    seconds
+        .checked_mul(1_000)
+        .filter(|timeout| *timeout > 0)
+        .context("reconcile stop timeout is outside the millisecond range")
 }
 
 struct Candidate<'a> {

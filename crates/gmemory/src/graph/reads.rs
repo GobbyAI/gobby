@@ -3,13 +3,14 @@ use std::{
     time::Duration,
 };
 
-use gobby_core::falkor::GraphClient;
+use gobby_core::{falkor::GraphClient, project::GLOBAL_PROJECT_ID};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{GraphQueryError, VECTOR_QUERY, nonempty};
 use crate::{
     config::GraphRead,
+    mcp::surface::class,
     search::{embed, open_graph, run_cypher},
     store::{MemoryStore, Result as StoreResult},
 };
@@ -238,12 +239,15 @@ async fn visualize(
             if let Err(error) =
                 filter_active(store, project_id.as_deref(), &mut graph, &backing).await
             {
-                log::warn!("Active backing lookup failed for memory graph: {error}");
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Active backing lookup failed for memory graph"
+                );
                 return Err(ReadError::Backing);
             }
         }
-        Err(failure) => {
-            log::warn!("Graph backing lookup failed for memory graph: {failure:?}");
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Graph backing lookup failed for memory graph");
             return Err(ReadError::Backing);
         }
     }
@@ -429,7 +433,7 @@ pub(crate) async fn search_in(
         return json!({"success": true, "results": []});
     };
     let Ok(config) = config.resolve(store.family_context()).await else {
-        log::warn!("Knowledge graph search credential unavailable");
+        tracing::warn!("Knowledge graph search credential unavailable");
         return json!({"success": true, "results": []});
     };
     let vector = settings
@@ -441,7 +445,12 @@ pub(crate) async fn search_in(
     let result = blocking(move || {
         let mut client = open_graph(&config, CONNECT_TIMEOUT).map_err(ReadError::Unreachable)?;
         let allowed = |row: &Value| {
-            row["project_id"].is_null() || row["project_id"].as_str() == project_id.as_deref()
+            let owner = row["project_id"].as_str();
+            match project_id.as_deref() {
+                Some(project) => row["project_id"].is_null() || owner == Some(project),
+                // With no dispatch project, both Cypher queries already require is_global.
+                None => row["project_id"].is_null() || owner == Some(GLOBAL_PROJECT_ID),
+            }
         };
         if let Some(embedding) =
             vector.and_then(|binding| embed(&binding.config, &query, binding.dim))
@@ -483,14 +492,9 @@ pub(crate) async fn search_in(
     .await;
     match result {
         Ok(results) => json!({"success": true, "results": results}),
-        // An unreachable graph store keeps its existing empty answer.
-        Err(error @ ReadError::Unreachable(_)) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
+        Err(cause) => {
+            tracing::warn!(error_class = ?cause, "Knowledge graph search failed");
             json!({"success": true, "results": []})
-        }
-        Err(error) => {
-            log::warn!("Knowledge graph search failed: {error:?}");
-            json!({"success": false, "error": "Knowledge graph search failed"})
         }
     }
 }

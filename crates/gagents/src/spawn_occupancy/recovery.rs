@@ -87,38 +87,9 @@ impl ReconciledSpawnClaims {
 fn project_claims(rows: &[Terminal]) -> anyhow::Result<Vec<SpawnClaim>> {
     let mut claims = BTreeMap::new();
     for row in rows.iter().filter(|row| row.state == State::Pending) {
-        let key = row
-            .spawn_key
-            .as_deref()
-            .context("pending terminal spawn key is absent")?;
-        let terminal = SpawnResource::Terminal(row.id);
-        let attempt_id = if let Ok(attempt) = PlacementAttempt::from_key(row.id, key) {
-            insert_claim(
-                &mut claims,
-                SpawnClaim {
-                    resource: SpawnResource::WorkspacePane(attempt.pane_id),
-                    attempt_id: attempt.attempt_id,
-                },
-            )?;
-            attempt.attempt_id
-        } else if let Some(remote) = key.strip_prefix("remote:") {
-            let run_id = Uuid::parse_str(remote).context("invalid remote spawn key")?;
-            ensure!(
-                row.agent_run_id == Some(run_id) && remote == run_id.to_string(),
-                "remote spawn key does not match the durable agent run"
-            );
-            run_id
-        } else {
-            ensure!(key == row.id.to_string(), "unrecognized terminal spawn key");
-            row.id
-        };
-        insert_claim(
-            &mut claims,
-            SpawnClaim {
-                resource: terminal,
-                attempt_id,
-            },
-        )?;
+        for claim in launch_claims(row)? {
+            insert_claim(&mut claims, claim)?;
+        }
     }
     Ok(claims
         .into_iter()
@@ -127,4 +98,36 @@ fn project_claims(rows: &[Terminal]) -> anyhow::Result<Vec<SpawnClaim>> {
             attempt_id,
         })
         .collect())
+}
+
+/// The claims the launch of `row` holds, whatever the row's state is now.
+#[cfg(any(unix, test))]
+pub fn launch_claims(row: &Terminal) -> anyhow::Result<Vec<SpawnClaim>> {
+    let key = row
+        .spawn_key
+        .as_deref()
+        .context("pending terminal spawn key is absent")?;
+    let mut claims = Vec::new();
+    let attempt_id = if let Ok(attempt) = PlacementAttempt::from_key(row.id, key) {
+        claims.push(SpawnClaim {
+            resource: SpawnResource::WorkspacePane(attempt.pane_id),
+            attempt_id: attempt.attempt_id,
+        });
+        attempt.attempt_id
+    } else if let Some(remote) = key.strip_prefix("remote:") {
+        let run_id = Uuid::parse_str(remote).context("invalid remote spawn key")?;
+        ensure!(
+            row.agent_run_id == Some(run_id) && remote == run_id.to_string(),
+            "remote spawn key does not match the durable agent run"
+        );
+        run_id
+    } else {
+        ensure!(key == row.id.to_string(), "unrecognized terminal spawn key");
+        row.id
+    };
+    claims.push(SpawnClaim {
+        resource: SpawnResource::Terminal(row.id),
+        attempt_id,
+    });
+    Ok(claims)
 }

@@ -39,7 +39,9 @@ impl NativeSwitchRunner {
         self.replay(journal, names, &config, None).await?;
         if journal.old_physical_names.is_empty() {
             let aliases = self
-                .qdrant(|qdrant| qdrant::list_aliases(qdrant).map_err(message))
+                .qdrant(SwitchPhase::Flipping, |qdrant| {
+                    qdrant::list_aliases(qdrant).map_err(message)
+                })
                 .await?;
             journal.old_physical_names = expected
                 .keys()
@@ -50,8 +52,10 @@ impl NativeSwitchRunner {
         }
         validate_names(journal, &expected)?;
         let original = journal.old_physical_names.clone();
-        self.qdrant(move |qdrant| flip_aliases(qdrant, &expected, &original))
-            .await?;
+        self.qdrant(SwitchPhase::Flipping, move |qdrant| {
+            flip_aliases(qdrant, &expected, &original)
+        })
+        .await?;
         for kind in names.active_aliases.keys() {
             self.seam(*kind).promote(&config).await.map_err(message)?;
         }
@@ -90,8 +94,10 @@ impl NativeSwitchRunner {
             serde_json::from_value::<CompletedSwitchRecord>(row.value.clone()).is_err()
         }) {
             let target_aliases = expected.clone();
-            self.qdrant(move |qdrant| validate_live_aliases(qdrant, &target_aliases).map(|_| ()))
-                .await?;
+            self.qdrant(SwitchPhase::Gc, move |qdrant| {
+                validate_live_aliases(qdrant, &target_aliases).map(|_| ())
+            })
+            .await?;
             self.writer()
                 .repair_completed_switch(snapshot.revision, &current)
                 .await
@@ -125,8 +131,10 @@ impl NativeSwitchRunner {
             return Err("Embedding switch cleanup proof changed while waiting".into());
         }
         let old = proof.old_physical_names;
-        self.qdrant(move |qdrant| collect_old(qdrant, &expected, &old))
-            .await?;
+        self.qdrant(SwitchPhase::Gc, move |qdrant| {
+            collect_old(qdrant, &expected, &old)
+        })
+        .await?;
         self.writer()
             .compare_and_set_switch_journal(snapshot.revision, Some(&current.run_id), None)
             .await
@@ -148,7 +156,7 @@ impl NativeSwitchRunner {
             return Err("Embedding switch recorded unexpected abort targets".into());
         }
         if !active.physical_names.is_empty() {
-            self.qdrant(move |qdrant| {
+            self.qdrant(SwitchPhase::Aborted, move |qdrant| {
                 let aliases = qdrant::list_aliases(qdrant).map_err(message)?;
                 delete_unaliased(qdrant, &aliases, active.physical_names.into_values())
             })

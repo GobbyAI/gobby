@@ -34,13 +34,26 @@ impl<O: SpawnOwners + Send + Sync + 'static> ReadService<O> {
             .current()
             .ok_or_else(WorkspaceOpError::unavailable)?;
         let workspace = self.store.resolve(&selection, confined).await?;
-        if let Some(change) = self
-            .sweeper
-            .sweep(workspace, selection.sweep_dead_panes && !confined)
-            .await?
+        let sweep = selection.sweep_dead_panes && !confined;
+        #[cfg(unix)]
+        let (sweep, layout_edit) = if let Some(publisher) =
+            self.broker.pane_refs().filter(|_| sweep)
         {
+            match publisher.begin_layout_edit().await {
+                Ok(edit) => (true, Some(edit)),
+                Err(_) => {
+                    tracing::warn!(target: "gobby.workspace", "Skipped workspace sweep because the local pane map could not be withdrawn");
+                    (false, None)
+                }
+            }
+        } else {
+            (sweep, None)
+        };
+        if let Some(change) = self.sweeper.sweep(workspace, sweep).await? {
             self.publish_removal(&lease, workspace, &change)?;
         }
+        #[cfg(unix)]
+        drop(layout_edit);
         let rows = self.store.snapshot(workspace).await?;
         Ok(WorkspaceReadSnapshot {
             workspace: rows.workspace,

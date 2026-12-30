@@ -39,5 +39,15 @@
       ]
     }
   },
-  "mask": []
+  "mask": [],
+  "waiver": "a1-config.template-put.body-parse-422",
+  "native_response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "detail": "invalid config document request"
+    }
+  }
 }

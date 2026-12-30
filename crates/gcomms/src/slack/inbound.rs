@@ -17,7 +17,7 @@ pub(super) fn decode(
                 .get("event")
                 .and_then(Value::as_object)
                 .and_then(|event| match field(event, "type") {
-                    Some("message") => message(&envelope, event),
+                    Some("message") => message(&envelope, event, bot_user_id),
                     Some("reaction_added") => reaction(&envelope, event, bot_user_id),
                     _ => None,
                 })
@@ -44,7 +44,11 @@ fn challenge(envelope: &Map<String, Value>) -> InboundMessage {
     }
 }
 
-fn message(envelope: &Map<String, Value>, event: &Map<String, Value>) -> Option<InboundMessage> {
+fn message(
+    envelope: &Map<String, Value>,
+    event: &Map<String, Value>,
+    bot_user_id: Option<&str>,
+) -> Option<InboundMessage> {
     if ["bot_id", "subtype"].iter().any(|key| {
         event
             .get(*key)
@@ -61,6 +65,9 @@ fn message(envelope: &Map<String, Value>, event: &Map<String, Value>) -> Option<
     let mut metadata = provider_metadata(envelope, event, "message", channel, &sender);
     metadata.insert("text".to_owned(), Value::from(content));
     metadata.insert("channel".to_owned(), Value::from(channel));
+    if bot_user_id.is_some_and(|id| mentions_bot(event, id)) {
+        metadata.insert("mentioned".to_owned(), Value::Bool(true));
+    }
     if let Some(timestamp) = timestamp {
         metadata.insert("ts".to_owned(), Value::from(timestamp));
     }
@@ -77,6 +84,35 @@ fn message(envelope: &Map<String, Value>, event: &Map<String, Value>) -> Option<
         attachments: Vec::new(),
         metadata,
     })
+}
+
+fn elements(container: &Value) -> impl Iterator<Item = &Value> {
+    container["elements"].as_array().into_iter().flatten()
+}
+
+/// Slack's rich text lists contain sections. Other supported containers hold inline elements.
+fn mentions_bot(event: &Map<String, Value>, bot_user_id: &str) -> bool {
+    let mentions = |container: &Value| {
+        elements(container).any(|element| {
+            element["type"] == "user" && element["user_id"].as_str() == Some(bot_user_id)
+        })
+    };
+    event
+        .get("blocks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "rich_text")
+        .flat_map(elements)
+        .any(|container| match container["type"].as_str() {
+            Some("rich_text_section" | "rich_text_quote" | "rich_text_preformatted") => {
+                mentions(container)
+            }
+            Some("rich_text_list") => elements(container)
+                .filter(|section| section["type"] == "rich_text_section")
+                .any(mentions),
+            _ => false,
+        })
 }
 
 fn reaction(

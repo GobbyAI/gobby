@@ -94,6 +94,7 @@ fn sign_adhoc(path: &Path) -> Result<()> {
     let mut child = Command::new(CODESIGN)
         .args(["-f", "-s", "-"])
         .arg(path)
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

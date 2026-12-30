@@ -27,7 +27,7 @@ use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use super::channel_credentials::{self as credentials, GivenSecret};
-use super::providers::{EMPTY, UNRESOLVED, credential_keys};
+use super::providers::credential_keys;
 
 /// The transaction lock key that every channel add and every channel update takes first.
 pub const CHANNEL_CONFIG_LOCK: &str = "comms_channel_config";
@@ -675,17 +675,12 @@ impl Owner {
         answer
     }
 
-    /// The class of the channel's last failure. The runtime's own text can carry a platform's
-    /// answer, so it stays here.
+    /// Why the channel last failed to start, as the runtime redacted and bounded it.
     fn init_error(&self, channel: &ChannelConfig, active: bool) -> Value {
         let failure = self.parts.runtime.init_failure(&channel.name, channel.id);
-        match failure.filter(|_| !active) {
-            None => Value::Null,
-            Some(failure) if [UNRESOLVED, EMPTY].contains(&failure.detail.as_str()) => {
-                "credentials".into()
-            }
-            Some(failure) => failure.kind.as_str().into(),
-        }
+        failure
+            .filter(|_| !active)
+            .map_or(Value::Null, |failure| failure.detail.into())
     }
 }
 

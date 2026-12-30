@@ -57,34 +57,31 @@ pub(super) fn is_private(context: &ResponderContext) -> bool {
     !context.is_group && context.message.platform_thread_id.is_none()
 }
 
-/// The text the agent gets for a message. In a group or topic it starts with what was written
-/// there since the last message to the agent; in a private chat it names the sessions that
-/// wrote there, whose ids a group must not learn from a reply.
+/// The text the agent gets for a message. It names the sessions that wrote in the conversation,
+/// and in a group or topic it then quotes what was written there since the last message to the
+/// agent.
 pub async fn turn_content(
     comms: &dyn ChatComms,
     context: &ResponderContext,
 ) -> Result<String, StoreError> {
-    let content = &context.message.content;
-    if is_private(context) {
-        let sessions = sessions_that_wrote_here(comms, context).await?;
-        if sessions.is_empty() {
-            return Ok(content.clone());
-        }
-        return Ok(format!(
+    let mut content = context.message.content.clone();
+    let passive = passive_lines(comms, context).await?;
+    if !passive.is_empty() {
+        content = format!(
+            "Recent passive group context (oldest to newest):\n{}\n\n\
+             Current wake message:\n{content}",
+            passive.join("\n")
+        );
+    }
+    let sessions = sessions_that_wrote_here(comms, context).await?;
+    if !sessions.is_empty() {
+        content = format!(
             "Recent outbound messages in this conversation were sent from these sessions \
              (comms_messages.session_id): {}\n\n{content}",
             sessions.join(", ")
-        ));
+        );
     }
-    let passive = passive_lines(comms, context).await?;
-    if passive.is_empty() {
-        return Ok(content.clone());
-    }
-    Ok(format!(
-        "Recent passive group context (oldest to newest):\n{}\n\n\
-         Current wake message:\n{content}",
-        passive.join("\n")
-    ))
+    Ok(content)
 }
 
 async fn passive_lines(
@@ -187,6 +184,9 @@ pub async fn while_typing<T>(
     context: &ResponderContext,
     turn: impl Future<Output = T>,
 ) -> T {
+    if context.channel.channel_type != "telegram" {
+        return turn.await;
+    }
     let typing = async {
         while comms.send_typing(context).await.is_ok() {
             tokio::time::sleep(TYPING_REFRESH).await;

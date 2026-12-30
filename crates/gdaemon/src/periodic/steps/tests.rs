@@ -13,7 +13,7 @@ use serde_json::Value;
 use super::{groups, python_rule};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::AdmissionDeps;
-use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
+use crate::periodic::natives::{GENERATION_STEPS, NATIVE_STEPS, NativeContext, registered};
 use crate::periodic::registry::{GroupOrigin, GroupSpec, Registry, SegmentSpec};
 
 const LOOP_LIST: &str = include_str!("../../../../../tests/contracts/periodic/loop_list.json");
@@ -34,7 +34,13 @@ const OBS_HELD_BACK: &[(&str, &str)] = &[
 /// own cut. `terminal-run-sessions` waits for a production host terminal. The three cleanup steps
 /// wait for `CP-WAVE2-CUT`. Whoever activates a held step removes it from this list.
 const HELD_BACK: &[(&str, &str)] = &[
+    ("mcp-oauth-keepalive", "oauth-keepalive"),
+    ("remote-run-reconcile", "remote-run-reconcile"),
+    ("tool-result-cleanup", "tool-result-cleanup"),
     ("agent-monitor", "terminal-run-sessions"),
+    ("agent-monitor", "dispatch-mutex-refresh"),
+    #[cfg(unix)]
+    ("agent-monitor", "acknowledged-stale-sweep"),
     ("zombie-message-cleanup", "zombie-message-cleanup"),
     ("comms-message-cleanup", "delivered-mailbox-retention"),
     ("session-expire", "prompt-file-cleanup"),
@@ -178,11 +184,22 @@ fn first_run_and_interval_match_the_loop_list() {
         .iter()
         .map(listed)
         .collect();
-    let actual: Vec<Shape> = groups().iter().map(tabled).collect();
+    let mut actual: Vec<Shape> = groups().iter().map(tabled).collect();
+    // The generation-owned reconciler declares its own schedule outside the table.
+    let reconcile = GENERATION_STEPS
+        .iter()
+        .find(|entry| entry.group == "remote-run-reconcile")
+        .and_then(|entry| entry.spec)
+        .expect("remote-run-reconcile declares a generation group")();
+    let ordinal = expected
+        .iter()
+        .position(|shape| shape.0 == "remote-run-reconcile")
+        .expect("the loop list names remote-run-reconcile");
+    actual.insert(ordinal, tabled(&reconcile));
     assert_eq!(
         actual.len(),
         expected.len(),
-        "one table row per loop-list group"
+        "one schedule per loop-list group"
     );
     for (actual, expected) in actual.iter().zip(&expected) {
         assert_eq!(actual, expected, "loop-list group {}", expected.0);
@@ -423,11 +440,17 @@ fn native_cuts_match_the_loop_list() {
         clock: None,
     };
     let mut failures = Vec::new();
-    for entry in NATIVE_STEPS
-        .iter()
-        .filter(|entry| entry.family.is_some() || entry.cut.is_some())
-    {
+    for entry in registered().filter(|entry| entry.family.is_some() || entry.cut.is_some()) {
         let key = format!("{}/{}", entry.group, entry.step);
+        let key_parts = (entry.group, entry.step);
+        let held_back = HELD_BACK.contains(&key_parts) || OBS_HELD_BACK.contains(&key_parts);
+        // A generation-native job needs a ledger row if listed there or held for its cut.
+        if entry.spec.is_some()
+            && !held_back
+            && !groups.iter().any(|group| group["group"] == entry.group)
+        {
+            continue;
+        }
         let matching: Vec<_> = groups
             .iter()
             .filter(|group| group["group"] == entry.group)
@@ -460,8 +483,6 @@ fn native_cuts_match_the_loop_list() {
             ));
         }
         let active = (cut.active)(cut.id, &context);
-        let key_parts = (entry.group, entry.step);
-        let held_back = HELD_BACK.contains(&key_parts) || OBS_HELD_BACK.contains(&key_parts);
         if active == held_back {
             failures.push(format!(
                 "{key}: predicate answers {active} for its declared cut {:?}",
@@ -470,6 +491,118 @@ fn native_cuts_match_the_loop_list() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A step that does nothing: only its place in the group is under test.
+struct Idle;
+
+impl NativeStep for Idle {
+    fn run(&self, _stop: NativeStop) -> NativeFuture {
+        Box::pin(async {
+            NativeOutcome {
+                ok: true,
+                error: None,
+                next_delay: None,
+                count: None,
+            }
+        })
+    }
+}
+
+/// The dispatch lease renewal is registered once, held back, and refuses to exist without a
+/// lease. Bound, it keeps its place in the group and the error rule of the step it replaces.
+#[test]
+fn the_dispatch_lease_renewal_is_dormant_and_keeps_its_place() {
+    const GROUP: &str = "agent-monitor";
+    const STEP: &str = "dispatch-mutex-refresh";
+    let entries: Vec<_> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.group == GROUP && entry.step == STEP)
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!(
+            "expected one dispatch lease renewal registration, found {}",
+            entries.len()
+        );
+    };
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    let cut = entry.cut.as_ref().expect("the renewal has a cut");
+    assert_eq!(entry.family, Some("agents"));
+    assert!(entry.spec.is_none(), "it overlays the agent-monitor group");
+    assert!(entry.cadence.is_none(), "the group owns the cadence");
+    assert!(
+        !(cut.active)(cut.id, &context),
+        "the renewal remains dormant"
+    );
+    assert!(
+        (entry.construct)(&context).is_err(),
+        "a lease fence is required"
+    );
+
+    let step_names = |spec: &GroupSpec| -> Vec<String> {
+        spec.segments
+            .iter()
+            .flat_map(|segment| match segment {
+                SegmentSpec::Python { steps } => steps.clone(),
+                SegmentSpec::Native { step, .. } => vec![step.clone()],
+            })
+            .collect()
+    };
+    let unbound = group(GROUP);
+    let registry = Registry::new(vec![unbound.clone()]);
+    registry
+        .bind_native(STEP, Arc::new(Idle))
+        .expect("the group has the step");
+    let bound = registry.groups().remove(0);
+    assert_eq!(step_names(&bound), step_names(&unbound));
+    assert_eq!(bound.native_error_rule(STEP), Some((true, "monitor-pass")));
+}
+
+#[test]
+#[cfg(unix)]
+fn acknowledged_stale_sweep_has_one_dormant_fenced_constructor() {
+    let entries: Vec<_> = registered()
+        .filter(|entry| entry.group == "agent-monitor" && entry.step == "acknowledged-stale-sweep")
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!(
+            "expected one acknowledged-stale sweep registration, found {}",
+            entries.len()
+        );
+    };
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    let cut = entry.cut.as_ref().expect("the sweep has a cut");
+
+    assert_eq!(entry.family, Some("agents"));
+    assert!(
+        entry.spec.is_none(),
+        "the sweep overlays the agent-monitor group"
+    );
+    assert!(
+        entry.cadence.is_none(),
+        "the group owns its existing cadence"
+    );
+    assert!(!(cut.active)(cut.id, &context), "the sweep remains dormant");
+    assert!(
+        (entry.construct)(&context).is_err(),
+        "a lease fence is required"
+    );
 }
 
 /// RED 5139 item 4: the sweep's loop-list entry carries the remote reconcile as the worker op

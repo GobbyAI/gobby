@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 use crate::lifecycle::LifecycleEvent;
@@ -22,6 +22,7 @@ use crate::turn_storage::{TurnMetadata, TurnStore, WriteResult};
 use crate::ws_config::{ConfigTarget, LiveConfig, PendingChatConfig};
 use crate::ws_heartbeat::{ChatBinding, ChatRuntime, ChatState, LiveConversation, caller_permits};
 use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, live_provider};
+use crate::ws_retirement::INTAKE_CLOSED;
 
 mod cleanup;
 mod preparation;
@@ -155,6 +156,19 @@ pub trait TurnHost: Send + Sync {
         reason: TurnEnd,
     ) -> BoxFut<'a, Result<(), String>>;
 
+    /// End a serving session, allowing owned providers to use the remaining budget.
+    fn end_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async move {
+            timeout_at(deadline, self.end(target, TurnEnd::Reset))
+                .await
+                .map_err(|_| "Chat shutdown reached its deadline".to_owned())?
+        })
+    }
+
     /// The model the live session runs, when the host knows it.
     fn live_model(&self, _target: &TurnIdentity) -> Option<String> {
         None
@@ -174,7 +188,13 @@ pub trait TurnHost: Send + Sync {
         self.end(target, TurnEnd::Stop)
     }
 
-    fn publish_preparation_model(&self, _target: &TurnIdentity, _model: &str) {}
+    fn publish_preparation_model<'a>(
+        &'a self,
+        _target: &'a TurnIdentity,
+        _model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
 
     /// The target's tool policy now. The gate asks for every call, because an approval can add
     /// a rule during a turn.
@@ -295,6 +315,10 @@ impl ChatRuntime {
     ) -> Result<(), WsHandlerError> {
         let sender = connection.sender.as_ref();
         let request_id = field(frame, "request_id").unwrap_or_default();
+        if self.intake_is_closed() {
+            return closed_web_turn_error(sender, request_id, field(frame, "conversation_id"))
+                .await;
+        }
         let provider = field(frame, "provider");
         if provider.is_none() && frame.get("provider").is_some_and(|value| !value.is_null()) {
             return error(sender, request_id, "Invalid provider").await;
@@ -515,8 +539,12 @@ impl ChatRuntime {
         if selection_written
             && let Some(model) = selected_model
             && (host_started || previous_model.as_deref() != Some(model))
+            && host
+                .publish_preparation_model(&request.target, model)
+                .await
+                .is_err()
         {
-            host.publish_preparation_model(&request.target, model);
+            tracing::warn!("Chat context route persistence failed");
         }
         if selection_written
             && let (Some(old), Some(new)) = (previous_model.as_deref(), selected_model)
@@ -544,6 +572,9 @@ impl ChatRuntime {
             lifecycle.evaluate(LifecycleEvent::SessionStart, data).await;
         }
         let mut state = self.state();
+        if *state.intake_closed.borrow() {
+            return Err(INTAKE_CLOSED.into());
+        }
         let token = Arc::new(());
         let hooks = TurnHooks::new(
             self.shared_state(),
@@ -574,6 +605,7 @@ impl ChatRuntime {
             }
             request.injected_context = Some(carryover);
         }
+        state.retirement_events.remove(&id);
         state.conversations.insert(
             id.clone(),
             (
@@ -771,7 +803,21 @@ impl ChatRuntime {
 
     /// Cancels the turn, then stops the session's speech whether or not a turn ran.
     pub(crate) async fn interrupt(&self, target: &TurnIdentity) -> Result<bool, String> {
-        let cancelled = self.cancel_turn(target, Cancellation::Interrupted).await;
+        self.cancel_with_speech(target, Cancellation::Interrupted)
+            .await
+    }
+
+    pub(crate) async fn shutdown_turn(&self, target: &TurnIdentity) -> Result<bool, String> {
+        self.cancel_with_speech(target, Cancellation::Shutdown)
+            .await
+    }
+
+    async fn cancel_with_speech(
+        &self,
+        target: &TurnIdentity,
+        reason: Cancellation,
+    ) -> Result<bool, String> {
+        let cancelled = self.cancel_turn(target, reason).await;
         if let Some(speech) = &self.speech {
             speech.stop(&target.session_id).await;
         }
@@ -883,11 +929,45 @@ fn context_queue(state: &mut ChatState, target: &TurnIdentity) -> ContextQueue {
 }
 
 fn chat_error_frame(request: &TurnRequest, message_id: &str, code: &str, message: &str) -> Value {
+    chat_error_fields(
+        &request.request_id,
+        Some(&request.target.conversation_id),
+        message_id,
+        code,
+        message,
+    )
+}
+
+fn chat_error_fields(
+    request_id: &str,
+    conversation_id: Option<&str>,
+    message_id: &str,
+    code: &str,
+    message: &str,
+) -> Value {
     json!({
-        "type": "chat_error", "request_id": request.request_id,
-        "conversation_id": request.target.conversation_id, "message_id": message_id,
+        "type": "chat_error", "request_id": request_id,
+        "conversation_id": conversation_id, "message_id": message_id,
         "error": message, "code": code,
     })
+}
+
+async fn closed_web_turn_error(
+    sender: &dyn WsSender,
+    request_id: &str,
+    conversation_id: Option<&str>,
+) -> Result<(), WsHandlerError> {
+    send(
+        sender,
+        chat_error_fields(
+            request_id,
+            conversation_id,
+            &Uuid::new_v4().to_string(),
+            "CHAT_SHUTTING_DOWN",
+            INTAKE_CLOSED,
+        ),
+    )
+    .await
 }
 
 pub(crate) async fn error(

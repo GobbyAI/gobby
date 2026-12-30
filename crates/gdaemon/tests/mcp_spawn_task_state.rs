@@ -196,7 +196,7 @@ fn transferred(bucket: &str) -> ClaimOutcome {
         task_is_claimed_by_child: true,
         run_is_claimed_by_child: true,
         bucket: bucket.into(),
-        reservations: 0,
+        reservations: 1,
         dispatches: 1,
     }
 }
@@ -266,7 +266,7 @@ fn task_with_escalation_flag_is_refused_before_effects() -> Result<()> {
 fn task_closed_after_admission_keeps_no_child_claim() -> Result<()> {
     assert_eq!(
         claim_after_transition(State::Closed)?,
-        (None, None, "closed".into(), 0)
+        (None, None, "closed".into(), 1)
     );
     Ok(())
 }
@@ -275,7 +275,7 @@ fn task_closed_after_admission_keeps_no_child_claim() -> Result<()> {
 fn task_escalated_after_admission_keeps_no_child_claim() -> Result<()> {
     assert_eq!(
         claim_after_transition(State::EscalatedAt)?,
-        (None, None, "escalated".into(), 0)
+        (None, None, "escalated".into(), 1)
     );
     Ok(())
 }

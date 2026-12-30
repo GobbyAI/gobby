@@ -646,12 +646,11 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `session_lifecycle.droid_transcript_dir` | `string or null` | `null` | — or null | live | public | Directory of Droid transcripts; unset uses ~/.factory/sessions |
 | `session_lifecycle.expire_check_interval_minutes` | `integer` | `60` | — | live | public | How often to check for stale sessions (minutes) |
 | `session_lifecycle.grok_transcript_dir` | `string or null` | `null` | — or null | live | public | Directory of Grok transcripts; unset uses ~/.grok/sessions |
+| `session_lifecycle.liveness_poll_interval_seconds` | `integer` | `30` | > `0` | live | public | Seconds between native terminal session liveness checks |
 | `session_lifecycle.stale_session_timeout_hours` | `integer` | `24` | — | live | public | Hours after which inactive sessions are marked expired |
 | `session_lifecycle.transcript_archive_dir` | `string or null` | `null` | — or null | live | public | Directory for gzip-compressed transcript backups; unset uses <GOBBY_HOME>/session_transcripts |
 | `session_lifecycle.transcript_processing_batch_size` | `integer` | `10` | — | live | public | Maximum sessions to process per batch |
 | `session_lifecycle.transcript_processing_interval_minutes` | `integer` | `5` | — | live | public | How often to process pending transcripts (minutes) |
-| `session_lifecycle.wake_replay_delay.max_seconds` | `integer` | `240` | ≥ `1`, ≤ `4294967295` | live | public | — |
-| `session_lifecycle.wake_replay_delay.min_seconds` | `integer` | `15` | ≥ `1`, ≤ `4294967295` | live | public | — |
 | `session_lifecycle.workflow_audit_retention_days` | `integer` | `7` | — | live | public | Days to retain workflow audit rows before maintenance prunes them |
 
 ### session_summary

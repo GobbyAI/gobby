@@ -46,6 +46,7 @@ pub mod parked;
 pub mod personas;
 pub mod recovery;
 pub mod release;
+pub mod remote_release;
 pub mod remote_report_sandbox;
 pub mod remote_report_workspace;
 pub mod remote_stop;
@@ -100,6 +101,7 @@ pub mod termination_execution;
 pub mod termination_requests;
 pub mod turn;
 pub mod unhealthy;
+pub mod watchdog_recovery;
 pub mod workspaces;
 
 pub use checkout_create::{Base, Failure, checkout_dir_name, select_base};

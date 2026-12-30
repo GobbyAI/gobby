@@ -45,6 +45,10 @@ while IFS= read -r frame; do
     case "$frame" in
         *'"method":"initialize"'*)
             if [ -f hold-initialize ]; then
+                if [ -f record-start-group ]; then
+                    sleep 12 </dev/null >/dev/null 2>&1 &
+                    printf '%s %s\n' "$$" "$!" > startup-group
+                fi
                 printf '%s\n' "$$" > initializing
                 wait_for_marker release-initialize
             fi
@@ -87,6 +91,12 @@ while IFS= read -r frame; do
             fi
             printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"local-acp"}}\n' "$(request_id "$frame")"
             if [ -f die-after-attach ]; then exit 23; fi
+            if [ -f hold-prompt-write ]; then
+                dd bs=1 count=1 of=prompt-write-byte 2>/dev/null
+                printf '%s\n' "$$" > prompt-write-peer
+                wait_for_marker release-prompt-write
+                exit 0
+            fi
             if [ -f interrupt-prompt-write ]; then
                 dd bs=1 count=1 of=prompt-write-byte 2>/dev/null
                 exit 23

@@ -4,9 +4,12 @@
 //! through a [`driver::WorkerPort`], and runs the native steps bound in its [`Registry`] as its
 //! own tasks. Nothing here starts unless the runner mode is [`RunnerMode::Rust`].
 
+#[cfg(unix)]
+mod acknowledged_stale_sweep;
 mod admission;
 pub(crate) mod agent_monitor;
 pub mod claim_sweep;
+mod dispatch_mutex_refresh;
 pub mod driver;
 mod native_tasks;
 pub mod natives;

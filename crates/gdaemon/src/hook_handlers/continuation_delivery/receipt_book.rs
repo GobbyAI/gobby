@@ -75,7 +75,7 @@ enum ReceiptState {
 }
 
 impl PromptReceiptBook {
-    pub(super) fn watching(&self, session: Uuid) -> bool {
+    pub(crate) fn watching(&self, session: Uuid) -> bool {
         self.watches
             .lock()
             .is_ok_and(|watches| watches.contains_key(&session))
