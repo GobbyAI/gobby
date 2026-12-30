@@ -19,6 +19,8 @@ use super::*;
 use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuard, HeldLease, PortUnavailable};
 use crate::front_door::peer_identity::AcceptedTuple;
 
+#[path = "tests/late_accept.rs"]
+mod late_accept;
 #[path = "tests/no_listener.rs"]
 mod no_listener;
 
@@ -222,6 +224,8 @@ struct Scenario {
     answer: Answer,
     closes: bool,
     owners: &'static [Owners],
+    /// Asks the real process table, which leaves `owners` unread.
+    system_table: bool,
     successor: Successor,
     guard: Guard,
     exit: Exit,
@@ -237,6 +241,7 @@ const REFUSING_DAEMON: Scenario = Scenario {
     answer: UNAVAILABLE,
     closes: false,
     owners: &[],
+    system_table: false,
     successor: Successor::No,
     guard: Guard::Free,
     exit: Exit::AfterTerm,
@@ -373,7 +378,11 @@ async fn attempt(scenario: Scenario) -> anyhow::Result<Seen> {
         events: events.clone(),
     };
     let ports = Ports {
-        table: &table,
+        table: if scenario.system_table {
+            &SystemTable
+        } else {
+            &table
+        },
         guard: &guard,
         process: &process,
         marker: &marker,
@@ -458,13 +467,12 @@ async fn the_proven_daemon_gets_one_sigterm() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn an_unproven_listener_gets_no_credential_and_no_signal() -> anyhow::Result<()> {
-    use Owners::{Nobody, Other, Own, Two, Unread};
+    use Owners::{Other, Own, Two, Unread};
     const PROVEN: &[Owners] = &[];
-    let cases: [(&'static [Owners], Successor, Outcome); 7] = [
+    let cases: [(&'static [Owners], Successor, Outcome); 6] = [
         (&[Other], Successor::No, refused("owner_mismatch")),
         (&[Own, Other], Successor::No, refused("owner_mismatch")),
         (&[Two], Successor::No, refused("several_owners")),
-        (&[Nobody], Successor::No, refused("no_owner")),
         // A platform without a reader answers the same way.
         (
             &[Unread, Unread, Unread, Unread],
