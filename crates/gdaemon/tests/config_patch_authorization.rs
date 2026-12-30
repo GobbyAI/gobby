@@ -32,6 +32,107 @@ fn config_harness(backend: &'static str) -> GatewayHarness {
 }
 
 #[test]
+fn operator_can_write_preserve_and_unset_a_config_secret() {
+    const PLAINTEXT: &str = "fixture-operator-config-secret";
+    let daemon = config_harness("native");
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let initial = stored_config(&daemon);
+    let (status, body) = daemon.request(
+        "PATCH",
+        PATH,
+        operator.clone(),
+        json!({"expected_revision": initial.0, "values": {SECRET_KEY: PLAINTEXT, PUBLIC_KEY: 2345}}),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.to_string().contains(PLAINTEXT));
+    let written = stored_config(&daemon);
+    assert_eq!(written.0, initial.0 + 1);
+    assert_eq!(written.1[PUBLIC_KEY]["revision"], written.0);
+    assert_eq!(written.1[SECRET_KEY]["revision"], written.0);
+    assert_eq!(
+        written.1[SECRET_KEY]["value"],
+        r#""$secret:embeddings_api_key""#
+    );
+    assert_eq!(written.1[SECRET_KEY]["is_secret"], true);
+    let ciphertext = || {
+        let rows = daemon.query(
+            "SELECT encrypted_value FROM secrets WHERE name = 'embeddings_api_key' AND project_id IS NULL",
+            &[],
+        );
+        assert_eq!(rows.len(), 1);
+        rows[0].get::<_, String>(0)
+    };
+    let encrypted = ciphertext();
+    assert!(!encrypted.is_empty());
+    assert!(!encrypted.contains(PLAINTEXT));
+
+    let (status, body) = patch(
+        &daemon,
+        operator.clone(),
+        written.0,
+        SECRET_KEY,
+        json!("********"),
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["revision"], written.0);
+    assert_eq!(body["changed_keys"], json!([]));
+    assert_eq!(stored_config(&daemon), written);
+    assert!(
+        ciphertext() == encrypted,
+        "the mask replaced the encrypted value"
+    );
+
+    let (status, body) = daemon.request(
+        "PATCH",
+        PATH,
+        operator.clone(),
+        json!({"expected_revision": initial.0, "values": {SECRET_KEY: "fixture-stale-secret", PUBLIC_KEY: 3456}}),
+    );
+    assert_eq!(status, 409, "{body}");
+    assert!(!body.to_string().contains("fixture-stale-secret"));
+    assert_eq!(stored_config(&daemon), written);
+    assert!(
+        ciphertext() == encrypted,
+        "the stale patch changed the encrypted value"
+    );
+
+    let (status, body) = daemon.request(
+        "PATCH",
+        PATH,
+        operator,
+        json!({"expected_revision": written.0, "unset": [SECRET_KEY]}),
+    );
+    assert_eq!(status, 200, "{body}");
+    let unset = stored_config(&daemon);
+    assert_eq!(unset.0, written.0 + 1);
+    assert!(unset.1.get(SECRET_KEY).is_none());
+    assert_eq!(unset.1[PUBLIC_KEY], written.1[PUBLIC_KEY]);
+    daemon.teardown();
+}
+
+#[test]
+fn operator_config_patch_rejects_a_secret_reference_without_writing() {
+    const REFERENCE: &str = "$secret:fixture-absent-config-secret";
+    let daemon = config_harness("native");
+    let operator = json!({"authorization": format!("Bearer {}", daemon.operator_key())});
+    let initial = stored_config(&daemon);
+    let (status, body) = patch(&daemon, operator, initial.0, SECRET_KEY, json!(REFERENCE));
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(
+        body,
+        json!({"error": {
+            "code": "validation_error",
+            "message": "Secret references are not accepted as plaintext values",
+            "path": ["values", SECRET_KEY],
+            "retryable": false,
+        }})
+    );
+    assert!(!body.to_string().contains(REFERENCE));
+    assert_eq!(stored_config(&daemon), initial);
+    daemon.teardown();
+}
+
+#[test]
 fn operator_can_set_the_serve_pool_acquisition_timeout_through_gobby_config() {
     const KEY: &str = "database_concurrency.serve_pool_acquire_timeout_ms";
     let daemon = GatewayHarness::start_with_native_tools(
@@ -188,6 +289,16 @@ fn public_config_patch_uses_only_its_installed_authorization_policy() {
         "public patch must refuse a secret-classified key after a permit: {body}"
     );
     assert!(!body.to_string().contains("fixture-secret-value"));
+    assert_eq!(stored_config(&daemon), allowed);
+
+    let (status, body) = daemon.request(
+        "PATCH",
+        PATH,
+        agent_headers(&permitted),
+        json!({"expected_revision": allowed.0, "unset": [SECRET_KEY]}),
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error"]["code"], "secret_key_requires_secrets_route");
     assert_eq!(stored_config(&daemon), allowed);
 
     let (status, body) = patch(
