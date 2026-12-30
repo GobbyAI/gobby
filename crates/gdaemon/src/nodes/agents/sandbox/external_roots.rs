@@ -10,16 +10,18 @@ use std::{
 };
 
 /// Refuses a root this node cannot grant. The `Err` text is the message the hub reports.
+/// `hub` holds the credential authorities the hub names.
 pub fn validate_external_write_roots(
     roots: &[String],
     gobby: &Path,
     home: &Path,
     env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
     operator_bootstrap: Option<&Path>,
 ) -> Result<(), String> {
-    roots
-        .iter()
-        .try_for_each(|root| validate_root(root, gobby, home, env, operator_bootstrap).map(drop))
+    roots.iter().try_for_each(|root| {
+        validate_root(root, gobby, home, env, hub, operator_bootstrap).map(drop)
+    })
 }
 
 /// Returns the same canonical paths checked by the node's accept-time validator.
@@ -28,12 +30,13 @@ pub(crate) fn canonical_external_write_roots(
     gobby: &Path,
     home: &Path,
     env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
     operator_bootstrap: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     roots
         .iter()
         .map(|root| {
-            validate_root(root, gobby, home, env, operator_bootstrap)?
+            validate_root(root, gobby, home, env, hub, operator_bootstrap)?
                 .into_os_string()
                 .into_string()
                 .map_err(|_| format!("External write root is not valid UTF-8: {root}"))
@@ -46,6 +49,7 @@ fn validate_root(
     gobby: &Path,
     home: &Path,
     env: &BTreeMap<String, String>,
+    hub: &[PathBuf],
     operator_bootstrap: Option<&Path>,
 ) -> Result<PathBuf, String> {
     if !Path::new(root).is_absolute() {
@@ -64,17 +68,23 @@ fn validate_root(
             "Filesystem and home roots cannot be granted: {root}"
         ));
     }
-    // The same contract the policy compiler enforces at prepare, applied before acceptance.
-    let allowed = [paths::text(&canonical)];
-    paths::assert_sensitive_path_contract(
-        &[allowed.as_slice()],
+    // Stricter than the policy compiler: a root inside a protected one is refused as well.
+    let mut protected = paths::sensitive_roots(gobby, home, env, hub, operator_bootstrap);
+    protected.extend(paths::sensitive_write_roots(
         gobby,
         home,
         env,
-        &[],
+        hub,
         operator_bootstrap,
-    )
-    .map_err(|error| format!("External write root overlaps a protected root: {root} ({error})"))?;
+    ));
+    if protected.iter().any(|path| {
+        let path = paths::resolve_nonstrict(Path::new(path));
+        canonical.starts_with(&path) || path.starts_with(&canonical)
+    }) {
+        return Err(format!(
+            "External write root overlaps a protected root: {root}"
+        ));
+    }
     Ok(canonical)
 }
 

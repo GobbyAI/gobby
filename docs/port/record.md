@@ -12004,6 +12004,12 @@ The native refusals for a task claimed by another session and for a spawn alread
 - **Difference from Python, offline node:** a node without a live channel is refused with `node_offline` before any row exists, so the answer has no `run_id`. Python writes the rows first and settles them.
 - **Condition before Python goes:** the native launch still refuses Droid. That is a temporary gap; the capture of #27325 is the source for the port.
 
+### #26001 Failed starts and external write roots
+
+- **Failed start:** when the first prompt fails after the workspace pane was bound to the run's terminal, the pane is removed with the exited terminal, as in Python. A pane bound to another terminal stays.
+- **Activation condition of #26041:** native removes such a pane without publishing the change to open workspace clients. Python publishes it. Before native spawn goes live, the removal must be published after the commit at all three places: the failed relaunch (`agent_spawn/relaunch.rs`), the stopped or failed start (`agent_spawn/retirement.rs`) and the settled launch (`agent_spawn/settle.rs`).
+- **External write roots:** the node refuses a root that contains a protected folder or lies inside one, as `external_write_grants.py` does. Protected are Gobby's own credential and runtime folders, the user's credential folders such as `~/.ssh`, and the credential paths the hub names.
+
 ### #26001 Native launches run on generation endpoints
 
 - `prepare_launch` (`crates/gai/src/llm/endpoint_prepare.rs`) ports `resolve_spawn_generation_endpoint`. The run row stores the resolved model. The resume metadata keeps the selector, so a relaunch selects the endpoint again.

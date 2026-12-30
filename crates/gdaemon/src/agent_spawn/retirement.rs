@@ -10,7 +10,7 @@ use gobby_agents::capture::TerminalIncarnation;
 use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::session_variables::SessionVariableTransfer;
 use gobby_terminals::repository;
-use gobby_terminals::workspace_placement::{PlacementAttempt, rollback_owned};
+use gobby_terminals::workspace_placement::{PlacementAttempt, rollback_failed_start};
 use serde_json::Value;
 use tokio::time::timeout;
 #[cfg(unix)]
@@ -391,7 +391,7 @@ impl SpawnHost {
             if let Some(placement) = placement
                 && let Some(exited) = repository::get(tx, terminal).await?
             {
-                rollback_owned(tx, placement, &exited).await?;
+                rollback_failed_start(tx, placement, &exited).await?;
             }
             Ok::<_, anyhow::Error>(Some(placement))
         }).await;

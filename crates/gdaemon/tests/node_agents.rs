@@ -2600,6 +2600,7 @@ fn srt_runtime_rechecks_authorities_after_early_external_validation() -> Result<
         &inputs.gobby_home,
         &inputs.home,
         &inputs.env,
+        &[],
         inputs.operator_bootstrap.as_deref(),
     )
     .map_err(anyhow::Error::msg)?;

@@ -1,6 +1,6 @@
 //! The checks of a spawn that need no state.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gobby_runtime::probe::codex::KEY_VARIABLE as CODEX_ENDPOINT_API_KEY_ENV;
 
@@ -55,11 +55,14 @@ pub(super) fn check(
         Ok(path) => path,
         Err(error) => return invalid(format!("operator account lookup failed: {error}")),
     };
+    let hub = payload.credential_authority_roots.iter();
+    let hub: Vec<PathBuf> = hub.map(PathBuf::from).collect();
     if let Err(message) = validate_external_write_roots(
         &payload.sandbox.extra_write_paths,
         &agents.home,
         &context.home,
         &context.ambient,
+        &hub,
         operator_bootstrap.as_deref(),
     ) {
         return Err(("invalid_write_grant", message));
