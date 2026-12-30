@@ -1,7 +1,27 @@
 use std::path::Path;
 
 use anyhow::Result;
+use gobby_core::postgres_pool::Pool;
+
 use uuid::Uuid;
+
+pub type CheckpointError = anyhow::Error;
+
+#[derive(Debug)]
+pub struct LoopCheckpoint {
+    pub ref_name: String,
+    pub files_changed: u64,
+}
+
+pub async fn checkpoint_agent_work(
+    _pool: &Pool,
+    _cwd: Option<&Path>,
+    _task_id: Option<Uuid>,
+    _session_id: Option<Uuid>,
+    _run_id: Uuid,
+) -> Result<Option<LoopCheckpoint>, CheckpointError> {
+    Ok(None)
+}
 
 struct CheckpointCommit {
     commit_sha: String,
