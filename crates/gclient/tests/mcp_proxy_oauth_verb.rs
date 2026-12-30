@@ -26,6 +26,7 @@ fn operator(cwd: &Path, home: &Path, daemon: &MockDaemon, script: &str) -> Opera
         gobby_home: home.to_owned(),
         bin_dir,
         search_path: None,
+        cargo_target_dir: None,
         session: None,
         daemon_url: Some(daemon.url().to_owned()),
     }
