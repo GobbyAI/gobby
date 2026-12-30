@@ -5,6 +5,10 @@ use gobby_chat::ws_heartbeat::LiveConversation;
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsClaim, WsConnectionId, WsFrame, WsSendRefused, WsSender};
 use gobby_core::route_family::BoxFut;
+use gobby_voice::VoiceService;
+use gobby_voice::attached::AttachedSpeech;
+use gobby_voice::stt::{SttEngine, SttError, TranscribeRequest, Transcription};
+use gobby_voice::ws::VoiceWs;
 use serde_json::{Value, json};
 
 use super::*;
@@ -181,4 +185,142 @@ async fn voice_sends_the_cli_request_once_and_preserves_an_ingress_refusal() {
             }),
         )]
     );
+}
+
+type Intent = (Option<bool>, Option<bool>);
+
+#[derive(Default)]
+struct ScriptedModels {
+    prepares: Mutex<Vec<Intent>>,
+}
+
+impl VoiceModels for ScriptedModels {
+    fn status(&self, want_stt: Option<bool>, want_tts: Option<bool>) -> Map<String, Value> {
+        Map::from_iter([
+            ("enabled".into(), json!(true)),
+            ("voice_loading".into(), json!(want_stt == Some(true))),
+            ("voice_ready".into(), json!(want_tts == Some(true))),
+        ])
+    }
+
+    fn prepare(&self, want_stt: Option<bool>, want_tts: Option<bool>) {
+        self.prepares
+            .lock()
+            .expect("prepare log")
+            .push((want_stt, want_tts));
+    }
+
+    fn unload(&self) {}
+}
+
+#[derive(Default)]
+struct RecordingSocket(Mutex<Vec<Value>>);
+
+impl WsSender for RecordingSocket {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let WsFrame::Text(body) = frame else {
+            panic!("expected a text frame");
+        };
+        self.0
+            .lock()
+            .expect("socket frame log")
+            .push(serde_json::from_str(&body).expect("JSON frame"));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self, _code: u16, _reason: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(Default)]
+struct ScriptedTranscriber(Mutex<Vec<Vec<u8>>>);
+
+impl SttEngine for ScriptedTranscriber {
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn transcribe<'a>(
+        &'a self,
+        request: TranscribeRequest<'a>,
+    ) -> BoxFut<'a, Result<Transcription, SttError>> {
+        self.0
+            .lock()
+            .expect("transcriber log")
+            .push(request.audio.to_vec());
+        Box::pin(async move {
+            Ok(Transcription {
+                text: "scripted transcript".into(),
+                segments: Vec::new(),
+                language: None,
+                task: request.task,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn native_voice_websocket_uses_scripted_models_and_preserves_the_cli_error() {
+    let (chat, original) = bound_chat().await;
+    let socket = Arc::new(RecordingSocket::default());
+    let connection = WsConnection {
+        sender: socket.clone(),
+        ..original
+    };
+    let models = Arc::new(ScriptedModels::default());
+    let transcriber = Arc::new(ScriptedTranscriber::default());
+    let (_publisher, config) = watch::channel(ConfigEpoch::unpublished());
+    let host = Arc::new(NativeVoiceWsHost::new(
+        Arc::new(chat),
+        None,
+        models.clone(),
+        BroadcastBroker::default(),
+        config,
+        64 * 1024,
+    ));
+    let voice = VoiceWs::new(
+        host,
+        Arc::new(AttachedSpeech::default()),
+        Some(VoiceService::new(Some(transcriber.clone()), None)),
+    );
+
+    voice
+        .handle(
+            &connection,
+            "voice_prepare",
+            json!({
+                "conversation_id": CHAT,
+                "stt_enabled": true,
+                "tts_enabled": false,
+            }),
+        )
+        .await
+        .expect("prepared");
+    assert_eq!(*models.prepares.lock().expect("prepare log"), [(Some(true), Some(false))]);
+
+    voice
+        .handle(
+            &connection,
+            "voice_audio",
+            json!({
+                "conversation_id": CHAT,
+                "audio_data": "YQ==",
+                "target_session_id": "unresolved-terminal",
+                "request_id": "spoken",
+            }),
+        )
+        .await
+        .expect("normal observation error sent on the socket");
+    assert_eq!(*transcriber.0.lock().expect("transcriber log"), [b"a".to_vec()]);
+
+    let frames = socket.0.lock().expect("socket frame log");
+    assert_eq!(frames.len(), 4);
+    assert_eq!(frames[0]["status"], "preparing");
+    assert_eq!(frames[0]["voice_loading"], true);
+    assert_eq!(frames[1]["status"], "transcribing");
+    assert_eq!(frames[2]["type"], "voice_transcription");
+    assert_eq!(frames[2]["request_id"], "spoken");
+    assert_eq!(frames[2]["text"], "scripted transcript");
+    assert_eq!(frames[3]["type"], "error");
 }
