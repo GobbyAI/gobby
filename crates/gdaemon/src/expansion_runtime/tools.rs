@@ -44,7 +44,7 @@ impl From<ExpansionRuntimeError> for RunRefusal {
 impl ExpansionRuns for RuntimeRuns {
     fn start(&self, request: StartRun) -> BoxFut<'_, Result<Started, RunRefusal>> {
         Box::pin(async move {
-            let reset = request.reset_output.then_some(self.evaluator.as_ref());
+            let reset = request.reset_output.then(|| Arc::clone(&self.evaluator));
             let start = StartExpansion {
                 parent_task_id: request.task,
                 plan_file: request.plan_file,

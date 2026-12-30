@@ -4,6 +4,7 @@ mod store;
 pub mod tools;
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
 use gobby_agents::completion_wait::CompletionWaiter;
@@ -160,13 +161,16 @@ impl ExpansionRuntime {
         session_id: Uuid,
         project: Option<Uuid>,
         request: StartExpansion,
-        reset: Option<&dyn ClosureEvaluator>,
+        reset: Option<Arc<dyn ClosureEvaluator>>,
     ) -> Result<(ExpansionRun, bool), ExpansionRuntimeError> {
         let fence = self.fence()?;
-        fence
-            .clone()
-            .scope(self.start_admitted(session_id, project, request, reset, fence))
-            .await
+        let runtime = self.clone();
+        owned(fence.clone(), async move {
+            runtime
+                .start_admitted(session_id, project, request, reset, fence)
+                .await
+        })
+        .await
     }
 
     pub async fn resume(
@@ -185,23 +189,17 @@ impl ExpansionRuntime {
         run_id: Uuid,
     ) -> Result<(ExpansionRun, bool), ExpansionRuntimeError> {
         let fence = self.fence()?;
-        // Read before the run is locked: a run whose worker still delivers its failure must not
-        // go back to running, because no second worker is scheduled for it.
-        let busy = self
-            .workers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .contains_key(&run_id);
-        let run = fence
-            .clone()
-            .scope(self.resume_admitted(session_id, run_id, busy, fence))
-            .await?;
-        Ok((run, busy))
+        let runtime = self.clone();
+        owned(fence.clone(), async move {
+            runtime.resume_admitted(session_id, run_id, fence).await
+        })
+        .await
     }
 
     pub async fn cancel(&self, run_id: Uuid) -> Result<ExpansionRun, ExpansionRuntimeError> {
         let fence = self.fence()?;
-        fence.scope(self.cancel_admitted(run_id)).await
+        let runtime = self.clone();
+        owned(fence, async move { runtime.cancel_admitted(run_id).await }).await
     }
 
     fn fence(&self) -> Result<FenceCapture, ExpansionRuntimeError> {
@@ -216,7 +214,7 @@ impl ExpansionRuntime {
         caller: Uuid,
         project: Option<Uuid>,
         request: StartExpansion,
-        reset: Option<&dyn ClosureEvaluator>,
+        reset: Option<Arc<dyn ClosureEvaluator>>,
         fence: FenceCapture,
     ) -> Result<(ExpansionRun, bool), ExpansionRuntimeError> {
         let parent = request.parent_task_id;
@@ -297,9 +295,11 @@ impl ExpansionRuntime {
         }
         if let Some(evaluator) = reset {
             // Before the worker, which may create tasks under a vacated parent.
-            close_vacated(&self.pool, &vacated, evaluator).await;
+            close_vacated(&self.pool, &vacated, evaluator.as_ref()).await;
         }
-        self.schedule(run.id, caller, fence);
+        if let Some(worker) = self.reserve(run.id) {
+            self.schedule(worker, caller, fence);
+        }
         Ok((run, false))
     }
 
@@ -327,31 +327,35 @@ impl ExpansionRuntime {
         &self,
         caller: Uuid,
         id: Uuid,
-        busy: bool,
         fence: FenceCapture,
-    ) -> Result<ExpansionRun, ExpansionRuntimeError> {
-        let run = self
+    ) -> Result<(ExpansionRun, bool), ExpansionRuntimeError> {
+        let (run, worker) = self
             .pool
             .fenced_transaction(None, async |tx| {
                 let mut run = store::locked_run(tx, id)
                     .await?
                     .ok_or(ExpansionRuntimeError::RunNotFound)?;
-                if !busy && run.status == ExpansionStatus::Failed && !store::has_prepare(&run) {
+                // Reserved under the run's lock and kept until the worker starts. A run whose
+                // worker still delivers its failure must not go back to running, because no
+                // second worker starts for it.
+                let worker = self.reserve(id);
+                if worker.is_some()
+                    && run.status == ExpansionStatus::Failed
+                    && !store::has_prepare(&run)
+                {
                     run = store::retry(tx, &run).await?;
                 }
                 if run.completion().is_none() {
                     store::subscribe(tx, &run, caller).await?;
                 }
-                Ok::<_, ExpansionRuntimeError>(run)
+                Ok::<_, ExpansionRuntimeError>((run, worker))
             })
             .await?;
+        let Some(worker) = worker else {
+            return Ok((run, true));
+        };
         let prepared = store::has_prepare(&run);
-        let active = self
-            .workers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .contains_key(&id);
-        if prepared && !active {
+        if prepared {
             match self.compiler.recover_prepared(id, fence.clone()).await {
                 Ok(Some(recovered)) => {
                     if recovery_settled(&recovered) {
@@ -375,15 +379,15 @@ impl ExpansionRuntime {
             }
         }
         if run.completion().is_some() && !prepared {
-            return Ok(run);
+            return Ok((run, false));
         }
         let run = store::read(&self.pool, id)
             .await?
             .ok_or(ExpansionRuntimeError::RunNotFound)?;
         if run.completion().is_none() {
-            self.schedule(id, caller, fence);
+            self.schedule(worker, caller, fence);
         }
-        Ok(run)
+        Ok((run, false))
     }
 
     async fn cancel_admitted(&self, id: Uuid) -> Result<ExpansionRun, ExpansionRuntimeError> {
@@ -437,23 +441,31 @@ impl ExpansionRuntime {
         Ok(run)
     }
 
-    fn schedule(&self, id: Uuid, caller: Uuid, fence: FenceCapture) {
+    /// Takes the place of the run's only worker. `None` while another one has it.
+    fn reserve(&self, id: Uuid) -> Option<Worker> {
         let mut workers = self
             .workers
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let std::collections::hash_map::Entry::Vacant(entry) = workers.entry(id) else {
-            return;
+        let Entry::Vacant(entry) = workers.entry(id) else {
+            return None;
         };
         let (signal, cancelled) = watch::channel(false);
         entry.insert(signal);
+        Some(Worker {
+            workers: Arc::clone(&self.workers),
+            id,
+            cancelled,
+        })
+    }
+
+    fn schedule(&self, worker: Worker, caller: Uuid, fence: FenceCapture) {
         let runtime = self.clone();
         tokio::spawn(fence.clone().scope(async move {
-            let _worker = Worker {
-                runtime: &runtime,
-                id,
-            };
-            runtime.execute(id, caller, fence, cancelled).await;
+            runtime
+                .execute(worker.id, caller, fence, worker.cancelled.clone())
+                .await;
+            drop(worker);
         }));
     }
 
@@ -575,15 +587,27 @@ impl ExpansionRuntime {
     }
 }
 
-struct Worker<'a> {
-    runtime: &'a ExpansionRuntime,
-    id: Uuid,
+/// Runs an accepted call in a task of its own. A caller that goes away can then not end it
+/// between its commit and what must follow: the close of vacated parents, the worker, the notice.
+async fn owned<T: Send + 'static>(
+    fence: FenceCapture,
+    call: impl Future<Output = Result<T, ExpansionRuntimeError>> + Send + 'static,
+) -> Result<T, ExpansionRuntimeError> {
+    tokio::spawn(fence.scope(call))
+        .await
+        .unwrap_or(Err(ExpansionRuntimeError::OutcomeUnknown))
 }
 
-impl Drop for Worker<'_> {
+/// The place of a run's only worker, free again once this is dropped.
+struct Worker {
+    workers: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
+    id: Uuid,
+    cancelled: watch::Receiver<bool>,
+}
+
+impl Drop for Worker {
     fn drop(&mut self) {
-        self.runtime
-            .workers
+        self.workers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.id);

@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gobby_agents::completion_wait::CompletionWaiter;
@@ -27,6 +27,7 @@ use gobby_tasks::closure::{
 };
 use gobby_tasks::mcp::{OPS_SERVER, compose};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::super::{row, run};
@@ -54,23 +55,51 @@ impl ClosureEvaluator for Allowing {
         _agent: &'a Value,
         _rules: &'a [Value],
     ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
+        Box::pin(async { Ok(allowed()) })
+    }
+}
+
+fn allowed() -> ClosureDecision {
+    ClosureDecision {
+        allowed: true,
+        blockers: Vec::new(),
+        policy_revision: "policy".into(),
+        snapshot_revision: "snapshot".into(),
+    }
+}
+
+/// Lets a close pass once it is released.
+#[derive(Default)]
+struct Held {
+    entered: Notify,
+    release: Notify,
+}
+
+impl ClosureEvaluator for Held {
+    fn evaluate<'a>(
+        &'a self,
+        _snapshot: &'a ClosureSnapshot,
+        _agent: &'a Value,
+        _rules: &'a [Value],
+    ) -> BoxFut<'a, Result<ClosureDecision, ClosureEvaluationError>> {
         Box::pin(async {
-            Ok(ClosureDecision {
-                allowed: true,
-                blockers: Vec::new(),
-                policy_revision: "policy".into(),
-                snapshot_revision: "snapshot".into(),
-            })
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(allowed())
         })
     }
 }
 
-fn registry(pool: &Arc<Pool>, waiter: &Arc<CompletionWaiter>) -> Result<ToolRegistry> {
+fn registry(
+    pool: &Arc<Pool>,
+    waiter: &Arc<CompletionWaiter>,
+    evaluator: Arc<dyn ClosureEvaluator>,
+) -> Result<ToolRegistry> {
     let (runtime, _) = runtime(pool, waiter);
     Ok(ToolRegistry::new(compose(candidate_fragments(
         Arc::clone(pool),
         runtime,
-        Arc::new(Allowing),
+        evaluator,
         MACHINE,
     )))?)
 }
@@ -83,10 +112,14 @@ struct Tools {
 
 impl Tools {
     fn new(fixture: &Fixture) -> Result<Self> {
+        Self::closing_by(fixture, Arc::new(Allowing))
+    }
+
+    fn closing_by(fixture: &Fixture, evaluator: Arc<dyn ClosureEvaluator>) -> Result<Self> {
         let pool = pool(fixture);
         let waiter = Arc::new(CompletionWaiter::default());
         Ok(Self {
-            registry: registry(&pool, &waiter)?,
+            registry: registry(&pool, &waiter, evaluator)?,
             waiter,
             pool,
         })
@@ -580,7 +613,7 @@ fn a_pipeline_step_reaches_each_tool() -> Result<()> {
     let native = [START, RESUME, CANCEL].map(|t| (ToolKey::new(OPS_SERVER, t), Backend::Native));
     let entry = Arc::new(CallEntry::new(
         Arc::new(NativeTools::new(
-            registry(&tools.pool, &tools.waiter)?,
+            registry(&tools.pool, &tools.waiter, Arc::new(Allowing))?,
             BackendTable::new(native, Some(policy)).expect("native entries with a policy"),
             Arc::new(NoSessions),
         )),
@@ -796,6 +829,98 @@ fn a_start_with_reset_replaces_the_old_output() -> Result<()> {
         &[&ROOT],
     );
     assert!(root[0].get::<_, bool>(0));
+    Ok(())
+}
+
+/// The caller goes away after the commit, while the close of the parent that lost its last
+/// child is still being evaluated.
+#[test]
+fn a_start_whose_caller_goes_away_still_gets_its_worker() -> Result<()> {
+    let fixture = fixture();
+    let checkout = tempfile::tempdir()?;
+    seed_checkout(&fixture, checkout.path())?;
+    let (old, child) = seed_output(&fixture);
+    let vacated = Uuid::new_v4();
+    fixture.query(
+        "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'Other parent', 3)",
+        &[&vacated, &PROJECT],
+    );
+    fixture.query(
+        "UPDATE tasks SET parent_task_id = $1 WHERE id = $2",
+        &[&vacated, &child],
+    );
+    let held = Arc::new(Held::default());
+    let tools = Tools::closing_by(&fixture, held.clone())?;
+    tools.require(START);
+    fixture.run(async {
+        let start = tools.registry.call(
+            OPS_SERVER,
+            START,
+            context(Some(FIRST), PROJECT),
+            json!({"task_id": "#1", "reset_output": true}),
+        );
+        tokio::select! {
+            answer = start => panic!("the start ended before the close: {answer:?}"),
+            () = held.entered.notified() => {}
+        }
+    });
+    let runs = fixture.query(
+        "SELECT id, status FROM expansion_runs WHERE id <> $1",
+        &[&old],
+    );
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].get::<_, String>(1), "pending");
+
+    held.release.notify_one();
+    let id = runs[0].get(0);
+    assert_eq!(tools.outcome(&fixture, id)["status"], "completed");
+    assert!(!exists(&fixture, child));
+    let closed = fixture.query(
+        "SELECT closed_at IS NOT NULL FROM tasks WHERE id = $1",
+        &[&vacated],
+    );
+    assert!(closed[0].get::<_, bool>(0));
+    Ok(())
+}
+
+/// A lock on the removal of its subscriber holds the worker of a failed run in its delivery.
+#[test]
+fn resume_leaves_a_failed_run_to_its_active_worker() -> Result<()> {
+    let fixture = fixture();
+    fixture.sql(
+        "CREATE FUNCTION hold_expansion_delivery() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           PERFORM pg_advisory_xact_lock(27583);
+           RETURN OLD;
+         END $$;
+         CREATE TRIGGER hold_expansion_delivery BEFORE DELETE ON completion_subscribers
+         FOR EACH ROW EXECUTE FUNCTION hold_expansion_delivery();
+         SELECT pg_advisory_lock(27583);",
+    );
+    let id = run(&fixture, "pending", 0, false);
+    let tools = Tools::new(&fixture)?;
+    let caller = context(Some(FIRST), PROJECT);
+    let resume = || tools.call(&fixture, RESUME, caller.clone(), json!({"run_id": id}));
+    let running = json!({"run_id": id, "status": "running"});
+    assert_eq!(resume(), running);
+    assert_eq!(tools.outcome(&fixture, id)["status"], "failed");
+
+    let before = state(&fixture);
+    let busy = json!({
+        "run_id": id,
+        "status": "failed",
+        "message": format!("Expansion run {id} is already active."),
+    });
+    assert_eq!(resume(), busy);
+    assert_eq!(state(&fixture), before);
+
+    fixture.sql("SELECT pg_advisory_unlock(27583)");
+    let deadline = Instant::now() + LIMIT;
+    let mut answer = resume();
+    while answer == busy && Instant::now() < deadline {
+        answer = resume();
+    }
+    assert_eq!(answer, running);
     Ok(())
 }
 
