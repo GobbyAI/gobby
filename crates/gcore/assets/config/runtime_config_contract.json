@@ -3663,7 +3663,7 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 2.0,
+      "default": 8.0,
       "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it.",
       "key": "hooks.codex_window_search_seconds",
       "machineExport": false,
