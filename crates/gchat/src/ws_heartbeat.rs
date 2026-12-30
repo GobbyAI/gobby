@@ -56,6 +56,7 @@ pub struct LiveConversation {
 pub(crate) struct ChatState {
     pub(crate) intake_closed: tokio::sync::watch::Sender<bool>,
     pub(crate) conversations: HashMap<String, (LiveConversation, LiveConfig)>,
+    pub(crate) web_conversations: HashSet<String>,
     pub(crate) retirement_events: HashMap<String, TurnIdentity>,
     pub(crate) continuation_sources: HashMap<String, String>,
     pub(crate) continuation_contexts: HashMap<TurnIdentity, String>,
@@ -200,6 +201,11 @@ impl ChatRuntime {
             .conversations
             .get(id)
             .map(|(live, _)| live.clone())
+    }
+
+    /// Web chats own the interactive voice lifetime; caller turns do not.
+    pub fn web_chat_idle(&self) -> bool {
+        self.state().web_conversations.is_empty()
     }
 
     /// Return the associated conversation and its known project.

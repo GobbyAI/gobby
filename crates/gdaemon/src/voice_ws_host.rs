@@ -240,7 +240,7 @@ impl VoiceWsHost for NativeVoiceWsHost {
     }
 
     fn unload_if_idle(&self) {
-        if self.chat.conversation_ids().is_empty() {
+        if self.chat.web_chat_idle() {
             self.models.unload();
         }
     }

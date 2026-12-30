@@ -362,6 +362,7 @@ impl ChatRuntime {
     ) {
         let mut state = self.state();
         if !*state.intake_closed.borrow() {
+            state.web_conversations.insert(id.clone());
             state
                 .conversations
                 .entry(id)
@@ -631,6 +632,7 @@ impl ChatRuntime {
                 let mut state = runtime.state();
                 if live.is_some() {
                     state.conversations.remove(&id);
+                    state.web_conversations.remove(&id);
                     state.forget_voice_admissions_for(&id);
                     state.retirement_events.remove(&id);
                     state.provider_modes.remove(&id);
