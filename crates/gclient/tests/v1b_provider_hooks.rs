@@ -383,7 +383,7 @@ async fn agy_preserves_unrelated_named_hook_maps() -> Result<()> {
     assert_owned_command(handlers.iter(), "agy");
     assert_eq!(handlers[0]["timeout"].as_u64(), Some(PROVIDER_TIMEOUT));
     assert_eq!(
-        installed["gobby"]["PreToolUse"][0]["timeout"].as_u64(),
+        installed["gobby"]["PreToolUse"][0]["hooks"][0]["timeout"].as_u64(),
         Some(AGY_TOOL_TIMEOUT)
     );
     assert_eq!(installed["custom"], user_hooks["custom"]);
