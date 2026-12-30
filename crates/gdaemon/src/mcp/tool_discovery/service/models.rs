@@ -163,7 +163,6 @@ async fn llm(context: &FamilyContext, epoch: &ConfigEpoch, project: Uuid, query:
                     && emitted.insert((server.to_owned(), tool.to_owned()))
             })
         })
-        .take(super::MAX_RESULTS)
         .collect();
     json!({
         "success": true, "task": query, "search_mode": "llm",
