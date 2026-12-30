@@ -57,6 +57,8 @@ impl EvaluationInventory {
             .collect();
         let mut cached = self.cached(&ids).await?;
         let mut inventory = AgentMcpInventory::default();
+        let mut discovery_error = None;
+        let mut found_inventory = false;
         for row in rows
             .into_iter()
             .filter(|row| !internal.servers.contains(&row.name))
@@ -66,9 +68,16 @@ impl EvaluationInventory {
             };
             if names.is_empty() && !self.external.empty_inventory_current(row.id, &revision) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                self.external
+                if let Err(error) = self
+                    .external
                     .refresh_inventory(project, &row, remaining)
-                    .await?;
+                    .await
+                {
+                    discovery_error.get_or_insert(error);
+                    inventory.servers.insert(row.name.clone());
+                    inventory.tools.insert(row.name, names);
+                    continue;
+                }
                 let Some((current, refreshed)) = self.cached(&[row.id]).await?.remove(&row.id)
                 else {
                     continue;
@@ -81,8 +90,12 @@ impl EvaluationInventory {
                     self.external.remember_empty_inventory(row.id, revision);
                 }
             }
+            found_inventory = true;
             inventory.servers.insert(row.name.clone());
             inventory.tools.insert(row.name, names);
+        }
+        if !found_inventory && let Some(error) = discovery_error {
+            return Err(error);
         }
         inventory.servers.extend(internal.servers.iter().cloned());
         inventory.tools.extend(
