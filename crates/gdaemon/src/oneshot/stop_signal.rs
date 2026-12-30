@@ -99,8 +99,11 @@ fn perform(options: &Options) -> Outcome {
     let Ok(home) = gobby_core::gobby_home() else {
         return refused("home_unavailable");
     };
-    let Ok(credential) = gobby_core::local_token::read_api_key_at(&home) else {
-        return refused("credential_unavailable");
+    let credential = match gobby_core::local_token::read_api_key_at(&home) {
+        Ok(credential) => credential,
+        // Only a request needs the key, and `message` refuses without one.
+        Err(_) if is_absent(&home.join("bootstrap.yaml")) => String::new(),
+        Err(_) => return refused("credential_unavailable"),
     };
     let Some(address) = daemon_address(&home) else {
         return refused(NOT_LOOPBACK);
@@ -135,6 +138,12 @@ fn perform(options: &Options) -> Outcome {
             exit_limit: TERM_LIMIT,
         },
     ))
+}
+
+/// Whether nothing exists at `path`. A dangling link or a refused lookup is not absence.
+fn is_absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
 }
 
 /// The daemon's local address, chosen as `gobby stop` chooses it: a configured address gives
@@ -195,6 +204,7 @@ impl TargetProcess for SystemTarget {
 /// The daemon to stop, and what its shutdown route is asked.
 pub(crate) struct Request<'a> {
     pub address: SocketAddr,
+    /// Empty when no key exists; then no request is sent.
     pub credential: &'a str,
     pub pid_file: &'a Path,
     pub machine: &'a str,
@@ -373,6 +383,9 @@ fn holds_record(request: &Request<'_>) -> bool {
 }
 
 fn message(request: &Request<'_>) -> Result<HttpRequest<Full<Bytes>>, &'static str> {
+    if request.credential.is_empty() {
+        return Err("credential_unavailable");
+    }
     let mut credential = HeaderValue::try_from(format!("Bearer {}", request.credential))
         .map_err(|_| "credential_unavailable")?;
     credential.set_sensitive(true);
