@@ -189,8 +189,8 @@ pub async fn retry_removals(agents: &NodeAgents) -> Result<()> {
         .collect();
     let mut removed = Vec::new();
     for (run_id, record) in pending {
-        match remove(&record).await {
-            Ok(()) => removed.push(run_id),
+        match remove_with_check(&record, pending_authority(agents, &run_id, &record)).await {
+            Ok(()) => removed.push((run_id, record)),
             Err(error) => {
                 tracing::warn!(
                     target: "gobby.nodes.agents",
@@ -199,14 +199,7 @@ pub async fn retry_removals(agents: &NodeAgents) -> Result<()> {
             }
         }
     }
-    if removed.is_empty() {
-        return Ok(());
-    }
-    let mut state = agents.state.lock().await;
-    for run_id in &removed {
-        state.removals.remove(run_id);
-    }
-    state.commit(&agents.home, &agents.changed)
+    retire_completed_removals(agents, removed).await
 }
 
 /// Resume a command only when it names an existing, durably admitted stale removal.
@@ -249,30 +242,45 @@ pub(super) async fn resume_stale_removal(
         }
         (id.clone(), record.clone())
     };
-    let authority = std::sync::Arc::clone(agents);
-    let pending_id = id.clone();
-    let pending = record.clone();
-    if let Err(error) = remove_with_check(&record, move || {
-        authority
-            .state
-            .try_lock()
-            .is_ok_and(|state| state.removals.get(&pending_id) == Some(&pending))
-    })
-    .await
-    {
+    if let Err(error) = remove_with_check(&record, pending_authority(agents, &id, &record)).await {
         return Some(Err(error));
     }
+    Some(retire_completed_removals(agents, [(id, record)]).await)
+}
 
-    let mut state = agents.state.lock().await;
-    if state.removals.get(&id) == Some(&record) {
-        let mut next = state.clone();
-        next.removals.remove(&id);
-        if let Err(error) = next.commit(&agents.home, &agents.changed) {
-            return Some(Err(error));
-        }
-        *state = next;
+fn pending_authority(
+    agents: &NodeAgents,
+    id: &str,
+    record: &WorkspaceRecord,
+) -> impl Fn() -> bool + Send + 'static {
+    let state = std::sync::Arc::clone(&agents.state);
+    let id = id.to_owned();
+    let record = record.clone();
+    move || {
+        state
+            .try_lock()
+            .is_ok_and(|state| state.removals.get(&id) == Some(&record))
     }
-    Some(Ok(()))
+}
+
+async fn retire_completed_removals(
+    agents: &NodeAgents,
+    completed: impl IntoIterator<Item = (String, WorkspaceRecord)>,
+) -> Result<()> {
+    let mut state = agents.state.lock().await;
+    let mut matching = completed
+        .into_iter()
+        .filter_map(|(id, record)| (state.removals.get(&id) == Some(&record)).then_some(id));
+    let Some(first) = matching.next() else {
+        return Ok(());
+    };
+    let mut next = state.clone();
+    for id in std::iter::once(first).chain(matching) {
+        next.removals.remove(&id);
+    }
+    next.commit(&agents.home, &agents.changed)?;
+    *state = next;
+    Ok(())
 }
 
 fn existing_record(
@@ -445,6 +453,10 @@ async fn remove_owned(
         use gobby_core::git_child::run_git_for_local_removal;
 
         if let Some(intent) = &record.stale_removal {
+            ensure!(
+                record.mode == WorkspaceMode::Worktree,
+                "stale removal requires a worktree"
+            );
             let witness = record
                 .removal_witness
                 .as_ref()
