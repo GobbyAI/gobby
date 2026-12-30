@@ -73,9 +73,9 @@ the orphan reaper, which releases what it holds.
 |---|---|
 | `prepared` | The successor is rolled back and the original is parked again. |
 | Process live, prompt confirmed or none due | The hand-off is finished once. |
-| Process live, prompt unconfirmed | The process is stopped and the successor is parked. |
+| Process live, prompt unconfirmed | The process is stopped and the successor is parked, then relaunched unless 3 relaunches have failed. |
 | Process proved dead | The successor is parked, then relaunched unless 3 relaunches have failed. |
-| Process state uncertain | Nothing changes. A later pass decides. |
+| Process state uncertain | With no prompt due, nothing changes and a later pass decides. With an unconfirmed prompt, a stop is tried first; the successor is left alone only when the stop is not proved. |
 
 When the prompt was never sent, the pane may hold text that an operator typed. Unless its
 composer is proven empty, a live pane stays open, no prompt is typed, the session is handed
