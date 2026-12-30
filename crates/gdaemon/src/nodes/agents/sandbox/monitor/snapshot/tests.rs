@@ -1,6 +1,7 @@
-use super::{BacklogKind, retain_backlog_snapshot};
+use super::{BacklogKind, retain_backlog_snapshot, retain_with_sync};
 use crate::nodes::agents::sandbox::monitor::lock_directory;
 use std::fs::{self, File, Permissions};
+use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
@@ -85,4 +86,56 @@ fn startup_refuses_unbound_or_unretainable_monitor_snapshot() {
     assert!(retain(&lock, 16).is_err());
     assert!(fs::symlink_metadata(&source).unwrap().is_symlink());
     assert_eq!(fs::read_dir(retention.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn startup_retries_monitor_snapshot_at_same_name_after_sync_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let monitor = private_directory(root.path());
+    let retention = private_directory(root.path());
+    let lock = lock_directory(monitor.path()).unwrap();
+    let held_monitor = File::open(monitor.path()).unwrap();
+    let held_retention = File::open(retention.path()).unwrap();
+    let source = monitor.path().join("run-1.srt-backlog.jsonl");
+    fs::write(&source, b"log\n").unwrap();
+    fs::set_permissions(&source, Permissions::from_mode(0o600)).unwrap();
+
+    let failed = retain_with_sync(
+        &held_monitor,
+        &held_retention,
+        &lock,
+        "run-1",
+        BacklogKind::Pending,
+        16,
+        |_| {
+            Err(io::Error::other(
+                "injected retention directory sync failure",
+            ))
+        },
+    );
+    assert!(failed.is_err());
+    let visible = fs::read_dir(retention.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fs::read(visible.path()).unwrap(), b"log\n");
+
+    let retried = retain_backlog_snapshot(
+        &held_monitor,
+        &held_retention,
+        &lock,
+        "run-1",
+        BacklogKind::Pending,
+        16,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        visible.file_name().as_os_str(),
+        std::ffi::OsStr::new(&retried.retained_name)
+    );
+    assert_eq!(fs::read_dir(retention.path()).unwrap().count(), 1);
+    assert_eq!(fs::read(visible.path()).unwrap(), b"log\n");
+    assert_eq!(fs::read(source).unwrap(), b"log\n");
 }

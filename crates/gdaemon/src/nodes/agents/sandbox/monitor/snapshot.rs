@@ -34,6 +34,26 @@ pub fn retain_backlog_snapshot(
     kind: BacklogKind,
     limit: u64,
 ) -> io::Result<Option<RetainedBacklog>> {
+    retain_with_sync(
+        monitor,
+        retention,
+        lock,
+        run_key,
+        kind,
+        limit,
+        File::sync_all,
+    )
+}
+
+fn retain_with_sync(
+    monitor: &File,
+    retention: &File,
+    lock: &FileLock,
+    run_key: &str,
+    kind: BacklogKind,
+    limit: u64,
+    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<Option<RetainedBacklog>> {
     validate_run_key(run_key).map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
     check_private_directory(monitor)?;
     check_private_directory(retention)?;
@@ -114,7 +134,7 @@ pub fn retain_backlog_snapshot(
     let cleanup = unlinkat(retention, staged_name.as_str(), AtFlags::empty());
     result?;
     cleanup?;
-    retention.sync_all()?;
+    sync_directory(retention)?;
     Ok(Some(RetainedBacklog {
         source,
         source_name,
