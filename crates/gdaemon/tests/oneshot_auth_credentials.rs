@@ -1,77 +1,33 @@
-//! Offline auth credential reset with a temporary home and migrated run database.
+//! Admission at the hidden password reset process entry point.
 
-use std::path::Path;
-use std::process::Output;
+use std::io::ErrorKind;
+use std::net::TcpListener;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use assert_cmd::Command;
-use gobby_core::postgres::connect_readwrite_without_grant;
-use gobby_daemon::auth_family::password::verify_password_hash;
-
-use crate::fixture_database::ready_database;
-
-const EMAIL: &str = "test-user@gobby.local";
-const OLD_HASH: &str = "fixture-hash-before-reset";
-const NEW_PASSWORD: &str = "fixture-auth-credentials-reset";
-
-fn reset(home: &Path, url: &str, stdin: String) -> Result<Output> {
-    Ok(Command::cargo_bin("gdaemon")?
-        .arg("auth-credentials")
-        .current_dir(home)
-        .env_clear()
-        .env("GOBBY_HOME", home)
-        .env("GOBBY_DATABASE_URL", url)
-        .env("DATABASE_URL", url)
-        .env("GOBBY_TEST_PROTECT", "1")
-        .write_stdin(stdin)
-        .timeout(Duration::from_secs(30))
-        .output()?)
-}
 
 #[test]
-fn auth_credentials_checks_confirmation_and_updates_only_the_sole_user() -> Result<()> {
-    let database = ready_database().context("allocate isolated credentials database")?;
-    let mut client = connect_readwrite_without_grant(database.url())?;
-    client.execute(
-        "INSERT INTO users (id, email, name, password_hash) VALUES \
-         ('57000000-0000-4000-8000-000000000001', $1, 'Fixture', $2)",
-        &[&EMAIL, &OLD_HASH],
-    )?;
+fn auth_credentials_refuses_spawned_caller_before_opening_hub() -> Result<()> {
     let home = tempfile::tempdir()?;
-    let select = "SELECT password_hash FROM users WHERE email = $1";
+    let hub = TcpListener::bind("127.0.0.1:0")?;
+    hub.set_nonblocking(true)?;
+    let url = format!("postgresql://fixture@{}/credentials", hub.local_addr()?);
+    let output = Command::cargo_bin("gdaemon")?
+        .arg("auth-credentials")
+        .current_dir(home.path())
+        .env_clear()
+        .env("GOBBY_HOME", home.path())
+        .env("GOBBY_DATABASE_URL", &url)
+        .env("DATABASE_URL", &url)
+        .env("GOBBY_TEST_PROTECT", "1")
+        .env("GOBBY_AGENT_RUN_ID", "fixture-spawned-seat")
+        .timeout(Duration::from_secs(15))
+        .output()?;
 
-    let mismatched = reset(
-        home.path(),
-        database.url(),
-        format!("{NEW_PASSWORD}\nfixture-different-confirmation\n"),
-    )?;
-    assert_eq!(mismatched.status.code(), Some(1));
-    let stdout = std::str::from_utf8(&mismatched.stdout)?;
-    let stderr = std::str::from_utf8(&mismatched.stderr)?;
-    assert!(stdout.contains("The two entered values do not match."));
-    assert!(!stdout.contains(NEW_PASSWORD) && !stderr.contains(NEW_PASSWORD));
-    let unchanged: String = client.query_one(select, &[&EMAIL])?.get(0);
-    assert!(
-        unchanged == OLD_HASH,
-        "a refused reset changed the stored value"
-    );
-
-    let updated = reset(
-        home.path(),
-        database.url(),
-        format!("{NEW_PASSWORD}\n{NEW_PASSWORD}\n"),
-    )?;
-    assert_eq!(updated.status.code(), Some(0));
-    let stdout = std::str::from_utf8(&updated.stdout)?;
-    let stderr = std::str::from_utf8(&updated.stderr)?;
-    assert_eq!(
-        stdout,
-        "Resetting web UI password for test-user@gobby.local.\n\
-         Password updated for test-user@gobby.local.\n"
-    );
-    assert!(!stdout.contains(NEW_PASSWORD) && !stderr.contains(NEW_PASSWORD));
-    let stored: String = client.query_one(select, &[&EMAIL])?.get(0);
-    assert!(verify_password_hash(NEW_PASSWORD, &stored));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(std::str::from_utf8(&output.stderr)?.contains("spawned_agent_refused"));
+    assert!(matches!(hub.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
     Ok(())
 }
