@@ -273,20 +273,52 @@ pub fn create_staging_directory(final_root: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
+/// Inspect the destination without opening a backup claim or creating directories.
+pub fn backup_output_free_bytes(output: &Path) -> io::Result<u64> {
+    let output = std::path::absolute(output)?;
+    let (parent, name) = parent_and_name(&output)?;
+    if parent.components().any(|part| part == Component::ParentDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "backup output contains a parent traversal",
+        ));
+    }
+    for ancestor in parent.ancestors() {
+        let fd = match open_backup_parent(ancestor, false) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if ancestor == parent {
+            require_absent(&fd, name)?;
+        }
+        let space = fs::fstatvfs(&fd)?;
+        return Ok(space.f_bavail.saturating_mul(space.f_frsize));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no existing backup output ancestor",
+    ))
+}
+
+#[cfg(unix)]
+fn require_absent(parent: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
+    match fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "backup output exists",
+        )),
+    }
+}
+
+#[cfg(unix)]
 fn create_staging(final_root: &Path) -> io::Result<(PathBuf, OwnedFd, OwnedFd)> {
     let final_root = std::path::absolute(final_root)?;
     let (parent, name) = parent_and_name(&final_root)?;
     let fd = open_backup_parent(parent, true)?;
-    match fs::statat(&fd, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => {}
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "backup output exists",
-            ));
-        }
-    }
+    require_absent(&fd, name)?;
     let mut staging = std::ffi::OsString::from(".");
     staging.push(name);
     staging.push(format!(".{}.tmp", uuid::Uuid::new_v4()));

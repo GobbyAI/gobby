@@ -7,36 +7,18 @@ use crate::command::operator::OperatorOutput;
 use crate::command::operator_dispatch::OperatorContext;
 use crate::command::protected_runs::{clear_proved_runs, tests::serve};
 
+use super::workflow::Host;
+
 const URL: &str = "postgresql://fixture:synthetic-secret@127.0.0.1:9/fixture";
 const DATABASE_ENV: &str = "GOBBY_DATABASE_URL";
 const HELD: &str = "gdaemon hub-backup is not active yet. Use Python's hub-backup command.";
 
-// RED bridge to the existing public verb. GREEN supplies the Host seam and
-// replaces this bridge with the verb's injectable entry point.
-#[expect(
-    dead_code,
-    reason = "the RED bridge calls the current public verb before Host is wired"
-)]
-trait Host {
-    fn variable(&self, name: &str) -> Option<OsString>;
-    fn admission(&self) -> Result<(), String>;
-    fn daemon_running(&self) -> Result<bool, String>;
-    fn start_proof(&self) -> Result<(), String>;
-    fn handoff(&self, force: bool, wait: bool) -> Result<(), String>;
-    async fn protected_runs(&self, force: bool, wait: bool) -> Result<Vec<String>, String>;
-    fn stop(&self) -> Result<(), String>;
-    fn original_daemon_gone(&self) -> Result<bool, String>;
-    fn one_shot(&self, command: &mut Command) -> OperatorOutput;
-    fn start(&self) -> Result<(), String>;
-    fn confirm_restore(&self) -> Result<bool, String>;
-}
-
-fn execute(args: &[String], context: &OperatorContext, _host: &impl Host) -> OperatorOutput {
+fn execute(args: &[String], context: &OperatorContext, host: &impl Host) -> OperatorOutput {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("test runtime")
-        .block_on(super::run(args, context))
+        .block_on(super::workflow::execute(args, context, host))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,16 +93,16 @@ impl Host for FakeHost {
         self.check(Step::Admission, Gate::Admission)
     }
 
-    fn daemon_running(&self) -> Result<bool, String> {
+    async fn daemon_running(&self) -> Result<bool, String> {
         self.trace.borrow_mut().push(Step::DaemonRunning);
         Ok(!self.cold)
     }
 
-    fn start_proof(&self) -> Result<(), String> {
+    async fn start_proof(&self) -> Result<(), String> {
         self.check(Step::StartProof, Gate::StartProof)
     }
 
-    fn handoff(&self, force: bool, wait: bool) -> Result<(), String> {
+    async fn handoff(&self, force: bool, wait: bool) -> Result<(), String> {
         self.check(Step::Handoff(force, wait), Gate::Handoff)
     }
 
@@ -157,11 +139,11 @@ impl Host for FakeHost {
         }
     }
 
-    fn stop(&self) -> Result<(), String> {
+    async fn stop(&self, _force: bool, _wait: bool) -> Result<(), String> {
         self.check(Step::Stop, Gate::Stop)
     }
 
-    fn original_daemon_gone(&self) -> Result<bool, String> {
+    async fn original_daemon_gone(&self) -> Result<bool, String> {
         self.trace.borrow_mut().push(Step::OriginalDaemonGone);
         if self.gone_unprovable {
             return Err("daemon state unknown".into());
@@ -169,7 +151,7 @@ impl Host for FakeHost {
         Ok(self.gone_after_failed_stop)
     }
 
-    fn one_shot(&self, command: &mut Command) -> OperatorOutput {
+    async fn one_shot(&self, command: &mut Command) -> OperatorOutput {
         let args: Vec<_> = command.get_args().map(OsString::from).collect();
         if args.get(1).is_some_and(|arg| arg == "preflight") {
             self.trace.borrow_mut().push(Step::BackupPreflight);
@@ -203,7 +185,7 @@ impl Host for FakeHost {
         }
     }
 
-    fn start(&self) -> Result<(), String> {
+    async fn start(&self) -> Result<(), String> {
         self.trace.borrow_mut().push(Step::Start);
         self.start_error.map_or(Ok(()), |error| Err(error.into()))
     }

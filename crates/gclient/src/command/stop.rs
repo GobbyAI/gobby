@@ -44,6 +44,7 @@ pub(super) struct Options {
     pub(super) terminals: bool,
     /// A start follows, so the daemon records a restart. `gobby stop` never sets it.
     pub(super) restart: bool,
+    pub(super) checked_only: bool,
 }
 
 impl Options {
@@ -241,6 +242,26 @@ pub(super) async fn checked_identity(
         .map_err(|error| format!("cannot read the daemon identity: {error}"))
 }
 
+#[cfg(unix)]
+pub(super) async fn stop_for_backup(
+    context: &OperatorContext,
+    client: &OperatorClient,
+    identity: &CheckedDaemonIdentity,
+    force: bool,
+    wait: bool,
+) -> Result<(), String> {
+    let pid_file = context.gobby_home.join("gobby.pid");
+    let options = Options {
+        force,
+        wait,
+        checked_only: true,
+        ..Options::default()
+    };
+    let mut output = OperatorOutput::default();
+    request_stop(context, client, &pid_file, identity, &options, &mut output).await?;
+    finish_stop(identity, || remove_service(context, identity)).await
+}
+
 async fn request_stop(
     context: &OperatorContext,
     client: &OperatorClient,
@@ -276,6 +297,9 @@ async fn request_stop(
         let status = reply.body.as_ref().and_then(|body| body["status"].as_str());
         match (reply.status, status) {
             (StatusCode::OK, Some("shutting_down")) => return Ok(()),
+            (StatusCode::SERVICE_UNAVAILABLE, _) if options.checked_only => {
+                return Err("the checked shutdown endpoint is unavailable".into());
+            }
             (StatusCode::SERVICE_UNAVAILABLE, _) if options.terminals => {
                 return Err(
                     "the daemon is unavailable and cannot stop the terminal host; \

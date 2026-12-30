@@ -21,7 +21,7 @@ use super::{
 const PROOF_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Proves that the installed daemon could start, while the running one is untouched.
-pub(super) async fn prove_start(
+pub(in crate::command) async fn prove_start(
     context: &OperatorContext,
     verbose: bool,
     output: &mut OperatorOutput,
@@ -91,7 +91,7 @@ pub(super) async fn restart(
 }
 
 /// The singleton's daemon, once it is also proved to be the only listener on its port.
-async fn serving_daemon(
+pub(in crate::command) async fn serving_daemon(
     pid_file: &Path,
     port: u16,
 ) -> Result<Option<CheckedDaemonIdentity>, String> {
@@ -176,6 +176,7 @@ async fn stop_and_start(context: &OperatorContext, options: &Options, output: &m
         wait: options.wait,
         terminals: options.terminals,
         restart: true,
+        ..stop::Options::default()
     };
     append(output, stop::stop_for_restart(context, &stopping).await);
     if output.exit != 0 {

@@ -11,7 +11,7 @@ use gobby_core::{bootstrap, child::CancelSignal, deployment::deployment_token};
 use gobby_maintenance::hub_backup::{manifest::HubBackupManifest, volumes::ColdServiceLimits};
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use gobby_maintenance::{
-    hub_backup::restore,
+    hub_backup::{integrity::backup_output_free_bytes, restore},
     postgres_backup::{HubDatabase, PostgresBackup},
 };
 #[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
@@ -33,6 +33,11 @@ pub struct Options {
 
 #[derive(Debug, clap::Subcommand)]
 enum Action {
+    /// Validate the backup target without taking the maintenance claim or writing output.
+    Preflight {
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Capture and verify a hub backup.
     Run {
         #[arg(long)]
@@ -91,7 +96,12 @@ fn perform(action: Action) -> Result<String, String> {
         let cancel = CancelSignal::new();
         super::managed_services::cancel_on_signal(cancel.clone());
         match action {
-            Action::Run { output, json } => run_backup(&postgres, output, json, &cancel).await,
+            Action::Preflight { output } => {
+                backup(&postgres, Some(output), Backup::Preflight, &cancel).await
+            }
+            Action::Run { output, json } => {
+                backup(&postgres, output, Backup::Capture { json }, &cancel).await
+            }
             Action::Restore { backup, clean } => {
                 let url = std::env::var("GOBBY_DATABASE_URL")
                     .ok()
@@ -114,6 +124,7 @@ fn perform(action: Action) -> Result<String, String> {
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn perform(action: Action) -> Result<String, String> {
     match action {
+        Action::Preflight { output } => drop(output),
         Action::Run { output, json } => drop((output, json)),
         Action::Restore { backup, clean } => drop((backup, clean)),
     }
@@ -129,10 +140,16 @@ fn files_home(home: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-async fn run_backup(
+enum Backup {
+    Preflight,
+    Capture { json: bool },
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+async fn backup(
     postgres: &PostgresBackup,
     output: Option<PathBuf>,
-    json: bool,
+    action: Backup,
     cancel: &CancelSignal,
 ) -> Result<String, String> {
     const UNREADABLE: &str = "the hub backup configuration could not be read";
@@ -150,18 +167,23 @@ async fn run_backup(
     let pool = std::sync::Arc::new(crate::native_pools::build_serve(&url).map_err(|_| UNREADABLE)?);
     let token = deployment_token(&postgres.home);
     let files_home = files_home(&postgres.home)?;
-    let manifest = capture_with_config(
+    capture_with_config(
         gobby_runtime::config::active_state(&pool, &token),
         async |limits, active| {
             let sources =
                 sources::Sources::admit(postgres, &url, &pool, active.as_ref(), cancel).await?;
-            sources
-                .capture(postgres, &url, &output, &files_home, limits, cancel)
-                .await
+            match action {
+                Backup::Preflight => Ok(serde_json::json!({"mode": sources.mode()}).to_string()),
+                Backup::Capture { json } => {
+                    let manifest = sources
+                        .capture(postgres, &url, &output, &files_home, limits, cancel)
+                        .await?;
+                    Ok(backup_report(&manifest, &output, json))
+                }
+            }
         },
     )
-    .await?;
-    Ok(backup_report(&manifest, &output, json))
+    .await
 }
 
 #[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
@@ -218,38 +240,26 @@ fn backup_report(manifest: &HubBackupManifest, output: &Path, json: bool) -> Str
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn require_backup_space(output: &Path) -> Result<(), String> {
     const MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
-    const UNREADABLE: &str = "the backup output's available space could not be measured";
-    let output = std::path::absolute(output).map_err(|_| UNREADABLE)?;
-    for ancestor in output.ancestors() {
-        match rustix::fs::statvfs(ancestor) {
-            Ok(stats) => {
-                let available = stats.f_bavail.saturating_mul(stats.f_frsize);
-                return if available >= MIN_FREE_BYTES {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "Insufficient free space for the hub backup: {available} bytes available, {MIN_FREE_BYTES} required"
-                    ))
-                };
-            }
-            Err(rustix::io::Errno::NOENT) => (),
-            Err(_) => return Err(UNREADABLE.into()),
-        }
+    let available = backup_output_free_bytes(output).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => "the hub backup output already exists",
+        _ => "the backup output path or available space could not be checked",
+    })?;
+    if available < MIN_FREE_BYTES {
+        return Err(format!(
+            "Insufficient free space for the hub backup: {available} bytes available, {MIN_FREE_BYTES} required"
+        ));
     }
-    Err(UNREADABLE.into())
+    Ok(())
 }
 
 #[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
 type ReadState = Result<Option<ActiveState>, Box<dyn std::error::Error + Send + Sync>>;
 
 #[cfg(any(test, target_os = "linux", target_vendor = "apple"))]
-async fn capture_with_config(
+async fn capture_with_config<T>(
     read_state: impl Future<Output = ReadState>,
-    capture: impl AsyncFnOnce(
-        ColdServiceLimits,
-        Option<ActiveState>,
-    ) -> Result<HubBackupManifest, String>,
-) -> Result<HubBackupManifest, String> {
+    capture: impl AsyncFnOnce(ColdServiceLimits, Option<ActiveState>) -> Result<T, String>,
+) -> Result<T, String> {
     let state = read_state
         .await
         .map_err(|_| "the hub backup configuration could not be read")?;
@@ -351,7 +361,7 @@ mod tests {
                     limits.stop_grace_seconds,
                     limits.restart_health_seconds,
                 )));
-                Err("fixture capture failure".into())
+                Err::<HubBackupManifest, _>("fixture capture failure".into())
             },
         )
         .await;

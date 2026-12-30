@@ -20,7 +20,7 @@ use super::operator_dispatch::OperatorContext;
 use super::stop::{checked_identity, step};
 
 #[cfg(unix)]
-mod host;
+pub(super) mod host;
 mod seat;
 #[cfg(test)]
 mod tests;

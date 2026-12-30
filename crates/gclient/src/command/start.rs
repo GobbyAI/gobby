@@ -400,7 +400,7 @@ async fn has_readiness_listener(pid: u32, port: u16) -> Result<bool, ReadinessEr
 }
 
 #[cfg(unix)]
-fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
+pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
     [
         (
             "GOBBY_HOME".into(),

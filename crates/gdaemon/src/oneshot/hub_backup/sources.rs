@@ -83,6 +83,7 @@ struct PortBinding {
 }
 
 pub(super) struct Sources {
+    rehearsal: bool,
     containers: [Container; 3],
     volumes: [String; 3],
     qdrant_url: String,
@@ -190,12 +191,21 @@ impl Sources {
             return Err("the local volume verification image is unavailable".into());
         }
         Ok(Self {
+            rehearsal: profile.is_some(),
             containers,
             volumes,
             qdrant_url,
             qdrant_key,
             volume_image: volume_image.to_owned(),
         })
+    }
+
+    pub(super) fn mode(&self) -> &'static str {
+        if self.rehearsal {
+            "rehearsal"
+        } else {
+            "managed"
+        }
     }
 
     pub(super) async fn capture(

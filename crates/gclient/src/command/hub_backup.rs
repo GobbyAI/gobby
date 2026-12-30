@@ -1,11 +1,26 @@
-//! `gobby hub-backup`: a verified backup of every hub datastore, and its `restore`.
+//! Client orchestration for the admitted hub-backup one-shot.
 
-use super::operator::OperatorOutput;
-use super::operator_dispatch::{not_ported, OperatorContext};
+use super::{operator::OperatorOutput, operator_dispatch::OperatorContext};
 
-pub async fn run(_arguments: &[String], _context: &OperatorContext) -> OperatorOutput {
-    not_ported("hub-backup")
-}
-
+#[cfg(unix)]
+mod host;
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(unix)]
+mod workflow;
+
+pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
+    #[cfg(unix)]
+    {
+        workflow::execute(arguments, context, &host::LiveHost::new(context)).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (arguments, context);
+        OperatorOutput {
+            exit: 1,
+            stderr: "Error: Native hub backup is unavailable on this platform\n".into(),
+            ..OperatorOutput::default()
+        }
+    }
+}
