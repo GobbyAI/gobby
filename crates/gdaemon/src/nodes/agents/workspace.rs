@@ -58,6 +58,8 @@ pub fn plan_workspace(
         created: false,
         #[cfg(unix)]
         removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
     }))
 }
 
@@ -227,6 +229,8 @@ fn existing_record(
         created: false,
         #[cfg(unix)]
         removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
     })
 }
 

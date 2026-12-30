@@ -329,6 +329,8 @@ fn workspace(root: &Path, reused: bool) -> WorkspaceRecord {
         created: !reused,
         #[cfg(unix)]
         removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
     }
 }
 

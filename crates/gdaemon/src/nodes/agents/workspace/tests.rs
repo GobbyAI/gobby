@@ -114,6 +114,7 @@ async fn refused_creation(base: &str, config: &[&str]) -> Result<anyhow::Error> 
         reused: false,
         created: false,
         removal_witness: None,
+        stale_removal: None,
     };
 
     let error = create_for_retirement(&record, true)
