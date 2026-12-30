@@ -26,7 +26,8 @@ use crate::capture::{
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, IntentOutcome, RunEnding, TerminationIntent, release_intent, store_ending, store_intent, superseded,
+    Admitted, IntentOutcome, RunEnding, TerminationIntent, release_intent, store_ending,
+    store_intent, superseded,
 };
 
 /// How the caller can stop a run that never initialized.
@@ -284,8 +285,15 @@ pub async fn stop_uninitialized_run(
             return Err(StopFailure::NotFound);
         }
     };
-    let release =
-        |superseded_only| release_intent(pool, &intent, &admitted, Some(requested_at), superseded_only);
+    let release = |superseded_only| {
+        release_intent(
+            pool,
+            &intent,
+            &admitted,
+            Some(requested_at),
+            superseded_only,
+        )
+    };
     let bound = incarnation.as_ref();
     let stopped = match stop_recorded(pool, terminal, &intent, state, Some(&admitted), bound).await
     {
@@ -323,6 +331,7 @@ pub async fn stop_uninitialized_run(
     Ok(Some(ended))
 }
 
+/// What the run's locked row holds once it is selected again.
 struct Locked {
     status: String,
     terminal_id: Option<Uuid>,
