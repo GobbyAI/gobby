@@ -187,13 +187,10 @@ fn native_memory_harness() -> anyhow::Result<(GatewayHarness, Arc<MemoryDependen
     Ok((harness, dependencies))
 }
 
-#[test]
-fn ordinary_browser_creates_memory_natively_through_rest_without_a_logical_session()
--> anyhow::Result<()> {
+fn ordinary_browser_cookie(harness: &GatewayHarness) -> String {
     use gobby_daemon::front_door::admission::cookie::{SESSION_COOKIE, token_hash};
 
-    let (harness, _dependencies) = native_memory_harness()?;
-    let user = operator_identity(&harness).user_id;
+    let user = operator_identity(harness).user_id;
     let cookie = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -204,11 +201,19 @@ fn ordinary_browser_creates_memory_natively_through_rest_without_a_logical_sessi
          VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
         &[&user, &token_hash(&cookie)],
     );
-    let headers = [("cookie", format!("{SESSION_COOKIE}={cookie}"))];
-    let content = "Memory created by an ordinary browser with no logical session";
+    format!("{SESSION_COOKIE}={cookie}")
+}
+
+fn assert_browser_memory_write(
+    harness: &GatewayHarness,
+    headers: &[(&'static str, String)],
+    content: &str,
+    project_id: &str,
+    session_id: Option<&str>,
+) -> anyhow::Result<()> {
     let (status, answer) = harness.post_with(
         "/api/mcp/gobby-memory/tools/create_memory",
-        &headers,
+        headers,
         &json!({"content": content, "rationale": "Synthetic browser gateway row"}),
     );
     let reply: Value = serde_json::from_str(&answer)?;
@@ -230,11 +235,42 @@ fn ordinary_browser_creates_memory_natively_through_rest_without_a_logical_sessi
         &[&content],
     );
     assert_eq!(rows.len(), 1, "one browser Memory write persisted");
-    assert_eq!(
-        rows[0].get::<_, String>(0),
-        gobby_core::project::PERSONAL_PROJECT_ID
-    );
-    assert_eq!(rows[0].get::<_, Option<String>>(1), None);
+    assert_eq!(rows[0].get::<_, String>(0), project_id);
+    assert_eq!(rows[0].get::<_, Option<String>>(1).as_deref(), session_id);
+    Ok(())
+}
+
+#[test]
+fn ordinary_browser_creates_memory_natively_through_rest_without_a_logical_session()
+-> anyhow::Result<()> {
+    let (harness, _dependencies) = native_memory_harness()?;
+    let headers = [("cookie", ordinary_browser_cookie(&harness))];
+    assert_browser_memory_write(
+        &harness,
+        &headers,
+        "Memory created by an ordinary browser with no logical session",
+        gobby_core::project::PERSONAL_PROJECT_ID,
+        None,
+    )?;
+    harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn ordinary_browser_creates_native_memory_for_a_named_logical_session() -> anyhow::Result<()> {
+    let (harness, _dependencies) = native_memory_harness()?;
+    let session = harness.agent_session(SEED_PROJECT_ID);
+    let headers = [
+        ("cookie", ordinary_browser_cookie(&harness)),
+        ("x-gobby-session-id", session.session_id.clone()),
+    ];
+    assert_browser_memory_write(
+        &harness,
+        &headers,
+        "Memory created by an ordinary browser for a named logical session",
+        &session.project_id,
+        Some(&session.session_id),
+    )?;
     harness.teardown();
     Ok(())
 }
