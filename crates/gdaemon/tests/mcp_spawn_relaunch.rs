@@ -906,6 +906,19 @@ async fn relaunch_behind(
 
 #[test]
 fn a_grant_that_changes_before_the_successor_is_refused() -> Result<()> {
+    refuses_a_changed_grant(|root| {
+        let moved = root.with_file_name("moved");
+        std::fs::rename(root, &moved)?;
+        std::os::unix::fs::symlink(&moved, root)
+    })
+}
+
+#[test]
+fn a_granted_root_removed_before_the_successor_is_refused() -> Result<()> {
+    refuses_a_changed_grant(|root| std::fs::remove_dir(root))
+}
+
+fn refuses_a_changed_grant(change: fn(&std::path::Path) -> std::io::Result<()>) -> Result<()> {
     relaunch_fixture(async |pool, registry, _| {
         let output = tempfile::tempdir()?;
         let root = output.path().canonicalize()?.join("granted");
@@ -915,13 +928,8 @@ fn a_grant_that_changes_before_the_successor_is_refused() -> Result<()> {
         args["extra_write_paths"] = json!([root]);
         let original = park(pool, registry, args).await?;
         let (host, io) = next_host(pool, FakeIo::default())?;
-        let outcome = relaunch_behind(pool, &host, original.run, async |_| {
-            let moved = output.path().join("moved");
-            std::fs::rename(&root, &moved)?;
-            std::os::unix::fs::symlink(&moved, &root)?;
-            Ok(())
-        })
-        .await?;
+        let outcome =
+            relaunch_behind(pool, &host, original.run, async |_| Ok(change(&root)?)).await?;
         match outcome {
             Ok(Relaunch::Refused { run: None, error }) => assert!(
                 error.starts_with("resume_external_write_grant_invalid:"),

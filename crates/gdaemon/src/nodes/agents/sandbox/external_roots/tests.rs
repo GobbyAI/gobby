@@ -75,3 +75,19 @@ fn refuses_a_root_that_contains_protected_gobby_state() {
     let error = check(&[text(&gobby)], &gobby, home.path()).unwrap_err();
     assert!(error.contains("protected root"), "{error}");
 }
+
+#[cfg(unix)]
+#[test]
+fn refuses_protected_gobby_state_its_child_and_a_link_to_it() {
+    let home = TempDir::new().unwrap();
+    let gobby = home.path().join(".gobby");
+    let protected = gobby.join("gcode-runtime");
+    let child = protected.join("nested");
+    fs::create_dir_all(&child).unwrap();
+    let link = home.path().join("link");
+    std::os::unix::fs::symlink(&protected, &link).unwrap();
+    for root in [&protected, &child, &link] {
+        let error = check(&[text(root)], &gobby, home.path()).unwrap_err();
+        assert!(error.contains("protected root"), "{root:?}: {error}");
+    }
+}
