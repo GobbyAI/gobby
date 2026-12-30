@@ -284,6 +284,17 @@ pub(super) struct OwnershipFacts {
     pub(super) releases: Vec<reads::CleanLedgerRelease>,
 }
 
+pub(super) fn is_shell_call(data: &Map<String, Value>) -> bool {
+    data.get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(is_shell_tool)
+}
+
+pub(super) fn is_named_write(data: &Map<String, Value>) -> bool {
+    data.get("canonical_tool_kind").and_then(Value::as_str) == Some("write")
+        && (truthy(data.get("canonical_file_paths")) || truthy(data.get("canonical_file_path")))
+}
+
 /// hooks.py:596-618: staged-commit on every gated event, then dirty-edit only for a write
 /// that names canonical paths; otherwise dirty-edit keeps Python's "".
 pub(super) async fn ownership_facts(
@@ -291,10 +302,7 @@ pub(super) async fn ownership_facts(
     input: OwnershipInput<'_>,
 ) -> OwnershipFacts {
     let data = input.data;
-    let shell_tool = data
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .is_some_and(is_shell_tool);
+    let shell_tool = is_shell_call(data);
     let staged = foreign_staged_commit::foreign_staged_commit_conflict(
         reads,
         foreign_staged_commit::StagedCommitInput {
@@ -308,12 +316,10 @@ pub(super) async fn ownership_facts(
         },
     )
     .await;
-    let write_tool = data.get("canonical_tool_kind").and_then(Value::as_str) == Some("write")
-        && (truthy(data.get("canonical_file_paths")) || truthy(data.get("canonical_file_path")));
     let dirty = foreign_dirty_edit::foreign_dirty_edit_conflict(
         reads,
         foreign_dirty_edit::DirtyEditInput {
-            write_tool,
+            write_tool: is_named_write(data),
             shell_tool,
             cwd: input.cwd,
             session_id: input.session_id,

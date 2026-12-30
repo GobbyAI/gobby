@@ -461,6 +461,13 @@ pub(super) async fn ownership_facts(
         return blank();
     };
     let Some(host) = pass.ownership().await else {
+        // Inapplicable checks have no conflict. Applicable checks need checkout evidence.
+        if !super::facts::is_named_write(data) {
+            facts.insert(DIRTY_EDIT.into(), json!(""));
+        }
+        if !super::facts::is_shell_call(data) {
+            facts.insert(STAGED_COMMIT.into(), json!(""));
+        }
         return facts;
     };
     let Some(project_path) = host.project_path.as_deref().filter(|path| !path.is_empty()) else {
