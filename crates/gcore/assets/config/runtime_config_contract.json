@@ -3615,7 +3615,7 @@
     {
       "activation": "live",
       "daemonKey": true,
-      "default": 2.0,
+      "default": 8.0,
       "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it.",
       "key": "hooks.codex_window_search_seconds",
       "machineExport": false,
@@ -7759,6 +7759,18 @@
       "namespace": "web_chat_sandbox",
       "secrecy": "none",
       "type": "string",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 67108864,
+      "description": "Charged byte budget for each native WebSocket queue, including queue overhead. An empty queue accepts one item within the ingress limit.",
+      "key": "websocket.broadcast_queue_max_bytes",
+      "machineExport": false,
+      "namespace": "websocket",
+      "secrecy": "none",
+      "type": "integer",
       "visibility": "public"
     },
     {

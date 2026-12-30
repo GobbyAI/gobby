@@ -4960,6 +4960,14 @@
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,
+      "key": "websocket.broadcast_queue_max_bytes",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
       "key": "websocket.enabled",
       "public": "plain",
       "removed": false
