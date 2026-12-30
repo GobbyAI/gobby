@@ -1,5 +1,7 @@
 //! Dormant node-side file facts for `checkout.read`.
 
+mod git;
+
 use std::fs::File;
 use std::io::{self, Read as _, Write};
 use std::num::NonZeroU32;
