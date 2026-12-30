@@ -15,6 +15,7 @@ use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory};
 use super::stamps::write_stamp;
 use super::trust::trusted_bin_dir;
 use crate::installed_set::{SET_MEMBERS, native_bin_name};
+use crate::pid_file::platform::open_regular_read;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
 #[cfg(test)]
@@ -44,21 +45,30 @@ pub struct ComponentSwapRequest<'a> {
 
 const CLIENT_ALIAS: &str = "gobby";
 const CLIENT_ALIAS_SOURCE: &str = ".gobby-source-sha256";
+/// A hex SHA-256 digest and its line ending, `\r\n` at most.
+const CLIENT_ALIAS_SOURCE_BYTES: u64 = 66;
 
 fn client_alias_source(bin_dir: &Path) -> io::Result<Option<String>> {
+    let stamp_error =
+        |error: io::Error| io::Error::new(error.kind(), format!("{CLIENT_ALIAS_SOURCE}: {error}"));
     // The naming cutover writes this stamp when it first publishes the alias.
     let path = bin_dir.join(CLIENT_ALIAS_SOURCE);
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
+    let file = match open_regular_read(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
+        Err(error) => return Err(stamp_error(error)),
     };
-    require_owner_controlled(&metadata, false, 0o022)
-        .map_err(|error| io::Error::new(error.kind(), format!("{CLIENT_ALIAS_SOURCE}: {error}")))?;
+    // Judge the opened file, so a replaced path cannot change what is read.
+    require_owner_controlled(&file.metadata()?, false, 0o022).map_err(stamp_error)?;
     let mut contents = String::new();
-    open_regular(&path)?.read_to_string(&mut contents)?;
+    file.take(CLIENT_ALIAS_SOURCE_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(stamp_error)?;
     let digest = contents.trim();
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    if contents.len() as u64 > CLIENT_ALIAS_SOURCE_BYTES
+        || digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{CLIENT_ALIAS_SOURCE}: expected a SHA-256 digest"),
