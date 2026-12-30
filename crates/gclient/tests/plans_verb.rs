@@ -1,6 +1,7 @@
 //! Replay existing CLI recordings with the native Plans MCP envelope.
 
 use serde_json::{json, Value};
+use std::path::Path;
 use tempfile::TempDir;
 
 use super::{run, run_with_client, OperatorClient, OperatorContext};
@@ -44,6 +45,26 @@ fn archived() -> Value {
     plan
 }
 
+fn checkout_context(directory: &Path, daemon: &MockDaemon) -> OperatorContext {
+    let marker = directory.join(".gobby");
+    std::fs::create_dir(&marker).expect("project marker directory");
+    std::fs::write(
+        marker.join("project.json"),
+        json!({"id": PROJECT, "name": "synthetic"}).to_string(),
+    )
+    .expect("synthetic project marker");
+    std::fs::write(directory.join("README.md"), "# Example checkout\n").expect("checkout README");
+    OperatorContext {
+        cwd: directory.to_owned(),
+        gobby_home: directory.join("home"),
+        bin_dir: directory.join("bin"),
+        search_path: None,
+        session: None,
+        daemon_url: Some(daemon.url().to_owned()),
+        cargo_target_dir: None,
+    }
+}
+
 async fn replay(name: &str, call: Option<(&str, Value, Value)>) -> usize {
     let golden = CliGolden::load(name).expect("recorded Plans CLI case");
     let daemon = MockDaemon::start("operator").await;
@@ -52,24 +73,7 @@ async fn replay(name: &str, call: Option<(&str, Value, Value)>) -> usize {
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
     let directory = TempDir::new().expect("isolated cwd");
-    let marker = directory.path().join(".gobby");
-    std::fs::create_dir(&marker).expect("project marker directory");
-    std::fs::write(
-        marker.join("project.json"),
-        json!({"id": PROJECT, "name": "synthetic"}).to_string(),
-    )
-    .expect("synthetic project marker");
-    std::fs::write(directory.path().join("README.md"), "# Example checkout\n")
-        .expect("checkout README");
-    let context = OperatorContext {
-        cwd: directory.path().to_owned(),
-        gobby_home: directory.path().join("home"),
-        bin_dir: directory.path().join("bin"),
-        search_path: None,
-        session: None,
-        daemon_url: Some(daemon.url().to_owned()),
-        cargo_target_dir: None,
-    };
+    let context = checkout_context(directory.path(), &daemon);
     let (group, arguments) = golden
         .invocation
         .argv
@@ -93,10 +97,19 @@ async fn replay(name: &str, call: Option<(&str, Value, Value)>) -> usize {
         .replace(PROJECT, "@uuid:1@");
     golden.assert_output(output.exit, &stdout, &stderr);
     let requests = daemon.requests();
-    if let (Some((path, arguments, _)), Some(request)) = (call, requests.first()) {
+    if let (Some((path, mut arguments, _)), Some(request)) = (call, requests.first()) {
         assert_eq!(request.method, "POST");
         assert_eq!(request.target, path);
         assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
+        if path == VALIDATE {
+            let file = arguments["plan_file"]
+                .as_str()
+                .expect("relative fixture path");
+            arguments["plan_file"] = json!(context.cwd.join(file));
+        }
+        if matches!(path, VALIDATE | REVIEW_EVIDENCE) {
+            assert_eq!(request.project_id.as_deref(), Some(PROJECT));
+        }
         assert_eq!(request.body.as_ref(), Some(&arguments));
     }
     requests.len()
@@ -332,4 +345,70 @@ async fn plans_review_evidence_rejects_bad_limit_before_network() {
         replay("cli_v2_plans_review_evidence_bad_limit", None).await,
         0
     );
+}
+
+#[tokio::test]
+async fn plans_review_evidence_renders_one_row_in_table_and_json() {
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let directory = TempDir::new().expect("isolated cwd");
+    let context = checkout_context(directory.path(), &daemon);
+    let evidence = json!({"evidence": [{
+        "evidence_id": PLAN,
+        "plan_path": "example.md",
+        "round": 2,
+        "binding_kind": "session",
+        "session_id": "c2000000-0000-4000-8000-000000000005",
+        "task_id": null,
+        "stage": null,
+        "state": "live",
+        "lease_expires_at": null,
+        "manifest_state": "ready",
+        "lesson_mint_status": null,
+        "created_at": CREATED
+    }]});
+    let expected_arguments = json!({"plan_path": "example.md", "live": true, "limit": 1});
+    for as_json in [false, true] {
+        daemon.enqueue(
+            "POST",
+            REVIEW_EVIDENCE,
+            200,
+            json!({"success": true, "result": &evidence}),
+        );
+        let mut arguments = vec![
+            "review-evidence",
+            "--plan",
+            "example.md",
+            "--open",
+            "--limit",
+            "1",
+        ];
+        if as_json {
+            arguments.push("--json");
+        }
+        let arguments = arguments.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let output = run_with_client("plans", &arguments, &context, &client).await;
+        assert_eq!(output.exit, 0, "{}", output.stderr);
+        assert!(output.stderr.is_empty());
+        if as_json {
+            let actual: Value = serde_json::from_str(&output.stdout).expect("JSON evidence");
+            assert_eq!(actual, evidence);
+        } else {
+            let expected = concat!(
+                "Evidence  Plan        Round  Binding  State  Lease  Manifest  Lesson  Created            \n",
+                "--------  ----------  -----  -------  -----  -----  --------  ------  -------------------\n",
+                "c2000000  example.md  2      session  live   -      ready     -       2026-01-01T00:00:00\n",
+            );
+            assert_eq!(output.stdout, expected);
+        }
+    }
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.target, REVIEW_EVIDENCE);
+        assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
+        assert_eq!(request.project_id.as_deref(), Some(PROJECT));
+        assert_eq!(request.body.as_ref(), Some(&expected_arguments));
+    }
 }
