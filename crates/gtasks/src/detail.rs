@@ -4,7 +4,7 @@
 //! `get_session_tasks` and `get_task_sessions` (`tasks/_session.py:180-240`) and the
 //! comment page (`servers/routes/tasks_comment_routes.py:41-72`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use gobby_core::admission::py_strip;
@@ -119,7 +119,10 @@ pub async fn get_task(
     );
     result.insert(
         "candidate_sent_at".into(),
-        candidate_sent_at(client, &task_id).await?,
+        candidate_sent_times(client, std::slice::from_ref(&task_id))
+            .await?
+            .remove(&task_id)
+            .unwrap_or(Value::Null),
     );
     result.insert("receipts".into(), close_receipts(client, &task_id).await?);
     result.insert(
@@ -420,11 +423,17 @@ async fn brief_card(client: &Client, task: Map<String, Value>) -> Result<Value, 
     Ok(card)
 }
 
-/// `candidate_sent_times` for one task (`storage/tasks/_queries.py:208-241`).
-pub(crate) async fn candidate_sent_at(client: &Client, task_id: &str) -> Result<Value, Error> {
-    let row = client
-        .query_opt(
-            "SELECT events.sent_at AS candidate_sent_at
+/// Group candidate events once for the requested set (`storage/tasks/_queries.py:208-241`).
+pub(crate) async fn candidate_sent_times(
+    client: &Client,
+    task_ids: &[String],
+) -> Result<HashMap<String, Value>, Error> {
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    client
+        .query(
+            "SELECT tasks.id::text AS task_id, events.sent_at AS candidate_sent_at
              FROM tasks
              JOIN (
                 SELECT sender.project_id,
@@ -439,14 +448,13 @@ pub(crate) async fn candidate_sent_at(client: &Client, task_id: &str) -> Result<
              ) events
                ON events.project_id = tasks.project_id
               AND events.seq_text = tasks.seq_num::text
-             WHERE tasks.id = $1::text::uuid",
-            &[&task_id],
+             WHERE tasks.id = ANY($1::text[]::uuid[])",
+            &[&task_ids],
         )
-        .await?;
-    match row {
-        Some(row) => timestamp(&row, "candidate_sent_at"),
-        None => Ok(Value::Null),
-    }
+        .await?
+        .iter()
+        .map(|row| Ok((row.try_get("task_id")?, timestamp(row, "candidate_sent_at")?)))
+        .collect()
 }
 
 /// `list_close_receipts` as `[kind, commit_sha, recorded_at, facts]` rows
