@@ -633,6 +633,9 @@ where
             machine_id.as_deref().ok(),
             &bootstrap.front_door.routes,
         )?;
+        if form == StartForm::NoWorker {
+            extensions.insert(crate::active_config::Workerless::new(Arc::clone(&epoch_source)));
+        }
         if let Some(backend) = extensions.get::<mcp::external::ExternalBackend>()
             && let Some(model) = extensions.get::<gobby_ai::llm::TextGenerationService>()
         {

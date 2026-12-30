@@ -12143,3 +12143,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 
 - `gobby-memory:move_memory` lets a session move a memory its project owns to any existing project, as Python does. The native refusal for session and agent callers is gone. Josh decided (Q28) that such a limit belongs in a gobby-rule or an agent definition. A memory of another project still answers "not found".
 - The vector is written again under the target project. For the graph, only the pending mark is proven.
+
+### Workerless active configuration (#27559, ruling 8019db1a)
+
+- The admitted Rust writer reconciles the registry and publishes the deployment's seven-field configuration document before readiness. When its initial upsert fails, readiness proceeds and dependent reads retain the existing row or return unavailable if absent. The publisher retries on the 30-second poll. Worker mode leaves publication to Python.

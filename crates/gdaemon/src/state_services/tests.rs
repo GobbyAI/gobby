@@ -318,6 +318,7 @@ pub(crate) fn services(
         retention,
         liveness: None,
         bm25_repair: None,
+        config_publication: None,
         terminals,
         #[cfg(unix)]
         composer: None,
