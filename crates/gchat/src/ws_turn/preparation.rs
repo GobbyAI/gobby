@@ -1,4 +1,5 @@
 use super::*;
+use crate::voice_admission::VoiceChatAdmission;
 use crate::ws_config::ChatMode;
 use gobby_core::admission::Caller;
 use tokio::sync::Mutex;
@@ -25,6 +26,7 @@ pub(super) struct Prepared {
 pub(crate) struct TurnDelivery {
     pub(super) sender: Arc<dyn WsSender>,
     pub(super) connection: Option<WsConnection>,
+    pub(super) voice_admission: Option<VoiceChatAdmission>,
 }
 
 impl TurnDelivery {
@@ -36,6 +38,7 @@ impl TurnDelivery {
                 caller: socket.caller.clone(),
                 sender: socket.sender.clone(),
             }),
+            voice_admission: None,
         }
     }
 
@@ -43,6 +46,20 @@ impl TurnDelivery {
         self.connection
             .as_ref()
             .map_or(TurnOwner::Caller, |socket| TurnOwner::Connection(socket.id))
+    }
+
+    fn reserve_voice_admission(&self, state: &mut ChatState) -> bool {
+        let Some(admission) = &self.voice_admission else {
+            return true;
+        };
+        let Some(socket) = &self.connection else {
+            return false;
+        };
+        if !state.voice_admission_matches(socket, admission) {
+            return false;
+        }
+        state.forget_voice_admission(socket.id);
+        true
     }
 }
 
@@ -132,7 +149,9 @@ impl ChatRuntime {
         let intake = {
             let mut state = self.state();
             if *state.intake_closed.borrow() {
-                None
+                Err(INTAKE_CLOSED)
+            } else if !delivery.reserve_voice_admission(&mut state) {
+                Err("Chat target is unavailable")
             } else {
                 state.pending_turns.insert(
                     target.conversation_id.clone(),
@@ -145,12 +164,20 @@ impl ChatRuntime {
                         host: host.clone(),
                     },
                 );
-                Some(state.intake_closed.subscribe())
+                Ok(state.intake_closed.subscribe())
             }
         };
-        let Some(mut intake) = intake else {
-            let _ = ended.send(refuse_closed().await);
-            return receiver;
+        let mut intake = match intake {
+            Ok(intake) => intake,
+            Err(message) => {
+                let result = if message == INTAKE_CLOSED {
+                    refuse_closed().await
+                } else {
+                    error(delivery.sender.as_ref(), &request.request_id, message).await
+                };
+                let _ = ended.send(result);
+                return receiver;
+            }
         };
         tokio::spawn(async move {
             let target = request.target.clone();

@@ -631,6 +631,7 @@ impl ChatRuntime {
                 let mut state = runtime.state();
                 if live.is_some() {
                     state.conversations.remove(&id);
+                    state.forget_voice_admissions_for(&id);
                     state.retirement_events.remove(&id);
                     state.provider_modes.remove(&id);
                     state.tool_contexts.remove(&id);
@@ -670,6 +671,7 @@ impl ChatRuntime {
                 None,
             ),
         };
+        state.forget_voice_admission(connection.id);
         state.connections.insert(
             connection.id,
             ChatBinding::for_connection(

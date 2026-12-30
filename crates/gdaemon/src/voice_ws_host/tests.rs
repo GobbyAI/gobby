@@ -268,6 +268,9 @@ async fn native_voice_websocket_uses_scripted_models_and_preserves_the_cli_error
         sender: socket.clone(),
         ..original
     };
+    chat.handle(&connection, "heartbeat", json!({ "conversation_id": CHAT }))
+        .await
+        .expect("bind the recording socket");
     let models = Arc::new(ScriptedModels::default());
     let transcriber = Arc::new(ScriptedTranscriber::default());
     let (_publisher, config) = watch::channel(ConfigEpoch::unpublished());

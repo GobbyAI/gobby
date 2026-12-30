@@ -1,12 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use gobby_chat::voice_admission::VoiceChatAdmission;
 use gobby_chat::ws_heartbeat::{ChatRuntime, caller_permits};
 use gobby_chat::ws_observe::{ObserveHost, ObservedSessionType};
 use gobby_core::family::ConfigEpoch;
 use gobby_core::family::websocket::{WsClaimPort, WsConnection, WsConversationIds, WsHandlerError};
 use gobby_core::route_family::BoxFut;
-use gobby_voice::ws::{VoiceDestination, VoiceTarget, VoiceWsHost};
+use gobby_voice::ws::{VoiceAudioTarget, VoiceDestination, VoiceTarget, VoiceWsHost};
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
@@ -104,6 +105,27 @@ impl VoiceWsHost for NativeVoiceWsHost {
         })
     }
 
+    fn resolve_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        conversation_id: Option<&'a str>,
+    ) -> BoxFut<'a, Option<VoiceAudioTarget>> {
+        Box::pin(async move {
+            let target = self.resolve(connection, conversation_id).await?;
+            if target.attached_session_id.is_some() {
+                return Some(VoiceAudioTarget::new(target));
+            }
+            let admission = self.chat.capture_voice_admission(connection, &target.conversation_id)?;
+            let bound = admission.target();
+            let target = VoiceTarget {
+                conversation_id: bound.conversation_id.clone(),
+                session_id: bound.session_id.clone(),
+                attached_session_id: None,
+            };
+            Some(VoiceAudioTarget::with_owner(target, admission))
+        })
+    }
+
     fn status(&self, want_stt: Option<bool>, want_tts: Option<bool>) -> Map<String, Value> {
         self.models.status(want_stt, want_tts)
     }
@@ -136,7 +158,8 @@ impl VoiceWsHost for NativeVoiceWsHost {
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
-            if self
+            if matches!(&destination, VoiceDestination::Conversation { .. })
+                || self
                 .resolve(connection, Some(&target.conversation_id))
                 .await
                 .as_ref()
@@ -153,6 +176,25 @@ impl VoiceWsHost for NativeVoiceWsHost {
                 text,
             )
             .await
+        })
+    }
+
+    fn submit_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        recording: &'a VoiceAudioTarget,
+        destination: VoiceDestination<'a>,
+        request_id: &'a str,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        Box::pin(async move {
+            if matches!(&destination, VoiceDestination::Conversation { .. }) {
+                let admission = recording.owner::<VoiceChatAdmission>().ok_or(WsHandlerError)?;
+                let (_, frame) = transcript_frame(recording.target(), destination, request_id, text);
+                return self.chat.submit_voice_transcript(connection, admission, frame).await;
+            }
+            self.submit_transcript(connection, recording.target(), destination, request_id, text)
+                .await
         })
     }
 
@@ -188,22 +230,9 @@ fn resolve_chat_target(
     connection: &WsConnection,
     requested: Option<&str>,
 ) -> Option<VoiceTarget> {
-    let (conversation_id, bound_project) = chat.connection_conversation(connection.id)?;
-    if requested.is_some_and(|id| id != conversation_id) {
-        return None;
-    }
-    let conversation = chat.conversation(&conversation_id)?;
-    if conversation.project_id != bound_project
-        || !caller_permits(
-            &connection.caller,
-            Some(&conversation.project_id),
-            Some(&conversation.session_id),
-        )
-    {
-        return None;
-    }
+    let conversation = chat.voice_chat_target(connection, requested)?;
     Some(VoiceTarget {
-        conversation_id,
+        conversation_id: conversation.conversation_id,
         session_id: conversation.session_id,
         attached_session_id: None,
     })
@@ -217,7 +246,17 @@ async fn forward_transcript(
     request_id: &str,
     text: &str,
 ) -> Result<(), WsHandlerError> {
-    let (message_type, frame) = match destination {
+    let (message_type, frame) = transcript_frame(target, destination, request_id, text);
+    ingress.handle(connection, message_type, frame).await
+}
+
+fn transcript_frame(
+    target: &VoiceTarget,
+    destination: VoiceDestination<'_>,
+    request_id: &str,
+    text: &str,
+) -> (&'static str, Value) {
+    match destination {
         VoiceDestination::Conversation { project_id } => {
             let mut frame = json!({
                 "type": "chat_message",
@@ -240,8 +279,7 @@ async fn forward_transcript(
                 "content": text,
             }),
         ),
-    };
-    ingress.handle(connection, message_type, frame).await
+    }
 }
 
 #[cfg(test)]

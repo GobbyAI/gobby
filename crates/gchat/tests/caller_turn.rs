@@ -626,7 +626,7 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
     )
     .await;
     let recording = runtime
-        .capture_voice_admission(&connection, SHARED)
+        .capture_voice_admission(&connection, Some(SHARED))
         .expect("voice admitted to the bound chat");
 
     runtime.register_conversation(SHARED.into(), live());
@@ -657,7 +657,7 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
     assert!(host.events().is_empty());
 
     let recording = runtime
-        .capture_voice_admission(&connection, SHARED)
+        .capture_voice_admission(&connection, Some(SHARED))
         .expect("voice admitted to the replacement");
     runtime
         .submit_voice_transcript(

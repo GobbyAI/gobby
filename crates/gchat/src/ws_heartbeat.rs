@@ -61,6 +61,7 @@ pub(crate) struct ChatState {
     pub(crate) continuation_contexts: HashMap<TurnIdentity, String>,
     pub(crate) pending_configuration: HashMap<String, PendingChatConfig>,
     pub(crate) connections: HashMap<WsConnectionId, ChatBinding>,
+    pub(crate) voice_admissions: HashMap<WsConnectionId, Weak<TurnIdentity>>,
     /// Who each connected client is, bound to a conversation or not.
     callers: HashMap<WsConnectionId, Caller>,
     pub(crate) configuration_locks: HashMap<ConfigTarget, Weak<tokio::sync::Mutex<()>>>,
@@ -74,6 +75,7 @@ pub(crate) struct ChatState {
 
 impl ChatState {
     pub(crate) fn revoke_turn_delivery(&mut self, conversation_id: &str) {
+        self.forget_voice_admissions_for(conversation_id);
         for binding in self.connections.values_mut() {
             if binding.conversation_id == conversation_id {
                 // Keep the socket bound while its next heartbeat reauthorizes turn output.
@@ -222,6 +224,7 @@ impl ChatRuntime {
 
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
+        let same_voice_target = state.voice_chat_target(connection, Some(id)).is_some();
         let Some((conversation, _)) = state.conversations.get_mut(id) else {
             return;
         };
@@ -240,6 +243,9 @@ impl ChatRuntime {
             &connection.caller,
             &connection.sender,
         );
+        if !same_voice_target {
+            state.forget_voice_admission(connection.id);
+        }
         state.connections.insert(connection.id, binding);
     }
 }
@@ -320,6 +326,7 @@ impl WsLifecyclePort for ChatRuntime {
             {
                 let mut state = self.state();
                 state.connections.remove(&connection.id);
+                state.forget_voice_admission(connection.id);
                 state.callers.remove(&connection.id);
             }
             self.disconnect_turns(connection.id).await;

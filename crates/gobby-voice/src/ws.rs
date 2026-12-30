@@ -1,5 +1,6 @@
 //! The dormant Voice WebSocket port.
 
+use std::any::Any;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -72,6 +73,33 @@ pub struct VoiceTarget {
     pub attached_session_id: Option<String>,
 }
 
+/// A routing target and an optional live admission supplied by its owner.
+pub struct VoiceAudioTarget {
+    target: VoiceTarget,
+    owner: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl VoiceAudioTarget {
+    pub fn new(target: VoiceTarget) -> Self {
+        Self { target, owner: None }
+    }
+
+    pub fn with_owner<T: Any + Send + Sync>(target: VoiceTarget, owner: T) -> Self {
+        Self {
+            target,
+            owner: Some(Box::new(owner)),
+        }
+    }
+
+    pub fn target(&self) -> &VoiceTarget {
+        &self.target
+    }
+
+    pub fn owner<T: Any>(&self) -> Option<&T> {
+        self.owner.as_ref()?.downcast_ref()
+    }
+}
+
 /// The connection owner and the Voice operations available in this composition.
 pub trait VoiceWsHost: Send + Sync {
     /// Resolve the conversation and speech scope using verified connection ownership.
@@ -81,6 +109,19 @@ pub trait VoiceWsHost: Send + Sync {
         connection: &'a WsConnection,
         conversation_id: Option<&'a str>,
     ) -> BoxFut<'a, Option<VoiceTarget>>;
+
+    /// Capture any owner admission that must survive the transcription await.
+    fn resolve_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        conversation_id: Option<&'a str>,
+    ) -> BoxFut<'a, Option<VoiceAudioTarget>> {
+        Box::pin(async move {
+            self.resolve(connection, conversation_id)
+                .await
+                .map(VoiceAudioTarget::new)
+        })
+    }
 
     /// Read current Voice status for the requested intent without warming up.
     /// Return only public status fields and sanitized reasons.
@@ -108,6 +149,18 @@ pub trait VoiceWsHost: Send + Sync {
         request_id: &'a str,
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>>;
+
+    /// Hand the capture back to its owner for admission to chat or session ingress.
+    fn submit_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        admission: &'a VoiceAudioTarget,
+        destination: VoiceDestination<'a>,
+        request_id: &'a str,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<(), WsHandlerError>> {
+        self.submit_transcript(connection, admission.target(), destination, request_id, text)
+    }
 
     /// Check for idle Voice resources after an owner event releases speech state.
     fn unload_if_idle(&self);
@@ -194,12 +247,16 @@ impl VoiceWs {
         frame: &Value,
     ) -> Result<(), WsHandlerError> {
         let requested = frame.get("conversation_id").and_then(Value::as_str);
+        if message_type == "voice_audio" {
+            let admission = self
+                .host
+                .resolve_audio(connection, requested)
+                .await
+                .ok_or(WsHandlerError)?;
+            return self.audio(connection, &admission, frame).await;
+        }
         let target = self.host.resolve(connection, requested).await;
         let (status, want_stt, want_tts) = match message_type {
-            "voice_audio" => {
-                let target = target.as_ref().ok_or(WsHandlerError)?;
-                return self.audio(connection, target, frame).await;
-            }
             "tts_stop" => {
                 let target = target.as_ref().ok_or(WsHandlerError)?;
                 self.attached.stop(&target.session_id).await;
@@ -283,9 +340,10 @@ impl VoiceWs {
     async fn audio(
         &self,
         connection: &WsConnection,
-        target: &VoiceTarget,
+        admission: &VoiceAudioTarget,
         frame: &Value,
     ) -> Result<(), WsHandlerError> {
+        let target = admission.target();
         self.attached.stop(&target.session_id).await;
         self.speech_idle(target).await;
         let request_id = frame
@@ -443,9 +501,9 @@ impl VoiceWs {
         .await?;
         if self
             .host
-            .submit_transcript(
+            .submit_audio(
                 connection,
-                target,
+                admission,
                 destination(target, frame),
                 request_id,
                 &text,
