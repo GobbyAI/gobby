@@ -118,7 +118,7 @@ pub(super) async fn speaker(
 }
 
 /// The stored session `named` is, if a row holds it.
-async fn stored_session(pool: &Pool, named: &str) -> Result<Option<Uuid>, ToolError> {
+pub(super) async fn stored_session(pool: &Pool, named: &str) -> Result<Option<Uuid>, ToolError> {
     let Ok(session) = Uuid::parse_str(named) else {
         return Ok(None);
     };

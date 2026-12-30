@@ -5,11 +5,31 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, anyhow, bail};
 use gobby_core::embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind};
 use gobby_core::postgres_pool::Transaction;
+use gobby_runtime::reserved_names::mcp_refusal;
 use gobby_runtime::validation::validate_endpoint_url;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::ServerRow;
+use super::{ServerRow, spec};
+
+/// Why Gobby refuses to save this row's names and placeholders. The settings are read as the
+/// start reads them, so what does not parse here does not start either.
+pub(super) fn reserved_refusal(server: &ServerRow) -> Option<String> {
+    let args = spec::stored(server.args.as_ref())
+        .ok()
+        .flatten()
+        .and_then(spec::string_list)
+        .unwrap_or_default();
+    let env = spec::stored(server.env.as_ref())
+        .ok()
+        .and_then(spec::string_map)
+        .unwrap_or_default();
+    mcp_refusal(
+        args.iter().map(String::as_str),
+        env.iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    )
+}
 
 pub struct CachedTool {
     pub name: String,

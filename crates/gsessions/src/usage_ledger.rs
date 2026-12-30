@@ -10,6 +10,7 @@ use gobby_core::admission::py_strip;
 use gobby_core::postgres_pool::{Transaction, TransactionError};
 use regex::Regex;
 use serde_json::{Map, Value};
+use tokio_postgres::Row;
 use uuid::Uuid;
 
 use crate::hook_rows::{HookContextUsage, HookUsage};
@@ -64,7 +65,7 @@ pub struct ReportedRun {
 
 /// Keeps the retention job out until the transaction ends, so it never archives a row that
 /// is being replaced.
-async fn hold_ledger(tx: &Transaction<'_>) -> Result<(), TransactionError> {
+pub(crate) async fn hold_ledger(tx: &Transaction<'_>) -> Result<(), TransactionError> {
     tx.execute(
         "SELECT pg_advisory_xact_lock_shared(hashtext('hub-retention:token-events'))",
         &[],
@@ -123,44 +124,13 @@ pub async fn record_batch(
     events: &[TokenEvent],
     cutoff: DateTime<Utc>,
 ) -> Result<Vec<bool>, TransactionError> {
+    const CONFLICT: &str = "ON CONFLICT (session_id, message_id) WHERE message_id IS NOT NULL
+                            DO NOTHING RETURNING session_id, message_id";
     hold_ledger(tx).await?;
     let mut flags = Vec::with_capacity(events.len());
     for chunk in events.chunks(BATCH) {
         let kept: Vec<_> = chunk.iter().filter(|e| e.event_at >= cutoff).collect();
-        macro_rules! column {
-            ($value:expr) => {
-                &kept.iter().copied().map($value).collect::<Vec<_>>()
-            };
-        }
-        let rows = tx
-            .query(
-                "INSERT INTO token_events (session_id, project_id, message_id, source, origin,
-                     model, model_family, input_tokens, output_tokens, cache_creation_tokens,
-                     cache_read_tokens, context_window, event_at, metadata, api_calls)
-                 SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[],
-                     $6::text[], $7::text[], $8::bigint[], $9::bigint[], $10::bigint[],
-                     $11::bigint[], $12::int[], $13::timestamptz[], $14::jsonb[], $15::int[])
-                 ON CONFLICT (session_id, message_id) WHERE message_id IS NOT NULL DO NOTHING
-                 RETURNING session_id, message_id",
-                &[
-                    column!(|e: &TokenEvent| e.session_id),
-                    column!(|e: &TokenEvent| e.project_id),
-                    column!(|e: &TokenEvent| e.message_id.clone()),
-                    column!(|e: &TokenEvent| e.source.clone()),
-                    column!(|e: &TokenEvent| e.origin.clone()),
-                    column!(|e: &TokenEvent| e.model.clone()),
-                    column!(|e: &TokenEvent| e.model.as_deref().and_then(model_family)),
-                    column!(|e: &TokenEvent| e.input_tokens),
-                    column!(|e: &TokenEvent| e.output_tokens),
-                    column!(|e: &TokenEvent| e.cache_creation_tokens),
-                    column!(|e: &TokenEvent| e.cache_read_tokens),
-                    column!(|e: &TokenEvent| e.context_window),
-                    column!(|e: &TokenEvent| e.event_at),
-                    column!(|e: &TokenEvent| e.metadata.clone()),
-                    column!(|e: &TokenEvent| e.api_calls),
-                ],
-            )
-            .await?;
+        let rows = insert_events(tx, &kept, CONFLICT).await?;
         let mut inserted = HashSet::new();
         for row in rows {
             inserted.insert((row.try_get(0)?, row.try_get::<_, Option<String>>(1)?));
@@ -173,6 +143,65 @@ pub async fn record_batch(
         }));
     }
     Ok(flags)
+}
+
+/// Update the keyed events selected by audit while it holds the retention lock.
+pub(crate) async fn repair_keyed_events(
+    tx: &Transaction<'_>,
+    events: &[&TokenEvent],
+) -> Result<(), TransactionError> {
+    const CONFLICT: &str = "ON CONFLICT (session_id, message_id) WHERE message_id IS NOT NULL
+        DO UPDATE SET model = excluded.model, model_family = excluded.model_family,
+            input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+            cache_creation_tokens = excluded.cache_creation_tokens,
+            cache_read_tokens = excluded.cache_read_tokens,
+            api_calls = excluded.api_calls, event_at = excluded.event_at";
+    for batch in events.chunks(BATCH) {
+        insert_events(tx, batch, CONFLICT).await?;
+    }
+    Ok(())
+}
+
+async fn insert_events(
+    tx: &Transaction<'_>,
+    events: &[&TokenEvent],
+    conflict: &'static str,
+) -> Result<Vec<Row>, TransactionError> {
+    let sql = format!(
+        "INSERT INTO token_events (session_id, project_id, message_id, source, origin,
+             model, model_family, input_tokens, output_tokens, cache_creation_tokens,
+             cache_read_tokens, context_window, event_at, metadata, api_calls)
+         SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[],
+             $6::text[], $7::text[], $8::bigint[], $9::bigint[], $10::bigint[],
+             $11::bigint[], $12::int[], $13::timestamptz[], $14::jsonb[], $15::int[])
+         {conflict}"
+    );
+    macro_rules! column {
+        ($value:expr) => {
+            &events.iter().copied().map($value).collect::<Vec<_>>()
+        };
+    }
+    tx.query(
+        &sql,
+        &[
+            column!(|e: &TokenEvent| e.session_id),
+            column!(|e: &TokenEvent| e.project_id),
+            column!(|e: &TokenEvent| e.message_id.clone()),
+            column!(|e: &TokenEvent| e.source.clone()),
+            column!(|e: &TokenEvent| e.origin.clone()),
+            column!(|e: &TokenEvent| e.model.clone()),
+            column!(|e: &TokenEvent| e.model.as_deref().and_then(model_family)),
+            column!(|e: &TokenEvent| e.input_tokens),
+            column!(|e: &TokenEvent| e.output_tokens),
+            column!(|e: &TokenEvent| e.cache_creation_tokens),
+            column!(|e: &TokenEvent| e.cache_read_tokens),
+            column!(|e: &TokenEvent| e.context_window),
+            column!(|e: &TokenEvent| e.event_at),
+            column!(|e: &TokenEvent| e.metadata.clone()),
+            column!(|e: &TokenEvent| e.api_calls),
+        ],
+    )
+    .await
 }
 
 /// Writes each run unless its row already holds an equal or newer reading.

@@ -27,7 +27,11 @@ async fn completed_failed_reports_one_sanitized_error_and_no_done() {
         .filter(|frame| frame["type"] == "error")
         .collect();
     assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0]["message"], "Chat provider unavailable");
+    assert_eq!(errors[0]["code"], "INTERNAL_ERROR");
+    assert_eq!(
+        errors[0]["message"],
+        "An error occurred. Check daemon logs for details."
+    );
     assert!(frames.iter().all(|frame| frame["done"] != true));
 }
 

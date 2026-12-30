@@ -21,6 +21,7 @@ fn context(home: &Path, daemon_url: &str) -> OperatorContext {
         search_path: None,
         session: None,
         daemon_url: Some(daemon_url.to_string()),
+        cargo_target_dir: None,
     }
 }
 

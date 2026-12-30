@@ -191,12 +191,12 @@ def test_contract_doc_covers_version_2() -> None:
         "GET /api/nodes/detection-manifests",
         "`existing`",
         "run_not_found",
-        "remote_loopback_endpoint",
         "spawn_agent requires managed SRT (enabled=<enabled>, backend=<backend>)",
         "300 seconds",
     ):
         assert phrase in text, phrase
     assert "remote_resume_unsupported" not in text
+    assert "remote_loopback_endpoint" not in text
 
 
 def test_fields_not_carried_matches_spawn_request() -> None:

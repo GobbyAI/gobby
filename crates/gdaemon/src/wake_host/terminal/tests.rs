@@ -141,6 +141,9 @@ struct Pane {
     foreground_reads: AtomicUsize,
     /// Fires once, after the first text write.
     after_paste: StdMutex<Option<Interrupt>>,
+    after_first_delete: StdMutex<Option<Interrupt>>,
+    uncertain_delete: AtomicBool,
+    uncertain_enter: AtomicBool,
     /// Fires once, on the first foreground read.
     on_foreground: StdMutex<Option<Interrupt>>,
     /// Fires once, on the first turn read.
@@ -302,6 +305,29 @@ impl Pane {
 }
 
 impl Runtime for Pane {
+    fn write_with_input_revision<'a>(
+        &'a self,
+        terminal: &'a Terminal,
+        step: &'a Step,
+        ledger: Arc<Mutex<ComposerLedger>>,
+        revision: u64,
+    ) -> BoxFut<'a, Result<Delivery, WriteFailure>> {
+        Box::pin(async move {
+            let current = ledger.lock().await.input_revision(
+                &terminal.id.to_string(),
+                terminal.host_epoch.as_deref().unwrap_or_default(),
+            );
+            if current != Some(revision) {
+                return Err(WriteFailure {
+                    stage: gobby_terminals::write::Stage::None,
+                    code: "composer_input_changed".into(),
+                    detail: "fixture input revision changed".into(),
+                });
+            }
+            self.write(terminal, step).await
+        })
+    }
+
     fn write<'a>(
         &'a self,
         terminal: &'a Terminal,
@@ -346,12 +372,32 @@ impl Runtime for Pane {
                     }
                 }
                 Kind::Key => {
+                    if matches!(
+                        step.payload.as_str(),
+                        "insert" | "delete" | "ctrl_k" | "backspace" | "ctrl_u"
+                    ) {
+                        if step.payload == "delete" {
+                            self.take_and_fire(&self.after_first_delete).await;
+                            if self.uncertain_delete.swap(false, Ordering::SeqCst) {
+                                return Ok(Delivery::Uncertain {
+                                    detail: "fixture lost the delete receipt".into(),
+                                });
+                            }
+                        }
+                        return Ok(Delivery::Delivered);
+                    }
                     assert_eq!(step.payload, "enter");
                     *self.frame.lock().unwrap() = None;
                     let mut ledger = self.ledger.lock().await;
                     ledger.observe_write(&id, Origin::Daemon, step, true, 0.0);
                     ledger.record_submit(&id, true);
                     self.launch_entered.notify_one();
+                    if self.uncertain_enter.load(Ordering::SeqCst) {
+                        ledger.block(&id, BlockReason::Gap);
+                        return Ok(Delivery::Uncertain {
+                            detail: "fixture lost the enter receipt".into(),
+                        });
+                    }
                 }
                 Kind::Input => {
                     self.ledger
@@ -464,6 +510,9 @@ impl Rig {
                 foreground: StdMutex::new(ForegroundProcess::AgentCli),
                 foreground_reads: AtomicUsize::new(0),
                 after_paste: StdMutex::default(),
+                after_first_delete: StdMutex::default(),
+                uncertain_delete: AtomicBool::new(false),
+                uncertain_enter: AtomicBool::new(false),
                 on_foreground: StdMutex::default(),
                 on_turn: StdMutex::default(),
                 hold_turn: AtomicBool::new(false),
@@ -605,6 +654,54 @@ impl Rig {
     async fn dispatch(&self, session: Uuid) -> Result<LiveWake> {
         self.dispatch_with(&LiveWakeDispatcher::default(), session, None)
             .await
+    }
+
+    async fn dispatch_after_restart(&self, session: Uuid) -> Result<LiveWake> {
+        let (leases, _events) = Registry::new(16);
+        let leases = Arc::new(leases);
+        let pool = Arc::clone(&self.hub.pool);
+        let coordinator = Arc::new(Coordinator::new(
+            Arc::clone(&pool),
+            Arc::clone(&leases),
+            Runtimes {
+                native: Some(self.pane.clone()),
+            },
+        ));
+        let host = NativeAttentionHost::new(
+            Arc::clone(&pool),
+            LOCAL,
+            Some(TerminalHandles {
+                route: Arc::new(FixedRoute(ResolvedRoute {
+                    coordinator,
+                    leases,
+                })),
+                ledger: Arc::clone(&self.pane.ledger),
+                probe: self.pane.clone(),
+                turn: self.pane.clone(),
+                foreground: self.pane.clone(),
+                attention: Arc::new(AttentionStore::new(
+                    pool,
+                    || (Utc::now(), Instant::now()),
+                    |_| Box::pin(async {}),
+                )),
+                screen: self.pane.clone(),
+                lease: Arc::default(),
+            }),
+            Arc::new(|_| {}),
+        );
+        Ok(LiveWakeDispatcher::default()
+            .dispatch(
+                &host,
+                &NativeWebChatWake,
+                WakeRequest {
+                    session,
+                    prompt: WAKE_PROMPT,
+                    require_unread: true,
+                    bypass_debounce: true,
+                    expected_terminal: None,
+                },
+            )
+            .await?)
     }
 
     async fn release(&self, dispatcher: &LiveWakeDispatcher, terminal: Uuid) {
@@ -1135,6 +1232,288 @@ async fn an_idle_seat_takes_the_prompt_and_its_enter() -> Result<()> {
     assert_eq!(rig.pane.writes(), wake_typed());
     assert_eq!(rig.ledger(terminal).await, ComposerRead::Empty);
     assert!(rig.sent_at(session).await?.is_some(), "live_wake_sent_at");
+    Ok(())
+}
+
+async fn spawned_seat_with_opaque_composer(rig: &Rig) -> Result<(Uuid, Uuid)> {
+    let (session, terminal) = rig.seat_at(610, 1).await?;
+    let (parent, _) = rig.seat(620).await?;
+    let run = id(630);
+    rig.pane
+        .execute(
+            "INSERT INTO agent_runs
+                (id, machine_id, parent_session_id, child_session_id, terminal_id,
+                 provider, prompt, status)
+             SELECT $1, $2, $3, s.id, $5, s.source, '', 'running'
+             FROM sessions s WHERE s.id = $4",
+            &[&run, &LOCAL, &parent, &session, &terminal],
+        )
+        .await;
+    rig.pane
+        .execute(
+            "UPDATE sessions SET agent_run_id = $2, parent_session_id = $3,
+                spawned_by_agent_id = $3::uuid::text WHERE id = $1",
+            &[&session, &run, &parent],
+        )
+        .await;
+    rig.pane
+        .execute(
+            "UPDATE terminals SET agent_run_id = $2 WHERE id = $1",
+            &[&terminal, &run],
+        )
+        .await;
+    rig.pane
+        .ledger
+        .lock()
+        .await
+        .block(&terminal.to_string(), BlockReason::Gap);
+    rig.pane.unreadable.store(true, Ordering::SeqCst);
+    Ok((session, terminal))
+}
+
+fn blind_wipe_keys() -> Vec<(Kind, String)> {
+    std::iter::once("insert")
+        .chain((0..128).flat_map(|_| ["delete", "ctrl_k"]))
+        .chain((0..128).flat_map(|_| ["backspace", "ctrl_u"]))
+        .map(|key| (Kind::Key, key.to_owned()))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_idle_spawned_seat_wipes_an_opaque_composer_before_wake() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, terminal) = spawned_seat_with_opaque_composer(&rig).await?;
+    assert_eq!(
+        activity_of(&rig, session, terminal).await?.state,
+        ComposerState::Unknown
+    );
+
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    let mut expected = blind_wipe_keys();
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    assert!(rig.sent_at(session).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_withholds_enter_when_the_turn_opens_after_paste() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, terminal) = spawned_seat_with_opaque_composer(&rig).await?;
+    Pane::arm(&rig.pane.after_paste, Interrupt::Turn(Some(true)));
+
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut expected = blind_wipe_keys();
+    expected.push((Kind::Text, WAKE_PROMPT.to_owned()));
+    assert_eq!(rig.pane.writes(), expected);
+    assert!(rig.sent_at(session).await?.is_none());
+
+    rig.pane.fire(Interrupt::Turn(Some(false))).await;
+    // Model recovered exact held-text evidence by restoring the pane's recorded text.
+    let text = rig
+        .pane
+        .frame
+        .lock()
+        .unwrap()
+        .clone()
+        .context("held prompt")?;
+    let key = terminal.to_string();
+    let mut ledger = rig.pane.ledger.lock().await;
+    ledger.release(&key);
+    ledger.observe_write(
+        &key,
+        Origin::Daemon,
+        &Step {
+            kind: Kind::Text,
+            payload: text,
+            submit: false,
+        },
+        true,
+        0.0,
+    );
+    drop(ledger);
+    rig.pane.unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(rig.ledger(terminal).await, held_wake());
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    expected.push((Kind::Key, "enter".into()));
+    assert_eq!(
+        rig.pane.writes(),
+        expected,
+        "the prompt is written only once"
+    );
+    assert!(rig.sent_at(session).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_restarts_a_wipe_after_a_definitely_unwritten_enter() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    Pane::arm(&rig.pane.after_paste, Interrupt::Turn(Some(true)));
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut expected = blind_wipe_keys();
+    expected.push((Kind::Text, WAKE_PROMPT.to_owned()));
+    assert_eq!(rig.pane.writes(), expected);
+
+    rig.pane.fire(Interrupt::Turn(Some(false))).await;
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    expected.extend(blind_wipe_keys());
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_restarts_after_an_uncertain_wipe_key() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_delete.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut expected = vec![(Kind::Key, "insert".into()), (Kind::Key, "delete".into())];
+    assert_eq!(rig.pane.writes(), expected);
+
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    expected.extend(blind_wipe_keys());
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_quarantines_after_one_uncertain_enter_retry() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_enter.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut attempt = blind_wipe_keys();
+    attempt.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), attempt);
+
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
+    let mut two_attempts = attempt.clone();
+    two_attempts.extend(attempt);
+    assert_eq!(rig.pane.writes(), two_attempts);
+
+    rig.pane.uncertain_enter.store(false, Ordering::SeqCst);
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
+    assert_eq!(rig.pane.writes(), two_attempts);
+    assert_eq!(
+        rig.attention(session)
+            .await?
+            .and_then(|(_, reason, _)| reason)
+            .as_deref(),
+        Some("wake_submit_uncertain")
+    );
+    assert!(rig.sent_at(session).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_quarantines_when_human_activity_proof_is_lost() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_enter.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut first_attempt = blind_wipe_keys();
+    first_attempt.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), first_attempt);
+
+    rig.pane.ledger.lock().await.await_subscription();
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
+    assert_eq!(rig.pane.writes(), first_attempt);
+    assert_eq!(
+        rig.attention(session)
+            .await?
+            .and_then(|(_, reason, _)| reason)
+            .as_deref(),
+        Some("wake_submit_uncertain")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_authorized_composer_release_retires_quarantine_and_allows_the_next_wake() -> Result<()>
+{
+    use gobby_sessions::composer::{ComposerRelease, VerifiedComposerCaller};
+
+    let rig = Rig::published(ComposerLedger::default()).await?;
+    rig.publish()?;
+    let (session, terminal) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_enter.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let before = rig.pane.writes();
+    // Even an edit that does not change the visible text invalidates retry proof.
+    rig.pane.ledger.lock().await.observe_write(
+        &terminal.to_string(),
+        Origin::Operator,
+        &Step {
+            kind: Kind::Key,
+            payload: "left".into(),
+            submit: false,
+        },
+        true,
+        1.0,
+    );
+    assert_ne!(rig.dispatch_after_restart(session).await?, delivered());
+    assert_eq!(rig.pane.writes(), before);
+    assert_eq!(
+        rig.attention(session)
+            .await?
+            .and_then(|(_, reason, _)| reason)
+            .as_deref(),
+        Some("wake_submit_uncertain")
+    );
+
+    let slot = &rig.published.as_ref().context("published route")?.slot;
+    let gate = crate::terminal_tools::target_gate::NativeTargetGate::new(
+        Arc::clone(&rig.hub.pool),
+        Arc::clone(slot),
+    );
+    assert!(gate.attach_ledger(Arc::clone(&rig.pane.ledger)));
+    let caller = id(620);
+    let principal = VerifiedComposerCaller {
+        session: caller,
+        project: PROJECT,
+    };
+    assert_eq!(
+        gate.release_verified(
+            &session.to_string(),
+            Some(&caller.to_string()),
+            Some(principal)
+        )
+        .await?,
+        terminal.to_string()
+    );
+    assert!(
+        rig.attention(session)
+            .await?
+            .and_then(|(state, _, _)| state)
+            .is_none()
+    );
+    rig.pane.uncertain_enter.store(false, Ordering::SeqCst);
+    rig.pane.unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    let mut expected = before;
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_stops_wiping_when_approval_opens() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    Pane::arm(
+        &rig.pane.after_first_delete,
+        Interrupt::Status(session, "awaiting_approval"),
+    );
+
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    assert_eq!(
+        rig.pane.writes(),
+        [(Kind::Key, "insert".into()), (Kind::Key, "delete".into())]
+    );
+    assert!(rig.sent_at(session).await?.is_none());
     Ok(())
 }
 

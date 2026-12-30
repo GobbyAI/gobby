@@ -26,6 +26,9 @@ mod client_loop;
 #[path = "command_mode.rs"]
 mod command_mode;
 
+#[path = "node_pane_refusal.rs"]
+mod node_pane_refusal;
+
 #[path = "config_verb.rs"]
 mod config_verb;
 
@@ -37,6 +40,11 @@ mod memory_record_verbs;
 
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
+
+#[path = "v1b_auth.rs"]
+mod v1b_auth;
+
+mod v1b_secrets;
 
 #[path = "v1b_tokens.rs"]
 mod v1b_tokens;
@@ -119,6 +127,9 @@ mod menu_bar;
 
 #[path = "operator_dispatch.rs"]
 mod operator_dispatch;
+
+#[path = "worktrees_verbs.rs"]
+mod worktrees_verbs;
 
 #[path = "outage_direct_input.rs"]
 mod outage_direct_input;

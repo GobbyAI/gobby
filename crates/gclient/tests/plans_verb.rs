@@ -62,6 +62,7 @@ async fn replay(name: &str, call: Option<(&str, Value, Value)>) {
         search_path: None,
         session: None,
         daemon_url: Some(daemon.url().to_owned()),
+        cargo_target_dir: None,
     };
     let (group, arguments) = golden
         .invocation

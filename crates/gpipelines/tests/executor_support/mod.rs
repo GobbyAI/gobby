@@ -120,7 +120,7 @@ pub struct Fixture {
     pool: Arc<Pool>,
     runtime: Runtime,
     client: Mutex<Client>,
-    _database: RunDatabase,
+    database: RunDatabase,
 }
 
 impl Fixture {
@@ -173,7 +173,7 @@ impl Fixture {
             pool: Arc::new(pool),
             runtime: Builder::new_current_thread().enable_all().build().unwrap(),
             client: Mutex::new(client),
-            _database: database,
+            database,
         })
     }
 
@@ -186,6 +186,11 @@ impl Fixture {
             .build()
             .unwrap();
         Some(fixture)
+    }
+
+    /// The database address, for another engine that writes to the same rows.
+    pub fn url(&self) -> &str {
+        self.database.url()
     }
 
     pub fn store(&self) -> ExecutionStore {

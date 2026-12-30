@@ -1,5 +1,6 @@
 //! One-shot workspace commands. Parsing is kept separate from the TUI startup parser.
 
+mod auth;
 pub(crate) mod click;
 pub mod comms;
 pub mod config;
@@ -34,6 +35,7 @@ pub mod restart;
 pub mod rollback;
 pub mod rules;
 pub mod schema;
+mod secrets;
 pub mod service;
 pub mod sessions;
 pub mod skills;
@@ -45,7 +47,9 @@ mod tokens;
 mod ui;
 mod variables;
 mod verbs;
+mod worktrees;
 
+use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -277,13 +281,25 @@ fn run_daemon_action(
     env: &CommandEnv,
     mut parsed: Parsed,
 ) -> Result<verbs::CommandOutput, CommandError> {
-    let url = match parsed.take("--daemon-url") {
+    let daemon_url = parsed.take("--daemon-url");
+    let token_file = parsed.take("--token-file").map(PathBuf::from);
+    let action = verbs::Action::parse(parsed, env)?;
+    if action.acts_on_panes()
+        && read_files_home_view()
+            .map_err(|error| CommandError::connection(format!("cannot read bootstrap: {error}")))?
+            .datastore_mode
+            == DatastoreMode::Remote
+    {
+        return Err(CommandError {
+            code: 1,
+            message: "workspace and pane verbs do not run on a node yet; they would act on the hub host's panes. Gobby task #20202 (remote terminal attach) brings them to nodes.".to_owned(),
+        });
+    }
+    let url = match daemon_url {
         Some(url) => url,
         None => gobby_core::daemon_url::daemon_url()
             .map_err(|error| CommandError::connection(error.to_string()))?,
     };
-    let token_file = parsed.take("--token-file").map(PathBuf::from);
-    let action = verbs::Action::parse(parsed, env)?;
     let token = match token_file {
         Some(path) => std::fs::read_to_string(&path)
             .map(|s| s.trim().to_owned())

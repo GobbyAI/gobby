@@ -10,9 +10,10 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
-use crate::websocket::broker::{Batch, BridgeInput, MAX_QUEUED_BATCHES, MAX_QUEUED_BYTES};
+use crate::websocket::broker::{Batch, BridgeInput};
 use crate::websocket::connection::Connection;
 use crate::websocket::dispatch::{Claims, Verified};
+use crate::websocket::queue_budget::append_bytes;
 use crate::websocket::registry::WsRegistry;
 use crate::websocket::transport_support::{close_frame, close_leg, send_leg};
 
@@ -124,17 +125,21 @@ impl NativeWs {
         let broker = &self.inner.broker;
         let mut early_frames = Vec::new();
         let mut early_bytes = 0usize;
+        let limit = broker.queue_limit();
         loop {
             tokio::select! {
                 message = relay.public.next() => {
                     let close = match message {
                         Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => {
-                            early_bytes = early_bytes.saturating_add(frame.len());
-                            if early_frames.len() < MAX_QUEUED_BATCHES && early_bytes <= MAX_QUEUED_BYTES {
-                                early_frames.push(frame);
-                                continue;
+                            let charge = frame.len().saturating_add(2 * size_of::<Message>());
+                            match append_bytes(early_bytes, charge, limit) {
+                                Ok(bytes) => {
+                                    early_bytes = bytes;
+                                    early_frames.push(frame);
+                                    continue;
+                                }
+                                Err(overflow) => broker.retire_overflow(&relay.registration, overflow),
                             }
-                            broker.retire_overflow(&relay.registration)
                         }
                         Some(Ok(Message::Close(frame))) => {
                             broker.disconnect(&relay.registration);

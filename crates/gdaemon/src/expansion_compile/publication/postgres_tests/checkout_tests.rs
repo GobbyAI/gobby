@@ -107,6 +107,7 @@ impl Checkouts {
             pool.capture_fence(),
             read_run(pool, RUN).await?,
             None,
+            gobby_core::config::plan_file_limit::effective(None),
         )
         .await
     }
@@ -130,7 +131,14 @@ impl Checkouts {
         drop(client);
         let run = read_run(pool, RUN).await?;
         let parent = parent_task(pool, PROJECT, TASK).await?;
-        let source = read_source(pool, MACHINE, &run, &parent).await?;
+        let source = read_source(
+            pool,
+            MACHINE,
+            &run,
+            &parent,
+            gobby_core::config::plan_file_limit::effective(None),
+        )
+        .await?;
         Ok((run, source))
     }
 

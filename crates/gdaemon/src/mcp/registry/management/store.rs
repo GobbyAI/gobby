@@ -188,6 +188,9 @@ async fn add(
     if !valid(&row) {
         return Ok(Reply::invalid("Invalid MCP server transport or connection settings").into());
     }
+    if let Some(refusal) = write::reserved_refusal(&row) {
+        return Ok(Reply::invalid(refusal).into());
+    }
     if !write::create(transaction, &row).await? {
         let Some(existing) = exact_row(transaction, project, &row.name).await? else {
             return Ok(Reply::unavailable().into());
@@ -251,10 +254,15 @@ async fn update(
     if !valid(&row) {
         return Ok(Reply::invalid("Invalid MCP server transport or connection settings").into());
     }
+    // An entry from before the rule can still be switched on and off.
+    let switch = operation == Operation::Patch && enable_only(body);
+    if !switch && let Some(refusal) = write::reserved_refusal(&row) {
+        return Ok(Reply::invalid(refusal).into());
+    }
     if !write::update(transaction, &row).await? {
         return Ok(Reply::unknown(name).into());
     }
-    let body = if operation == Operation::Patch && enable_only(body) {
+    let body = if switch {
         json!({"success": true, "name": name, "enabled": row.enabled})
     } else {
         let template = template_label(transaction, row.template_id).await?;

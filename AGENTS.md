@@ -106,12 +106,14 @@ how the system behaves so you can work with it instead of being surprised by it.
     unfocused pane takes the wake. The foreground process must be an agent CLI, so a
     bare shell or another program is never typed into. An active turn takes no typed
     input at any priority; its message arrives through the hook mailbox on its next
-    tool call. No wake replaces typed composer text, operator comms included: a typed
-    draft, held daemon text, or a blocked composer (a gap, an interrupt, or a cursor or
-    control key that may have recalled history), and an interrupted, input-, approval-,
-    or handoff-waiting seat, take no typed input, so the message stays queued until the
-    seat is safe to wake. The one held-text exception is a wake prompt the daemon
-    stranded between its text and its Enter: the next wake presses that Enter alone.
+    tool call. A typed draft, held daemon text, or a blocked composer keeps a wake queued
+    in a hand-started pane. A positively identified spawned seat may take a bounded blind
+    wipe before an ordinary wake. The terminal lock covers the wipe, prompt, and Enter.
+    Each write rechecks spawn authority, terminal identity, the foreground CLI, focus,
+    and the absence of an open turn or wait for input, approval, or handoff. A failed
+    guard or uncertain write stops the sequence. The receipt records `wiped, emptiness not proven`.
+    Interrupted seats and seats waiting for input, approval, or handoff keep wakes queued.
+    A wake prompt stranded between its text and Enter takes Enter alone.
     A blocked composer raises an attention item that names the
     seat and the reason; a submit or `release_composer` clears it. The one handoff
     exception is the first `get_handoff` continuation of an awaiting-handoff terminal with a

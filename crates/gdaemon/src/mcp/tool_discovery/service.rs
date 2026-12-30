@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::request::Parts;
 use gobby_core::admission::{Admission, Caller};
 use gobby_core::ai::embeddings::embed_one;
-use gobby_core::config::QdrantConfig;
+use gobby_core::config::{QdrantConfig, mcp_discovery};
 use gobby_core::embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind};
 use gobby_core::family::{ConfigEpoch, FamilyContext};
 use gobby_core::loopback::dial_localhost_as_loopback;
@@ -21,13 +21,13 @@ use crate::mcp::{registry, registry_hook::NativeToolsSlot};
 use crate::serve::{SearchState, ToolEmbeddingFill};
 
 mod models;
+mod ranking;
 
 const NO_PROJECT: &str = "No .gobby/project.json found. Run 'gobby init' to initialize a project.";
 const COLLECTION: &str = "tool_embeddings";
 const QDRANT_URL: &str = "databases.qdrant.url";
 const QDRANT_KEY: &str = "databases.qdrant.api_key";
 const VECTOR_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_RESULTS: usize = 100;
 
 pub(super) async fn read_for_caller(
     context: &FamilyContext,
@@ -93,13 +93,10 @@ async fn read(
     body: &Value,
 ) -> Value {
     let epoch = context.config_epoch();
-    if !legacy_ranking(&epoch) {
-        return failure(operation, query, "Native tool reranking is unavailable");
-    }
     let top_k = body
         .get("top_k")
         .and_then(Value::as_u64)
-        .map_or(10, |count| count.min(MAX_RESULTS as u64) as usize);
+        .map_or(10, |count| usize::try_from(count).unwrap_or(usize::MAX));
     let min_similarity = body
         .get("min_similarity")
         .and_then(Value::as_f64)
@@ -129,10 +126,13 @@ async fn read(
                 context,
                 &epoch,
                 project,
-                query,
-                top_k,
-                min_similarity,
-                server,
+                SemanticQuery {
+                    text: query,
+                    top_k,
+                    min_similarity,
+                    server,
+                    deadline: None,
+                },
             )
             .await
             .into_iter()
@@ -150,37 +150,38 @@ async fn read(
     }
 }
 
-fn legacy_ranking(epoch: &ConfigEpoch) -> bool {
-    match epoch.active_values.get("ai.decisions.tool_rerank.mode") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(mode)) => mode == "off",
-        Some(_) => false,
-    }
-}
-
 pub(super) async fn fallback(
     context: &FamilyContext,
+    epoch: &ConfigEpoch,
     project: Uuid,
     server: &str,
     tool: &str,
     description: Option<&str>,
+    deadline: Instant,
 ) -> Value {
-    let epoch = context.config_epoch();
-    if !legacy_ranking(&epoch) {
-        return json!([]);
-    }
     let mut query = format!("Tool similar to: {tool}");
     if let Some(description) = description.filter(|text| !text.is_empty()) {
         query.push_str("\nDescription: ");
         query.push_str(description);
     }
     query.push_str("\nContext: Tool call failed");
-    let rows = semantic(context, &epoch, project, &query, 6, 0.3, None)
-        .await
-        .into_iter()
-        .filter(|item| item.server != server || item.tool != tool)
-        .take(3)
-        .collect::<Vec<_>>();
+    let rows = semantic(
+        context,
+        epoch,
+        project,
+        SemanticQuery {
+            text: &query,
+            top_k: 6,
+            min_similarity: 0.3,
+            server: None,
+            deadline: Some(deadline),
+        },
+    )
+    .await
+    .into_iter()
+    .filter(|item| item.server != server || item.tool != tool)
+    .take(3)
+    .collect::<Vec<_>>();
     let rates = success_rates(context, project, &rows).await;
     let mut scores: Vec<_> = rows
         .into_iter()
@@ -316,15 +317,27 @@ async fn visible_servers(
     Some(visible)
 }
 
-pub(super) async fn semantic(
+struct SemanticQuery<'a> {
+    text: &'a str,
+    top_k: usize,
+    min_similarity: f64,
+    server: Option<&'a str>,
+    deadline: Option<Instant>,
+}
+
+async fn semantic(
     context: &FamilyContext,
     epoch: &ConfigEpoch,
     project: Uuid,
-    query: &str,
-    top_k: usize,
-    min_similarity: f64,
-    server: Option<&str>,
+    query: SemanticQuery<'_>,
 ) -> Vec<Match> {
+    let SemanticQuery {
+        text,
+        top_k,
+        min_similarity,
+        server,
+        deadline,
+    } = query;
     if top_k == 0 {
         return Vec::new();
     }
@@ -349,6 +362,8 @@ pub(super) async fn semantic(
     if context.config_epoch() != *epoch {
         return Vec::new();
     }
+    let page_size =
+        mcp_discovery::vector_page_size(epoch.active_values.get(mcp_discovery::VECTOR_PAGE_SIZE));
     let mut must =
         vec![json!({"key": "server_id", "match": {"any": visible.keys().collect::<Vec<_>>()}})];
     if let Some(server) = server {
@@ -357,7 +372,7 @@ pub(super) async fn semantic(
     let filter = json!({"must": must});
     let retained = Arc::clone(&serving);
     let text = format!(
-        "{}{query}",
+        "{}{text}",
         serving
             .binding
             .config
@@ -365,8 +380,10 @@ pub(super) async fn semantic(
             .as_deref()
             .unwrap_or_default()
     );
-    let hits = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<SearchHit>> {
-        let timeout = retained.lease.remaining()?.min(VECTOR_TIMEOUT);
+    let server = server.map(str::to_owned);
+    let matches = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Match>> {
+        let embed_deadline = vector_deadline(deadline);
+        let timeout = retained.lease.remaining()?.min(remaining(embed_deadline)?);
         let client = dial_localhost_as_loopback(reqwest::blocking::Client::builder())
             .timeout(timeout)
             .build()?;
@@ -376,16 +393,38 @@ pub(super) async fn semantic(
             vector.len() == binding.dim as usize,
             "unexpected embedding dimension"
         );
-        let timeout = retained.lease.remaining()?.min(VECTOR_TIMEOUT);
+        let search_deadline = vector_deadline(deadline);
         let collection = binding.collection(ProjectionSourceKind::Tool, COLLECTION)?;
-        let request = SearchRequest {
+        let budget = top_k.saturating_mul(4);
+        let mut request = SearchRequest {
             vector,
-            limit: top_k * 4,
+            limit: 0,
             filter: Some(filter),
         };
-        let hits = qdrant::search_with_timeout(&qdrant, collection, request, timeout)?;
+        let mut rows = Vec::new();
+        let mut offset = 0;
+
+        while offset < budget && rows.len() < top_k {
+            request.limit = page_size.min(budget - offset);
+            let timeout = retained.lease.remaining()?.min(remaining(search_deadline)?);
+            let page =
+                qdrant::search_page_with_timeout(&qdrant, collection, &request, offset, timeout)?;
+            rows.extend(
+                page.hits
+                    .into_iter()
+                    .filter_map(|hit| {
+                        visible_match(hit, &visible, server.as_deref(), min_similarity)
+                    })
+                    .take(top_k - rows.len()),
+            );
+            if page.raw_count < request.limit {
+                break;
+            }
+            offset = offset.saturating_add(page.raw_count);
+        }
+        remaining(search_deadline)?;
         retained.lease.assert_serving()?;
-        Ok(hits)
+        Ok(rows)
     })
     .await
     .ok()
@@ -397,11 +436,18 @@ pub(super) async fn semantic(
     {
         return Vec::new();
     }
-    hits.into_iter()
-        .flatten()
-        .filter_map(|hit| visible_match(hit, &visible, server, min_similarity))
-        .take(top_k)
-        .collect()
+    matches.unwrap_or_default()
+}
+
+fn vector_deadline(deadline: Option<Instant>) -> Instant {
+    let vector_limit = Instant::now() + VECTOR_TIMEOUT;
+    deadline.map_or(vector_limit, |deadline| deadline.min(vector_limit))
+}
+
+fn remaining(deadline: Instant) -> anyhow::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(!remaining.is_zero(), "vector request deadline expired");
+    Ok(remaining)
 }
 
 fn visible_match(

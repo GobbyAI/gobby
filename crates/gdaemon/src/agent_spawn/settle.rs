@@ -381,6 +381,29 @@ async fn transfer_claim(tx: &Transaction<'_>, attempt: &Attempt, task: Uuid) -> 
     Ok(())
 }
 
+/// Store the model that the agent's own machine looked up, for this attempt alone.
+pub(super) async fn found_model(
+    tx: &Transaction<'_>,
+    attempt: &Attempt,
+    model: &str,
+) -> Result<u64, TransactionError> {
+    let id = &attempt.identity;
+    tx.execute(
+        "UPDATE agent_runs SET model = $5, updated_at = now()
+         WHERE id = $1 AND child_session_id = $2 AND machine_id = $3
+           AND terminal_id IS NOT DISTINCT FROM $4
+           AND status IN ('pending', 'running') AND model = 'auto'",
+        &[
+            &id.run_id,
+            &id.child_session_id,
+            &id.machine_id,
+            &id.terminal_id,
+            &model,
+        ],
+    )
+    .await
+}
+
 pub(super) async fn failed(
     tx: &Transaction<'_>,
     attempt: &Attempt,
