@@ -1,8 +1,10 @@
 //! Git checkpoint before a run is ended for repeated loop prompts.
 
-use std::fs;
+use std::fs::{File, OpenOptions};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::Duration;
 
@@ -152,16 +154,9 @@ async fn create_git_commit(
     let index = Path::new(std::str::from_utf8(index).context("decode Git index path")?);
     ensure!(index.is_absolute(), "Git returned a relative index path");
     let index = index.to_owned();
-    let temp = tokio::task::spawn_blocking(move || {
-        let temp = tempfile::tempdir().context("create private checkpoint directory")?;
-        match fs::copy(index, temp.path().join("index")) {
-            Ok(_) => Ok(temp),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(temp),
-            Err(error) => Err(error).context("copy checkpoint index"),
-        }
-    })
-    .await
-    .context("join index snapshot worker")??;
+    let temp = tokio::task::spawn_blocking(move || snapshot_index(&index))
+        .await
+        .context("join index snapshot worker")??;
     let git = runner.with_index_file(&temp.path().join("index"));
     let status = git_output(&git, cwd, &["status", "--porcelain"]).await?;
     let files_changed = u64::try_from(String::from_utf8_lossy(&status).trim().lines().count())?;
@@ -191,6 +186,31 @@ async fn create_git_commit(
         files_changed,
         message,
     }))
+}
+
+fn snapshot_index(index: &Path) -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let temp = builder
+        .tempdir()
+        .context("create private checkpoint directory")?;
+    let mut source = match File::open(index) {
+        Ok(source) => source,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(temp),
+        Err(error) => return Err(error).context("open checkpoint index"),
+    };
+    let modified = source.metadata()?.modified()?;
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut copy = options.open(temp.path().join("index"))?;
+    std::io::copy(&mut source, &mut copy).context("copy checkpoint index")?;
+    // Preserve Git's detection of entries changed at the time the index was written.
+    copy.set_modified(modified)
+        .context("preserve checkpoint index mtime")?;
+    Ok(temp)
 }
 
 async fn publish_git_ref(git: &DaemonGit, cwd: &Path, reference: &str, sha: &str) -> Result<()> {

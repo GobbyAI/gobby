@@ -139,6 +139,65 @@ async fn git_failure_after_staging_preserves_the_real_index() {
     assert_eq!(git(cwd, &["for-each-ref", "refs/gobby/ckpt"]), "");
 }
 
+#[cfg(unix)]
+#[test]
+fn index_snapshot_is_owner_only_and_retains_source_mtime() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let source = tempfile::NamedTempFile::new()?;
+    source
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o644))?;
+    source
+        .as_file()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+    let snapshot = snapshot_index(source.path())?;
+    let contents = snapshot.path().join("index").metadata()?;
+    assert_eq!(
+        snapshot.path().metadata()?.permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(contents.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        contents.modified()?,
+        source.as_file().metadata()?.modified()?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoints_same_size_edit_at_index_timestamp() -> Result<()> {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let repo = tempfile::tempdir()?;
+    let cwd = repo.path();
+    init_repo(cwd);
+    commit_file(cwd);
+    git(cwd, &["config", "core.trustctime", "false"]);
+    let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let tracked = cwd.join("tracked");
+    fs::write(&tracked, "bbbb\n")?;
+    File::open(&tracked)?.set_modified(modified)?;
+    git(cwd, &["add", "tracked"]);
+    File::open(cwd.join(".git/index"))?.set_modified(modified)?;
+    fs::write(&tracked, "cccc\n")?;
+    File::open(&tracked)?.set_modified(modified)?;
+
+    let checkpoint = create_git_commit(cwd, TASK, RUN)
+        .await?
+        .expect("same-size edit is dirty");
+    assert_eq!(
+        git(
+            cwd,
+            &["show", &format!("{}:tracked", checkpoint.commit_sha)]
+        ),
+        "cccc\n"
+    );
+    assert_eq!(git(cwd, &["show", ":tracked"]), "bbbb\n");
+    Ok(())
+}
+
 #[test]
 fn serial_db_checkpoint_agent_work_stores_the_git_ref_and_skips_missing_inputs() -> Result<()> {
     use gobby_core::{
