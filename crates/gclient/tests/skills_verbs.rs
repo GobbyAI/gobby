@@ -301,3 +301,169 @@ async fn hub_add_stores_only_the_auth_reference_and_does_not_echo_credentials_in
         }}))
     );
 }
+
+#[tokio::test]
+async fn github_hub_add_stores_the_supported_collection_type_with_repo_and_branch() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(TOKEN).await;
+    config_snapshot(&daemon, 7, json!({}));
+    daemon.enqueue(
+        "PATCH",
+        VALUES,
+        200,
+        json!({
+            "committed": true, "revision": 8, "apply_status": "pending_restart",
+            "changed_keys": ["skills.hubs.fixture%2Ecollection.type",
+                "skills.hubs.fixture%2Ecollection.repo", "skills.hubs.fixture%2Ecollection.branch"],
+            "pending_restart_keys": [], "failed_live_keys": {}
+        }),
+    );
+    let output = program
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &[
+                "skills",
+                "hub",
+                "add",
+                "fixture.collection",
+                "--type",
+                "github",
+                "--repo",
+                "fixture/skills",
+                "--branch",
+                "catalog",
+            ],
+        )
+        .await;
+    assert_exit(&output, 0);
+    assert!(text(&output.stdout).starts_with("Added hub: fixture.collection [github]\n"));
+    assert_requests(&daemon, &[("GET", VALUES), ("PATCH", VALUES)]);
+    assert_eq!(
+        daemon.requests()[1].body,
+        Some(json!({"expected_revision": 7, "values": {
+            "skills.hubs.fixture%2Ecollection.type": "github-collection",
+            "skills.hubs.fixture%2Ecollection.repo": "fixture/skills",
+            "skills.hubs.fixture%2Ecollection.branch": "catalog"
+        }})),
+    );
+}
+
+#[tokio::test]
+async fn hub_add_checks_type_specific_options_before_any_request() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(TOKEN).await;
+    for (kind, error) in [
+        ("unknown", "Invalid hub type 'unknown'. Must be one of: clawdhub, skillsmp, github, claude-plugins"),
+        ("skillsmp", "--url is required for skillsmp type"),
+        ("claude-plugins", "--url is required for claude-plugins type"),
+        ("github", "--repo is required for github type"),
+    ] {
+        let output = program.run(daemon.url(), Some(TOKEN), &[
+            "skills", "hub", "add", "orchard", "--type", kind,
+        ]).await;
+        assert_exit(&output, 1);
+        assert_eq!(text(&output.stderr), format!("Error: {error}\n"));
+        assert!(output.stdout.is_empty());
+    }
+    assert!(daemon.requests().is_empty());
+}
+
+#[tokio::test]
+async fn hub_reads_project_public_json_and_search_text_truncates_description() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(TOKEN).await;
+    let public_hub = json!({
+        "name": "orchard", "type": "github-collection", "base_url": null,
+        "auth_required": true, "auth_key_name": "FIXTURE_KEY", "auth_configured": false
+    });
+    let mut native_hub = public_hub.clone();
+    native_hub["repo"] = json!("fixture/skills");
+    daemon.enqueue("GET", HUBS, 200, json!({"hubs": [native_hub]}));
+    let output = program
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["skills", "hub", "list", "--json"],
+        )
+        .await;
+    assert_exit(&output, 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([public_hub])
+    );
+
+    let preview = "ø".repeat(60);
+    let skill = json!({
+        "slug": "apple", "display_name": "Apple", "description": format!("{preview}discarded"),
+        "hub_name": "orchard", "version": null, "score": 0.5
+    });
+    let payload = json!({"results": [skill], "count": 1, "hub_errors": {}});
+    daemon.enqueue("GET", SEARCH, 200, payload.clone());
+    daemon.enqueue("GET", SEARCH, 200, payload);
+    let output = program
+        .run(
+            daemon.url(),
+            Some(TOKEN),
+            &["skills", "search", "apple", "--json"],
+        )
+        .await;
+    assert_exit(&output, 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([skill])
+    );
+    let output = program
+        .run(daemon.url(), Some(TOKEN), &["skills", "search", "apple"])
+        .await;
+    assert_exit(&output, 0);
+    assert_eq!(
+        text(&output.stdout),
+        format!("Found 1 skill(s):\n\n  [orchard] Apple\n          {preview}\n          Install: gobby skills install orchard:apple\n\n")
+    );
+    assert_requests(
+        &daemon,
+        &[
+            ("GET", HUBS),
+            ("GET", "/api/skills/hubs/search?q=apple&limit=20"),
+            ("GET", "/api/skills/hubs/search?q=apple&limit=20"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn validate_distinguishes_invalid_content_from_a_load_error_and_new_rejects_invalid_names() {
+    let program = OperatorProgram::new();
+    let daemon = MockDaemon::start(TOKEN).await;
+    std::fs::write(
+        program.cwd().join("invalid.md"),
+        "---\nname: Bad-Name\ndescription: Inspect fixtures.\n---\n",
+    )
+    .unwrap();
+    std::fs::write(program.cwd().join("malformed.md"), "no frontmatter").unwrap();
+    let output = program
+        .run(
+            daemon.url(),
+            None,
+            &["skills", "validate", "--json", "invalid.md"],
+        )
+        .await;
+    assert_exit(&output, 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"valid": false, "errors": ["Skill name must be lowercase"],
+               "warnings": [], "path": "invalid.md", "skill_name": "Bad-Name"})
+    );
+    let output = program
+        .run(daemon.url(), None, &["skills", "validate", "malformed.md"])
+        .await;
+    assert_exit(&output, 1);
+    assert!(text(&output.stdout).contains("Error loading skill:"));
+    let output = program
+        .run(daemon.url(), None, &["skills", "new", "Bad-Name"])
+        .await;
+    assert_exit(&output, 1);
+    assert!(text(&output.stderr).contains("Invalid skill name 'Bad-Name'"));
+    assert!(!program.cwd().join("Bad-Name").exists());
+    assert!(daemon.requests().is_empty());
+}

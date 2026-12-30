@@ -11569,6 +11569,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### V4
 
 <!-- gport:kept found:V4 -->
+- **Skill hub type (#26048).** Python's `skills hub add --type github` writes `github`, which the configuration schema rejects. Rust keeps the CLI spelling and stores the valid `github-collection` type with the requested repository and branch.
 <!-- gport:end found:V4 -->
 
 ### V5A

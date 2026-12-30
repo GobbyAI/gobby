@@ -1,12 +1,13 @@
 //! Dormant operator commands for skills.
 
-use std::fmt::Write;
+use std::{borrow::Borrow, fmt::Write, path::Path};
 
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::operator_dispatch::OperatorContext;
 use super::option_suggestion::no_such_option;
 use super::CommandError;
 
@@ -54,16 +55,27 @@ const LIST_HELP: &str = concat!(
     "  --help                  Show this message and exit.\n",
 );
 
-/// Run the skills group without registering it in the live dispatcher.
-pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutput {
-    execute(arguments, client)
+/// Run the skills group, resolving a daemon client only for remote commands.
+pub(super) async fn run_operator(
+    arguments: &[String],
+    context: &OperatorContext,
+) -> OperatorOutput {
+    execute(arguments, &context.cwd, || context.client())
         .await
         .unwrap_or_else(OperatorOutput::from_error)
 }
 
-async fn execute(
+/// Run skills commands with an existing client, using the process working directory.
+pub async fn run(arguments: &[String], client: &OperatorClient) -> OperatorOutput {
+    execute(arguments, Path::new("."), || Ok(client))
+        .await
+        .unwrap_or_else(OperatorOutput::from_error)
+}
+
+async fn execute<C: Borrow<OperatorClient>>(
     arguments: &[String],
-    client: &OperatorClient,
+    cwd: &Path,
+    client: impl FnOnce() -> Result<C, CommandError>,
 ) -> Result<OperatorOutput, CommandError> {
     if arguments.is_empty() {
         return Ok(OperatorOutput {
@@ -93,7 +105,18 @@ async fn execute(
         return Ok(stdout(GROUP_HELP.into()));
     }
 
-    match args.next() {
+    let command = args.next();
+    let rest = &arguments[arguments.len() - args.len()..];
+    match command {
+        Some("init") => return Ok(local::init(rest, cwd)),
+        Some("new") => return Ok(local::new(rest, cwd)),
+        Some("validate") => return Ok(local::validate(rest, cwd)),
+        _ => {}
+    }
+
+    let client = client()?;
+    let client = client.borrow();
+    match command {
         Some("list") => match parse_list(args)? {
             Some(options) => list(client, options).await,
             None => Ok(stdout(LIST_HELP.into())),
@@ -103,6 +126,8 @@ async fn execute(
         Some("enable") => mutate::toggle(args, client, true).await,
         Some("disable") => mutate::toggle(args, client, false).await,
         Some("meta") => mutate::meta(args, client).await,
+        Some("hub") => Ok(hubs::run(rest, client).await),
+        Some("search") => Ok(hubs::search(rest, client).await),
         Some(command) => Err(usage_error(
             GROUP_USAGE,
             "gobby skills",
@@ -435,6 +460,8 @@ async fn global_row(client: &OperatorClient, name: &str) -> Result<Option<Value>
 }
 
 mod doc;
+mod hubs;
+mod local;
 mod meta_value;
 mod mutate;
 mod show;

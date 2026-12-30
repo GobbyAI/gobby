@@ -37,7 +37,10 @@ pub struct Audience {
     pub priority: i64,
 }
 
-pub(super) fn parse(mut fields: Map<String, Value>, body: &str) -> Result<ParsedSkill, ParseError> {
+pub(super) fn parse(
+    mut fields: Map<String, Value>,
+    body: &str,
+) -> Result<(ParsedSkill, Vec<String>), ParseError> {
     let name = required_text(&mut fields, "name")?;
     let description = required_text(&mut fields, "description")?;
     let compatibility = optional_text(&mut fields, "compatibility")?;
@@ -88,7 +91,7 @@ pub(super) fn parse(mut fields: Map<String, Value>, body: &str) -> Result<Parsed
         top_level("injectionFormat").map_or_else(|| "summary".to_owned(), python_string);
     validate_runtime(gobby.and_then(|value| value.get("runtime")))?;
     let audience = audience(gobby.and_then(Value::as_object))?;
-    validate_spec(
+    let errors = validate_spec(
         &name,
         &description,
         compatibility.as_deref(),
@@ -96,7 +99,7 @@ pub(super) fn parse(mut fields: Map<String, Value>, body: &str) -> Result<Parsed
         skillport,
     )?;
 
-    Ok(ParsedSkill {
+    let skill = ParsedSkill {
         name,
         description,
         body: body.to_owned(),
@@ -111,7 +114,8 @@ pub(super) fn parse(mut fields: Map<String, Value>, body: &str) -> Result<Parsed
         triggers,
         audience,
         warnings: Vec::new(),
-    })
+    };
+    Ok((skill, errors))
 }
 
 pub(super) fn validate_runtime(runtime: Option<&Value>) -> Result<(), ParseError> {
@@ -212,7 +216,7 @@ fn validate_spec(
     compatibility: Option<&str>,
     version: Option<&str>,
     skillport: Option<&Value>,
-) -> Result<(), ParseError> {
+) -> Result<Vec<String>, ParseError> {
     let mut errors = Vec::new();
     if name != name.to_lowercase() {
         errors.push("Skill name must be lowercase".to_owned());
@@ -290,14 +294,10 @@ fn validate_spec(
                 .to_owned(),
         );
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(validation(errors.join("; ")))
-    }
+    Ok(errors)
 }
 
-fn slug(value: &str) -> bool {
+pub(super) fn slug(value: &str) -> bool {
     let value = value.strip_suffix('\n').unwrap_or(value);
     value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && value.split('-').all(|part| {

@@ -185,6 +185,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "schema" => schema::run(rest, context).await,
         "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,
+        "skills" => skills::run_operator(rest, context).await,
         "start" => start::run(rest, context).await,
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
@@ -194,7 +195,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "variables" => super::variables::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
         "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
-        | "skills" | "tasks" => match context.client() {
+        | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -224,7 +225,6 @@ async fn run_with_client(
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
         "rules" => rules::run(arguments, cwd, client).await,
         "sessions" => sessions::run(arguments, cwd, client).await,
-        "skills" => skills::run(arguments, client).await,
         _ => tasks::run(arguments, cwd, client).await,
     }
 }
