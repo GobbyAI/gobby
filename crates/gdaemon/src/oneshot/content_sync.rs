@@ -9,10 +9,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gobby_core::bootstrap::postgres_database_url_from_bootstrap_file;
-use gobby_core::daemon_url::daemon_url_at;
+use gobby_core::bootstrap::{postgres_database_url_from_bootstrap_file, read_daemon_endpoint_at};
+use gobby_core::daemon_url::local_daemon_url;
 use gobby_core::local_token::read_daemon_auth_headers;
+use gobby_core::pid_file::read_checked_daemon;
 use gobby_core::postgres_pool::Pool;
+use gobby_core::process_identity::table::listening_on;
 use gobby_core::project::{find_project_root, read_project_id};
 use gobby_skills::registry::Registry;
 use gobby_templates::sync::mcp_templates::{
@@ -461,14 +463,34 @@ async fn publish_user_rules(
     report.synced + report.updated
 }
 
+/// Whether the daemon that holds this home's lock is the only listener on `port`.
+fn daemon_serves(home: &Path, port: u16) -> bool {
+    matches!(
+        read_checked_daemon(&home.join("gobby.pid")),
+        Ok(Some(daemon)) if listening_on(port) == [daemon.pid]
+    )
+}
+
 /// Tells a running daemon to reconnect each published server.
+///
+/// The operator key goes only to this home's own daemon. That is proven before the key is
+/// read and again before each request, because another process can take the port meanwhile.
 async fn refresh_daemon(home: &Path, stored: &[Stored]) {
     if stored.is_empty() {
         return;
     }
     let bootstrap = home.join("bootstrap.yaml");
-    let (Ok(url), Ok(headers), Ok(client)) = (
-        daemon_url_at(&bootstrap),
+    let Ok(endpoint) = read_daemon_endpoint_at(&bootstrap) else {
+        println!("MCP live reconcile skipped: daemon client unavailable");
+        return;
+    };
+    if !daemon_serves(home, endpoint.port) {
+        println!("MCP live reconcile skipped: daemon not running");
+        return;
+    }
+    // A configured client URL can name another machine, which this proof does not cover.
+    let url = local_daemon_url(&endpoint.host, endpoint.port);
+    let (Ok(headers), Ok(client)) = (
         read_daemon_auth_headers(&bootstrap),
         reqwest::Client::builder()
             .no_proxy()
@@ -489,6 +511,10 @@ async fn refresh_daemon(home: &Path, stored: &[Stored]) {
             .header("X-Gobby-CLI-Internal", "1");
         for (name, value) in &headers {
             request = request.header(*name, value);
+        }
+        if !daemon_serves(home, endpoint.port) {
+            println!("MCP live reconcile skipped: daemon not running");
+            return;
         }
         match request.body(body.to_string()).send().await {
             Ok(response) if response.status().is_success() => {}
