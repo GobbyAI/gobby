@@ -24,6 +24,9 @@ use crate::periodic::prompt_steps::{
 use crate::run_terminal::{RunHost, RunHostControl};
 use crate::wake_host::{ResolvedRoute, TerminalRoute};
 
+#[path = "stuck_steps.rs"]
+mod stuck_steps;
+
 const OTHER_PANE: &str = "5e5d0000-0000-4000-8000-0000000000b3";
 
 const TRUST: &str = "fixture-trust\n\n\u{276f} 1. Yes, I trust this folder\n  2. No, exit\n";

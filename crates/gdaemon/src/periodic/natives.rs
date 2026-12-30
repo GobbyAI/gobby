@@ -38,6 +38,7 @@ use crate::periodic::prompt_steps;
 use crate::periodic::run_endings;
 use crate::periodic::run_lease::RunLease;
 use crate::periodic::run_recovery;
+use crate::periodic::stuck_steps;
 use gobby_codeindex::jobs::native as code_index;
 
 use crate::periodic::registry::{
@@ -386,6 +387,8 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     prompt_steps::APPROVAL,
     prompt_steps::QUEUED_CONTINUATION,
     prompt_steps::PERIODIC_ENTER,
+    stuck_steps::PROVIDER_STALLS,
+    stuck_steps::AUTONOMOUS_STUCK,
     NativeEntry::existing(
         agent_monitor::GROUP,
         run_recovery::RUN_RECOVERY_STEP,
