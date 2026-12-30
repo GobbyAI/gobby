@@ -82,6 +82,7 @@ use super::session::{
 };
 use super::surface::{Read, read_capped, resend, too_large};
 use super::variable_doors;
+use crate::front_door::admission::agent;
 pub(super) use policy_route::{
     Target, admits_effect, policy_pass, policy_route, policy_route_where,
 };
@@ -324,7 +325,14 @@ impl Call<'_> {
         let operator_resolved = operator.is_some();
         let (context, pass_runs) = match operator {
             Some(Ok(context)) if context.session_id.is_empty() => {
-                if !native || !reference.is_empty() || context.project_id.is_some() {
+                // Python takes the project of an unbound call from either header.
+                let headers = &self.parts.headers;
+                if !native
+                    || !reference.is_empty()
+                    || context.project_id.is_some()
+                    || headers.contains_key(agent::SESSION_HEADER)
+                    || headers.contains_key(agent::TARGET_PROJECT_HEADER)
+                {
                     return None;
                 }
                 let authority = context
