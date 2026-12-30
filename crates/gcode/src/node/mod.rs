@@ -217,6 +217,10 @@ pub type IndexApplyProgress = BTreeMap<String, FileApplyOutcome>;
 pub struct FileApplyOutcome {
     /// A hashless present marker (Unhashed or Skipped) must survive the orphan sweep.
     pub retain_state: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tombstones_indexed: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deselected: bool,
     pub indexed_files: usize,
     pub skipped_files: usize,
     pub symbols_indexed: usize,

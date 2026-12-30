@@ -10,6 +10,7 @@ use crate::commands::status::current::collect;
 use crate::config::{Context, ProjectIndexScope, parent_code_index_exists};
 use crate::db;
 use crate::index::checkout_fence;
+use crate::index::indexer::overlay::remote;
 use crate::index::indexer::primary::{self, RunScope};
 use crate::index_lock::{self, IndexLockPolicy, IndexLockResult};
 use crate::node::{
@@ -131,6 +132,10 @@ pub fn plan_index(
 ) -> Result<IndexPlanResponse, RouteError> {
     let ctx = scope.context(&request.scope)?;
     let mut conn = connect(&ctx)?;
+    if request.scope.parent_root.is_some() {
+        return remote::plan_overlay(&mut conn, &ctx, request.full, &request.files)
+            .map_err(|error| route_error("read_failed", error));
+    }
     let plan = primary::plan_primary(
         &mut conn,
         &ctx,
@@ -159,13 +164,21 @@ pub fn apply_index(
     let ctx = scope.context(&request.scope)?;
     let mut conn = db::connect_readwrite(&ctx.database_url)
         .map_err(|error| route_error("database_unavailable", error))?;
-    let machine_id =
-        db::id_param(&ctx.machine_id).map_err(|error| route_error("write_failed", error))?;
-    let project_id =
-        db::id_param(&ctx.project_id).map_err(|error| route_error("write_failed", error))?;
-    let root_path = ctx.project_root.to_string_lossy().to_string();
-    checkout_fence::require_registered_checkout(&mut conn, &machine_id, &project_id, &root_path)
+    let overlay = request.scope.parent_root.is_some();
+    if !overlay {
+        let machine_id =
+            db::id_param(&ctx.machine_id).map_err(|error| route_error("write_failed", error))?;
+        let project_id =
+            db::id_param(&ctx.project_id).map_err(|error| route_error("write_failed", error))?;
+        let root_path = ctx.project_root.to_string_lossy().to_string();
+        checkout_fence::require_registered_checkout(
+            &mut conn,
+            &machine_id,
+            &project_id,
+            &root_path,
+        )
         .map_err(fence_error)?;
+    }
     let run = RunScope::from_path_filter(request.path_filter.as_deref());
     let locked = index_lock::with_project_lock(
         &ctx,
@@ -174,6 +187,9 @@ pub fn apply_index(
             poll: APPLY_LOCK_POLL,
         },
         || {
+            if overlay {
+                return remote::apply_overlay(&mut conn, &ctx, &request);
+            }
             primary::apply_primary(
                 &mut conn,
                 &ctx,
