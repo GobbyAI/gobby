@@ -71,7 +71,8 @@ struct ModelState {
     tts_settings: Option<SpeechSettings>,
     stt: Option<ModelJob<Phase>>,
     tts: Option<ModelJob<Phase>>,
-    unloading: Option<ModelJob<bool>>,
+    stt_unloading: Option<ModelJob<bool>>,
+    tts_unloading: Option<ModelJob<bool>>,
 }
 
 /// Controls model preparation without giving an individual socket ownership of
@@ -196,7 +197,6 @@ impl VoiceModelRuntime {
             state.tts = None;
             state.tts_settings = current_tts.clone();
         }
-        let after_unload = state.unloading.as_ref().map(|job| job.state.clone());
         if current_stt.is_some()
             && want_stt.unwrap_or(true)
             && let Some(delay) = phase(&state.stt).delay()
@@ -206,7 +206,7 @@ impl VoiceModelRuntime {
             state.stt = Some(start_warmup(
                 self.config.clone(),
                 move |next| stt_settings(next) != current_stt,
-                after_unload.clone(),
+                state.stt_unloading.as_ref().map(|job| job.state.clone()),
                 delay,
                 async move {
                     let probe = Arc::clone(&stt);
@@ -228,7 +228,7 @@ impl VoiceModelRuntime {
             state.tts = Some(start_warmup(
                 self.config.clone(),
                 move |next| tts_settings(next) != current_tts,
-                after_unload,
+                state.tts_unloading.as_ref().map(|job| job.state.clone()),
                 delay,
                 async move { engine.ready().await.is_ok() },
             ));
@@ -240,34 +240,33 @@ impl VoiceModelRuntime {
         let mut state = self.state();
         state.stt = None;
         state.tts = None;
-        if state
-            .unloading
-            .as_ref()
-            .is_some_and(|job| !job.task.is_finished())
-        {
-            return;
-        }
-        let stt = self.stt.clone();
-        let tts = (self.speech)(&epoch);
-        let (done, finished) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            if let Some(stt) = stt {
+        if let Some(stt) = self.stt.clone() {
+            retire(&mut state.stt_unloading, async move {
                 let _ = spawn_blocking(move || stt.unload_model()).await;
-            }
-            if let Some(tts) = tts {
+            });
+        }
+        if let Some(tts) = (self.speech)(&epoch) {
+            retire(&mut state.tts_unloading, async move {
                 tts.retire_idle().await;
-            }
-            done.send_replace(true);
-        });
-        state.unloading = Some(ModelJob {
-            state: finished,
-            task,
-        });
+            });
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, ModelState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn retire(job: &mut Option<ModelJob<bool>>, unload: impl Future<Output = ()> + Send + 'static) {
+    if job.as_ref().is_some_and(|job| !job.task.is_finished()) {
+        return;
+    }
+    let (done, state) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        unload.await;
+        done.send_replace(true);
+    });
+    *job = Some(ModelJob { state, task });
 }
 
 fn stt_settings(epoch: &ConfigEpoch) -> Option<(String, bool)> {

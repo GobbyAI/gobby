@@ -222,7 +222,7 @@ impl SpeechRuntime {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown => break,
-                    changed = config.wait_for(|current| current != &epoch) => {
+                    changed = config.wait_for(|current| SpeechSettings::from_epoch(current) != settings) => {
                         if changed.is_err() { break; }
                         backoff.reset();
                     }
