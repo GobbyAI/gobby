@@ -66,7 +66,8 @@ mod unix {
             "state": body["state"], "questions": body["questions"],
             "propositions": body["propositions"],
         });
-        let canonical = dumps(&Json::from(&content), CANONICAL).map_err(io::Error::other)?;
+        let canonical = dumps(&Json::from(&content), CANONICAL)
+            .map_err(|_| io::Error::other("cannot serialize canonical shadow content"))?;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?;
