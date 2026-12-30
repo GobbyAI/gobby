@@ -130,3 +130,60 @@ impl NodeCheckoutBackend for UnboundCheckoutBackend {
         Err(NodeReadError::TransportClosed)
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use super::*;
+    use crate::nodes::hooks::claude_saved_results::read_saved_result;
+
+    #[test]
+    fn claude_saved_result_reads_from_the_cli_config_directory() -> anyhow::Result<()> {
+        const CHILD_HOME: &str = "GOBBY_CLAUDE_SAVED_RESULT_TEST_HOME";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let home = PathBuf::from(home);
+            let roots = claude_projects_root(Some(&home));
+            for folder in ["custom-claude", ".claude"] {
+                let path = home
+                    .join(folder)
+                    .join("projects/workspace/session/tool-results/result.txt");
+                let root = roots.0.as_deref().expect("Claude projects root");
+                assert_eq!(read_saved_result(root, &path, 1024)?, folder);
+            }
+            let outside = home.join("outside/projects/workspace/session/tool-results/result.txt");
+            let root = roots.0.as_deref().expect("Claude projects root");
+            assert!(read_saved_result(root, &outside, 1024).is_err());
+            return Ok(());
+        }
+
+        let home = tempfile::tempdir()?;
+        let home = home.path().canonicalize()?;
+        let config = home.join("custom-claude");
+        for folder in ["custom-claude", ".claude", "outside"] {
+            let results = home
+                .join(folder)
+                .join("projects/workspace/session/tool-results");
+            fs::create_dir_all(&results)?;
+            fs::write(results.join("result.txt"), folder)?;
+        }
+        let name = format!(
+            "{}::claude_saved_result_reads_from_the_cli_config_directory",
+            module_path!().split_once("::").expect("test module").1
+        );
+        let output = Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD_HOME, &home)
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", config)
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+}

@@ -204,6 +204,30 @@ async fn an_unreadable_queue_is_an_error() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_bad_stored_entry_does_not_block_later_turns() -> Result<()> {
+    let hub = Hub::open().await?;
+    let unsplittable = entry(&"x".repeat(ANSWER + 50));
+    hub.store(
+        &hub.target,
+        json!({QUEUE: [entry("first"), "malformed", unsplittable, entry("last")]}),
+    )
+    .await?;
+    let delivery = hub.paged(&[], &["current turn"]).await?;
+    assert_eq!(
+        delivery.text.as_deref(),
+        Some("first\n\nlast\n\ncurrent turn")
+    );
+    hub.commit(&delivery.context)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert_eq!(hub.queue(&hub.target).await?, json!([]));
+
+    let next = hub.paged(&[], &["next turn"]).await?;
+    assert_eq!(next.text.as_deref(), Some("next turn"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_part_that_cannot_be_split_never_waits() -> Result<()> {
     let hub = Hub::open().await?;
     let queue = json!([entry("stored")]);
