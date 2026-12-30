@@ -34,7 +34,7 @@ pub(crate) struct NodeCheckout {
 struct Delivery {
     machine: Uuid,
     checkout: Result<RegisteredCheckout, Code>,
-    pool: Pool,
+    pool: Arc<Pool>,
     effects: Arc<dyn MachineEffects>,
     runtime: Handle,
     deadline: Instant,
@@ -55,27 +55,24 @@ impl NodeCheckout {
     }
 
     pub(super) async fn admit(
-        pool: &Pool,
+        pool: Arc<Pool>,
         effects: Arc<dyn MachineEffects>,
         machine: Uuid,
         cwd: &str,
         deadline: Instant,
     ) -> Self {
-        let checkout = match tokio::time::timeout_at(
-            deadline.into(),
-            roots_for_machine(pool, machine),
-        )
-        .await
-        {
-            Ok(Ok(roots)) => registered_checkout(Path::new(cwd), &roots).cloned(),
-            Ok(Err(code)) => Err(code),
-            Err(_) => Err(Code::NodeTimeout),
-        };
+        let checkout =
+            match tokio::time::timeout_at(deadline.into(), roots_for_machine(&pool, machine)).await
+            {
+                Ok(Ok(roots)) => registered_checkout(Path::new(cwd), &roots).cloned(),
+                Ok(Err(code)) => Err(code),
+                Err(_) => Err(Code::NodeTimeout),
+            };
         Self {
             delivery: Some(Arc::new(Delivery {
                 machine,
                 checkout,
-                pool: pool.clone(),
+                pool,
                 effects,
                 runtime: Handle::current(),
                 deadline,
@@ -224,10 +221,10 @@ impl Delivery {
             return Err(Code::NodeTimeout);
         }
         let effects = Arc::clone(&self.effects);
-        let pool = self.pool.clone();
+        let pool = Arc::clone(&self.pool);
         let checkout = checkout.clone();
         let (send, receive) = mpsc::sync_channel(1);
-        let call = self.runtime.spawn(async move {
+        let call = self.runtime.spawn(FenceCapture::carry(async move {
             let reply = async {
                 let roots = roots_for_machine(&pool, machine).await?;
                 if registered_checkout(Path::new(&request.cwd), &roots)? != &checkout {
@@ -241,7 +238,7 @@ impl Delivery {
             }
             .await;
             let _ = send.send(reply);
-        });
+        }));
         match receive.recv_timeout(wait) {
             Ok(reply) => reply,
             Err(mpsc::RecvTimeoutError::Timeout) => {

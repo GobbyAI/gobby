@@ -834,7 +834,7 @@ impl HookExecution {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let checkout = NodeCheckout::admit(
-            &pool,
+            Arc::clone(&pool),
             Arc::clone(effects.as_ref()),
             machine,
             cwd,
