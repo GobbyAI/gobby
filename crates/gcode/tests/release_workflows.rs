@@ -455,6 +455,11 @@ fn release_workflows_sign_checksums() {
             "{name}"
         );
         assert!(upload.contains("SHA256SUMS SHA256SUMS.sig"), "{name}");
+        assert!(signing.contains(" > release-tag"), "{name}");
+        assert!(
+            upload.contains("release-tag SHA256SUMS SHA256SUMS.sig"),
+            "{name}"
+        );
         assert!(upload.contains(GH_RELEASE_CREATE), "{name}");
     }
 }

@@ -224,17 +224,23 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
                 assets.push(name);
             }
             if binary != "gdaemon" {
+                fs::write(
+                    release_dir.join("release-tag"),
+                    format!("{tag_prefix}-v{VERSION}\n"),
+                )
+                .unwrap();
                 run(fixture
                     .signer()
                     .current_dir(release_dir)
                     .arg("sums")
+                    .arg("release-tag")
                     .args(assets));
             }
         }
         fixture
     }
 
-    fn assembler(fixture: &SigningFixture, tag: &str) -> Command {
+    fn assembler(fixture: &SigningFixture, mode: &str, tag: &str) -> Command {
         let root = fixture.path();
         let path = std::env::var_os("PATH").expect("fixture PATH set");
         let path = std::env::join_paths(
@@ -244,17 +250,22 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
         let mut command = Command::new("bash");
         command
             .current_dir(root)
-            .args(["scripts/release/node_bundle.sh", "--tag", tag])
+            .args(["scripts/release/node_bundle.sh", mode, "--tag", tag])
             .env("PATH", path)
             .env("FIXTURE_RELEASES", root.join("upstream"))
-            .env("GOBBY_RELEASE_SIGNING_KEY", &fixture.private_key);
+            .env_remove("GOBBY_RELEASE_SIGNING_KEY");
+        if mode == "seal" {
+            command.env("GOBBY_RELEASE_SIGNING_KEY", &fixture.private_key);
+        }
         command
     }
 
     #[test]
     fn bundles_carry_signed_manifest() {
         let fixture = fixture(false);
-        run(&mut assembler(&fixture, "gdaemon-v1.2.3"));
+        run(&mut assembler(&fixture, "prepare", "gdaemon-v1.2.3"));
+        assert!(!fixture.path().join("node-release.json.sig").exists());
+        run(&mut assembler(&fixture, "seal", "gdaemon-v1.2.3"));
         fixture.verify("node-release.json");
         let root = fixture.path();
         let signed_manifest = fs::read(root.join("node-release.json")).unwrap();
@@ -301,6 +312,26 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
     }
 
     #[test]
+    fn seal_refuses_changed_bundle_payload() {
+        let fixture = fixture(false);
+        let root = fixture.path();
+        run(&mut assembler(&fixture, "prepare", "gdaemon-v1.2.3"));
+        fs::write(
+            root.join("node-inputs/Linux-x86_64/gobby-node/gdaemon"),
+            b"changed",
+        )
+        .unwrap();
+
+        let output = assembler(&fixture, "seal", "gdaemon-v1.2.3")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Linux-x86_64/gdaemon"), "{stderr}");
+        assert!(!root.join("node-release.json.sig").exists());
+    }
+
+    #[test]
     fn bundle_refuses_unverified_or_incoherent_members() {
         for (damage, message) in [
             ("tag", "gdaemon-v9.9.9"),
@@ -308,6 +339,7 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
             ("signature", "gmcp-v1.2.3"),
             ("archive", "gmcp-x86_64-unknown-linux-gnu.tar.gz"),
             ("identity", "ghook"),
+            ("replay", "gmcp-v1.2.3"),
         ] {
             let fixture = fixture(damage == "identity");
             let root = fixture.path();
@@ -326,12 +358,23 @@ cp "$FIXTURE_RELEASES/$tag/"* "$2/"
                     fs::write(member.join(message), b"changed archive").unwrap();
                     "gdaemon-v1.2.3"
                 }
+                "replay" => {
+                    fs::write(member.join("release-tag"), b"gmcp-v0.0.1\n").unwrap();
+                    let archives = TARGETS.map(|(_, triple)| format!("gmcp-{triple}.tar.gz"));
+                    run(fixture
+                        .signer()
+                        .current_dir(&member)
+                        .args(["sums", "release-tag"])
+                        .args(archives));
+                    "gdaemon-v1.2.3"
+                }
                 _ => "gdaemon-v1.2.3",
             };
-            let output = assembler(&fixture, tag).output().unwrap();
+            let output = assembler(&fixture, "prepare", tag).output().unwrap();
             assert!(!output.status.success(), "assembler accepted {damage}");
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(stderr.contains(message), "{damage}: {stderr}");
+            assert!(!root.join("node-inputs").exists(), "{damage}");
             assert!(!root.join("node-release.json").exists(), "{damage}");
             assert!(!root.join("node-release.json.sig").exists(), "{damage}");
             for (target, _) in TARGETS {
