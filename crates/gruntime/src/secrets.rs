@@ -10,6 +10,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
@@ -94,6 +95,13 @@ impl From<TransactionError> for SecretError {
     fn from(error: TransactionError) -> Self {
         database(error)
     }
+}
+
+/// A credential and the revision of the exact row from which it was resolved.
+pub struct VersionedSecret {
+    pub value: String,
+    pub id: Uuid,
+    pub updated_at: SystemTime,
 }
 
 pub struct SecretStore {
@@ -292,11 +300,27 @@ impl SecretStore {
         name: &str,
         project_id: Option<Uuid>,
     ) -> Result<Option<String>, SecretError> {
-        let name = name.trim().to_lowercase();
-        let Some(encrypted) = self.encrypted_value(&name, project_id).await? else {
+        let Some(row) = self.secret_row(name, project_id).await? else {
             return Ok(None);
         };
-        self.stored_envelope().await?.decrypt(&encrypted).map(Some)
+        let encrypted: &str = row.try_get(0).map_err(database)?;
+        self.stored_envelope().await?.decrypt(encrypted).map(Some)
+    }
+
+    /// Resolves a global credential with its stored revision in the same read.
+    pub async fn versioned_global_secret(
+        &self,
+        name: &str,
+    ) -> Result<Option<VersionedSecret>, SecretError> {
+        let Some(row) = self.secret_row(name, None).await? else {
+            return Ok(None);
+        };
+        let encrypted: &str = row.try_get(0).map_err(database)?;
+        Ok(Some(VersionedSecret {
+            value: self.stored_envelope().await?.decrypt(encrypted)?,
+            id: row.try_get(1).map_err(database)?,
+            updated_at: row.try_get(2).map_err(database)?,
+        }))
     }
 
     /// Stores `value` as the secret `name` of `project_id`, or as the global one for `None`.
@@ -413,17 +437,17 @@ impl SecretStore {
         Envelope::new(&self.unwrap_dek(material).await?)
     }
 
-    async fn encrypted_value(
+    async fn secret_row(
         &self,
         name: &str,
         project_id: Option<Uuid>,
-    ) -> Result<Option<String>, SecretError> {
+    ) -> Result<Option<Row>, SecretError> {
+        let name = name.trim().to_lowercase();
         let client = self.pool.get().await.map_err(database)?;
-        let row = client
+        client
             .query_opt(secret_write::SCOPED_READ, &[&name, &project_id])
             .await
-            .map_err(database)?;
-        row.map(|row| row.try_get(0).map_err(database)).transpose()
+            .map_err(database)
     }
 
     async fn initialize_envelope(&self, tx: &Transaction<'_>) -> Result<Envelope, SecretError> {
