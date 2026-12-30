@@ -254,4 +254,4 @@ fn checked_runs(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

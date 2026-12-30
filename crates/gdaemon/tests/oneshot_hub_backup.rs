@@ -37,6 +37,7 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
     if let Some(action) = std::env::var_os(COPY) {
         let arguments = match action.to_str() {
             Some("run") => vec!["hub-backup", "run"],
+            Some("preflight") => vec!["hub-backup", "preflight"],
             Some("restore") => vec!["hub-backup", "restore", "unused"],
             Some("missing-action") => vec!["hub-backup"],
             _ => anyhow::bail!("unexpected admission fixture"),
@@ -56,7 +57,11 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755))?;
     let output = root.path().join("backup");
     let backup = output.to_str().expect("a UTF-8 path");
-    let actions: [&[&str]; 2] = [&["run", "--output", backup], &["restore", backup]];
+    let actions: [&[&str]; 3] = [
+        &["run", "--output", backup],
+        &["preflight", "--output", backup],
+        &["restore", backup],
+    ];
 
     let (_, module) = module_path!().split_once("::").expect("a test module");
     let owner = root.path().join("owner");
@@ -69,6 +74,10 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
     fs::create_dir(&unproven)?;
     for (action, after_admission) in [
         ("run", "the hub backup configuration could not be read"),
+        (
+            "preflight",
+            "the hub backup configuration could not be read",
+        ),
         ("restore", "GOBBY_DATABASE_URL must name the restore target"),
         (
             "missing-action",
@@ -220,5 +229,75 @@ fn run_rehearsal_action(line: Line, account: PathBuf) -> anyhow::Result<()> {
         gobby_core::activation::refusal_for_test(operation, &account)
     });
     ensure!(result == 0, "the native rehearsal command failed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "reads only from the dedicated disposable backup stack"]
+fn preflight_leaves_live_claim_and_files_untouched() -> anyhow::Result<()> {
+    // test-quality: allow UNCONDITIONAL_SKIP -- selected explicitly on the disposable rehearsal stack
+    use gobby_core::pid_file::{Role, claim_pid_file};
+
+    const COPY: &str = "GOBBY_TEST_HUB_PREFLIGHT_COPY";
+    if let Some(output) = std::env::var_os(COPY) {
+        let home = PathBuf::from(std::env::var_os("GOBBY_HOME").context("private fixture home")?);
+        let line = Line::try_parse_from([
+            OsStr::new("hub-backup"),
+            OsStr::new("preflight"),
+            OsStr::new("--output"),
+            output.as_os_str(),
+        ])?;
+        std::process::exit(run_admitted(line.options, |operation| {
+            gobby_core::activation::refusal_for_test(operation, &home.join("user"))
+        }));
+    }
+
+    let home = admitted_rehearsal_home("files")?;
+    let pid_file = home.join("gobby.pid");
+    let _daemon =
+        claim_pid_file(&pid_file, Role::Daemon)?.context("hold disposable daemon claim")?;
+    let record = fs::read(&pid_file)?;
+    let entries = || -> anyhow::Result<std::collections::BTreeSet<std::ffi::OsString>> {
+        fs::read_dir(&home)?
+            .map(|item| Ok(item?.file_name()))
+            .collect()
+    };
+    let before = entries()?;
+    let output = home.join("preflight-must-not-create-me");
+    let (_, module) = module_path!().split_once("::").expect("a test module");
+    for valid_profile in [true, false] {
+        let mut child = Command::new(std::env::current_exe()?);
+        child
+            .args(["--exact", "--ignored", "--nocapture", "--test-threads=2"])
+            .arg(format!(
+                "{module}::preflight_leaves_live_claim_and_files_untouched"
+            ))
+            .env(COPY, &output);
+        if !valid_profile {
+            child.env(PROFILE_ENV, home.join("missing-rehearsal-profile.json"));
+        }
+        let result = child.timeout(Duration::from_secs(30)).output()?;
+        if valid_profile {
+            assert_eq!(result.status.code(), Some(0));
+            let stdout = String::from_utf8(result.stdout)?;
+            // The test runner prints its own banner. The one-shot contributes one JSON line.
+            let reports: Vec<serde_json::Value> = stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            assert_eq!(reports, [serde_json::json!({"mode": "rehearsal"})]);
+        } else {
+            assert_eq!(result.status.code(), Some(1));
+            let stdout = String::from_utf8(result.stdout)?;
+            assert!(
+                !stdout
+                    .lines()
+                    .any(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
+            );
+        }
+        assert_eq!(fs::read(&pid_file)?, record);
+        assert_eq!(entries()?, before);
+        assert!(!output.exists());
+    }
     Ok(())
 }
