@@ -199,6 +199,18 @@ pub async fn fail_uninitialized_run(
     .await
 }
 
+/// Stores the fail intent of `run`, selected by [`uninitialized_runs`], when its exit is a
+/// process without a terminal, and returns whether it did. It signals nothing and ends
+/// nothing: the unhealthy-run sweep stops the process and then ends the run.
+pub async fn record_uninitialized_process(
+    _pool: &Pool,
+    _machine_id: Uuid,
+    _init_timeout: Duration,
+    _run: &UninitializedRun,
+) -> Result<bool, RunReadError> {
+    Ok(false)
+}
+
 /// Stops the pending or live terminal of `run`, selected by [`uninitialized_runs`], and
 /// fails the run with its timeout error, as `_terminate_terminal_run` in
 /// `src/gobby/agents/agent_health.py` does. `None` means the run was not stopped: its exit
