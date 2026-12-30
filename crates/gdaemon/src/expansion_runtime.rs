@@ -249,7 +249,7 @@ impl ExpansionRuntime {
             self.settle(&run).await;
         }
 
-        let (run, reused, subscribers, vacated) = self
+        let (run, worker, subscribers, vacated) = self
             .pool
             .fenced_transaction(None, async |tx| {
                 // The reset locks generated tasks before the task itself, as a close does, so it
@@ -271,35 +271,38 @@ impl ExpansionRuntime {
                 } else {
                     store::active_run(tx, project, parent).await?
                 };
-                let reused = existing.is_some();
-                if reset.is_some() && resets == reused {
+                if reset.is_some() && resets == existing.is_some() {
                     // A run started or ended since the first look. Nothing is kept.
                     return Err(ExpansionRuntimeError::Unavailable);
                 }
-                let run = match existing {
-                    Some(run) => run,
-                    None => store::create(tx, project, caller, &request, admitted.as_ref()).await?,
+                let (run, worker) = match existing {
+                    Some(run) => (run, None),
+                    None => {
+                        let run =
+                            store::create(tx, project, caller, &request, admitted.as_ref()).await?;
+                        // Before others see the run, so that no resume starts it early.
+                        let worker = self.reserve(run.id);
+                        (run, worker)
+                    }
                 };
                 let subscribers = if request.subscribe_caller && run.completion().is_none() {
                     store::subscribe(tx, &run, caller).await?
                 } else {
                     Vec::new()
                 };
-                Ok::<_, ExpansionRuntimeError>((run, reused, subscribers, vacated))
+                Ok::<_, ExpansionRuntimeError>((run, worker, subscribers, vacated))
             })
             .await?;
 
-        if reused {
+        let Some(worker) = worker else {
             let run = self.refresh_subscription(run.id, &subscribers).await?;
             return Ok((run, true));
-        }
+        };
         if let Some(evaluator) = reset {
             // Before the worker, which may create tasks under a vacated parent.
             close_vacated(&self.pool, &vacated, evaluator.as_ref()).await;
         }
-        if let Some(worker) = self.reserve(run.id) {
-            self.schedule(worker, caller, fence);
-        }
+        self.schedule(worker, caller, fence);
         Ok((run, false))
     }
 

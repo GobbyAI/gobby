@@ -869,10 +869,28 @@ fn a_start_whose_caller_goes_away_still_gets_its_worker() -> Result<()> {
         &[&old],
     );
     assert_eq!(runs.len(), 1);
+    let id: Uuid = runs[0].get(0);
     assert_eq!(runs[0].get::<_, String>(1), "pending");
 
+    // The worker's place is taken until the close ends, so a resume starts nothing.
+    let before = state(&fixture);
+    let resumed = tools.call(
+        &fixture,
+        RESUME,
+        context(Some(FIRST), PROJECT),
+        json!({"run_id": id}),
+    );
+    assert_eq!(
+        resumed,
+        json!({
+            "run_id": id,
+            "status": "pending",
+            "message": format!("Expansion run {id} is already active."),
+        })
+    );
+    assert_eq!(state(&fixture), before);
+
     held.release.notify_one();
-    let id = runs[0].get(0);
     assert_eq!(tools.outcome(&fixture, id)["status"], "completed");
     assert!(!exists(&fixture, child));
     let closed = fixture.query(
