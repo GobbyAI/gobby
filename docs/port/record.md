@@ -11569,7 +11569,7 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
 ### V4
 
 <!-- gport:kept found:V4 -->
-- **Skill hub type (#26048).** Python's `skills hub add --type github` writes `github`, which the configuration schema rejects. Rust keeps the CLI spelling and stores the valid `github-collection` type with the requested repository and branch.
+- **Skill hub configuration (#26048).** Python's `skills hub add --type github` writes `github`, which the configuration schema rejects. Rust keeps the CLI spelling and stores the valid `github-collection` type with the requested repository and branch. Native `skills hub add` requires a running daemon for its configuration write. Python writes directly to the database and can run while the daemon is stopped.
 <!-- gport:end found:V4 -->
 
 ### V5A
