@@ -159,8 +159,8 @@ async fn detail(
 ) -> Result<Response, Refusal> {
     let (lease, row) = visible_terminal(&state, &admission, &raw_id).await?;
     let mut body = item(&lease, &row, true).await;
-    if let Some(pool) = &state.serve_pool
-        && let Some(no_wakes) = pane_wakes::read(pool, &row).await?
+    if let Some(pool) = state.context.serve_pool()
+        && let Some(no_wakes) = pane_wakes::read(&pool, &row).await?
         && let Some(fields) = body.as_object_mut()
     {
         fields.insert("no_wakes".into(), Value::Bool(no_wakes));

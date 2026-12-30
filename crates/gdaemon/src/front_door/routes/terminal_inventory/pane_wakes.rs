@@ -61,7 +61,7 @@ pub(super) async fn set(
 ) -> Result<Response, Refusal> {
     operator(&admission)?;
     let (_, terminal) = visible_terminal(&state, &admission, &raw_id).await?;
-    let pool = state.serve_pool.as_ref().ok_or_else(unavailable)?;
+    let pool = state.context.serve_pool().ok_or_else(unavailable)?;
     let conn = pool.get().await.map_err(|_| unavailable())?;
     let row = conn
         .query_opt(
@@ -104,7 +104,7 @@ pub(super) async fn reset(
 ) -> Result<Response, Refusal> {
     operator(&admission)?;
     let (_, machine) = access(&state, &admission).await?;
-    let pool = state.serve_pool.as_ref().ok_or_else(unavailable)?;
+    let pool = state.context.serve_pool().ok_or_else(unavailable)?;
     let conn = pool.get().await.map_err(|_| unavailable())?;
     let cleared = conn
         .execute(
