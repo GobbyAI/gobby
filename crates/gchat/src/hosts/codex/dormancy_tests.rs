@@ -198,7 +198,7 @@ async fn serving_stop_reaps_codex_descendants() {
     let fixture = Fixture::scripted(
         COMPLETED,
         None,
-        None,
+        Some("user"),
         r#"
 (
     remaining=400
@@ -213,6 +213,10 @@ printf '%s\n' "$!" > "$root/descendant-pid"
         "turn-a",
     );
     finished(fixture.turn()).await;
+    assert_eq!(
+        fixture.wire().matches("\"method\":\"turn/start\"").count(),
+        1
+    );
     let pid: u32 = fs::read_to_string(fixture.root.join("descendant-pid"))
         .unwrap()
         .trim()
