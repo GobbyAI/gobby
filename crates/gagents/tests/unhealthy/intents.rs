@@ -76,6 +76,48 @@ fn a_cut_short_stop_leaves_a_replacement() {
     });
 }
 
+/// Neither the sweep's own verdict nor a stored intent stops a terminal that is not proven to
+/// be the run's own.
+#[test]
+fn a_terminal_of_another_owner_is_not_stopped() {
+    fixture(async |world| {
+        let own = world.run(1, expired()).await;
+        let found = world.run(2, healthy()).await;
+        let mut panes = Vec::new();
+        for run in [own, found] {
+            panes.push(world.terminal(run, Pane::new(Presence::Here)).await);
+            execute(
+                world.pool,
+                &format!(
+                    "UPDATE terminals SET agent_run_id = NULL WHERE id = '{}'",
+                    terminal_of(run)
+                ),
+            )
+            .await;
+        }
+        intend(world, found, Some("cancel")).await;
+        let mut sweep = UnhealthySweep::default();
+
+        let first = world.pass(&mut sweep).await;
+        let second = world.pass(&mut sweep).await;
+
+        assert!(first.ended.is_empty() && second.ended.is_empty());
+        assert_eq!([panes[0].stops(), panes[1].stops()], [0, 0]);
+        let mut left = Vec::new();
+        for run in [own, found] {
+            let stored = world.stored(run).await;
+            left.push((stored.status, stored.action));
+        }
+        assert_eq!(
+            left,
+            [
+                ("running".to_owned(), None),
+                ("running".to_owned(), Some("cancel".to_owned()))
+            ]
+        );
+    });
+}
+
 #[test]
 fn a_stored_intent_is_left_for_one_pass_and_then_carried_out() {
     fixture(async |world| {

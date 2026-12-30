@@ -773,6 +773,30 @@ fn a_superseded_run_whose_intent_was_rewritten_keeps_the_rewritten_intent() {
     });
 }
 
+#[test]
+fn a_terminal_of_another_owner_is_not_stopped_for_an_init_timeout() {
+    fixture(async |pool| {
+        let terminal = seed_with_terminal(pool, run_id(1), "live").await;
+        let run = selection_of(pool, run_id(1)).await;
+        let client = pool.get().await.expect("change connection");
+        client
+            .execute(
+                "UPDATE terminals SET agent_run_id = NULL WHERE id = $1",
+                &[&terminal],
+            )
+            .await
+            .expect("unbind the terminal");
+        let pane = Pane::live();
+
+        let outcome = stop(pool, &pane, &run).await;
+
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert!(pane.calls().is_empty(), "{:?}", pane.calls());
+        assert_eq!(intent(pool, run_id(1)).await, (None, false));
+        assert_eq!(status(pool, run_id(1)).await, "running");
+    });
+}
+
 /// Another writer's intent takes the run over. Before the stop is sent nothing is stopped, and
 /// after it the run is not ended with this stop's reason. The other intent stays either way.
 #[test]

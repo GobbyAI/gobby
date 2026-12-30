@@ -3163,8 +3163,8 @@ fn retried_attempt() -> String {
     )
 }
 
-/// Lands [`retried_attempt`] once an intent is stored, after the terminal was read under the
-/// lock.
+/// Lands [`retried_attempt`] once a stored intent has named its attempt, after the terminal was
+/// read under the lock.
 fn retry_the_attempt_after_the_intent(fixture: &Fixture) {
     connect_readwrite_without_grant(fixture.database.url())
         .expect("retry connection")
@@ -3172,8 +3172,8 @@ fn retry_the_attempt_after_the_intent(fixture: &Fixture) {
             "CREATE FUNCTION retry_attempt() RETURNS trigger LANGUAGE plpgsql AS
                $$ BEGIN {}; RETURN NULL; END $$;
              CREATE TRIGGER retry_attempt AFTER UPDATE ON agent_runs FOR EACH ROW
-               WHEN (OLD.pending_terminal_action IS NULL
-                     AND NEW.pending_terminal_action IS NOT NULL)
+               WHEN (OLD.resume_metadata_json -> 'terminal_intent_attempt' IS NULL
+                     AND NEW.resume_metadata_json -> 'terminal_intent_attempt' IS NOT NULL)
                EXECUTE FUNCTION retry_attempt();",
             retried_attempt()
         ))
@@ -3203,14 +3203,20 @@ fn a_retry_of_a_cut_short_retry_leaves_a_replacement() {
     fixture.teardown();
 }
 
-/// Replaces the terminal attempt [`RUN`] was on when its intent was stored, then retries. The
-/// intent must be withdrawn, and the replacement neither asked nor ended.
+/// Replaces the terminal attempt [`RUN`] was on when its intent was stored, then retries.
 #[track_caller]
 fn assert_a_retry_leaves_a_replacement(fixture: &Fixture, stored: TerminalAction) {
     fixture.change_binding(&format!(
         "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
         terminal_for(RUN)
     ));
+    assert_a_retry_withdraws(fixture, stored);
+}
+
+/// Retries [`RUN`], whose attempt was replaced since its intent was stored. The intent must be
+/// withdrawn, and the replacement neither asked nor ended.
+#[track_caller]
+fn assert_a_retry_withdraws(fixture: &Fixture, stored: TerminalAction) {
     let selected = candidates(fixture, 10);
     assert_eq!(
         selected.iter().map(|run| run.action).collect::<Vec<_>>(),

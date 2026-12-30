@@ -655,10 +655,14 @@ fn an_attempt_that_appears_during_a_stop_is_not_ended() {
 }
 
 /// With the terminal exited under the lock there is no host call, and an attempt that
-/// replaces it before the ending is stored is still not exited by that ending.
+/// replaces it before the ending is stored is not exited by that ending or by a later retry.
 #[test]
 fn an_attempt_that_replaces_an_exited_terminal_is_not_ended() {
-    for tool in [Tool::Stop, CANCEL, FAIL] {
+    for (tool, action) in [
+        (Tool::Stop, TerminalAction::Cancel),
+        (CANCEL, TerminalAction::Cancel),
+        (FAIL, TerminalAction::Fail),
+    ] {
         let (fixture, run) = seeded("running", "exited");
         retry_the_attempt_after_the_intent(&fixture);
         let terminal = FakeTerminal::live();
@@ -669,9 +673,10 @@ fn an_attempt_that_replaces_an_exited_terminal_is_not_ended() {
         );
         assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
         assert_eq!(stored_run(&fixture, RUN)["status"], "running");
+        assert_eq!(deliveries, []);
+        assert_a_retry_withdraws(&fixture, action);
         let row = fixture.stored(TERMINAL_ROW, terminal_for(RUN));
         assert_eq!(row["state"], "pending");
-        assert_eq!(deliveries, []);
         fixture.teardown();
     }
 }
