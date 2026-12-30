@@ -7,14 +7,14 @@ use gobby_ai::llm::endpoint_prepare::{LaunchEndpoint, ModelLookup};
 
 use super::*;
 
-const SELECTOR: &str = "endpoint:fixture/wanted";
+pub(super) const SELECTOR: &str = "endpoint:fixture/wanted";
 const BASE: &str = "http://127.0.0.1:9123/v1";
 const KEY: &str = "synthetic-endpoint-key";
 const OWN_BASE: &str = "https://definition.example.test/v1";
 const OWN_KEY: &str = "synthetic-definition-key";
 
 /// What a provider that takes an address and a key gets.
-fn served() -> SpawnEndpoint {
+pub(super) fn served() -> SpawnEndpoint {
     SpawnEndpoint {
         launch: LaunchEndpoint {
             model: "wanted".into(),
@@ -30,7 +30,7 @@ fn served() -> SpawnEndpoint {
     }
 }
 
-fn answering(endpoint: SpawnEndpoint) -> FakeIo {
+pub(super) fn answering(endpoint: SpawnEndpoint) -> FakeIo {
     FakeIo {
         endpoint: Mutex::new(Some(Ok(endpoint))),
         ..FakeIo::default()
@@ -38,7 +38,7 @@ fn answering(endpoint: SpawnEndpoint) -> FakeIo {
 }
 
 /// Droid takes the address and the key, and its launch needs no composer.
-fn arguments(model: &str) -> Value {
+pub(super) fn arguments(model: &str) -> Value {
     let mut args = spawn_arguments();
     args["provider"] = json!("droid");
     args["model"] = json!(model);
@@ -64,7 +64,7 @@ async fn launched(
 }
 
 /// The address and the key, compared without printing a key.
-fn uses(payload: &SpawnPayload, base: Option<&str>, key: Option<&str>) {
+pub(super) fn uses(payload: &SpawnPayload, base: Option<&str>, key: Option<&str>) {
     assert_eq!(payload.api_base.as_deref(), base);
     assert!(payload.api_token.as_deref() == key, "another key is used");
 }
