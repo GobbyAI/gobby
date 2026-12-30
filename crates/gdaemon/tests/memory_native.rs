@@ -407,7 +407,10 @@ for path in paths:
                 case["response"]["result"]["project_id"] = PERSONAL_PROJECT_ID
             elif tool == "memory_stats":
                 case["response"]["result"]["stats"]["project_id"] = None
-            elif tool == "surface_memories":
+            elif name == "memory_mcp_create_memory_ok":
+                # This replay replaces the recording session with an unbound operator.
+                case["response"]["result"]["memory"]["created_by_agent"] = None
+            elif tool == "surface_memories" and mcp_caller == "cookie:caller":
                 case["response"]["result"].pop("reshow_after_injections", None)
         expected = case["response"]
         refused = (
