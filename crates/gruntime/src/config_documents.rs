@@ -295,7 +295,12 @@ async fn prepare(
                 continue;
             }
             ValuePolicy::MaskItems(fields) => {
-                restore_structured(&key, &mut value, stored.value(&key), &fields)?;
+                restore_structured(&key, &mut value, stored.value(&key), &fields).map_err(
+                    |error| match error {
+                        ConfigWriteError::Invalid { message, .. } => invalid(Some(&key), message),
+                        error => DocumentError::Write(error),
+                    },
+                )?;
             }
             ValuePolicy::Plain => {}
         }
@@ -410,14 +415,18 @@ fn object_field<'a>(value: &'a Json, name: &str) -> Option<&'a Json> {
         .map(|(_, value)| value)
 }
 
-fn restore_structured(
+pub(crate) fn restore_structured(
     key: &str,
     value: &mut Json,
     previous: Option<&Json>,
     fields: &[String],
-) -> Result<(), DocumentError> {
+) -> Result<(), ConfigWriteError> {
+    let invalid = |message| ConfigWriteError::Invalid {
+        message,
+        key: Some(key.to_owned()),
+    };
     let Json::Array(items) = value else {
-        return Err(invalid(Some(key), format!("{key} must be a list")));
+        return Err(invalid(format!("{key} must be a list")));
     };
     let previous = match previous {
         Some(Json::Array(items)) => items.as_slice(),
@@ -433,19 +442,15 @@ fn restore_structured(
         let Some(Json::Str(identity)) = object_field(item, identity_field)
             .filter(|value| matches!(value, Json::Str(text) if !text.is_empty()))
         else {
-            return Err(invalid(
-                Some(key),
-                format!("{key}[{index}].{identity_field} must be a non-empty string"),
-            ));
+            return Err(invalid(format!(
+                "{key}[{index}].{identity_field} must be a non-empty string"
+            )));
         };
         if !identities.insert(identity.clone()) {
-            return Err(invalid(
-                Some(key),
-                format!(
-                    "{key} incoming items have duplicate {identity_field} {}",
-                    repr(identity)
-                ),
-            ));
+            return Err(invalid(format!(
+                "{key} incoming items have duplicate {identity_field} {}",
+                repr(identity)
+            )));
         }
         let existing = previous.iter().find(|item| {
             matches!(object_field(item, identity_field), Some(Json::Str(candidate)) if candidate == identity)
@@ -463,22 +468,18 @@ fn restore_structured(
                     .filter(|value| is_reference(value))
                     .cloned()
                     .ok_or_else(|| {
-                        invalid(
-                            Some(key),
-                            format!("{key}[{index}].{field} is masked but no persisted secret reference exists; provide $secret:NAME"),
-                        )
+                        invalid(format!(
+                            "{key}[{index}].{field} is masked but no persisted secret reference exists; provide $secret:NAME"
+                        ))
                     })?;
             }
             if !matches!(value, Json::Null)
                 && !matches!(value, Json::Str(text) if text.is_empty())
                 && !is_reference(value)
             {
-                return Err(invalid(
-                    Some(key),
-                    format!(
-                        "{key}[{index}].{field} must use a $secret:NAME reference; plaintext values cannot be persisted"
-                    ),
-                ));
+                return Err(invalid(format!(
+                    "{key}[{index}].{field} must use a $secret:NAME reference; plaintext values cannot be persisted"
+                )));
             }
         }
     }

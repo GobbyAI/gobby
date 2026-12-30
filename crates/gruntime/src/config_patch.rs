@@ -21,15 +21,16 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::time::{sleep, timeout};
 
+use crate::active_reads::MASKED_SECRET;
 use crate::config::{active_state, json_response};
-use crate::config_documents::dynamic_segment_follows;
+use crate::config_documents::{dynamic_segment_follows, restore_structured};
 use crate::config_write::{self, Committed, ConfigWrite, ConfigWriteError, MAX_REVISION};
 use crate::endpoint_evidence::{
     PREFIX, ProbeRequired, Surface, clear_stale, reject_unprobed, reject_unverified,
 };
 use crate::json::Json;
 use crate::secrets::SecretStore;
-use crate::validation::candidate::{ConfigPatch, StoredConfig};
+use crate::validation::candidate::{ConfigPatch, REFERENCE, SecretUpdate, StoredConfig};
 use crate::validation::{ValueError, carrier};
 use crate::{NativeConfigPatch, RuntimeFamily, RuntimeState};
 
@@ -216,26 +217,20 @@ async fn apply(
             "Unknown or ambiguous configuration key",
         );
     }
-    // The guards name the first offending key in request order; the writer keeps
-    // its sorted order.
     let (ordered, mut paths) = values
         .into_iter()
         .map(|(key, (value, path))| ((key.clone(), value), (key, path)))
         .unzip::<_, _, Vec<_>, BTreeMap<_, _>>();
-    let mut values = ordered.clone();
-    values.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut value_keys: Vec<_> = ordered.iter().map(|(key, _)| key).collect();
+    value_keys.sort_unstable();
+    let keys = || value_keys.iter().copied().chain(&request.unset);
     for key in &request.unset {
         paths
             .entry(key.clone())
             .or_insert_with(|| key.split('.').map(str::to_owned).collect());
     }
-    let patch = ConfigPatch {
-        values,
-        unset: request.unset,
-        secrets: Vec::new(),
-    };
     if source != "user"
-        && let Some(key) = patch.keys().find(|key| {
+        && let Some(key) = keys().find(|key| {
             key.ends_with(".api_base")
                 || matches!(
                     key.as_str(),
@@ -250,16 +245,16 @@ async fn apply(
             &format!("Only an operator may modify configuration key {key}"),
         );
     }
-    for key in patch.keys() {
+    for key in keys() {
         match public_policy(key) {
-            Some(ValuePolicy::Plain) => {}
-            Some(ValuePolicy::Reference | ValuePolicy::MaskItems(_)) => {
+            Some(ValuePolicy::Reference | ValuePolicy::MaskItems(_)) if source != "user" => {
                 return failure(
                     DomainErrorClass::Forbidden,
                     "secret_key_requires_secrets_route",
                     "Secret-classified keys require a secret-specific route",
                 );
             }
+            Some(_) => {}
             None if carrier().resolve(key).is_ok() => {
                 return failure(
                     DomainErrorClass::Forbidden,
@@ -277,6 +272,51 @@ async fn apply(
         }
     }
 
+    let mut values = Vec::new();
+    let mut secrets = Vec::new();
+    let mut endpoint_values = Vec::new();
+    for (key, value) in ordered {
+        if !is_secret_reference_key(&key) {
+            if key.starts_with(PREFIX) {
+                endpoint_values.push((key.clone(), value.clone()));
+            }
+            values.push((key, value));
+            continue;
+        }
+        if key.starts_with(PREFIX) {
+            // Probe admission needs the key's presence, never the submitted secret.
+            endpoint_values.push((key.clone(), Json::Null));
+        }
+        let message = match value {
+            Json::Str(value) if value == MASKED_SECRET => continue,
+            Json::Str(value) if !value.starts_with(REFERENCE) => {
+                secrets.push((
+                    key,
+                    SecretUpdate {
+                        plaintext: value,
+                        name: None,
+                        category: "general".into(),
+                        description: None,
+                    },
+                ));
+                continue;
+            }
+            Json::Str(_) => "Secret references are not accepted as plaintext values",
+            _ => "Secret configuration value must be a string",
+        };
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            value_error_body(message, invalid_path(&paths, Some(&key))),
+        );
+    }
+    // The evidence guards retain request order. The writer keeps its sorted order.
+    values.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let patch = ConfigPatch {
+        values,
+        unset: request.unset,
+        secrets,
+    };
+
     let Ok(pool) = state.hub() else {
         return failure(
             DomainErrorClass::Unavailable,
@@ -292,7 +332,13 @@ async fn apply(
         allow_internal: false,
         namespace: None,
     };
-    let result = if patch.keys().any(|key| key.starts_with(PREFIX)) {
+    let touches_endpoints =
+        !endpoint_values.is_empty() || patch.unset.iter().any(|key| key.starts_with(PREFIX));
+    let has_structured = patch
+        .values
+        .iter()
+        .any(|(key, _)| matches!(public_policy(key), Some(ValuePolicy::MaskItems(_))));
+    let result = if touches_endpoints || has_structured {
         // Loaded now to keep a slow key derivation out of the locks.
         let _ = store.preload().await;
         pool.transaction(None, async |tx| {
@@ -301,7 +347,15 @@ async fn apply(
             // Python checks the revision before the evidence guards; a stale one is
             // left to the writer's conflict.
             if snapshot.revision == request.expected_revision {
-                guard_endpoints(&mut patch, &ordered, &paths, &snapshot.stored)?;
+                for (key, value) in &mut patch.values {
+                    if let Some(ValuePolicy::MaskItems(fields)) = public_policy(key) {
+                        restore_structured(key, value, snapshot.stored.value(key), &fields)
+                            .map_err(PatchError::Write)?;
+                    }
+                }
+                if touches_endpoints {
+                    guard_endpoints(&mut patch, &endpoint_values, &paths, &snapshot.stored)?;
+                }
             }
             let write = ConfigWrite {
                 patch: &patch,
@@ -575,9 +629,11 @@ pub fn invalid_value_body(
     } else {
         message
     };
-    json!({
-        "error": {"code": "validation_error", "message": message, "path": invalid_path(paths, key), "retryable": false}
-    })
+    value_error_body(message, invalid_path(paths, key))
+}
+
+fn value_error_body(message: &str, path: Vec<String>) -> Value {
+    json!({"error": {"code": "validation_error", "message": message, "path": path, "retryable": false}})
 }
 
 fn compare_refusal(
