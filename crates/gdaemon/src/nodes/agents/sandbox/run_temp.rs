@@ -1,6 +1,7 @@
 //! A daemon-owned run record can retain the identity of a temporary directory.
 
 use super::monitor::current_uid;
+#[cfg(target_os = "macos")]
 use gobby_core::held_directory;
 use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
@@ -100,13 +101,17 @@ impl DirectoryIdentity {
 
 fn temp_identity(temp: &File) -> io::Result<DirectoryIdentity> {
     let meta = temp.metadata()?;
-    if meta.uid() != current_uid()
-        || meta.mode() & 0o077 != 0
-        || held_directory::has_extended_acl(temp)?
-    {
+    if meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "untrusted run temp directory",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if held_directory::has_extended_acl(temp)? {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "run temp directory has an extended ACL",
         ));
     }
     DirectoryIdentity::read(&meta)

@@ -2,8 +2,9 @@
 
 use super::{LOCK_NAME, current_uid, validate_run_key};
 use gobby_core::durable_file::FileLock;
+#[cfg(target_os = "macos")]
 use gobby_core::held_directory;
-use rustix::fs::{AtFlags, Mode, OFlags, fstat, linkat, openat, statat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, openat, renameat, statat, unlinkat};
 use rustix::io::Errno;
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Read};
@@ -23,7 +24,7 @@ pub struct RetainedBacklog {
     pub retained_name: String,
 }
 
-/// Retain one complete snapshot under a fresh name without consuming the source.
+/// Retain one complete snapshot under its source revision's name without consuming it.
 /// The startup owner must have settled the predecessor and holds the monitor lock
 /// across this call. Both directory descriptors must come from its admitted roots.
 pub fn retain_backlog_snapshot(
@@ -101,7 +102,17 @@ fn retain_with_sync(
 
     let generation = Uuid::new_v4();
     let staged_name = format!(".{generation}.monitor-backlog.tmp");
-    let retained_name = format!("{run_key}.{generation}.monitor-backlog.jsonl");
+    // A retry after the directory sync fails replaces the same revision's copy.
+    // The monitor lock serializes retention and the predecessor must be settled.
+    let retained_name = format!(
+        "{run_key}.{:x}-{:x}-{:x}-{:x}-{:x}-{:x}.monitor-backlog.jsonl",
+        before.dev(),
+        before.ino(),
+        before.ctime(),
+        before.ctime_nsec(),
+        before.mtime(),
+        before.mtime_nsec(),
+    );
     let mut staged = File::from(openat(
         retention,
         staged_name.as_str(),
@@ -122,18 +133,18 @@ fn retain_with_sync(
             ));
         }
         staged.sync_all()?;
-        linkat(
+        renameat(
             retention,
             staged_name.as_str(),
             retention,
             retained_name.as_str(),
-            AtFlags::empty(),
         )?;
         Ok(())
     })();
-    let cleanup = unlinkat(retention, staged_name.as_str(), AtFlags::empty());
-    result?;
-    cleanup?;
+    if let Err(error) = result {
+        let _ = unlinkat(retention, staged_name.as_str(), AtFlags::empty());
+        return Err(error);
+    }
     sync_directory(retention)?;
     Ok(Some(RetainedBacklog {
         source,
@@ -144,14 +155,17 @@ fn retain_with_sync(
 
 fn check_private_directory(directory: &File) -> io::Result<()> {
     let meta = directory.metadata()?;
-    if !meta.is_dir()
-        || meta.uid() != current_uid()
-        || meta.mode() & 0o077 != 0
-        || held_directory::has_extended_acl(directory)?
-    {
+    if !meta.is_dir() || meta.uid() != current_uid() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             "untrusted monitor retention directory",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if held_directory::has_extended_acl(directory)? {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "monitor retention directory has an extended ACL",
         ));
     }
     Ok(())
