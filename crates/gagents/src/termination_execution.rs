@@ -312,9 +312,11 @@ async fn execute(
         )),
     };
     let (stopped, dispatched) = match stopped {
-        Err(StopFailure::WatchdogIneligible) => {
-            withdraw_idle_intent(execution.pool, run.id, &recorded.admitted).await?;
-            return Err(StopFailure::WatchdogIneligible);
+        Err(failure @ (StopFailure::WatchdogIneligible | StopFailure::NotDispatched))
+            if request.idle_reason.is_some() =>
+        {
+            withdraw_idle_intent(execution.pool, &intent, &recorded.admitted).await?;
+            return Err(failure);
         }
         result => result?,
     };
@@ -347,7 +349,7 @@ async fn execute(
         .await
         {
             Err(StopFailure::WatchdogIneligible) => {
-                withdraw_idle_intent(execution.pool, run.id, &recorded.admitted).await?;
+                withdraw_idle_intent(execution.pool, &ending.intent, &recorded.admitted).await?;
                 return Err(StopFailure::WatchdogIneligible);
             }
             result => result?,
@@ -375,7 +377,7 @@ async fn execute(
 /// Only a watchdog intent that received a definitive pre-dispatch refusal can be withdrawn.
 async fn withdraw_idle_intent(
     pool: &Pool,
-    run_id: Uuid,
+    intent: &TerminationIntent<'_>,
     admitted: &Admitted,
 ) -> Result<(), StopFailure> {
     let cleared = pool
@@ -387,13 +389,16 @@ async fn withdraw_idle_intent(
                  termination_requested_at = NULL, updated_at = statement_timestamp()
              WHERE id = $1 AND status IN ('pending', 'running')
                AND terminal_id IS NOT DISTINCT FROM $2 AND started_at IS NOT DISTINCT FROM $3
-               AND child_session_id IS NOT DISTINCT FROM $4 AND termination_requested_at = $5",
+               AND child_session_id IS NOT DISTINCT FROM $4 AND termination_requested_at = $5
+               AND pending_terminal_action = $6 AND pending_terminal_reason IS NOT DISTINCT FROM $7",
                     &[
-                        &run_id,
+                        &intent.run_id,
                         &admitted.terminal_id,
                         &admitted.started_at,
                         &admitted.child_session.flatten(),
                         &admitted.requested_at.flatten(),
+                        &intent.action.as_str(),
+                        &intent.reason,
                     ],
                 )
                 .await?;

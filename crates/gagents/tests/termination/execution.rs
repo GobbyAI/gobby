@@ -487,6 +487,71 @@ fn watchdog_withdraws_its_unissued_stop_if_eligibility_changes_during_capture() 
 }
 
 #[test]
+fn watchdog_owns_its_intent_through_the_dispatch_deadline_then_withdraws_it() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let reconciliation = fixture.armed_pool("gobby-gdaemon-watchdog-rival");
+    let recorder = Recorder::new(&fixture, run.id, false);
+    let sessions = ignore_transitions();
+    let mut after_capture = 0;
+    let (outcome, deliveries) =
+        finish_from_watchdog(&fixture, &run, &terminal, false, async || {
+            if terminal.effects().contains(&"capture") {
+                after_capture += 1;
+                if after_capture == 1 {
+                    let candidates = termination_candidates(&reconciliation, MACHINE, 10)
+                        .await
+                        .expect("read the recorded watchdog intent");
+                    assert_eq!(candidates.len(), 1);
+                    assert_eq!(candidates[0].run_id, run.id);
+                    let retry = TerminationRetry {
+                        candidate: &candidates[0],
+                        counters: candidates[0].counters,
+                        close_details: None,
+                        sandbox_violations: None,
+                        held_terminals: &[],
+                    };
+                    assert!(
+                        retry_termination(
+                            &reconciliation,
+                            &terminal,
+                            &recorder,
+                            sessions.clone(),
+                            &retry,
+                        )
+                        .await
+                        .expect("reconciliation must defer to the watchdog")
+                        .is_none()
+                    );
+                } else {
+                    // The 750 ms dispatch window expires during the last eligibility check.
+                    tokio::time::pause();
+                    tokio::time::advance(Duration::from_millis(900)).await;
+                    tokio::time::resume();
+                }
+            }
+            true
+        });
+    assert_eq!(after_capture, 2, "reach the guard inside the stop fence");
+    assert_eq!(outcome, None);
+    assert_eq!(terminal.effects(), ["capture"]);
+    assert!(deliveries.is_empty());
+    assert!(recorder.finish().is_empty());
+    let row = stored_run(&fixture, run.id);
+    assert_eq!(row["status"], "running");
+    assert_eq!(row["pending_terminal_action"], Value::Null);
+    assert_eq!(row["pending_terminal_reason"], Value::Null);
+    assert_eq!(row["termination_requested_at"], Value::Null);
+    assert!(
+        runtime()
+            .block_on(termination_candidates(&reconciliation, MACHINE, 10))
+            .expect("read the next reconciliation batch")
+            .is_empty()
+    );
+    fixture.teardown();
+}
+
+#[test]
 fn watchdog_leaves_an_existing_operator_stop_for_reconciliation() {
     let (fixture, run) = seeded("running", "live");
     let terminal = FakeTerminal::live();
@@ -646,11 +711,29 @@ fn watchdog_fails_only_the_verified_pending_provider_attempt_and_persists_classi
     assert!(terminal.effects().is_empty());
     assert_eq!(stored_run(&fixture, RUN)["status"], "pending");
 
+    let mut intent_seen = false;
     assert_eq!(
-        rt.block_on(watchdog.recover_startup_provider(&current, observed, async || true))
-            .unwrap(),
+        rt.block_on(
+            watchdog.recover_startup_provider(&current, observed, async || {
+                if !intent_seen && terminal.effects().contains(&"capture") {
+                    let candidates = termination_candidates(&pool, MACHINE, 10)
+                        .await
+                        .expect("read the startup intent before any stop");
+                    assert_eq!(candidates.len(), 1);
+                    assert_eq!(candidates[0].run_id, RUN);
+                    assert_eq!(
+                        candidates[0].reason.as_deref(),
+                        Some("Claude provider error: server_error (HTTP 502)")
+                    );
+                    intent_seen = true;
+                }
+                true
+            })
+        )
+        .unwrap(),
         Some(ProviderAction::FailProvider)
     );
+    assert!(intent_seen);
     let row = stored_run(&fixture, RUN);
     assert_eq!(row["status"], "error");
     assert_eq!(

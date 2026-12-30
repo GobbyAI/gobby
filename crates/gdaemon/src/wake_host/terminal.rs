@@ -12,7 +12,7 @@ use gobby_agents::host::{
 };
 use gobby_agents::messaging::wake::WAKE_PROMPT;
 use gobby_agents::watchdog_recovery::Applied;
-use gobby_agents::watchdog_recovery::provider::SpawnedCapacityWriter;
+use gobby_agents::watchdog_recovery::provider::{SpawnedCapacityEpisode, SpawnedCapacityWriter};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
@@ -78,6 +78,14 @@ pub(crate) async fn retire_wake_submission_in(
 /// Whether a session's transcript shows a turn in flight. `None` when it cannot be read.
 pub trait TurnProbe: Send + Sync {
     fn turn_open(&self, session: Uuid) -> BoxFut<'_, Option<bool>>;
+
+    fn capacity_current<'a>(
+        &'a self,
+        _session: Uuid,
+        _episode: &'a SpawnedCapacityEpisode<'_>,
+    ) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// What runs in a pane's foreground. A read failure answers unconfirmed.
@@ -293,11 +301,15 @@ impl NativeAttentionHost {
         run: Uuid,
         terminal_id: Uuid,
         action_key: &str,
+        episode: &SpawnedCapacityEpisode<'_>,
     ) -> Option<Applied> {
         let terminal = terminal_id.to_string();
         let locked = self.lock_local(&terminal, None).await?;
         let state = self.read_state(session).await.ok()??;
         if state.spawned_run_id != Some(run) || state.route != WakeRoute::LocalTerminal(terminal) {
+            return None;
+        }
+        if !locked.handles.turn.capacity_current(session, episode).await {
             return None;
         }
         let activity = locked.handles.activity(locked.terminal.id, session).await;
@@ -319,7 +331,7 @@ impl NativeAttentionHost {
             text: CAPACITY_RETRY_PROMPT,
             action_key,
             spawned_run: Some(run),
-            capacity_retry: true,
+            capacity_episode: Some(episode),
             enter_only: false,
             admitted: AtomicBool::new(false),
             refusal: StdMutex::new(None),
@@ -345,9 +357,10 @@ impl SpawnedCapacityWriter for NativeAttentionHost {
         session: Uuid,
         terminal: Uuid,
         action_key: &'a str,
+        episode: &'a SpawnedCapacityEpisode<'_>,
     ) -> BoxFut<'a, Applied> {
         Box::pin(async move {
-            self.retry_spawned_capacity(session, run, terminal, action_key)
+            self.retry_spawned_capacity(session, run, terminal, action_key, episode)
                 .await
                 .unwrap_or(Applied::Refused)
         })
@@ -418,7 +431,7 @@ impl WakeTerminal for LocalWake<'_> {
                 text,
                 action_key: &action_key,
                 spawned_run,
-                capacity_retry: false,
+                capacity_episode: None,
                 enter_only,
                 admitted: AtomicBool::new(false),
                 refusal: StdMutex::new(None),
@@ -491,7 +504,7 @@ struct WakeGuard<'w, 'a> {
     text: &'w str,
     action_key: &'w str,
     spawned_run: Option<Uuid>,
-    capacity_retry: bool,
+    capacity_episode: Option<&'w SpawnedCapacityEpisode<'a>>,
     enter_only: bool,
     /// Set once any write was let through.
     admitted: AtomicBool,
@@ -532,7 +545,7 @@ impl WakeGuard<'_, '_> {
             return Err("composer_unconfirmed");
         }
         let admitted = if let Some(run_id) = self.spawned_run.filter(|_| !self.enter_only) {
-            if self.capacity_retry {
+            if self.capacity_episode.is_some() {
                 let managed = self
                     .host
                     .pool
@@ -598,6 +611,11 @@ impl WakeGuard<'_, '_> {
                 .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
                 .await
                 .map_err(|_| "wake_lease_lost")?;
+        }
+        if let Some(episode) = self.capacity_episode
+            && !self.handles.turn.capacity_current(session, episode).await
+        {
+            return Err("capacity_episode_changed");
         }
         Ok(())
     }

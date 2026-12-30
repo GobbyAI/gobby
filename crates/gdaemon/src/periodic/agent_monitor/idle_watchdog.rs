@@ -74,7 +74,8 @@ impl Watchdog {
         observation: ObservationSet<'_>,
         apply: impl AsyncFnMut(Effect) -> Applied,
     ) -> Option<Effect> {
-        self.check_with_submit(observation, None, apply).await
+        self.check_with_submit(observation, None, async |_| false, apply)
+            .await
     }
 
     /// Let the local spawned writer admit a capacity retry after it is selected.
@@ -82,6 +83,7 @@ impl Watchdog {
         &mut self,
         mut observation: ObservationSet<'_>,
         spawned: Option<&SpawnedCapacityRetry<'_>>,
+        mut still_eligible: impl AsyncFnMut(Effect) -> bool,
         mut apply: impl AsyncFnMut(Effect) -> Applied,
     ) -> Option<Effect> {
         if !observation.enabled
@@ -135,9 +137,12 @@ impl Watchdog {
         if capacity {
             return self
                 .provider
-                .recover_with_submit(observation.provider, spawned, async |action| {
-                    apply(Effect::Provider(action)).await
-                })
+                .recover_with_submit(
+                    observation.provider,
+                    spawned,
+                    async |action| still_eligible(Effect::Provider(action)).await,
+                    async |action| apply(Effect::Provider(action)).await,
+                )
                 .await
                 .map(Effect::Provider);
         }

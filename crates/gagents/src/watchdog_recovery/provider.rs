@@ -207,12 +207,22 @@ impl ProviderRecovery {
         &mut self,
         observed: ProviderObservation<'_>,
         spawned: Option<&SpawnedCapacityRetry<'_>>,
+        mut still_eligible: impl AsyncFnMut(ProviderAction) -> bool,
         mut apply: impl AsyncFnMut(ProviderAction) -> Applied,
     ) -> Option<ProviderAction> {
         let spawned = spawned.filter(|_| matches!(observed.seat, Seat::Spawned { .. }));
+        let episode = SpawnedCapacityEpisode::from_observation(&observed);
         self.recover_admitted(observed, spawned.is_some(), async |action| {
             match (action, spawned) {
-                (ProviderAction::RepromptCapacity, Some(spawned)) => spawned.submit().await,
+                (ProviderAction::RepromptCapacity, Some(spawned)) => {
+                    let Some(episode) = episode.as_ref() else {
+                        return Applied::Refused;
+                    };
+                    if !still_eligible(action).await {
+                        return Applied::Refused;
+                    }
+                    spawned.submit(episode).await
+                }
                 _ => apply(action).await,
             }
         })
@@ -372,7 +382,33 @@ pub trait SpawnedCapacityWriter: Send + Sync {
         session: Uuid,
         terminal: Uuid,
         action_key: &'a str,
+        episode: &'a SpawnedCapacityEpisode<'_>,
     ) -> BoxFut<'a, Applied>;
+}
+
+/// Evidence for exactly the verified Codex turn that authorized a capacity retry.
+pub struct SpawnedCapacityEpisode<'a> {
+    pub transcript: &'a Path,
+    snapshot: &'a WatchdogSnapshot,
+}
+
+impl<'a> SpawnedCapacityEpisode<'a> {
+    pub fn from_observation(observed: &ProviderObservation<'a>) -> Option<Self> {
+        let snapshot = observed.snapshot?;
+        (observed.source == "codex"
+            && observed.pane_capacity
+            && snapshot.verified_for(observed.source, observed.transcript)
+            && snapshot.conclusive_capacity()
+            && snapshot.current_provider_error().is_some())
+        .then_some(Self {
+            transcript: observed.transcript,
+            snapshot,
+        })
+    }
+
+    pub fn matches(&self, current: &WatchdogSnapshot) -> bool {
+        self.snapshot.same_capacity_episode(current)
+    }
 }
 
 /// Identity of one spawned retry, including the key reused after an uncertain write.
@@ -385,9 +421,15 @@ pub struct SpawnedCapacityRetry<'a> {
 }
 
 impl SpawnedCapacityRetry<'_> {
-    async fn submit(&self) -> Applied {
+    async fn submit(&self, episode: &SpawnedCapacityEpisode<'_>) -> Applied {
         self.writer
-            .submit_capacity(self.run, self.session, self.terminal, self.action_key)
+            .submit_capacity(
+                self.run,
+                self.session,
+                self.terminal,
+                self.action_key,
+                episode,
+            )
             .await
     }
 }
@@ -574,6 +616,7 @@ impl NativeRecovery<'_> {
         };
         observed.attempt_not_before = observed.attempt_not_before.max(self.run.created_at.into());
         let spawned = spawned.filter(|retry| retry.run == self.run.id && retry.session == session);
+        let episode = SpawnedCapacityEpisode::from_observation(&observed);
         let applied = state
             .recover_admitted(observed, spawned.is_some(), async |action| {
                 let lookup = recover_agent_run(pool, machine, session, Some(self.run.id)).await;
@@ -595,9 +638,10 @@ impl NativeRecovery<'_> {
                 }
                 let failure = match action {
                     ProviderAction::RepromptCapacity => {
-                        return match spawned {
-                            Some(retry) => retry.submit().await,
-                            None => write(action).await,
+                        return match (spawned, episode.as_ref()) {
+                            (Some(retry), Some(episode)) => retry.submit(episode).await,
+                            (Some(_), None) => Applied::Refused,
+                            (None, _) => write(action).await,
                         };
                     }
                     ProviderAction::InterruptReasoning { .. } => return write(action).await,
@@ -656,7 +700,7 @@ fn provider_diagnostic(source: &str, snapshot: &WatchdogSnapshot) -> Option<Stri
     };
     Some(format!(
         "{provider} provider error: {}",
-        snapshot.current_provider_error()?.reason()
+        snapshot.current_provider_error()?.structural_reason()
     ))
 }
 
