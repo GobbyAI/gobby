@@ -371,7 +371,7 @@ fn the_tools_are_dormant_and_described_as_recorded() -> Result<()> {
             .iter()
             .find(|entry| entry["name"] == tool)
             .context("recorded tool")?["brief"];
-        assert_eq!(brief, native.brief(), "{tool}");
+        assert_eq!(brief.as_str(), native.brief(), "{tool}");
         assert!(!native.read_only(), "{tool}");
         let schema = native.input_schema();
         let mut names: Vec<_> = schema["properties"]
