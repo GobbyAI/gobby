@@ -330,3 +330,54 @@ async fn native_voice_websocket_uses_scripted_models_and_preserves_the_cli_error
     assert_eq!(frames[2]["text"], "scripted transcript");
     assert_eq!(frames[3]["type"], "error");
 }
+
+#[tokio::test]
+async fn voice_status_and_model_preparation_work_before_any_chat_is_bound() {
+    let socket = Arc::new(RecordingSocket::default());
+    let connection = WsConnection {
+        sender: socket.clone(),
+        ..socket_for_unbound_voice()
+    };
+    let chat = Arc::new(ChatRuntime::default());
+    let models = Arc::new(ScriptedModels::default());
+    let (_publisher, config) = watch::channel(ConfigEpoch::unpublished());
+    let host = Arc::new(NativeVoiceWsHost::new(
+        chat,
+        None,
+        models.clone(),
+        BroadcastBroker::default(),
+        config,
+        64 * 1024,
+    ));
+    let voice = VoiceWs::new(host, Arc::new(AttachedSpeech::default()), None);
+
+    voice
+        .handle(
+            &connection,
+            "voice_status_request",
+            json!({ "request_id": "initial-status", "want_stt": false }),
+        )
+        .await
+        .expect("global status before a chat is bound");
+    voice
+        .handle(
+            &connection,
+            "voice_prepare",
+            json!({ "conversation_id": "new-conversation", "stt_enabled": true }),
+        )
+        .await
+        .expect("global warmup before a chat is bound");
+
+    let frames = socket.0.lock().expect("socket frame log");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["status"], "snapshot");
+    assert_eq!(frames[0]["request_id"], "initial-status");
+    assert_eq!(frames[0]["conversation_id"], "");
+    assert_eq!(frames[1]["status"], "preparing");
+    assert_eq!(frames[1]["conversation_id"], "new-conversation");
+    assert_eq!(*models.prepares.lock().expect("prepare log"), [(Some(true), None)]);
+}
+
+fn socket_for_unbound_voice() -> WsConnection {
+    socket(1)
+}
