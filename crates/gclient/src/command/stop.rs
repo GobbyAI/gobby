@@ -158,7 +158,7 @@ async fn stop(
             output.exit = 1;
             return Ok(());
         }
-        request_stop(&client, &pid_file, &identity, options, output).await?;
+        request_stop(context, &client, &pid_file, &identity, options, output).await?;
         finish_stop(&identity, || remove_service(context, &identity)).await?;
         step(output, "Daemon stopped", false);
     } else {
@@ -221,6 +221,7 @@ async fn checked_identity(pid_file: PathBuf) -> Result<Option<CheckedDaemonIdent
 }
 
 async fn request_stop(
+    _context: &OperatorContext,
     client: &OperatorClient,
     pid_file: &Path,
     identity: &CheckedDaemonIdentity,

@@ -19,6 +19,7 @@ pub mod postgres_admin;
 pub mod postgres_backup;
 pub mod start_proof;
 pub mod status_read;
+pub mod stop_signal;
 
 use clap::Subcommand;
 use gobby_core::local_token::AGENT_API_TOKEN_ENV;

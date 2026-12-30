@@ -28,6 +28,16 @@ pub struct CheckedDaemonIdentity {
     pub birth_time_bits: u64,
 }
 
+/// Whether the process of a [`CheckedDaemonIdentity`] still runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessPresence {
+    Same,
+    /// It exited, or its PID belongs to a process with another birth time.
+    Gone,
+    /// The platform reported too little to decide.
+    Unknown,
+}
+
 /// Reads a live daemon identity from an unchanged, held singleton record.
 /// Records without a published birth time remain readable for status and maintenance.
 /// They are ineligible for checked shutdown.
