@@ -290,7 +290,7 @@ impl Fixture {
         session
             .lock()
             .await
-            .close()
+            .close(None)
             .await
             .expect("close old fixture connection");
     }
@@ -400,7 +400,7 @@ async fn serving_stop_reaps_droid_during_a_blocked_prompt_write() {
             .await
             .is_ok()
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     };
     tokio::select! {
