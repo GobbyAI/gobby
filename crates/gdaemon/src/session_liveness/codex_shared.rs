@@ -78,26 +78,30 @@ struct ProviderRead {
     state: CodexThreadState,
 }
 
-// Until the shared owner is wired, the tests-first entry point has no observation
-// to add to the existing session system. No production caller sees this module.
 fn lookup(
     binding: BindingEvidence,
     provider_read: Option<ProviderRead>,
     _purpose: CodexThreadSeatRead,
 ) -> CodexThreadSeatLookup {
-    if let BindingEvidence::Bound(snapshot) = binding {
-        let _ = snapshot.session_id;
-    }
-    if let Some(ProviderRead {
-        generation,
-        thread_id,
-        ephemeral,
-        state,
-    }) = provider_read
-    {
-        let _ = (generation, thread_id, ephemeral, state);
-    }
-    CodexThreadSeatLookup::Unknown
+    let mut snapshot = match binding {
+        BindingEvidence::ProvenUnbound => return CodexThreadSeatLookup::ProvenUnbound,
+        BindingEvidence::Unknown => return CodexThreadSeatLookup::Unknown,
+        BindingEvidence::Bound(snapshot) => snapshot,
+    };
+    snapshot.state = match (snapshot.worker, provider_read) {
+        (CodexWorkerEvidence::ProvenDead { .. }, _) => CodexThreadState::Unknown,
+        (
+            CodexWorkerEvidence::Live { generation, .. },
+            Some(ProviderRead {
+                generation: read_generation,
+                thread_id,
+                ephemeral: Some(false),
+                state,
+            }),
+        ) if generation == read_generation && snapshot.thread_id == thread_id => state,
+        _ => return CodexThreadSeatLookup::Unknown,
+    };
+    CodexThreadSeatLookup::Bound(snapshot)
 }
 
 fn permits_action(
