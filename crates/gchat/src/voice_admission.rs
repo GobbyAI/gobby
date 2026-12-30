@@ -28,8 +28,28 @@ impl ChatRuntime {
         connection: WsConnectionId,
         target: &TurnIdentity,
     ) -> bool {
-        self.connection_conversation(connection)
-            .is_some_and(|(id, _)| id == target.conversation_id)
+        let state = self.state();
+        let Some(binding) = state.connections.get(&connection) else {
+            return false;
+        };
+        let Some(delivery) = &binding.delivery else {
+            return false;
+        };
+        !binding.voice_prefill
+            && binding.conversation_id == target.conversation_id
+            && binding.project_id.as_deref() == Some(target.project_id.as_str())
+            && delivery.session_id == target.session_id
+            && caller_permits(
+                &delivery.caller,
+                Some(&target.project_id),
+                Some(&target.session_id),
+            )
+            && state
+                .conversations
+                .get(&target.conversation_id)
+                .is_some_and(|(live, _)| {
+                    live.project_id == target.project_id && live.session_id == target.session_id
+                })
     }
 
     /// Prefill an audio target selected by the chat owner for this socket.

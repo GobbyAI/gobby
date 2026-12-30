@@ -131,6 +131,7 @@ impl VoiceWsHost for Host {
                 && matches!(conversation_id, None | Some("conversation" | "attached")))
             .then(|| VoiceTarget {
                 conversation_id: conversation_id.unwrap_or("conversation").into(),
+                project_id: "project".into(),
                 session_id: "session".into(),
                 attached_session_id: Some("attached".into()),
             })
@@ -203,14 +204,14 @@ impl VoiceWsHost for Host {
 
     fn broadcast_to_conversation<'a>(
         &'a self,
-        conversation_id: &'a str,
+        target: &'a VoiceTarget,
         frame: Value,
     ) -> BoxFut<'a, ()> {
         self.events.lock().unwrap().push("broadcast");
         self.broadcasts
             .lock()
             .unwrap()
-            .push((conversation_id.into(), frame));
+            .push((target.conversation_id.clone(), frame));
         Box::pin(async {})
     }
 }

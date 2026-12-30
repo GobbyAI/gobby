@@ -228,6 +228,19 @@ impl ChatRuntime {
         self.state().callers.contains_key(&connection)
     }
 
+    /// Check the currently admitted socket caller against an already resolved scope.
+    pub fn connection_permits(
+        &self,
+        connection: WsConnectionId,
+        project: &str,
+        session: &str,
+    ) -> bool {
+        self.state()
+            .callers
+            .get(&connection)
+            .is_some_and(|caller| caller_permits(caller, Some(project), Some(session)))
+    }
+
     fn refresh_activity(&self, connection: &WsConnection, id: &str) {
         let mut state = self.state();
         let stale_voice_admission = state.voice_admissions.contains_key(&connection.id)

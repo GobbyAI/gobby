@@ -93,6 +93,7 @@ impl NativeVoiceWsHost {
         }
         Some(VoiceTarget {
             conversation_id: binding.session_id.clone(),
+            project_id: binding.project_id,
             session_id: binding.session_id.clone(),
             attached_session_id: Some(binding.session_id),
         })
@@ -246,19 +247,33 @@ impl VoiceWsHost for NativeVoiceWsHost {
 
     fn broadcast_to_conversation<'a>(
         &'a self,
-        conversation_id: &'a str,
+        target: &'a VoiceTarget,
         frame: Value,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {
             if let Ok(batch) = Batch::text(frame.to_string().into()) {
+                let chat_target = TurnIdentity {
+                    conversation_id: target.conversation_id.clone(),
+                    project_id: target.project_id.clone(),
+                    session_id: target.session_id.clone(),
+                };
                 self.broker.publish_where(&batch, &|connection| {
-                    self.chat
-                        .connection_conversation(connection)
-                        .is_some_and(|(id, _)| id == conversation_id)
-                        || self
-                            .chat
+                    if target.attached_session_id.is_some() {
+                        self.chat
                             .observed_session(connection)
-                            .is_some_and(|binding| binding.session_id == conversation_id)
+                            .is_some_and(|binding| {
+                                binding.session_id == target.session_id
+                                    && binding.project_id == target.project_id
+                                    && self.chat.connection_permits(
+                                        connection,
+                                        &binding.project_id,
+                                        &binding.session_id,
+                                    )
+                            })
+                    } else {
+                        self.chat
+                            .voice_broadcast_recipient(connection, &chat_target)
+                    }
                 });
             }
         })
@@ -277,6 +292,7 @@ fn resolve_chat_target(
 fn chat_voice_target(conversation: TurnIdentity) -> VoiceTarget {
     VoiceTarget {
         conversation_id: conversation.conversation_id,
+        project_id: conversation.project_id,
         session_id: conversation.session_id,
         attached_session_id: None,
     }

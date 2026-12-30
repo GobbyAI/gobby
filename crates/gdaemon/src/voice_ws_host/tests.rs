@@ -63,6 +63,7 @@ async fn voice_uses_the_session_resolved_by_chat_ingress() {
     let (chat, connection) = bound_chat().await;
     let expected = VoiceTarget {
         conversation_id: CHAT.into(),
+        project_id: PROJECT.into(),
         session_id: SESSION.into(),
         attached_session_id: None,
     };

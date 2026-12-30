@@ -68,6 +68,8 @@ pub enum VoiceDestination<'a> {
 pub struct VoiceTarget {
     /// Canonical conversation ID, used in responses to the requesting connection.
     pub conversation_id: String,
+    /// The resolved project that owns the room or observed session.
+    pub project_id: String,
     /// The conversation's resolved speech scope, independent of explicit CLI input routing.
     pub session_id: String,
     /// Attached session read from verified connection metadata by the owner.
@@ -196,7 +198,7 @@ pub trait VoiceWsHost: Send + Sync {
     /// `_broadcast_tts_status` does. A connection that refuses the frame is skipped.
     fn broadcast_to_conversation<'a>(
         &'a self,
-        conversation_id: &'a str,
+        target: &'a VoiceTarget,
         frame: Value,
     ) -> BoxFut<'a, ()>;
 }
@@ -272,9 +274,7 @@ impl VoiceWs {
             "conversation_id": target.conversation_id,
             "status": "idle",
         });
-        self.host
-            .broadcast_to_conversation(&target.conversation_id, frame)
-            .await;
+        self.host.broadcast_to_conversation(target, frame).await;
     }
 
     async fn handle_admitted(
