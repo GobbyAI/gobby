@@ -301,10 +301,12 @@ async fn pane_wake_policy_is_independent_durable_and_resettable() -> Result<()> 
     let second_pane = Uuid::from_u128(25);
     let session = Uuid::from_u128(26);
     let mut first = row(12, project, State::Live);
+    first.spawn_key = Some("wake-policy-fixture:first".into());
     first.session_id = Some(session);
     first.locator = Some(json!({"host_terminal_id": "first"}));
     first.locator_key = Some("native:fixture:first".into());
     let mut second = row(13, project, State::Live);
+    second.spawn_key = Some("wake-policy-fixture:second".into());
     second.locator = Some(json!({"host_terminal_id": "second"}));
     second.locator_key = Some("native:fixture:second".into());
     pool.get()
