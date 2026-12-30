@@ -191,9 +191,9 @@ impl Maintenance {
         Ok(row.try_get(0)?)
     }
 
-    pub(super) async fn densify_fixture(self: &Arc<Self>, arguments: &Value) -> Value {
+    pub(super) async fn densify_tool(self: &Arc<Self>, arguments: &Value) -> Value {
         let Some(graph) = self.store.settings().graph_store() else {
-            return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
+            return json!({"success": false, "error": "Knowledge graph service not available"});
         };
         let project = match arguments["project_id"].as_str() {
             Some(project) => match self.project(project).await {

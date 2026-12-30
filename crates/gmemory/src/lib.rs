@@ -511,6 +511,34 @@ impl MemoryFamily {
             .await
     }
 
+    /// Dispatch an admitted maintenance tool through the serve generation's shared binding.
+    pub async fn dispatch_mem2_maintenance(
+        &self,
+        tool: &str,
+        context: &ToolContext,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, ToolError> {
+        let unavailable = || ToolError::Failed {
+            code: "memory_unavailable".into(),
+            message: "Memory tools are unavailable".into(),
+        };
+        let store = self.record_store().ok_or_else(unavailable)?;
+        let family = store.family_context();
+        let binding = self.maintenance();
+        let service = binding
+            .get()
+            .or_else(|| {
+                // An explicitly native tool can also be selected while HTTP is on Proxy.
+                let service = graph::Maintenance::new(family)?;
+                Some(binding.get_or_init(|| service))
+            })
+            .ok_or_else(unavailable)?;
+        mcp::mem2_tools::Mem2Tools::new(family.clone())
+            .with_maintenance(Arc::clone(service))
+            .invoke(tool, context, arguments)
+            .await
+    }
+
     fn record_store(&self) -> Option<&MemoryStore> {
         let admitted = match self.records {
             Records::Dormant => false,
