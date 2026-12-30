@@ -560,7 +560,7 @@ async fn mismatches_fail_their_store() {
             .unwrap();
     for (points, expected, expected_requests) in [
         (2, "expected 2 points, got 1", 2),
-        (1, "source content digest", 3),
+        (1, "source content digest", 4),
     ] {
         let (fixture, _, requests, server) = qdrant_fixture("owned").await;
         let manifest = qdrant(&fixture, points, &source_digest);
@@ -641,7 +641,7 @@ async fn qdrant_retries_readiness_after_the_peer_closes_without_a_response() {
     }
     let (status, _) = result.expect("the second readiness request must allow verification");
     assert!(status.verified);
-    assert_eq!(requests.load(Ordering::Relaxed), 4);
+    assert_eq!(requests.load(Ordering::Relaxed), 5);
     assert!(fixture.state.path().join("network-removed").is_file());
 }
 
