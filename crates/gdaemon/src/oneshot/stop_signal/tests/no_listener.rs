@@ -14,20 +14,21 @@ enum Record {
     Unreadable,
 }
 
-/// Keeps the port without listening on it. With `appears`, a listener takes it between the
-/// first proof and the signal.
+/// A closed port: macOS lets a connection to a bound but silent one time out. With `appears`,
+/// a listener takes it between the first proof and the signal.
 struct Port {
     marker: Marker,
     appears: bool,
-    socket: Mutex<Option<TcpSocket>>,
+    address: SocketAddr,
     listener: Mutex<Option<TcpListener>>,
 }
 
 impl StopMarker for Port {
     fn publish(&self, restart: bool) -> bool {
         if self.appears {
-            let socket = lock(&self.socket).take().expect("one marker per attempt");
-            *lock(&self.listener) = Some(socket.listen(8).expect("listen on the kept port"));
+            let socket = TcpSocket::new_v4().expect("open a socket");
+            socket.bind(self.address).expect("bind the closed port");
+            *lock(&self.listener) = Some(socket.listen(8).expect("listen on the closed port"));
         }
         self.marker.publish(restart)
     }
@@ -49,9 +50,9 @@ async fn attempt(
         Record::Missing => std::fs::remove_file(&pid_file)?,
         Record::Unreadable => std::fs::write(&pid_file, "not a record")?,
     }
-    let socket = TcpSocket::new_v4()?;
-    socket.bind((Ipv4Addr::LOCALHOST, 0).into())?;
-    let address = socket.local_addr()?;
+    let address = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await?
+        .local_addr()?;
     let events = Events::default();
     let port = Port {
         marker: Marker {
@@ -59,7 +60,7 @@ async fn attempt(
             events: events.clone(),
         },
         appears,
-        socket: Mutex::new(Some(socket)),
+        address,
         listener: Mutex::new(None),
     };
     let request = Request {
