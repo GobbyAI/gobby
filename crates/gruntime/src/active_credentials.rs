@@ -57,6 +57,16 @@ impl ActiveCredentials {
         .await
     }
 
+    /// Open declared credentials from a state already read for this deployment.
+    pub async fn resolve_captured(
+        &self,
+        active: &ActiveState,
+        keys: &[&str],
+    ) -> Result<BTreeMap<String, Option<String>>, ActiveCredentialUnavailable> {
+        require_declared_keys(keys)?;
+        open_credentials(&self.store, &self.token, active, keys).await
+    }
+
     /// Read the published values and open their credentials from the same row.
     pub async fn capture(
         &self,
@@ -92,15 +102,20 @@ async fn read_active(
     deployment_token: &str,
     keys: &[&str],
 ) -> Result<ActiveState, ActiveCredentialUnavailable> {
+    require_declared_keys(keys)?;
+    active_state(pool, deployment_token)
+        .await
+        .map_err(|_| ActiveCredentialUnavailable("the active row cannot be read"))?
+        .ok_or(ActiveCredentialUnavailable("no active row is published"))
+}
+
+fn require_declared_keys(keys: &[&str]) -> Result<(), ActiveCredentialUnavailable> {
     if !keys.iter().all(|key| is_secret_reference_key(key)) {
         return Err(ActiveCredentialUnavailable(
             "a key is not a declared secret",
         ));
     }
-    active_state(pool, deployment_token)
-        .await
-        .map_err(|_| ActiveCredentialUnavailable("the active row cannot be read"))?
-        .ok_or(ActiveCredentialUnavailable("no active row is published"))
+    Ok(())
 }
 
 async fn open_credentials(

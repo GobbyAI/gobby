@@ -197,7 +197,9 @@ ps)
     exit 0
     ;;
 stop)
-    [ "$#" = 4 ] && [ "$2" = -t ] && [ "$3" = 12 ] && [ "$4" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
+    grace=12
+    if [ -f "$FIXTURE_ROOT/stop-grace" ]; then read -r grace < "$FIXTURE_ROOT/stop-grace"; fi
+    [ "$#" = 4 ] && [ "$2" = -t ] && [ "$3" = "$grace" ] && [ "$4" = "$(/bin/cat "$FIXTURE_ROOT/service-id")" ] || exit 69
     : > "$FIXTURE_ROOT/services-stopped"
     exit 0
     ;;
@@ -225,7 +227,9 @@ inspect)
             if [ -f "$FIXTURE_ROOT/unclean-stop" ]; then code=137; fi
             printf '{"Running":false,"ExitCode":%s,"Health":{"Status":"unhealthy"}}\n' "$code"
         else
-            printf '{"Running":true,"ExitCode":0,"Health":{"Status":"healthy"}}\n'
+            health=healthy
+            if [ -f "$FIXTURE_ROOT/unhealthy" ]; then health=unhealthy; fi
+            printf '{"Running":true,"ExitCode":0,"Health":{"Status":"%s"}}\n' "$health"
         fi
         exit 0
     fi
@@ -252,6 +256,10 @@ for arg do
     previous=$arg
 done
 [ -n "$destination" ] && [ -n "$archive" ] || exit 61
+if [ -f "$FIXTURE_ROOT/tar-error" ]; then
+    /bin/cat "$FIXTURE_ROOT/tar-error" >&2
+    exit 17
+fi
 case "$archive" in
 *.tar.gz)
     if [ -f "$FIXTURE_ROOT/hold" ]; then
@@ -991,6 +999,21 @@ async fn store_records_match_python() {
     assert_eq!(argv.matches("<--pull>\n<never>").count(), 2);
     assert_eq!(argv.matches("<--network>\n<none>").count(), 2);
     assert_eq!(argv.matches("<--cap-drop>\n<ALL>").count(), 2);
+    let tar_calls = argv.split("<run>\n").skip(1).collect::<Vec<_>>();
+    assert_eq!(tar_calls.len(), 2);
+    for (call, mode, target) in [
+        (tar_calls[0], "cf", "/backup/inventory.tar"),
+        (tar_calls[1], "czf", "/backup/archive.tar.gz"),
+    ] {
+        assert!(call.contains(&format!("<{mode}>\n<{target}>")), "{call}");
+        assert!(
+            call.contains("<--cap-drop>\n<ALL>\n<--cap-add>\n<DAC_READ_SEARCH>"),
+            "{call}"
+        );
+        assert_eq!(call.matches("<--cap-add>\n").count(), 1, "{call}");
+        assert!(call.contains("<--security-opt>\n<no-new-privileges>"));
+        assert!(call.contains("<--read-only>"));
+    }
     assert!(!argv.contains("docker.sock"));
     assert_eq!(argv.matches(&format!("<{IMAGE}>")).count(), 2);
     assert_eq!(
@@ -1005,6 +1028,43 @@ async fn store_records_match_python() {
         fs::read_dir(root.path().join("volumes")).unwrap().count(),
         1
     );
+}
+
+#[tokio::test]
+async fn volume_archive_error_reports_exit_and_fixed_reason() {
+    for (stderr, reason) in [
+        ("Permission denied", "permission denied"),
+        ("No space left on device", "no space left on device"),
+        ("No such file or directory", "missing path"),
+        ("unexpected failure", "other error"),
+    ] {
+        let root = tempdir().unwrap();
+        let fake = volume_fixture(b"before");
+        fs::write(
+            fake.root.path().join("tar-error"),
+            format!("tar: ./private-witness-name: {stderr}\n"),
+        )
+        .unwrap();
+        let docker = Docker::find(&fake.environment).unwrap();
+        let error = tokio::time::timeout(
+            WAIT,
+            volumes::capture(
+                &docker,
+                &fake.environment,
+                root.path(),
+                &["fixture_data"],
+                IMAGE,
+                &CancelSignal::new(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Docker volume archive command failed (exit 17: {reason})")
+        );
+    }
 }
 
 #[tokio::test]
@@ -1105,6 +1165,50 @@ async fn cold_volume_capture_restarts_services_even_on_failure()
 }
 
 #[tokio::test]
+async fn cold_capture_uses_the_requested_stop_grace_and_health_deadline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let fake = volume_fixture(b"before");
+    let service = "a".repeat(64);
+    fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+    fs::write(fake.root.path().join("require-cold"), [])?;
+    fs::write(fake.root.path().join("stop-grace"), b"27\n")?;
+    fs::write(fake.root.path().join("unhealthy"), [])?;
+    let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+    let error = tokio::time::timeout(
+        WAIT,
+        volumes::capture_cold(
+            &docker,
+            &fake.environment,
+            root.path(),
+            &["fixture_data"],
+            IMAGE,
+            volumes::VolumeServices {
+                home: fake.root.path(),
+                containers: &[service.as_str()],
+                limits: volumes::ColdServiceLimits {
+                    stop_grace_seconds: 27,
+                    restart_health_seconds: 1,
+                },
+            },
+            &CancelSignal::new(),
+        ),
+    )
+    .await?
+    .expect_err("an unhealthy service must exhaust the requested health deadline");
+    assert!(
+        error
+            .to_string()
+            .contains("managed containers did not become healthy"),
+        "{error}"
+    );
+    let calls = fake.calls("docker-argv");
+    assert!(calls.contains("<stop>\n<-t>\n<27>\n"), "{calls}");
+    assert!(!fake.root.path().join("services-stopped").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cold_volume_capture_refuses_an_unclean_stop() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempdir()?;
     let fake = volume_fixture(b"before");
@@ -1145,6 +1249,45 @@ async fn cold_volume_capture_refuses_an_unclean_stop() -> Result<(), Box<dyn std
         "{calls}"
     );
     assert!(!fake.root.path().join("services-stopped").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_capture_keeps_a_previously_killed_service_stopped()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let fake = volume_fixture(b"before");
+    let service = "a".repeat(64);
+    fs::write(fake.root.path().join("service-id"), format!("{service}\n"))?;
+    fs::write(fake.root.path().join("require-cold"), [])?;
+    fs::write(fake.root.path().join("services-stopped"), [])?;
+    fs::write(fake.root.path().join("unclean-stop"), [])?;
+    let docker = Docker::find(&fake.environment).ok_or("fake Docker was not found")?;
+    let (artifacts, _) = tokio::time::timeout(
+        WAIT,
+        volumes::capture_cold(
+            &docker,
+            &fake.environment,
+            root.path(),
+            &["fixture_data"],
+            IMAGE,
+            volumes::VolumeServices {
+                home: fake.root.path(),
+                containers: &[service.as_str()],
+                limits: SERVICE_LIMITS,
+            },
+            &CancelSignal::new(),
+        ),
+    )
+    .await??;
+    assert_eq!(artifacts.len(), 1);
+    let calls = fake.calls("docker-argv");
+    assert!(calls.contains("<ps>") && calls.contains("<run>"), "{calls}");
+    assert!(
+        !calls.contains("<stop>") && !calls.contains("<start>"),
+        "{calls}"
+    );
+    assert!(fake.root.path().join("services-stopped").exists());
     Ok(())
 }
 

@@ -3214,6 +3214,7 @@ dependencies = [
  "gobby-terminal",
  "gobby-terminals",
  "libc",
+ "percent-encoding",
  "ratatui",
  "reqwest",
  "serde",

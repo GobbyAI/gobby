@@ -3903,6 +3903,30 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 120,
+      "description": "Seconds a managed service may take to become healthy after backup restart.",
+      "key": "hub_backup.volume_restart_health_seconds",
+      "machineExport": false,
+      "namespace": "hub_backup",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
+      "default": 45,
+      "description": "Seconds Docker allows a managed service to stop before cold volume capture.",
+      "key": "hub_backup.volume_stop_grace_seconds",
+      "machineExport": false,
+      "namespace": "hub_backup",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": [
         {
           "candidate": "codex/gpt-5.6-luna",

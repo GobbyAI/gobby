@@ -19,6 +19,8 @@ pub mod lease;
 pub mod mcp_proxy;
 pub mod memory;
 mod observations;
+#[cfg(unix)]
+mod offline_operation;
 pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;

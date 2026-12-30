@@ -20,9 +20,7 @@ use super::operator_dispatch::OperatorContext;
 use super::stop::{checked_identity, step};
 
 #[cfg(unix)]
-mod host;
-#[cfg(unix)]
-pub(super) use host::prove_start;
+pub(super) mod host;
 mod seat;
 #[cfg(test)]
 mod tests;
@@ -252,8 +250,8 @@ async fn seat_restart(
     await_replacement(&replacement, READINESS_TIMEOUT, output).await
 }
 
-/// The seat's daemon, only when its address is plain HTTP on loopback.
-fn seat_address(url: &str) -> Option<SocketAddr> {
+/// The daemon's configured address, only when it is plain HTTP on loopback.
+pub(super) fn seat_address(url: &str) -> Option<SocketAddr> {
     let url = Url::parse(url).ok().filter(|url| url.scheme() == "http")?;
     let host = url.host_str()?;
     let ip = if host == "localhost" {

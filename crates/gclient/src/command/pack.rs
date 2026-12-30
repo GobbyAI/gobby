@@ -11,7 +11,7 @@ use gobby_core::{activation, local_token::AGENT_API_TOKEN_ENV};
 use super::operator::OperatorOutput;
 use super::operator_dispatch::OperatorContext;
 #[cfg(unix)]
-use super::{restart::prove_start, start, stop};
+use super::{restart::host::prove_start, start, stop};
 
 const HELD: &str = "Native archives are not active yet. Use the Python gobby command.";
 #[cfg(unix)]
