@@ -221,13 +221,12 @@ fn remote_shell(command: &str) -> Result<Delivery> {
 }
 
 fn remote_tool(tool_name: &str, tool_input: serde_json::Value) -> Result<Delivery> {
-    remote_tool_at(ROOT, SESSION, EXTERNAL, tool_name, tool_input)
+    remote_tool_at(ROOT, SESSION, tool_name, tool_input)
 }
 
 fn remote_tool_at(
     cwd: &str,
     session: &str,
-    external: &str,
     tool_name: &str,
     tool_input: serde_json::Value,
 ) -> Result<Delivery> {
@@ -236,7 +235,6 @@ fn remote_tool_at(
         EpochScope::Remote(uuid(NODE)?),
         json!({
             "cwd": cwd,
-            "session_id": external,
             "machine_id": NODE,
             "hook_event_name": "PreToolUse",
             "tool_name": tool_name,
@@ -246,10 +244,16 @@ fn remote_tool_at(
     .header(session))
 }
 
-fn seed_worktree(hub: &Hub, machine: &str, project: &str, status: &str) -> Result<()> {
+fn seed_worktree(
+    hub: &Hub,
+    machine: &str,
+    project: &str,
+    status: &str,
+    owner: Option<&str>,
+) -> Result<()> {
     let machine = uuid(machine)?;
     let project = uuid(project)?;
-    let owner = uuid(SESSION)?;
+    let owner = owner.map(uuid).transpose()?;
     connect_readwrite_without_grant(hub.database.url())?.execute(
         "INSERT INTO worktrees (id, project_id, machine_id, worktree_path, branch_name, status,
                                 agent_session_id)
@@ -276,7 +280,7 @@ fn seed_worktree(hub: &Hub, machine: &str, project: &str, status: &str) -> Resul
                 WORKTREE_BRANCH,
             )
             .await?;
-            assert_eq!(recorded, Some(Some(owner)));
+            assert_eq!(recorded, Some(owner));
             Ok(())
         })
 }
@@ -297,7 +301,7 @@ fn assert_worktree_admitted(session: &str, external: &str) -> Result<()> {
     if session != SESSION {
         hub.session(session, external, NODE, "claude", NODE_PROJECT)?;
     }
-    seed_worktree(&hub, NODE, NODE_PROJECT, "active")?;
+    seed_worktree(&hub, NODE, NODE_PROJECT, "active", Some(SESSION))?;
     let node = Arc::new(Node {
         root: Some(WORKTREE),
         ..Node::default()
@@ -305,7 +309,6 @@ fn assert_worktree_admitted(session: &str, external: &str) -> Result<()> {
     let delivery = remote_tool_at(
         WORKTREE,
         session,
-        external,
         "Bash",
         json!({"command": "bash ./fixture.sh"}),
     )?;
@@ -339,7 +342,7 @@ fn wrong_machine_wrong_project_and_ended_worktree_cwds_are_refused() -> Result<(
     ] {
         let hub = Hub::new(Some(HUB))?;
         hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
-        seed_worktree(&hub, machine, project, status)?;
+        seed_worktree(&hub, machine, project, status, None)?;
         let node = Arc::new(Node {
             root: Some(WORKTREE),
             ..Node::default()
@@ -347,7 +350,6 @@ fn wrong_machine_wrong_project_and_ended_worktree_cwds_are_refused() -> Result<(
         let delivery = remote_tool_at(
             WORKTREE,
             SESSION,
-            EXTERNAL,
             "Bash",
             json!({"command": "bash ./fixture.sh"}),
         )?;
@@ -379,7 +381,7 @@ fn assert_linked_path_evaluates(registered: bool) -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     hub.session(SESSION, EXTERNAL, NODE, "claude", NODE_PROJECT)?;
     if registered {
-        seed_worktree(&hub, NODE, NODE_PROJECT, "active")?;
+        seed_worktree(&hub, NODE, NODE_PROJECT, "active", Some(SESSION))?;
     }
     let node = Arc::new(Node {
         linked_worktree: true,
