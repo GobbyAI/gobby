@@ -1,4 +1,4 @@
-//! Offline verification of an extracted node release bundle.
+//! Fetch and verify signed node releases.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 mod archive;
+pub mod download;
 pub use archive::{BundleStageError, SignedArchive};
 
 #[cfg(test)]
