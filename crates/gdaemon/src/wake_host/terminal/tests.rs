@@ -142,6 +142,8 @@ struct Pane {
     /// Fires once, after the first text write.
     after_paste: StdMutex<Option<Interrupt>>,
     after_first_delete: StdMutex<Option<Interrupt>>,
+    uncertain_delete: AtomicBool,
+    uncertain_enter: AtomicBool,
     /// Fires once, on the first foreground read.
     on_foreground: StdMutex<Option<Interrupt>>,
     /// Fires once, on the first turn read.
@@ -353,6 +355,11 @@ impl Runtime for Pane {
                     ) {
                         if step.payload == "delete" {
                             self.take_and_fire(&self.after_first_delete).await;
+                            if self.uncertain_delete.swap(false, Ordering::SeqCst) {
+                                return Ok(Delivery::Uncertain {
+                                    detail: "fixture lost the delete receipt".into(),
+                                });
+                            }
                         }
                         return Ok(Delivery::Delivered);
                     }
@@ -362,6 +369,12 @@ impl Runtime for Pane {
                     ledger.observe_write(&id, Origin::Daemon, step, true, 0.0);
                     ledger.record_submit(&id, true);
                     self.launch_entered.notify_one();
+                    if self.uncertain_enter.load(Ordering::SeqCst) {
+                        ledger.block(&id, BlockReason::Gap);
+                        return Ok(Delivery::Uncertain {
+                            detail: "fixture lost the enter receipt".into(),
+                        });
+                    }
                 }
                 Kind::Input => {
                     self.ledger
@@ -475,6 +488,8 @@ impl Rig {
                 foreground_reads: AtomicUsize::new(0),
                 after_paste: StdMutex::default(),
                 after_first_delete: StdMutex::default(),
+                uncertain_delete: AtomicBool::new(false),
+                uncertain_enter: AtomicBool::new(false),
                 on_foreground: StdMutex::default(),
                 on_turn: StdMutex::default(),
                 hold_turn: AtomicBool::new(false),
@@ -1213,13 +1228,111 @@ async fn an_idle_spawned_seat_wipes_an_opaque_composer_before_wake() -> Result<(
 #[tokio::test]
 async fn a_spawned_wake_withholds_enter_when_the_turn_opens_after_paste() -> Result<()> {
     let rig = Rig::new().await?;
-    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    let (session, terminal) = spawned_seat_with_opaque_composer(&rig).await?;
     Pane::arm(&rig.pane.after_paste, Interrupt::Turn(Some(true)));
 
     assert_ne!(rig.dispatch(session).await?, delivered());
     let mut expected = blind_wipe_keys();
     expected.push((Kind::Text, WAKE_PROMPT.to_owned()));
     assert_eq!(rig.pane.writes(), expected);
+    assert!(rig.sent_at(session).await?.is_none());
+
+    rig.pane.fire(Interrupt::Turn(Some(false))).await;
+    // Model recovered exact held-text evidence by restoring the pane's recorded text.
+    let text = rig
+        .pane
+        .frame
+        .lock()
+        .unwrap()
+        .clone()
+        .context("held prompt")?;
+    let key = terminal.to_string();
+    let mut ledger = rig.pane.ledger.lock().await;
+    ledger.release(&key);
+    ledger.observe_write(
+        &key,
+        Origin::Daemon,
+        &Step {
+            kind: Kind::Text,
+            payload: text,
+            submit: false,
+        },
+        true,
+        0.0,
+    );
+    drop(ledger);
+    rig.pane.unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(rig.ledger(terminal).await, held_wake());
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    expected.push((Kind::Key, "enter".into()));
+    assert_eq!(
+        rig.pane.writes(),
+        expected,
+        "the prompt is written only once"
+    );
+    assert!(rig.sent_at(session).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_restarts_a_wipe_after_a_definitely_unwritten_enter() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    Pane::arm(&rig.pane.after_paste, Interrupt::Turn(Some(true)));
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut expected = blind_wipe_keys();
+    expected.push((Kind::Text, WAKE_PROMPT.to_owned()));
+    assert_eq!(rig.pane.writes(), expected);
+
+    rig.pane.fire(Interrupt::Turn(Some(false))).await;
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    expected.extend(blind_wipe_keys());
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_restarts_after_an_uncertain_wipe_key() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_delete.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut expected = vec![(Kind::Key, "insert".into()), (Kind::Key, "delete".into())];
+    assert_eq!(rig.pane.writes(), expected);
+
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    expected.extend(blind_wipe_keys());
+    expected.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawned_wake_quarantines_after_one_uncertain_enter_retry() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = spawned_seat_with_opaque_composer(&rig).await?;
+    rig.pane.uncertain_enter.store(true, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut attempt = blind_wipe_keys();
+    attempt.extend(wake_typed());
+    assert_eq!(rig.pane.writes(), attempt);
+
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    let mut two_attempts = attempt.clone();
+    two_attempts.extend(attempt);
+    assert_eq!(rig.pane.writes(), two_attempts);
+
+    rig.pane.uncertain_enter.store(false, Ordering::SeqCst);
+    assert_ne!(rig.dispatch(session).await?, delivered());
+    assert_eq!(rig.pane.writes(), two_attempts);
+    assert_eq!(
+        rig.attention(session)
+            .await?
+            .and_then(|(_, reason, _)| reason)
+            .as_deref(),
+        Some("wake_submit_uncertain")
+    );
     assert!(rig.sent_at(session).await?.is_none());
     Ok(())
 }
