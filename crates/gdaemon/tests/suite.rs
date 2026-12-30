@@ -559,6 +559,9 @@ mod oneshot_start_proof;
 #[path = "oneshot_status_read.rs"]
 mod oneshot_status_read;
 
+#[path = "oneshot_ui.rs"]
+mod oneshot_ui;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 

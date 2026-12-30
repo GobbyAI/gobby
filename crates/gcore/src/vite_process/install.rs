@@ -8,6 +8,23 @@ use crate::json::Json;
 
 type Members = [(String, Json)];
 
+/// An `npm` run that the web UI needs.
+#[derive(Debug)]
+pub struct InstallPlan {
+    /// Python's text, which names the first three differences.
+    pub reason: String,
+    /// `ci` or `install`.
+    pub verb: &'static str,
+}
+
+/// The dependencies' install plan for the command line, or `None` when `node_modules` matches.
+pub fn install_plan(_web_dir: &Path) -> Option<InstallPlan> {
+    Some(InstallPlan {
+        reason: "not implemented".to_owned(),
+        verb: "install",
+    })
+}
+
 /// Why the dependencies must be installed and the `npm` command that does it, or `None` when
 /// `node_modules` matches.
 pub(super) fn plan(web_dir: &Path) -> Option<(String, &'static str)> {

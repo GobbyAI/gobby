@@ -174,6 +174,39 @@ fn apply(
     verified
 }
 
+/// Put `proposed` in place of the `recorded` route: `_replace_route`
+/// (`src/gobby/ui_exposure.py`). The recorded route goes first and comes back when the new
+/// one fails.
+pub fn replace_route(
+    _command: &Path,
+    _daemon_port: u16,
+    _recorded: Option<ExposureRoute>,
+    proposed: ExposureRoute,
+    _persist: impl FnOnce() -> Result<(), String>,
+) -> Result<ExposureResult, ExposureError> {
+    Err(ExposureError {
+        route: proposed,
+        reason: "not implemented".to_owned(),
+    })
+}
+
+/// What Tailscale serves for one recorded route now.
+#[derive(Debug)]
+pub struct RouteStatus {
+    /// The route's address, or why it is degraded.
+    pub result: Result<String, String>,
+    /// Whether Funnel is active on the port, when Tailscale could be read.
+    pub funnel: Option<bool>,
+}
+
+/// Compare one recorded route with the live state. Changes nothing.
+pub fn route_status(_command: &Path, _daemon_port: u16, _route: ExposureRoute) -> RouteStatus {
+    RouteStatus {
+        result: Err("not implemented".to_owned()),
+        funnel: None,
+    }
+}
+
 /// Remove one owned route and persist the intent after verification. On failure,
 /// try to restore the old handler if its path and port are still safe to use.
 pub fn remove_route(
