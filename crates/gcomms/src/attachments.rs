@@ -63,7 +63,7 @@ mod scoped_list;
 mod start;
 mod transcript;
 
-pub use start::{AttachmentStart, TranscriptPoint};
+pub use start::{AttachmentStart, TELEGRAM_AGENT_TARGET_STARTS, TranscriptPoint};
 pub use transcript::{TranscriptBinding, TranscriptBindingGuard};
 pub mod tools;
 
@@ -510,8 +510,10 @@ impl ConversationBindings {
 
     /// Restores a Telegram channel's persisted targets as managed holders: each
     /// `telegram_agent_targets` entry whose key is `dm:<address>` or `topic:<address>` with a
-    /// non-empty address and whose value is a session UUID. No session is checked here: the
-    /// live view checks each one when it is read (see the module's read path). Answers the
+    /// non-empty address and whose value is a session UUID, with the start of its transcript
+    /// mirror. No session's state is checked here: the live view checks each one when it is
+    /// read (see the module's read path). A target whose session cannot be read is not
+    /// restored, so its replies wait until the next restart or attach. Answers the
     /// restored session ids, first-seen order and without repeats, for the caller to
     /// reconcile through its status-transition handler. A non-Telegram channel restores
     /// nothing.
@@ -529,11 +531,13 @@ impl ConversationBindings {
             tracing::warn!(channel_id = %channel.id, error_kind = "restore_read", "targets not restored");
             return Vec::new();
         };
-        let Some(targets) = stored.as_ref().and_then(targets_of) else {
+        let Some(stored) = stored else {
+            return Vec::new();
+        };
+        let Some(targets) = targets_of(&stored) else {
             return Vec::new();
         };
         let mut restored = Vec::new();
-        let mut state = self.state();
         for (conversation_id, value) in targets {
             if !restorable(conversation_id) {
                 continue;
@@ -542,9 +546,17 @@ impl ConversationBindings {
             else {
                 continue;
             };
+            let start = self.restored_start(&stored, conversation_id, session_id);
+            let Ok(start) = start.await else {
+                tracing::warn!(%session_id, error_kind = "restore_read", "target not restored");
+                continue;
+            };
             let key = BindingKey::new(channel.id, conversation_id);
+            let mut state = self.state();
             state.set_holder(key.clone(), session_id);
             state.managed.insert(key);
+            state.restore_start(session_id, start);
+            drop(state);
             if !restored.contains(&session_id) {
                 restored.push(session_id);
             }

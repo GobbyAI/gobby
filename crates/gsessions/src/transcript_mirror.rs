@@ -60,6 +60,12 @@ pub trait TranscriptMirror: Send + Sync {
         session_id: &'a str,
     ) -> Effect<'a, Option<MirrorStart>>;
 
+    /// How long sent messages are kept, for replies that wait while no start can be read.
+    /// `None` keeps them waiting.
+    fn kept_for(&self) -> Option<TimeDelta> {
+        None
+    }
+
     fn hold_transcript_message<'a>(
         &'a self,
         session_id: &'a str,

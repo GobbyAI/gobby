@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::processor_effects::{self, Published};
 use crate::processor_transcripts::{
-    Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass,
+    Completion, PassOutcome, Progress, Registration, TurnLock, blocking, run_pass, save_completion,
 };
 use crate::processor_usage::store_counts;
 use crate::transcript_mirror::TranscriptMirror;
@@ -422,7 +422,7 @@ impl Processor {
                 return Ok(SessionFlushResult::flushed());
             }
             if let Some(published) = inner.finish_pending_turn(&registration) {
-                processor_effects::publish(inner.host.as_ref(), &registration, published).await;
+                inner.publish_completion(&registration, published).await;
                 return Ok(SessionFlushResult::flushed());
             }
             if inner.host.now() >= deadline {
@@ -565,8 +565,25 @@ impl Inner {
             self.cache_dir.clone(),
             source.to_owned(),
         );
+        // Read before the file, so an attachment made in between is seen by the first pass.
+        let start = match self.host.transcript_mirror() {
+            Some(mirror) => {
+                let session = session_id.to_string();
+                Some(mirror.transcript_mirror_start_offset(&session).await)
+            }
+            None => None,
+        };
+        let now = self.host.wall_clock();
         let progress = blocking(move || {
-            Progress::open(&open_path, &roots, &cache_dir, &open_source, session_id)
+            Progress::open(
+                &open_path,
+                &roots,
+                &cache_dir,
+                &open_source,
+                session_id,
+                start,
+                now,
+            )
         })
         .await?;
         let resumed = progress.stats.clone();
@@ -648,9 +665,17 @@ impl Inner {
             && pending
             && let Some(published) = self.finish_pending_turn(registration)
         {
-            processor_effects::publish(self.host.as_ref(), registration, published).await;
+            self.publish_completion(registration, published).await;
         }
         Ok(pass.caught_up)
+    }
+
+    /// Publishes the group a turn completion closed. The publication stands when the save
+    /// after it fails; the next pass saves again.
+    async fn publish_completion(&self, registration: &Registration, published: Published) {
+        let host = self.host.as_ref();
+        processor_effects::publish(host, registration, published).await;
+        let _ = save_completion(host, &self.cache_dir, registration).await;
     }
 
     async fn pass(

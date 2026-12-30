@@ -3186,6 +3186,9 @@ struct FakeMirror {
     fail_hold: Option<String>,
     /// Messages that can be neither mirrored nor held, with the hold's answer.
     stuck: Mutex<HashMap<String, MirrorError>>,
+    /// A message whose delivery never answers, and the signal that it was asked for.
+    unanswered: Mutex<Option<String>>,
+    asked: tokio::sync::Notify,
 }
 
 impl FakeMirror {
@@ -3204,6 +3207,11 @@ impl TranscriptMirror for FakeMirror {
     ) -> Effect<'a, ()> {
         Box::pin(async move {
             self.record(json!(["mirror", session_id, message_id, content, metadata]));
+            let unanswered = self.unanswered.lock().unwrap().as_deref() == Some(message_id);
+            if unanswered {
+                self.asked.notify_one();
+                std::future::pending::<()>().await;
+            }
             if self.stuck.lock().unwrap().contains_key(message_id) {
                 return Err(MirrorError::Failed("synthetic delivery failure".into()));
             }
@@ -4458,6 +4466,29 @@ async fn a_reply_that_cannot_be_handed_over_is_kept_until_it_can() {
         assert_eq!(fixture.position(), fixture.size());
         assert!(fixture.poll(&processor).await.is_empty());
     }
+}
+
+/// A session's end drops a flush that takes too long. The replies the flush had read stay due.
+#[tokio::test]
+async fn a_dropped_pass_loses_no_reply() {
+    let fixture = MirrorFixture::attached(&reply("history"));
+    let processor = fixture.register().await;
+    fixture.append(&(reply("slow") + &reply("later")));
+    *fixture.mirror().unanswered.lock().unwrap() = Some(assistant_id("slow"));
+    for pass in ["reading", "retrying"] {
+        tokio::select! {
+            result = processor.process(SESSION, false) => panic!("{pass}: {result:?}"),
+            () = fixture.mirror().asked.notified() => {}
+        }
+    }
+
+    *fixture.mirror().unanswered.lock().unwrap() = None;
+    assert_eq!(
+        fixture.poll(&processor).await,
+        [sent("slow"), sent("later")]
+    );
+    assert_eq!(fixture.position(), fixture.size());
+    assert!(fixture.poll(&processor).await.is_empty());
 }
 
 #[tokio::test]
