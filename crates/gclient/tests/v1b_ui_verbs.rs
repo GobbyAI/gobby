@@ -32,9 +32,6 @@ if [ -f "$GOBBY_HOME/exit-$1" ]; then exit "$(cat "$GOBBY_HOME/exit-$1")"; fi
 exit 0
 "#;
 
-const NO_WEB_DIR: &str = "Error: web/ source tree with package.json not found. \
-                          Run from a repo checkout or set ui.web_dir in config.\n";
-
 struct Machine {
     _root: TempDir,
     home: PathBuf,
@@ -550,7 +547,7 @@ fn dependencies_are_installed_first() {
         &format!("{reason}npm prints ci\nDependencies installed\n"),
         "",
     );
-    assert_eq!(machine.calls(), [install.clone()]);
+    assert_eq!(machine.calls(), [install.as_str()]);
 
     fs::write(machine.home.join("exit-ci"), "5").expect("exit code");
     for verb in ["install-deps", "build", "dev"] {
@@ -559,7 +556,7 @@ fn dependencies_are_installed_first() {
             &format!("{reason}npm prints ci\n"),
             "Failed to install dependencies\n",
         );
-        assert_eq!(machine.calls(), [install.clone()], "{verb}");
+        assert_eq!(machine.calls(), [install.as_str()], "{verb}");
     }
 
     fs::remove_file(machine.home.join("bin/npm")).expect("remove npm");
