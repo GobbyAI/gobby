@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -45,18 +45,26 @@ pub struct ComponentSwapRequest<'a> {
 const CLIENT_ALIAS: &str = "gobby";
 const CLIENT_ALIAS_SOURCE: &str = ".gobby-source-sha256";
 
-fn client_alias_enabled(bin_dir: &Path) -> io::Result<bool> {
+fn client_alias_source(bin_dir: &Path) -> io::Result<Option<String>> {
     // The naming cutover writes this stamp when it first publishes the alias.
-    match fs::symlink_metadata(bin_dir.join(CLIENT_ALIAS_SOURCE)) {
-        Ok(metadata) => {
-            require_owner_controlled(&metadata, false, 0o022).map_err(|error| {
-                io::Error::new(error.kind(), format!("{CLIENT_ALIAS_SOURCE}: {error}"))
-            })?;
-            Ok(true)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+    let path = bin_dir.join(CLIENT_ALIAS_SOURCE);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    require_owner_controlled(&metadata, false, 0o022)
+        .map_err(|error| io::Error::new(error.kind(), format!("{CLIENT_ALIAS_SOURCE}: {error}")))?;
+    let mut contents = String::new();
+    open_regular(&path)?.read_to_string(&mut contents)?;
+    let digest = contents.trim();
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{CLIENT_ALIAS_SOURCE}: expected a SHA-256 digest"),
+        ));
     }
+    Ok(Some(digest.to_owned()))
 }
 
 /// Before the naming cutover only `gclient` is required. Afterward the alias
@@ -71,13 +79,11 @@ fn check_client_alias_source(bin_dir: &Path, artifact_sha256: &str) -> io::Resul
     use std::os::unix::fs::MetadataExt;
 
     let bin_dir = trusted_bin_dir(bin_dir)?;
-    if !client_alias_enabled(&bin_dir)? {
-        return Ok(true);
-    }
     let _lock = GenerationLock::acquire(&bin_dir)?;
-    if !client_alias_enabled(&bin_dir)?
-        || fs::read_to_string(bin_dir.join(CLIENT_ALIAS_SOURCE))?.trim() != artifact_sha256
-    {
+    let Some(digest) = client_alias_source(&bin_dir)? else {
+        return Ok(true);
+    };
+    if digest != artifact_sha256 {
         return Ok(false);
     }
 
@@ -157,7 +163,7 @@ fn swap_component_locked(
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     check_component_stage(&bin_dir, directory, &source, staged)?;
     let refresh_alias =
-        refresh_client_alias && name == "gclient" && client_alias_enabled(&bin_dir)?;
+        refresh_client_alias && name == "gclient" && client_alias_source(&bin_dir)?.is_some();
     let mut progress = PromotionProgress::retain_with_lock(lock, &[name], 1)?;
 
     let mut report = SwapReport::default();
