@@ -557,7 +557,7 @@ mod windows_sweep {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
-    use windows_sys::Win32::Storage::FileSystem::DELETE;
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_LIST_DIRECTORY, FILE_TRAVERSE};
 
     use super::super::sweep_stale_stages;
     use crate::files_home::windows::nt;
@@ -627,6 +627,33 @@ mod windows_sweep {
         assert!(fs::symlink_metadata(&linked).is_ok());
         assert_eq!(fs::read(target.join("payload")).unwrap(), b"staged");
         assert_eq!(fs::read(&file).unwrap(), b"file");
+    }
+
+    #[test]
+    fn removal_of_a_deeply_nested_stage_needs_no_deep_stack() {
+        const LEVELS: usize = 4_000;
+        let root = tempfile::tempdir().unwrap();
+        let deep = stage(root.path(), "deep");
+        let access = FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+        let name = nt::entry_name("d".as_ref()).unwrap();
+        // Built below held handles, because the full path is too long for the path functions.
+        let mut level = held_handle("deep stage", &deep, access);
+        for _ in 0..LEVELS {
+            level = nt::create_private_folder_at(&level, &name, access).unwrap();
+        }
+        drop(level);
+
+        let held = held_handle("deep stage", &deep, DELETE);
+        // Fewer than 70 bytes of stack for each level.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || nt::delete_tree(&held))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+
+        assert!(!deep.exists());
     }
 
     #[test]
