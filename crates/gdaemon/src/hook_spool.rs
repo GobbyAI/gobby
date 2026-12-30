@@ -200,16 +200,20 @@ pub(crate) async fn quarantine(
             path.file_stem().unwrap_or_default().to_string_lossy(),
             uuid::Uuid::new_v4()
         );
-        let meta = directory.join(format!("{stem}.meta.json"));
+        let payload = format!("{stem}.json");
+        let meta = directory.join(format!("{payload}.meta.json"));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&meta)?;
-        file.write_all(&serde_json::to_vec(&json!({"reason":reason}))?)?;
+        file.write_all(&serde_json::to_vec(&json!({
+            "reason": reason,
+            "quarantined_at": chrono::Utc::now().to_rfc3339(),
+        }))?)?;
         file.sync_all()?;
         boundary(&path, "quarantine");
-        fs::rename(&claim.path, directory.join(format!("{stem}.json")))?;
+        fs::rename(&claim.path, directory.join(payload))?;
         File::open(&directory)?.sync_all()?;
         File::open(claim.path.parent().context("claim has no parent")?)?.sync_all()?;
         Ok::<_, anyhow::Error>(true)

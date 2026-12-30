@@ -87,7 +87,8 @@ async fn node_quarantine_retention_only_removes_expired_pairs() -> Result<()> {
     fs::write(&path, br#"{"hook_type":"PreToolUse"}"#)?;
     let (live, _, _) = read_envelope(&path)?;
     let anchor = SystemTime::now();
-    prune_quarantined_hooks(&ledger, anchor + Duration::from_secs(23 * 3600)).await?;
+    let policy = QuarantinePolicy::from_settings(&BTreeMap::new());
+    prune_quarantined_hooks(&ledger, anchor + Duration::from_secs(23 * 3600), policy).await?;
     for entry in &pair {
         assert!(
             entry.path().try_exists()?,
@@ -95,7 +96,7 @@ async fn node_quarantine_retention_only_removes_expired_pairs() -> Result<()> {
         );
     }
 
-    prune_quarantined_hooks(&ledger, anchor + Duration::from_secs(25 * 3600)).await?;
+    prune_quarantined_hooks(&ledger, anchor + Duration::from_secs(25 * 3600), policy).await?;
     for entry in &pair {
         assert!(
             !entry.path().try_exists()?,

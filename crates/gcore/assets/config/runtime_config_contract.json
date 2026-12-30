@@ -3831,6 +3831,42 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": 3600,
+      "description": "Seconds between node-local hook quarantine retention passes.",
+      "key": "hooks.quarantine_interval_seconds",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 86400,
+      "description": "Age in seconds before node-local quarantined hook files can be pruned.",
+      "key": "hooks.quarantine_retention_seconds",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
+      "default": 100000,
+      "description": "Maximum entries examined per node-local hook quarantine retention pass.",
+      "key": "hooks.quarantine_scan_limit",
+      "machineExport": true,
+      "namespace": "hooks",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 4,
       "description": "Threads that all pane proofs of native hooks may hold together. While each of them hangs, a further proof starts none and the stored pane stays as it is. A change needs a daemon restart. Python does not read it.",
       "key": "hooks.terminal_probe_max_threads",

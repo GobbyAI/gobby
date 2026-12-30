@@ -2364,6 +2364,30 @@
       "activation": "restart_required",
       "export": "plain",
       "identityField": null,
+      "key": "hooks.quarantine_interval_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_retention_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
+      "key": "hooks.quarantine_scan_limit",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "restart_required",
+      "export": "plain",
+      "identityField": null,
       "key": "hooks.terminal_probe_max_threads",
       "public": "plain",
       "removed": false
