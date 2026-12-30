@@ -16,15 +16,23 @@ const INVALID_PAYLOAD: &str = "invalid_payload";
 const NO_PROJECT_ROOT: &str = "no_project_root";
 const OUTSIDE: &str = "outside";
 
+struct RegisteredCheckout<'a> {
+    root: &'a Path,
+    directory: &'a std::os::fd::OwnedFd,
+    project: uuid::Uuid,
+}
+
 /// The Files receiver for paths within the current project root. The command dispatcher
 /// remains unchanged while the linked-checkout proof and receiver admission are built.
 fn read_files(
+    checkout: RegisteredCheckout<'_>,
     cwd: &Path,
     home: &Path,
     gobby_home: &Path,
     temp_dir: &Path,
     query: FilesQuery,
 ) -> Result<CheckoutReadResult, &'static str> {
+    let _ = (checkout.root, checkout.directory, checkout.project);
     if !cwd.is_absolute()
         || query.paths.len() > 1_000
         || query.read_limit.is_some_and(|limit| limit > REPLY_BUDGET)

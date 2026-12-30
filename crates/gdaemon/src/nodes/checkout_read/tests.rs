@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+use super::RegisteredCheckout;
 use super::read_files;
 use crate::node_commands::checkout_read::{CheckoutReadResult, EntryKind, FilesQuery};
+use crate::nodes::agents::checkouts::hold_registered_root;
 
 const PROJECT_ID: &str = "22000000-0000-4000-8000-000000000002";
 
@@ -13,6 +15,7 @@ struct Fixture {
     root: PathBuf,
     home: PathBuf,
     temp_dir: PathBuf,
+    directory: std::os::fd::OwnedFd,
 }
 
 impl Fixture {
@@ -31,11 +34,14 @@ impl Fixture {
             root.join(".gobby/project.json"),
             serde_json::json!({"id": PROJECT_ID}).to_string(),
         )?;
+        let directory = hold_registered_root(&home, &root, PROJECT_ID.parse()?)
+            .expect("hold the registered checkout");
         Ok(Self {
             _temporary: temporary,
             root,
             home,
             temp_dir,
+            directory,
         })
     }
 
@@ -46,6 +52,11 @@ impl Fixture {
         read_limit: Option<u64>,
     ) -> Result<CheckoutReadResult, &'static str> {
         read_files(
+            RegisteredCheckout {
+                root: &self.root,
+                directory: &self.directory,
+                project: PROJECT_ID.parse().expect("fixture project UUID"),
+            },
             cwd,
             &self.home,
             &self.home.join(".gobby"),
@@ -138,5 +149,58 @@ fn distinguishes_invalid_cwd_from_directory_without_a_project() -> Result<()> {
         fixture.read(&fixture.temp_dir, &[], None),
         Err("no_project_root")
     );
+    Ok(())
+}
+
+#[test]
+fn checkout_facts_stop_at_the_registered_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::remove_dir(fixture.root.join(".git"))?;
+    let parent = fixture.root.parent().expect("checkout fixture parent");
+    fs::create_dir(parent.join(".git"))?;
+    let file = fixture.root.join("src/file");
+    fs::write(&file, b"ok")?;
+
+    let reply = fixture
+        .read(&fixture.root, &[&file], Some(8))
+        .expect("read a file inside the registered root");
+    let entries = reply.files.expect("files result");
+    assert_eq!(entries[0].kind, EntryKind::File);
+    assert_eq!(entries[0].data.as_deref(), Some("b2s="));
+    assert_eq!(entries[0].checkout_root, None);
+    assert_eq!(entries[0].git_common_dir, None);
+    Ok(())
+}
+
+#[test]
+fn replacement_root_cannot_borrow_the_held_checkout_identity() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::rename(&fixture.root, fixture.root.with_extension("previous"))?;
+    fs::create_dir_all(fixture.root.join(".gobby"))?;
+    fs::write(
+        fixture.root.join(".gobby/project.json"),
+        serde_json::json!({"id": PROJECT_ID}).to_string(),
+    )?;
+    let replacement = fixture.root.join("file");
+    fs::write(&replacement, b"replacement checkout")?;
+
+    assert_eq!(
+        fixture.read(&fixture.root, &[&replacement], Some(32)),
+        Err("outside")
+    );
+    Ok(())
+}
+
+#[test]
+fn cwd_cannot_switch_projects_below_the_registered_root() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let nested = fixture.root.join("src");
+    fs::create_dir(nested.join(".gobby"))?;
+    fs::write(
+        nested.join(".gobby/project.json"),
+        serde_json::json!({"id": "22000000-0000-4000-8000-000000000003"}).to_string(),
+    )?;
+
+    assert_eq!(fixture.read(&nested, &[], None), Err("outside"));
     Ok(())
 }
