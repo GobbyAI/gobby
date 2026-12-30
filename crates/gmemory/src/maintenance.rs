@@ -599,21 +599,11 @@ impl Maintenance {
         };
         // A caller without a limit keeps the rebuild's own cap.
         let limit = arguments["limit"].as_i64();
-        let result = match self.prepare_graph().await {
-            Ok(Some(run)) => {
-                let run = match limit {
-                    Some(limit) => run.with_limit(limit),
-                    None => run,
-                };
-                self.run_graph(run, project, None).await
-            }
+        match self.run_graph_tool(project, limit).await {
+            Ok(Some(report)) => json!({"success": true, "result": report}),
             Ok(None) => {
-                return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
+                json!({"success": false, "error": "KnowledgeGraphService not initialized"})
             }
-            Err(_) => return json!({"success": false, "error": "Knowledge graph rebuild failed"}),
-        };
-        match result {
-            Ok(report) => json!({"success": true, "result": report}),
             Err(_) => json!({"success": false, "error": "Knowledge graph rebuild failed"}),
         }
     }
