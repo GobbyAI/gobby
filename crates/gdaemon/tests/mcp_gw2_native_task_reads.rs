@@ -279,6 +279,91 @@ fn unbound_operator_runs_native_task_reads_and_writes_without_python() {
 }
 
 #[test]
+fn ordinary_browser_runs_native_task_reads_without_a_logical_session() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use gobby_daemon::front_door::admission::cookie::{SESSION_COOKIE, token_hash};
+    use std::time::Duration;
+
+    let harness = harness(true);
+    seed_tasks(&harness);
+    let user = operator_identity(&harness).user_id;
+    let cookie = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    harness.execute(
+        "INSERT INTO auth_sessions (id, user_id, token_hash, expires_at)
+         VALUES (gen_random_uuid(), $1::text::uuid, $2, now() + interval '1 hour')",
+        &[&user, &token_hash(&cookie)],
+    );
+
+    let mut headers = vec![("cookie", format!("{SESSION_COOKIE}={cookie}"))];
+    let initialize = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "browser-fixture", "version": "1"},
+        },
+    });
+    let wait = Duration::from_secs(30);
+    let (status, response_headers, body) = harness
+        .mcp_exchange("POST", &headers, Some(&initialize), wait)
+        .context("browser initialize timed out")?;
+    assert_eq!(status, 200, "browser initialize answered {body}");
+    let transport = response_headers
+        .into_iter()
+        .find_map(|(name, value)| (name == "mcp-session-id").then_some(value))
+        .context("browser initialize omitted the transport session")?;
+    headers.push(("mcp-session-id", transport));
+
+    let initialized = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&initialized), wait)
+        .context("browser initialized notification timed out")?;
+    assert_eq!(
+        status, 202,
+        "browser initialized notification answered {body}"
+    );
+
+    let read = json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "call_tool", "arguments": {
+            "server_name": TASKS, "tool_name": GET_TASK,
+            "arguments": {"task_id": TASK, "brief": true},
+        }},
+    });
+    let (status, _, body) = harness
+        .mcp_exchange("POST", &headers, Some(&read), wait)
+        .context("browser task read timed out")?;
+    assert_eq!(status, 200, "browser task read answered {body}");
+    assert_eq!(
+        python_reads(&harness),
+        0,
+        "Python handled the browser task read"
+    );
+    let reply: Value = serde_json::from_str(
+        body.lines()
+            .find_map(|line| line.strip_prefix("data:").map(str::trim))
+            .unwrap_or(body.trim()),
+    )
+    .context("browser task read must return JSON-RPC")?;
+    let result = &reply["result"];
+    assert_eq!(
+        result["isError"], false,
+        "browser task read returned {reply}"
+    );
+    let task: Value = serde_json::from_str(
+        result["content"][0]["text"]
+            .as_str()
+            .context("browser task read omitted the task text")?,
+    )?;
+    assert_eq!(task["id"], TASK);
+    harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn native_get_task_returns_a_large_record_inline_and_offloaded() {
     let harness = harness(true);
     let agent = harness.agent_session(SEED_PROJECT_ID);
