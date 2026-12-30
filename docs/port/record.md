@@ -12206,3 +12206,13 @@ Native memory reads over REST still depend on Python for verified Session caller
 - Memory keeps serving while the graph or its credential is unavailable, as in Python. A PostgreSQL, write-fence or lease failure still keeps admission closed. The repair that a graph outage skipped is started by the retry in the reconcile job (gobby#23479's part of #27576), so this change does not go live without that retry.
 - Difference from Python: graph search checks every entity against PostgreSQL. It drops an entity whose links lead to no current memory the caller may see; an entity of the caller's project without a memory link stays.
 - Difference from Python: graph search returns a global entity once PostgreSQL confirms a current global memory for it. Python asks the graph for global entities and then loses them, because its filter expects a null project.
+
+### Native `gobby cutover` (#27375)
+
+- The verb is dormant: Python's `gobby cutover` stays the live path until the coordinator switches it. It builds, proves, stops, promotes and starts in the order of `src/gobby/cli/cutover.py`.
+- Every refusal prints `Error: <message>` with exit 1. Python 0.9.0 at the recorded head let `CutoverError` escape as a traceback.
+- The candidate `gdaemon` runs its own `start-proof` and `handoff-guard`. A failed gmcp, gterm or gclient promotion after the start exits 0 and names `gobby install <name>`.
+- Cargo gets the resolved target directory explicitly: `CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`, relative to the working directory, else `target` in the workspace. Python's sandbox route is left out, because a spawned agent may not cut over.
+- An invalid `bootstrap.yaml` refuses before the build. Python goes on and is refused later.
+- The caller's authority is checked before the build, right before the stop and after it.
+- A gmcp, gterm or gclient that already came from the built artifact is left alone. Python also writes its hash and version stamps again.

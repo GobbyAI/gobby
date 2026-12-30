@@ -59,6 +59,7 @@ impl Fixture {
                 search_path: None,
                 session: None,
                 daemon_url: Some(daemon_url.into()),
+                cargo_target_dir: None,
             },
             root,
             port: Url::parse(daemon_url)?

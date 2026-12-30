@@ -285,6 +285,7 @@ impl Fixture {
                 bin_dir,
                 session: None,
                 daemon_url: None,
+                cargo_target_dir: None,
             },
         })
     }
