@@ -11,7 +11,7 @@ use gobby_core::pid_file::CheckedDaemonIdentity;
 use super::super::daemon_probe::{listener_owner, ListenerOwner, HEALTH_PATH};
 use super::super::operator::{probe::Probe, OperatorClient, OperatorOutput};
 use super::super::operator_dispatch::OperatorContext;
-use super::super::protected_runs::clear_protected_runs;
+use super::super::protected_runs::clear_proved_runs;
 use super::super::{start, stop};
 use super::{
     answer, await_replacement, request, Halt, Options, Replacement, HEALTH_TIMEOUT, LEFT_ALONE,
@@ -118,6 +118,16 @@ struct Route<'a> {
 }
 
 impl Route<'_> {
+    /// Both waits can be long, so this runs before every request that carries the key.
+    async fn prove(&self) -> Result<(), String> {
+        let current = serving_daemon(self.pid_file, self.bootstrap.daemon_port).await?;
+        if current.as_ref() == Some(&self.identity) {
+            Ok(())
+        } else {
+            Err("the daemon identity changed before the restart".into())
+        }
+    }
+
     async fn restart(
         &self,
         options: &Options,
@@ -125,8 +135,9 @@ impl Route<'_> {
         output: &mut OperatorOutput,
     ) -> Result<(), Halt> {
         // The route skips its own check under --force, so an unknown answer is reported here.
-        if !clear_protected_runs(
+        if !clear_proved_runs(
             &self.client,
+            async || self.prove().await,
             options.force,
             options.wait,
             |message, error| stop::step(output, message, error),
@@ -138,15 +149,7 @@ impl Route<'_> {
             return Ok(());
         }
         let backend_pid = request(options.wait, output, async || {
-            // The wait can be long. The key goes only to the daemon that was proved.
-            let current = serving_daemon(self.pid_file, self.bootstrap.daemon_port)
-                .await
-                .map_err(Halt::Refused)?;
-            if current.as_ref() != Some(&self.identity) {
-                return Err(Halt::Refused(
-                    "the daemon identity changed before the restart".into(),
-                ));
-            }
+            self.prove().await.map_err(Halt::Refused)?;
             let reply = self
                 .client
                 .restart(options.force, options.terminals, RESTART_TIMEOUT)

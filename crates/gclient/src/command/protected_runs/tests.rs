@@ -1,5 +1,7 @@
 use std::future::pending;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -9,7 +11,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{clear_protected_runs, clear_with_probe};
+use super::{clear_protected_runs, clear_proved_runs, clear_with_probe};
 use crate::command::operator::probe::Probe;
 use crate::command::operator::OperatorClient;
 
@@ -135,10 +137,10 @@ async fn wait_refuses_an_unreadable_list() {
 async fn wait_refuses_a_list_that_becomes_unreadable() {
     let mut probes = [
         answered(active_run()),
-        Probe::Answered {
+        Ok(Probe::Answered {
             status: StatusCode::OK,
             body: None,
-        },
+        }),
     ]
     .into_iter();
     let mut output = Vec::new();
@@ -190,11 +192,11 @@ async fn a_gated_worker_report_does_not_prove_native_runs_are_clear() {
     }
 }
 
-fn answered(runs: Value) -> Probe {
-    Probe::Answered {
+fn answered(runs: Value) -> Result<Probe, String> {
+    Ok(Probe::Answered {
         status: StatusCode::OK,
         body: Some(json!({"runs": runs})),
-    }
+    })
 }
 
 fn active_run() -> Value {
@@ -203,6 +205,68 @@ fn active_run() -> Value {
         "elapsed_seconds": 3_725.25,
         "remaining_seconds": 12_475.75
     }])
+}
+
+#[tokio::test]
+async fn a_change_between_two_polls_sends_no_second_request() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind fixture listener");
+    let client = OperatorClient::new(
+        &format!("http://{}", listener.local_addr().expect("fixture address")),
+        Some("fixture-local-token"),
+    )
+    .expect("fixture client");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&connections);
+    // The listener stays open, so a second poll would be counted.
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.expect("accept fixture request");
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            while line != "\r\n" {
+                line.clear();
+                let count = reader.read_line(&mut line).await.expect("read headers");
+                assert_ne!(count, 0, "request headers ended early");
+            }
+            let body = json!({"runs": active_run()}).to_string();
+            let message = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream
+                .write_all(message.as_bytes())
+                .await
+                .expect("send fixture response");
+        }
+    });
+    let mut proofs = [Ok(()), Err("the daemon identity changed".to_owned())].into_iter();
+    let mut output = Vec::new();
+    let admitted = clear_proved_runs(
+        &client,
+        async || proofs.next().expect("two proofs"),
+        false,
+        true,
+        |line, error| {
+            // The first answer is in, so only the poll interval is left to skip.
+            if line.starts_with("Waiting for") {
+                tokio::time::pause();
+            }
+            output.push((line.to_owned(), error));
+        },
+    )
+    .await;
+    server.abort();
+    assert!(!admitted, "{output:?}");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert!(
+        output
+            .last()
+            .is_some_and(|(line, error)| *error && line.contains("identity changed")),
+        "{output:?}"
+    );
 }
 
 #[tokio::test]

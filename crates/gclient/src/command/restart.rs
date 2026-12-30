@@ -274,6 +274,8 @@ enum Answer {
     /// A protected run or a pending handoff holds the restart, so `--wait` asks again.
     Held(String),
     Refused(String),
+    /// The daemon accepted, but its answer leaves nothing to confirm against.
+    Unconfirmed(String),
 }
 
 fn answer(status: StatusCode, body: Option<&Value>) -> Answer {
@@ -289,7 +291,9 @@ fn answer(status: StatusCode, body: Option<&Value>) -> Answer {
             if named.is_some() || pid.is_some_and(Value::is_null) {
                 Answer::Accepted { backend_pid: named }
             } else {
-                Answer::Refused("the daemon named no valid retiring process".into())
+                Answer::Unconfirmed(format!(
+                    "{UNCONFIRMED}: the daemon named no valid retiring process"
+                ))
             }
         }
         (StatusCode::OK, Some("already_restarting"))
@@ -320,6 +324,7 @@ async fn request(
                 return Ok(backend_pid);
             }
             Answer::Refused(reason) => return Err(Halt::Refused(reason)),
+            Answer::Unconfirmed(reason) => return Err(Halt::Unconfirmed(reason)),
             Answer::Held(reason) if !wait => {
                 return Err(Halt::Refused(format!(
                     "{reason}; use --wait to defer or --force to interrupt"

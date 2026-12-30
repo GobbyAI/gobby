@@ -12111,7 +12111,11 @@ Native memory reads over REST still depend on Python for verified Session caller
 Differences from Python:
 
 - Every 503 on the restart route refuses. Python falls through to a full stop and start.
-- Before the operator key is sent, the client proves that the daemon holding the singleton is the only listener on its port.
+- Before the operator key is sent, the client proves that the daemon holding the singleton is the only listener on its port. It repeats the proof before every protected-run poll and every restart request, and a failed proof refuses also under `--force`.
 - When the daemon names no worker to retire, a restart counts as done only under a higher singleton generation and after readiness. Without one it exits 1, requested but unconfirmed. The old daemon can still answer as ready right after it accepted.
 - The operator's real `--force` value reaches the route. Python's CLI always sends true, because it holds the handoff guard itself.
 - When the protected-run list cannot be read, `--force` says so and goes on, for stop and restart alike, as in Python. Without it, also with `--wait`, both refuse (Josh, December 29, 2026).
+
+Owed before the native restart replaces Python's: a test of the stop followed by the start on an installed service unit, with a fake service manager.
+
+Follow-up: #27597.

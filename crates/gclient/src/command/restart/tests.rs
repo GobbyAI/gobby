@@ -1,5 +1,7 @@
 use std::net::Ipv4Addr;
 use std::path::Path;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -267,6 +269,8 @@ struct Fixture {
     context: OperatorContext,
     requests: Arc<Mutex<Vec<String>>>,
     identity: CheckedDaemonIdentity,
+    /// The next health answer comes from a new claim.
+    replace_at_health: Arc<AtomicBool>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -307,6 +311,8 @@ fi
 
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
+        let replace_at_health = Arc::new(AtomicBool::new(false));
+        let replace = Arc::clone(&replace_at_health);
         let server = tokio::spawn(async move {
             let mut successor_at = None;
             loop {
@@ -342,6 +348,10 @@ fi
                     "POST /api/admin/restart" => restart,
                     _ => ("404 Not Found", "{}"),
                 };
+                if path == "GET /api/health" && replace.swap(false, Ordering::SeqCst) {
+                    held.release();
+                    held = claim(&pid_file);
+                }
                 let accepted_restart = replaced && path == "POST /api/admin/restart";
                 seen.lock().expect("recorded requests").push(request);
                 reply(&mut stream, status, "", body).await;
@@ -356,12 +366,21 @@ fi
             context,
             requests,
             identity,
+            replace_at_health,
             server,
         })
     }
 
     async fn restart(&self, readiness: Duration) -> anyhow::Result<OperatorOutput> {
-        let admitted = run_with_admission(&[], &self.context, readiness, || None);
+        self.restart_with(&[], readiness).await
+    }
+
+    async fn restart_with(
+        &self,
+        arguments: &[String],
+        readiness: Duration,
+    ) -> anyhow::Result<OperatorOutput> {
+        let admitted = run_with_admission(arguments, &self.context, readiness, || None);
         Ok(timeout(Duration::from_secs(20), admitted).await?)
     }
 
@@ -473,6 +492,25 @@ async fn a_foreign_listener_never_gets_a_request() -> anyhow::Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_replaced_daemon_is_asked_nothing_more() -> anyhow::Result<()> {
+    for arguments in [&[][..], &["--wait".to_owned()], &["--force".to_owned()]] {
+        let fixture = Fixture::new(("200 OK", RESTARTING), false).await?;
+        fixture.replace_at_health.store(true, Ordering::SeqCst);
+        let output = fixture.restart_with(arguments, READINESS).await?;
+        assert_eq!(output.exit, 1, "{arguments:?}: {}", output.stdout);
+        assert!(
+            output.stderr.contains("the daemon identity changed"),
+            "{arguments:?}: {}",
+            output.stderr
+        );
+        assert_eq!(fixture.sent("/api/admin/"), 0, "{arguments:?}");
+        fixture.assert_no_local_change();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_full_restart_stops_first_and_records_a_restart() -> anyhow::Result<()> {
     // The fixture has no shutdown route, so the stop is refused and no start may follow.
     let fixture = Fixture::new(("200 OK", RESTARTING), false).await?;
@@ -547,7 +585,7 @@ async fn wait_asks_again_until_the_route_accepts() {
 fn only_an_explicit_null_means_no_worker() {
     let accepted = |body: serde_json::Value| match answer(StatusCode::OK, Some(&body)) {
         Answer::Accepted { backend_pid } => Some(backend_pid),
-        Answer::Held(_) | Answer::Refused(_) => None,
+        Answer::Held(_) | Answer::Refused(_) | Answer::Unconfirmed(_) => None,
     };
     assert_eq!(
         accepted(json!({"status": "restarting", "backend_pid": null})),
@@ -562,7 +600,15 @@ fn only_an_explicit_null_means_no_worker() {
         json!({"status": "restarting", "backend_pid": 0}),
         json!({"status": "restarting", "backend_pid": "7"}),
     ] {
-        assert_eq!(accepted(body.clone()), None, "{body}");
+        // The daemon has accepted, so the operator must not read a refusal.
+        assert!(
+            matches!(
+                answer(StatusCode::OK, Some(&body)),
+                Answer::Unconfirmed(reason)
+                    if reason.starts_with("The restart was requested but could not be confirmed")
+            ),
+            "{body}"
+        );
     }
 }
 
