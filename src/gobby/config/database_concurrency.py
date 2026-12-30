@@ -27,6 +27,11 @@ class DatabaseConcurrencyConfig(BaseModel):
         ge=1,
         description="Milliseconds a returned pool connection may spend resetting before discard.",
     )
+    serve_pool_acquire_timeout_ms: StrictInt = Field(
+        default=5000,
+        ge=1,
+        description="Milliseconds the native serve pool may spend acquiring a connection.",
+    )
     native_pool_share: StrictInt = Field(
         default=2,
         ge=2,

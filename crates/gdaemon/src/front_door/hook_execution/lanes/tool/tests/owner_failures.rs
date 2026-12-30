@@ -349,7 +349,7 @@ fn a_failed_tool_owner_logs_its_session_and_error_class_alone() -> anyhow::Resul
 
             let held = [pool.get().await?, pool.get().await?];
             assert_unavailable(tools.release_worktree_edit_calls(&event, &session).await);
-            assert_eq!(records.take(), one_line("error_class=pool timeout"));
+            assert_checkout_refusal(&records, "pool timeout", 2, true);
             drop(held);
 
             pool.get()
