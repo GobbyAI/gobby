@@ -19,6 +19,7 @@ pub(super) enum PathKind {
     ChangeDirectory,
     GitDirectory,
     WorkTree,
+    Pathspec { literal: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +51,7 @@ impl<'args> GitArgs<'args> {
             let global = match arg.as_str() {
                 "rev-parse" | "diff" | "ls-files" | "ls-tree" | "status" | "log"
                 | "check-ignore" | "merge-base" | "rev-list" => {
+                    check_read_arguments(remaining)?;
                     return Ok(Self {
                         globals,
                         command_args: remaining,
@@ -122,6 +124,7 @@ impl<'args> GitArgs<'args> {
                         PathKind::ChangeDirectory => continue,
                         PathKind::GitDirectory => "--git-dir",
                         PathKind::WorkTree => "--work-tree",
+                        PathKind::Pathspec { .. } => continue,
                     };
                     command
                         .arg(option)
@@ -136,6 +139,10 @@ impl<'args> GitArgs<'args> {
             .envs(clean_git_environment(std::env::vars_os()));
         Ok(command)
     }
+}
+
+fn check_read_arguments(_args: &[String]) -> Result<(), GitArgsError> {
+    Err(GitArgsError::InvalidPayload)
 }
 
 fn parse_path_operand<'args>(

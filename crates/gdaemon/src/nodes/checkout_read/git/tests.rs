@@ -9,28 +9,131 @@ fn args(values: &[&str]) -> Vec<String> {
 
 #[test]
 fn accepts_checkout_read_subcommands_and_globals() {
-    for subcommand in [
-        "rev-parse",
-        "diff",
-        "ls-files",
-        "ls-tree",
-        "status",
-        "log",
-        "check-ignore",
-        "merge-base",
-        "rev-list",
+    for command in [
+        &["rev-parse", "--show-toplevel"][..],
+        &["rev-parse", "--absolute-git-dir"],
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        &["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            "@{-1}^{commit}",
+        ],
+        &[
+            "rev-parse",
+            "--git-path",
+            "rebase-merge",
+            "--git-path",
+            "rebase-apply",
+        ],
+        &["diff", "HEAD", "--name-status"],
+        &["diff", "HEAD", "--stat"],
+        &[
+            "diff",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACDMRTUXB",
+        ],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "HEAD...MERGE_HEAD",
+        ],
+        &["diff", "-z", "--name-only", "--diff-filter=U"],
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--no-relative",
+            "--ignore-submodules=none",
+            "-z",
+            "--",
+            ":(top)dir/**",
+        ],
+        &[
+            "ls-files",
+            "-z",
+            "--full-name",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "file",
+        ],
+        &["ls-tree", "-r", "--name-only", "-z", "MERGE_HEAD"],
+        &["ls-tree", "--name-only", "HEAD", "--", "file"],
+        &["status", "--porcelain", "--untracked-files=no"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            "file",
+        ],
+        &["log", "-1", "--format=%ct", "--", "file"],
+        &["log", "-20", "--format=%H|%s"],
+        &["check-ignore", "--stdin", "-z"],
+        &["merge-base", "--is-ancestor", "HEAD", "refs/heads/topic"],
+        &["merge-base", "HEAD", "MERGE_HEAD"],
+        &[
+            "rev-list",
+            "HEAD",
+            "^refs/heads/base",
+            "^refs/heads/main",
+            "--",
+        ],
+        &[
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--no-renames",
+            "-z",
+            "--diff-merges=first-parent",
+            "CHERRY_PICK_HEAD",
+        ],
     ] {
-        let input = args(&[
+        let mut input = args(&[
             "--no-pager",
             "-c",
             "core.fsmonitor=false",
             "--literal-pathspecs",
             "--no-optional-locks",
-            subcommand,
         ]);
-        assert!(GitArgs::parse(&input).is_ok(), "{subcommand}");
+        input.extend(args(command));
+        assert!(GitArgs::parse(&input).is_ok(), "{}", command[0]);
     }
-    assert!(GitArgs::parse(&args(&["diff", "--output-indicator-new=+", "--", "file"])).is_ok());
+}
+
+#[test]
+fn rejects_unapproved_subcommand_options_and_ambiguous_operands() {
+    for command in [
+        &["diff", "--name-st"][..],
+        &["diff", "--output-indicator-new=+"],
+        &["diff", "--stat=arbitrary"],
+        &["diff", "file1", "file2"],
+        &["ls-files", "--cached=true"],
+        &["status", "--untracked-files=normal", "--porcelain"],
+        &["status", "--porcelain=v1", "unseparated-file"],
+        &["log", "-1", "--format=%B"],
+        &["check-ignore", "--std", "-z"],
+        &["merge-base", "--is-ancestor", "HEAD"],
+        &["rev-list", "HEAD", "--", "file"],
+        &["rev-parse", "--git-path", "other-name"],
+        &["diff-tree", "--name-only", "CHERRY_PICK_HEAD"],
+    ] {
+        assert!(matches!(
+            GitArgs::parse(&args(command)),
+            Err(GitArgsError::InvalidPayload)
+        ));
+    }
 }
 
 #[test]
@@ -126,6 +229,8 @@ fn command_uses_admitted_paths_and_git_working_directory_semantics() {
         "b",
         "--literal-pathspecs",
         "log",
+        "-1",
+        "--format=%ct",
         "--",
         "notes",
     ]);
@@ -149,20 +254,34 @@ fn command_uses_admitted_paths_and_git_working_directory_semantics() {
             (PathKind::ChangeDirectory, PathBuf::from("/checkout/a")),
             (PathKind::GitDirectory, PathBuf::from("/checkout/a/b")),
             (PathKind::WorkTree, PathBuf::from("/checkout/a/b")),
+            (
+                PathKind::Pathspec { literal: true },
+                PathBuf::from("/checkout/a/b")
+            ),
         ]
     );
     assert!(command.get_program() == OsStr::new("/node/bin/git"));
     assert_eq!(command.get_current_dir(), Some(Path::new("/checkout/a/b")));
     assert!(
         command.get_args().eq([
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "--git-dir",
             "/checkout/a/b/metadata",
             "--work-tree",
             "/checkout/a/b/tree",
             "--literal-pathspecs",
             "log",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-1",
+            "--format=%ct",
             "--",
-            "notes",
+            "/checkout/a/b/notes",
         ]
         .map(OsStr::new))
     );
@@ -181,7 +300,7 @@ fn command_refuses_unadmitted_and_relative_admission_results() {
         ["--git-dir", "blocked"],
         ["--work-tree", "blocked"],
     ] {
-        let input = args(&[globals[0], globals[1], "status"]);
+        let input = args(&[globals[0], globals[1], "status", "--porcelain"]);
         let parsed = GitArgs::parse(&input).unwrap();
         for admitted in [None, Some(PathBuf::from("still-relative"))] {
             assert!(matches!(
@@ -194,6 +313,28 @@ fn command_refuses_unadmitted_and_relative_admission_results() {
             ));
         }
     }
+}
+
+#[test]
+fn command_requires_admission_of_every_pathspec_after_the_boundary() {
+    let input = args(&["diff", "--name-only", "--", ":(top)dir/**", "--file"]);
+    let parsed = GitArgs::parse(&input).unwrap();
+    let mut seen = Vec::new();
+    let result = parsed.command(
+        Path::new("/node/bin/git"),
+        Path::new("/checkout"),
+        |operand, cwd| {
+            assert_eq!(operand.kind, PathKind::Pathspec { literal: false });
+            assert_eq!(cwd, Path::new("/checkout"));
+            seen.push(operand.path.to_owned());
+            (operand.path != Path::new("--file")).then(|| operand.path.to_owned())
+        },
+    );
+    assert!(matches!(result, Err(GitArgsError::Outside)));
+    assert_eq!(
+        seen,
+        [PathBuf::from(":(top)dir/**"), PathBuf::from("--file")]
+    );
 }
 
 #[test]
