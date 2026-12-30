@@ -10,6 +10,9 @@ use gobby_agents::unhealthy::process::{AgentProcess, ProcessIdentity, ProcessTab
 use super::stops::LOCK_PROBE;
 use super::*;
 
+#[path = "parked_kills.rs"]
+mod parked_kills;
+
 /// The pid every seeded run recorded.
 const PID: i32 = 4242;
 const STARTED: f64 = 100.0;

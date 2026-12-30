@@ -8,7 +8,7 @@ use gobby_agents::runs::store::HubRuns;
 use gobby_agents::runs::{AgentRunRow, RunRowRead};
 use gobby_agents::termination_authority::{STOP_ANY_SEAT, not_owned_refusal};
 use gobby_agents::termination_execution::{
-    Executed, Execution, NotPorted, Refusal, Stopped, kill_run, stop_run,
+    Executed, Execution, KillMode, NotPorted, Refusal, Stopped, kill_run, stop_run,
 };
 use gobby_agents::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -83,6 +83,8 @@ struct Call<'a> {
     definitions: Definitions,
     machine_id: Uuid,
     admission_closed: bool,
+    /// Whether a kill also ends the run.
+    stop: bool,
 }
 
 impl<'a> Call<'a> {
@@ -96,6 +98,7 @@ impl<'a> Call<'a> {
             definitions: Definitions::Plain,
             machine_id: MACHINE,
             admission_closed: false,
+            stop: true,
         }
     }
 
@@ -135,7 +138,11 @@ impl<'a> Call<'a> {
                 stop_run(execution, self.reach, self.processes, self.caller, run).await
             } else {
                 let (reach, processes) = (self.reach, self.processes);
-                kill_run(execution, reach, processes, self.caller, &kill, debug).await
+                let mode = KillMode {
+                    debug,
+                    stop: self.stop,
+                };
+                kill_run(execution, reach, processes, self.caller, &kill, mode).await
             }
         });
         (outcome, recorder.finish())
@@ -531,16 +538,11 @@ fn a_run_that_is_gone_is_reported_as_missing() {
 }
 
 #[test]
-fn a_kill_of_a_run_parked_by_a_daemon_stop_is_refused_as_not_ported() {
+fn a_parked_run_that_recovery_took_over_is_an_ordinary_finished_run() {
     let (fixture, _) = seeded("cancelled", "exited");
     fixture.change_binding(&update_run("terminal_reason = 'daemon_stop'"));
-    let run = admitted(&fixture, RUN);
     let terminal = FakeTerminal::live();
     let call = Call::new(&terminal, CANCEL);
-    let expected = Refusal::NotPorted(NotPorted::ParkedRun);
-    assert_refused(&fixture, &call, &run, expected);
-
-    // Once recovery takes the run over, it is an ordinary finished run.
     for marker in [
         "daemon_stop_resume_consumed_at",
         "daemon_stop_orphan_reap_started_at",
@@ -629,19 +631,12 @@ fn refusals_answer_in_the_tools_words() {
         Refusal::NotActive { status }.answer(RUN),
         plain("Cannot stop agent in status: success".into())
     );
-    for (case, error) in [
-        (
-            NotPorted::ParkedRun,
-            "Killing an agent parked by a daemon stop is not ported yet",
-        ),
-        (
-            NotPorted::SelfCompletion,
-            "Ending an agent's own run as a success is not ported yet",
-        ),
-    ] {
-        assert_eq!(
-            Refusal::NotPorted(case).answer(RUN),
-            json!({"success": false, "error": error, "error_code": "not_ported"})
-        );
-    }
+    assert_eq!(
+        Refusal::NotPorted(NotPorted::SelfCompletion).answer(RUN),
+        json!({
+            "success": false,
+            "error": "Ending an agent's own run as a success is not ported yet",
+            "error_code": "not_ported",
+        })
+    );
 }

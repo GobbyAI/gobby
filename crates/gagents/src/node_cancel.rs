@@ -41,7 +41,14 @@ pub trait NodeCancel: Send + Sync {
 #[derive(Clone, Copy)]
 pub struct Reach<'a> {
     pub nodes: &'a dyn NodeCancel,
-    /// The user the caller is bound to, who must own the run's machine. `None` skips the
-    /// check, so the request boundary must refuse a bound caller without a user.
-    pub user: Option<Uuid>,
+    pub user: CallerUser,
+}
+
+/// Whose machines the caller may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerUser {
+    /// The caller is bound to no user, so every machine is open to it.
+    Unbound,
+    /// The user must own the run's machine. A binding that names no user owns none.
+    Bound(Option<Uuid>),
 }

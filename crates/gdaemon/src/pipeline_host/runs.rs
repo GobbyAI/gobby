@@ -4,7 +4,7 @@ use gobby_agents::capture::RunTerminal;
 use gobby_agents::messaging::admission::DefinitionSource;
 use gobby_agents::run_process::{Processes, TERM_GRACE};
 use gobby_agents::runs::{completion::CompletionDelivery, store::active_children};
-use gobby_agents::termination_execution::{Execution, kill_run};
+use gobby_agents::termination_execution::{Execution, KillMode, kill_run};
 use gobby_agents::termination_requests::{KillRequest, check_kill};
 use gobby_agents::unhealthy::process::SystemProcesses;
 use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
@@ -155,7 +155,10 @@ impl RunHost for NativePipelineRunHost {
                 },
                 None,
                 &run,
-                false,
+                KillMode {
+                    debug: false,
+                    stop: true,
+                },
             )
             .await
             .map_err(|_| "Could not stop the child agent run".to_owned())?

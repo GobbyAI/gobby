@@ -18,7 +18,7 @@ use crate::capture::{
     TerminalIncarnation, end_admitted_run, stop_recorded,
 };
 use crate::messaging::admission::DefinitionSource;
-use crate::node_cancel::{NodeSignal, NodeStop, Reach};
+use crate::node_cancel::{CallerUser, NodeSignal, NodeStop, Reach};
 use crate::run_process::{FoundVia, ProcessStop, Processes};
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
@@ -235,6 +235,15 @@ fn without_process(ended: EndedRun) -> StoppedRun {
     }
 }
 
+/// How [`kill_run`] ends a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KillMode {
+    /// Signal the process and leave its terminal open.
+    pub debug: bool,
+    /// End the run as well. Without it, a kill that signals a process stores no ending.
+    pub stop: bool,
+}
+
 /// Cancels or fails the run that [`crate::termination_requests::check_kill`] admitted. A run
 /// that already ended with an exited terminal answers its stored ending.
 ///
@@ -247,7 +256,7 @@ pub async fn kill_run(
     processes: Processes<'_>,
     caller: Option<Uuid>,
     kill: &AdmittedKill,
-    debug: bool,
+    mode: KillMode,
 ) -> Stopped {
     let action = match kill.status {
         KillStatus::Success => return Ok(Err(Refusal::NotPorted(NotPorted::SelfCompletion))),
@@ -257,7 +266,7 @@ pub async fn kill_run(
     let request = Request {
         action,
         signal: kill.signal,
-        close_terminal: !debug,
+        close_terminal: !mode.debug,
         kill: true,
         idle_reason: None,
     };
@@ -345,7 +354,10 @@ async fn execute(
     if run.machine_id != execution.machine_id && reach.is_none() {
         return Ok(Err(Refusal::MachineNotOwned));
     }
-    let user = reach.and_then(|reach| reach.user);
+    let user = reach.and_then(|reach| match reach.user {
+        CallerUser::Unbound => None,
+        CallerUser::Bound(user) => user,
+    });
     let reason = request.idle_reason.unwrap_or(match request.action {
         TerminalAction::Fail => SELF_REPORTED_ERROR,
         _ => USER_CANCELLED,

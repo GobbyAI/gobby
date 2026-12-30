@@ -1,7 +1,7 @@
 //! Stopping a run on another machine through its node, as `src/gobby/hub/remote_cancel.py`
 //! and the recorded cases in `remote_cancel.json` and `remote_cancel_edges.json`.
 
-use gobby_agents::node_cancel::{NodeAnswer, NodeCancel, NodeSignal, NodeStop};
+use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeSignal, NodeStop};
 
 use super::*;
 
@@ -45,8 +45,9 @@ impl FakeNode {
         self.sent.lock().expect("node recorder").clone()
     }
 
-    /// A call from the hub by a caller bound to `user`.
+    /// A call from the hub by a caller bound to `user`, or to nobody.
     fn call<'a>(&'a self, terminal: &'a FakeTerminal, tool: Tool, user: Option<Uuid>) -> Call<'a> {
+        let user = user.map_or(CallerUser::Unbound, |user| CallerUser::Bound(Some(user)));
         Call {
             machine_id: HUB,
             reach: Some(Reach { nodes: self, user }),
@@ -257,6 +258,70 @@ fn a_caller_who_does_not_own_the_machine_is_refused_before_anything_else() {
     let foreign = node.call(&terminal, CANCEL, Some(OUTSIDER));
     assert_answer(&fixture, &foreign, &run, &refused);
     assert_eq!(node.sent(), []);
+    fixture.teardown();
+}
+
+#[test]
+fn a_caller_whose_binding_names_no_user_owns_no_machine() {
+    let refused = coded("machine_not_owned", "machine_not_owned");
+    let terminal = FakeTerminal::live();
+    for machine_id in [HUB, MACHINE] {
+        let (fixture, run) = seeded("running", "live");
+        let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+        for tool in [Tool::Stop, CANCEL] {
+            let call = Call {
+                machine_id,
+                reach: Some(Reach {
+                    nodes: &node,
+                    user: CallerUser::Bound(None),
+                }),
+                ..Call::new(&terminal, tool)
+            };
+            assert_answer(&fixture, &call, &run, &refused);
+        }
+        assert_eq!(node.sent(), []);
+        fixture.teardown();
+    }
+}
+
+#[test]
+fn a_kill_of_a_parked_run_on_another_machine_requests_its_reap() {
+    for (state, asked) in [("exited", 0), ("live", 1)] {
+        let (fixture, _) = seeded("cancelled", state);
+        fixture.change_binding(&update_run("terminal_reason = 'daemon_stop'"));
+        let run = admitted(&fixture, RUN);
+        let terminal = FakeTerminal::live();
+        let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+        let (outcome, deliveries) = node.call(&terminal, CANCEL, Some(OWNER)).on(&fixture, &run);
+        assert!(
+            matches!(&outcome, Ok(Ok(ended)) if ended.status == RunStatus::Cancelled
+                && !ended.ended_here),
+            "{state}: {outcome:?}"
+        );
+        assert_eq!(node.sent().len(), asked, "{state}");
+        let row = stored_run(&fixture, RUN);
+        assert_eq!(row["terminal_reason"], "daemon_stop");
+        let metadata = &row["resume_metadata_json"];
+        assert!(
+            metadata["daemon_stop_orphan_reap_requested_at"].is_string(),
+            "{state}: {metadata}"
+        );
+        assert_eq!(deliveries, []);
+        fixture.teardown();
+    }
+
+    // A node that did not stop the run leaves its recovery window open.
+    let (fixture, _) = seeded("cancelled", "live");
+    fixture.change_binding(&update_run("terminal_reason = 'daemon_stop'"));
+    let run = admitted(&fixture, RUN);
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::StillRunning);
+    let expected = coded(
+        &format!("Node machine {MACHINE} did not stop run {RUN}"),
+        "not_stopped",
+    );
+    let call = node.call(&terminal, CANCEL, Some(OWNER));
+    assert_answer(&fixture, &call, &run, &expected);
     fixture.teardown();
 }
 
