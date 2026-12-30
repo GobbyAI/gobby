@@ -479,7 +479,14 @@ esac
             actual.stderr
         );
         assert!(
-            actual.stderr.contains("fixture tailscale failed"),
+            actual
+                .stderr
+                .contains("tailscale command failed: exit code 1"),
+            "{}",
+            actual.stderr
+        );
+        assert!(
+            !actual.stderr.contains("fixture tailscale failed"),
             "{}",
             actual.stderr
         );
