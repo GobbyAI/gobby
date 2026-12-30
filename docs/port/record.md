@@ -9572,6 +9572,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 
 - **Managed browser graph routes (#26006, landing 1369).** Candidate `822664017844e9d5df70153c4c77990eb4cec059` landed at `cbdd8515018c26dc54f7dd430bbcc77cf9bc0c78`. GREEN 5207 r4 carries the graph read routes and fixes the 500 response when a backing query fails. The coordinator recorded MATCH 210/210 before landing, receipt `2b4fd66b`, and a passing main-tip check.
 - **Graph card whitespace and selector parity (#26006, landing 1381).** `460695b4698e3e1b3bc128cec199e433bea5d285` fast-forwarded on `0.9.0`. RED 5250 and GREEN 5251 cover selector behavior and match Python `str.split` whitespace handling. Coordinator receipt `9bc610f4`.
+- **Projectless graph search (#27554).** Native `search_knowledge_graph` returns global entities to verified unconfined operators with their stored `GLOBAL_PROJECT_ID`. The Python reader drops those rows because it expects a null owner.
 <!-- gport:end found:MEM-2 -->
 
 ### MEM-3
