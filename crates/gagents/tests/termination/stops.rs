@@ -1,0 +1,365 @@
+//! Stopping a run on another machine through its node, as `src/gobby/hub/remote_cancel.py`
+//! and the recorded cases in `remote_cancel.json` and `remote_cancel_edges.json`.
+
+use gobby_agents::node_cancel::{NodeAnswer, NodeCancel, NodeSignal, NodeStop};
+
+use super::*;
+
+/// The hub's own machine. The seeded run is on [`MACHINE`].
+const HUB: Uuid = Uuid::from_u128(7);
+/// The user who owns [`MACHINE`].
+const OWNER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0001);
+const OUTSIDER: Uuid = Uuid::from_u128(0x5000_0000_0000_0000_0000_0000_0000_0002);
+/// Fails while another transaction holds the run or its terminal.
+const LOCK_PROBE: &str = "SELECT 1 FROM agent_runs LEFT JOIN terminals
+    ON terminals.id = agent_runs.terminal_id FOR UPDATE OF agent_runs NOWAIT;
+    SELECT 1 FROM terminals FOR UPDATE NOWAIT;";
+
+/// A node that records what it is sent and gives one answer.
+struct FakeNode {
+    url: String,
+    answer: NodeAnswer,
+    /// What another connection does while the node works.
+    meanwhile: String,
+    sent: Mutex<Vec<NodeStop>>,
+}
+
+impl FakeNode {
+    fn new(fixture: &Fixture, answer: NodeAnswer) -> Self {
+        Self {
+            url: fixture.database.url().to_owned(),
+            answer,
+            meanwhile: String::new(),
+            sent: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn meanwhile(self, statement: String) -> Self {
+        Self {
+            meanwhile: statement,
+            ..self
+        }
+    }
+
+    fn sent(&self) -> Vec<NodeStop> {
+        self.sent.lock().expect("node recorder").clone()
+    }
+
+    /// A call from the hub by a caller bound to `user`.
+    fn call<'a>(&'a self, terminal: &'a FakeTerminal, tool: Tool, user: Option<Uuid>) -> Call<'a> {
+        Call {
+            machine_id: HUB,
+            reach: Some(Reach { nodes: self, user }),
+            ..Call::new(terminal, tool)
+        }
+    }
+}
+
+impl NodeCancel for FakeNode {
+    fn cancel(&self, stop: NodeStop) -> BoxFut<'_, NodeAnswer> {
+        Box::pin(async move {
+            self.sent.lock().expect("node recorder").push(stop);
+            // The blocking client cannot run on a runtime thread.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        connect_readwrite_without_grant(&self.url)
+                            .expect("node connection")
+                            .batch_execute(&format!("{LOCK_PROBE}{}", self.meanwhile))
+                            .expect("no transaction is open while the node works");
+                    })
+                    .join()
+                    .expect("node work");
+            });
+            self.answer.clone()
+        })
+    }
+}
+
+fn command(signal: NodeSignal, close_terminal: bool) -> NodeStop {
+    NodeStop {
+        machine_id: MACHINE,
+        run_id: RUN,
+        terminal_id: terminal_for(RUN),
+        signal,
+        close_terminal,
+    }
+}
+
+fn stored_terminal(fixture: &Fixture) -> Value {
+    fixture.stored(TERMINAL_ROW, terminal_for(RUN))
+}
+
+/// The call answers `expected`, and the run, its terminal and its waiters saw nothing.
+#[track_caller]
+fn assert_answer(fixture: &Fixture, call: &Call<'_>, run: &AgentRunRow, expected: &Value) {
+    let before = stored_run(fixture, RUN);
+    let terminal = run.terminal_id.as_ref().map(|_| stored_terminal(fixture));
+    let (outcome, deliveries) = call.on(fixture, run);
+    match outcome {
+        Ok(Err(refusal)) => assert_eq!(refusal.answer(RUN), *expected, "{:?}", call.tool),
+        other => panic!("{:?}: {other:?}", call.tool),
+    }
+    assert_eq!(call.terminal.calls(), []);
+    assert_eq!(stored_run(fixture, RUN), before);
+    let after = run.terminal_id.as_ref().map(|_| stored_terminal(fixture));
+    assert_eq!(after, terminal);
+    assert_eq!(deliveries, []);
+}
+
+fn coded(error: &str, code: &str) -> Value {
+    json!({"success": false, "error": error, "error_code": code})
+}
+
+#[test]
+fn a_run_its_node_stopped_is_cancelled_once_and_delivered() {
+    for state in ["pending", "live", "orphaned", "exited"] {
+        for tool in [Tool::Stop, CANCEL] {
+            let (fixture, run) = seeded("running", state);
+            let terminal = FakeTerminal::live();
+            let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+            let (outcome, deliveries) = node.call(&terminal, tool, Some(OWNER)).on(&fixture, &run);
+            assert_ended(&outcome, ended(RunStatus::Cancelled, StopEffect::Killed));
+            assert_eq!(node.sent(), [command(NodeSignal::Term, true)]);
+            assert_eq!(terminal.calls(), []);
+            let row = stored_run(&fixture, RUN);
+            assert_eq!(row["status"], "cancelled");
+            assert_eq!(row["terminal_reason"], "user_cancelled");
+            assert_eq!(row["result"], STORED_RESULT);
+            assert_eq!(stored_terminal(&fixture)["state"], "exited", "{state}");
+            assert_eq!(deliveries, existing("cancelled", None), "{tool:?}");
+            fixture.teardown();
+        }
+    }
+}
+
+#[test]
+fn a_node_that_no_longer_has_the_run_counts_as_stopped() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Failed("not_found".into()));
+    let (outcome, deliveries) = node.call(&terminal, CANCEL, Some(OWNER)).on(&fixture, &run);
+    let effect = StopEffect::AlreadyAbsent;
+    assert_ended(&outcome, ended(RunStatus::Cancelled, effect));
+    assert_eq!(node.sent().len(), 1);
+    assert_eq!(stored_terminal(&fixture)["state"], "exited");
+    assert_eq!(deliveries, existing("cancelled", None));
+    fixture.teardown();
+}
+
+#[test]
+fn a_remote_kill_reported_as_an_error_fails_the_run() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    let (outcome, deliveries) = node.call(&terminal, FAIL, Some(OWNER)).on(&fixture, &run);
+    assert_ended(&outcome, ended(RunStatus::Error, StopEffect::Killed));
+    let row = stored_run(&fixture, RUN);
+    assert_eq!(row["status"], "error");
+    assert_eq!(row["error"], SELF_REPORTED);
+    let message = format!("Agent {RUN} failed");
+    assert_eq!(deliveries, existing("error", Some(&message)));
+    fixture.teardown();
+}
+
+#[test]
+fn a_remote_debug_kill_ends_the_run_and_leaves_its_terminal() {
+    let (fixture, run) = seeded("running", "live");
+    let before = stored_terminal(&fixture);
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    // An unbound caller has no user to check against the machine.
+    let (outcome, deliveries) = node.call(&terminal, Tool::Debug, None).on(&fixture, &run);
+    assert_ended(&outcome, ended(RunStatus::Cancelled, StopEffect::Killed));
+    assert_eq!(node.sent(), [command(NodeSignal::Term, false)]);
+    assert_eq!(stored_run(&fixture, RUN)["status"], "cancelled");
+    assert_eq!(stored_terminal(&fixture), before);
+    assert_eq!(deliveries, existing("cancelled", None));
+    fixture.teardown();
+}
+
+#[test]
+fn a_node_is_sent_only_the_signals_it_accepts() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    let refused = coded(
+        "An agent on another machine can only be stopped with TERM or KILL",
+        "unsupported_signal",
+    );
+    for signal in [KillSignal::Int, KillSignal::Hup, KillSignal::Quit] {
+        let call = node.call(&terminal, Tool::Signal(signal), Some(OWNER));
+        assert_answer(&fixture, &call, &run, &refused);
+    }
+    assert_eq!(node.sent(), []);
+    let call = node.call(&terminal, Tool::Signal(KillSignal::Kill), Some(OWNER));
+    let (outcome, _) = call.on(&fixture, &run);
+    assert_ended(&outcome, ended(RunStatus::Cancelled, StopEffect::Killed));
+    assert_eq!(node.sent(), [command(NodeSignal::Kill, true)]);
+    fixture.teardown();
+}
+
+#[test]
+fn a_stop_the_node_does_not_prove_changes_nothing() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    for (answer, expected) in [
+        (
+            NodeAnswer::StillRunning,
+            coded(
+                &format!("Node machine {MACHINE} did not stop run {RUN}"),
+                "not_stopped",
+            ),
+        ),
+        (
+            NodeAnswer::Unreadable,
+            coded(
+                &format!("Node machine {MACHINE} sent an unreadable cancel reply"),
+                "node_reply_lost",
+            ),
+        ),
+        (
+            NodeAnswer::Failed("node_offline".into()),
+            coded("node_offline", "node_offline"),
+        ),
+    ] {
+        for tool in [Tool::Stop, CANCEL, FAIL] {
+            let node = FakeNode::new(&fixture, answer.clone());
+            let call = node.call(&terminal, tool, Some(OWNER));
+            assert_answer(&fixture, &call, &run, &expected);
+            assert_eq!(node.sent(), [command(NodeSignal::Term, true)]);
+        }
+    }
+    fixture.teardown();
+}
+
+#[test]
+fn a_caller_who_does_not_own_the_machine_is_refused_before_anything_else() {
+    let refused = coded("machine_not_owned", "machine_not_owned");
+    let terminal = FakeTerminal::live();
+    let (fixture, run) = seeded("running", "live");
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    for tool in [Tool::Stop, CANCEL, FAIL, Tool::Signal(KillSignal::Hup)] {
+        let remote = node.call(&terminal, tool, Some(OUTSIDER));
+        assert_answer(&fixture, &remote, &run, &refused);
+        // The run's own machine is checked the same way.
+        let local = Call {
+            machine_id: MACHINE,
+            ..node.call(&terminal, tool, Some(OUTSIDER))
+        };
+        assert_answer(&fixture, &local, &run, &refused);
+    }
+    fixture.teardown();
+
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let run = admitted(&fixture, RUN);
+    let foreign = node.call(&terminal, CANCEL, Some(OUTSIDER));
+    assert_answer(&fixture, &foreign, &run, &refused);
+    assert_eq!(node.sent(), []);
+    fixture.teardown();
+}
+
+#[test]
+fn a_remote_run_without_a_terminal_is_refused_before_the_node_is_asked() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let run = admitted(&fixture, RUN);
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    for tool in [Tool::Stop, CANCEL] {
+        let call = node.call(&terminal, tool, Some(OWNER));
+        let refused = coded("agent run has no terminal", "no_terminal");
+        assert_answer(&fixture, &call, &run, &refused);
+    }
+    assert_eq!(node.sent(), []);
+    fixture.teardown();
+}
+
+#[test]
+fn a_caller_without_authority_over_a_remote_run_learns_only_that() {
+    let (fixture, run) = seeded("running", "live");
+    seed_seat(&fixture);
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    for user in [OWNER, OUTSIDER] {
+        let call = Call {
+            caller: Some(SEAT),
+            ..node.call(&terminal, CANCEL, Some(user))
+        };
+        let refused = not_owned_refusal(&RUN.to_string());
+        assert_answer(&fixture, &call, &run, &refused);
+    }
+    assert_eq!(node.sent(), []);
+    fixture.teardown();
+}
+
+#[test]
+fn a_remote_run_that_ended_while_the_node_worked_keeps_its_ending() {
+    let (fixture, run) = seeded("running", "live");
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped).meanwhile(update_run(
+        "status = 'success', completed_at = to_timestamp(43)",
+    ));
+    let (outcome, deliveries) = node.call(&terminal, CANCEL, Some(OWNER)).on(&fixture, &run);
+    assert_ended(
+        &outcome,
+        EndedRun {
+            status: RunStatus::Success,
+            ended_here: false,
+            effect: StopEffect::Killed,
+        },
+    );
+    let row = stored_run(&fixture, RUN);
+    assert_eq!(row["status"], "success");
+    assert_eq!(row["terminal_reason"], Value::Null);
+    assert_eq!(row["pending_terminal_action"], Value::Null);
+    assert_eq!(stored_terminal(&fixture)["state"], "exited");
+    assert_eq!(deliveries, existing("success", None));
+    fixture.teardown();
+}
+
+#[test]
+fn a_remote_terminal_that_was_replaced_while_the_node_worked_is_left_alone() {
+    for change in [
+        "attempt_generation = attempt_generation + 1",
+        "host_epoch = 'synthetic-next-epoch'",
+    ] {
+        let (fixture, run) = seeded("running", "live");
+        let before = stored_run(&fixture, RUN);
+        let terminal = FakeTerminal::live();
+        let node = FakeNode::new(&fixture, NodeAnswer::Stopped)
+            .meanwhile(format!("UPDATE terminals SET {change}"));
+        let (outcome, deliveries) = node.call(&terminal, CANCEL, Some(OWNER)).on(&fixture, &run);
+        assert!(
+            matches!(outcome, Err(StopFailure::CaptureConflict)),
+            "{change}: {outcome:?}"
+        );
+        assert_eq!(node.sent().len(), 1);
+        assert_eq!(stored_run(&fixture, RUN), before);
+        assert_eq!(stored_terminal(&fixture)["state"], "live");
+        assert_eq!(deliveries, []);
+        fixture.teardown();
+    }
+}
+
+#[test]
+fn a_finished_remote_run_whose_terminal_exited_answers_its_stored_ending() {
+    let (fixture, run) = seeded("success", "exited");
+    let before = stored_run(&fixture, RUN);
+    let terminal = FakeTerminal::live();
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    let (outcome, deliveries) = node.call(&terminal, CANCEL, Some(OWNER)).on(&fixture, &run);
+    assert_ended(
+        &outcome,
+        EndedRun {
+            status: RunStatus::Success,
+            ended_here: false,
+            effect: StopEffect::AlreadyAbsent,
+        },
+    );
+    assert_eq!(node.sent(), []);
+    assert_eq!(stored_run(&fixture, RUN), before);
+    assert_eq!(deliveries, existing("success", None));
+    fixture.teardown();
+}

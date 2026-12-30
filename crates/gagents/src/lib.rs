@@ -42,6 +42,7 @@ pub mod idle_activity;
 pub mod init_timeout;
 pub mod mcp;
 pub mod messaging;
+pub mod node_cancel;
 pub mod parked;
 pub mod personas;
 pub mod recovery;

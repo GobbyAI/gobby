@@ -18,6 +18,7 @@ use crate::capture::{
     TerminalIncarnation, end_admitted_run, stop_recorded,
 };
 use crate::messaging::admission::DefinitionSource;
+use crate::node_cancel::Reach;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff};
 use crate::runs::{AgentRunRow, RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
@@ -114,7 +115,8 @@ impl NotPorted {
 /// A run this call or another writer ended, or the refusal. `Err` is a failure on the way.
 pub type Executed = Result<Result<EndedRun, Refusal>, StopFailure>;
 
-/// Cancels the run that [`crate::termination_requests::check_stop`] admitted.
+/// Cancels the run that [`crate::termination_requests::check_stop`] admitted. `reach` is
+/// `None` for a caller that admits only runs of this machine.
 ///
 /// # Errors
 ///
@@ -122,6 +124,7 @@ pub type Executed = Result<Result<EndedRun, Refusal>, StopFailure>;
 /// stored. A run that changed since it was admitted is a [`StopFailure::CaptureConflict`].
 pub async fn stop_run(
     execution: Execution<'_>,
+    _reach: Option<Reach<'_>>,
     caller: Option<Uuid>,
     run: &AgentRunRow,
 ) -> Executed {
@@ -141,6 +144,7 @@ pub async fn stop_run(
 /// As [`stop_run`].
 pub async fn kill_run(
     execution: Execution<'_>,
+    _reach: Option<Reach<'_>>,
     caller: Option<Uuid>,
     kill: &AdmittedKill,
     debug: bool,

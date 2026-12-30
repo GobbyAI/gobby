@@ -2,6 +2,7 @@
 //! `src/gobby/mcp_proxy/tools/agent_cancellation.py` do for a managed terminal.
 
 use gobby_agents::messaging::admission::{DefinitionFacts, DefinitionSource};
+use gobby_agents::node_cancel::Reach;
 use gobby_agents::runs::store::HubRuns;
 use gobby_agents::runs::{AgentRunRow, RunRowRead};
 use gobby_agents::termination_authority::{STOP_ANY_SEAT, not_owned_refusal};
@@ -12,6 +13,9 @@ use gobby_agents::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 
 use super::*;
+
+#[path = "stops.rs"]
+mod stops;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 const SEAT: Uuid = Uuid::from_u128(302);
@@ -56,6 +60,8 @@ enum Tool {
     Kill(KillStatus),
     /// `kill_agent` with `debug=true`.
     Debug,
+    /// `kill_agent` with this signal.
+    Signal(KillSignal),
 }
 
 const CANCEL: Tool = Tool::Kill(KillStatus::Cancelled);
@@ -65,6 +71,7 @@ const FAIL: Tool = Tool::Kill(KillStatus::Error);
 struct Call<'a> {
     terminal: &'a FakeTerminal,
     tool: Tool,
+    reach: Option<Reach<'a>>,
     caller: Option<Uuid>,
     definitions: Definitions,
     machine_id: Uuid,
@@ -76,6 +83,7 @@ impl<'a> Call<'a> {
         Self {
             terminal,
             tool,
+            reach: None,
             caller: Some(PARENT),
             definitions: Definitions::Plain,
             machine_id: MACHINE,
@@ -97,18 +105,21 @@ impl<'a> Call<'a> {
             machine_id: self.machine_id,
             held_terminals: &[],
         };
-        let kill = |status| AdmittedKill {
+        let (signal, status, debug) = match self.tool {
+            Tool::Stop | Tool::Debug => (KillSignal::Term, KillStatus::Cancelled, true),
+            Tool::Kill(status) => (KillSignal::Term, status, false),
+            Tool::Signal(signal) => (signal, KillStatus::Cancelled, false),
+        };
+        let kill = AdmittedKill {
             run: run.clone(),
-            signal: KillSignal::Term,
+            signal,
             status,
         };
         let outcome = runtime().block_on(async {
-            match self.tool {
-                Tool::Stop => stop_run(execution, self.caller, run).await,
-                Tool::Kill(status) => kill_run(execution, self.caller, &kill(status), false).await,
-                Tool::Debug => {
-                    kill_run(execution, self.caller, &kill(KillStatus::Cancelled), true).await
-                }
+            if matches!(self.tool, Tool::Stop) {
+                stop_run(execution, self.reach, self.caller, run).await
+            } else {
+                kill_run(execution, self.reach, self.caller, &kill, debug).await
             }
         });
         (outcome, recorder.finish())
@@ -504,21 +515,6 @@ fn a_run_that_is_gone_is_reported_as_missing() {
 }
 
 #[test]
-fn a_run_on_another_machine_is_refused_as_not_ported() {
-    let (fixture, run) = seeded("running", "live");
-    for tool in [Tool::Stop, CANCEL, FAIL] {
-        let terminal = FakeTerminal::live();
-        let call = Call {
-            machine_id: Uuid::from_u128(7),
-            ..Call::new(&terminal, tool)
-        };
-        let expected = Refusal::NotPorted(NotPorted::OtherMachine);
-        assert_refused(&fixture, &call, &run, expected);
-    }
-    fixture.teardown();
-}
-
-#[test]
 fn a_stop_that_needs_a_process_signal_is_refused_as_not_ported() {
     let expected = Refusal::NotPorted(NotPorted::ProcessSignal);
     let terminal = FakeTerminal::live();
@@ -654,10 +650,6 @@ fn refusals_answer_in_the_tools_words() {
         (
             NotPorted::ParkedRun,
             "Killing an agent parked by a daemon stop is not ported yet",
-        ),
-        (
-            NotPorted::OtherMachine,
-            "Stopping an agent on another machine is not ported yet",
         ),
         (
             NotPorted::SelfCompletion,

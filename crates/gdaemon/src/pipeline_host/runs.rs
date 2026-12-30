@@ -147,6 +147,7 @@ impl RunHost for NativePipelineRunHost {
                     held_terminals: &held,
                 },
                 None,
+                None,
                 &run,
                 false,
             )
