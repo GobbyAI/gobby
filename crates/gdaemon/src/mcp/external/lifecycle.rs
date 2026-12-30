@@ -37,6 +37,10 @@ impl ExternalBackend {
     ) -> ServerHealth {
         match effect {
             LifecycleEffect::None => ServerHealth::default(),
+            LifecycleEffect::NeedsConfiguration(names) => {
+                self.note_configuration(id, Some(&names));
+                ServerHealth::default()
+            }
             LifecycleEffect::Disconnect(id) => {
                 self.note_configuration(id, None);
                 let mut current = None;

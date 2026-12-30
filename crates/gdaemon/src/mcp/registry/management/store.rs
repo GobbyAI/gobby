@@ -221,6 +221,17 @@ async fn add(
         "template": template, "missing_secrets": template_health.missing_secrets,
         "needs_configuration": template_health.needs_configuration, "configure": template_health.configure
     }));
+    if template_health.needs_configuration {
+        let effects = if row.enabled {
+            vec![(
+                row.id,
+                lifecycle::LifecycleEffect::NeedsConfiguration(template_health.missing_secrets),
+            )]
+        } else {
+            Vec::new()
+        };
+        return Ok(Commit { reply, effects });
+    }
     Ok(with_effect(reply, None, Some(&row)))
 }
 
