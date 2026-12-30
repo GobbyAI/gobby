@@ -560,7 +560,7 @@ fn the_url_stays_in_the_environment() {
             [
                 OsString::from("hub-backup"),
                 OsString::from("restore"),
-                context.cwd.as_os_str().to_owned(),
+                context.cwd.join(".").into_os_string(),
                 OsString::from("--clean")
             ]
         );
