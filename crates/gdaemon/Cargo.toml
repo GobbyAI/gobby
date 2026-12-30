@@ -11,6 +11,7 @@ homepage = "https://gobby.ai"
 keywords = ["gobby", "database", "schema"]
 categories = ["command-line-utilities", "development-tools"]
 autotests = false
+publish = false
 
 [lib]
 name = "gobby_daemon"
