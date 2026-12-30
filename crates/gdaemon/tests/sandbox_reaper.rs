@@ -8,6 +8,7 @@
 
 mod exec_grace;
 mod runner;
+mod sweep;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};

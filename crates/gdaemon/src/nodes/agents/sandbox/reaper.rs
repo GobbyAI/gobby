@@ -5,6 +5,9 @@
 //! grace (see [`grace`]); each reap removes kept roots past it.
 
 mod grace;
+mod sweep;
+
+pub use sweep::StaleRoots;
 
 use std::{
     collections::BTreeMap,

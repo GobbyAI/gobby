@@ -194,6 +194,13 @@ fn worker_slot() -> MutexGuard<'static, Option<JoinHandle<()>>> {
     }
 }
 
+/// `retire_stale_pre_commit_store_spare`: move a previous daemon's spare aside, so the startup
+/// sweep can reap it. `None` once this daemon has started its own replenisher, whose spare and
+/// partial clone are live, or when the path is already gone.
+pub(super) fn retire_stale_spare(_leftover: &Path) -> io::Result<Option<PathBuf>> {
+    Ok(None)
+}
+
 /// `_schedule_pre_commit_store_spare`: start the sole replenisher when no spare exists.
 fn schedule_spare(source: PathBuf, managed_root: PathBuf) {
     let spare = managed_root.join(SPARE_NAME);
@@ -246,4 +253,38 @@ fn try_replenish(
     }
     clone_store(source, temporary)?;
     fs::rename(temporary, spare)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A previous daemon's spare is moved aside. Once this daemon has started its replenisher,
+    /// the spare and the partial clone are its own and stay.
+    #[test]
+    fn a_spare_is_retired_only_before_the_first_replenisher() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let (source, managed) = (home.path().join("store"), home.path().join("managed"));
+        let (spare, partial) = (managed.join(SPARE_NAME), managed.join(SPARE_TEMP_NAME));
+        fs::create_dir_all(&source)?;
+        fs::create_dir_all(&spare)?;
+
+        let retired = retire_stale_spare(&spare)?;
+        assert!(retired.is_some_and(|path| path.is_dir()));
+        assert!(!spare.exists());
+        assert_eq!(retire_stale_spare(&spare)?, None, "already gone");
+
+        schedule_spare(source, managed);
+        if let Some(worker) = worker_slot().as_ref() {
+            while !worker.is_finished() {
+                thread::yield_now();
+            }
+        }
+        fs::create_dir_all(&partial)?;
+
+        assert_eq!(retire_stale_spare(&spare)?, None);
+        assert_eq!(retire_stale_spare(&partial)?, None);
+        assert!(spare.is_dir() && partial.is_dir());
+        Ok(())
+    }
 }

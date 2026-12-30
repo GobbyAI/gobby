@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use gobby_agents::attention::{AttentionStore, AttentionTransition};
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
@@ -26,6 +27,8 @@ use crate::nodes::agents::sandbox::reaper::SandboxReaper;
 use crate::nodes::agents::sandbox::runner_reap::{
     RunnerWaits, discover_runners, reap_orphaned_runner_trees,
 };
+
+pub(crate) mod startup;
 
 /// The daemon's cleanup of the runs a sweep pass ended. The daemon inserts one as a family
 /// extension.
@@ -219,6 +222,12 @@ impl RunCleanup {
 /// Inserts the [`RunCleanup`] over the installed [`LaneHandles`] and serve's completion
 /// delivery. Without either nothing is inserted, and the sweep's step refuses to build.
 pub(crate) fn install(extensions: &mut Extensions) {
+    install_since(extensions, SystemTime::now());
+}
+
+/// [`install`] for a daemon that started at `boot`. The time is taken in the running image,
+/// because a re-exec keeps the process's own start time.
+pub(crate) fn install_since(extensions: &mut Extensions, _boot: SystemTime) {
     let Some(handles) = extensions.get::<LaneHandles>() else {
         tracing::warn!("the ended runs' cleanup stays unbound: no lane handles");
         return;

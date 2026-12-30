@@ -2,6 +2,7 @@
 //! the periodic step itself, so they also prove that the step reaches the cleanup.
 
 use std::process::{Child, Command, Stdio};
+use std::time::SystemTime;
 
 use chrono::{TimeDelta, Utc};
 use gobby_agents::attention::{AttentionStore, AttentionTransition};
@@ -20,6 +21,8 @@ use crate::periodic::natives::NativeContext;
 use crate::periodic::unhealthy_agents::step;
 use crate::run_cleanup::{self, RunCleanup};
 
+mod startup;
+
 const OTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000b1";
 const OTHER_TASK: &str = "5e5d0000-0000-4000-8000-0000000000b2";
 
@@ -35,13 +38,27 @@ impl CompletionDelivery for Closed {
     }
 }
 
-/// The daemon's own extensions for the sweep, over `delivery`.
+/// The daemon's own extensions for the sweep, over `delivery`. Its boot lies ahead, so the
+/// runners a row starts count as an earlier daemon's.
 fn installed(handles: LaneHandles, delivery: Arc<dyn CompletionDelivery>) -> Extensions {
+    installed_since(
+        handles,
+        delivery,
+        SystemTime::now() + Duration::from_secs(60),
+    )
+}
+
+/// [`installed`] for a daemon that started at `boot`.
+fn installed_since(
+    handles: LaneHandles,
+    delivery: Arc<dyn CompletionDelivery>,
+    boot: SystemTime,
+) -> Extensions {
     let mut extensions = Extensions::new();
     extensions.insert(handles);
     extensions.insert::<Arc<dyn CompletionDelivery>>(delivery);
     unhealthy_ports::install(&mut extensions);
-    run_cleanup::install(&mut extensions);
+    run_cleanup::install_since(&mut extensions, boot);
     extensions
 }
 
