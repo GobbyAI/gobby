@@ -140,3 +140,31 @@ async fn a_forced_stop_without_a_listener_needs_the_exact_record() -> anyhow::Re
     }
     Ok(())
 }
+
+#[test]
+fn only_an_unreadable_bootstrap_file_refuses_for_its_key() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let bootstrap = home.path().join("bootstrap.yaml");
+    assert_eq!(operator_key(&bootstrap).as_deref(), Some(""), "missing");
+    for (contents, key) in [
+        ("api_key: ' fixture-key '\n", Some("fixture-key")),
+        ("daemon_port: 1\n", Some("")),
+        ("api_key: null\n", Some("")),
+        ("api_key: ' '\n", Some("")),
+        ("", Some("")),
+        ("not: [valid", None),
+    ] {
+        std::fs::write(&bootstrap, contents)?;
+        assert_eq!(operator_key(&bootstrap).as_deref(), key, "{contents:?}");
+    }
+    std::fs::remove_file(&bootstrap)?;
+    std::fs::create_dir(&bootstrap)?;
+    assert_eq!(operator_key(&bootstrap), None, "unreadable");
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&bootstrap)?;
+        std::os::unix::fs::symlink(home.path().join("absent"), &bootstrap)?;
+        assert_eq!(operator_key(&bootstrap), None, "dangling link");
+    }
+    Ok(())
+}

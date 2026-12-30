@@ -18,7 +18,7 @@ use axum::http::{HeaderValue, Request as HttpRequest, Uri};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use gobby_core::activation;
-use gobby_core::bootstrap::read_daemon_endpoint_at;
+use gobby_core::bootstrap::{parse_hub_database_bootstrap, read_daemon_endpoint_at};
 use gobby_core::daemon_url::{daemon_url, local_daemon_url};
 use gobby_core::pid_file::{CheckedDaemonIdentity, ProcessPresence, read_checked_daemon};
 use http_body_util::Full;
@@ -99,11 +99,8 @@ fn perform(options: &Options) -> Outcome {
     let Ok(home) = gobby_core::gobby_home() else {
         return refused("home_unavailable");
     };
-    let credential = match gobby_core::local_token::read_api_key_at(&home) {
-        Ok(credential) => credential,
-        // Only a request needs the key, and `message` refuses without one.
-        Err(_) if is_absent(&home.join("bootstrap.yaml")) => String::new(),
-        Err(_) => return refused("credential_unavailable"),
+    let Some(credential) = operator_key(&home.join("bootstrap.yaml")) else {
+        return refused("credential_unavailable");
     };
     let Some(address) = daemon_address(&home) else {
         return refused(NOT_LOOPBACK);
@@ -123,7 +120,7 @@ fn perform(options: &Options) -> Outcome {
     runtime.block_on(stop(
         &Request {
             address,
-            credential: credential.trim(),
+            credential: &credential,
             pid_file: &home.join("gobby.pid"),
             machine: machine.as_deref().unwrap_or_default(),
             identity: &options.identity,
@@ -140,10 +137,21 @@ fn perform(options: &Options) -> Outcome {
     ))
 }
 
-/// Whether nothing exists at `path`. A dangling link or a refused lookup is not absence.
-fn is_absent(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+/// The operator key, empty when there is none: only a request needs it, and [`message`] refuses
+/// without one. `None` means that the file cannot be read or parsed; a dangling link counts.
+fn operator_key(bootstrap: &Path) -> Option<String> {
+    let Ok(contents) = std::fs::read_to_string(bootstrap) else {
+        return bootstrap
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+            .then(String::new);
+    };
+    let bootstrap = parse_hub_database_bootstrap(&contents).ok()?;
+    Some(
+        bootstrap
+            .and_then(|found| found.api_key)
+            .unwrap_or_default(),
+    )
 }
 
 /// The daemon's local address, chosen as `gobby stop` chooses it: a configured address gives
