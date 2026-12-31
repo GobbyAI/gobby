@@ -505,7 +505,7 @@ async fn save(
             };
             index &= offset == end;
             let current = MirrorPosition::new(&metadata, offset, since);
-            position = Some(current).filter(|_| progress.saved_position != Some(current));
+            position = (progress.saved_position != Some(current)).then_some(current);
         }
         (position, index)
     };
