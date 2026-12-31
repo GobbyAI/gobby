@@ -288,7 +288,7 @@ impl Endpoint {
     }
 }
 
-struct DnsResolver;
+pub(crate) struct DnsResolver;
 
 impl Resolver for DnsResolver {
     fn resolve<'a>(&'a self, host: &'a str, port: u16) -> Resolution<'a> {

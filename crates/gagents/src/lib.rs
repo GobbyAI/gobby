@@ -7,6 +7,7 @@
 pub mod activation;
 pub mod activation_reads;
 pub mod admission;
+pub mod agent_mutation_routes;
 pub mod apply_definition;
 pub mod apply_persona;
 pub mod attention;
@@ -20,7 +21,11 @@ mod checkout_clone;
 mod checkout_create;
 mod checkout_gate;
 mod checkout_git;
+#[cfg(unix)]
+mod checkout_locks;
 mod checkout_merge;
+#[cfg(all(unix, feature = "checkout-merge-test-support"))]
+pub mod checkout_merge_test;
 mod checkout_queries;
 pub mod checkout_reads;
 mod checkout_status;
@@ -43,6 +48,8 @@ pub mod init_timeout;
 pub mod mcp;
 pub mod messaging;
 pub mod node_cancel;
+mod operator_cleanup_preview;
+mod operator_run_reads;
 pub mod parked;
 pub mod personas;
 pub mod recovery;
@@ -93,6 +100,7 @@ pub mod spawn_resume_plan;
 pub mod spawn_write_grants;
 pub mod spawned_clear;
 pub mod stale;
+pub mod stale_helpers;
 pub mod step_instances;
 pub mod step_recovery;
 pub mod structured_end;
@@ -104,8 +112,11 @@ pub mod termination_execution;
 pub mod termination_requests;
 pub mod turn;
 pub mod unhealthy;
+pub mod unregister_run;
 pub mod watchdog_recovery;
 pub mod workspaces;
+pub mod worktree_checkpoint_admission;
+pub mod worktree_checkpoint_paths;
 
 pub use checkout_create::{Base, Failure, checkout_dir_name, select_base};
 pub use family::{AGENTS, AgentsFamily, CHECKOUTS, CheckoutsFamily};

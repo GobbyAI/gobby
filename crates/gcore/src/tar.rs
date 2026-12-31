@@ -295,24 +295,29 @@ fn pax_records(body: &[u8], scope: PaxScope) -> Result<(Option<String>, Option<u
         let record = rest[space + 1..length]
             .strip_suffix(b"\n")
             .ok_or_else(bad)?;
-        match std::str::from_utf8(record)
-            .map_err(|_| bad())?
-            .split_once('=')
-        {
-            Some(("comment", _)) if matches!(scope, PaxScope::GlobalComment) => {}
-            Some(_) if matches!(scope, PaxScope::GlobalComment) => {
+        let equals = record
+            .iter()
+            .position(|byte| *byte == b'=')
+            .ok_or_else(bad)?;
+        let key = &record[..equals];
+        let value = &record[equals + 1..];
+        // Ignored metadata can have binary values, such as macOS extended attributes.
+        match key {
+            b"comment" if matches!(scope, PaxScope::GlobalComment) => {}
+            _ if matches!(scope, PaxScope::GlobalComment) => {
                 return Err(malformed("unsupported global pax record"));
             }
-            Some((key, _))
-                if matches!(scope, PaxScope::StrictLocal)
-                    && (key == "GNU.sparse" || key.starts_with("GNU.sparse.")) =>
+            key if matches!(scope, PaxScope::StrictLocal)
+                && (key == b"GNU.sparse" || key.starts_with(b"GNU.sparse.")) =>
             {
                 return Err(malformed("unsupported sparse pax record"));
             }
-            Some(("path", value)) => path = Some(value.to_owned()),
-            Some(("size", value)) => size = Some(value.parse().map_err(|_| bad())?),
-            Some(_) => {}
-            None => return Err(bad()),
+            b"path" => path = Some(std::str::from_utf8(value).map_err(|_| bad())?.to_owned()),
+            b"size" => {
+                let value = std::str::from_utf8(value).map_err(|_| bad())?;
+                size = Some(value.parse().map_err(|_| bad())?);
+            }
+            _ => {}
         }
         rest = &rest[length..];
     }

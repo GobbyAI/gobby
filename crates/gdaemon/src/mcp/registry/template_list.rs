@@ -148,7 +148,7 @@ fn requested(query: Option<&str>, headers: &HeaderMap) -> Requested {
 
 /// The first project header that is not blank, stripped, read as Starlette reads it (each
 /// byte one Latin-1 character).
-pub(super) fn project_header(headers: &HeaderMap) -> Option<String> {
+pub(in crate::mcp) fn project_header(headers: &HeaderMap) -> Option<String> {
     ["x-gobby-caller-project-id", "x-gobby-project-id"]
         .into_iter()
         .filter_map(|name| headers.get(name))

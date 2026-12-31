@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     thread::sleep,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use gobby_core::process_identity::table;
@@ -54,6 +54,22 @@ pub fn reap_runner_tree(gobby_home: &Path, run_id: &str, waits: RunnerWaits) -> 
 
 /// The runners one [`discover_runners`] found, by run.
 pub struct Runners(BTreeMap<Uuid, Vec<Seen>>);
+
+impl Runners {
+    /// Only the runners that started before `boot`. A later one belongs to this daemon: a live
+    /// web chat has a runner and no run row.
+    #[must_use]
+    pub fn started_before(mut self, boot: SystemTime) -> Self {
+        let boot = boot
+            .duration_since(UNIX_EPOCH)
+            .map_or(0.0, |since| since.as_secs_f64());
+        self.0.retain(|_, seen| {
+            seen.retain(|process| process.started < boot);
+            !seen.is_empty()
+        });
+        self
+    }
+}
 
 /// `reap_orphaned_srt_runner_process_trees`: ends the trees of `runners` whose run is not in
 /// `active_run_ids`, returning how many processes it signalled. The caller reads the active

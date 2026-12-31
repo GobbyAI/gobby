@@ -127,7 +127,11 @@ mod channel {
                     .context("checkout selector")?,
             };
             let agents = Arc::new(NodeAgents::open(&home)?);
-            agents.registered.lock().await.insert(checkout.clone());
+            agents
+                .registered
+                .lock()
+                .await
+                .insert(checkout.clone(), project_id);
             let launch = Arc::new(LaunchContext {
                 installation: SrtInstallation {
                     root: PathBuf::new(),

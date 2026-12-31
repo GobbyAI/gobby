@@ -10,9 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::ensure;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_tasks::mcp::commit_link_candidate_fragments;
 use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
 use serde_json::json;
+use tower_service::Service;
 
 use super::*;
 
@@ -206,18 +210,18 @@ async fn audit(client: &Client, case: &Case) -> Result<Vec<[String; 4]>> {
         .collect())
 }
 
-/// Replay one recorded case on its own database; `stored` and `audited` are what it leaves.
+/// Replay one recorded case on its own database and check the stored links and audit.
 fn replay_case(
     case: &Case,
     history: &str,
-    stored: Option<Value>,
+    check_stored: impl FnOnce(Option<Value>),
     audited: &[[&str; 4]],
 ) -> Result<()> {
     with_database_url(async |url, client| {
         let checkout = Checkout::build(history)?;
         let context = seed(&client, case, &checkout.0).await?;
         call(&candidate(&url)?, case, context).await?;
-        assert_eq!(links(&client, case).await?, stored);
+        check_stored(links(&client, case).await?);
         assert_eq!(audit(&client, case).await?, audited);
         Ok(())
     })
@@ -284,7 +288,12 @@ fn commit_link_descriptors_are_dormant_and_match_python() -> Result<()> {
 
 #[test]
 fn link_commit_matches_recorded_link() -> Result<()> {
-    replay_case(&link_ok(), "candidate", Some(json!(["427e27558468"])), &[])
+    replay_case(
+        &link_ok(),
+        "candidate",
+        |stored| assert_eq!(stored, Some(json!(["427e27558468"]))),
+        &[],
+    )
 }
 
 #[test]
@@ -293,7 +302,12 @@ fn link_commit_matches_recorded_closed_task() -> Result<()> {
         "tasks_mcp_link_commit_closed_task",
         "359bf0c9-42fe-5f6c-ab11-ba5584918ed5"
     );
-    replay_case(&case, "candidate", Some(json!(["427e27558468"])), &[])
+    replay_case(
+        &case,
+        "candidate",
+        |stored| assert_eq!(stored, Some(json!(["427e27558468"]))),
+        &[],
+    )
 }
 
 #[test]
@@ -302,7 +316,7 @@ fn link_commit_matches_recorded_invalid_sha() -> Result<()> {
         "tasks_mcp_link_commit_invalid_sha",
         "e4ea8811-c462-5c22-9bb7-516f33945d92"
     );
-    replay_case(&case, "candidate", None, &[])
+    replay_case(&case, "candidate", |stored| assert_eq!(stored, None), &[])
 }
 
 #[test]
@@ -311,7 +325,7 @@ fn link_commit_matches_recorded_foreign_claim_refusal() -> Result<()> {
         "tasks_mcp_link_commit_claim_authority_required",
         "87894430-7053-5655-8cb8-81e4ede78829"
     );
-    replay_case(&case, "candidate", None, &[])
+    replay_case(&case, "candidate", |stored| assert_eq!(stored, None), &[])
 }
 
 #[test]
@@ -323,7 +337,7 @@ fn unlink_commit_matches_recorded_unlink_and_audit() -> Result<()> {
     replay_case(
         &case,
         "candidate",
-        None,
+        |stored| assert_eq!(stored, None),
         &[[
             "commit:linked",
             "commit:unlinked",
@@ -339,7 +353,12 @@ fn unlink_commit_matches_recorded_integration_branch_refusal() -> Result<()> {
         "tasks_mcp_unlink_commit_integration_branch_refusal",
         "89a0fe9b-0b92-5ca6-84ea-94a8a6b9cb7c"
     );
-    replay_case(&case, "candidate", Some(json!(["370f771a3f7a"])), &[])
+    replay_case(
+        &case,
+        "candidate",
+        |stored| assert_eq!(stored, Some(json!(["370f771a3f7a"]))),
+        &[],
+    )
 }
 
 #[test]
@@ -348,7 +367,12 @@ fn unlink_commit_matches_recorded_foreign_claim_refusal() -> Result<()> {
         "tasks_mcp_unlink_commit_claim_authority_required",
         "e057a916-8092-5414-b12a-b9bd6ec69b9a"
     );
-    replay_case(&case, "candidate", Some(json!(["427e27558468"])), &[])
+    replay_case(
+        &case,
+        "candidate",
+        |stored| assert_eq!(stored, Some(json!(["427e27558468"]))),
+        &[],
+    )
 }
 
 #[test]
@@ -356,7 +380,7 @@ fn auto_link_commits_matches_recorded_link() -> Result<()> {
     replay_case(
         &auto_link_ok(),
         "autolink",
-        Some(json!(["7457a78350ca"])),
+        |stored| assert_eq!(stored, Some(json!(["7457a78350ca"]))),
         &[],
     )
 }
@@ -371,7 +395,7 @@ fn auto_link_commits_matches_recorded_not_found() -> Result<()> {
         ),
         sql: "",
     };
-    replay_case(&case, "candidate", None, &[])
+    replay_case(&case, "candidate", |stored| assert_eq!(stored, None), &[])
 }
 
 /// D10: Python links the recorded case's foreign-claimed task; the native tool refuses it with
@@ -536,6 +560,177 @@ fn auto_link_commits_keeps_the_project_scan_to_the_operator() -> Result<()> {
         assert_eq!(links(&client, &case).await?, Some(json!(["7457a78350ca"])));
         Ok(())
     })
+}
+
+async fn operator_commit_request(
+    url: &str,
+    project: &str,
+    verb: &str,
+    admission: Admission,
+    body: String,
+) -> Result<(StatusCode, String)> {
+    let mut router = gobby_tasks::operator_list::router::<()>(pool(url)?, MACHINE);
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/operator/tasks/commit/{verb}"))
+        .header("x-gobby-project-id", project)
+        .extension(admission)
+        .body(Body::from(body))?;
+    std::future::poll_fn(|cx| Service::<Request<Body>>::poll_ready(&mut router, cx)).await?;
+    let response = router.call(request).await?;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await?;
+    Ok((status, String::from_utf8(bytes.to_vec())?))
+}
+
+fn operator_commit_api_key(machine_id: &str) -> Admission {
+    Admission::Admitted(Caller::ApiKey {
+        user_id: "fixture-user".into(),
+        machine_id: machine_id.into(),
+        key_id: "fixture-key".into(),
+    })
+}
+
+#[test]
+fn operator_commit_auto_break_glass_scans_claimed_tasks_in_the_selected_project() -> Result<()> {
+    let case = auto_link_ok();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("autolink")?;
+        seed(&client, &case, &checkout.0).await?;
+        client
+            .execute(
+                "UPDATE tasks SET claimed_by_session_id = $1::text::uuid
+                 WHERE project_id = $2::text::uuid AND seq_num = 1",
+                &[&CALLER, &case.project],
+            )
+            .await?;
+        let (status, body) = operator_commit_request(
+            &url,
+            case.project,
+            "auto",
+            Admission::Admitted(Caller::BreakGlass),
+            "{}".into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body)?;
+        assert_eq!(body["total_linked"], 1);
+        assert_eq!(body["linked_tasks"], json!({"#1": ["7457a78350ca"]}));
+        assert_eq!(links(&client, &case).await?, Some(json!(["7457a78350ca"])));
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_commit_unlink_audits_operator_and_reason_on_claimed_task() -> Result<()> {
+    let case = recorded!(
+        "tasks_mcp_unlink_commit_claim_authority_required",
+        "e057a916-8092-5414-b12a-b9bd6ec69b9a"
+    );
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        seed(&client, &case, &checkout.0).await?;
+        let task = task_id(&client, &case).await?;
+        let (status, body) = operator_commit_request(
+            &url,
+            case.project,
+            "unlink",
+            operator_commit_api_key(MACHINE),
+            json!({"task_id": task, "commit_sha": CANDIDATE, "reason": "Moved"}).to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body: Value = serde_json::from_str(&body)?;
+        assert_eq!(body["commits"], json!([]));
+        assert_eq!(links(&client, &case).await?, None);
+        assert_eq!(
+            audit(&client, &case).await?,
+            [[
+                "commit:linked",
+                "commit:unlinked",
+                "Unlinked 427e27558468: Moved",
+                "operator"
+            ]]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_commit_link_updates_a_claimed_task() -> Result<()> {
+    let case = link_claimed();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::build("candidate")?;
+        seed(&client, &case, &checkout.0).await?;
+        let task = task_id(&client, &case).await?;
+        let (status, body) = operator_commit_request(
+            &url,
+            case.project,
+            "link",
+            operator_commit_api_key(MACHINE),
+            json!({"task_id": task, "commit_sha": CANDIDATE}).to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(links(&client, &case).await?, Some(json!(["427e27558468"])));
+        Ok(())
+    })
+}
+
+#[test]
+fn operator_commit_link_refuses_a_key_from_another_machine_before_git() -> Result<()> {
+    let case = link_claimed();
+    with_database_url(async |url, client| {
+        let checkout = Checkout::empty()?;
+        seed(&client, &case, &checkout.0).await?;
+        let task = task_id(&client, &case).await?;
+        let (status, body) = operator_commit_request(
+            &url,
+            case.project,
+            "link",
+            operator_commit_api_key(AWAY_MACHINE),
+            json!({"task_id": task, "commit_sha": CANDIDATE}).to_string(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("MACHINE_MISMATCH"), "{body}");
+        assert_eq!(links(&client, &case).await?, None);
+        assert!(audit(&client, &case).await?.is_empty());
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn operator_commit_routes_refuse_browser_and_agent_before_io() -> Result<()> {
+    for verb in ["auto", "link", "unlink"] {
+        for caller in [
+            Caller::Browser {
+                user_id: "fixture-user".into(),
+            },
+            Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: CALLER.into(),
+                project_id: link_claimed().project.into(),
+                machine_id: MACHINE.into(),
+                agent_run_id: None,
+                managed_execution_id: None,
+                iat: 1_700_000_000,
+                exp: 1_700_003_600,
+            }),
+        ] {
+            let (status, body) = operator_commit_request(
+                UNREACHABLE,
+                "invalid-project",
+                verb,
+                Admission::Admitted(caller),
+                "not JSON".into(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{verb}: {body}");
+            assert!(body.contains("route_not_permitted"), "{verb}: {body}");
+        }
+    }
+    Ok(())
 }
 
 fn outside_refusal() -> Value {

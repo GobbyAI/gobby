@@ -10,8 +10,10 @@ use gobby_agents::runs::RunReadError;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_agents::stale::{StaleRunSweep, fail_stale_pending_runs, time_out_stale_runs};
+use gobby_core::family::FamilyContext;
 use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::TransactionError;
+use gobby_core::write_fence::WriteFence;
 use gobby_sessions::mutate::StatusSink;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -23,6 +25,8 @@ use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop, agent_monitor, 
 use crate::lifecycle::worker_channel::WorkerLink;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::nodes::agents::sandbox::reaper::SandboxReaper;
+
+pub(crate) mod http;
 
 pub(super) const STEP: &str = "acknowledged-stale-sweep";
 const SWEEP_PERIOD: u8 = 10;
@@ -49,6 +53,11 @@ fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let missing = |what: &str| io::Error::other(format!("the stale run sweep requires {what}"));
     let fence = context.fence.ok_or_else(|| missing("a lease fence"))?;
     let family = context.family.ok_or_else(|| missing("a family context"))?;
+    Ok(Arc::new(build(family, fence)?))
+}
+
+fn build(family: &FamilyContext, fence: &WriteFence) -> io::Result<StaleSweep> {
+    let missing = |what: &str| io::Error::other(format!("the stale run sweep requires {what}"));
     let pool = family
         .serve_pool()
         .ok_or_else(|| missing("the shared serve pool"))?;
@@ -57,7 +66,7 @@ fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
     let delivery = family
         .extension::<Arc<dyn CompletionDelivery>>()
         .ok_or_else(|| missing("completion delivery"))?;
-    let machine_id = read_machine_id_from_home(context.home)
+    let machine_id = read_machine_id_from_home(family.home())
         .ok()
         .and_then(|id| id.parse().ok())
         .ok_or_else(|| missing("the local machine ID"))?;
@@ -66,18 +75,18 @@ fn step(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeStep>> {
         worker.as_deref().cloned(),
         family.extension::<SpawnOccupancy>(),
     );
-    Ok(Arc::new(StaleSweep {
+    Ok(StaleSweep {
         lease,
         machine_id,
         delivery: Arc::clone(delivery.as_ref()),
         sessions: gobby_sessions::status_sink(family),
         owners: owners.map(Arc::new),
-        sandbox: SandboxReaper::new(context.home.to_owned(), &std::env::vars().collect()),
+        sandbox: SandboxReaper::new(family.home().to_owned(), &std::env::vars().collect()),
         state: Arc::new(Mutex::new(SweepState {
             until_due: SWEEP_PERIOD,
             awaiting_handoff: BTreeSet::new(),
         })),
-    }))
+    })
 }
 
 struct SweepState {
@@ -120,7 +129,7 @@ impl StaleSweep {
         state.until_due = SWEEP_PERIOD - 1;
 
         let mut error = None;
-        match self.time_out_running().await {
+        match self.time_out_running(RUNNING_TIMEOUT_MINUTES).await {
             Ok(sweep) => {
                 state.awaiting_handoff.extend(sweep.timed_out);
                 if !sweep.failed.is_empty() {
@@ -184,7 +193,7 @@ impl StaleSweep {
         outcome(accepted, error)
     }
 
-    async fn time_out_running(&self) -> Result<StaleRunSweep, RunReadError> {
+    async fn time_out_running(&self, timeout_minutes: i32) -> Result<StaleRunSweep, RunReadError> {
         let pool = self.lease.pool();
         let terminals = active_terminals(pool, self.machine_id).await?;
         let held = held_terminals(self.owners.as_deref(), &terminals).await;
@@ -192,7 +201,7 @@ impl StaleSweep {
             pool,
             Arc::clone(&self.sessions),
             self.machine_id,
-            RUNNING_TIMEOUT_MINUTES,
+            timeout_minutes,
             &held,
         )
         .await
