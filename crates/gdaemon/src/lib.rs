@@ -11,8 +11,8 @@ pub(crate) mod agent_spawn_facts;
 pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
-pub mod feedback_reviewer;
 pub mod feedback_tools;
+pub mod review_launch;
 pub use agent_tools::coordination_wait;
 #[cfg(unix)]
 pub mod agy_activation;
