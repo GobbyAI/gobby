@@ -6,7 +6,9 @@ use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
 #[path = "../src/command/install/managed_binaries.rs"]
 mod managed_binaries;
 
-use managed_binaries::{verify_homebrew_helpers, VerifiedHelper};
+use managed_binaries::{
+    plan_native_install, verify_homebrew_helpers, Acquisition, BinaryInstall, VerifiedHelper,
+};
 
 fn floor(name: &str) -> &'static str {
     MANAGED_BIN_VERSION_PINS
@@ -18,6 +20,64 @@ fn floor(name: &str) -> &'static str {
 
 fn binary(directory: &Path, name: &str) -> PathBuf {
     directory.join(native_bin_name(name))
+}
+
+#[test]
+fn homebrew_keeps_early_daemon_provision_and_skips_native_helpers() {
+    let mut checked = Vec::new();
+    let plan = plan_native_install(true, |pin| {
+        checked.push(pin.name);
+        false
+    });
+
+    assert_eq!(checked, ["gdaemon"]);
+    assert_eq!(
+        plan.daemon,
+        Some(BinaryInstall {
+            name: "gdaemon",
+            acquisition: Acquisition::Workspace,
+        })
+    );
+    assert!(plan.helpers.is_empty());
+}
+
+#[test]
+fn native_install_keeps_schema_members_on_the_workspace_path() {
+    let plan = plan_native_install(false, |pin| pin.name == "gdaemon");
+
+    assert!(plan.daemon.is_none());
+    let helpers: Vec<_> = plan.helpers.iter().map(|helper| helper.name).collect();
+    assert_eq!(helpers, ["gcode", "ghook", "gterm", "gclient", "gmcp"]);
+    for helper in plan.helpers {
+        let pin = MANAGED_BIN_VERSION_PINS
+            .iter()
+            .find(|pin| pin.name == helper.name)
+            .unwrap();
+        let acquisition = if matches!(pin.name, "gcode" | "ghook") || !pin.published {
+            Acquisition::Workspace
+        } else {
+            Acquisition::PublishedRelease
+        };
+        assert_eq!(helper.acquisition, acquisition, "{}", pin.name);
+    }
+}
+
+#[test]
+fn native_install_rechecks_unpublished_companions_even_at_the_version_floor() {
+    let plan = plan_native_install(false, |_| true);
+
+    assert!(plan.daemon.is_none());
+    let helpers: Vec<_> = plan.helpers.iter().map(|helper| helper.name).collect();
+    let unpublished: Vec<_> = ["gterm", "gclient", "gmcp"]
+        .into_iter()
+        .filter(|name| !gobby_core::version_pins::is_published(name))
+        .collect();
+    assert_eq!(helpers, unpublished);
+    assert!(
+        plan.helpers
+            .iter()
+            .all(|helper| helper.acquisition == Acquisition::Workspace)
+    );
 }
 
 #[test]
