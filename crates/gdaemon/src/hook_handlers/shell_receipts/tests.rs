@@ -378,7 +378,7 @@ async fn registered_snapshot_reads_claims_once_and_keeps_only_owned_paths() -> a
     let client = pool.get().await?;
     client
         .execute(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+            "UPDATE project_checkouts SET root_path = $3 WHERE machine_id = $1 AND project_id = $2",
             &[&MACHINE, &PROJECT, &root],
         )
         .await?;
