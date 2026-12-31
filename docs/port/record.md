@@ -1904,6 +1904,23 @@ every such request receives HTTP 503 with body
 `{"error":"Daemon is shutting down","code":"shutdown_in_progress"}`. Ordinary Native handling
 and credential checks resume when the replacement opens.
 
+#### Build sweep removal checks
+
+The December 31, 2026 coordinator ruling for #27690 keeps Python's Cargo target scope,
+quiet windows, lock checks, inventory and descriptor-relative removal. The native one-shot
+checks current registration, activity and process use before removing each eligible cache tree,
+executable or workspace target. It skips and reports targets that are in use or whose eligibility
+cannot be verified. Git and lsof probes have both output and time limits.
+
+As with Python, a checkout, workspace session or process can start using a target after the
+last check and before removal finishes. Cargo locks exclude their participants. The remaining
+window can lead to lost rebuildable output, an interrupted build or a failed later executable
+launch. Python checks ownership and quiet age before cache removal and tests executable age
+before unlinking in `src/gobby/agents/build_sweep.py:148–175,247–298`. Its workspace sweep
+locks profiles and checks process use, then confirms authority, rechecks inventory and Git,
+and removes entries through pinned descriptors in `src/gobby/agents/build_sweep.py:594–713,716–772`.
+The native switch requires separate approval.
+
 ## Rulings from memory
 
 <!-- gport:kept memory-rulings -->
@@ -4290,6 +4307,8 @@ after the cut. The task-detail case reuses the existing browser recording.
 #### Debt not to port
 
 <!-- gport:kept debt:AG-4 -->
+- **Checkout lock lifetime (#27408).** On macOS, the native launcher’s lock inheritance held both checkout locks through abrupt owner death for direct Git and for a Git mutator launched through a shell after the intermediate Git exited. The mutator committed the expected ref and the successor acquired both locks after exit. With inheritance disabled, the successor acquired both locks before the descendant committed. This evidence covers the tested Git launch paths. Activation also requires evidence for supported platforms and enabled helper paths, the grouped Proxy drain (#26004), and exclusion of external Git writers.
+  The removed Rust diagnostics re-executed the daemon test suite, whose macOS `fd_hygiene` initializer closes inherited descriptors above standard error before tests run. The shell’s `/dev/fd` path comparison also reported a different device ID for a live descriptor. The original diagnostic log has SHA-256 `e880ad7b6f6b97580fe56ff6d4858ee0dcceee52f990504e50fbc92a1a85c8ae`.
 - **Native worktree landing and push (#27406).** Native landing restores its `.gobby` recovery stash by exact object ID, retains the entry, and reports `stash_sha` with cleanup guidance. Python restores the exact object and deletes by reflog position, which can remove a concurrent writer’s entry if the position moves. Native landing and push disable repository Git hooks, including the local file receiver’s reference transaction hooks. Explicit push uses an isolated Git configuration and the validated destination, and reports an unsettled outcome when the captured lease is lost during publication.
   Before activation, private HTTPS pushes need a credential source reviewed by the security reviewer. The isolated Git configuration disables credential helpers and `.netrc` lookup. If a daemon SIGKILL leaves an orphaned `config.lock` in the Git common directory during a tracking-ref update, remove the lock only after confirming that no Git writer owns it.
   Before enabling native `merge_worktree`, `push_branch`, or `merge_clone`, prove that a surviving Git mutator retains every applicable checkout mutation lock across abrupt daemon death and that its successor acquires those locks after the descendant exits. The worktree repository mutex is process-local, and the Python checkout mutex is local to its event loop. Activation also requires the grouped Proxy drain and exclusive mutation gate (#26004), including exclusion of external Git writers.

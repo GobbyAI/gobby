@@ -536,6 +536,9 @@ mod obs_status;
 #[path = "oneshot_admission.rs"]
 mod oneshot_admission;
 
+#[cfg(unix)]
+mod oneshot_build_sweep;
+
 #[path = "oneshot_content_sync.rs"]
 mod oneshot_content_sync;
 
