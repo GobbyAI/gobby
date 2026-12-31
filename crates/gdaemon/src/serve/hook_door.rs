@@ -13,7 +13,9 @@ use gobby_agents::messaging::WakeDispatcher;
 use gobby_agents::messaging::wake::{LiveWakeDispatcher, WAKE_PROMPT, WakeRequest};
 use gobby_agents::turn::DatabaseTurnReducer;
 use gobby_chat::lifecycle::LifecyclePort;
+use gobby_comms::telegram_questions::TelegramQuestionController;
 use gobby_core::bootstrap::RouteBackend;
+use gobby_core::comms_mirror_read::CommsMirrorRead;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
 use gobby_core::recovery_step::RecoveryRegistry;
@@ -467,7 +469,10 @@ fn lane_handles(
         "AdminLifecyclePorts",
     );
     Some(LaneHandles {
-        comms_mirror_read: None,
+        // None until the native communications owner is published.
+        comms_mirror_read: ctx
+            .extension::<Arc<dyn CommsMirrorRead>>()
+            .map(|read| Arc::clone(&*read)),
         // Installed only when Voice runs natively, so None until then.
         attached_speech: ctx.extension::<AttachedSpeech>(),
         pool: Arc::clone(&inputs.pool),
@@ -650,6 +655,7 @@ fn web_chat_start(ctx: &FamilyContext, parts: &ContextParts) -> Option<Arc<WebCh
         ))),
         Some(Arc::clone(&*lookup)),
         Arc::new(DatabaseTurnReducer::new(pool, status_sink(ctx))),
+        ctx.extension::<TelegramQuestionController>(),
     );
     if let Err(error) = startup::register(&registry, Arc::clone(&start)) {
         tracing::warn!(target: TARGET, ?error, "web-chat start registration refused");

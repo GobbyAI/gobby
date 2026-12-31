@@ -34,8 +34,9 @@
 //! - A web answer settles only a pending tool of its own session and project; Python resolves
 //!   any interaction id from any live conversation.
 //! - N4: no Telegram question is asked until COMMS-2 activates, because the Python worker owns
-//!   every live channel and every inbound answer until then. [`bind`] therefore leaves out the
-//!   question controller; [`NativeInteractions::with_questions`] adds it.
+//!   every live channel and every inbound answer until then. The web-chat start adds the question
+//!   controller only when serve has one published, and nothing publishes one before that;
+//!   [`bind`] always leaves it out.
 //! - A terminal question needs the proof its hook delivery was admitted with. Without it, or
 //!   after any failure, nobody is asked and the terminal's own prompt decides.
 //! - A second wait on an interaction already being waited on is denied as `unknown_interaction`;

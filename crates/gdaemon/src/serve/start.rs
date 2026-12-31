@@ -514,8 +514,13 @@ where
             mcp::serve_compat_client(target, Arc::clone(&auth), form),
         ));
         extensions.insert(mcp::runtime::attach_external(tools, &extensions));
-        extensions.insert(crate::front_door::sessions::status_worker(
-            supervisor.exchange_watch(),
+        // The native communications owner must publish its status listener before this point.
+        let status_listener = extensions
+            .get::<gobby_sessions::mutate::StatusSink>()
+            .map(|sink| Arc::clone(&*sink));
+        extensions.insert(crate::front_door::sessions::with_status_listener(
+            crate::front_door::sessions::status_worker(supervisor.exchange_watch()),
+            status_listener,
         ));
         extensions.insert(gobby_sessions::transcript_service::TranscriptHost::new(
             Arc::clone(&pool),

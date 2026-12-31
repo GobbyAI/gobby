@@ -753,6 +753,7 @@ async fn startup_waits_for_predecessor(order: RecoveryOrder) -> Result<()> {
         frames.clone(),
         Some(Bindings::new()),
         db.turns.clone(),
+        None,
     );
 
     let config: tokio_postgres::Config = scoped.parse()?;
