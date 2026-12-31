@@ -41,6 +41,9 @@ mod skills_verbs;
 #[path = "memory_record_verbs.rs"]
 mod memory_record_verbs;
 
+#[path = "merge_verbs.rs"]
+mod merge_verbs;
+
 #[path = "observations_verbs.rs"]
 mod observations_verbs;
 
