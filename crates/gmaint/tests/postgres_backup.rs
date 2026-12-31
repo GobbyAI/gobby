@@ -453,6 +453,7 @@ async fn an_unverified_dump_needs_the_option() {
 
 #[tokio::test]
 async fn no_daemon_starts_during_a_restore() {
+    // test-quality: allow SLEEP_IN_TEST -- a 20 ms polling interval observes the restore marker before testing the daemon claim
     // pg_restore waits until the test has tried to start a daemon beside it.
     let machine = Machine::with_steps(
         "cat > /dev/null",
@@ -576,7 +577,7 @@ async fn pg_dump_diagnostic_redacts_database_credentials() {
         .backup(&database, Some(&machine.path("out")), &CancelSignal::new())
         .await
         .expect_err("pg_dump fixture must fail");
-    assert_sanitized_diagnostic(&refusal, "Docker pg_dump");
+    assert_eq!(refusal, sanitized_diagnostic("Docker pg_dump"));
 }
 
 #[tokio::test]
@@ -588,7 +589,7 @@ async fn pg_restore_list_diagnostic_redacts_database_credentials() {
         .restore(&database, &machine.sound_backup())
         .await
         .expect_err("pg_restore list fixture must fail");
-    assert_sanitized_diagnostic(&refusal, "Docker pg_restore --list");
+    assert_eq!(refusal, sanitized_diagnostic("Docker pg_restore --list"));
     assert!(database.events().is_empty());
     assert_eq!(machine.calls(), [LIST]);
 }
@@ -611,13 +612,10 @@ fn configure_redaction_fixture(machine: &Machine) {
     .expect("redaction fixture bootstrap");
 }
 
-fn assert_sanitized_diagnostic(refusal: &str, action: &str) {
-    assert_eq!(
-        refusal,
-        format!(
-            "{action} failed: could not read <redacted database url> with \
-             <redacted credential> or <redacted credential>: permission denied"
-        )
+fn sanitized_diagnostic(action: &str) -> String {
+    format!(
+        "{action} failed: could not read <redacted database url> with \
+         <redacted credential> or <redacted credential>: permission denied"
     );
 }
 
@@ -878,6 +876,7 @@ async fn contents(database_url: &str) -> (i64, Vec<(i32, String)>) {
 }
 
 #[tokio::test]
+// test-quality: allow UNCONDITIONAL_SKIP -- destructive rehearsal runs by name on a dedicated disposable stack
 #[ignore = "drops and recreates a database: select it by name, on the dedicated rehearsal stack"]
 async fn a_backup_restores_with_equal_probes() {
     let path = std::env::var_os(PROFILE_ENV)

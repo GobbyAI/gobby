@@ -46,7 +46,7 @@ mod lifecycle {
     use std::net::Ipv4Addr;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, ExitStatus};
     use std::time::Duration;
 
     use anyhow::{Context as _, Result};
@@ -412,15 +412,19 @@ esac
 
     #[tokio::test]
     async fn a_failed_partial_restore_leaves_the_daemon_stopped() -> Result<()> {
-        assert_unpack_stays_stopped(4).await
+        let output = unpack_without_restart(4).await?;
+        assert_eq!(output.exit, 4, "{output:?}");
+        Ok(())
     }
 
     #[tokio::test]
     async fn an_unpack_panic_leaves_the_daemon_stopped() -> Result<()> {
-        assert_unpack_stays_stopped(101).await
+        let output = unpack_without_restart(101).await?;
+        assert_eq!(output.exit, 101, "{output:?}");
+        Ok(())
     }
 
-    async fn assert_unpack_stays_stopped(code: i32) -> Result<()> {
+    async fn unpack_without_restart(code: i32) -> Result<OperatorOutput> {
         let root = tempfile::tempdir()?;
         let context = recovery_fixture(
             root.path(),
@@ -442,7 +446,6 @@ esac
             },
         )
         .await;
-        assert_eq!(output.exit, code, "{output:?}");
         assert!(
             output.stderr.contains("fixture partial restore failure"),
             "{output:?}"
@@ -452,7 +455,7 @@ esac
             "restarted after a partial archive restore"
         );
         assert!(output.stderr.contains("gobby start"), "{output:?}");
-        Ok(())
+        Ok(output)
     }
 
     const SIGNAL_FIXTURE: &str = "GOBBY_TEST_ARCHIVE_SIGNAL_FIXTURE";
@@ -524,72 +527,79 @@ exit 98
 
     #[tokio::test]
     async fn interrupt_reaps_archive_child_before_restarting() -> Result<()> {
-        interrupt_and_expect_recovery("unpack").await
+        for signal in ARCHIVE_SIGNALS {
+            let status = interrupt_and_expect_recovery("unpack", signal).await?;
+            assert!(status.success(), "{signal}: {status}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
     async fn interrupt_reaps_pack_child_before_restarting() -> Result<()> {
-        interrupt_and_expect_recovery("pack").await
-    }
-
-    async fn interrupt_and_expect_recovery(verb: &str) -> Result<()> {
-        let (_, module) = module_path!()
-            .split_once("::")
-            .context("test module path")?;
-        for signal in ["-TERM", "-INT", "-HUP"] {
-            let root = tempfile::tempdir()?;
-            let bin = root.path().join("bin");
-            let child_pid_file = bin.join("child-pid");
-            let mut fixture = tokio::process::Command::new(std::env::current_exe()?)
-                .args(["--exact", "--nocapture"])
-                .arg(format!("{module}::archive_signal_fixture"))
-                .env(SIGNAL_FIXTURE, root.path())
-                .env(SIGNAL_VERB, verb)
-                .kill_on_drop(true)
-                .spawn()?;
-            let fixture_pid = fixture.id().context("fixture process ID")?.to_string();
-            let child_pid = tokio::time::timeout(REQUEST_LIMIT, async {
-                loop {
-                    let pid = fs::read_to_string(&child_pid_file)
-                        .ok()
-                        .and_then(|contents| contents.strip_suffix('\n')?.parse::<u32>().ok())
-                        .filter(|pid| *pid > 1);
-                    if let Some(pid) = pid {
-                        break pid.to_string();
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            .context("fixture archive child never became ready")?;
-            assert!(
-                Command::new("/bin/kill")
-                    .args([signal, &fixture_pid])
-                    .status()?
-                    .success(),
-                "could not deliver {signal} to the isolated fixture"
-            );
-            let status = tokio::time::timeout(REQUEST_LIMIT, fixture.wait())
-                .await
-                .context("archive fixture did not exit")??;
-            let cleaned = bin.join("terminated").exists();
-            if !cleaned {
-                // On RED the fixture's archive child can outlive its parent.
-                let _ = Command::new("/bin/kill")
-                    .args(["-TERM", &child_pid])
-                    .status();
-            }
-            assert!(
-                cleaned,
-                "{signal}: archive child never completed its TERM cleanup"
-            );
-            assert!(
-                bin.join("started").exists(),
-                "{signal}: the daemon was not restarted"
-            );
+        for signal in ARCHIVE_SIGNALS {
+            let status = interrupt_and_expect_recovery("pack", signal).await?;
             assert!(status.success(), "{signal}: {status}");
         }
         Ok(())
+    }
+
+    const ARCHIVE_SIGNALS: [&str; 3] = ["-TERM", "-INT", "-HUP"];
+
+    async fn interrupt_and_expect_recovery(verb: &str, signal: &str) -> Result<ExitStatus> {
+        let (_, module) = module_path!()
+            .split_once("::")
+            .context("test module path")?;
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("bin");
+        let child_pid_file = bin.join("child-pid");
+        let mut fixture = tokio::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "--nocapture"])
+            .arg(format!("{module}::archive_signal_fixture"))
+            .env(SIGNAL_FIXTURE, root.path())
+            .env(SIGNAL_VERB, verb)
+            .kill_on_drop(true)
+            .spawn()?;
+        let fixture_pid = fixture.id().context("fixture process ID")?.to_string();
+        let child_pid = tokio::time::timeout(REQUEST_LIMIT, async {
+            loop {
+                let pid = fs::read_to_string(&child_pid_file)
+                    .ok()
+                    .and_then(|contents| contents.strip_suffix('\n')?.parse::<u32>().ok())
+                    .filter(|pid| *pid > 1);
+                if let Some(pid) = pid {
+                    break pid.to_string();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .context("fixture archive child never became ready")?;
+        assert!(
+            Command::new("/bin/kill")
+                .args([signal, &fixture_pid])
+                .status()?
+                .success(),
+            "could not deliver {signal} to the isolated fixture"
+        );
+        let status = tokio::time::timeout(REQUEST_LIMIT, fixture.wait())
+            .await
+            .context("archive fixture did not exit")??;
+        let cleaned = bin.join("terminated").exists();
+        if !cleaned {
+            // On RED the fixture's archive child can outlive its parent.
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &child_pid])
+                .status();
+        }
+        assert!(
+            cleaned,
+            "{signal}: archive child never completed its TERM cleanup"
+        );
+        assert!(
+            bin.join("started").exists(),
+            "{signal}: the daemon was not restarted"
+        );
+        Ok(status)
     }
 
     #[tokio::test]
