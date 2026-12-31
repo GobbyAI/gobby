@@ -783,6 +783,92 @@ async fn partial_clone_requires_trust_for_writable_sibling_include() -> anyhow::
     assert_fetch_projection_local_only(private.path(), &config)
 }
 
+#[tokio::test]
+async fn partial_clone_requires_trust_for_writable_intermediate_link() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let sibling = fixture.home.join("writable-seat");
+    fs::create_dir(&sibling)?;
+    let protected = fixture.home.join("protected-fetch.cfg");
+    fs::write(&protected, "[transfer]\n\tfsckObjects = true\n")?;
+    let intermediate = sibling.join("fetch.cfg");
+    std::os::unix::fs::symlink(&protected, &intermediate)?;
+    let reported = fixture.home.join("linked-fetch.cfg");
+    std::os::unix::fs::symlink(&intermediate, &reported)?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            reported.to_str().expect("fixture path"),
+        ],
+    )?;
+    assert_eq!(
+        git(
+            &clone,
+            &["config", "--includes", "--get", "transfer.fsckObjects"]
+        )?,
+        b"true\n"
+    );
+
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    write_fixture_fetch_config(&fixture, &clone, &config, Some(&sibling)).await?;
+    assert_fetch_projection_local_only(private.path(), &config)
+}
+
+#[tokio::test]
+async fn partial_clone_preserves_protected_global_fetch_setting() -> anyhow::Result<()> {
+    const CHILD_CHECKOUT: &str = "GOBBY_TEST_CHECKOUT_FETCH_GLOBAL_CHILD";
+    if let Some(checkout) = std::env::var_os(CHILD_CHECKOUT) {
+        let root = PathBuf::from(checkout);
+        let directory = root.parent().expect("fixture directory");
+        let config = directory.join("effective-config");
+        let held = HeldCheckoutGit::open(&root, File::open(&root)?)?;
+        let common_config = root.join(".git/config");
+        let protected = |origin: &Path| origin == common_config || !origin.starts_with(&root);
+        held.write_effective_config(&config, Some(&protected))
+            .await?;
+        assert_eq!(
+            git(
+                directory,
+                &[
+                    "config",
+                    "--file",
+                    "effective-config",
+                    "--get",
+                    "fetch.fsckObjects"
+                ]
+            )?,
+            b"true\n"
+        );
+        return Ok(());
+    }
+
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    fs::write(
+        fixture.home.join(".gitconfig"),
+        "[fetch]\n\tfsckObjects = true\n",
+    )?;
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "git_checkout::tests::partial_clone_preserves_protected_global_fetch_setting",
+        ])
+        .env(CHILD_CHECKOUT, &clone)
+        .env("HOME", &fixture.home)
+        .env("XDG_CONFIG_HOME", fixture.home.join("xdg"))
+        .output()?;
+    anyhow::ensure!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "global Git config fixture failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Ok(())
+}
+
 fn assert_fetch_projection_local_only(directory: &Path, config: &Path) -> anyhow::Result<()> {
     let settings = git(
         directory,
