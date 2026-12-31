@@ -7,6 +7,7 @@
 pub mod context_delivery;
 mod daemon_source;
 mod effective_value;
+pub mod hook_inbox;
 pub mod landing_worktree_limits;
 mod machine_config;
 pub mod mcp_discovery;
