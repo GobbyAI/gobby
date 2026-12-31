@@ -120,8 +120,11 @@ pub async fn evaluate_installed_agent(
     let agent = match stored {
         Ok(Definition::Found(stored)) => Some(stored.body),
         Ok(Definition::Missing) if name == "default" => Some(
-            AgentDefinitionBody::validate(json!({"name": "default"}), InputMode::IgnoreExtras)
-                .map_err(|_| super::tools::raised())?,
+            AgentDefinitionBody::validate(
+                json!({"name": "default", "workflows": {}}),
+                InputMode::IgnoreExtras,
+            )
+            .map_err(|_| super::tools::raised())?,
         ),
         Ok(Definition::Missing) => None,
         Ok(Definition::Invalid) | Err(DefinitionReadError::RetiredTerminalBackend) => {

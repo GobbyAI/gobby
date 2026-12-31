@@ -120,7 +120,7 @@ pub(crate) type Running = (Value, Option<Value>);
 /// sandbox violation logs and retained files are trusted.
 pub async fn list_running(pool: &Pool, gobby_home: &Path) -> Response<Body> {
     let agents = match running(pool).await {
-        Ok(runs) => with_sandbox(runs, gobby_home.to_path_buf()).await,
+        Ok(runs) => with_sandbox(runs, gobby_home.to_path_buf(), false).await,
         Err(_) => None,
     };
     match agents {
@@ -186,13 +186,18 @@ pub(crate) async fn full_runs(
 
 /// Each run with its detail `sandbox` record. A log read happens on a blocking thread after the
 /// snapshot has ended, within one listing's read budget.
-pub(crate) async fn with_sandbox(runs: Vec<Running>, home: PathBuf) -> Option<Vec<Value>> {
+pub(crate) async fn with_sandbox(
+    runs: Vec<Running>,
+    home: PathBuf,
+    include_events: bool,
+) -> Option<Vec<Value>> {
     tokio::task::spawn_blocking(move || {
         let mut budget = LISTING_READ_BUDGET_BYTES;
         runs.into_iter()
             .map(|(mut run, sandbox)| {
                 if let Value::Object(fields) = &mut run {
-                    let record = sandbox_detail_record(sandbox.as_ref(), &home, &mut budget);
+                    let record =
+                        sandbox_detail_record(sandbox.as_ref(), &home, &mut budget, include_events);
                     fields.insert("sandbox".into(), record);
                 }
                 run

@@ -122,7 +122,7 @@ pub(crate) async fn detail(pool: &Pool, home: &Path, query: Option<&str>) -> Res
     match ids.len() {
         0 => failure(StatusCode::NOT_FOUND, "Agent run not found"),
         1 => {
-            let Some(run) = running_route::with_sandbox(runs, home.to_path_buf())
+            let Some(run) = running_route::with_sandbox(runs, home.to_path_buf(), true)
                 .await
                 .and_then(|mut rows| rows.pop())
             else {
