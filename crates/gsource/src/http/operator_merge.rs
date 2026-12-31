@@ -19,14 +19,14 @@ pub(super) async fn serve(
 ) -> (StatusCode, Value) {
     let path = parts.uri.path();
     let access = match caller {
-        Caller::ApiKey { user_id, machine_id, .. }
-            if Uuid::parse_str(machine_id).ok() == Some(machine) =>
-        {
-            match Uuid::parse_str(user_id) {
-                Ok(user) => Access::ApiKey(user),
-                Err(_) => return refused(),
-            }
-        }
+        Caller::ApiKey {
+            user_id,
+            machine_id,
+            ..
+        } if Uuid::parse_str(machine_id).ok() == Some(machine) => match Uuid::parse_str(user_id) {
+            Ok(user) => Access::ApiKey(user),
+            Err(_) => return refused(),
+        },
         Caller::BreakGlass => Access::BreakGlass,
         _ => return refused(),
     };
@@ -46,17 +46,32 @@ pub(super) async fn serve(
             _ => return bad_request("Invalid merge request body"),
         }
     };
-    let Some(project) = input["project_id"].as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
+    let Some(project) = input["project_id"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+    else {
         return bad_request("A valid project_id is required");
     };
-    let Some(cwd) = input["cwd"].as_str().filter(|cwd| Path::new(cwd).is_absolute()) else {
+    let Some(cwd) = input["cwd"]
+        .as_str()
+        .filter(|cwd| Path::new(cwd).is_absolute())
+    else {
         return bad_request("An absolute checkout path is required");
     };
-    let scope = Scope { machine, project, access };
+    let scope = Scope {
+        machine,
+        project,
+        access,
+    };
     let pool = &checkouts.pool;
     let checkout = match operator::locate(pool, scope, Path::new(cwd)).await {
         Ok(Some(checkout)) => checkout,
-        Ok(None) => return (StatusCode::NOT_FOUND, json!({"detail": "Registered checkout not found"})),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                json!({"detail": "Registered checkout not found"}),
+            );
+        }
         Err(_) => return unavailable(),
     };
     let result = match path {
@@ -75,19 +90,27 @@ pub(super) async fn serve(
             checkout.start(pool, source, target, strategy).await
         }
         MERGE_RESOLVE => {
-            let (Some(file), Some(strategy)) = (argument(&input, "file_path"), argument(&input, "strategy")) else {
+            let (Some(file), Some(strategy)) =
+                (argument(&input, "file_path"), argument(&input, "strategy"))
+            else {
                 return bad_request("File path and strategy are required");
             };
             if !matches!(strategy, "ai" | "human") {
                 return bad_request("Invalid conflict resolution strategy");
             }
-            checkout.resolve(
-                pool,
-                file,
-                strategy,
-                #[cfg(unix)]
-                checkouts.merge_resolver.as_ref().and_then(|slot| slot.get()).map(std::sync::Arc::as_ref),
-            ).await
+            checkout
+                .resolve(
+                    pool,
+                    file,
+                    strategy,
+                    #[cfg(unix)]
+                    checkouts
+                        .merge_resolver
+                        .as_ref()
+                        .and_then(|slot| slot.get())
+                        .map(std::sync::Arc::as_ref),
+                )
+                .await
         }
         MERGE_APPLY => checkout.apply(pool).await,
         MERGE_ABORT => checkout.abort(pool).await,
@@ -106,7 +129,9 @@ pub(super) async fn serve(
 }
 
 fn argument<'a>(input: &'a Value, name: &str) -> Option<&'a str> {
-    input[name].as_str().filter(|text| !text.is_empty() && !text.contains('\0'))
+    input[name]
+        .as_str()
+        .filter(|text| !text.is_empty() && !text.contains('\0'))
 }
 
 fn bad_request(detail: &str) -> (StatusCode, Value) {
@@ -114,9 +139,15 @@ fn bad_request(detail: &str) -> (StatusCode, Value) {
 }
 
 fn refused() -> (StatusCode, Value) {
-    (StatusCode::FORBIDDEN, json!({"detail": "Merge operator authority refused"}))
+    (
+        StatusCode::FORBIDDEN,
+        json!({"detail": "Merge operator authority refused"}),
+    )
 }
 
 fn unavailable() -> (StatusCode, Value) {
-    (StatusCode::SERVICE_UNAVAILABLE, json!({"detail": "Merge storage unavailable"}))
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"detail": "Merge storage unavailable"}),
+    )
 }

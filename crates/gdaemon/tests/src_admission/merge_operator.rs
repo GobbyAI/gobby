@@ -327,11 +327,21 @@ fn merge_operator_fast_forward_abort_and_unavailable_provider() -> Result<()> {
         let git = |args: &[&str]| -> Result<String> {
             let output = std::process::Command::new("git")
                 .current_dir(&root)
-                .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
-                    "-c", "commit.gpgsign=false"])
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
                 .args(args)
                 .output()?;
-            anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
         };
         git(&["init", "-b", "main"])?;
@@ -352,12 +362,14 @@ fn merge_operator_fast_forward_abort_and_unavailable_provider() -> Result<()> {
             (APPLY, "Error: No active merge operation found."),
             (ABORT, "Error: No active merge operation to abort."),
         ] {
-            let result = ok_json(door.handle(call(route, scope.clone())?, PEER, false).await).await?;
+            let result =
+                ok_json(door.handle(call(route, scope.clone())?, PEER, false).await).await?;
             assert_eq!(result["cli_error"], message);
         }
         let db = pool.get().await?;
         let apply_id = Uuid::new_v4();
-        let seed = "INSERT INTO merge_resolutions (id,worktree_id,source_branch,target_branch,status)
+        let seed =
+            "INSERT INTO merge_resolutions (id,worktree_id,source_branch,target_branch,status)
                     VALUES ($1,$2,'topic','main','pending')";
         db.execute(seed, &[&apply_id, &worktree]).await?;
         drop(db);
@@ -377,7 +389,8 @@ fn merge_operator_fast_forward_abort_and_unavailable_provider() -> Result<()> {
         db.execute(
             "INSERT INTO merge_conflicts (id,resolution_id,file_path) VALUES ($1,$2,'tracked.txt')",
             &[&conflict_id, &abort_id],
-        ).await?;
+        )
+        .await?;
         drop(db);
         let mut payload = scope.clone();
         payload["file_path"] = json!("tracked.txt");
@@ -385,20 +398,33 @@ fn merge_operator_fast_forward_abort_and_unavailable_provider() -> Result<()> {
         let unavailable = ok_json(door.handle(call(RESOLVE, payload)?, PEER, false).await).await?;
         assert_eq!(unavailable["provider_unavailable"], true);
         let db = pool.get().await?;
-        let status = db.query_one("SELECT status FROM merge_conflicts WHERE id=$1", &[&conflict_id]).await?;
+        let status = db
+            .query_one(
+                "SELECT status FROM merge_conflicts WHERE id=$1",
+                &[&conflict_id],
+            )
+            .await?;
         assert_eq!(status.get::<_, &str>(0), "pending");
         drop(db);
         let aborted = ok_json(door.handle(call(ABORT, scope)?, PEER, false).await).await?;
         assert_eq!(aborted["result"]["success"], true);
         assert_eq!(aborted["resolution_id"], abort_id.to_string());
         let db = pool.get().await?;
-        for (table, id) in [("merge_resolutions", abort_id), ("merge_conflicts", conflict_id)] {
-            let row = db.query_opt(&format!("SELECT id FROM {table} WHERE id=$1"), &[&id]).await?;
+        for (table, id) in [
+            ("merge_resolutions", abort_id),
+            ("merge_conflicts", conflict_id),
+        ] {
+            let row = db
+                .query_opt(&format!("SELECT id FROM {table} WHERE id=$1"), &[&id])
+                .await?;
             assert!(row.is_none(), "abort did not remove {table} row");
         }
         assert_eq!(git(&["rev-parse", "HEAD"])?, tip);
         assert!(git(&["status", "--porcelain"])?.is_empty());
-        assert!(proxy.try_recv().is_err(), "merge effects reached the worker");
+        assert!(
+            proxy.try_recv().is_err(),
+            "merge effects reached the worker"
+        );
         Ok(())
     })
 }

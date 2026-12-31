@@ -52,7 +52,10 @@ pub(crate) const CLAIMS: &[RouteClaim] = &[
 pub(super) fn is_merge_operator(method: &Method, path: &str) -> bool {
     (method == Method::GET && path == MERGE_PENDING)
         || (method == Method::POST
-            && matches!(path, MERGE_START | MERGE_RESOLVE | MERGE_APPLY | MERGE_ABORT))
+            && matches!(
+                path,
+                MERGE_START | MERGE_RESOLVE | MERGE_APPLY | MERGE_ABORT
+            ))
 }
 
 /// Whether `method` and raw `path` name a native source-control row.

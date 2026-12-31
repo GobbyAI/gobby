@@ -44,7 +44,10 @@ pub(crate) struct Checkouts {
 
 impl Checkouts {
     #[cfg(unix)]
-    pub(crate) fn with_merge_resolver(mut self, resolver: Option<crate::merge::MergeResolverSlot>) -> Self {
+    pub(crate) fn with_merge_resolver(
+        mut self,
+        resolver: Option<crate::merge::MergeResolverSlot>,
+    ) -> Self {
         self.merge_resolver = resolver;
         self
     }

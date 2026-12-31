@@ -2,12 +2,12 @@ use std::fmt::Write;
 use std::time::Duration;
 
 use reqwest::Method;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::click::{Click, ValueOption};
-use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
-use super::operator_dispatch::OperatorContext;
 use super::CommandError;
+use super::click::{Click, ValueOption};
+use super::operator::{OperatorClient, OperatorOutput, escape_terminal_text};
+use super::operator_dispatch::OperatorContext;
 
 const GROUP: Click<'static> = Click {
     command: "merge",
@@ -15,11 +15,21 @@ const GROUP: Click<'static> = Click {
 };
 const GROUP_HELP: &str = "\n  Manage merge operations with AI-powered conflict resolution.\n\nOptions:\n  --help  Show this message and exit.\n\nCommands:\n  abort    Abort the current merge operation.\n  apply    Apply resolved changes and complete the merge.\n  resolve  Resolve a specific file conflict.\n  start    Start a merge operation with AI-powered conflict resolution.\n  status   Show the status of current merge operation.\n";
 const START_OPTIONS: &[ValueOption] = &[
-    ValueOption { long: "--target", short: Some("-t") },
-    ValueOption { long: "--strategy", short: Some("-s") },
+    ValueOption {
+        long: "--target",
+        short: Some("-t"),
+    },
+    ValueOption {
+        long: "--strategy",
+        short: Some("-s"),
+    },
 ];
-const STRATEGY_OPTION: &[ValueOption] = &[ValueOption { long: "--strategy", short: Some("-s") }];
-const SIMPLE_OPTIONS: &str = "\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
+const STRATEGY_OPTION: &[ValueOption] = &[ValueOption {
+    long: "--strategy",
+    short: Some("-s"),
+}];
+const SIMPLE_OPTIONS: &str =
+    "\n\nOptions:\n  --json  Output as JSON\n  --help  Show this message and exit.\n";
 
 pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOutput {
     let (verb, arguments) = match GROUP.subcommand(arguments, GROUP_HELP) {
@@ -35,7 +45,9 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         _ => return GROUP.unknown_command(verb),
     };
     let command = format!("merge {verb}");
-    let argument = positions.first().map_or(String::new(), |name| format!(" {name}"));
+    let argument = positions
+        .first()
+        .map_or(String::new(), |name| format!(" {name}"));
     let usage = format!("Usage: gobby {command} [OPTIONS]{argument}\n");
     let click = Click {
         command: &command,
@@ -56,7 +68,9 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         "resolve" => &["ai", "human"],
         _ => &[],
     };
-    let strategy = parsed.value("--strategy").or_else(|| strategies.first().copied());
+    let strategy = parsed
+        .value("--strategy")
+        .or_else(|| strategies.first().copied());
     if let Some(strategy) = strategy.filter(|strategy| !strategies.contains(strategy)) {
         return click.usage_error(&format!(
             "Invalid value for '-s' / '--strategy': '{}' is not one of '{}'.",
@@ -72,7 +86,9 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
         json: parsed.has("--json"),
         verbose: parsed.has("--verbose") || parsed.has("-v"),
     };
-    execute(context, &args).await.unwrap_or_else(OperatorOutput::from_error)
+    execute(context, &args)
+        .await
+        .unwrap_or_else(OperatorOutput::from_error)
 }
 
 struct MergeArgs<'a> {
@@ -84,20 +100,41 @@ struct MergeArgs<'a> {
     verbose: bool,
 }
 
-async fn execute(context: &OperatorContext, args: &MergeArgs<'_>) -> Result<OperatorOutput, CommandError> {
+async fn execute(
+    context: &OperatorContext,
+    args: &MergeArgs<'_>,
+) -> Result<OperatorOutput, CommandError> {
     let cwd = context.cwd.canonicalize().map_err(|error| {
         CommandError::usage(format!("could not resolve the checkout path: {error}"))
     })?;
-    let Some(root) = cwd.ancestors().find(|parent| parent.join(".gobby/project.json").is_file()) else {
-        return Ok(output(1, String::new(), "Error: Not in a Gobby project. Run 'gobby init' first.\n".into()));
+    let Some(root) = cwd
+        .ancestors()
+        .find(|parent| parent.join(".gobby/project.json").is_file())
+    else {
+        return Ok(output(
+            1,
+            String::new(),
+            "Error: Not in a Gobby project. Run 'gobby init' first.\n".into(),
+        ));
     };
     let project = gobby_core::project::read_project_id(root)
         .map_err(|_| CommandError::usage("could not read the local project ID"))?;
-    let cwd = cwd.to_str().ok_or_else(|| CommandError::usage("checkout path must be UTF-8"))?;
+    let cwd = cwd
+        .to_str()
+        .ok_or_else(|| CommandError::usage("checkout path must be UTF-8"))?;
     let client = OperatorClient::for_local_listener(&context.daemon_url()?, &context.gobby_home)?;
     if args.verb == "status" {
         let path = ["api", "source-control", "merge", "operator", "pending"];
-        let reply = client.request(Method::GET, &path, &[("project_id", &project), ("cwd", cwd)], None, None).await?.into_json()?;
+        let reply = client
+            .request(
+                Method::GET,
+                &path,
+                &[("project_id", &project), ("cwd", cwd)],
+                None,
+                None,
+            )
+            .await?
+            .into_json()?;
         return status(reply, args);
     }
     let path = ["api", "source-control", "merge", "operator", args.verb];
@@ -119,7 +156,10 @@ async fn execute(context: &OperatorContext, args: &MergeArgs<'_>) -> Result<Oper
     } else {
         Duration::from_secs(5)
     };
-    let reply = client.request_with_deadline(Method::POST, &path, &[], None, Some(&payload), deadline).await?.into_json()?;
+    let reply = client
+        .request_with_deadline(Method::POST, &path, &[], None, Some(&payload), deadline)
+        .await?
+        .into_json()?;
     mutation(&reply, args)
 }
 
@@ -129,7 +169,11 @@ fn status(reply: Value, args: &MergeArgs<'_>) -> Result<OperatorOutput, CommandE
         return OperatorOutput::json(&reply["resolutions"]);
     }
     if rows.is_empty() {
-        return Ok(output(0, "No active merge operations found.\n".into(), String::new()));
+        return Ok(output(
+            0,
+            "No active merge operations found.\n".into(),
+            String::new(),
+        ));
     }
     let mut stdout = String::new();
     for row in rows {
@@ -138,9 +182,18 @@ fn status(reply: Value, args: &MergeArgs<'_>) -> Result<OperatorOutput, CommandE
         let target = field(row, "target_branch")?;
         let state = field(row, "status")?;
         let conflicts = row["conflicts"].as_array().ok_or_else(invalid_reply)?;
-        let pending = conflicts.iter().filter(|conflict| conflict["status"] == "pending").count();
-        let resolved = conflicts.iter().filter(|conflict| conflict["status"] == "resolved").count();
-        let _ = write!(stdout, "Merge: {id}\n  Source: {source} -> {target}\n  Status: {state}\n  Conflicts: {pending} pending, {resolved} resolved\n");
+        let pending = conflicts
+            .iter()
+            .filter(|conflict| conflict["status"] == "pending")
+            .count();
+        let resolved = conflicts
+            .iter()
+            .filter(|conflict| conflict["status"] == "resolved")
+            .count();
+        let _ = write!(
+            stdout,
+            "Merge: {id}\n  Source: {source} -> {target}\n  Status: {state}\n  Conflicts: {pending} pending, {resolved} resolved\n"
+        );
         if args.verbose && !conflicts.is_empty() {
             stdout.push_str("  Files:\n");
             for conflict in conflicts {
@@ -157,11 +210,19 @@ fn status(reply: Value, args: &MergeArgs<'_>) -> Result<OperatorOutput, CommandE
 fn mutation(reply: &Value, args: &MergeArgs<'_>) -> Result<OperatorOutput, CommandError> {
     let path = escape_terminal_text(args.positional.unwrap_or_default());
     let mut stdout = String::new();
-    if args.verb == "resolve" && args.strategy == Some("ai") && !args.json && reply["conflict_found"] == true {
+    if args.verb == "resolve"
+        && args.strategy == Some("ai")
+        && !args.json
+        && reply["conflict_found"] == true
+    {
         let _ = writeln!(stdout, "Resolving {path} with AI...");
     }
     if let Some(error) = reply["cli_error"].as_str() {
-        return Ok(output(1, stdout, format!("{}\n", escape_terminal_text(error))));
+        return Ok(output(
+            1,
+            stdout,
+            format!("{}\n", escape_terminal_text(error)),
+        ));
     }
     let effect = reply.get("result").unwrap_or(reply);
     if let Some(error) = effect["error"].as_str() {
@@ -181,7 +242,11 @@ fn mutation(reply: &Value, args: &MergeArgs<'_>) -> Result<OperatorOutput, Comma
         } else {
             ""
         };
-        return Ok(output(1, stdout, format!("{notices}{prefix}: {}\n", escape_terminal_text(error))));
+        return Ok(output(
+            1,
+            stdout,
+            format!("{notices}{prefix}: {}\n", escape_terminal_text(error)),
+        ));
     }
     if args.json {
         return OperatorOutput::json(match args.verb {
@@ -196,7 +261,10 @@ fn mutation(reply: &Value, args: &MergeArgs<'_>) -> Result<OperatorOutput, Comma
             let state = field(&reply["resolution"], "status")?;
             let target = escape_terminal_text(args.target);
             let strategy = args.strategy.unwrap_or("auto");
-            let _ = write!(stdout, "Started merge: {id}\n  Source: {path}\n  Target: {target}\n  Strategy: {strategy}\n  Status: {state}\n");
+            let _ = write!(
+                stdout,
+                "Started merge: {id}\n  Source: {path}\n  Target: {target}\n  Strategy: {strategy}\n  Status: {state}\n"
+            );
         }
         "resolve" => {
             if args.strategy == Some("human") {
@@ -222,7 +290,10 @@ fn mutation(reply: &Value, args: &MergeArgs<'_>) -> Result<OperatorOutput, Comma
 }
 
 fn field<'a>(value: &'a Value, name: &str) -> Result<std::borrow::Cow<'a, str>, CommandError> {
-    value[name].as_str().map(escape_terminal_text).ok_or_else(invalid_reply)
+    value[name]
+        .as_str()
+        .map(escape_terminal_text)
+        .ok_or_else(invalid_reply)
 }
 
 fn invalid_reply() -> CommandError {
@@ -230,5 +301,9 @@ fn invalid_reply() -> CommandError {
 }
 
 fn output(exit: i32, stdout: String, stderr: String) -> OperatorOutput {
-    OperatorOutput { exit, stdout, stderr }
+    OperatorOutput {
+        exit,
+        stdout,
+        stderr,
+    }
 }

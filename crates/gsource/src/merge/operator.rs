@@ -58,27 +58,35 @@ pub(crate) enum Error {
     Unsettled,
 }
 
-pub(crate) async fn locate(pool: &Pool, scope: Scope, cwd: &Path) -> Result<Option<Checkout>, Error> {
+pub(crate) async fn locate(
+    pool: &Pool,
+    scope: Scope,
+    cwd: &Path,
+) -> Result<Option<Checkout>, Error> {
     let Ok(cwd) = tokio::fs::canonicalize(cwd).await else {
         return Ok(None);
     };
     let user = scope.access.user();
     let client = pool.get().await?;
-    let rows = client.query(
-        "SELECT w.id, w.worktree_path FROM worktrees w
+    let rows = client
+        .query(
+            "SELECT w.id, w.worktree_path FROM worktrees w
          JOIN machines m ON m.id=w.machine_id JOIN projects p ON p.id=w.project_id
          WHERE w.project_id=$1 AND w.machine_id=$2 AND w.status='active'
            AND p.deleted_at IS NULL AND ($3::uuid IS NULL OR m.owner_user_id=$3)
          ORDER BY w.created_at DESC, w.id",
-        &[&scope.project, &scope.machine, &user],
-    ).await?;
-    let project_root = client.query_opt(
-        "SELECT c.root_path FROM project_checkouts c
+            &[&scope.project, &scope.machine, &user],
+        )
+        .await?;
+    let project_root = client
+        .query_opt(
+            "SELECT c.root_path FROM project_checkouts c
          JOIN machines m ON m.id=c.machine_id JOIN projects p ON p.id=c.project_id
          WHERE c.project_id=$1 AND c.machine_id=$2 AND p.deleted_at IS NULL
            AND ($3::uuid IS NULL OR m.owner_user_id=$3)",
-        &[&scope.project, &scope.machine, &user],
-    ).await?;
+            &[&scope.project, &scope.machine, &user],
+        )
+        .await?;
     drop(client);
     for row in rows {
         let registered_path: String = row.try_get(1)?;
@@ -92,7 +100,11 @@ pub(crate) async fn locate(pool: &Pool, scope: Scope, cwd: &Path) -> Result<Opti
         if cwd.starts_with(&root) {
             return Ok(Some(Checkout {
                 scope,
-                worktree: Some(Worktree { id: row.try_get(0)?, registered_path, root }),
+                worktree: Some(Worktree {
+                    id: row.try_get(0)?,
+                    registered_path,
+                    root,
+                }),
             }));
         }
     }
@@ -102,7 +114,10 @@ pub(crate) async fn locate(pool: &Pool, scope: Scope, cwd: &Path) -> Result<Opti
             && let Ok(root) = tokio::fs::canonicalize(path).await
             && cwd.starts_with(root)
         {
-            return Ok(Some(Checkout { scope, worktree: None }));
+            return Ok(Some(Checkout {
+                scope,
+                worktree: None,
+            }));
         }
     }
     Ok(None)
@@ -113,7 +128,12 @@ impl Checkout {
         let Some(worktree) = &self.worktree else {
             return Ok(None);
         };
-        if tokio::fs::canonicalize(&worktree.registered_path).await.ok().as_ref() != Some(&worktree.root) {
+        if tokio::fs::canonicalize(&worktree.registered_path)
+            .await
+            .ok()
+            .as_ref()
+            != Some(&worktree.root)
+        {
             return Err(Error::Refused);
         }
         let user = self.scope.access.user();
@@ -132,7 +152,19 @@ impl Checkout {
         } else {
             sql
         };
-        let row = tx.query_opt(sql, &[&worktree.id, &self.scope.project, &self.scope.machine, &worktree.registered_path, &user]).await?.ok_or(Error::Refused)?;
+        let row = tx
+            .query_opt(
+                sql,
+                &[
+                    &worktree.id,
+                    &self.scope.project,
+                    &self.scope.machine,
+                    &worktree.registered_path,
+                    &user,
+                ],
+            )
+            .await?
+            .ok_or(Error::Refused)?;
         Ok(row.try_get(0)?)
     }
 
@@ -142,21 +174,33 @@ impl Checkout {
         };
         pool.read_snapshot(async |tx| {
             self.check(tx, false).await?;
-            let rows = tx.query(
-                "SELECT to_jsonb(r)-'git_operation' || jsonb_build_object('conflicts',
+            let rows = tx
+                .query(
+                    "SELECT to_jsonb(r)-'git_operation' || jsonb_build_object('conflicts',
                     COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.created_at DESC,c.id)
                            FROM (SELECT * FROM merge_conflicts WHERE resolution_id=r.id
                                  ORDER BY created_at DESC,id LIMIT 100) c), '[]'::jsonb))
                  FROM merge_resolutions r WHERE r.worktree_id=$1 AND r.status='pending'
                  ORDER BY r.created_at DESC,r.id",
-                &[&worktree.id],
-            ).await?;
-            let resolutions = rows.iter().map(|row| row.try_get::<_, Value>(0)).collect::<Result<Vec<_>, _>>()?;
+                    &[&worktree.id],
+                )
+                .await?;
+            let resolutions = rows
+                .iter()
+                .map(|row| row.try_get::<_, Value>(0))
+                .collect::<Result<Vec<_>, _>>()?;
             Ok(json!({"resolutions": resolutions}))
-        }).await
+        })
+        .await
     }
 
-    pub(crate) async fn start(&self, pool: &Pool, source: &str, target: &str, strategy: &str) -> Result<Value, Error> {
+    pub(crate) async fn start(
+        &self,
+        pool: &Pool,
+        source: &str,
+        target: &str,
+        strategy: &str,
+    ) -> Result<Value, Error> {
         let Some(worktree) = &self.worktree else {
             return Ok(json!({"error": "No registered worktree in the current checkout"}));
         };
@@ -215,7 +259,9 @@ impl Checkout {
         #[cfg(unix)]
         return self.resolve_ai(pool, conflict, resolver).await;
         #[cfg(not(unix))]
-        Ok(json!({"error": "AI resolution failed", "conflict_found": true, "provider_unavailable": true}))
+        Ok(
+            json!({"error": "AI resolution failed", "conflict_found": true, "provider_unavailable": true}),
+        )
     }
 
     pub(crate) async fn apply(self, pool: &std::sync::Arc<Pool>) -> Result<Value, Error> {
@@ -234,8 +280,13 @@ impl Checkout {
 
     #[cfg(not(unix))]
     async fn unsupported_effect(self, pool: &Pool, abort: bool) -> Result<Value, Error> {
-        if self.pending(pool).await?["resolutions"].as_array().is_some_and(|rows| !rows.is_empty()) {
-            return Ok(json!({"cli_error": "Error: Native merge effects are unavailable on this host."}));
+        if self.pending(pool).await?["resolutions"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            return Ok(
+                json!({"cli_error": "Error: Native merge effects are unavailable on this host."}),
+            );
         }
         Ok(no_active(abort))
     }
