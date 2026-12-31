@@ -364,7 +364,7 @@ fn production_hook_corpus_binds_the_native_route() -> Result<()> {
     })
 }
 
-/// Synthetic named-patch control through the native hook door.
+/// A new file credited through the native hook door remains editable by its claimant.
 #[test]
 fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
     use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
@@ -372,7 +372,6 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
     const CONVERSATION: &str = "named-patch-control";
     const CALL: &str = "named-patch-call";
     const FILE: &str = "named.txt";
-    const PATCH: &str = "*** Begin Patch\n*** Add File: named.txt\n+named edit\n*** End Patch";
 
     with_hook_database(async |pool| {
         let mut replay = RouteReplay::new(Arc::clone(&pool)).await?;
@@ -399,6 +398,16 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
             "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'Named edit', 1)",
             &[&task, &PROJECT],
         ).await?;
+        let guard = json!({
+            "event": "before_tool",
+            "when": "foreign_dirty_edit_conflict",
+            "effects": [{"type": "block", "reason": "{{ foreign_dirty_edit_conflict }}"}],
+        });
+        client.execute(
+            "INSERT INTO rule_definitions (id, name, priority, definition_json, enabled, tags, project_id)
+             VALUES (gen_random_uuid(), 'fixture-named-edit-ownership', 100, $1, true, '[\"default\"]'::jsonb, $2)",
+            &[&guard, &PROJECT],
+        ).await?;
         drop(client);
         let task_id = task.to_string();
         claim_task(
@@ -413,12 +422,15 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
         )
         .await?;
 
+        let file_path = root.join(FILE);
+        let file = file_path.to_str().context("canonical file path")?;
+        let add = format!("*** Begin Patch\n*** Add File: {file}\n+named edit\n*** End Patch");
         let mut row = json!({
             "source": "codex", "hook_type": "PreToolUse",
             "payload": {
                 "session_id": CONVERSATION, "cwd": "<project>", "machine_id": "<machine>",
                 "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
-                "tool_use_id": CALL, "tool_input": PATCH,
+                "tool_use_id": CALL, "tool_input": add,
             },
         });
         let (status, before) = replay.deliver(&row, hub).await?;
@@ -438,7 +450,7 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
         assert_eq!(started["task_tool_bindings"][&call_key]["task_id"], task_id);
         assert!(started["task_edited_files"][&task_id].is_null());
 
-        fs::write(root.join(FILE), "named edit\n")?;
+        fs::write(&file_path, "named edit\n")?;
         row["hook_type"] = json!("PostToolUse");
         row["payload"]["hook_event_name"] = json!("PostToolUse");
         row["payload"]["tool_response"] = json!({"output": "done"});
@@ -455,8 +467,37 @@ fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
             .try_get(0)?;
         assert_eq!(finished["task_tool_bindings"][&call_key]["pending"], false);
         assert_eq!(finished["task_edited_files"][&task_id], json!([FILE]));
-        let root = root.to_str().context("canonical checkout path")?;
-        assert!(finished["task_edited_checkout_hashes"][&task_id][root][FILE].is_string());
+        let checkout = root.to_str().context("canonical checkout path")?;
+        let fingerprint =
+            gobby_sessions::fingerprint(&file_path)?.context("new file fingerprint")?;
+        assert_eq!(
+            finished["task_edited_checkout_hashes"][&task_id][checkout][FILE],
+            fingerprint
+        );
+
+        let unowned_path = root.join("unowned.txt");
+        fs::write(&unowned_path, "unowned\n")?;
+        let unowned = unowned_path.to_str().context("unowned file path")?;
+        let mut follow_up = json!({
+            "source": "codex", "hook_type": "PreToolUse",
+            "payload": {
+                "session_id": CONVERSATION, "cwd": "<project>", "machine_id": "<machine>",
+                "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                "tool_use_id": "unowned-patch-call",
+                "tool_input": format!("*** Begin Patch\n*** Update File: {unowned}\n@@\n-unowned\n+changed\n*** End Patch"),
+            },
+        });
+        let (status, unowned) = replay.deliver(&follow_up, hub).await?;
+        assert_eq!(status, StatusCode::OK, "unowned patch policy response");
+        assert_eq!(unowned["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        follow_up["payload"]["tool_use_id"] = json!("owned-patch-call");
+        follow_up["payload"]["tool_input"] = json!(format!(
+            "*** Begin Patch\n*** Update File: {file}\n@@\n-named edit\n+changed\n*** End Patch"
+        ));
+        let (status, owned) = replay.deliver(&follow_up, hub).await?;
+        assert_eq!(status, StatusCode::OK, "owned patch policy response");
+        assert_ne!(owned["hookSpecificOutput"]["permissionDecision"], "deny");
         shutdown(Some(replay.served)).await;
         Ok(())
     })
