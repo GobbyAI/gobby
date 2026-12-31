@@ -27,16 +27,20 @@ impl ReplayStamp {
     }
 }
 
-pub(super) async fn recipients(pool: &Pool, machine: Uuid) -> Result<Vec<Uuid>, TransactionError> {
+pub(super) async fn recipients(
+    pool: &Pool,
+    machine: Uuid,
+    include_web_chat: bool,
+) -> Result<Vec<Uuid>, TransactionError> {
     pool.fenced_transaction(None, async |tx| {
         let rows = tx
             .query(
                 "SELECT DISTINCT s.id FROM sessions s
                  JOIN inter_session_messages m ON m.to_session = s.id
-                 WHERE s.machine_id = $1 AND s.session_type <> 'web_chat'
+                 WHERE s.machine_id = $1 AND ($2 OR s.session_type <> 'web_chat')
                    AND m.delivered_at IS NULL AND m.metadata_json ->> 'wake_requested' = 'true'
                  ORDER BY s.id",
-                &[&machine],
+                &[&machine, &include_web_chat],
             )
             .await?;
         rows.iter()
@@ -54,6 +58,7 @@ pub(super) async fn reserve(
     session: Uuid,
     intent: &Intent,
     fence: &FenceCapture,
+    include_web_chat: bool,
 ) -> Result<bool, SessionVariableError> {
     fence.with_current_binding(pool, || ())?;
     let status = match intent {
@@ -80,10 +85,17 @@ pub(super) async fn reserve(
                      FROM inter_session_messages m WHERE m.to_session = s.id
                        AND m.delivered_at IS NULL AND m.metadata_json ->> 'wake_requested' = 'true'
                  ) wake
-                 WHERE s.id = $1 AND s.machine_id = $2 AND s.session_type <> 'web_chat'
+                 WHERE s.id = $1 AND s.machine_id = $2 AND ($6 OR s.session_type <> 'web_chat')
                    AND ($3::text IS NULL OR s.status = $3)
                    AND wake.newest IS NOT NULL AND ($5::uuid IS NULL OR wake.selected IS NOT NULL)",
-                &[&session, &machine, &status, &REPLAY_STAMP, &message],
+                &[
+                    &session,
+                    &machine,
+                    &status,
+                    &REPLAY_STAMP,
+                    &message,
+                    &include_web_chat,
+                ],
             )
             .await?;
         let Some(row) = row else {

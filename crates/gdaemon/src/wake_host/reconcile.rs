@@ -259,8 +259,16 @@ impl NativeAttentionHost {
         Ok(())
     }
 
-    /// Python's `reconcile_idle_prompt_session`.
+    /// Python's `reconcile_idle_prompt_session`, behind its turn-end idle hold.
     async fn reconcile_idle_prompt(&self, observed: &Facts) -> &'static str {
+        if self.turn_end_idle_held(observed.id) {
+            tracing::info!(
+                target: TARGET,
+                "Turn-end idle held for session {}: its agent run is unresolved",
+                observed.id
+            );
+            return "held";
+        }
         for _ in 0..2 {
             if let Some(reason) = idle_decline(&self.probe(observed).await) {
                 return reason;

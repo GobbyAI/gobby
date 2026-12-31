@@ -18,9 +18,11 @@ use super::workspace::git_output;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 #[cfg(unix)]
 use gobby_core::project_metadata::{self, Metadata, MetadataRefusal};
-use serde_json::Value;
+pub(crate) use gobby_core::provider_hook_config::shell_quote;
 #[cfg(unix)]
-use serde_json::{Map, json};
+use gobby_core::provider_hook_config::{GOBBY_OWNED, merge_groups, rewrite_commands};
+#[cfg(unix)]
+use serde_json::{Map, Value, json};
 #[cfg(unix)]
 use std::{
     collections::HashSet,
@@ -63,8 +65,6 @@ pub(crate) const DROID_HOOK_NAMES: [&str; 9] = [
     "SessionStart",
     "SessionEnd",
 ];
-const GOBBY_OWNED: &str = "--gobby-owned";
-const HOOK_PLACEHOLDER: &str = "__GOBBY_HOOK_COMMAND__";
 /// The copied `project.json` limit, the same as for a new clone's.
 #[cfg(unix)]
 const MAX_PROJECT_BYTES: u64 = 1024 * 1024;
@@ -386,40 +386,6 @@ fn rewrite_template(template: &mut Value, prefix: &str) {
     }
 }
 
-pub(crate) fn rewrite_commands(node: &mut Value, prefix: &str, placeholder: &str) {
-    match node {
-        Value::Array(items) => {
-            for item in items {
-                rewrite_commands(item, prefix, placeholder);
-            }
-        }
-        Value::Object(fields) => {
-            for field in ["command", "cmd", "script"] {
-                if let Some(Value::String(command)) = fields.get_mut(field) {
-                    let rewritten = rewrite_command(command, prefix, placeholder);
-                    *command = rewritten;
-                }
-            }
-            for value in fields.values_mut() {
-                rewrite_commands(value, prefix, placeholder);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Keeps a Gobby command's flags and swaps only its executable prefix. A bare
-/// placeholder becomes the full command for its hook type.
-fn rewrite_command(command: &str, prefix: &str, placeholder: &str) -> String {
-    if command.trim() == HOOK_PLACEHOLDER {
-        return placeholder.to_owned();
-    }
-    match command.split_once(GOBBY_OWNED) {
-        Some((_, suffix)) => format!("{prefix}{suffix}"),
-        None => command.to_owned(),
-    }
-}
-
 #[cfg(unix)]
 fn merge_droid_hooks(
     mut existing: Map<String, Value>,
@@ -446,66 +412,6 @@ fn merge_droid_hooks(
         hooks.insert(hook_type.to_owned(), Value::Array(merged));
     }
     Ok(existing)
-}
-
-/// Drops earlier Gobby handlers, keeps the user's handlers in place, and appends the managed groups.
-pub(crate) fn merge_groups(existing: Option<Value>, managed: &[Value]) -> Vec<Value> {
-    let existing = match existing {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(groups)) => groups,
-        Some(other) => vec![other],
-    };
-    let mut merged = Vec::new();
-    for group in existing {
-        match group.get("hooks").and_then(Value::as_array) {
-            Some(handlers) => {
-                let kept: Vec<Value> = handlers
-                    .iter()
-                    .filter(|handler| !contains_gobby_hook(handler))
-                    .cloned()
-                    .collect();
-                if kept.is_empty() {
-                    continue;
-                }
-                let mut group = group;
-                if let Value::Object(fields) = &mut group {
-                    fields.insert("hooks".into(), Value::Array(kept));
-                }
-                merged.push(group);
-            }
-            None if !contains_gobby_hook(&group) => merged.push(group),
-            None => {}
-        }
-    }
-    merged.extend(managed.iter().cloned());
-    merged
-}
-
-pub(crate) fn contains_gobby_hook(node: &Value) -> bool {
-    match node {
-        Value::String(text) => text.contains(GOBBY_OWNED),
-        Value::Array(items) => items.iter().any(contains_gobby_hook),
-        Value::Object(fields) => {
-            ["command", "cmd", "script"].iter().any(|field| {
-                matches!(fields.get(*field), Some(Value::String(command)) if command.contains(GOBBY_OWNED))
-            }) || fields
-                .values()
-                .any(|value| matches!(value, Value::Object(_) | Value::Array(_)) && contains_gobby_hook(value))
-        }
-        _ => false,
-    }
-}
-
-pub(crate) fn shell_quote(value: &str) -> String {
-    let safe = !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
-    if safe {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\"'\"'"))
-    }
 }
 
 /// Reads a JSON object, treating a missing file as an empty object.
@@ -626,22 +532,5 @@ mod tests {
             "readiness accepted an unregistered Claude project"
         );
         Ok(())
-    }
-
-    #[test]
-    fn rewrite_keeps_foreign_commands_and_flags() {
-        assert_eq!(
-            rewrite_command(
-                "ghook --gobby-owned --cli=droid --type=Stop",
-                "/x/ghook --gobby-owned",
-                "p"
-            ),
-            "/x/ghook --gobby-owned --cli=droid --type=Stop"
-        );
-        assert_eq!(
-            rewrite_command("/usr/bin/audit", "p", "p"),
-            "/usr/bin/audit"
-        );
-        assert_eq!(shell_quote("/a b/ghook"), "'/a b/ghook'");
     }
 }

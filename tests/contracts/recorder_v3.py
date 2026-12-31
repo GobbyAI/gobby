@@ -579,6 +579,20 @@ def _normalize_response(
         masked = http_corpus.apply_masks({"response": response}, mask)["response"]
         return [_canonical_frame(frame) for frame in masked]
     response = http_corpus.redact_secrets(json_form(raw), keep)
+    expected = case.get("response")
+    if (
+        corpus_v3.case_kind(case) == "mcp"
+        and isinstance(expected, Mapping)
+        and expected.get("success") is True
+        and isinstance(response, Mapping)
+        and response.get("success") is False
+    ):
+        # Compare the failed envelope before applying rules for a successful result.
+        rules = {
+            pointer: spec
+            for pointer, spec in rules.items()
+            if pointer != "/response/result" and not pointer.startswith("/response/result/")
+        }
     if corpus_v3.case_kind(case) == "http" and platform_http.unredacted_session_cookie(response):
         raise RecorderError(
             f"{case.get('name')}: the session cookie value is not redacted; its route needs "

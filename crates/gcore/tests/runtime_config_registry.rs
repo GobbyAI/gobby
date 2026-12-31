@@ -5,6 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::json::Json;
+use regex::Regex;
 
 #[path = "runtime_config_registry/docs.rs"]
 mod docs;
@@ -14,6 +15,22 @@ mod render;
 mod source;
 
 use source::{JsonExt, REGENERATE, Registry, key};
+
+#[test]
+fn codex_thread_action_timeout_is_registered_with_bounds() -> Result<()> {
+    let registry = Registry::load()?;
+    let entry = registry
+        .entries()
+        .iter()
+        .find(|entry| key(entry) == "hooks.codex_thread_action_timeout_ms")
+        .context("missing Codex thread action timeout")?;
+    assert_eq!(entry.at("default").index(), 5_000);
+    let schema = entry.at("schema");
+    assert_eq!(schema.at("type").text(), "int");
+    assert_eq!(schema.at("ge").index(), 500);
+    assert_eq!(schema.at("le").index(), 30_000);
+    Ok(())
+}
 
 fn check_artifact(path: &Path, generated: &str) -> Result<()> {
     if std::env::var("UPDATE_GCORE_CONFIG_REGISTRY").as_deref() == Ok("1") {
@@ -133,6 +150,15 @@ fn generated_validation_carrier_matches_checked_in_bytes() -> Result<()> {
 }
 
 #[test]
+fn generated_web_codec_vectors_match_checked_in_bytes() -> Result<()> {
+    let registry = Registry::load()?;
+    registry.validate()?;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/api/runtimeConfigCodecVectors.gen.ts");
+    check_artifact(&path, &render::web_codec_vectors(&registry)?)
+}
+
+#[test]
 fn generated_key_reference_matches_checked_in_bytes() -> Result<()> {
     let registry = Registry::load()?;
     registry.validate()?;
@@ -141,6 +167,112 @@ fn generated_key_reference_matches_checked_in_bytes() -> Result<()> {
     let page = docs::page(&registry);
     assert!(page.starts_with("# Configuration key reference\n"));
     check_artifact(&path, &page)
+}
+
+#[test]
+fn audit_registration_claims_match_registry() -> Result<()> {
+    let registry = Registry::load()?;
+    let contract = Json::parse(&render::contract(&registry)).expect("contract is JSON");
+    let registered: Vec<_> = contract.at("exactKeys").array().iter().map(key).collect();
+    let audit = include_str!("../../../docs/audits/configuration-audit.md");
+    check_audit_registration_claims(audit, &registered)
+}
+
+#[test]
+fn audit_registration_check_refuses_conflicts_and_invalid_retirements() -> Result<()> {
+    let retired = "| auth.username | Retired by account-identity-cutover | — | — | — | — | — |";
+    let valid = "| feature.limit | Registered runtime configuration | — | — | — | — | — |";
+    let contradictory = "| feature.limit | Not in the registry | — | — | — | — | — |";
+    let reworded = concat!(
+        "| feature.limit | Auth service; outside the runtime configuration registry | ",
+        "— | — | — | — | — |",
+    );
+    let wrong_retirement = "| auth.username | Still in use | — | — | — | — | — |";
+    let registered = ["feature.limit"];
+
+    check_audit_registration_claims(&format!("{retired}\n{valid}"), &registered)?;
+
+    for (audit, keys, expected) in [
+        (
+            format!("{retired}\n{valid}\n{valid}"),
+            registered.as_slice(),
+            "duplicate audit row for feature.limit",
+        ),
+        (
+            format!("{retired}\n{contradictory}"),
+            registered.as_slice(),
+            "registered key feature.limit",
+        ),
+        (
+            format!("{retired}\n{reworded}"),
+            registered.as_slice(),
+            "registered key feature.limit",
+        ),
+        (
+            valid.to_owned(),
+            registered.as_slice(),
+            "missing retired audit row for auth.username",
+        ),
+        (
+            wrong_retirement.to_owned(),
+            registered.as_slice(),
+            "auth.username is not marked retired",
+        ),
+        (
+            retired.to_owned(),
+            ["auth.username"].as_slice(),
+            "auth.username is registered",
+        ),
+    ] {
+        let error = check_audit_registration_claims(&audit, keys)
+            .expect_err("invalid audit row must fail the registration check");
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
+    Ok(())
+}
+
+fn check_audit_registration_claims(audit: &str, registered: &[&str]) -> Result<()> {
+    const RETIRED_KEY: &str = "auth.username";
+    let mut claims = BTreeMap::new();
+    for line in audit.lines().filter(|line| line.starts_with("| ")) {
+        let columns: Vec<_> = line.trim_matches('|').split('|').map(str::trim).collect();
+        if let [key, claim, _, _, _, _, _] = columns.as_slice() {
+            ensure!(
+                claims.insert(*key, *claim).is_none(),
+                "duplicate audit row for {key}"
+            );
+        }
+    }
+
+    ensure!(
+        !registered.contains(&RETIRED_KEY),
+        "{RETIRED_KEY} is registered"
+    );
+    let retirement = claims
+        .get(RETIRED_KEY)
+        .context("missing retired audit row for auth.username")?;
+    ensure!(
+        retirement.starts_with("Retired by account-identity-cutover"),
+        "{RETIRED_KEY} is not marked retired: {retirement}"
+    );
+
+    let unregistered_claim = Regex::new(concat!(
+        r"(?i)(?:",
+        r"\b(?:not|never|no longer)\b.{0,64}\b(?:registered|registry)\b",
+        r"|\b(?:unregistered|absent|excluded|missing|outside)\b.{0,64}",
+        r"\b(?:registry|registered|runtime config(?:uration)?)\b",
+        r"|\b(?:registry|registered)\b.{0,64}\b(?:does not|doesn't|not)\b",
+        r")",
+    ))?;
+    for key in registered {
+        if let Some(claim) = claims.get(key) {
+            ensure!(
+                !unregistered_claim.is_match(claim),
+                "registered key {key} has a contradictory audit claim: {claim}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -258,7 +258,7 @@ fn workerless_operator_key_runs_native_after_only_for_its_live_eligible_session(
         })?;
     assert_result(&live_result)?;
     assert_result(&terminal_result)?;
-    assert_eq!(bare["error"]["message"], "Tool is unavailable");
+    assert_result(&bare)?;
     assert_eq!(
         (
             fixture.hits(live)?,
@@ -269,7 +269,7 @@ fn workerless_operator_key_runs_native_after_only_for_its_live_eligible_session(
             &foreign_result["result"]["isError"],
             &ended_result["result"]["isError"]
         ),
-        (1, 0, 0, 0, 4, &json!(false), &json!(false)),
+        (1, 0, 0, 0, 5, &json!(false), &json!(false)),
         "live: {live_result}; terminal: {terminal_result}; bare: {bare}; foreign: {foreign_result}; ended: {ended_result}"
     );
     Ok(())

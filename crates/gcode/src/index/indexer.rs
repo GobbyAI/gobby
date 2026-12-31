@@ -8,7 +8,7 @@ mod file;
 mod freshness_probe;
 mod lifecycle;
 mod local_imports;
-mod overlay;
+pub(crate) mod overlay;
 mod pipeline;
 pub(crate) mod primary;
 pub(crate) mod scan;

@@ -100,7 +100,11 @@ fn native_family_sees_worker_ops_before_bind() -> anyhow::Result<()> {
         "datastore_mode": "local",
         "front_door": { "enabled": true, "routes": { (NAME): "native" } }
     });
-    std::fs::write(root.join("bootstrap.yaml"), bootstrap.to_string())?;
+    gobby_core::durable_file::durable_replace(
+        &root.join("bootstrap.yaml"),
+        bootstrap.to_string().as_bytes(),
+        0o600,
+    )?;
 
     let (_, module) = module_path!().split_once("::").expect("module under crate");
     let child_test = format!("{module}::native_family_sees_worker_ops_before_bind");

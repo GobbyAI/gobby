@@ -174,7 +174,7 @@ fn socklen<T>() -> libc::socklen_t {
 /// The process the kernel reports at the other end of a connected Unix-domain socket; for a
 /// socket pair, the process that created it.
 #[cfg(target_os = "macos")]
-fn peer_pid(channel: &UnixStream) -> Option<u32> {
+pub(crate) fn peer_pid(channel: &impl AsRawFd) -> Option<u32> {
     let mut pid: libc::pid_t = 0;
     let mut length = socklen::<libc::pid_t>();
     // SAFETY: LOCAL_PEERPID writes one pid_t into a valid local.
@@ -195,7 +195,7 @@ fn peer_pid(channel: &UnixStream) -> Option<u32> {
 }
 
 #[cfg(target_os = "linux")]
-fn peer_pid(channel: &UnixStream) -> Option<u32> {
+pub(crate) fn peer_pid(channel: &impl AsRawFd) -> Option<u32> {
     let mut credentials = libc::ucred {
         pid: 0,
         uid: 0,
@@ -221,7 +221,7 @@ fn peer_pid(channel: &UnixStream) -> Option<u32> {
 
 /// No kernel peer identity is wired for this target, so every channel is refused.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn peer_pid(_channel: &UnixStream) -> Option<u32> {
+pub(crate) fn peer_pid(_channel: &impl AsRawFd) -> Option<u32> {
     None
 }
 

@@ -566,6 +566,66 @@ fn a_git_operation_begins_and_finishes_through_the_door() -> Result<()> {
     Ok(())
 }
 
+/// A merge that stops at a conflict is recorded with the conflicted file, which is what lets the
+/// session edit it, for plain Git and for Git run through rtk (operator decision, #27661).
+#[test]
+fn a_conflicted_merge_is_recorded_with_its_file() -> Result<()> {
+    for (command, kind, hook) in [
+        (
+            "git merge feature",
+            "PostToolUseFailure",
+            "post-tool-use-failure",
+        ),
+        (
+            "rtk git merge feature",
+            "PostToolUseFailure",
+            "post-tool-use-failure",
+        ),
+        (
+            "rtk git merge feature; echo done",
+            "PostToolUse",
+            "post-tool-use",
+        ),
+        (
+            "rtk --skip-env -v git merge feature; echo done",
+            "PostToolUse",
+            "post-tool-use",
+        ),
+    ] {
+        let claimed = Claimed::new("claude")?;
+        let root = Path::new(&claimed.root);
+        let commit = |content: &str| -> Result<()> {
+            std::fs::write(root.join("shared.txt"), content)?;
+            git(root, &["add", "shared.txt"])?;
+            git(root, &["commit", "--quiet", "-m", "fixture"])
+        };
+        commit("start\n")?;
+        git(root, &["checkout", "--quiet", "-b", "feature"])?;
+        commit("theirs\n")?;
+        git(root, &["checkout", "--quiet", "-"])?;
+        commit("ours\n")?;
+
+        let input = bash(command);
+        let pre = claimed.claude("PreToolUse", "Bash", input.clone(), Some(CALL));
+        let response = claimed.answer_with(allow, "pre-tool-use", pre)?;
+        assert!(!denied(&response), "{command}: {response:?}");
+        assert!(
+            git(root, &["merge", "feature"]).is_err(),
+            "the merge conflicts"
+        );
+
+        let post = claimed.claude(kind, "Bash", input, Some(CALL));
+        claimed.answer_with(allow, hook, post)?;
+        let recorded = git_operation(&claimed)?.with_context(|| format!("{command}: no record"))?;
+        assert_ne!(recorded["pending"], json!(true), "{command}: {recorded}");
+        assert!(
+            recorded["hashes"]["shared.txt"].is_string(),
+            "{command}: {recorded}"
+        );
+    }
+    Ok(())
+}
+
 /// Another task the session claims holds `name` live.
 pub(super) fn other_task_edits(claimed: &Claimed, name: &str) -> Result<()> {
     connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
