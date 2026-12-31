@@ -79,25 +79,18 @@ impl SandboxReaper {
         }
         // A backlog that cannot be retained stays for broker recovery, as in Python.
         let _ = self.retain_monitor_backlog(run_id);
-        let parents = [
+        let roots = self.root_parents().map(|parent| parent.join(run_id));
+        let mut reap = self.reap_run_roots(run_id, &roots);
+        reap.removed_roots += self.reap_expired(SystemTime::now()).removed_roots;
+        Ok(reap)
+    }
+
+    /// `_run_root_parents`: the two directories that hold run roots.
+    fn root_parents(&self) -> [PathBuf; 2] {
+        [
             self.gobby_home.join("run").join("sandbox"),
             managed_execution_root(&self.gobby_home),
-        ];
-        let roots = parents.clone().map(|parent| parent.join(run_id));
-        let mut reap = self.reap_run_roots(run_id, &roots);
-        let now = SystemTime::now();
-        for parent in &parents {
-            let (removed, failed) = grace::remove_expired(parent, now);
-            reap.removed_roots += removed;
-            // A held-handle removal stops at a directory it may not empty: grant the owner
-            // access, still without following links, and remove what the grace kept again.
-            for root in failed {
-                if remove_kept_with_access(&root) == grace::Marked::Removed {
-                    reap.removed_roots += 1;
-                }
-            }
-        }
-        Ok(reap)
+        ]
     }
 
     fn retention_root(&self) -> PathBuf {
@@ -278,7 +271,12 @@ impl SandboxReaper {
     ) -> io::Result<ReapedSessionEndSandbox> {
         let run_id = run_id.to_string();
         reap_runner_tree(&self.gobby_home, &run_id, RunnerWaits::default());
-        let reap = self.reap_roots(&run_id)?;
+        Ok(self.retention(self.reap_roots(&run_id)?))
+    }
+
+    /// What a run's record keeps of `reap`: the retained paths and the violations counted in
+    /// the retained log. Call from a blocking thread.
+    pub(crate) fn retention(&self, reap: SandboxReap) -> ReapedSessionEndSandbox {
         let text = |path: Option<PathBuf>| path.map(|path| path.to_string_lossy().into_owned());
         let retained = SandboxRetention {
             violation_path: text(reap.retained_violation_log),
@@ -288,10 +286,10 @@ impl SandboxReaper {
             .violation_path
             .as_deref()
             .map(|path| retained_violation_count(&self.gobby_home, path));
-        Ok(ReapedSessionEndSandbox {
+        ReapedSessionEndSandbox {
             retained,
             violations,
-        })
+        }
     }
 }
 

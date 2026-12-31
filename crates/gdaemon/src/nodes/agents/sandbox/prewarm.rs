@@ -4,6 +4,7 @@
 use super::paths::expand_user;
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::{self, DirBuilder, Permissions},
     io,
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
@@ -12,6 +13,8 @@ use std::{
     sync::{Mutex, MutexGuard},
     thread::{self, JoinHandle},
 };
+
+use uuid::Uuid;
 
 const SPARE_NAME: &str = ".pre-commit-store-spare";
 const SPARE_TEMP_NAME: &str = ".pre-commit-store-spare.tmp";
@@ -197,8 +200,24 @@ fn worker_slot() -> MutexGuard<'static, Option<JoinHandle<()>>> {
 /// `retire_stale_pre_commit_store_spare`: move a previous daemon's spare aside, so the startup
 /// sweep can reap it. `None` once this daemon has started its own replenisher, whose spare and
 /// partial clone are live, or when the path is already gone.
-pub(super) fn retire_stale_spare(_leftover: &Path) -> io::Result<Option<PathBuf>> {
-    Ok(None)
+pub(super) fn retire_stale_spare(leftover: &Path) -> io::Result<Option<PathBuf>> {
+    // Held until the rename is done, so no replenisher can start meanwhile.
+    let worker = worker_slot();
+    if worker.is_some() {
+        return Ok(None);
+    }
+    let retired =
+        leftover.with_file_name(format!("{SPARE_NAME}.stale-{}", Uuid::new_v4().simple()));
+    match fs::rename(leftover, &retired) {
+        Ok(()) => Ok(Some(retired)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `name` is the spare or its partial clone, which have an owner of their own.
+pub(super) fn is_spare(name: &OsStr) -> bool {
+    name == SPARE_NAME || name == SPARE_TEMP_NAME
 }
 
 /// `_schedule_pre_commit_store_spare`: start the sole replenisher when no spare exists.

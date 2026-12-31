@@ -12086,6 +12086,13 @@ Native related-memory lookup uses the verified session or agent project for conf
 - Difference from Python: a stagnant session is quiet while it has a stored subscription to an agent run, pipeline or expansion that can still end, or that ended at most 600 seconds ago. Python asks its in-memory registry, which forgets the wait at the notice and after a restart. The 600 seconds are the stagnation threshold, counted from the end. They cover a notice that has not arrived yet, and one whose subscription was not deleted after it was stored; a leftover subscription protects no longer than that.
 - `find_stuck` takes the host's awake seconds from its caller, because Rust has no clock yet that leaves out host sleep (Python #23772). The step must supply it.
 
+### #27256 Startup reaping of sandbox leftovers
+
+- `SandboxReaping` in crates/gdaemon/src/run_cleanup/startup.rs ports `_reap_orphaned_srt_runners_on_startup` and `sweep_sandbox_run_roots`. Serve registers it for the recovery slot `sandbox_reaping`. It is dormant: the owner row's cut is off, so the worker still does this work.
+- Differences from Python, sweep: each run's status is read right before its own roots are removed, under the deployment fence, and the run's row stays locked until they are gone. Python reads the active runs once, so a run resumed during a long sweep could lose its root. A failed read, or a lost lease, keeps the roots and counts them as skipped. One name's removal holds the fence for as long as it takes.
+- Difference from Python, boot rule: only runners and roots older than this daemon's start are leftovers. A live web chat has a runner and a root but no run row, so its age is the only sign that it is in use. A previous daemon's pre-commit spare is the exception, as in Python: it goes at any age until this daemon starts its own replenisher.
+- The exec grace of the per-run reap also holds here: a pruned root stays for an hour, and the sweep removes those past it.
+
 ### #27264 Activation condition: the chat config host
 
 - Production supplies no chat config host (`ChatRuntime::with_config_host`), so a chat turn that carries a mode is refused. Native Telegram chat stays off until it does (#27506).

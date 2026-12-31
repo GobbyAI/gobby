@@ -17,6 +17,7 @@ use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
 use gobby_agents::unhealthy::SweepPass;
 use gobby_core::family::Extensions;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::recovery_step::RecoveryRegistry;
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::lanes::LaneHandles;
@@ -38,6 +39,8 @@ pub(crate) struct RunCleanup {
     delivery: Arc<dyn CompletionDelivery>,
     home: PathBuf,
     sandbox: SandboxReaper,
+    /// This daemon's start. What is younger belongs to it and is no leftover.
+    boot: SystemTime,
     orphans_reaped: AtomicBool,
 }
 
@@ -55,6 +58,7 @@ impl RunCleanup {
         attention: Arc<AttentionStore>,
         delivery: Arc<dyn CompletionDelivery>,
         home: PathBuf,
+        boot: SystemTime,
     ) -> Self {
         let environment: BTreeMap<String, String> = std::env::vars().collect();
         Self {
@@ -63,6 +67,7 @@ impl RunCleanup {
             delivery,
             sandbox: SandboxReaper::new(home.clone(), &environment),
             home,
+            boot,
             orphans_reaped: AtomicBool::new(false),
         }
     }
@@ -114,7 +119,8 @@ impl RunCleanup {
     }
 
     /// Discovers the runners before it reads the active runs, so a run that starts in between
-    /// keeps its runner. A failed read, or a lost lease, reaps nothing.
+    /// keeps its runner. A runner younger than this daemon is its own and stays. A failed read,
+    /// or a lost lease, reaps nothing.
     ///
     /// The transaction of that read holds the deployment fence until the reap has ended, so a
     /// successor cannot take over between them. Its own task owns it: a cancelled caller ends
@@ -122,7 +128,9 @@ impl RunCleanup {
     /// less than one wait of the successor's gate for the fence.
     async fn reap_orphans_once(&self, machine_id: Uuid) -> anyhow::Result<()> {
         let home = self.home.clone();
-        let runners = tokio::task::spawn_blocking(move || discover_runners(&home)).await?;
+        let runners = tokio::task::spawn_blocking(move || discover_runners(&home))
+            .await?
+            .started_before(self.boot);
         let pool = Arc::clone(&self.pool);
         tokio::spawn(FenceCapture::carry(async move {
             pool.fenced_transaction(None, async |tx| {
@@ -220,14 +228,28 @@ impl RunCleanup {
 }
 
 /// Inserts the [`RunCleanup`] over the installed [`LaneHandles`] and serve's completion
-/// delivery. Without either nothing is inserted, and the sweep's step refuses to build.
-pub(crate) fn install(extensions: &mut Extensions) {
+/// delivery, and registers its startup step for `machine_id`. Without either nothing is
+/// inserted, and the sweep's step refuses to build.
+///
+/// Serve calls this before any listener is bound, so no chat or agent of this daemon is older
+/// than the boot time taken here.
+pub(crate) fn install(extensions: &mut Extensions, machine_id: Uuid) {
     install_since(extensions, SystemTime::now());
+    let (Some(cleanup), Some(registry)) = (
+        extensions.get::<RunCleanup>(),
+        extensions.get::<RecoveryRegistry>(),
+    ) else {
+        return;
+    };
+    let reaping = Arc::new(startup::SandboxReaping::new(cleanup, machine_id));
+    if let Err(error) = startup::register(&registry, reaping) {
+        tracing::warn!(?error, "the sandbox reaping step was refused");
+    }
 }
 
-/// [`install`] for a daemon that started at `boot`. The time is taken in the running image,
-/// because a re-exec keeps the process's own start time.
-pub(crate) fn install_since(extensions: &mut Extensions, _boot: SystemTime) {
+/// [`install`]'s insertion for a daemon that started at `boot`. The time is taken in the
+/// running image, because a re-exec keeps the process's own start time.
+pub(crate) fn install_since(extensions: &mut Extensions, boot: SystemTime) {
     let Some(handles) = extensions.get::<LaneHandles>() else {
         tracing::warn!("the ended runs' cleanup stays unbound: no lane handles");
         return;
@@ -241,6 +263,7 @@ pub(crate) fn install_since(extensions: &mut Extensions, _boot: SystemTime) {
         Arc::clone(&handles.attention),
         Arc::clone(&*delivery),
         handles.home.clone(),
+        boot,
     );
     extensions.insert(cleanup);
 }
