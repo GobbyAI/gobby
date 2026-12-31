@@ -32,6 +32,74 @@ struct CheckpointCommit {
     message: String,
 }
 
+#[cfg(unix)]
+struct StagedCheckpoint {
+    commit: gobby_core::git_checkout::CheckpointCommit,
+    parent: gobby_core::git_checkout::CheckpointCommit,
+    files_changed: u64,
+    message: String,
+}
+
+/// Stage a checkpoint in the caller's private view, which owns the resulting objects.
+#[cfg(unix)]
+async fn stage_held_checkpoint(
+    view: &mut gobby_core::git_checkout::CheckpointView,
+    task_id: Uuid,
+    run_id: Uuid,
+) -> Result<Option<StagedCheckpoint>> {
+    let status = view.status().await.context("read held checkpoint status")?;
+    let files_changed = count_status_entries(&status)?;
+    if files_changed == 0 {
+        return Ok(None);
+    }
+    view.write_tree()
+        .await
+        .context("snapshot held checkpoint index")?;
+    view.stage_tracked()
+        .await
+        .context("stage tracked checkpoint paths")?;
+    let tree = view
+        .write_tree()
+        .await
+        .context("write held checkpoint tree")?;
+    let parent = view
+        .head()
+        .await
+        .context("resolve held checkpoint parent")?;
+    let message = checkpoint_message(task_id, run_id);
+    let commit = view
+        .commit_tree(&tree, &parent, &message)
+        .await
+        .context("create private checkpoint commit")?;
+    Ok(Some(StagedCheckpoint {
+        commit,
+        parent,
+        files_changed,
+        message,
+    }))
+}
+
+#[cfg(unix)]
+fn count_status_entries(status: &[u8]) -> Result<u64> {
+    let mut records = status.split_inclusive(|byte| *byte == 0);
+    let mut count = 0;
+    while let Some(record) = records.next() {
+        let [index, worktree, b' ', path @ .., 0] = record else {
+            anyhow::bail!("invalid checkpoint status record");
+        };
+        ensure!(!path.is_empty(), "empty checkpoint status path");
+        if matches!(index, b'R' | b'C') || matches!(worktree, b'R' | b'C') {
+            // Porcelain -z carries the source path in a separate record for renames and copies.
+            ensure!(
+                matches!(records.next(), Some([_, .., 0])),
+                "missing checkpoint status source path"
+            );
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 /// Checkpoint a run with a task and dirty files in its authorized checkout root.
 /// The caller logs any error and proceeds with termination.
 pub async fn checkpoint_agent_work(
@@ -169,11 +237,7 @@ async fn create_git_commit(
     git_output(&git, cwd, &["add", "-u"]).await?;
     let tree = git_oid(&git, cwd, &["write-tree"]).await?;
     let parent_sha = git_oid(&git, cwd, &["rev-parse", "HEAD"]).await?;
-    let run = run_id.simple().to_string();
-    let message = format!(
-        "gobby: auto-checkpoint for task {task_id} (run {})",
-        &run[..8]
-    );
+    let message = checkpoint_message(task_id, run_id);
     let commit_sha = git_oid(
         &git,
         cwd,
@@ -186,6 +250,14 @@ async fn create_git_commit(
         files_changed,
         message,
     }))
+}
+
+fn checkpoint_message(task_id: Uuid, run_id: Uuid) -> String {
+    let run = run_id.simple().to_string();
+    format!(
+        "gobby: auto-checkpoint for task {task_id} (run {})",
+        &run[..8]
+    )
 }
 
 fn open_index(index: &Path) -> Result<Option<File>> {
