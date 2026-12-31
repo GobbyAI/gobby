@@ -112,7 +112,10 @@ fn migration_refuses_remote_mode_and_an_occupied_singleton_in_python_order() -> 
     let files = local(&root, &home)?;
     let claim = claim_pid_file(&home.join("gobby.pid"), Role::Daemon)?.context("fixture claim")?;
 
-    configure(&home, "datastore_mode: remote\n")?;
+    configure(
+        &home,
+        "datastore_mode: remote\nhub_daemon_url: https://hub.example.test\n",
+    )?;
     let remote = run(&home)?;
     assert_eq!(remote.status.code(), Some(1));
     assert!(remote.stdout.is_empty());
