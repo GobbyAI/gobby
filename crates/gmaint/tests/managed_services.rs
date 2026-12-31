@@ -6,9 +6,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::future::poll_fn;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
@@ -473,26 +475,31 @@ async fn the_lock_names_its_holder() {
     );
 
     // A waiter gets the lock when the holder ends, and the holder leaves no name behind.
-    let release = async {
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        drop(held);
-    };
     let next = lock::acquire(
         home.path(),
         "services start",
         Duration::from_secs(10),
         &cancel,
     );
-    let (next, ()) = tokio::join!(next, release);
-    drop(next.expect("the next holder"));
+    tokio::pin!(next);
+    poll_fn(|cx| {
+        assert!(
+            next.as_mut().poll(cx).is_pending(),
+            "the holder still owns the lock"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    drop(held);
+    drop(next.await.expect("the next holder"));
     assert_eq!(fs::read_to_string(&path).expect("lock"), "");
 }
 
 #[tokio::test]
 async fn passwords_stay_in_the_child_environment() {
-    // These dockers print their whole environment and fail, as a careless compose error would.
-    // The first fails at once; the second only when it gets the FalkorDB password.
-    let first = Machine::new("env >&2; exit 1");
+    let first = Machine::new(
+        "printf 'GOBBY_POSTGRES_PASSWORD=%s\\n' \"$GOBBY_POSTGRES_PASSWORD\" >&2; exit 1",
+    );
     let hub = FakeHub::new();
     let first_error = first.start(&hub).await.expect_err("compose fails");
     assert!(
@@ -502,7 +509,28 @@ async fn passwords_stay_in_the_child_environment() {
     let stop_error = first.stop().await.expect_err("stop fails");
 
     let full = Machine::new(
-        "case \"$*\" in *falkordb*) env >&2; env > \"$PWD/seen\"; exit 1;; esac\nexit 0",
+        r#"
+case "$*" in
+    *falkordb*)
+        printf 'GOBBY_FALKORDB_PASSWORD=%s\n' "$GOBBY_FALKORDB_PASSWORD" >&2
+        printf '%s\n' \
+            "GOBBY_POSTGRES_PASSWORD=$GOBBY_POSTGRES_PASSWORD" \
+            "GOBBY_FALKORDB_PASSWORD=$GOBBY_FALKORDB_PASSWORD" \
+            "GOBBY_POSTGRES_USER=$GOBBY_POSTGRES_USER" \
+            "GOBBY_POSTGRES_DB=$GOBBY_POSTGRES_DB" \
+            "GOBBY_POSTGRES_PORT=$GOBBY_POSTGRES_PORT" \
+            "GOBBY_QDRANT_HTTP_PORT=$GOBBY_QDRANT_HTTP_PORT" \
+            "GOBBY_QDRANT_GRPC_PORT=$GOBBY_QDRANT_GRPC_PORT" \
+            "GOBBY_FALKORDB_HOST=$GOBBY_FALKORDB_HOST" \
+            "GOBBY_FALKORDB_PORT=$GOBBY_FALKORDB_PORT" \
+            "GOBBY_PG_SEARCH_VERSION=$GOBBY_PG_SEARCH_VERSION" \
+            "GOBBY_PG_SEARCH_SHA256=$GOBBY_PG_SEARCH_SHA256" \
+            "GOBBY_SERVICES_BIND_ADDRESS=$GOBBY_SERVICES_BIND_ADDRESS" \
+            "GOBBY_FILES_HOME=$GOBBY_FILES_HOME" > seen
+        exit 1
+        ;;
+esac
+"#,
     );
     let full_error = full.start(&hub).await.expect_err("the full run fails");
     assert!(
@@ -537,7 +565,10 @@ async fn passwords_stay_in_the_child_environment() {
          head -c 65530 /dev/zero | tr '\\0' x >&2\nexit 1",
     );
     let long_error = long.start(&hub).await.expect_err("compose fails");
-    assert!(long_error.ends_with("xxx"), "the rest of the output stays");
+    assert!(
+        long_error.ends_with(&"x".repeat(65_530)),
+        "the rest of the output stays"
+    );
     assert!(!long_error.contains("word"), "a part of the password shows");
 
     let arguments = [first.calls(), full.calls()].concat().join("\n");
@@ -596,9 +627,10 @@ async fn a_hung_compose_group_is_ended() {
         let began = Instant::now();
         let interrupt = async {
             if interrupted {
+                let mut readiness = tokio::time::interval(Duration::from_millis(20));
                 while !fs::read_to_string(&plugin).is_ok_and(|pid| pid.ends_with('\n')) {
                     assert!(began.elapsed() < Duration::from_secs(30), "no plugin");
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    readiness.tick().await;
                 }
                 cancel.cancel();
             }
@@ -619,9 +651,10 @@ async fn a_hung_compose_group_is_ended() {
             .expect("pid");
         let pid = Pid::from_raw(pid).expect("pid");
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut reaping = tokio::time::interval(Duration::from_millis(20));
         while test_kill_process(pid).is_ok() {
             assert!(Instant::now() < deadline, "the plugin outlived its run");
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            reaping.tick().await;
         }
     }
 }
