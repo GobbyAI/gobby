@@ -9,6 +9,7 @@ use std::sync::Arc;
 use axum::http::request::Parts;
 use chrono::Utc;
 use gobby_core::files_home::{ReadOnlyFilesHome, RelPath};
+use gobby_core::machine::read_machine_id_from_home;
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::project_metadata::{self, MAX_LOCK_WAIT, Metadata, MetadataGuard, MetadataRefusal};
 use gobby_core::route_family::ProxiedCheck;
@@ -21,10 +22,34 @@ use crate::verification::{MAX_MARKER_BYTES, RefreshError, merge_held};
 
 use super::checkouts::{CheckoutMutationError, context, local_machine, sentinel, write};
 use super::cwd_marker_checkout::{
-    BlockReason, RegistrationStore, is_normalized, marker_path, python_repr,
+    BlockReason, RegistrationContext, RegistrationStore, is_normalized, marker_path, python_repr,
 };
 use super::read::{Times, payload};
-use super::repository::{CheckoutMachine, Selection, projects};
+use super::repository::{CheckoutMachine, ProjectRow, Selection, projects};
+
+/// The project that a local init registered or found.
+#[derive(Debug)]
+pub struct InitializedProject {
+    pub id: Uuid,
+    pub name: String,
+    /// The checkout's root, which is a parent of the given folder when the marker is there.
+    pub root: PathBuf,
+    /// The marker was there before this init.
+    pub already_existed: bool,
+    /// The verification commands in the marker.
+    pub verification: Option<Value>,
+}
+
+/// A registered checkout, before the caller's own rendering.
+struct Registered {
+    id: Uuid,
+    row: ProjectRow,
+    root: PathBuf,
+    published: bool,
+    created: bool,
+    /// The marker after its refresh. A refresh can fail after the registration committed.
+    refreshed: Result<Metadata, CheckoutMutationError>,
+}
 
 pub(super) async fn initialize(
     services: &ProjectServices,
@@ -34,15 +59,71 @@ pub(super) async fn initialize(
 ) -> Result<Value, CheckoutMutationError> {
     let machine = local_machine(services, &root, None)?;
     let context = context(services, parts, machine);
+    let Registered {
+        id,
+        row,
+        created,
+        refreshed,
+        ..
+    } = register(pool, &context, machine, root, None).await?;
+    let response = filesystem(move || Ok(payload(&row, Times::Z, true))).await?;
+    if created {
+        services.checkout_event("checkout_registered", id, &response["checkout"]);
+    }
+    refreshed?;
+    Ok(response)
+}
+
+/// Initializes a checkout for a command on this machine. A new marker takes `name`, or the
+/// folder's name; an existing one keeps its own. `session` is the calling agent's session.
+pub async fn initialize_local(
+    pool: &Arc<Pool>,
+    home: &Path,
+    session: Option<Uuid>,
+    root: String,
+    name: Option<&str>,
+) -> Result<InitializedProject, CheckoutMutationError> {
+    let machine = read_machine_id_from_home(home)
+        .ok()
+        .and_then(|machine| Uuid::parse_str(&machine).ok())
+        .ok_or_else(|| {
+            CheckoutMutationError::Conflict(
+                "MissingMachineContextError",
+                "Local machine ID is unavailable".into(),
+            )
+        })?;
+    let context = RegistrationContext {
+        local_machine_id: Some(machine),
+        local_session_id: session,
+        gobby_home: home,
+    };
+    let registered = register(pool, &context, machine, root, name).await?;
+    let mut marker = registered.refreshed?;
+    Ok(InitializedProject {
+        id: registered.id,
+        name: registered.row.name,
+        root: registered.root,
+        already_existed: !registered.published,
+        verification: marker.remove("verification"),
+    })
+}
+
+async fn register(
+    pool: &Arc<Pool>,
+    context: &RegistrationContext<'_>,
+    machine: Uuid,
+    root: String,
+    requested_name: Option<&str>,
+) -> Result<Registered, CheckoutMutationError> {
     let (requested, directory) = filesystem(move || resolve_root(&root)).await?;
-    if let Some(reason) = pool.block_reason(&context, machine, &requested).await? {
+    if let Some(reason) = pool.block_reason(context, machine, &requested).await? {
         return Err(blocked(reason, &requested, machine));
     }
     let start = requested.clone();
     let (root, directory, has_marker) =
         filesystem(move || select_checkout(requested, directory)).await?;
     if root != start
-        && let Some(reason) = pool.block_reason(&context, machine, &root).await?
+        && let Some(reason) = pool.block_reason(context, machine, &root).await?
     {
         return Err(blocked(reason, &root, machine));
     }
@@ -53,7 +134,9 @@ pub(super) async fn initialize(
         .unwrap_or_default()
         .to_owned();
     let selected = root.clone();
-    let new_name = name.clone();
+    let new_name = requested_name
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| name.clone(), str::to_owned);
     let (binding, marker, published) =
         filesystem(move || bind_marker(selected, directory, has_marker, &new_name)).await?;
     let binding = Arc::new(binding);
@@ -108,12 +191,14 @@ pub(super) async fn initialize(
     let rename = (marker_name != Some(row.name.as_str())).then(|| row.name.clone());
     let marker_id = marker_id.to_owned();
     let refreshed = filesystem(move || binding.refresh_marker(&marker_id, rename.as_deref())).await;
-    let response = filesystem(move || Ok(payload(&row, Times::Z, true))).await?;
-    if created {
-        services.checkout_event("checkout_registered", id, &response["checkout"]);
-    }
-    refreshed?;
-    Ok(response)
+    Ok(Registered {
+        id,
+        row,
+        root,
+        published,
+        created,
+        refreshed,
+    })
 }
 
 async fn register_marker(
@@ -414,7 +499,11 @@ impl MarkerBinding {
 
     /// Applies the registered name, when it differs, and the verification commands
     /// under the guard and checkout descriptor held since the marker was bound.
-    fn refresh_marker(&self, id: &str, name: Option<&str>) -> Result<(), CheckoutMutationError> {
+    fn refresh_marker(
+        &self,
+        id: &str,
+        name: Option<&str>,
+    ) -> Result<Metadata, CheckoutMutationError> {
         let mut marker = self.validate_marker(id)?;
         let renamed = name.is_some();
         if let Some(name) = name {
@@ -423,12 +512,13 @@ impl MarkerBinding {
         let verified = merge_held(&self.directory, &mut marker)
             .map_err(|error| refresh_error(&self.root, error))?;
         if !(renamed || verified) {
-            return Ok(());
+            return Ok(marker);
         }
         self.require_current()?;
         self.guard
             .replace_preserving_mode(&marker, MAX_MARKER_BYTES)
-            .map_err(io_error)
+            .map_err(io_error)?;
+        Ok(marker)
     }
 }
 
@@ -540,8 +630,8 @@ mod tests {
         for result in [
             binding.validate_marker(id).map(|_| ()),
             binding.remove_owned_marker(&marker),
-            binding.refresh_marker(id, Some("new-name")),
-            binding.refresh_marker(id, None),
+            binding.refresh_marker(id, Some("new-name")).map(|_| ()),
+            binding.refresh_marker(id, None).map(|_| ()),
         ] {
             assert!(matches!(
                 result,

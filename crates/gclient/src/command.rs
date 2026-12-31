@@ -14,11 +14,14 @@ pub mod health;
 mod help;
 pub mod hooks;
 pub mod hub_backup;
+mod init;
 pub mod install_assets;
 pub mod lease;
 pub mod mcp_proxy;
 pub mod memory;
 mod observations;
+#[cfg(unix)]
+mod offline_operation;
 pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;
@@ -42,10 +45,12 @@ pub mod skills;
 pub mod start;
 pub mod status;
 pub mod stop;
+mod sync;
 mod tokens;
 mod ui;
 mod variables;
 mod verbs;
+pub(crate) mod wakes;
 mod worktrees;
 
 use gobby_core::bootstrap::{read_files_home_view, DatastoreMode};

@@ -1222,9 +1222,11 @@ project definitions are preserved.
 
 To test a branch's bundled content before merge: for content-only changes
 (rule and skill edits the running code already understands) run
-`gobby sync --force` from the worktree, test, then restore the shared rows with
-`gobby sync` from the daemon's checkout — the daemon's next restart restores
-them too. Content that needs the branch's code (new effect handlers, new MCP
+`cargo run -p gobby-daemon -- content-sync --force` from the worktree. The
+content is compiled into `gdaemon`, so the worktree's own build publishes the
+branch's version, also while a daemon runs. Test, then restore the shared rows
+with `gobby sync` from the daemon's checkout — the daemon's next restart
+restores them too. Content that needs the branch's code (new effect handlers, new MCP
 tools) needs the cutover above or the merge; forcing it in only produces rows
 the running daemon cannot serve.
 

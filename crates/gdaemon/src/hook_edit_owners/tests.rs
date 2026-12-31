@@ -864,6 +864,72 @@ async fn claimed_edit(fixture: &Fixture) -> Result<HookEvent> {
     ))
 }
 
+async fn history_edit(fixture: &Fixture) -> Result<HookEvent> {
+    let hook = claimed_edit(fixture).await?;
+    let task = TASK.to_string();
+    let mut variables = fixture.variables(SESSION).await?;
+    variables["task_selection_history"] =
+        json!([{"epoch": "1970-01-01T00:01:40.000000", "task_id": task}]);
+    fixture.seed(SESSION, &variables).await?;
+    Ok(hook)
+}
+
+#[tokio::test]
+async fn git_history_wait_does_not_hold_a_pool_connection() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = history_edit(&fixture).await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+
+    let (parked, result) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(
+            super::pause::Point::HistoryRead,
+            owner.record_file_mutation(fixture.scope(), &hook, true),
+            async {
+                let pool = fixture.pool.status();
+                assert_eq!(
+                    pool.size - pool.available,
+                    0,
+                    "pool slots held during Git history"
+                );
+                Ok(())
+            },
+        ),
+    )
+    .await
+    .context("the attribution must answer within its delivery envelope")??;
+    assert!(parked, "the new path must be checked against Git history");
+    result?;
+    let stored = fixture.variables(SESSION).await?;
+    assert_eq!(
+        stored["task_edited_files"][TASK.to_string()],
+        json!(["ours.rs"])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_content_during_git_history_is_not_credited() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let hook = history_edit(&fixture).await?;
+    let owner = HookEditOwner::new(Arc::clone(&fixture.pool), || UnavailableNode, None);
+    let (parked, result) = tokio::time::timeout(
+        Duration::from_secs(10),
+        super::pause::while_parked(
+            super::pause::Point::HistoryRead,
+            owner.record_file_mutation(fixture.scope(), &hook, true),
+            async { Ok(fs::write(fixture.worktree.join("ours.rs"), b"later edit")?) },
+        ),
+    )
+    .await
+    .context("the attribution must answer within its delivery envelope")??;
+    assert!(parked, "the file must change after the unlocked snapshot");
+    result?;
+    let stored = fixture.variables(SESSION).await?;
+    assert!(stored["task_edited_files"][TASK.to_string()].is_null());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_claim_locked_past_the_first_wait_keeps_the_structured_edit() -> Result<()> {
     let fixture = Fixture::new().await?;

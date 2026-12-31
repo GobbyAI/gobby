@@ -684,6 +684,12 @@ pub(crate) const MIGRATIONS: &[EmbeddedMigration] = &[
         checksum: "fc79b8799855ff9447fb0e84251650cca1ce40f48427047bb47ef373ef5faba5",
         sql: include_str!("../../assets/schema/migrations/522_teams_verified_routes.sql"),
     },
+    EmbeddedMigration {
+        version: 523,
+        filename: "523_add_pane_wake_policy.sql",
+        checksum: "cacd79e23ae6964001ab88886954cdb51b3f73b6313da93f1055d092b417c3bd",
+        sql: include_str!("../../assets/schema/migrations/523_add_pane_wake_policy.sql"),
+    },
 ];
 // Numbered migrations after canonical baseline@420 land here.
 const _: &str = include_str!("../../assets/schema/migrations/.gitkeep");

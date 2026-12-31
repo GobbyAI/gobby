@@ -14,6 +14,7 @@ use super::BUNDLED_TAG;
 use super::pipeline_store::{self, Publication};
 use super::python_value::value_repr;
 use super::revisions::pool_database_error;
+use super::store_handle::StoreHandle;
 
 const WORKFLOWS_ROOT: &str = "workflows";
 const PIPELINES_ROOT: &str = "workflows/pipelines";
@@ -67,7 +68,7 @@ pub fn embedded_pipeline_templates() -> impl Iterator<Item = (String, Value)> {
         .map(|template| (template.name, template.body))
 }
 
-fn embedded_pipeline_files() -> impl Iterator<Item = PipelineFile<'static>> {
+pub(super) fn embedded_pipeline_files() -> impl Iterator<Item = PipelineFile<'static>> {
     BUNDLED.under(WORKFLOWS_ROOT).filter_map(|(key, bytes)| {
         let relative_path = Path::new(key);
         is_bundled_pipeline_path(relative_path).then(|| PipelineFile {
@@ -82,11 +83,14 @@ fn embedded_pipeline_files() -> impl Iterator<Item = PipelineFile<'static>> {
 pub async fn sync_bundled_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> PipelineSyncReport {
     FenceCapture::current()
         .unwrap_or_else(|| pool.capture_fence())
-        .scope(sync_pipelines(pool, files))
+        .scope(sync_pipelines(StoreHandle::Pool(pool), files))
         .await
 }
 
-async fn sync_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> PipelineSyncReport {
+pub(super) async fn sync_pipelines(
+    store: StoreHandle<'_, '_>,
+    files: &[PipelineFile<'_>],
+) -> PipelineSyncReport {
     let mut report = PipelineSyncReport::default();
     let mut candidates: Vec<_> = files
         .iter()
@@ -111,7 +115,7 @@ async fn sync_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> PipelineSync
             .and_then(prepare_bundled_pipeline)
         {
             Ok(Some(pipeline)) => {
-                match pipeline_store::publish(pool, &pipeline).await {
+                match pipeline_store::publish(store, &pipeline).await {
                     Ok(Publication::Created) => report.synced += 1,
                     Ok(Publication::Updated) => report.updated += 1,
                     Ok(Publication::Skipped) => report.skipped += 1,
@@ -133,7 +137,7 @@ async fn sync_pipelines(pool: &Pool, files: &[PipelineFile<'_>]) -> PipelineSync
     }
     if complete
         && let Err(error) =
-            pipeline_store::retire_missing(pool, &on_disk, &mut report.orphaned).await
+            pipeline_store::retire_missing(store, &on_disk, &mut report.orphaned).await
     {
         report.errors.push(format!(
             "Failed to retire pipelines: {}",

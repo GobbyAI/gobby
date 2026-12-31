@@ -1,4 +1,4 @@
-//! The operator command table, read only when the program is called `gobby`.
+//! The operator command table used by `gobby` and the terminal client's wake reset.
 //!
 //! The name selects a presentation and keeps these verbs dormant until the operator switch. It
 //! is never an authority: a verb that changes something asks for its caller's admission itself.
@@ -160,6 +160,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
+        "init" => super::init::run(rest, context).await,
         "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
@@ -184,11 +185,13 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "start" => start::run(rest, context).await,
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
+        "sync" => super::sync::run(rest, context).await,
         "tokens" => super::tokens::run(rest, context).await,
         "ui" => super::ui::run(rest, context).await,
         "uninstall" => super::provider_hooks::uninstall(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
+        "wakes" => super::wakes::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
         "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
         | "tasks" => match context.client() {

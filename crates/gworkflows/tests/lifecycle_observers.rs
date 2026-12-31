@@ -5143,6 +5143,63 @@ async fn task_bindings_cleanup_keeps_by_boundary() {
     }
 }
 
+// AGY sends PostInvocation (AfterAgent) after every model call and a Stop that is not fully idle
+// while a command still runs; the command's PostToolUse follows. Only a Stop that is not marked
+// busy ends the turn. The order is the recorded one of the AGY 1.1.18 hook payload corpus.
+#[tokio::test]
+async fn task_bindings_cleanup_waits_for_the_agy_turn_end() {
+    use gobby_workflows::event::SessionSource;
+
+    let open = json!({
+        "task_tool_bindings": {"agy:fixture-step": {"pending": true}},
+        "task_tool_turn": {"fixture": "turn"},
+        "claimed_shell_snapshots": {"fixture-step": 1},
+        "worktree_shell_calls": {"fixture-step": 1},
+    });
+    for (step, kind, data) in [
+        ("first model call", HookEventType::AfterAgent, json!({})),
+        ("second model call", HookEventType::AfterAgent, json!({})),
+        (
+            "busy stop",
+            HookEventType::Stop,
+            json!({"fully_idle": false}),
+        ),
+    ] {
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(open.clone()),
+            &observer_reads::event(kind, SessionSource::Agy, data),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(after, open, "{step}");
+        assert_eq!(result, ObserverResult::Unchanged, "{step}");
+        assert_eq!(calls, vec![], "{step}");
+    }
+    for data in [json!({"fully_idle": true}), json!({})] {
+        let (result, after, calls) = task_binding_cleanup(
+            task_binding_reads(open.clone()),
+            &observer_reads::event(HookEventType::Stop, SessionSource::Agy, data.clone()),
+            &Map::new(),
+        )
+        .await;
+        assert_eq!(
+            after,
+            json!({
+                "task_tool_bindings": {},
+                "claimed_shell_snapshots": {},
+                "worktree_shell_calls": {},
+            }),
+            "{data}"
+        );
+        assert_eq!(
+            result,
+            observer_reads::changed(json!({"task_tool_bindings": {}})),
+            "{data}"
+        );
+        assert_eq!(calls, task_binding_store_calls(), "{data}");
+    }
+}
+
 // The re-read persists only when it differs from the held value (hooks.py:835-850): an equal
 // re-read is Unchanged though the store was cleaned, and a differing one is Changed.
 #[tokio::test]

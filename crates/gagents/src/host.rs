@@ -22,6 +22,8 @@ pub struct WakeState {
     pub route: WakeRoute,
     /// The current running spawn that owns both the session and its local terminal.
     pub spawned_run_id: Option<Uuid>,
+    /// The daemon's durable wake setting for the pane holding this terminal.
+    pub pane_no_wakes: bool,
     pub unread: bool,
     pub debounced: bool,
     pub handoff_pending: bool,

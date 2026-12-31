@@ -26,9 +26,10 @@ mod windows;
 #[cfg(test)]
 mod tests;
 
-pub use pid_file::remove as remove_pid_file;
+pub use install::{InstallPlan, install_plan};
+pub use pid_file::{remove as remove_pid_file, running_pid};
 pub use processes::{CleanupGate, Processes, SystemProcesses};
-pub use spawn::{SpawnRequest, StartGate, UiServer, ViteLogOpen, spawn, spawn_with};
+pub use spawn::{SpawnRequest, StartGate, UiServer, ViteLogOpen, npm_program, spawn, spawn_with};
 pub use stop::{StopRequest, stop, stop_with};
 pub use tree::ProcessTree;
 

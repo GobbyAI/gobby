@@ -397,6 +397,13 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `http_body_drain_timeout_ms` | `integer` | `1000` | ≥ `1`, ≤ `2000` | restart_required | public | Milliseconds the front door waits to discard a request body its handler answered without reading, so the connection stays open for the next request. A body still arriving after this is dropped and its connection closed. Read at daemon start. |
 
+### hub_backup
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `hub_backup.volume_restart_health_seconds` | `integer` | `120` | ≥ `1`, ≤ `4294967295` | live | public | Seconds a managed service may take to become healthy after backup restart. |
+| `hub_backup.volume_stop_grace_seconds` | `integer` | `45` | ≥ `1`, ≤ `4294967295` | live | public | Seconds Docker allows a managed service to stop before cold volume capture. |
+
 ### import_mcp_server
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |

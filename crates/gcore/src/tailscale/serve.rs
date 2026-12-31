@@ -144,7 +144,7 @@ fn apply(
         }
         if route.funnel() && !state.funnel_ports.contains(&route.port()) {
             return Err(format!(
-                "HTTPS {} on port {} is served without Funnel. Run 'gobby ui mcp-unexpose' before enabling Funnel",
+                "HTTPS {} on port {} is served without Funnel; run 'gobby ui mcp-unexpose' before enabling Funnel",
                 route.path(),
                 route.port(),
             ));
@@ -172,6 +172,71 @@ fn apply(
         best_effort_remove(command, daemon_port, route);
     }
     verified
+}
+
+/// Put `proposed` in place of the `recorded` route: `_replace_route`
+/// (`src/gobby/ui_exposure.py`). The recorded route goes first and comes back when the new
+/// one fails.
+pub fn replace_route(
+    command: &Path,
+    daemon_port: u16,
+    recorded: Option<ExposureRoute>,
+    proposed: ExposureRoute,
+    persist: impl FnOnce() -> Result<(), String>,
+) -> Result<ExposureResult, ExposureError> {
+    let Some(recorded) = recorded.filter(|recorded| *recorded != proposed) else {
+        return apply_route(command, daemon_port, proposed, persist);
+    };
+    remove_route(command, daemon_port, recorded, || Ok(()))?;
+    let replaced = apply_route(command, daemon_port, proposed, persist);
+    if replaced.is_err() {
+        best_effort_restore(command, daemon_port, recorded);
+    }
+    replaced
+}
+
+/// What Tailscale serves for one recorded route now.
+#[derive(Debug)]
+pub struct RouteStatus {
+    /// The route's address, or why it is degraded.
+    pub result: Result<String, String>,
+    /// Whether Funnel is active on the port, when Tailscale could be read.
+    pub funnel: Option<bool>,
+}
+
+/// Compare one recorded route with the live state: `_status` (`src/gobby/ui_exposure.py`).
+/// Changes nothing.
+pub fn route_status(command: &Path, daemon_port: u16, route: ExposureRoute) -> RouteStatus {
+    let state = match probe_serve_state(command) {
+        Ok(state) => state,
+        Err(reason) => {
+            return RouteStatus {
+                result: Err(reason),
+                funnel: None,
+            };
+        }
+    };
+    let (path, port) = (route.path(), route.port());
+    let funnel = state.funnel_ports.contains(&port);
+    let result = match state.handler(route) {
+        None => Err(format!("HTTPS {path} handler is missing on port {port}")),
+        Some(Handler::Proxy(target)) if route.owns(target, daemon_port) => {
+            match (route.funnel(), funnel) {
+                (true, false) => Err(format!("Tailscale Funnel is not active on port {port}")),
+                (false, true) => Err(format!(
+                    "Tailscale Funnel is active on port {port}, which must stay tailnet-only"
+                )),
+                _ => Ok(state.url(route)),
+            }
+        }
+        Some(_) => Err(format!(
+            "HTTPS {path} handler on port {port} points to another proxy"
+        )),
+    };
+    RouteStatus {
+        result,
+        funnel: Some(funnel),
+    }
 }
 
 /// Remove one owned route and persist the intent after verification. On failure,
@@ -255,16 +320,19 @@ impl ServeState {
         self.handlers.get(&route.port())?.get(route.path())
     }
 
+    fn url(&self, route: ExposureRoute) -> String {
+        let (name, path) = (&self.dns_name, route.path());
+        match route.port() {
+            443 => format!("https://{name}{path}"),
+            port => format!("https://{name}:{port}{path}"),
+        }
+    }
+
     fn enabled(&self, route: ExposureRoute, changed: bool) -> ExposureResult {
-        let authority = if route.port() == 443 {
-            self.dns_name.clone()
-        } else {
-            format!("{}:{}", self.dns_name, route.port())
-        };
         ExposureResult {
             enabled: true,
             changed,
-            url: Some(format!("https://{authority}{}", route.path())),
+            url: Some(self.url(route)),
             funnel: self.funnel_ports.contains(&route.port()),
         }
     }
@@ -375,12 +443,12 @@ fn assert_port_usable(state: &ServeState, route: ExposureRoute) -> Result<(), St
             .find(|path| *path != MCP_PATH)
         {
             return Err(format!(
-                "Funnel port {port} would carry the non-/mcp route {path}"
+                "Funnel port {port} would carry the non-/mcp route {path}; refusing"
             ));
         }
     } else if state.funnel_ports.contains(&port) {
         return Err(format!(
-            "Tailscale Funnel is active for this node on port {port}. Refusing to serve {path} there"
+            "Tailscale Funnel is active for this node on port {port}; refusing to serve {path} there"
         ));
     }
     Ok(())
