@@ -41,6 +41,8 @@ use crate::periodic::Registry;
 use crate::startup::progress::StartupProgress;
 use crate::terminal_tools::tests::{CALLER, with_bound_terminal};
 
+mod handoff_slot_tests;
+
 static HOOKS: HooksFamily<FrontDoorState> = HooksFamily::new(|state| state.context.as_ref());
 const SESSION: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);

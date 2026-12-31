@@ -12472,3 +12472,11 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
 
 - **Difference from Python:** Python dispatches a web-chat wake once per request. Rust repeats it with backoff while wake-requested mail stays unread, also after the chat accepted the wake. The delay is `session_lifecycle.wake_replay_delay`, by default 15 to 240 seconds. The mailbox acknowledgement ends the recheck, and pause, shutdown or a lost lease stops it.
 - Nothing registers the adapter `FencedWebChatWake` yet. Its registration is reviewed before activation, together with the four activation conditions in #27402.
+
+### #27667 Native handoff recovery in the startup order (dormant)
+
+- The native hook processor resumes staged compact handoffs of a dead daemon in the recovery slot `dead_handoff_resume`, after the hook barrier and the hold of queued sessions. Before, it resumed them while it was installed, before the barrier.
+- An incomplete barrier resumes nothing, as in Python. A failed resume fails only this slot.
+- The step runs on every worker start. The daemon keeps one dispatch owner, so a worker respawn types no attempt twice. An attempt that may already have been submitted is only confirmed.
+- A refused registration leaves no native processor.
+- The owner row needs the native processor and the native terminal owner together. Both are off, so Python still owns the slot.

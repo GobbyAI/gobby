@@ -16,7 +16,7 @@ use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
-use gobby_core::recovery_step::RecoveryRegistry;
+use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::activity_pulse::ActivityPulse;
@@ -41,6 +41,7 @@ use crate::front_door::sessions::TranscriptProcessorSlot;
 use crate::hold_open_interactions::ConversationLookup;
 use crate::hold_open_interactions::startup::{self, StartedInteractions, WebChatStart};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
+use crate::hook_handoff_delivery::ProductionHandoff;
 use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::ownership::{ProcessorOwner, pending_interaction_cut};
 use crate::lifecycle::worker_ops::WorkerOps;
@@ -775,16 +776,23 @@ async fn install_processor(
         .await
         .map_err(|_| "native processor registration snapshot unavailable")?;
     served.processor = Some(Arc::clone(&processor));
+    served.handoff_owner = parts.extensions.get();
+    // The last step that can fail: a refusal shuts the processor down before anything binds it.
+    if let Some(handoff) = parts.extensions.get::<ProductionHandoff>() {
+        parts
+            .extensions
+            .get::<RecoveryRegistry>()
+            .ok_or("native handoff recovery requires the recovery registry")?
+            .register(
+                "hooks",
+                RecoverySlot::DeadHandoffResume,
+                StepTiming::EveryStart,
+                handoff,
+            )
+            .map_err(|_| "native handoff recovery registration refused")?;
+    }
     if let Some(slot) = parts.extensions.get::<TranscriptProcessorSlot>() {
         slot.bind(&processor);
-    }
-    served.handoff_owner = parts.extensions.get();
-    if let Some(handoff) = parts
-        .extensions
-        .get::<crate::hook_handoff_delivery::ProductionHandoff>()
-        && let Err(error) = handoff.resume().await
-    {
-        tracing::warn!(target: TARGET, error_class = error.class().as_str(), "handoff recovery could not start");
     }
     parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())
