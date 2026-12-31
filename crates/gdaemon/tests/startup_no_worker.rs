@@ -1121,27 +1121,28 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         "/api/memories/graph/rebuild",
         "/api/memories/graph/clear",
     ];
-    let Some(run) = ready_database() else {
-        anyhow::bail!("memory serve wiring test requires the isolated hub");
-    };
-    let mut database = client(run.url())?;
-    seed(&mut database, true)?;
-    let project = Uuid::new_v4();
-    let orphan = Uuid::new_v4();
-    let memory = Uuid::new_v4();
-    database.execute(
-        "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
-        &[&project],
-    )?;
-    database.execute(
-        "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
-        &[&orphan, &project],
-    )?;
-    database.execute(
-        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
-        &[&memory, &project],
-    )?;
     for native in [false, true] {
+        // One database per home: a second home cannot open the first one's secret store.
+        let Some(run) = ready_database() else {
+            anyhow::bail!("memory serve wiring test requires the isolated hub");
+        };
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        let orphan = Uuid::new_v4();
+        let memory = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
+            &[&project],
+        )?;
+        database.execute(
+            "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+            &[&orphan, &project],
+        )?;
+        database.execute(
+            "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
+            &[&memory, &project],
+        )?;
         let root = memory_fixture_root(run.url(), native)?;
         let signing_key = [0x7a; 32];
         if native {
@@ -1488,9 +1489,9 @@ fn wait_for_dream_recovery(
         if usable {
             return row["restart_recovery_pending"] == false;
         }
-        // Pending alone also describes a round that has not reached the step yet.
+        // A failed Dream reconcile leaves the daemon ready with memory refused.
         row["done"] == true
-            && row["restart_recovery_pending"] == true
+            && row["restart_recovery_pending"] == false
             && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
                 log.contains(
                     "recovery step memory_dream_reconcile failed: native recovery step failed",
@@ -1659,17 +1660,18 @@ fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
 
 #[test]
 fn no_worker_memory_retention_stays_withheld_without_core_services() -> Result<()> {
-    let Some(run) = ready_database() else {
-        anyhow::bail!("memory retention test requires the isolated hub");
-    };
-    let mut database = client(run.url())?;
-    seed(&mut database, true)?;
-    let project = Uuid::new_v4();
-    database.execute(
-        "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
-        &[&project],
-    )?;
     for native in [true, false] {
+        // One database per home: a second home cannot open the first one's secret store.
+        let Some(run) = ready_database() else {
+            anyhow::bail!("memory retention test requires the isolated hub");
+        };
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
+            &[&project],
+        )?;
         let expired = Uuid::new_v4();
         database.execute(
             "INSERT INTO memories (id, project_id, content, dream_action, deleted_at)
