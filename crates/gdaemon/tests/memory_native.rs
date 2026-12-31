@@ -405,8 +405,6 @@ for path in paths:
             elif name == "memory_mcp_create_memory_ok":
                 # This replay replaces the recording session with an unbound operator.
                 case["response"]["result"]["memory"]["created_by_agent"] = None
-            elif tool == "surface_memories" and mcp_caller == "cookie:caller":
-                case["response"]["result"].pop("reshow_after_injections", None)
         expected = case["response"]
         refused = (
             expected["status"] >= 400 if case["kind"] == "http" else expected["success"] is False
