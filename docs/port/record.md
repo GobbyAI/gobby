@@ -12287,3 +12287,8 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### #27402 Web-chat wake recheck (dormant)
+
+- **Difference from Python:** Python dispatches a web-chat wake once per request. Rust repeats it with backoff while wake-requested mail stays unread, also after the chat accepted the wake. The delay is `session_lifecycle.wake_replay_delay`, by default 15 to 240 seconds. The mailbox acknowledgement ends the recheck, and pause, shutdown or a lost lease stops it.
+- Nothing registers the adapter `FencedWebChatWake` yet. Its registration is reviewed before activation, together with the four activation conditions in #27402.
