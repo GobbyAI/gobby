@@ -347,7 +347,7 @@ impl UnhealthySweep {
                 terminal.as_ref(),
                 &intent,
                 admission.state,
-                Some(&admitted),
+                &admitted,
                 Some(bound),
             )
             .await?

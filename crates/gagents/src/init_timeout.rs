@@ -340,7 +340,7 @@ pub async fn stop_uninitialized_run(
         terminal,
         &intent,
         state,
-        Some(&admitted),
+        &admitted,
         Some(&incarnation),
     )
     .await

@@ -127,7 +127,7 @@ pub async fn terminate_remote(
         terminal,
         &intent,
         recorded.state,
-        Some(&recorded.admitted),
+        &recorded.admitted,
         Some(&recorded.terminal),
     )
     .await?;
