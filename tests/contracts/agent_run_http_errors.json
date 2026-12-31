@@ -1,0 +1,55 @@
+{
+  "provenance": {
+    "source_commit": "c460dbd363c8c7ec5c31ed31567de6a0d37817b9",
+    "source": "src/gobby/servers/routes/agents.py",
+    "fixture": "In-process Python ASGI with the run selector, synthetic PostgreSQL UUID failure, and missing-row responses"
+  },
+  "cases": [
+    {
+      "request": {
+        "path": "/api/agents/runs/not-a-uuid"
+      },
+      "response": {
+        "status": 500,
+        "content_type": "application/json",
+        "body": {
+          "detail": "Internal server error"
+        }
+      }
+    },
+    {
+      "request": {
+        "path": "/api/agents/runs/not-a-uuid/name"
+      },
+      "response": {
+        "status": 500,
+        "content_type": "text/plain; charset=utf-8",
+        "body": "Internal Server Error"
+      }
+    },
+    {
+      "request": {
+        "path": "/api/agents/runs/5e55ea11-0000-4000-8000-00000000dead"
+      },
+      "response": {
+        "status": 404,
+        "content_type": "application/json",
+        "body": {
+          "detail": "Agent run '5e55ea11-0000-4000-8000-00000000dead' not found"
+        }
+      }
+    },
+    {
+      "request": {
+        "path": "/api/agents/runs/5e55ea11-0000-4000-8000-00000000dead/name"
+      },
+      "response": {
+        "status": 404,
+        "content_type": "application/json",
+        "body": {
+          "detail": "Agent run '5e55ea11-0000-4000-8000-00000000dead' not found"
+        }
+      }
+    }
+  ]
+}

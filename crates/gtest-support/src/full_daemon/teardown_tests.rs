@@ -140,3 +140,63 @@ fn a_worker_group_member_that_outlives_the_worker_fails_teardown() {
         "teardown must stop the surviving member {member}"
     );
 }
+
+/// A program in the run's root with one child, which it ends on SIGTERM before it exits, as the
+/// sandbox monitor ends its log reader. `mode` is its first argument; the last one is the
+/// violations directory every monitor is given. Returns its pid once it handles the signal.
+fn runner_in(run: &FullDaemon, mode: &str) -> u32 {
+    let root = &run.root_canonical;
+    let script = root.join("runner");
+    fs::write(
+        &script,
+        "/bin/sleep 600 &\nchild=$!\ntrap 'kill $child; wait $child; exit 0' TERM\necho ready\nwait\n",
+    )
+    .expect("write the runner");
+    let mut runner = Command::new("/bin/sh")
+        .arg(&script)
+        .args([mode, "socket", "3"])
+        .arg(root.join("logs/sandbox-violations"))
+        .current_dir(root)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the runner");
+    let mut line = String::new();
+    BufReader::new(runner.stdout.take().expect("the runner's stdout"))
+        .read_line(&mut line)
+        .expect("read the runner's first line");
+    assert_eq!(line, "ready\n");
+    let pid = runner.id();
+    std::thread::spawn(move || {
+        let _ = runner.wait();
+    });
+    pid
+}
+
+/// The shared sandbox monitor outlives its daemon by design and ends itself only once idle, so
+/// teardown stops it, and its log reader with it, as it stops the terminal host.
+#[test]
+fn a_sandbox_monitor_that_outlives_the_daemon_is_stopped_without_failing_teardown() {
+    let run = bare_run();
+    let monitor = runner_in(&run, "--monitor");
+    let _stopped = Stopped(monitor);
+    let result = run.teardown();
+    assert!(result.is_ok(), "the monitor is no leak, got {result:?}");
+    assert!(gone(monitor), "teardown must stop the monitor {monitor}");
+}
+
+/// Any other process left in the run's root stays a leak, a sandbox runner included.
+#[test]
+fn a_sandbox_runner_that_outlives_the_daemon_fails_teardown() {
+    let run = bare_run();
+    let runner = runner_in(&run, "--run");
+    let _stopped = Stopped(runner);
+    let result = run.teardown();
+    assert!(
+        matches!(&result, Err(FullDaemonError::Teardown(text)) if text.contains(&format!("{runner}"))),
+        "teardown must fail naming the runner {runner}, got {result:?}"
+    );
+    assert!(gone(runner), "teardown must stop the runner {runner}");
+}

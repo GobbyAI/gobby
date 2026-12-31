@@ -12,7 +12,7 @@ use tokio::time::{timeout_at, Instant};
 pub(crate) async fn project_rows(url: &str, token: &str) -> Result<Vec<ProjectRow>, DaemonError> {
     let base_url = Url::parse(url).map_err(protocol)?;
     RestClient::new(base_url, token.to_owned())?
-        .projects()
+        .projects(None)
         .await
 }
 
@@ -106,8 +106,11 @@ impl RestClient {
         self.json(Method::GET, url, None).await
     }
 
-    pub(super) async fn projects(&self) -> Result<Vec<ProjectRow>, DaemonError> {
-        let url = self.url(&["api", "projects"])?;
+    pub(super) async fn projects(
+        &self,
+        machine: Option<&str>,
+    ) -> Result<Vec<ProjectRow>, DaemonError> {
+        let url = self.project_read_url(&["api", "projects"], None, machine)?;
         self.json(Method::GET, url, None).await
     }
 
@@ -120,17 +123,44 @@ impl RestClient {
             .map(str::to_string))
     }
 
-    pub(super) async fn source_status(&self, project: &str) -> Result<SourceStatus, DaemonError> {
-        let mut url = self.url(&["api", "source-control", "status"])?;
-        url.query_pairs_mut().append_pair("project_id", project);
+    pub(super) async fn source_status(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<SourceStatus, DaemonError> {
+        let url =
+            self.project_read_url(&["api", "source-control", "status"], Some(project), machine)?;
         self.json(Method::GET, url, None).await
     }
 
-    pub(super) async fn worktrees(&self, project: &str) -> Result<Vec<WorktreeRow>, DaemonError> {
-        let mut url = self.url(&["api", "source-control", "worktrees"])?;
-        url.query_pairs_mut().append_pair("project_id", project);
+    pub(super) async fn worktrees(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<Vec<WorktreeRow>, DaemonError> {
+        let url = self.project_read_url(
+            &["api", "source-control", "worktrees"],
+            Some(project),
+            machine,
+        )?;
         let envelope: Worktrees = self.json(Method::GET, url, None).await?;
         Ok(envelope.worktrees)
+    }
+
+    fn project_read_url(
+        &self,
+        path: &[&str],
+        project: Option<&str>,
+        machine: Option<&str>,
+    ) -> Result<Url, DaemonError> {
+        let mut url = self.url(path)?;
+        if let Some(project) = project {
+            url.query_pairs_mut().append_pair("project_id", project);
+        }
+        if let Some(machine) = machine {
+            url.query_pairs_mut().append_pair("machine_id", machine);
+        }
+        Ok(url)
     }
 
     pub(super) async fn init_project(&self, path: &str) -> Result<ProjectRow, DaemonError> {

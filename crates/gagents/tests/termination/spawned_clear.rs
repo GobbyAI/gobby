@@ -111,6 +111,117 @@ fn an_unchanged_spawned_session_records_one_cancel_intent() {
     );
 }
 
+/// The recorded cancel is for the attempt whose session was cleared.
+#[test]
+fn a_retry_of_a_recorded_clear_leaves_a_replacement() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    let session_external = external(RUN);
+    let outcome = runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear");
+        schedule_spawned_clear(&pool, &cleared(session_for(RUN), &session_external))
+            .await
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(outcome, Ok(SpawnedClear::Scheduled { run_id: RUN }));
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Cancel);
+    fixture.teardown();
+}
+
+/// A clear recorded before the run had a terminal is for the first one a retry finds, and stays
+/// with that one when the retry is cut short.
+#[test]
+fn a_clear_recorded_before_any_terminal_is_kept_for_the_first_one() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    let session_external = external(RUN);
+    let outcome = runtime().block_on(async {
+        let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear");
+        schedule_spawned_clear(&pool, &cleared(session_for(RUN), &session_external))
+            .await
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(outcome, Ok(SpawnedClear::Scheduled { run_id: RUN }));
+    fixture.seed_terminal(RUN, "live");
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let selected = candidates(&fixture, 10);
+    let (first, _) = retry(&fixture, &stuck, &selected[0], [0, 0], false);
+    assert!(matches!(first, Err(StopFailure::Stop(_))), "{first:?}");
+    assert_eq!(stuck.effects().last(), Some(&"stop"));
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Cancel);
+    fixture.teardown();
+}
+
+/// A terminal that is not proven to be the run's own is never the first one: the retry asks and
+/// ends nothing, and the intent waits for the run's own terminal.
+#[test]
+fn a_clear_is_not_carried_out_on_a_terminal_of_another_owner() {
+    let other = Uuid::from_u128(999);
+    let terminal_row = terminal_for(RUN);
+    for (wrong, own) in [
+        (
+            "agent_run_id = NULL".to_owned(),
+            format!("agent_run_id = '{RUN}'"),
+        ),
+        (
+            format!("agent_run_id = '{OTHER_RUN}'"),
+            format!("agent_run_id = '{RUN}'"),
+        ),
+        (
+            format!("machine_id = '{other}'"),
+            format!("machine_id = '{MACHINE}'"),
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, "running", None);
+        fixture.seed_run(OTHER_RUN, "running", None);
+        fixture.change_binding(&format!(
+            "INSERT INTO machines (id, hostname, owner_user_id)
+             SELECT '{other}', 'spawned-clear-other', owner_user_id FROM machines
+             WHERE id = '{MACHINE}'"
+        ));
+        let session_external = external(RUN);
+        let outcome = runtime().block_on(async {
+            let pool = fixture.armed_pool("gobby-gdaemon-spawned-clear");
+            schedule_spawned_clear(&pool, &cleared(session_for(RUN), &session_external))
+                .await
+                .map_err(|error| error.to_string())
+        });
+        assert_eq!(outcome, Ok(SpawnedClear::Scheduled { run_id: RUN }));
+        fixture.seed_terminal(RUN, "live");
+        let set = |assignment: &str| {
+            fixture.change_binding(&format!(
+                "UPDATE terminals SET {assignment} WHERE id = '{terminal_row}'"
+            ));
+        };
+        set(&wrong);
+        let before = stored_run(&fixture, RUN);
+        let terminal = FakeTerminal::live();
+        let selected = candidates(&fixture, 10);
+        let (refused, deliveries) = retry(&fixture, &terminal, &selected[0], [0, 0], false);
+        assert_done(&refused, &None);
+        assert!(
+            terminal.calls().is_empty(),
+            "{wrong}: {:?}",
+            terminal.calls()
+        );
+        assert!(deliveries.is_empty(), "{wrong}: {deliveries:?}");
+        assert_eq!(stored_run(&fixture, RUN), before, "{wrong}");
+
+        set(&own);
+        let (ended, _) = retry(&fixture, &terminal, &selected[0], [0, 0], false);
+        assert!(
+            matches!(&ended, Ok(Some(ended)) if ended.ended_here),
+            "{wrong}: {ended:?}"
+        );
+        fixture.teardown();
+    }
+}
+
 #[test]
 fn a_changed_or_missing_session_schedules_nothing() {
     let fixture = Fixture::new();

@@ -244,6 +244,15 @@ pub(super) fn merge_proof(
         tokio::time::timeout_at(deadline.into(), async {
             let source = Checkout::open_for_expiry(&request.source_root).await?;
             let checkout = Checkout::open_for_expiry(&request.path).await?;
+            // The current branch is empty when the clone's HEAD is detached.
+            if !worktree
+                && request
+                    .branch_name
+                    .as_deref()
+                    .is_none_or(|branch| branch.is_empty() || branch != checkout.current_branch())
+            {
+                return Err(MergeRefusal::Unproven);
+            }
             let target = if worktree {
                 request.merged_into.as_deref()
             } else {

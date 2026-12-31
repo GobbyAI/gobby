@@ -1,0 +1,170 @@
+[
+  {
+    "name": "stop_missing",
+    "tool": "stop_agent",
+    "arguments": {
+      "run_id": "75000000-0000-4000-8000-000000000003"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": false,
+      "error": "Agent run 75000000-0000-4000-8000-000000000003 not found"
+    }
+  },
+  {
+    "name": "stop_inactive",
+    "tool": "stop_agent",
+    "arguments": {
+      "run_id": "75000000-0000-4000-8000-000000000002"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": false,
+      "error": "Cannot stop agent in status: success"
+    }
+  },
+  {
+    "name": "kill_bad_signal",
+    "tool": "kill_agent",
+    "arguments": {
+      "run_id": "75111223-1000-4000-8000-000000000001",
+      "signal": "invalid"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": false,
+      "error": "Invalid signal 'INVALID'. Allowed: HUP, INT, KILL, QUIT, TERM"
+    }
+  },
+  {
+    "name": "kill_success_for_another",
+    "tool": "kill_agent",
+    "arguments": {
+      "run_id": "75111223-1000-4000-8000-000000000001",
+      "status": "success"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": false,
+      "error": "status='success' is only allowed for self-termination"
+    }
+  },
+  {
+    "name": "end_without_context",
+    "tool": "end_agent_run",
+    "arguments": {
+      "current_state": "Synthetic work is complete",
+      "next_steps": [
+        "Review the changes"
+      ]
+    },
+    "caller": null,
+    "result": {
+      "success": false,
+      "error": "No active session context available"
+    }
+  },
+  {
+    "name": "unregister_finished",
+    "tool": "unregister_agent",
+    "arguments": {
+      "run_id": "75000000-0000-4000-8000-000000000002"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": true,
+      "message": "Agent 75000000-0000-4000-8000-000000000002 already in status success"
+    }
+  },
+  {
+    "name": "unregister_missing",
+    "tool": "unregister_agent",
+    "arguments": {
+      "run_id": "75000000-0000-4000-8000-000000000003"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": false,
+      "error": "No agent found with ID 75000000-0000-4000-8000-000000000003"
+    }
+  },
+  {
+    "name": "unregister_active",
+    "tool": "unregister_agent",
+    "arguments": {
+      "run_id": "75111223-1000-4000-8000-000000000001"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": true,
+      "message": "Unregistered agent 75111223-1000-4000-8000-000000000001"
+    }
+  },
+  {
+    "name": "helpers_no_matches",
+    "tool": "cancel_stale_helpers",
+    "arguments": {
+      "parent_session_id": "72000000-0000-4000-8000-000000000001",
+      "agent_name": "synthetic-helper"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": true,
+      "cancelled": [],
+      "errors": [],
+      "count": 0
+    }
+  },
+  {
+    "name": "checkpoint_without_coordinator",
+    "tool": "checkpoint_agent_worktree",
+    "arguments": {
+      "run_id": "75000000-0000-4000-8000-000000000002"
+    },
+    "caller": null,
+    "result": {
+      "success": false,
+      "error": "No active coordinator session context",
+      "error_code": "session_required"
+    }
+  },
+  {
+    "name": "checkpoint_active_run",
+    "tool": "checkpoint_agent_worktree",
+    "arguments": {
+      "run_id": "75111223-1000-4000-8000-000000000001"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": false,
+      "error": "Agent run 75111223-1000-4000-8000-000000000001 is still running; terminate it before checkpointing",
+      "error_code": "run_active"
+    }
+  },
+  {
+    "name": "checkpoint_wrong_coordinator",
+    "tool": "checkpoint_agent_worktree",
+    "arguments": {
+      "run_id": "75000000-0000-4000-8000-000000000002"
+    },
+    "caller": "72000000-0000-4000-8000-000000000003",
+    "result": {
+      "success": false,
+      "error": "Only the terminal run's parent coordinator may checkpoint its worktree",
+      "error_code": "coordinator_required"
+    }
+  },
+  {
+    "name": "checkpoint_no_child_boundary",
+    "tool": "checkpoint_agent_worktree",
+    "arguments": {
+      "run_id": "75000000-0000-4000-8000-000000000002"
+    },
+    "caller": "72000000-0000-4000-8000-000000000001",
+    "result": {
+      "success": false,
+      "error": "Agent run has no task or child session boundary",
+      "error_code": "invalid_agent_boundary"
+    }
+  }
+]

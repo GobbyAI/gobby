@@ -49,6 +49,7 @@ use crate::mcp::compat_client::CompatClient;
 use crate::mcp::dispatch::{
     CallContext, CanonicalCall, PolicyError, PolicyOutcome, PostDispatch, PreDispatch,
 };
+use crate::mcp::external::ExternalBackend;
 use crate::mcp::intercept::{CallerSessions, NativeTools};
 use crate::mcp::proxy_backend::ProxyBackend;
 use crate::mcp::resolve::AliasTable;
@@ -478,6 +479,15 @@ impl Fixture {
     }
 
     async fn over_with_auth(address: SocketAddr, inbox: Inbox, auth: Arc<AuthState>) -> Self {
+        Self::build(address, inbox, auth, None).await
+    }
+
+    async fn build(
+        address: SocketAddr,
+        inbox: Inbox,
+        auth: Arc<AuthState>,
+        external: Option<Arc<ExternalBackend>>,
+    ) -> Self {
         let seen: SeenLog = Arc::default();
         let bag = ScriptedDispatchBag::default();
         let registry = ToolRegistry::new(vec![
@@ -513,15 +523,17 @@ impl Fixture {
             Arc::clone(&policy) as Arc<dyn PreDispatch>,
             client,
         ));
-        let tools = Arc::new(
-            NativeTools::new(
-                registry,
-                table,
-                Arc::clone(&sessions) as Arc<dyn CallerSessions>,
-            )
-            .with_post_dispatch(Arc::clone(&post) as Arc<dyn PostDispatch>)
-            .with_proxy(proxy),
-        );
+        let tools = NativeTools::new(
+            registry,
+            table,
+            Arc::clone(&sessions) as Arc<dyn CallerSessions>,
+        )
+        .with_post_dispatch(Arc::clone(&post) as Arc<dyn PostDispatch>)
+        .with_proxy(proxy);
+        let tools = Arc::new(match external {
+            Some(external) => tools.with_external(external),
+            None => tools,
+        });
         let dispatcher: Arc<dyn InProcessDispatch> =
             Arc::new(NativeDispatch::new(Arc::downgrade(&tools)));
         assert!(
@@ -1311,6 +1323,54 @@ async fn macos_dispatch_acceptance_matrix() {
     );
     assert_eq!(sent[proxied].body["cli_internal"], json!(false));
     fixture.assert_bypassed("matrix");
+}
+
+/// With a native external backend, a nested call of a server no family registers is that
+/// backend's, for every caller that can mint a receipt. Its database is unreachable here, so it
+/// answers a failure, and the worker, which would have answered, is never asked.
+#[tokio::test]
+async fn a_nested_external_call_never_reaches_the_worker_beside_a_native_backend() {
+    const EXTERNAL: &str = "fixture-external";
+    let home = tempfile::tempdir().expect("backend home");
+    let (address, inbox) = worker(Some(REMOTE_REPLY)).await;
+    let external = ExternalBackend::new(
+        Arc::new(failing_pool()),
+        home.path(),
+        crate::mcp_client::PoolConfig::default(),
+        Arc::new(Counting::default()),
+    );
+    let fixture = Fixture::build(address, inbox, auth(), Some(Arc::new(external))).await;
+    let mut bounds = Vec::new();
+    for caller in [api_key(), browser(), session_bearer(), agent_bearer()] {
+        bounds.push((format!("{caller:?}"), bound_for(&fixture, &caller).await));
+    }
+    let owned = bind_daemon_owned(daemon_owned_scope()).unwrap_or_else(|error| {
+        panic!("daemon-owned execution must mint, got {error:?}");
+    });
+    bounds.push(("daemon-owned".to_owned(), owned));
+    for (case, bound) in &bounds {
+        let answer = fixture
+            .call(EXTERNAL, "tool", json!({}), bound.authority())
+            .await;
+        assert!(
+            received(&fixture.inbox).is_empty(),
+            "{case}: the worker is not asked"
+        );
+        let answer = answer.expect("the backend's failure is the tool's answer");
+        assert_eq!(answer["success"], false, "{case}: {answer}");
+        assert_eq!(answer["server_name"], EXTERNAL, "{case}: {answer}");
+    }
+    assert_eq!(
+        fixture
+            .call(EXTERNAL, "tool", json!({}), &DispatchAuthority::default())
+            .await,
+        Err(InProcessDispatchError::Unauthorized),
+        "a call without a verified caller"
+    );
+    assert!(
+        received(&fixture.inbox).is_empty(),
+        "a refused call asks no worker"
+    );
 }
 
 /// A Proxy reply the endpoint marks too large, one past the client's reply cap, and a

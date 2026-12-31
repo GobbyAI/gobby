@@ -89,6 +89,14 @@ pub enum NodeReadError {
 
 pub trait NodeCheckoutBackend {
     fn read(&mut self, machine_id: Uuid, request: NodeRequest) -> Result<NodeReply, NodeReadError>;
+
+    /// The first failure shared with other readers of the same delivery, if supported.
+    fn delivery_failure(&self) -> Option<CheckoutReadCode> {
+        None
+    }
+
+    /// Publish a latchable failure for other readers of the same delivery.
+    fn latch_delivery_failure(&mut self, _code: &CheckoutReadCode) {}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,7 +144,7 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
     pub(crate) fn latched(&self) -> Option<CheckoutReadCode> {
         match &self.checkout {
             Checkout::Local(_) => None,
-            Checkout::Remote(node) => node.latched().cloned(),
+            Checkout::Remote(node) => node.latched(),
         }
     }
 
@@ -217,10 +225,15 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         }))
     }
 
-    pub(crate) fn hub_home(&self) -> Result<Option<PathBuf>, CheckoutReadError> {
-        LocalCheckout::default()
-            .resolve_tool_path("~", None)
-            .map_err(unresolved_link)
+    pub(crate) fn delivery_home(&mut self) -> Result<Option<PathBuf>, CheckoutReadError> {
+        match &mut self.checkout {
+            Checkout::Local(_) => LocalCheckout::default()
+                .resolve_tool_path("~", None)
+                .map_err(unresolved_link),
+            Checkout::Remote(node) => node
+                .path_facts(None, &[], None)
+                .map(|facts| Some(PathBuf::from(facts.home))),
+        }
     }
 
     /// Node facts for `paths`; a hub-local delivery has none (`_require_node_delivery`).

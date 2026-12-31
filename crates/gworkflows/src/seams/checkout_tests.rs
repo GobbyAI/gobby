@@ -88,7 +88,7 @@ fn node_header_only_and_malformed_replies() {
     let b = fact("b", PathKind::Dir);
     let mut backend = ScriptedCheckout::new([
         files(&[], None, vec![]),
-        files(&["a", "b"], None, vec![a.clone()]),
+        files(&["a", "b"], None, vec![a.clone(), b.clone(), b.clone()]),
         files(&["a", "b"], None, vec![b.clone(), a.clone()]),
         files(&["a", "b"], None, vec![]),
         files(&["a", "b"], None, vec![a.clone(), b.clone()]),
@@ -105,6 +105,33 @@ fn node_header_only_and_malformed_replies() {
         );
     }
     assert_eq!(reads.path_facts(None, &both, None), Ok(facts(vec![a, b])));
+    assert!(backend.is_complete(), "{backend:?}");
+}
+
+#[test]
+fn node_facts_retry_missing_and_budget_cut_suffix_until_answered() {
+    let local = LocalCheckout::default();
+    let limit = Some(4);
+    let a = fact("a", PathKind::Dir);
+    let b = fact("b", PathKind::File);
+    let c = fact("c", PathKind::Missing);
+    let mut cut = b.clone();
+    cut.truncated = true;
+    let mut backend = ScriptedCheckout::new([
+        files(&["a", "b", "c"], limit, vec![a.clone(), cut]),
+        files(&["b", "c"], limit, vec![b.clone()]),
+        files(&["c"], limit, vec![c.clone()]),
+        files(&["empty"], limit, vec![]),
+    ]);
+    let mut reads = remote(&local, &mut backend);
+    assert_eq!(
+        reads.path_facts(None, &paths(&["a", "b", "c"]), limit),
+        Ok(facts(vec![a, b, c])),
+    );
+    assert_eq!(
+        reads.path_facts(None, &paths(&["empty"]), limit),
+        Err(unavailable(Code::InvalidPayload)),
+    );
     assert!(backend.is_complete(), "{backend:?}");
 }
 

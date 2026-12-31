@@ -13,6 +13,7 @@ use gobby_templates::rule_digest::compute_definition_hash;
 use gobby_templates::sync::rules::bundled_rule_template_hash;
 
 mod agent_evaluation;
+pub use agent_evaluation::evaluate_installed_agent;
 mod exports;
 pub(crate) mod rule_store;
 pub(crate) mod rules;

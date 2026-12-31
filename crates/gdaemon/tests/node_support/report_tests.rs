@@ -232,6 +232,8 @@ fn record(home: &Path, id: &str) -> WorkspaceRecord {
         created: true,
         #[cfg(unix)]
         removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
     }
 }
 

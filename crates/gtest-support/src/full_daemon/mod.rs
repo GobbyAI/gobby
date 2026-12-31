@@ -39,8 +39,8 @@ pub use process::{GroupWatch, pid_alive};
 use process::{Identity, stop_daemon, stop_worker};
 pub use terminal_host::{ensure_gterm, processes_in_run};
 use terminal_host::{
-    group_snapshot, host_is_live, install_gterm, live_terminal_hosts, read_host_pid, stop_strays,
-    stop_terminal_host, terminal_host_children, worker_of,
+    group_snapshot, host_is_live, install_gterm, live_terminal_hosts, read_host_pid,
+    stop_sandbox_monitors, stop_strays, stop_terminal_host, terminal_host_children, worker_of,
 };
 
 /// The readiness URL path the daemon must answer 200 on.
@@ -623,8 +623,8 @@ impl FullDaemon {
         self.database_name.as_deref()
     }
 
-    /// Stop gdaemon, then the worker and the terminal host, then any process still in the run's
-    /// root or process groups, then drop the database, then remove the temporary root. A process
+    /// Stop gdaemon, the worker, the terminal host and the sandbox monitor, then any process still
+    /// in the run's root or groups, then drop the database and remove the temporary root. A process
     /// that survived the orderly stops is stopped here too, and the teardown then fails naming it.
     pub fn teardown(mut self) -> Result<TeardownReport, FullDaemonError> {
         self.shutdown()
@@ -658,9 +658,8 @@ impl FullDaemon {
         // gdaemon's children are reparented where they cannot be found.
         let worker = self.take_current_worker(daemon_running);
         let hosts = self.terminal_host_candidates(daemon_running);
-        // The members of the run's process groups, identified while their leaders still run. A
-        // member that outlives the orderly stops below is a stray; a pid that changed hands since
-        // is not the member any more and is left alone.
+        // The members of the run's process groups, identified while their leaders still run. One
+        // that outlives the orderly stops below is a stray; a pid that changed hands since is not.
         let group_ids: Vec<u32> = daemon_running
             .then_some(self.daemon_pid)
             .into_iter()
@@ -706,6 +705,7 @@ impl FullDaemon {
         if live_run {
             let own = std::process::id();
             let mut strays = processes_in_run(&self.root_canonical, &[]);
+            stop_sandbox_monitors(&mut strays);
             strays.extend(
                 members
                     .iter()

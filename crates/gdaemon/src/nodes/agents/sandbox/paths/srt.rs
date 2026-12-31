@@ -2,8 +2,8 @@
 
 use super::super::{PolicyInputs, tables};
 use super::{
-    Resolver, absolute_path, assert_sensitive_path_contract, credential_roots, dedupe, deny_paths,
-    expand_user, non_empty, private_srt_socket_roots, resolve_nonstrict, sensitive_roots, text,
+    Resolver, absolute_path, assert_sensitive_path_contract, dedupe, deny_paths, expand_user,
+    non_empty, resolve_nonstrict, sensitive_roots, sensitive_write_roots, text,
 };
 use crate::node_commands::Sandbox;
 use crate::nodes::agents::provider_env::endpoint_variables;
@@ -86,26 +86,6 @@ fn existing_home_roots(roots: &[&str], home: &Path) -> Vec<String> {
         None,
         home,
     )
-}
-
-/// `sensitive_write_roots`: credential and daemon-state roots no write grant may override.
-pub(super) fn sensitive_write_roots(
-    gobby: &Path,
-    home: &Path,
-    env: &BTreeMap<String, String>,
-    hub: &[PathBuf],
-    operator_bootstrap: Option<&Path>,
-) -> Vec<String> {
-    let mut roots = vec![
-        home.join(".ssh"),
-        home.join(".aws"),
-        home.join(".gnupg"),
-        home.join(".kube"),
-        home.join(".config").join("gcloud"),
-    ];
-    roots.extend(credential_roots(gobby, hub, operator_bootstrap));
-    roots.extend(private_srt_socket_roots(gobby, env));
-    deny_paths(roots.iter().map(|root| text(root)), None, home)
 }
 
 /// `credential_read_roots`: user and every provider's credentials, denied for all providers.

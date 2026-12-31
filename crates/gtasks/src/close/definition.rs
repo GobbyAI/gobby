@@ -6,7 +6,7 @@
 use gobby_core::capabilities::holds_capability;
 use gobby_core::json::{CANONICAL, Json, Style, dumps};
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
-use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode, builtin_default};
 use gobby_templates::{EffectiveAgentDefinition, read_named_agent_definition_in};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -409,15 +409,6 @@ async fn fallback(tx: &Transaction<'_>, task_project: Uuid) -> Result<Resolved, 
     let name = agent["name"].as_str().unwrap_or(DEFAULT_AGENT).to_owned();
     let digest = sha256(&dumps(&Json::from(&agent), SORTED));
     Ok(resolved(name, digest?, agent, false))
-}
-
-/// The body `resolve_agent` gives an unstored `default` (`agent_resolver.py:168-176`).
-fn builtin_default() -> Value {
-    json!({
-        "name": DEFAULT_AGENT,
-        "workflows": {"rule_selectors": {"include": ["tag:default"]}},
-        "prompts": {"agent": "Work from the supplied task prompt."},
-    })
 }
 
 fn resolved(name: String, digest: String, agent: Value, respects_protections: bool) -> Resolved {

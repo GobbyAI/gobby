@@ -356,11 +356,13 @@ async fn transfer_claim(tx: &Transaction<'_>, attempt: &Attempt, task: Uuid) -> 
     let query = format!(
         "SELECT claimed_by_session_id FROM tasks
              WHERE id = $1 AND ({TASK_ACTIONABLE})
-               AND (claimed_by_session_id IS NULL OR claimed_by_session_id = $2)
+               AND (claimed_by_session_id IS NULL OR claimed_by_session_id IN ($2, $4))
                AND EXISTS (SELECT 1 FROM task_dispatch_mutex WHERE task_id = $1 AND run_id = $3)
              FOR UPDATE"
     );
-    let row = tx.query_opt(&query, &[&task, &attempt.actor, &run]).await?;
+    let row = tx
+        .query_opt(&query, &[&task, &attempt.actor, &run, &child])
+        .await?;
     let Some(row) = row else {
         tx.execute(
             "UPDATE agent_runs SET claimed_session_id = NULL WHERE id = $1",
@@ -371,6 +373,9 @@ async fn transfer_claim(tx: &Transaction<'_>, attempt: &Attempt, task: Uuid) -> 
         return Ok(());
     };
     let prior: Option<Uuid> = row.try_get(0)?;
+    if prior == Some(child) {
+        return Ok(());
+    }
     tx.execute(
         "UPDATE tasks SET claimed_by_session_id = $1, updated_at = now()
          WHERE id = $2",

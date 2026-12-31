@@ -21,6 +21,12 @@ pub struct Locations<'a> {
     pub project_gobby: &'a Path,
 }
 
+#[derive(Default)]
+pub struct ArchiveSummary {
+    pub manifest: Option<serde_json::Value>,
+    pub members: Vec<(String, Option<u64>)>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
     #[error(transparent)]

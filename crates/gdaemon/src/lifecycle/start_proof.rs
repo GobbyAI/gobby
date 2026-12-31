@@ -17,7 +17,10 @@ use gobby_core::installed_set::{self, OUTPUT_LIMIT, exit_code, native_bin_name};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::admin_lifecycle::ports::{PortUnavailable, StartProofPort};
+use crate::front_door::registry::{FAMILIES, activation_plan};
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
+use crate::pipeline_host::recovery;
+use crate::serve::pipeline_runtime_owner;
 
 mod candidate;
 mod config;
@@ -214,6 +217,11 @@ fn prepare_oneshot(
         .is_some_and(|bootstrap| bootstrap.mode == RunMode::Node)
     {
         return Err(NODE_REFUSAL.to_owned());
+    }
+    if let Some(bootstrap) = &bootstrap {
+        let activation = activation_plan(FAMILIES, &bootstrap.front_door.routes);
+        pipeline_runtime_owner(&activation, recovery::CUT_ACTIVE)
+            .map_err(|failure| failure.family.to_owned())?;
     }
     let binary = prepare_local(bin_dir, checkout, candidate_binary, expected_identity)?;
 
@@ -417,6 +425,23 @@ mod tests {
 
     #[cfg(unix)]
     use super::{installed_set, native_bin_name, prove_oneshot_at, run_oneshot_schema};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_proof_refuses_native_pipeline_route_while_recovery_is_dormant() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let bootstrap = fixture.path().join("bootstrap.yaml");
+        fs::write(
+            &bootstrap,
+            "front_door:\n  routes:\n    pipelines: native\n",
+        )?;
+        fs::set_permissions(&bootstrap, Permissions::from_mode(0o600))?;
+
+        let result = prove_oneshot_at(Some(bootstrap), None, None, None, None).await;
+
+        assert_eq!(result, Err("pipelines".to_owned()));
+        Ok(())
+    }
 
     pub(super) fn migrated_proof_database() -> Result<RunDatabase> {
         let url = database_url_for_tests()?;

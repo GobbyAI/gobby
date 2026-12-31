@@ -617,6 +617,7 @@ impl ChatRuntime {
                 config.mode = mode;
             }
             config.provider.clone_from(&result.provider);
+            state.web_conversations.insert(conversation_id.clone());
             state
                 .continuation_sources
                 .insert(conversation_id.clone(), id.into());

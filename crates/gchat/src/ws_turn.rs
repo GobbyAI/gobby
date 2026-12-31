@@ -25,8 +25,10 @@ use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, live_provider};
 use crate::ws_retirement::INTAKE_CLOSED;
 
 mod cleanup;
+mod ingress;
 mod preparation;
 mod run;
+pub mod wake;
 pub(crate) use preparation::{PendingTurn, TurnDelivery};
 use run::{Cancellation, TurnControl, run_turn, signal_cancellation};
 
@@ -274,7 +276,10 @@ impl ChatRuntime {
         }
         let host = self.turn_host.as_ref()?;
         let result = match kind {
-            "chat_message" => self.start_turn(connection, host, frame).await,
+            "chat_message" => self
+                .start_turn(connection, host, frame, None)
+                .await
+                .map(|_| ()),
             "stop_chat" => self.stop_turn(connection, host.as_ref(), frame).await,
             "clear_chat" => {
                 self.clean_turn(connection, host, frame, TurnEnd::Clear)
@@ -305,107 +310,6 @@ impl ChatRuntime {
             project_id: live.project_id.clone(),
             session_id: live.session_id.clone(),
         })
-    }
-
-    async fn start_turn(
-        &self,
-        connection: &WsConnection,
-        host: &Arc<dyn TurnHost>,
-        frame: &Value,
-    ) -> Result<(), WsHandlerError> {
-        let sender = connection.sender.as_ref();
-        let request_id = field(frame, "request_id").unwrap_or_default();
-        if self.intake_is_closed() {
-            return closed_web_turn_error(sender, request_id, field(frame, "conversation_id"))
-                .await;
-        }
-        let provider = field(frame, "provider");
-        if provider.is_none() && frame.get("provider").is_some_and(|value| !value.is_null()) {
-            return error(sender, request_id, "Invalid provider").await;
-        }
-        if let Some(provider) = provider
-            && !PROVIDERS.contains(&provider)
-        {
-            return error(
-                sender,
-                request_id,
-                &format!("Invalid provider '{provider}'"),
-            )
-            .await;
-        }
-        let effort = frame
-            .get("reasoning_effort")
-            .filter(|value| !value.is_null());
-        let effort = match effort {
-            Some(value) => match value.as_str().filter(|effort| {
-                !effort.is_empty()
-                    && effort.len() <= 16
-                    && effort.bytes().all(|byte| byte.is_ascii_lowercase())
-            }) {
-                Some(effort) => Some(effort),
-                None => return error(sender, request_id, "Invalid reasoning effort").await,
-            },
-            None => None,
-        };
-        let content = field(frame, "content").unwrap_or_default();
-        let blocks = frame.get("content_blocks").and_then(Value::as_array);
-        if (content.trim().is_empty() && blocks.is_none_or(Vec::is_empty))
-            || frame.get("attachments").is_some_and(|value| {
-                !value.is_null() && value.as_array().is_none_or(|items| !items.is_empty())
-            })
-        {
-            return error(sender, request_id, "Invalid chat content or attachments").await;
-        }
-        let id = field(frame, "conversation_id")
-            .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
-        let lock = self.configuration_lock(&ConfigTarget::Conversation(id.clone()));
-        let guard = lock.clone().lock_owned().await;
-        let target = match self.live_target(&id) {
-            Some(target) => Some(target),
-            None => match host.resolve(&id, None).await {
-                Ok(target) => target,
-                Err(_) => return error(sender, request_id, "Chat target is unavailable").await,
-            },
-        };
-        let Some(target) = target.filter(|target| {
-            permits(connection, frame, &id, target) && self.active_target_matches(target)
-        }) else {
-            return error(sender, request_id, "Chat target is unavailable").await;
-        };
-        if !self.pending_target_matches(&id, Some(&target)) {
-            return error(sender, request_id, "Chat target is unavailable").await;
-        }
-        if let (Some(speech), Some(enabled)) = (
-            &self.speech,
-            frame.get("tts_enabled").and_then(Value::as_bool),
-        ) {
-            speech
-                .set_speech(connection.id, &target.session_id, enabled)
-                .await;
-        }
-        let request = TurnRequest {
-            target,
-            request_id: request_id.to_owned(),
-            message_id: field(frame, "message_id").map(str::to_owned),
-            provider: provider.map(str::to_owned),
-            model: field(frame, "model").map(str::to_owned),
-            content: content.to_owned(),
-            content_blocks: blocks.cloned().unwrap_or_default(),
-            pending: self.pending_configuration(&id),
-            live_config: self.live_configuration(&id),
-            injected_context: field(frame, "inject_context").map(str::to_owned),
-        };
-        self.admit_preparation(
-            host,
-            request,
-            TurnDelivery::new(connection.sender.clone(), Some(connection)),
-            &connection.caller,
-            effort,
-            lock,
-        )
-        .await;
-        drop(guard);
-        Ok(())
     }
 
     /// Supersedes the conversation's running turn, prepares the new one, records
@@ -575,6 +479,9 @@ impl ChatRuntime {
         if *state.intake_closed.borrow() {
             return Err(INTAKE_CLOSED.into());
         }
+        if !delivery.wake_is_current(&state, &request.target) {
+            return Err("Chat target is unavailable".into());
+        }
         let token = Arc::new(());
         let hooks = TurnHooks::new(
             self.shared_state(),
@@ -606,6 +513,9 @@ impl ChatRuntime {
             request.injected_context = Some(carryover);
         }
         state.retirement_events.remove(&id);
+        if delivery.hidden_wake.is_none() {
+            state.forget_voice_admissions_for(&id);
+        }
         state.conversations.insert(
             id.clone(),
             (
@@ -627,6 +537,8 @@ impl ChatRuntime {
             state.pending_configuration.remove(&id);
         }
         if let Some(connection) = &delivery.connection {
+            state.web_conversations.insert(id.clone());
+            state.forget_voice_admission(connection.id);
             state.connections.insert(
                 connection.id,
                 ChatBinding::for_connection(
@@ -646,7 +558,8 @@ impl ChatRuntime {
         let (cancellation, interrupted) = watch::channel(None);
         let caller_cancellation = cancellation.clone();
         let (completion, finished) = watch::channel(());
-        let task = tokio::spawn(async move {
+        let storage = storage.filter(|_| delivery.hidden_wake.is_none());
+        let task = tokio::spawn(wake::in_scope(delivery.wake_fence(), async move {
             let _completion = completion;
             let control = TurnControl {
                 owner,
@@ -677,7 +590,7 @@ impl ChatRuntime {
             if let Some(result) = result {
                 let _ = ended.send(result);
             }
-        });
+        }));
         state.active_turns.insert(
             id,
             ActiveTurn {

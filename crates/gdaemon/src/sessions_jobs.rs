@@ -107,9 +107,8 @@ fn pass(
 /// A pool under the lease's write fence, so a replaced lease commits nothing.
 fn fenced_pool(context: &NativeContext<'_>) -> io::Result<Pool> {
     let share = crate::native_pools::lease_pool_share(context.family.and_then(|ctx| ctx.budget()));
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence, share)
-        .map_err(io::Error::other)?
-        .active;
+    let pool = crate::native_pools::build_active_pool(context.database_url, context.fence, share)
+        .map_err(io::Error::other)?;
     if context.fence.is_none() {
         pool.revoke_fence();
     }

@@ -3,6 +3,7 @@ use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gobby_core::degradation::redact_database_diagnostic;
 use serde::Deserialize;
 
 use super::{OperatorContext, OperatorOutput};
@@ -365,8 +366,8 @@ async fn restore(
         restore.arg("--clean");
     }
     let mut output = host.one_shot(&mut restore).await;
-    output.stdout = redact_target(&output.stdout, url);
-    output.stderr = redact_target(&output.stderr, url);
+    output.stdout = redact_database_diagnostic(&output.stdout, url);
+    output.stderr = redact_database_diagnostic(&output.stderr, url);
     output
 }
 
@@ -374,14 +375,6 @@ fn command(action: &str) -> Command {
     let mut command = Command::new("gdaemon");
     command.args([NAME, action]);
     command
-}
-
-fn redact_target(text: &str, target: &str) -> String {
-    let safe = text.replace(target, "<redacted database URL>");
-    match reqwest::Url::parse(target) {
-        Ok(url) => crate::command::start::redact_database_password(safe, &url),
-        Err(_) => safe,
-    }
 }
 
 fn usage(command: &str, syntax: &str, message: &str) -> OperatorOutput {
