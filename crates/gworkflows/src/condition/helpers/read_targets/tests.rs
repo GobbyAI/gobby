@@ -427,3 +427,21 @@ fn an_enterable_hub_directory_narrows_a_leading_cd() -> std::io::Result<()> {
     assert!(!words.iter().any(|word| word == "rel/x"), "{words:?}");
     Ok(())
 }
+
+/// A message fed to `rtk [options] git commit` is data, as for plain Git. Python does not read
+/// that form; operator decision, #27661.
+#[test]
+fn a_commit_through_rtk_reads_its_heredoc_as_data() {
+    let environment = environment();
+    let consumer = |command: &str| data_consumer(&environment, &lenient_tokens(command));
+    for command in [
+        "git commit -F -",
+        "rtk git commit -F -",
+        "/opt/tools/rtk --skip-env -vv git commit -F -",
+    ] {
+        assert!(consumer(command), "{command}");
+    }
+    for command in ["rtk git push", "rtk grep git commit", "rtk git commit | sh"] {
+        assert!(!consumer(command), "{command}");
+    }
+}

@@ -1,17 +1,19 @@
 use std::ffi::{OsStr, OsString};
 
-use tokio::process::Command;
+use std::path::PathBuf;
 
 use crate::acp::diagnostics::credential_values;
 use crate::acp::launch::{
     AGENT_TOKEN, SandboxCleanup, env_get, remove_key, resolve_executable, set_key,
 };
-use crate::acp::{ClientError, SandboxLaunch};
+use crate::acp::{ChildEnvironment, ClientError, SandboxLaunch};
 
 use super::CodexLaunchOptions;
 
 pub(super) struct LaunchCommand {
-    pub(super) command: Command,
+    pub(super) argv: Vec<OsString>,
+    pub(super) env: ChildEnvironment,
+    pub(super) cwd: PathBuf,
     pub(super) credentials: Vec<String>,
     pub(super) cleanup: SandboxCleanup,
     pub(super) experimental_api: bool,
@@ -43,7 +45,7 @@ impl CodexLaunchOptions {
     }
 
     pub(super) fn into_launch_command(mut self) -> Result<LaunchCommand, ClientError> {
-        let (argv, overlay, cleanup) = match self.prepared_launch.take() {
+        let (mut argv, overlay, cleanup) = match self.prepared_launch.take() {
             Some(SandboxLaunch {
                 argv,
                 environment_overlay,
@@ -59,9 +61,9 @@ impl CodexLaunchOptions {
         for (key, value) in self.env_overrides.into_iter().chain(overlay) {
             set_key(&mut env, key, value);
         }
-        let (program, args) = argv
-            .split_first()
-            .filter(|(program, _)| !program.is_empty())
+        let program = argv
+            .first_mut()
+            .filter(|program| !program.is_empty())
             .ok_or_else(|| {
                 ClientError::Refused("Codex sandbox returned an empty command".into())
             })?;
@@ -70,11 +72,11 @@ impl CodexLaunchOptions {
         remove_key(&mut env, AGENT_TOKEN);
         set_key(&mut env, "GOBBY_HOOKS_DISABLED".into(), "1".into());
         let cwd = std::env::current_dir().unwrap_or_default();
-        let program = resolve_executable(program, &cwd, env_get(&env, "PATH"));
-        let mut command = Command::new(program);
-        command.args(args).env_clear().envs(env);
+        *program = resolve_executable(program, &cwd, env_get(&env, "PATH"));
         Ok(LaunchCommand {
-            command,
+            argv,
+            env,
+            cwd,
             credentials,
             cleanup,
             experimental_api: self.experimental_api,

@@ -16,8 +16,8 @@ mod agent_tools;
 pub use agent_tools::checkpoint::CheckpointWrite;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use agent_tools::unregister::UnregisterServices;
-pub mod feedback_reviewer;
 pub mod feedback_tools;
+pub mod review_launch;
 pub use agent_tools::coordination_wait;
 #[cfg(unix)]
 pub mod agy_activation;
@@ -93,6 +93,7 @@ pub mod mcp_client;
 pub mod native_pools;
 pub mod native_seat_repair;
 pub mod node_commands;
+pub mod node_setup;
 pub mod nodes;
 pub mod oneshot;
 pub mod pane_detection;
@@ -133,6 +134,7 @@ pub mod ui_serving;
 pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
 pub mod voice_speech;
+pub mod voice_ws_host;
 pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;

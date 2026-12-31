@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod agent;
+mod live_tail;
 mod output;
 mod scope;
 
@@ -80,7 +81,7 @@ impl TerminalRuntime {
         }
     }
 
-    fn available(&self) -> bool {
+    pub(super) fn available(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return self.runtime.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

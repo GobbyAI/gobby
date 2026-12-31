@@ -137,7 +137,7 @@ fn a_parked_run_whose_process_was_not_stopped_is_not_reaped() {
         let terminal = FakeTerminal::live();
         let processes = FakeProcesses::new(&fixture, &[(PID, process)]);
         let call = processes.call(&terminal, CANCEL);
-        assert_refused(&fixture, &call, &run, expected);
+        assert_eq!(refusal_without_effects(&fixture, &call, &run), expected);
         fixture.teardown();
     }
 }

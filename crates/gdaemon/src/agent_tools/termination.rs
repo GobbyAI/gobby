@@ -6,6 +6,7 @@ use gobby_agents::node_cancel::{CallerUser, Reach};
 use gobby_agents::run_process::{Processes, TERM_GRACE};
 use gobby_agents::runs::completion::CompletionDelivery;
 use gobby_agents::runs::{AgentRunRow, RunStatus};
+use gobby_agents::self_end::OwnStops;
 use gobby_agents::spawn_occupancy::SpawnOccupancy;
 use gobby_agents::step_instances::delete_step_instances;
 use gobby_agents::termination_execution::{Execution, KillMode, stop_run};
@@ -57,6 +58,15 @@ impl Runtime {
 }
 
 impl Ports {
+    pub(super) fn own_stops(&self, caller: Option<&ToolCaller>) -> OwnStops {
+        OwnStops {
+            nodes: Arc::new(ConnectedNodes(self.nodes.0.clone())),
+            user: caller_user(caller),
+            processes: Arc::new(SystemProcesses),
+            grace: TERM_GRACE,
+        }
+    }
+
     fn bind(services: &Extensions, terminals: Arc<RunTerminals>) -> Option<Self> {
         let handles = services.get::<LaneHandles>()?;
         let sessions = gobby_sessions::status_sink_from(

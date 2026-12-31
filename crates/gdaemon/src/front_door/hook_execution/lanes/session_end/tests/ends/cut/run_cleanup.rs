@@ -16,13 +16,14 @@ use gobby_tasks::write::dispatch_mutex::{DispatchLease, acquire_dispatch_lease_i
 use tokio::sync::watch;
 
 use super::*;
+use crate::periodic::NativeStep;
 use crate::periodic::natives::NativeContext;
 use crate::periodic::unhealthy_agents::step;
 use crate::run_cleanup::{self, RunCleanup};
 
 mod parked;
 
-const OTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000b1";
+pub(super) const OTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000b1";
 const OTHER_TASK: &str = "5e5d0000-0000-4000-8000-0000000000b2";
 
 /// A delivery that is closed, as while the daemon stops.
@@ -38,7 +39,7 @@ impl CompletionDelivery for Closed {
 }
 
 /// The daemon's own extensions for the sweep, over `delivery`.
-fn installed(handles: LaneHandles, delivery: Arc<dyn CompletionDelivery>) -> Extensions {
+pub(super) fn installed(handles: LaneHandles, delivery: Arc<dyn CompletionDelivery>) -> Extensions {
     let mut extensions = Extensions::new();
     extensions.insert(handles);
     extensions.insert::<Arc<dyn CompletionDelivery>>(delivery);
@@ -47,14 +48,14 @@ fn installed(handles: LaneHandles, delivery: Arc<dyn CompletionDelivery>) -> Ext
     extensions
 }
 
-/// Runs the daemon's periodic step once and answers how many runs it ended.
-async fn run_step(
+/// Builds one of the daemon's periodic steps over `extensions`, as its slot does.
+pub(super) fn build(
     fixture: &Fixture,
-    delivery: Arc<dyn CompletionDelivery>,
-) -> anyhow::Result<Option<u64>> {
+    extensions: Extensions,
+    construct: impl Fn(&NativeContext<'_>) -> std::io::Result<Arc<dyn NativeStep>>,
+) -> anyhow::Result<Arc<dyn NativeStep>> {
     let home = &fixture.homes.home;
     std::fs::write(home.join("machine_id"), HUB)?;
-    let extensions = installed(handles(Arc::clone(&fixture.pool), &fixture.homes), delivery);
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let family = FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
@@ -70,14 +71,23 @@ async fn run_step(
         extensions,
     });
     let fence = WriteFence::new(FENCE, 1);
-    let step = step(&NativeContext {
+    Ok(construct(&NativeContext {
         database_url: "postgresql://unused",
         home,
         fence: Some(&fence),
         family: Some(&family),
         native_families: None,
         clock: None,
-    })?;
+    })?)
+}
+
+/// Runs the daemon's periodic step once and answers how many runs it ended.
+async fn run_step(
+    fixture: &Fixture,
+    delivery: Arc<dyn CompletionDelivery>,
+) -> anyhow::Result<Option<u64>> {
+    let extensions = installed(handles(Arc::clone(&fixture.pool), &fixture.homes), delivery);
+    let step = build(fixture, extensions, step)?;
     let (_stop, stopped) = watch::channel(false);
     let outcome = step.run(NativeStop(stopped)).await;
     anyhow::ensure!(outcome.ok, "the step failed: {:?}", outcome.error);
@@ -87,7 +97,7 @@ async fn run_step(
 /// A run whose timeout has passed, and another run that is still within its own. Neither has a
 /// terminal, so the sweep needs no host. Each holds its dispatch lease, its spawn lease, a step
 /// instance and an attention entry.
-async fn seed_runs(fixture: &Fixture) -> anyhow::Result<()> {
+pub(super) async fn seed_runs(fixture: &Fixture) -> anyhow::Result<()> {
     fixture.seed_run().await?;
     fixture.seed_steps().await?;
     fixture.seed_task(json!([])).await?;
@@ -154,7 +164,7 @@ async fn block(attention: &AttentionStore, run: &str, session: &str) -> anyhow::
 }
 
 /// What `run` still holds.
-async fn held(fixture: &Fixture, run: &str) -> anyhow::Result<Value> {
+pub(super) async fn held(fixture: &Fixture, run: &str) -> anyhow::Result<Value> {
     fixture
         .json(
             "SELECT jsonb_build_object(
@@ -172,12 +182,12 @@ async fn held(fixture: &Fixture, run: &str) -> anyhow::Result<Value> {
         .await
 }
 
-fn everything(status: &str, run: &str) -> Value {
+pub(super) fn everything(status: &str, run: &str) -> Value {
     json!({"status": status, "dispatch_leases": 1, "steps": 1, "spawn_lease": run,
            "attention": "blocked"})
 }
 
-fn nothing(status: &str) -> Value {
+pub(super) fn nothing(status: &str) -> Value {
     json!({"status": status, "dispatch_leases": 0, "steps": 0, "spawn_lease": null,
            "attention": null})
 }
@@ -366,8 +376,10 @@ impl Runner {
             .join("run/sandbox")
             .join(run)
             .join("assets/settings.json");
+        // On macOS `/bin/sh` starts another shell in its place, and its arguments cannot be
+        // read during that exec.
         Ok(Self(
-            Command::new("/bin/sh")
+            Command::new("/bin/bash")
                 .args(["-c", "read _; exit 0", "runner.mjs"])
                 .arg(settings)
                 .stdin(Stdio::piped())

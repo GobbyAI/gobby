@@ -89,6 +89,7 @@ async fn end(
         });
     };
     let arguments = arguments.clone();
+    let stops = ports.own_stops(context.caller.as_ref());
     let capture = pool.effective_capture().apart();
     tokio::spawn(capture.scope(async move {
         let _hold = hold;
@@ -118,6 +119,7 @@ async fn end(
             sessions: Arc::clone(&ports.sessions),
             machine_id: ports.handles.hub,
             held_terminals: held,
+            stops,
         };
         // Pin fact collection and ending to the same run if the session has been rebound.
         let caller = Caller {

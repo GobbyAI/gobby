@@ -32,6 +32,9 @@ pub(crate) mod daemon_notices;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod end_run;
 mod messaging;
+#[cfg(test)]
+mod read_surface_tests;
+mod read_tools;
 mod spawn;
 mod spawn_preview;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -84,6 +87,7 @@ pub(crate) fn family(
         termination::Runtime::new(Arc::clone(&pool), services, wait_terminals.native());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let unregister = unregister::Runtime::new(Arc::clone(&pool), services);
+    let reads = read_tools::ReadTools::new(Arc::clone(&pool), wait_terminals.clone(), services);
     let wakes = Arc::new(attachment_wakes::WorkerWake {
         pool: Arc::clone(&pool),
         #[cfg(unix)]
@@ -104,6 +108,7 @@ pub(crate) fn family(
         termination,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         unregister,
+        reads,
         spawn,
         capabilities,
     })
@@ -124,6 +129,7 @@ struct AgentTools {
     termination: termination::Runtime,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     unregister: unregister::Runtime,
+    reads: read_tools::ReadTools,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +188,7 @@ impl ToolFamily for AgentTools {
             ),
             attachments::get_tool(Arc::clone(&self.pool)),
         ];
+        tools.extend(self.reads.definitions());
         tools.extend(messaging::tools(
             Arc::clone(&self.pool),
             self.wakes.clone(),

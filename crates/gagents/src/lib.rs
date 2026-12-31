@@ -54,6 +54,7 @@ pub mod remote_report_workspace;
 pub mod remote_stop;
 pub mod remote_termination;
 pub mod retry;
+pub mod run_detail_route;
 pub mod run_list_route;
 mod run_liveness;
 pub mod run_outcome;

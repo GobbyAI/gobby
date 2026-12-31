@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use gobby_core::admission::PeerClaimant;
 use gobby_core::postgres_pool::Pool;
 use gobby_ingress::adapter_execution::AnswerNotice;
@@ -65,12 +66,13 @@ impl HookExecution {
     }
 
     /// The line with a one-time code, for the live prompt of a shared host's thread whose
-    /// session holds no live pane.
+    /// session holds no live pane. `submitted_at` is the time the composer got for that prompt.
     pub(super) async fn window_notice(
         &self,
         pool: &Pool,
         delivery: &Translator,
         row: Option<&SessionRow>,
+        submitted_at: DateTime<Utc>,
     ) -> Option<AnswerNotice> {
         let envelope = &delivery.envelope;
         if envelope.source != SessionSource::Codex.as_str()
@@ -108,6 +110,7 @@ impl HookExecution {
             thread: row.external_id.clone(),
             session: row.id,
             host_pid: *parent_pid,
+            submitted_at,
         };
         linker.notice(owner, limits)
     }

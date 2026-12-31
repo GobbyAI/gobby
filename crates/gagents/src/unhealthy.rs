@@ -724,13 +724,15 @@ async fn last_lines(terminal: &dyn RunTerminal, bound: &TerminalIncarnation) -> 
     lines[lines.len().saturating_sub(SNAPSHOT_LINES)..].join("\n")
 }
 
-const fn failure_kind(failure: &StopFailure) -> &'static str {
+/// The kind of a failed stop, which a log may show where the failure itself may not.
+pub const fn failure_kind(failure: &StopFailure) -> &'static str {
     match failure {
         StopFailure::NotFound => "the run is gone",
         StopFailure::NotActive { .. } => "the run already ended",
         StopFailure::Storage(_) => "the run could not be read or changed",
         StopFailure::CaptureConflict => "the run changed before its stop",
         StopFailure::NotDispatched => "the run stayed locked, so no stop was sent",
+        StopFailure::WatchdogIneligible => "the run ceased to be eligible for recovery",
         StopFailure::Presence(_) => "the host did not say whether the terminal is there",
         StopFailure::Stop(_) => "the terminal did not stop",
         StopFailure::StopUncertain => "the outcome of the stop is unknown",

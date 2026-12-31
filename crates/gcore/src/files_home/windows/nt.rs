@@ -21,13 +21,14 @@ use windows_sys::Win32::Foundation::{
     STATUS_NO_MORE_FILES, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo,
-    FlushFileBuffers, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
-    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_NONE,
+    CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
+    FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetFullPathNameW, OPEN_EXISTING, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_NONE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
@@ -388,6 +389,56 @@ pub(crate) fn delete(handle: &impl AsRawHandle) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Deletes the directory `directory` names and everything below it, when the handle closes. The
+/// handle needs `DELETE` access. Every entry is opened below its held parent and deleted on that
+/// handle, so a renamed or replaced name never redirects it. A reparse point is deleted itself.
+/// The open levels are on the heap, so a deep tree cannot exhaust the stack.
+pub(crate) fn delete_tree(directory: &impl AsRawHandle) -> io::Result<()> {
+    let (mut held, mut names) = open_entries(directory)?;
+    // The levels above the current one, each with the current one's `DELETE` handle below it.
+    let mut above = Vec::new();
+    loop {
+        if let Some(name) = names.pop() {
+            let child = open_at(&held, &entry_name(&name)?, DELETE, SHARE_ALL, FILE_OPEN, 0)?;
+            let info = info(&child)?;
+            if info.is_directory() && !info.is_reparse() {
+                let (child_held, child_names) = open_entries(&child)?;
+                let parent_held = std::mem::replace(&mut held, child_held);
+                let parent_names = std::mem::replace(&mut names, child_names);
+                above.push((parent_held, parent_names, child));
+            } else {
+                delete(&child)?;
+            }
+        } else if let Some((parent_held, parent_names, child)) = above.pop() {
+            // Assigning `held` closes the emptied directory's own handle before its deletion.
+            held = parent_held;
+            names = parent_names;
+            delete(&child)?;
+        } else {
+            drop(held);
+            return delete(directory);
+        }
+    }
+}
+
+/// Reopens `directory` from its handle, with the names of its entries.
+fn open_entries(directory: &impl AsRawHandle) -> io::Result<(OwnedHandle, Vec<OsString>)> {
+    let held = open_at(
+        directory,
+        &[],
+        DIRECTORY_ACCESS,
+        SHARE_ALL,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE,
+    )?;
+    let mut names = Vec::new();
+    let mut listing = Listing::open(&held)?;
+    while let Some(name) = listing.next_name()? {
+        names.push(name);
+    }
+    Ok((held, names))
 }
 
 /// Flushes `handle`'s buffers to the device.

@@ -246,7 +246,8 @@ impl AttachedSpeech {
             return Ok(());
         }
         let session = self.session(session_id);
-        self.speak_reply(&session, session_id, reply_id, text).await
+        self.speak_reply(&session, session_id, session_id, reply_id, text)
+            .await
     }
 
     /// Speak a reply under the session entry its caller took, so a release since
@@ -255,6 +256,7 @@ impl AttachedSpeech {
         &self,
         session: &SessionSpeech,
         session_id: &str,
+        conversation_id: &str,
         reply_id: &str,
         text: &str,
     ) -> Result<(), VoiceError> {
@@ -272,7 +274,7 @@ impl AttachedSpeech {
             } else {
                 let reply = lock(&self.listeners)
                     .streams
-                    .begin_reply(session_id, session_id, reply_id, text)
+                    .begin_reply(session_id, conversation_id, reply_id, text)
                     .with_origin(origin);
                 self.speak(factory, session, self.audio(reply), text).await
             }
@@ -280,6 +282,32 @@ impl AttachedSpeech {
         self.speak_due(factory, origin).await;
         unspoken.disarm();
         result
+    }
+
+    /// Queue a completed web chat reply for the listeners on its session.
+    pub fn queue_chat_reply(
+        self: &Arc<Self>,
+        session_id: &str,
+        conversation_id: &str,
+        reply_id: &str,
+        text: &str,
+    ) {
+        let session = {
+            let listeners = lock(&self.listeners);
+            if self.speech.is_none() || !listeners.streams.is_spoken(session_id) {
+                return;
+            }
+            self.session(session_id)
+        };
+        self.schedule_reply(
+            session,
+            session_id,
+            conversation_id,
+            TurnReply {
+                id: reply_id.to_owned(),
+                text: text.to_owned(),
+            },
+        );
     }
 
     /// Cancel the session's current reply for every listener and drop replies held
@@ -322,14 +350,31 @@ impl AttachedSpeech {
         let Some(reply) = lock(&self.listeners).replies.remove(session_id) else {
             return;
         };
+        self.schedule_reply(session, session_id, session_id, reply);
+    }
+
+    fn schedule_reply(
+        self: &Arc<Self>,
+        session: Arc<SessionSpeech>,
+        session_id: &str,
+        conversation_id: &str,
+        reply: TurnReply,
+    ) {
         let voice = Arc::clone(self);
         let session_id = session_id.to_owned();
+        let conversation_id = conversation_id.to_owned();
         let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
         while turns.try_join_next().is_some() {}
         turns.spawn(async move {
             // Best effort: the turn has ended, whatever happens to its speech.
             let _ = voice
-                .speak_reply(&session, &session_id, &reply.id, &reply.text)
+                .speak_reply(
+                    &session,
+                    &session_id,
+                    &conversation_id,
+                    &reply.id,
+                    &reply.text,
+                )
                 .await;
         });
     }

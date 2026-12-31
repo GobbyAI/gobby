@@ -19,6 +19,11 @@ use super::*;
 use crate::admin_lifecycle::ports::{GuardRefusal, HandoffGuard, HeldLease, PortUnavailable};
 use crate::front_door::peer_identity::AcceptedTuple;
 
+#[path = "tests/late_accept.rs"]
+mod late_accept;
+#[path = "tests/no_listener.rs"]
+mod no_listener;
+
 const KEY: &str = "stop-signal-fixture-key";
 const MACHINE: &str = "6f1c1f0e-4c4b-4f53-9d55-0a4f0f6b2c11";
 const OTHER: u32 = u32::MAX - 1;
@@ -214,10 +219,13 @@ enum Successor {
 
 #[derive(Clone, Copy)]
 struct Scenario {
+    credential: &'static str,
     force: bool,
     answer: Answer,
     closes: bool,
     owners: &'static [Owners],
+    /// Asks the real process table, which leaves `owners` unread.
+    system_table: bool,
     successor: Successor,
     guard: Guard,
     exit: Exit,
@@ -226,12 +234,14 @@ struct Scenario {
 }
 
 const REFUSING_DAEMON: Scenario = Scenario {
+    credential: KEY,
     restart: false,
     marker_written: true,
     force: false,
     answer: UNAVAILABLE,
     closes: false,
     owners: &[],
+    system_table: false,
     successor: Successor::No,
     guard: Guard::Free,
     exit: Exit::AfterTerm,
@@ -356,7 +366,7 @@ async fn attempt(scenario: Scenario) -> anyhow::Result<Seen> {
     let pid_file = singleton.pid_file();
     let request = Request {
         address,
-        credential: KEY,
+        credential: scenario.credential,
         pid_file: &pid_file,
         machine: MACHINE,
         identity: &identity,
@@ -368,7 +378,11 @@ async fn attempt(scenario: Scenario) -> anyhow::Result<Seen> {
         events: events.clone(),
     };
     let ports = Ports {
-        table: &table,
+        table: if scenario.system_table {
+            &SystemTable
+        } else {
+            &table
+        },
         guard: &guard,
         process: &process,
         marker: &marker,
@@ -453,13 +467,12 @@ async fn the_proven_daemon_gets_one_sigterm() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn an_unproven_listener_gets_no_credential_and_no_signal() -> anyhow::Result<()> {
-    use Owners::{Nobody, Other, Own, Two, Unread};
+    use Owners::{Other, Own, Two, Unread};
     const PROVEN: &[Owners] = &[];
-    let cases: [(&'static [Owners], Successor, Outcome); 7] = [
+    let cases: [(&'static [Owners], Successor, Outcome); 6] = [
         (&[Other], Successor::No, refused("owner_mismatch")),
         (&[Own, Other], Successor::No, refused("owner_mismatch")),
         (&[Two], Successor::No, refused("several_owners")),
-        (&[Nobody], Successor::No, refused("no_owner")),
         // A platform without a reader answers the same way.
         (
             &[Unread, Unread, Unread, Unread],
@@ -491,6 +504,22 @@ async fn an_unproven_listener_gets_no_credential_and_no_signal() -> anyhow::Resu
             assert_eq!(seen.events, [""; 0], "case {index}, force={force}");
             assert_eq!(seen.connections, 1, "case {index}, force={force}");
         }
+    }
+    // Without an operator key, a proven listener gets nothing either.
+    for force in [false, true] {
+        let seen = attempt(Scenario {
+            force,
+            credential: "",
+            ..REFUSING_DAEMON
+        })
+        .await?;
+        assert_eq!(
+            seen.outcome,
+            refused("credential_unavailable"),
+            "force={force}"
+        );
+        assert_eq!(seen.request, "", "force={force}");
+        assert_eq!(seen.events, [""; 0], "force={force}");
     }
     Ok(())
 }

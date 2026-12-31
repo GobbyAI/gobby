@@ -18,7 +18,7 @@ const POLL: Duration = Duration::from_millis(100);
 const KILL_WAIT: [Duration; 2] = [Duration::from_millis(500), Duration::from_secs(1)];
 
 /// What the run lock read about the run's process.
-pub(super) struct Target {
+pub(crate) struct Target {
     pub admitted: Admitted,
     /// The run's status while it was locked.
     pub status: RunStatus,
@@ -34,7 +34,7 @@ pub(super) struct Target {
 }
 
 /// The `parent_pid` of a session's terminal context: a number, or a string holding one.
-pub(super) fn session_pid(context: Option<&Value>) -> Option<i32> {
+pub(crate) fn session_pid(context: Option<&Value>) -> Option<i32> {
     let pid = match context?.get("parent_pid")? {
         Value::Number(number) => i32::try_from(number.as_i64()?).ok()?,
         Value::String(text) => text.trim().parse().ok()?,
@@ -53,7 +53,7 @@ struct Proven<'a> {
 /// Signals the run's process, and with `close_terminal` also ends a proven process of its
 /// session, by SIGTERM unless SIGKILL was asked. A process that outlives SIGTERM is killed.
 /// `Err` when a proven process may still be there, or the one found is not provably the run's.
-pub(super) async fn stop(
+pub(crate) async fn stop(
     processes: Processes<'_>,
     target: &Target,
     signal: KillSignal,

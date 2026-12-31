@@ -33,6 +33,7 @@ pub(crate) mod replay;
 mod response;
 pub(crate) mod settle;
 mod state;
+pub(crate) use state::LIVE_SPAWNED_TERMINAL;
 mod subscription;
 mod terminal;
 mod web_chat;
@@ -48,7 +49,7 @@ pub(crate) use subscription::{ComposerFeed, NativeComposerLedger};
 use terminal::PaneIdentity;
 pub(crate) use terminal::retire_wake_submission_in;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
-pub use web_chat::NativeWebChatWake;
+pub use web_chat::{FencedWebChatWake, NativeWebChatWake};
 
 const TARGET: &str = "gobby.wake";
 

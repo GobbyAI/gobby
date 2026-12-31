@@ -591,28 +591,39 @@ pub(super) async fn fixture_tool(
     tool: &str,
     arguments: &Value,
 ) -> Option<Value> {
-    let service = Maintenance::new(context)?;
-    match tool {
-        "rebuild_crossrefs" => {
-            let project = arguments["project_id"].as_str();
-            let limit = arguments["limit"].as_i64().unwrap_or(500);
-            let result = service.rebuild_crossrefs(project, Some(limit)).await;
-            Some(match result {
-                Ok(mut report) => {
-                    report["success"] = json!(true);
-                    report
-                }
-                Err(_) => {
-                    tracing::warn!("Memory cross-reference rebuild failed");
-                    json!({"success": false, "error": "Cross-reference rebuild failed"})
-                }
-            })
+    Maintenance::new(context)?
+        .invoke_tool(tool, arguments)
+        .await
+}
+
+impl Maintenance {
+    pub(crate) async fn invoke_tool(
+        self: &Arc<Self>,
+        tool: &str,
+        arguments: &Value,
+    ) -> Option<Value> {
+        match tool {
+            "rebuild_crossrefs" => {
+                let project = arguments["project_id"].as_str();
+                let limit = arguments["limit"].as_i64().unwrap_or(500);
+                let result = self.rebuild_crossrefs(project, Some(limit)).await;
+                Some(match result {
+                    Ok(mut report) => {
+                        report["success"] = json!(true);
+                        report
+                    }
+                    Err(_) => {
+                        tracing::warn!("Memory cross-reference rebuild failed");
+                        json!({"success": false, "error": "Cross-reference rebuild failed"})
+                    }
+                })
+            }
+            "reindex_embeddings" => Some(self.reindex(None).await),
+            "rebuild_knowledge_graph" => Some(self.rebuild_graph_tool(arguments).await),
+            "densify_knowledge_graph_cooccurrence" => Some(self.densify_tool(arguments).await),
+            "recluster_knowledge_graph_entities" => Some(self.recluster_tool(arguments).await),
+            _ => None,
         }
-        "reindex_embeddings" => Some(service.reindex(None).await),
-        "rebuild_knowledge_graph" => Some(service.rebuild_graph_fixture(arguments).await),
-        "densify_knowledge_graph_cooccurrence" => Some(service.densify_fixture(arguments).await),
-        "recluster_knowledge_graph_entities" => Some(service.recluster_fixture(arguments).await),
-        _ => None,
     }
 }
 
@@ -624,7 +635,7 @@ pub(super) async fn fixture_project_reindex(
 }
 
 impl Maintenance {
-    async fn rebuild_graph_fixture(self: &Arc<Self>, arguments: &Value) -> Value {
+    async fn rebuild_graph_tool(self: &Arc<Self>, arguments: &Value) -> Value {
         // Python treats an empty project as every project (rebuild.py:225-228).
         let project = match arguments["project_id"].as_str().filter(|id| !id.is_empty()) {
             Some(id) => match Uuid::parse_str(id) {
@@ -637,28 +648,18 @@ impl Maintenance {
         };
         // A caller without a limit keeps the rebuild's own cap.
         let limit = arguments["limit"].as_i64();
-        let result = match self.prepare_graph().await {
-            Ok(Some(run)) => {
-                let run = match limit {
-                    Some(limit) => run.with_limit(limit),
-                    None => run,
-                };
-                self.run_graph(run, project, None).await
-            }
+        match self.run_graph_tool(project, limit).await {
+            Ok(Some(report)) => json!({"success": true, "result": report}),
             Ok(None) => {
-                return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
+                json!({"success": false, "error": "KnowledgeGraphService not initialized"})
             }
-            Err(_) => return json!({"success": false, "error": "Knowledge graph rebuild failed"}),
-        };
-        match result {
-            Ok(report) => json!({"success": true, "result": report}),
             Err(_) => json!({"success": false, "error": "Knowledge graph rebuild failed"}),
         }
     }
 }
 
 impl Maintenance {
-    async fn recluster_fixture(&self, arguments: &Value) -> Value {
+    async fn recluster_tool(&self, arguments: &Value) -> Value {
         let Some(graph) = self.store.settings().graph_store() else {
             return json!({"success": false, "error": "Knowledge graph service not available"});
         };

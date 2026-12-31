@@ -1,8 +1,8 @@
 use std::time::Duration;
 
+use gobby_terminal::control::{ControlClient, ControlError, WriteKind, WriteRequest};
+use gobby_terminal::direct_pane_refs::DirectPaneRefs;
 use gobby_terminal::protocol::{SNAPSHOT_DEFAULT_MAX_BYTES, SNAPSHOT_DEFAULT_MAX_LINES};
-use gobby_terminals::control::{ControlClient, ControlError, WriteKind, WriteRequest};
-use gobby_terminals::direct_pane_refs::DirectPaneRefs;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 use uuid::Uuid;

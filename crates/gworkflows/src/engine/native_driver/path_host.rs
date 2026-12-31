@@ -1,5 +1,7 @@
 //! The delivery's path helper host, lent to the native rule pass.
 
+use std::path::PathBuf;
+
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
 
@@ -9,6 +11,8 @@ use crate::engine::driver::{
     BlockingBudget, DriverError, DriverInput, DriverOutcome, StopAnalysisHost,
 };
 use crate::event::HookEvent;
+use crate::normalize::EXTRA_TEMP_ROOTS;
+use crate::seams::{CheckoutReads, NodeCheckoutBackend};
 
 /// The event data key the plan write helper falls back to.
 const CANONICAL_FILE_PATH: &str = "canonical_file_path";
@@ -48,6 +52,37 @@ impl<S: CompiledRuleSource, T: DriverStore> NativeRuleDriver<S, T> {
 pub(super) struct DeliveryPaths(PathHost);
 
 impl DeliveryPaths {
+    pub(super) fn lend<B: NodeCheckoutBackend>(
+        hub: &PathHost,
+        admitted_checkout: Option<String>,
+        reads: &mut CheckoutReads<'_, B>,
+    ) -> Option<Self> {
+        if !reads.node_origin() {
+            return Some(Self::new(hub, admitted_checkout));
+        }
+        let facts = reads.path_facts(None, &[], None).ok()?;
+        let home = PathBuf::from(&facts.home);
+        let temp = PathBuf::from(&facts.temp_dir);
+        Some(Self(PathHost {
+            temp_roots: std::iter::once(temp.clone())
+                .chain(EXTRA_TEMP_ROOTS.map(PathBuf::from))
+                .collect(),
+            transcript_roots: vec![home.join(".claude/projects").to_string_lossy().into_owned()],
+            workspaces_root: None,
+            environment: crate::condition::helpers::read_path_patterns::HostEnvironment::new([
+                ("HOME".to_owned(), facts.home),
+                ("TMPDIR".to_owned(), facts.temp_dir),
+            ]),
+            credential_roots: vec![home.join(".gobby")],
+            resolved_home: home,
+            plan_project_path: Some(facts.root),
+            plan_canonical_file_path: None,
+            plan_provider_dirs: hub.plan_provider_dirs.clone(),
+            plan_temp_root: Some(temp),
+            plan_conversation: PlanConversation::Unchecked,
+        }))
+    }
+
     /// Bind the checkout the delivery owner admitted as the plan project. Without one, or
     /// with an empty one, the plan project stays absent.
     pub(super) fn new(host: &PathHost, admitted_checkout: Option<String>) -> Self {

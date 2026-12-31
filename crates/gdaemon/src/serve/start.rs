@@ -417,6 +417,8 @@ where
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         extensions.insert_shared(Arc::clone(&state.terminal_route));
+        // The hook door's composer owners read the mode this start admitted.
+        extensions.insert(terminals.clone());
         super::bm25_startup::install(&mut extensions, &bootstrap);
         extensions.insert(broker.clone());
         extensions.insert(native_reload::pipeline_definitions(
@@ -531,11 +533,11 @@ where
             websocket: bootstrap.websocket_port,
         });
         extensions.insert(diagnostics.clone());
+        extensions.insert(crate::native_pools::ActiveLeasePool::default());
         let cron_owner = Arc::new(std::sync::OnceLock::new());
         if let Some((registry, progress)) = &recovery {
             extensions.insert(registry.clone());
             extensions.insert(progress.clone());
-            extensions.insert(crate::hook_inbox_drain::HookRecoveryPool::default());
         }
         let delivery = recovery.as_ref().filter(|_| writer.is_some()).map(|(_, progress)| {
             extensions.insert(RecoveryDriver::cron_manual_service(Arc::clone(&cron_owner)));
