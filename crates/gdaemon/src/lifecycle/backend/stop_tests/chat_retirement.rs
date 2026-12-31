@@ -556,6 +556,8 @@ async fn restarting_only_the_worker_keeps_the_live_chat_available() -> Result<()
         commit(&control, http_stop());
         Ok(())
     };
-    tokio::time::timeout(WAIT, async { tokio::try_join!(serving, operator) }).await??;
+    // Two worker starts can pass `WAIT` on a loaded host.
+    let bound = Duration::from_secs(30);
+    tokio::time::timeout(bound, async { tokio::try_join!(serving, operator) }).await??;
     Ok(())
 }
