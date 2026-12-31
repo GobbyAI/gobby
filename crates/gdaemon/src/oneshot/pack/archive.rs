@@ -291,8 +291,24 @@ async fn unpack(
         raw_stderr(&format!("Error: {}.", error.trim_end_matches('.')));
         return Ok(UNPACK_MAY_HAVE_WRITTEN);
     }
+    if !preflight {
+        refresh_git_hooks(cwd);
+    }
     println!("\nUnpack complete.");
     Ok(0)
+}
+
+fn refresh_git_hooks(cwd: &Path) {
+    if !cwd.join(".git").exists() {
+        return;
+    }
+    println!("  Installing git hooks...");
+    let report = gobby_core::install::git_hooks::install_git_hooks_with_options(cwd, true, false);
+    if let Some(error) = report.error {
+        raw_stderr(&format!("    Warning: {}", terminal_text(&error)));
+    } else {
+        println!("    Installed: {}", report.installed.join(", "));
+    }
 }
 
 async fn apply_unpack(
