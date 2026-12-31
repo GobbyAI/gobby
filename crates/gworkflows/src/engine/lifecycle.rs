@@ -47,6 +47,7 @@ use super::pass::{CheckoutHelpers, DeferredProxyHook, GATE_HEADER, Outcome};
 use super::tool_class::ToolClassPolicy;
 pub use current_step::HubActiveStepRead;
 pub(super) use current_step::read_error;
+pub use ledger_reconcile::git_activity_detected;
 pub use recovery::tool_identity;
 pub(super) use recovery::{gobby_proxy_suffix, is_gobby_call_tool};
 use response::Assembly;

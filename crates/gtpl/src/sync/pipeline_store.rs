@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 
 use super::pipelines::PipelineTemplate;
 use super::revisions::touch_revision_in_pool;
+use super::store_handle::StoreHandle;
 
 pub(super) enum Publication {
     Created,
@@ -14,7 +15,7 @@ pub(super) enum Publication {
 }
 
 pub(super) async fn publish(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     pipeline: &PipelineTemplate,
 ) -> Result<Publication, TransactionError> {
     enum FirstWrite {
@@ -25,8 +26,8 @@ pub(super) async fn publish(
 
     let body = pipeline.body.to_string();
     let tags = serde_json::to_string(&pipeline.tags).expect("serialize string tags");
-    let first_write = pool
-        .transaction(None, async |txn| {
+    let first_write = store
+        .transaction(async |txn| {
             let existing = txn
                 .query_opt(
                     "SELECT id::text, source, COALESCE(tags ? 'gobby', false),
@@ -103,16 +104,15 @@ pub(super) async fn publish(
             needs_migration,
         } => {
             if needs_migration {
-                pool.transaction(None, async |txn| migrate_source(txn, &id).await)
+                store
+                    .transaction(async |txn| migrate_source(txn, &id).await)
                     .await?;
             }
             (id, true)
         }
     };
-    let updated = pool
-        .transaction(None, async |txn| {
-            refresh(txn, &id, pipeline, &body, &tags).await
-        })
+    let updated = store
+        .transaction(async |txn| refresh(txn, &id, pipeline, &body, &tags).await)
         .await?;
     Ok(if changed || updated {
         Publication::Updated
@@ -173,12 +173,12 @@ async fn refresh(
 }
 
 pub(super) async fn retire_missing(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     names: &HashSet<String>,
     orphaned: &mut usize,
 ) -> Result<(), TransactionError> {
-    let rows = pool
-        .transaction(None, async |txn| {
+    let rows = store
+        .transaction(async |txn| {
             txn.query(
                 "SELECT id::text, name, updated_at::text FROM pipeline_definitions
              WHERE project_id IS NULL AND deleted_at IS NULL AND source = 'installed'
@@ -194,7 +194,7 @@ pub(super) async fn retire_missing(
         }
         let id: &str = row.get(0);
         let updated_at: &str = row.get(2);
-        let count = pool.transaction(None, async |txn| {
+        let count = store.transaction(async |txn| {
             let count = txn
             .execute(
                 "UPDATE pipeline_definitions SET deleted_at = statement_timestamp(), updated_at = statement_timestamp()

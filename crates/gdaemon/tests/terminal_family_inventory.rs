@@ -109,6 +109,28 @@ async fn terminal_inventory_http_rejects_a_bad_cursor_at_the_native_route() {
 }
 
 #[tokio::test]
+async fn terminal_no_wakes_mutations_require_an_authenticated_operator() {
+    let state = front_door_state().await;
+    let door = FrontDoor::new(state.clone(), terminal_routes(&state, RouteBackend::Native));
+    let pane = Uuid::from_u128(12);
+    for request in [
+        Request::patch(format!("/api/terminals/{pane}"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"no_wakes":true}"#))
+            .expect("pane wake policy request"),
+        Request::post("/api/terminals/reset-wakes")
+            .body(Body::empty())
+            .expect("reset wakes request"),
+    ] {
+        let path = request.uri().path().to_owned();
+        let response = door
+            .handle(request, ([127, 0, 0, 1], 4000).into(), false)
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn terminal_inventory_and_viewport_register_their_native_claims() {
     let state = front_door_state().await;
     let native = terminal_routes(&state, RouteBackend::Native);
@@ -252,6 +274,15 @@ impl KeyResolver for InventoryKey {
 }
 
 fn fixture_state(effects: Arc<InventoryEffects>, backend: SocketAddr, key: &str) -> FrontDoorState {
+    fixture_state_with_pool(effects, backend, key, None)
+}
+
+fn fixture_state_with_pool(
+    effects: Arc<InventoryEffects>,
+    backend: SocketAddr,
+    key: &str,
+    serve_pool: Option<Arc<gobby_core::postgres_pool::Pool>>,
+) -> FrontDoorState {
     let resolver = Arc::new(InventoryKey(api_key_format::hash(key)));
     let auth = AuthState::new(
         "fixture-bootstrap".into(),
@@ -274,7 +305,7 @@ fn fixture_state(effects: Arc<InventoryEffects>, backend: SocketAddr, key: &str)
         backend: None,
         lease: None,
         budget: None,
-        serve_pool: None,
+        serve_pool,
         config,
         home: home_path,
         degraded: Default::default(),
@@ -286,6 +317,9 @@ fn fixture_state(effects: Arc<InventoryEffects>, backend: SocketAddr, key: &str)
     state.context = Arc::new(context);
     state
 }
+
+#[path = "terminal_family_no_wakes.rs"]
+mod no_wakes;
 
 async fn get(door: &FrontDoor, path: &str, bearer: &str) -> (StatusCode, Value) {
     let request = Request::get(path)

@@ -218,9 +218,9 @@ const AGENT_CLAIMS: &[RouteClaim] = &[
     spawn_claim(SPAWN_PREVIEW),
 ];
 
-/// The agents family, declared and not registered.
+/// The agents family, registered and left with Python by default.
 ///
-/// Its run-list and spawn claims serve only once the family is registered and native.
+/// Its run-list and spawn claims serve only under a Native route.
 pub struct AgentsFamily {
     context: Mutex<Option<FamilyContext>>,
 }
