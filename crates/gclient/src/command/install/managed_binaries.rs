@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use gobby_core::installed_set::native_bin_name;
+use gobby_core::installed_set::{native_bin_name, SET_MEMBERS};
 use gobby_core::version_pins::{ManagedBinaryPin, MANAGED_BIN_VERSION_PINS};
 
 // Until S3-NAME, the Homebrew wrapper still supplies the Python-era helper list.
@@ -10,6 +10,7 @@ const HOMEBREW_HELPERS: [(&str, &str); 4] = [
     ("gterm", "gobby-terminal"),
     ("gclient", "gobby-client"),
 ];
+const NATIVE_HELPERS: [&str; 5] = ["gcode", "ghook", "gterm", "gclient", "gmcp"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Acquisition {
@@ -30,13 +31,40 @@ pub(super) struct NativeInstallPlan {
 }
 
 pub(super) fn plan_native_install(
-    _homebrew: bool,
-    _current: impl FnMut(&ManagedBinaryPin) -> bool,
+    homebrew: bool,
+    mut current: impl FnMut(&ManagedBinaryPin) -> bool,
 ) -> NativeInstallPlan {
-    NativeInstallPlan {
-        daemon: None,
-        helpers: Vec::new(),
+    let daemon = binary_pin("gdaemon")
+        .filter(|pin| !current(pin))
+        .map(|pin| BinaryInstall {
+            name: pin.name,
+            acquisition: Acquisition::Workspace,
+        });
+    let mut helpers = Vec::new();
+    if !homebrew {
+        for pin in NATIVE_HELPERS.into_iter().filter_map(binary_pin) {
+            let set_member = SET_MEMBERS.contains(&pin.name);
+            // Unpublished companions need a workspace source check even when
+            // the installed executable already reports the version floor.
+            if (set_member || pin.published) && current(pin) {
+                continue;
+            }
+            let acquisition = if set_member || !pin.published {
+                Acquisition::Workspace
+            } else {
+                Acquisition::PublishedRelease
+            };
+            helpers.push(BinaryInstall {
+                name: pin.name,
+                acquisition,
+            });
+        }
     }
+    NativeInstallPlan { daemon, helpers }
+}
+
+fn binary_pin(name: &str) -> Option<&'static ManagedBinaryPin> {
+    MANAGED_BIN_VERSION_PINS.iter().find(|pin| pin.name == name)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -54,9 +82,7 @@ pub(super) fn verify_homebrew_helpers(
     let mut verified = Vec::with_capacity(HOMEBREW_HELPERS.len());
     let mut failures = Vec::new();
     for (name, formula) in HOMEBREW_HELPERS {
-        let minimum = MANAGED_BIN_VERSION_PINS
-            .iter()
-            .find(|pin| pin.name == name)
+        let minimum = binary_pin(name)
             .map(|pin| pin.version)
             .ok_or_else(|| format!("Homebrew helper {name} has no version pin"))?;
         let floor = version_tuple(minimum)
