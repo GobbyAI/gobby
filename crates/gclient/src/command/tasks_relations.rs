@@ -4,7 +4,7 @@ use std::path::Path;
 use reqwest::Method;
 use serde_json::{json, Value};
 
-use crate::command::click::Click;
+use crate::command::click::{Click, ValueOption};
 
 use super::{
     escape_terminal_text, flag, required_text, resolve_task, resolve_task_record, server_error,
@@ -14,6 +14,14 @@ use super::{
 const DEP: Click<'static> = Click {
     command: "tasks dep",
     usage: "Usage: gobby tasks dep [OPTIONS] COMMAND [ARGS]...\n",
+};
+const ADD: Click<'static> = Click {
+    command: "tasks dep add",
+    usage: "Usage: gobby tasks dep add [OPTIONS] TASK BLOCKER\n",
+};
+const REMOVE: Click<'static> = Click {
+    command: "tasks dep remove",
+    usage: "Usage: gobby tasks dep remove [OPTIONS] TASK BLOCKER\n",
 };
 const COMMIT: Click<'static> = Click {
     command: "tasks commit",
@@ -44,6 +52,31 @@ Commands:
   remove  Remove a dependency between tasks.
   tree    Show dependency tree for a task.
 ";
+const ADD_HELP: &str = "
+  Add a dependency: BLOCKER blocks TASK.
+
+  TASK/BLOCKER can be: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID.
+
+  Example: gobby tasks dep add #3 #1 means #1 blocks #3 (task #3 depends on
+  task #1)
+
+Options:
+  -t, --type TEXT  Dependency type (blocks, related, discovered-from)
+  --help           Show this message and exit.
+";
+const REMOVE_HELP: &str = "
+  Remove a dependency between tasks.
+
+  TASK/BLOCKER can be: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID.
+
+Options:
+  --help  Show this message and exit.
+";
+const DEP_TYPE: &[ValueOption] = &[ValueOption {
+    long: "--type",
+    short: Some("-t"),
+}];
+
 const COMMIT_HELP: &str = "
   Manage commit links for tasks.
 
@@ -106,12 +139,89 @@ pub(super) async fn dep(
             }
             cycles(client).await
         }
-        "add" | "remove" => {
-            return DEP.usage_error(&format!("Command '{verb}' is not available in gclient."));
-        }
+        "add" => change_dependency(rest, cwd, client, true).await,
+        "remove" => change_dependency(rest, cwd, client, false).await,
         _ => return DEP.unknown_command(verb),
     };
     result.unwrap_or_else(OperatorOutput::from_error)
+}
+
+async fn change_dependency(
+    arguments: &[String],
+    cwd: &Path,
+    client: &OperatorClient,
+    add: bool,
+) -> Result<OperatorOutput, CommandError> {
+    let (click, help, options) = if add {
+        (&ADD, ADD_HELP, DEP_TYPE)
+    } else {
+        (&REMOVE, REMOVE_HELP, &[][..])
+    };
+    let parsed = match click.parse(arguments, &[], options) {
+        Ok(parsed) => parsed,
+        Err(output) => return Ok(output),
+    };
+    if parsed.has("--help") {
+        return Ok(click.help(help));
+    }
+    if let Err(output) = click.exact_positions(&parsed.positions, &["TASK", "BLOCKER"]) {
+        return Ok(output);
+    }
+
+    let (task, project) = match resolve_task(parsed.positions[0].trim(), cwd, client).await? {
+        Resolution::Found { task, project } => (task, project),
+        Resolution::Unresolved(output) => return Ok(output),
+    };
+    let blocker = match resolve_task(parsed.positions[1].trim(), cwd, client).await? {
+        Resolution::Found { task, .. } => task,
+        Resolution::Unresolved(output) => return Ok(output),
+    };
+    let task_id = required_text(&task, "id")?;
+    let blocker_id = required_text(&blocker, "id")?;
+    let (task_short, blocker_short) = (short_id(task_id), short_id(blocker_id));
+    let (tool, arguments, outcome, stdout) = if add {
+        let dep_type = parsed.value("--type").unwrap_or("blocks");
+        if !matches!(dep_type, "blocks" | "related" | "discovered-from") {
+            return Err(CommandError {
+                code: 1,
+                message: format!(
+                    "Invalid dependency type: {}",
+                    escape_terminal_text(dep_type)
+                ),
+            });
+        }
+        (
+            "add_dependency",
+            json!({"task_id": task_id, "depends_on": blocker_id, "dep_type": dep_type}),
+            "added",
+            format!("Added dependency: {blocker_short} {dep_type} {task_short}\n"),
+        )
+    } else {
+        (
+            "remove_dependency",
+            json!({"task_id": task_id, "depends_on": blocker_id}),
+            "removed",
+            format!("Removed dependency between {task_short} and {blocker_short}\n"),
+        )
+    };
+    let mut body = dependency_request(client, project.as_deref(), tool, &arguments).await?;
+    if add
+        && body["success"] == false
+        && body.get("error_code").is_none()
+        && text(&body, "error") == Some("Task cannot depend on itself")
+    {
+        return Ok(OperatorOutput {
+            stderr: "Error: Task cannot depend on itself\n".into(),
+            ..OperatorOutput::default()
+        });
+    }
+    if dependency_result(&mut body)?[outcome] != true {
+        return Err(CommandError::connection("invalid task dependency response"));
+    }
+    Ok(OperatorOutput {
+        stdout,
+        ..OperatorOutput::default()
+    })
 }
 
 pub(super) async fn commit(
@@ -267,6 +377,16 @@ async fn dependency_read(
     tool: &str,
     arguments: &Value,
 ) -> Result<Value, CommandError> {
+    let mut body = dependency_request(client, project, tool, arguments).await?;
+    dependency_result(&mut body)
+}
+
+async fn dependency_request(
+    client: &OperatorClient,
+    project: Option<&str>,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Value, CommandError> {
     let reply = client
         .request(
             Method::POST,
@@ -277,9 +397,12 @@ async fn dependency_read(
         )
         .await?;
     server_error(&reply)?;
-    let mut body = reply.into_json()?;
-    let result = body.get("result").unwrap_or(&body);
-    if let Some(error) = text(result, "error").or_else(|| text(&body, "error")) {
+    reply.into_json()
+}
+
+fn dependency_result(body: &mut Value) -> Result<Value, CommandError> {
+    let result = body.get("result").unwrap_or(body);
+    if let Some(error) = text(result, "error").or_else(|| text(body, "error")) {
         return Err(CommandError {
             code: 1,
             message: escape_terminal_text(error).into_owned(),
