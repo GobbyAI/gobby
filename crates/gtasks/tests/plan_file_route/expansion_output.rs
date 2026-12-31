@@ -310,3 +310,46 @@ fn wire_run_files_requires_verified_dispatch_scope() -> Result<()> {
 fn reset_run_output_requires_verified_dispatch_scope() -> Result<()> {
     run_write_scope(RESET, RESET_RUN)
 }
+
+#[test]
+fn admitted_session_can_write_another_projects_run_by_id() -> Result<()> {
+    database(async |client, pool| {
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let admitted = session_context(CALLER, PROJECT);
+
+        let (name, recording, sql) = CASES[8];
+        assert_ne!(seed_case(&client, name, sql).await?, PROJECT);
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let run_id = args["run_id"].as_str().context("recorded QA run ID")?;
+        let (previous, _) = stored_qa(&client, run_id).await?.context("seeded QA run")?;
+        assert_ne!(previous.as_ref(), Some(&args["qa_result"]));
+        let answer = registry
+            .call(
+                OPS,
+                "save_expansion_qa_result",
+                admitted.clone(),
+                args.clone(),
+            )
+            .await?;
+        assert_eq!(answer["run"]["run_id"], run_id);
+        let (saved, _) = stored_qa(&client, run_id).await?.context("saved QA run")?;
+        assert_eq!(saved.as_ref(), Some(&args["qa_result"]));
+
+        let (name, recording, sql) = WIRED;
+        assert_ne!(seed_case(&client, name, sql).await?, PROJECT);
+        let case = parsed(recording);
+        let args = case["invocation"]["arguments"].clone();
+        let before = rows(&client, "task_affected_files").await?;
+        let answer = registry.call(OPS, WIRE, admitted, args).await?;
+        assert_eq!(answer["wired"], case["response"]["result"]["wired"]);
+        let after = rows(&client, "task_affected_files").await?;
+        let added: Vec<&Value> = after.iter().filter(|row| !before.contains(row)).collect();
+        let expected = case["db_delta"][0]["recorded"]["added"]
+            .as_array()
+            .context("recorded file ownership")?;
+        assert_eq!(added, expected.iter().collect::<Vec<_>>());
+        assert_eq!(after.len(), before.len() + added.len());
+        Ok(())
+    })
+}
