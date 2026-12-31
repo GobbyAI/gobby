@@ -1196,6 +1196,24 @@ fn compare(
         *identity =
             serde_json::to_value(expected_schema_identity()).map_err(|error| error.to_string())?;
     }
+    // The Rust-only MCP discovery defaults are a native addition to the Python values recording.
+    if case.name == "a1_config_values_ok" {
+        for path in ["/body/desired", "/body/active"] {
+            let values = recorded
+                .pointer_mut(path)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("the config values recording must contain {path}"))?;
+            if values.contains_key("mcp_discovery") {
+                return Err(format!(
+                    "the config values recording now contains {path}/mcp_discovery"
+                ));
+            }
+            values.insert(
+                "mcp_discovery".to_owned(),
+                json!({"failure_suggestion_timeout_ms": 5000, "vector_page_size": 100}),
+            );
+        }
+    }
     let mut expected = normalize_document(
         &recorded_document(case, &recorded, &recorded_db, &recorded_side),
         &case.mask,

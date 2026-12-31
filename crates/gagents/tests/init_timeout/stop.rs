@@ -690,7 +690,10 @@ fn a_run_restarted_while_its_stop_holds_the_row_keeps_running() {
 }
 
 /// The stored terminal intent in full: action, reason and request time.
-async fn stored_intent(pool: &Pool, run: Uuid) -> (Option<String>, Option<String>, Option<String>) {
+pub(super) async fn stored_intent(
+    pool: &Pool,
+    run: Uuid,
+) -> (Option<String>, Option<String>, Option<String>) {
     let client = pool.get().await.expect("read connection");
     let row = client
         .query_one(

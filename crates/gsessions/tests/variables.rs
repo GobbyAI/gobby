@@ -2,6 +2,7 @@ use anyhow::{Result, ensure};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_core::session_variables::merge_variables_in;
 use gobby_sessions::ports::DefinitionCapabilities;
 use gobby_sessions::variables::{
     VariableScope, VariableWrite, record_memory_review, set_srt_run_socket_root, set_variable,
@@ -83,6 +84,44 @@ fn operator_and_variable_writer_cannot_set_or_reset_chat_clear_marker() -> Resul
                 );
                 assert_eq!(variables(&pool, SESSION).await?, before);
             }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn the_codex_wake_record_is_reserved() -> Result<()> {
+    const KEY: &str = "_codex_thread_wake";
+    with_session("active", async |pool| {
+        let record = json!({"message_id": "fixture-message", "thread_id": "fixture-thread"});
+        let updates = [(KEY.to_owned(), record.clone())].into_iter().collect();
+        pool.transaction(None, async |txn| {
+            merge_variables_in(txn, SESSION, &updates).await
+        })
+        .await?;
+        assert_eq!(variables(&pool, SESSION).await?[KEY], record);
+
+        for value in [json!({"message_id": "replacement"}), Value::Null] {
+            let result = set_variable(
+                &pool,
+                &OwnStepPhase,
+                Some(SESSION),
+                VariableWrite {
+                    name: KEY,
+                    value,
+                    target: SESSION,
+                    scope: VariableScope::Session,
+                },
+            )
+            .await?;
+            assert_eq!(result["success"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reserved variable")
+            );
+            assert_eq!(variables(&pool, SESSION).await?[KEY], record);
         }
         Ok(())
     })

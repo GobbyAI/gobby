@@ -24,9 +24,58 @@ pub use resolution::*;
 /// For a child, the database detects epoch rotation. The launcher owns stop
 /// and reaping when local daemon authority ends independently of that epoch.
 #[derive(Clone)]
-pub struct IndexLease {
-    fence: WriteFence,
-    active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+pub struct IndexLease(IndexAuthority);
+
+#[derive(Clone)]
+enum IndexAuthority {
+    Managed {
+        fence: WriteFence,
+        active: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    },
+    OverlayParent(OverlayParentRegistration),
+}
+
+#[derive(Clone)]
+pub(crate) struct OverlayParentRegistration {
+    pub(crate) machine_id: uuid::Uuid,
+    pub(crate) project_id: uuid::Uuid,
+    pub(crate) root: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct OverlayParentUnregistered;
+
+impl std::fmt::Display for OverlayParentUnregistered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("overlay parent registration is unavailable")
+    }
+}
+
+impl std::error::Error for OverlayParentUnregistered {}
+
+impl OverlayParentRegistration {
+    pub(crate) fn require(&self, conn: &mut impl postgres::GenericClient) -> anyhow::Result<()> {
+        self.require_with_query(conn, "SELECT 1 FROM project_checkouts WHERE machine_id = $1 AND project_id = $2 AND root_path = $3")
+    }
+
+    fn guard(&self, tx: &mut postgres::Transaction<'_>) -> anyhow::Result<()> {
+        bound_index_lock_wait(tx)?;
+        self.require_with_query(tx, "SELECT 1 FROM project_checkouts WHERE machine_id = $1 AND project_id = $2 AND root_path = $3 FOR SHARE")
+    }
+
+    fn require_with_query(
+        &self,
+        conn: &mut impl postgres::GenericClient,
+        query: &str,
+    ) -> anyhow::Result<()> {
+        if conn
+            .query_opt(query, &[&self.machine_id, &self.project_id, &self.root])?
+            .is_none()
+        {
+            return Err(OverlayParentUnregistered.into());
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for IndexLease {
@@ -37,36 +86,47 @@ impl std::fmt::Debug for IndexLease {
 
 impl IndexLease {
     pub fn new(fence: WriteFence, active: impl Fn() -> bool + Send + Sync + 'static) -> Self {
-        Self {
+        Self(IndexAuthority::Managed {
             fence,
             active: Some(Arc::new(active)),
-        }
+        })
     }
 
     pub(crate) fn for_child(fence: WriteFence) -> Self {
-        Self {
+        Self(IndexAuthority::Managed {
             fence,
             active: None,
-        }
+        })
+    }
+
+    pub(crate) fn for_overlay_parent(registration: OverlayParentRegistration) -> Self {
+        Self(IndexAuthority::OverlayParent(registration))
     }
 
     pub fn check(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.active.as_ref().is_none_or(|active| active()),
-            "lost lease"
-        );
+        if let IndexAuthority::Managed {
+            active: Some(active),
+            ..
+        } = &self.0
+        {
+            anyhow::ensure!(active(), "lost lease");
+        }
         Ok(())
     }
 
     pub(crate) fn guard(&self, tx: &mut postgres::Transaction<'_>) -> anyhow::Result<()> {
         self.check()?;
-        if self.active.is_none() {
+        let (fence, active) = match &self.0 {
+            IndexAuthority::Managed { fence, active } => (fence, active),
+            IndexAuthority::OverlayParent(registration) => return registration.guard(tx),
+        };
+        if active.is_none() {
             let refused = |_| anyhow::anyhow!("code index write fence refused");
             bound_index_lock_wait(tx).map_err(refused)?;
             let admitted: Option<bool> = tx
                 .query_one(
                     "SELECT public.gobby_admit_code_index_write($1, $2)",
-                    &[&self.fence.token(), &self.fence.epoch()],
+                    &[&fence.token(), &fence.epoch()],
                 )
                 .and_then(|row| row.try_get(0))
                 .map_err(refused)?;
@@ -74,7 +134,7 @@ impl IndexLease {
             return Ok(());
         }
         bound_index_lock_wait(tx)?;
-        sync::guard(tx, &self.fence)?;
+        sync::guard(tx, fence)?;
         self.check()
     }
 

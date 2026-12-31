@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use gobby_core::child::ProviderEnvironment;
 use gobby_core::route_family::BoxFut;
+use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use super::launch::ProviderLaunch;
@@ -51,11 +52,15 @@ impl Host {
         self.slots().get(target).cloned()
     }
 
-    async fn retire(&self, target: &TurnIdentity) -> Result<StopOutcome, String> {
+    async fn retire(
+        &self,
+        target: &TurnIdentity,
+        deadline: Option<Instant>,
+    ) -> Result<StopOutcome, String> {
         let Some(slot) = self.slot(target) else {
             return Ok(StopOutcome::AlreadyGone);
         };
-        slot.stop().await.map_err(|_| STREAM_UNAVAILABLE)?;
+        slot.stop(deadline).await.map_err(|_| STREAM_UNAVAILABLE)?;
         let mut slots = self.slots();
         if slots
             .get(target)
@@ -82,7 +87,7 @@ impl ProviderHost for Host {
             if launch.agy_hook_proof.is_none() {
                 return Err(STREAM_UNAVAILABLE.into());
             }
-            self.retire(target).await?;
+            self.retire(target, None).await?;
             let mut config = request.live_config.clone().unwrap_or_default();
             config.provider = Some("agy".into());
             config.mode = launch.permission_mode;
@@ -121,7 +126,7 @@ impl ProviderHost for Host {
             };
             if !slot.finish_launch().await.map_err(|_| STREAM_UNAVAILABLE)? {
                 if !slot.launch_cancelled() {
-                    self.retire(target).await?;
+                    self.retire(target, None).await?;
                 }
                 return Err(STREAM_UNAVAILABLE.into());
             }
@@ -165,7 +170,7 @@ impl ProviderHost for Host {
     }
 
     fn interrupt<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
-        Box::pin(async move { self.retire(target).await.map(|_| ()) })
+        Box::pin(async move { self.retire(target, None).await.map(|_| ()) })
     }
 
     fn switch_model<'a>(
@@ -177,12 +182,24 @@ impl ProviderHost for Host {
             if !launch::valid_value(model) {
                 return Err(STREAM_UNAVAILABLE.into());
             }
-            self.retire(target).await.map(|_| ())
+            self.retire(target, None).await.map(|_| ())
         })
     }
 
     fn stop<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<StopOutcome, String>> {
-        Box::pin(self.retire(target))
+        Box::pin(self.retire(target, None))
+    }
+
+    fn stop_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async move {
+            timeout_at(deadline, self.retire(target, Some(deadline)))
+                .await
+                .map_err(|_| STREAM_UNAVAILABLE.to_string())?
+        })
     }
 }
 

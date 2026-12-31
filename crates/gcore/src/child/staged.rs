@@ -42,7 +42,7 @@ pub async fn run_staged(
     deadline: Instant,
     cancel: CancelSignal,
 ) -> RunOutcome {
-    run_shared(spec, Some(stage), deadline, cancel, None).await
+    run_shared(spec, Some((stage, deadline)), Some(deadline), cancel, None).await
 }
 
 type InputCompletion = oneshot::Sender<Result<(), std::io::ErrorKind>>;
@@ -55,8 +55,8 @@ enum Stopped {
 
 pub(super) async fn run_shared(
     spec: RunSpec<'_>,
-    stage: Option<StagedInput>,
-    deadline: Instant,
+    stage: Option<(StagedInput, Instant)>,
+    deadline: Option<Instant>,
     cancel: CancelSignal,
     input_completion: Option<InputCompletion>,
 ) -> RunOutcome {
@@ -66,7 +66,7 @@ pub(super) async fn run_shared(
             cleanup: Cleanup::Confirmed,
         };
     }
-    if Instant::now() >= deadline {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return RunOutcome::TimedOut {
             capture: Captured::default(),
             cleanup: Cleanup::Confirmed,
@@ -82,7 +82,9 @@ pub(super) async fn run_shared(
     };
     let ladder = spec.child.ladder;
     let mut duty = Duty::new(tree, ladder);
-    let (mut wait, tap, rest) = stage.map(|stage| arm(stage, deadline)).unwrap_or_default();
+    let (mut wait, tap, rest) = stage
+        .map(|(stage, deadline)| arm(stage, deadline))
+        .unwrap_or_default();
     let Streams {
         stdin,
         stdout,
@@ -105,17 +107,24 @@ pub(super) async fn run_shared(
     let stderr = Retained::start(stderr, spec.stderr, None);
     let finished = finished(duty.exit_watch(), &stdout, &stderr, return_at_exit);
     tokio::pin!(finished);
+    let timeout = async {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(timeout);
     let ending = loop {
         let stage_pending = wait.is_some();
         tokio::select! {
             biased;
             () = &mut finished, if !stage_pending => break Ok(()),
             () = cancel.cancelled() => break Err(Stopped::Cancelled),
-            () = tokio::time::sleep_until(deadline.into()) => break Err(Stopped::TimedOut),
+            () = &mut timeout => break Err(Stopped::TimedOut),
             event = stage_event(&mut wait) => {
                 // A reader may signal concurrently with the earlier select arms being polled.
                 if cancel.is_cancelled() { break Err(Stopped::Cancelled); }
-                if Instant::now() >= deadline { break Err(Stopped::TimedOut); }
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) { break Err(Stopped::TimedOut); }
                 match event {
                     Ok(()) => {
                         if let Some(wait) = wait.take() { let _ = wait.release.send(()); }
@@ -131,6 +140,12 @@ pub(super) async fn run_shared(
         let capture = finish_readers(&stdout, &stderr, Duration::ZERO).await;
         return exited_outcome(status, capture, cleanup);
     };
+    #[cfg(unix)]
+    if deadline.is_none() {
+        let (status, cleanup) = duty.terminate_and_wait().await;
+        let capture = finish_readers(&stdout, &stderr, ladder.force_grace).await;
+        return exited_outcome(status, capture, cleanup);
+    }
     let cleanup = duty.stop().await;
     let capture = finish_readers(&stdout, &stderr, ladder.force_grace).await;
     match stopped {

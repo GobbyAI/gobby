@@ -21,6 +21,7 @@ use uuid::Uuid;
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 use crate::files_archive::HomeClaim;
 use crate::hub_backup::integrity::{digest_reader, open_exclusive_binary, open_regular_binary};
+use crate::hub_backup::rehearsal::RehearsalProfile;
 use crate::services::docker_guard::{Docker, DockerError, Invocation, value};
 
 mod files;
@@ -130,6 +131,14 @@ impl PostgresBackup {
     /// The database of the bootstrap file, when it is an allowed target.
     pub async fn target(&self) -> Result<Target, String> {
         self.target_at(&self.home).await
+    }
+
+    /// Admit the bootstrap target and retain the checked rehearsal sources when present.
+    pub async fn hub_backup_target(
+        &self,
+        database_url: String,
+    ) -> Result<(Target, Option<RehearsalProfile>), String> {
+        target::resolve_with_profile(&self.home, &self.environment, database_url).await
     }
 
     async fn target_at(&self, home: &Path) -> Result<Target, String> {

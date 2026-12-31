@@ -94,7 +94,7 @@ pub(super) async fn mutate(
     .await
 }
 
-async fn exact_row(
+pub(super) async fn exact_row(
     transaction: &Transaction<'_>,
     project: Uuid,
     name: &str,
@@ -408,7 +408,7 @@ async fn expand(
         })
 }
 
-fn valid(row: &ServerRow) -> bool {
+pub(super) fn valid(row: &ServerRow) -> bool {
     write::validate_transport(&row.transport).is_ok()
         && write::validated_url(row).is_ok()
         && match row.transport.as_str() {

@@ -10,6 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use super::{InvalidateError, Maintenance, MaintenanceBinding, absent_project, graph_jobs};
 use crate::{
@@ -23,6 +24,7 @@ const INVALIDATE: &str = "/api/memories/invalidate";
 const RECONCILE: &str = "/api/memories/reconcile";
 const REINDEX: &str = "/api/memories/embeddings/reindex";
 const CROSSREFS: &str = "/api/memories/crossrefs/rebuild";
+const BACKFILL_LESSONS: &str = "/api/memories/backfill-unscoped-lessons";
 const STATUS: &str = "/api/memories/graph/rebuild/status";
 
 #[derive(Deserialize)]
@@ -43,8 +45,10 @@ struct StatusQuery {
 pub(crate) fn maintenance_claims(method: &Method, path: &str) -> bool {
     status_claims(method, path)
         || (*method == Method::POST
-            && (matches!(path, INVALIDATE | RECONCILE | REINDEX | CROSSREFS)
-                || graph_jobs::claims(path)))
+            && (matches!(
+                path,
+                INVALIDATE | RECONCILE | REINDEX | CROSSREFS | BACKFILL_LESSONS
+            ) || graph_jobs::claims(path)))
 }
 
 pub(crate) fn status_claims(method: &Method, path: &str) -> bool {
@@ -60,6 +64,7 @@ pub(crate) fn maintenance_router<S: Clone + Send + Sync + 'static>(
         .route(RECONCILE, post(reconcile))
         .route(REINDEX, post(reindex))
         .route(CROSSREFS, post(rebuild_crossrefs))
+        .route(BACKFILL_LESSONS, post(backfill_lessons))
         .merge(graph_jobs::router());
     let writes = ready_routes(writes, Arc::clone(&binding), ready.clone())
         .route_layer(middleware::from_fn(admission::admit_operator));
@@ -90,6 +95,41 @@ async fn bind_service(
     };
     request.extensions_mut().insert(Arc::clone(service));
     next.run(request).await
+}
+
+async fn backfill_lessons(
+    Extension(service): Extension<Arc<Maintenance>>,
+    Query(query): Query<ProjectQuery>,
+) -> Reply {
+    let project = if let Some(reference) = query.project_id.as_deref() {
+        match Uuid::parse_str(reference) {
+            Ok(id) if id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) == reference => {
+                Some(id)
+            }
+            _ => {
+                return Err((
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"detail": "project_id must be a canonical UUID"})),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    match service.backfill_unscoped_lessons(project).await {
+        Ok(stamped) => Ok(Json(json!({"stamped": stamped}))),
+        Err(StoreError::NotFound) => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"detail": "Project not found"})),
+        )),
+        Err(_) => {
+            tracing::warn!("Review lesson backfill failed");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"detail": "Review lesson backfill failed"})),
+            ))
+        }
+    }
 }
 
 async fn reconcile(

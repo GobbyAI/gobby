@@ -43,6 +43,7 @@ pub enum OpenHookAdmission {
 
 tokio::task_local! {
     pub(crate) static HTTP_OPEN_ADMISSION: Option<OpenHookAdmission>;
+    pub(crate) static HTTP_HOOK_TIMING: HookTiming;
 }
 
 impl OpenHookAdmission {
@@ -51,6 +52,31 @@ impl OpenHookAdmission {
             .try_with(|admission| *admission)
             .ok()
             .flatten()
+    }
+}
+
+/// Monotonic timing for the live HTTP hook worker. Off-request replays have no sample.
+pub struct HookTiming {
+    pub(crate) admission_started_at: Instant,
+    pub(crate) same_session_wait_ms: u128,
+    pub(crate) worker_entry_ms: u128,
+}
+
+impl HookTiming {
+    /// Returns the session wait, worker entry and stage entry in milliseconds.
+    /// Worker and stage entry are both relative to the start of the adapter budget.
+    pub fn at(stage_started_at: Instant) -> Option<(u128, u128, u128)> {
+        HTTP_HOOK_TIMING
+            .try_with(|timing| {
+                (
+                    timing.same_session_wait_ms,
+                    timing.worker_entry_ms,
+                    stage_started_at
+                        .saturating_duration_since(timing.admission_started_at)
+                        .as_millis(),
+                )
+            })
+            .ok()
     }
 }
 

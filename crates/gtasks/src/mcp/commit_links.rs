@@ -8,7 +8,9 @@ use gobby_core::mcp::{ToolContext, ToolError, ToolFamily, ToolServer};
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 
-use super::{Arguments, Fragment, Recorded, Slot, TASKS_DESCRIPTION, TASKS_SERVER, raised, tool};
+use super::{
+    Arguments, Fragment, Recorded, Slot, TASKS_DESCRIPTION, TASKS_SERVER, raised, scope, tool,
+};
 use crate::commits::{
     AutoLinkRequest, CommitError, LinkCommitRequest, UnlinkCommitRequest,
     auto_link_session_commits, link_task_commit, unlink_task_commit,
@@ -92,8 +94,10 @@ async fn link(
     context: ToolContext,
     arguments: Arguments<LinkCommit>,
 ) -> Result<Value, ToolError> {
+    let task_id = arguments.str("task_id").unwrap_or_default();
+    let context = scope::with_task_project(&pool, context, task_id).await?;
     let request = LinkCommitRequest {
-        task_id: arguments.str("task_id").unwrap_or_default(),
+        task_id,
         commit_sha: arguments.str("commit_sha").unwrap_or_default(),
         candidate: arguments.bool("candidate").unwrap_or(false),
         project_path: given(&arguments, "project_path").map(Path::new),
@@ -124,11 +128,14 @@ async fn auto_link(
     context: ToolContext,
     arguments: Arguments<AutoLinkCommits>,
 ) -> Result<Value, ToolError> {
+    // A call that names no task gets no project here, so its project-wide scan stays refused.
+    let task_id = given(&arguments, "task_id");
+    let context = scope::with_task_project(&pool, context, task_id.unwrap_or_default()).await?;
     let request = AutoLinkRequest {
         session_id: context.session_id.as_deref().unwrap_or_default(),
         project_id: context.project_id.as_deref().unwrap_or_default(),
         machine_id: &machine,
-        task_id: given(&arguments, "task_id"),
+        task_id,
         since: given(&arguments, "since"),
         cwd: given(&arguments, "project_path").map(Path::new),
     };
