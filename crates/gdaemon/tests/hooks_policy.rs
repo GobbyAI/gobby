@@ -483,9 +483,9 @@ fn helper_queries_fail_closed() -> Result<()> {
             Err(HelperError::UnavailableReader)
         );
         assert_eq!(
-            queries.live_terminal(SESSION).await,
+            queries.composer(SESSION).await,
             Err(HelperError::UnavailableReader),
-            "a read the session owner does not serve stays unavailable"
+            "a composer state without a ledger stays unavailable"
         );
     });
     Ok(())

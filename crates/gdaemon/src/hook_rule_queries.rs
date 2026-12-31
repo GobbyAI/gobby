@@ -88,7 +88,9 @@ impl<'a> HookRuleSessionQueries<'a> {
         }
     }
 
-    /// Lend the ledger the composer states are read from. Without it they answer unavailable.
+    /// Lend the ledger the composer states are read from. Without it they answer unavailable,
+    /// where Python's unbound ledger answers `unknown`: here another process owns the terminals,
+    /// so the rule must refuse instead of judging a state nobody read.
     pub(crate) fn with_composer(mut self, ledger: Option<&'a Mutex<ComposerLedger>>) -> Self {
         self.composer = ledger;
         self
