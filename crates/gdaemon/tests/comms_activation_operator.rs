@@ -86,6 +86,7 @@ impl Rig {
             OperatorIoInputs {
                 stt_engine: engine,
                 chat_backend: None,
+                telegram_reply_speech: None,
                 publisher: None,
                 transcript_roots: Vec::new(),
                 telegram_adapter: None,
@@ -1341,7 +1342,7 @@ async fn telegram_request(
             )
                 .into_response();
         }
-        "sendMessage" => json!({"message_id": 5000 + requests.calls.len()}),
+        "sendMessage" | "sendVoice" => json!({"message_id": 5000 + requests.calls.len()}),
         _ => json!(true),
     };
     axum::Json(json!({"ok": true, "result": result})).into_response()
@@ -1609,6 +1610,7 @@ async fn bindings_scope_reads_and_keep_cache_consistent() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
@@ -1829,6 +1831,7 @@ async fn telegram_config_writeback_and_rate_limit_reach_live_owner() -> Result<(
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
@@ -2114,6 +2117,7 @@ async fn agent_menu_refuses_a_channel_replaced_after_approval() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
@@ -2826,6 +2830,7 @@ async fn reconnect_after_approval_refuses_the_old_press() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
@@ -2958,6 +2963,7 @@ async fn reconnect_during_the_insert_refuses_the_settled_press() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
@@ -3072,6 +3078,7 @@ async fn one_batch_of_forty_presses_commits_every_switch() -> Result<()> {
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {
