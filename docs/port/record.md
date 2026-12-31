@@ -12321,3 +12321,8 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### #27659 Memory projection during embedding
+
+- Python holds the per-memory lock and project writer admission during embedding. Native reconciliation and repair check project admission, release it, and compute the embedding without holding a pool connection. A purge already in progress can still refuse embedding.
+- Before writing the vector, native reacquires admission and checks the memory snapshot and serving generation under the write protections. A purge or superseded result leaves the durable repair flag set. Josh approved the ordering difference in Q39 on December 30, 2026.
