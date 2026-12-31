@@ -662,7 +662,10 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
         }),
     )
     .await;
-    let events_before = host.events();
+    assert_eq!(
+        host.events(),
+        [Event::Ended(target(SHARED), TurnEnd::Clear)]
+    );
     runtime
         .submit_voice_transcript(
             &connection,
@@ -679,7 +682,7 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0]["type"], "error");
     assert_eq!(refused[0]["request_id"], "stale-voice");
-    assert_eq!(host.events(), events_before);
+    assert!(host.events().is_empty());
 
     let recording = runtime
         .capture_voice_admission(&connection, Some(SHARED))
@@ -702,7 +705,7 @@ async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement
         .await
         .expect("submitted current transcript");
     output.wait_for_done().await;
-    assert!(host.events().len() > events_before.len());
+    assert_eq!(host.events(), [Event::Prepared("fresh-voice".into())]);
 }
 
 #[tokio::test]
