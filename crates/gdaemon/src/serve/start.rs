@@ -414,6 +414,8 @@ where
         }
         extensions.insert(gobby_terminals::ws::TerminalHandle::default());
         extensions.insert_shared(Arc::clone(&state.terminal_route));
+        // The hook door's composer owners read the mode this start admitted.
+        extensions.insert(terminals.clone());
         super::bm25_startup::install(&mut extensions, &bootstrap);
         extensions.insert(broker.clone());
         extensions.insert(native_reload::pipeline_definitions(

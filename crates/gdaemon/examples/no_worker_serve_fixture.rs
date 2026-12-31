@@ -4,6 +4,13 @@
 #[path = "no_worker_serve_fixture/memory_coordination.rs"]
 mod memory_coordination;
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "memory-recovery-fixture"
+))]
+#[path = "no_worker_serve_fixture/composer_owners.rs"]
+mod composer_owners;
+
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
     use gobby_daemon::{logging, serve, startup::StartForm};
@@ -41,6 +48,17 @@ fn main() -> anyhow::Result<()> {
         }
         #[cfg(not(feature = "memory-recovery-fixture"))]
         Some("--memory-coordination") => {
+            anyhow::bail!("build with --features memory-recovery-fixture")
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            feature = "memory-recovery-fixture"
+        ))]
+        Some("--composer-owners") => {
+            serve::run_memory_coordination_fixture(probes, composer_owners::observe).map(|_| ())
+        }
+        #[cfg(not(feature = "memory-recovery-fixture"))]
+        Some("--composer-owners") => {
             anyhow::bail!("build with --features memory-recovery-fixture")
         }
         _ => serve::run_form(StartForm::NoWorker, probes).map(|_| ()),
