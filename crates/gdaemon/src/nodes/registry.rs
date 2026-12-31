@@ -1,5 +1,7 @@
 //! Lifetime machine slots fence channel publication and bookkeeping.
 use crate::node_commands::{CommandFrame, ReplyFrame, skills::encoded_fits};
+use crate::nodes::release_frames::Refusal;
+use chrono::{DateTime, Utc};
 use std::{
     collections::HashMap,
     future::Future,
@@ -165,10 +167,32 @@ pub struct Registry {
     slots: Mutex<HashMap<Uuid, Slot>>,
 }
 
+/// The last contract refusal for a machine awaiting an admitted channel.
+#[derive(Clone, Debug)]
+pub struct MachineRefusal {
+    pub refusal: Refusal,
+    pub node_version: String,
+    pub at: DateTime<Utc>,
+}
+
+/// Connection and refusal state captured under the same registry lock.
+#[derive(Debug, Default)]
+pub struct MachineReadiness {
+    pub connected: bool,
+    pub refusal: Option<MachineRefusal>,
+}
+
 #[derive(Default)]
 struct Slot {
     current: Option<ChannelHandle>,
     gate: Arc<AsyncMutex<()>>,
+    refusal: Option<MachineRefusal>,
+}
+
+impl Slot {
+    fn is_live(&self) -> bool {
+        self.current.as_ref().is_some_and(|entry| entry.live)
+    }
 }
 
 struct ChannelHandle {
@@ -254,23 +278,53 @@ impl Registry {
     }
     pub fn mark_live(&self, machine: Uuid, connection: Uuid) -> bool {
         let mut slots = self.slots.lock().expect("registry mutex poisoned");
-        if let Some(entry) = slots
-            .get_mut(&machine)
-            .and_then(|slot| slot.current.as_mut())
+        if let Some(slot) = slots.get_mut(&machine)
+            && let Some(entry) = slot.current.as_mut()
             && entry.connection_id == connection
         {
             entry.live = true;
+            slot.refusal = None;
             return true;
         }
         false
     }
+
+    /// Remember an authenticated rejected hello while the machine is disconnected.
+    pub fn record_refusal(
+        &self,
+        machine: Uuid,
+        refusal: Refusal,
+        node_version: String,
+        at: DateTime<Utc>,
+    ) {
+        let mut slots = self.slots.lock().expect("registry mutex poisoned");
+        let slot = slots.entry(machine).or_default();
+        if !slot.is_live() {
+            slot.refusal = Some(MachineRefusal {
+                refusal,
+                node_version,
+                at,
+            });
+        }
+    }
+
+    /// Read the connection and refusal state for a single machine consistently.
+    pub fn readiness(&self, machine: Uuid) -> MachineReadiness {
+        let slots = self.slots.lock().expect("registry mutex poisoned");
+        slots
+            .get(&machine)
+            .map_or_else(MachineReadiness::default, |slot| MachineReadiness {
+                connected: slot.is_live(),
+                refusal: slot.refusal.clone(),
+            })
+    }
+
     pub fn is_connected(&self, machine: Uuid) -> bool {
         self.slots
             .lock()
             .expect("registry mutex poisoned")
             .get(&machine)
-            .and_then(|slot| slot.current.as_ref())
-            .is_some_and(|entry| entry.live)
+            .is_some_and(Slot::is_live)
     }
     pub fn command_sender(&self, machine: Uuid) -> Option<CommandSender> {
         self.slots
