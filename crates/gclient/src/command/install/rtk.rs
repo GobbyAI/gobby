@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context};
-use gobby_core::files_home::{FilesHomeError, HeldFolder};
+use gobby_core::files_home::{FilesHomeError, held_folder::HeldFolder};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
