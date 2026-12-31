@@ -883,14 +883,14 @@ mod leg_free {
         .expect("publish pipeline frame");
     }
 
-    async fn assert_pipeline_frame(client: &mut Client, expected: &Value) {
+    async fn read_pipeline_frame(client: &mut Client) -> Value {
         let mut frame = read_json(client).await;
         let timestamp =
             chrono::DateTime::parse_from_rfc3339(frame["timestamp"].as_str().expect("timestamp"))
                 .expect("timestamp is RFC 3339");
         assert_eq!(timestamp.offset().local_minus_utc(), 0);
         frame["timestamp"] = json!("UTC");
-        assert_eq!(&frame, expected);
+        frame
     }
 
     #[tokio::test]
@@ -933,8 +933,8 @@ mod leg_free {
         }
         for frame in frames {
             emit_pipeline_frame(&host, frame).await;
-            assert_pipeline_frame(&mut browser, frame).await;
-            assert_pipeline_frame(&mut key_client, frame).await;
+            assert_eq!(&read_pipeline_frame(&mut browser).await, frame);
+            assert_eq!(&read_pipeline_frame(&mut key_client).await, frame);
         }
         for (execution_id, project) in [(2, "fixture-project"), (3, "another-project")] {
             let frame = json!({
@@ -943,8 +943,8 @@ mod leg_free {
                 "project_id": project,
             });
             emit_pipeline_frame(&host, &frame).await;
-            assert_pipeline_frame(&mut browser, &frame).await;
-            assert_pipeline_frame(&mut key_client, &frame).await;
+            assert_eq!(read_pipeline_frame(&mut browser).await, frame);
+            assert_eq!(read_pipeline_frame(&mut key_client).await, frame);
         }
     }
 
@@ -988,7 +988,7 @@ mod leg_free {
         other["execution_id"] = json!(Uuid::from_u128(2));
         emit_pipeline_frame(&host, &other).await;
         emit_pipeline_frame(&host, &frame).await;
-        assert_pipeline_frame(&mut browser, &frame).await;
+        assert_eq!(read_pipeline_frame(&mut browser).await, frame);
     }
 
     async fn read(client: &mut Client) -> Message {
