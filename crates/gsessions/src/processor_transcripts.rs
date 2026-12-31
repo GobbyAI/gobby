@@ -9,28 +9,26 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use gobby_core::domain_error::DomainError;
 use gobby_core::postgres_pool::FenceCapture;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::processor::{ProcessorEvent, ProcessorHost, QuotaSignal, check_generation};
-use crate::processor_effects::{self, Attachment, Eligibility, Published};
+use crate::processor_effects::{self, Eligibility, Published};
 use crate::processor_usage::{
     LiveWrite, SubagentCursors, fresh_records, ingest_subagents, observe_quota, plan_live,
     store_counts, store_runs, store_tail, stored_session, write_live,
 };
 use crate::reported_usage::collect_runs;
 use crate::tail_cursor::latest_lifecycle_interrupt;
-use crate::transcript_mirror::{MirrorError, MirrorStart};
 use crate::transcript_processing::has_tokens;
 use crate::transcripts::index::file_identity;
 use crate::transcripts::index_sidecar::{
     ResumePoint, discard_index_sidecar, load_resume_point, persist_index_at,
 };
 use crate::transcripts::message_stats::{MessageStats, compute_message_stats};
-use crate::transcripts::mirror_position::{self, MirrorPosition};
 use crate::transcripts::normalize::normalize_transcript_records;
 use crate::transcripts::parser::{CliFormat, TranscriptParser};
 use crate::transcripts::protocol::TranscriptRecord;
@@ -42,9 +40,6 @@ use crate::usage_ledger::ReportedRun;
 /// The bytes after which a pass stops, so a long catch-up yields between passes. A
 /// single longer line is still read whole.
 const CATCHUP_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
-
-/// What the mirror answers when it is asked for the start of a session's attachment.
-type StartAnswer = Result<Option<MirrorStart>, MirrorError>;
 
 /// The file a registration last read: its identity and modification time.
 #[derive(Clone, Copy)]
@@ -59,11 +54,6 @@ impl FileState {
             identity: file_identity(metadata),
             modified: metadata.modified().ok(),
         }
-    }
-
-    fn is(self, metadata: &Metadata) -> bool {
-        let current = Self::of(metadata);
-        self.identity == current.identity && self.modified == current.modified
     }
 
     fn replaced_by(self, current: Self) -> bool {
@@ -83,11 +73,6 @@ pub(crate) struct Progress {
     file_state: Option<FileState>,
     pub(crate) mirror_start_offset: u64,
     pub(crate) mirror_eligibility: Eligibility,
-    pub(crate) attachment: Attachment,
-    /// The mirror position last written or loaded.
-    saved_position: Option<MirrorPosition>,
-    /// The index was held back, because it lies past the mirror position.
-    index_owed: bool,
     pub(crate) offset: Option<u64>,
     pub(crate) message_index: Option<usize>,
     parser_state: Option<Value>,
@@ -112,26 +97,19 @@ impl Progress {
     fn starting_at(size: u64) -> Self {
         Self {
             mirror_start_offset: size,
-            attachment: Attachment {
-                history_end: size,
-                ..Attachment::default()
-            },
             ..Self::default()
         }
     }
 
     /// The progress of a new registration, resumed from the persisted index when it still
     /// describes the file. Reads the file, so its caller has checked ownership. A file
-    /// outside `roots` counts as missing. `start` is the mirror's answer and its time, `None`
-    /// without a mirror. The index is used only when nothing before its end is left to mirror; else
-    /// reading starts over, and the mirror begins at the floor.
+    /// outside `roots` counts as missing.
     pub(crate) fn open(
         path: &Path,
         roots: &[PathBuf],
         cache_dir: &Path,
         source: &str,
         session_id: Uuid,
-        start: Option<(StartAnswer, DateTime<Utc>)>,
         require_readable: bool,
     ) -> Option<Self> {
         let primary = ConfinedPrimary::new(path.to_path_buf(), roots).ok()?;
@@ -142,52 +120,13 @@ impl Progress {
         };
         let mut progress = Self::starting_at(metadata.len());
         progress.file_state = Some(FileState::of(&metadata));
-        let mirrored_to = progress.open_mirror(path, cache_dir, session_id, start, &metadata);
         let format = cli_format(source);
         if let Ok(Some(resume)) =
             load_resume_point(primary.file(), cache_dir, format, &session_id.to_string())
-            && resume.offset <= mirrored_to
         {
             progress.resume(resume);
         }
         Some(progress)
-    }
-
-    /// Sets where the mirror begins. Answers the offset before which nothing is left to mirror.
-    fn open_mirror(
-        &mut self,
-        path: &Path,
-        cache_dir: &Path,
-        session_id: Uuid,
-        start: Option<(StartAnswer, DateTime<Utc>)>,
-        metadata: &Metadata,
-    ) -> u64 {
-        let Some((start, now)) = start else {
-            let _ = mirror_position::discard(path, cache_dir);
-            return u64::MAX;
-        };
-        let position = mirror_position::load(path, cache_dir)
-            .ok()
-            .flatten()
-            .filter(|position| position.describes(metadata));
-        self.saved_position = position;
-        self.attachment.held_since = position.and_then(|position| position.held_since);
-        match start {
-            Ok(start) => {
-                let (floor, cut) = mirror_position::floor(start, position, metadata, now);
-                if cut {
-                    processor_effects::warn_cut(session_id);
-                }
-                self.mirror_start_offset = floor;
-                self.attachment.known = true;
-                self.attachment.start = start;
-                floor
-            }
-            Err(_) => {
-                self.attachment.unsettled = Some((position, metadata.clone()));
-                position.map_or(0, |position| position.offset)
-            }
-        }
     }
 
     fn resume(&mut self, resume: ResumePoint) {
@@ -299,19 +238,17 @@ pub(crate) async fn run_pass(
         progress.file_state = Some(FileState::of(&batch.metadata));
         (
             progress.caught_up,
-            progress.offset.unwrap_or(0) >= progress.attachment.history_end,
+            progress.offset.unwrap_or(0) >= progress.mirror_start_offset,
             format == CliFormat::Droid && !progress.droid_total_read,
         )
     };
     if batch.reset {
         let (path, cache) = (registration.path.clone(), cache_dir.to_path_buf());
-        // Leftovers no longer match the replaced file, so a failure is harmless.
-        let discard_fence = fence.cloned();
-        blocking(move || {
-            check_generation(discard_fence.as_ref())?;
-            let _ = discard_index_sidecar(&path, &cache);
-            let _ = mirror_position::discard(&path, &cache);
-            Ok::<_, DomainError>(())
+        // A leftover index no longer matches the replaced file, so a failure is harmless.
+        let index_fence = fence.cloned();
+        let _ = blocking(move || {
+            check_generation(index_fence.as_ref())?;
+            Ok::<_, DomainError>(discard_index_sidecar(&path, &cache))
         })
         .await??;
     }
@@ -327,19 +264,16 @@ pub(crate) async fn run_pass(
             registration.progress().held_interrupt = false;
         }
         registration.progress().caught_up = batch.caught_up;
-        let mut primary = primary;
         if let Some(ledger) = &ledger {
             // Droid's settings and the subagent files change without the transcript.
             if format == CliFormat::Droid
                 && let Some((row, _)) = stored_session(ledger.pool, session_id, false).await?
             {
                 let started_at = row.created_at;
-                let (runs, read) = blocking(move || {
-                    let runs = collect_runs("droid", "", &[], primary.file(), started_at, now);
-                    (runs, primary)
+                let runs = blocking(move || {
+                    collect_runs("droid", "", &[], primary.file(), started_at, now)
                 })
                 .await?;
-                primary = read;
                 store_runs(ledger.pool, session_id, &runs).await?;
             }
             if format == CliFormat::Claude {
@@ -347,9 +281,6 @@ pub(crate) async fn run_pass(
                 ingest_subagents(ledger.pool, roots, registration, now).await;
             }
         }
-        // A waiting reply may have been handed over before this pass read.
-        let (metadata, end) = (batch.metadata, batch.end);
-        save(host, cache_dir, registration, primary, metadata, end, fence).await?;
         return Ok(PassOutcome::IDLE);
     }
 
@@ -388,7 +319,7 @@ pub(crate) async fn run_pass(
         (parsed, batch.metadata, batch.starts, primary)
     })
     .await?;
-    processor_effects::refresh_floor(host, registration).await;
+    let raised_floor = processor_effects::raised_floor(host, registration).await?;
     if let Some(ledger) = &ledger
         && format == CliFormat::Claude
     {
@@ -449,9 +380,16 @@ pub(crate) async fn run_pass(
         progress.message_index = parsed.last_message_index.or(progress.message_index);
         progress.parser_state = Some(parsed.parser_state);
         progress.render = parsed.render;
-        if host.transcript_mirror().is_some() {
-            let eligibility = &mut progress.mirror_eligibility;
-            processor_effects::locate_records(eligibility, &parsed.records, &starts, start);
+        if let Some(raised) = raised_floor {
+            let state = &mut *progress;
+            processor_effects::admit_records(
+                &mut state.mirror_eligibility,
+                &mut state.mirror_start_offset,
+                raised,
+                &parsed.records,
+                &starts,
+                start,
+            );
         }
         progress.held_interrupt = interrupted && !caught_up;
         progress.stats = stats;
@@ -470,119 +408,26 @@ pub(crate) async fn run_pass(
     };
     check_generation(fence)?;
     processor_effects::publish(host, registration, parsed.published).await;
-    registration.progress().index_owed = true;
-    save(host, cache_dir, registration, primary, metadata, end, fence).await?;
+    if end == metadata.len() {
+        let (cache, session) = (cache_dir.to_path_buf(), session_id.to_string());
+        // Without a current index a restart reads the transcript again.
+        let index_fence = fence.cloned();
+        let _ = blocking(move || {
+            check_generation(index_fence.as_ref())?;
+            Ok::<_, DomainError>(persist_index_at(
+                primary.file(),
+                &cache,
+                format,
+                &session,
+                &metadata,
+            ))
+        })
+        .await??;
+    }
     Ok(PassOutcome {
         caught_up,
         completed_turn,
     })
-}
-
-/// Saves how far a transcript read up to `end` was mirrored, then its index. The index never
-/// lies past the position of an attached session, so a restart reads every reply that is left
-/// again; a crash between the two writes only repeats deliveries under the same ids. A failed
-/// write is tried again by the next save.
-async fn save(
-    host: &dyn ProcessorHost,
-    cache_dir: &Path,
-    registration: &Registration,
-    primary: ConfinedPrimary,
-    metadata: Metadata,
-    end: u64,
-    fence: Option<&FenceCapture>,
-) -> Result<(), DomainError> {
-    let (position, index) = {
-        let progress = registration.progress();
-        let mut index = progress.index_owed && end == metadata.len();
-        let mut position = None;
-        if host.transcript_mirror().is_some() {
-            if !progress.attachment.known {
-                return Ok(());
-            }
-            let (offset, since) = match progress.attachment.start {
-                Some(_) => processor_effects::handed_over_to(&progress, end),
-                None => (end, None),
-            };
-            index &= offset == end;
-            let current = MirrorPosition::new(&metadata, offset, since);
-            position = (progress.saved_position != Some(current)).then_some(current);
-        }
-        (position, index)
-    };
-    if position.is_none() && !index {
-        return Ok(());
-    }
-    let (path, cache) = (registration.path.clone(), cache_dir.to_path_buf());
-    let (format, session) = (
-        cli_format(&registration.source),
-        registration.session_id.to_string(),
-    );
-    let save_fence = fence.cloned();
-    let saved = blocking(move || {
-        check_generation(save_fence.as_ref())?;
-        if let Some(position) = &position
-            && let Err(error) = mirror_position::save(&path, &cache, position)
-        {
-            return Ok(Err(error));
-        }
-        if index {
-            // Without a current index a restart reads the transcript again.
-            let _ = persist_index_at(primary.file(), &cache, format, &session, &metadata);
-        }
-        Ok::<_, DomainError>(Ok(position))
-    })
-    .await??;
-    match saved {
-        Ok(position) => {
-            let mut progress = registration.progress();
-            progress.saved_position = position.or(progress.saved_position);
-            progress.index_owed &= !index;
-        }
-        Err(error) => {
-            let (session_id, kind) = (registration.session_id, error.kind());
-            tracing::warn!(%session_id, %kind, "Saving the transcript mirror position failed");
-        }
-    }
-    Ok(())
-}
-
-/// Saves after a turn completion closed a group, whose end the transcript does not show. A
-/// transcript that changed since the last pass is left to the next one.
-pub(crate) async fn save_completion(
-    host: &dyn ProcessorHost,
-    cache_dir: &Path,
-    registration: &Registration,
-    fence: Option<&FenceCapture>,
-) -> Result<(), DomainError> {
-    if host.transcript_mirror().is_none() {
-        return Ok(());
-    }
-    let (file_state, offset) = {
-        let progress = registration.progress();
-        (progress.file_state, progress.offset.unwrap_or(0))
-    };
-    let (path, roots) = (registration.path.clone(), host.transcript_roots());
-    let opened = blocking(move || {
-        let primary = ConfinedPrimary::new(path, &roots).ok()?;
-        let metadata = primary.file().open().ok()?.metadata().ok()?;
-        let unchanged = file_state.is_some_and(|state| state.is(&metadata));
-        (unchanged && metadata.len() >= offset).then_some((primary, metadata))
-    });
-    match opened.await? {
-        Some((primary, metadata)) => {
-            save(
-                host,
-                cache_dir,
-                registration,
-                primary,
-                metadata,
-                offset,
-                fence,
-            )
-            .await
-        }
-        None => Ok(()),
-    }
 }
 
 /// Runs file and parser work off the event loop.
