@@ -546,6 +546,52 @@ async fn held_git_layout_refuses_when_common_config_changes_between_reads() -> a
 }
 
 #[tokio::test]
+async fn held_git_layout_accepts_relative_worktree_extensions() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let worktree = fixture.home.join("relative-worktree");
+    git(
+        &fixture.source,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            "--relative-paths",
+            worktree.to_str().expect("utf-8 fixture path"),
+        ],
+    )?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[extensions]\n\tnoop = true\n\tnoop-v1 = true\n\tpreciousObjects = true\n",
+    )?;
+    assert_eq!(
+        git(
+            &worktree,
+            &[
+                "config",
+                "--type=bool",
+                "--get",
+                "extensions.relativeWorktrees"
+            ],
+        )?,
+        b"true\n",
+    );
+    let effective = git(
+        &worktree,
+        &["config", "--type=bool", "--get", "core.filemode"],
+    )?;
+    let checkout = anyhow::Context::context(
+        HeldCheckoutGit::open(&worktree, File::open(&worktree)?),
+        "hold native relative worktree",
+    )?;
+    let private = private_index_dir(&fixture.home)?;
+    anyhow::Context::context(
+        assert_private_filemode(&checkout, private.path(), &effective).await,
+        "carry effective config from native relative worktree",
+    )
+}
+
+#[tokio::test]
 async fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     append(
