@@ -261,6 +261,7 @@ async fn leg_free_workspace_attach_and_snapshot_use_the_native_read_port() {
         assert_eq!(reply["workspace"]["id"], "local", "{reply}");
     }
     assert_eq!(fixture.reads.lock().unwrap().len(), 2);
+    assert_eq!(fixture.broker.lock().unwrap().attempts, 1);
     let subscriptions = fixture.subscriptions();
     assert_eq!(subscriptions.len(), 1);
     assert_eq!(subscriptions.values().next().unwrap().workspace_id, "local");
