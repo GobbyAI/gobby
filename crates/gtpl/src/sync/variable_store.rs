@@ -2,13 +2,13 @@
 
 use std::collections::HashSet;
 
-use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use serde_json::Value;
 use tokio_postgres::Row;
 
-use super::BUNDLED_TAG;
 use super::python_value::{value_repr, values_equal};
 use super::revisions::touch_revision_in_pool;
+use super::store_handle::StoreHandle;
 use super::variables::VariableTemplate;
 
 const DOMAIN: &str = "variables";
@@ -36,12 +36,12 @@ struct Existing {
 }
 
 impl Existing {
-    fn from_row(row: &Row) -> Self {
+    fn from_row(row: &Row, sync_tag: &str) -> Self {
         let source: &str = row.get(1);
         let tags = decoded_tags(row.get(7));
         Self {
             id: row.get(0),
-            managed: source == "installed" && has_bundled_tag(&tags),
+            managed: source == "installed" && has_tag(&tags, sync_tag),
             deleted: row.get(2),
             default_value: decoded_default(row.get(3)),
             description: row.get(4),
@@ -53,7 +53,7 @@ impl Existing {
 }
 
 pub(super) async fn publish(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     variable: &VariableTemplate<'_>,
 ) -> Result<Publication, TransactionError> {
     enum FirstWrite {
@@ -63,7 +63,7 @@ pub(super) async fn publish(
 
     let value = (!variable.default_value.is_null()).then(|| variable.default_value.to_string());
     let tags = variable.tags.to_string();
-    let first_write = pool.transaction(None, async |txn| {
+    let first_write = store.transaction(async |txn| {
         let Some(row) = txn.query_opt(LOCK_GLOBAL, &[&variable.name]).await? else {
             txn.execute(
                 "INSERT INTO session_variable_defaults (id, name, description, enabled, default_value, tags)
@@ -73,7 +73,7 @@ pub(super) async fn publish(
             touch_revision_in_pool(txn, DOMAIN).await?;
             return Ok::<_, TransactionError>(FirstWrite::Complete(Publication::Created));
         };
-        let existing = Existing::from_row(&row);
+        let existing = Existing::from_row(&row, variable.sync_tag);
         if !existing.managed {
             return Ok(FirstWrite::Complete(Publication::Skipped));
         }
@@ -99,16 +99,17 @@ pub(super) async fn publish(
         FirstWrite::Complete(publication) => return Ok(publication),
         FirstWrite::Restored(id) => id,
     };
-    pool.transaction(None, async |txn| {
-        if let Some(row) = txn.query_opt(LOCK_GLOBAL, &[&variable.name]).await? {
-            let current = Existing::from_row(&row);
-            if current.id == restored_id && current.managed && !current.deleted {
-                refresh(txn, &current, variable, &value, &tags).await?;
+    store
+        .transaction(async |txn| {
+            if let Some(row) = txn.query_opt(LOCK_GLOBAL, &[&variable.name]).await? {
+                let current = Existing::from_row(&row, variable.sync_tag);
+                if current.id == restored_id && current.managed && !current.deleted {
+                    refresh(txn, &current, variable, &value, &tags).await?;
+                }
             }
-        }
-        Ok(Publication::Updated)
-    })
-    .await
+            Ok(Publication::Updated)
+        })
+        .await
 }
 
 async fn refresh(
@@ -149,12 +150,13 @@ async fn refresh(
 }
 
 pub(super) async fn retire_missing(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     on_disk: &HashSet<String>,
+    sync_tag: &str,
     orphaned: &mut usize,
 ) -> Result<(), TransactionError> {
-    let candidates = pool
-        .transaction(None, async |txn| {
+    let candidates = store
+        .transaction(async |txn| {
             txn.query(
                 "SELECT id::text, name, tags::text FROM session_variable_defaults
          WHERE project_id IS NULL AND source = 'installed' AND deleted_at IS NULL ORDER BY name",
@@ -166,11 +168,11 @@ pub(super) async fn retire_missing(
     for row in candidates {
         let name: &str = row.get(1);
         let tags: Option<&str> = row.get(2);
-        if on_disk.contains(name) || !has_bundled_tag(&decoded_tags(tags)) {
+        if on_disk.contains(name) || !has_tag(&decoded_tags(tags), sync_tag) {
             continue;
         }
         let id: &str = row.get(0);
-        let changed = pool.transaction(None, async |txn| {
+        let changed = store.transaction(async |txn| {
             let changed = txn.execute(
             "UPDATE session_variable_defaults SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
              WHERE id = $1::text::uuid AND project_id IS NULL AND source = 'installed'
@@ -187,9 +189,9 @@ pub(super) async fn retire_missing(
     Ok(())
 }
 
-fn has_bundled_tag(tags: &Value) -> bool {
+fn has_tag(tags: &Value, sync_tag: &str) -> bool {
     tags.as_array()
-        .is_some_and(|tags| tags.iter().any(|tag| tag == BUNDLED_TAG))
+        .is_some_and(|tags| tags.iter().any(|tag| tag == sync_tag))
 }
 
 fn decoded_tags(raw: Option<&str>) -> Value {

@@ -20,6 +20,8 @@ pub mod update_recovery;
 pub(crate) mod verification_route;
 
 pub use checkouts::{CheckoutMutationError, register_admitted_checkout};
+#[cfg(unix)]
+pub use initialize::{InitializedProject, initialize_local};
 pub use mcp::hub_tools;
 
 use std::convert::Infallible;
