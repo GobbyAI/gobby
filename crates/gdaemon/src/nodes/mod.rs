@@ -21,6 +21,7 @@ pub(crate) mod remote_reconcile_job;
 pub mod remote_release;
 pub mod report_inbox;
 pub mod reported_panes;
+pub mod run_cancel;
 #[cfg(any(unix, windows))]
 pub mod skills;
 mod source_control;
