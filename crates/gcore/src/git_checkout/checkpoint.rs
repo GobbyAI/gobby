@@ -64,6 +64,10 @@ impl CheckpointView {
         .await
     }
 
+    pub async fn status_all(&self) -> Result<Vec<u8>, Unavailable> {
+        Err(Unavailable)
+    }
+
     pub async fn head(&self) -> Result<CheckpointCommit, Unavailable> {
         self.object_id(&["rev-parse", "--verify", "HEAD^{commit}"])
             .await
@@ -114,6 +118,15 @@ impl CheckpointView {
         ])
         .await
         .map(CheckpointCommit)
+    }
+
+    pub async fn commit_terminal_tree(
+        &mut self,
+        tree: &CheckpointTree,
+        parent: &CheckpointCommit,
+        message: &str,
+    ) -> Result<CheckpointCommit, Unavailable> {
+        self.commit_tree(tree, parent, message).await
     }
 
     async fn object_id(&self, args: &[&str]) -> Result<String, Unavailable> {

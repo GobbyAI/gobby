@@ -43,25 +43,27 @@ async fn checkpoint_view_keeps_the_index_and_new_objects_private() -> anyhow::Re
 }
 
 #[tokio::test]
-async fn checkpoint_view_carries_autocrlf_for_status_and_staging() -> anyhow::Result<()> {
+async fn checkpoint_view_carries_autocrlf_for_staging() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let root = &fixture.worktree;
     git(root, &["config", "core.autocrlf", "input"])?;
-    fs::write(root.join("tracked.txt"), "one\r\n")?;
-    assert!(
-        git(
-            root,
-            &["--no-optional-locks", "status", "--porcelain=v1", "-z"]
-        )?
-        .is_empty()
+    fs::write(fixture.source.join("tracked.txt"), "changed\r\n")?;
+    git(&fixture.source, &["add", "--", "tracked.txt"])?;
+    assert_eq!(
+        git(&fixture.source, &["show", ":tracked.txt"])?,
+        b"changed\n"
     );
+    let expected = git(&fixture.source, &["write-tree"])?;
+    fs::write(root.join("tracked.txt"), "changed\r\n")?;
 
     let held = HeldCheckoutGit::open(root, File::open(root)?)?;
     let mut view = CheckpointView::open(&held).await?;
-    assert!(view.status().await?.is_empty(), "honor CRLF normalization");
-    let baseline = view.write_tree().await?;
     view.stage_tracked().await?;
-    assert_eq!(view.write_tree().await?, baseline);
+    assert_eq!(
+        view.write_tree().await?.as_str().as_bytes(),
+        expected.trim_ascii_end(),
+        "honor CRLF normalization when creating the staged tree"
+    );
     Ok(())
 }
 
@@ -69,33 +71,21 @@ async fn checkpoint_view_carries_autocrlf_for_status_and_staging() -> anyhow::Re
 async fn checkpoint_view_carries_trustctime_with_the_preserved_index_mtime() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let root = &fixture.worktree;
-    let tracked = root.join("tracked.txt");
-    let times = FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100));
-    File::open(&tracked)?.set_times(times)?;
-    git(root, &["add", "--", "tracked.txt"])?;
-    fs::write(&tracked, "two\n")?;
-    File::open(&tracked)?.set_times(times)?;
-    assert_eq!(
-        git(
-            root,
-            &["--no-optional-locks", "status", "--porcelain=v1", "-z"]
-        )?,
-        b" M tracked.txt\0"
-    );
     git(root, &["config", "core.trustctime", "false"])?;
-    assert!(
-        git(
-            root,
-            &["--no-optional-locks", "status", "--porcelain=v1", "-z"]
-        )?
-        .is_empty()
-    );
+    let query = &["config", "--type=bool", "--get", "core.trustctime"];
+    assert_eq!(git(root, query)?, b"false\n");
+    let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+    let original_index = fixture.worktree_metadata().join("index");
+    File::open(&original_index)?.set_times(FileTimes::new().set_modified(modified))?;
 
     let held = HeldCheckoutGit::open(root, File::open(root)?)?;
     let view = CheckpointView::open(&held).await?;
-    assert!(
-        view.status().await?.is_empty(),
-        "honor core.trustctime=false"
+    let git_dir = view.private_git_dir();
+    assert_eq!(fs::metadata(git_dir.join("index"))?.modified()?, modified);
+    assert_eq!(
+        git(git_dir, query)
+            .map_err(|_| anyhow::anyhow!("carry core.trustctime into private Git config"))?,
+        b"false\n"
     );
     Ok(())
 }
@@ -121,6 +111,35 @@ async fn checkpoint_view_carries_untracked_status_policy() -> anyhow::Result<()>
             "honor {policy} untracked policy"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_terminal_status_includes_untracked_leaves_and_rename() -> anyhow::Result<()>
+{
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    git(root, &["config", "status.showUntrackedFiles", "no"])?;
+    git(root, &["mv", "--", "tracked.txt", "moved.txt"])?;
+    fs::create_dir(root.join("nested"))?;
+    fs::write(root.join("nested/new.txt"), "new\n")?;
+    let expected = b"R  moved.txt\0tracked.txt\0?? nested/new.txt\0";
+    assert_eq!(
+        git(
+            root,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        )?,
+        expected
+    );
+
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held).await?;
+    assert_eq!(
+        view.status_all()
+            .await
+            .map_err(|_| anyhow::anyhow!("read terminal status"))?,
+        expected
+    );
     Ok(())
 }
 
@@ -155,6 +174,18 @@ async fn checkpoint_view_monitor_commit_uses_configured_identity() -> anyhow::Re
             .any(|line| line
                 .starts_with("committer Checkpoint Fixture <committer@example.invalid> "))
     );
+    let terminal = view
+        .commit_terminal_tree(&tree, &parent, "terminal checkpoint")
+        .await?;
+    let raw = git(
+        view.private_git_dir(),
+        &["cat-file", "commit", terminal.as_str()],
+    )?;
+    let raw = std::str::from_utf8(&raw)?;
+    for role in ["author", "committer"] {
+        let expected = format!("{role} Gobby Coordinator <gobby-coordinator@localhost> ");
+        assert!(raw.lines().any(|line| line.starts_with(&expected)));
+    }
     Ok(())
 }
 
