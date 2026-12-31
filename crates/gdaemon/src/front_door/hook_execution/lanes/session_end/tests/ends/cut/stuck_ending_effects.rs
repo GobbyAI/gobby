@@ -6,6 +6,7 @@ struct Endings {
     stops: Mutex<Vec<Uuid>>,
     before_stop: Mutex<Option<(Arc<Pool>, &'static str)>>,
     fail_first: std::sync::atomic::AtomicBool,
+    fail_checkpoint: std::sync::atomic::AtomicBool,
     checkpoints: Arc<Mutex<Vec<(Uuid, std::path::PathBuf)>>>,
     checkpoint_counts_at_stop: Mutex<Vec<usize>>,
 }
@@ -79,11 +80,23 @@ fn install_endings(rig: &mut Rig) -> Arc<Endings> {
         ports: endings.clone(),
         sessions: Arc::new(|_| {}),
     });
-    let checkpoints = Arc::clone(&endings.checkpoints);
+    let checkpoint_endings = endings.clone();
     rig.extensions
         .insert(MonitorCheckpoint(Arc::new(move |_, path, _, _, run| {
-            checkpoints.lock().unwrap().push((run, path.to_owned()));
-            Box::pin(async { Ok(()) })
+            checkpoint_endings
+                .checkpoints
+                .lock()
+                .unwrap()
+                .push((run, path.to_owned()));
+            let fail = checkpoint_endings
+                .fail_checkpoint
+                .load(std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async move {
+                if fail {
+                    anyhow::bail!("fixture checkpoint failed");
+                }
+                Ok(())
+            })
         })));
     endings
 }
@@ -298,7 +311,16 @@ fn provider_stall_checkpoints_the_owned_checkout_before_stopping() -> anyhow::Re
 /// P4: a task and session bound to a standalone clone reach the same checkpoint seam.
 #[test]
 fn provider_stall_checkpoints_the_bound_clone_before_stopping() -> anyhow::Result<()> {
-    run(async |fixture| {
+    bound_clone_checkpoint(false)
+}
+
+#[test]
+fn provider_stall_stops_after_a_failed_checkpoint() -> anyhow::Result<()> {
+    bound_clone_checkpoint(true)
+}
+
+fn bound_clone_checkpoint(fail: bool) -> anyhow::Result<()> {
+    run(async move |fixture| {
         let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
         install_provider_rule(&fixture).await?;
         let checkout = tempfile::tempdir()?;
@@ -319,6 +341,9 @@ fn provider_stall_checkpoints_the_bound_clone_before_stopping() -> anyhow::Resul
         drop(client);
 
         let endings = install_endings(&mut rig);
+        endings
+            .fail_checkpoint
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
         let step = build(&fixture, rig.extensions.clone(), provider_stalls)?;
         assert_eq!(pass(&step).await?, Some(0));
         rig.later(30);
@@ -329,6 +354,94 @@ fn provider_stall_checkpoints_the_bound_clone_before_stopping() -> anyhow::Resul
         );
         assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
         assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1]);
+        assert_eq!(held(&fixture, RUN).await?["status"], "error");
+        Ok(())
+    })
+}
+
+#[test]
+fn provider_stall_skips_a_checkout_of_another_machine() -> anyhow::Result<()> {
+    foreign_checkout(ForeignCheckout::Machine)
+}
+
+#[test]
+fn provider_stall_skips_a_checkout_of_another_project() -> anyhow::Result<()> {
+    foreign_checkout(ForeignCheckout::Project)
+}
+
+#[test]
+fn provider_stall_skips_a_checkout_of_another_task() -> anyhow::Result<()> {
+    foreign_checkout(ForeignCheckout::Task)
+}
+
+enum ForeignCheckout {
+    Machine,
+    Project,
+    Task,
+}
+
+fn foreign_checkout(mismatch: ForeignCheckout) -> anyhow::Result<()> {
+    run(async move |fixture| {
+        let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
+        install_provider_rule(&fixture).await?;
+        let checkout = tempfile::tempdir()?;
+        let worktree = Uuid::new_v4();
+        let elsewhere = Uuid::new_v4();
+        let client = fixture.pool.get().await?;
+        let (machine, project, task, session) = match mismatch {
+            ForeignCheckout::Machine => {
+                client
+                    .execute(
+                        "INSERT INTO machines (id, owner_user_id) VALUES ($1, $2)",
+                        &[&elsewhere, &uuid(USER)],
+                    )
+                    .await?;
+                // A local session cannot own a checkout on another machine under the foreign key.
+                (elsewhere, uuid(PROJECT), uuid(TASK), None)
+            }
+            ForeignCheckout::Project => {
+                client
+                    .execute(
+                        "INSERT INTO projects (id, name) VALUES ($1, 'foreign-checkout')",
+                        &[&elsewhere],
+                    )
+                    .await?;
+                (uuid(HUB), elsewhere, uuid(TASK), Some(uuid(SESSION)))
+            }
+            ForeignCheckout::Task => {
+                client
+                    .execute(
+                        "INSERT INTO tasks (id, project_id, title, seq_num, labels)
+                     VALUES ($1, $2, 'Foreign checkout', 8, '[]')",
+                        &[&elsewhere, &uuid(PROJECT)],
+                    )
+                    .await?;
+                (uuid(HUB), uuid(PROJECT), elsewhere, Some(uuid(SESSION)))
+            }
+        };
+        let path = checkout.path().to_str().expect("UTF-8 fixture checkout");
+        client.execute(
+            "INSERT INTO worktrees (id, project_id, machine_id, task_id, agent_session_id, worktree_path)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&worktree, &project, &machine, &task, &session, &path],
+        ).await?;
+        client
+            .execute(
+                "UPDATE agent_runs SET task_id = $2, worktree_id = $3 WHERE id = $1",
+                &[&uuid(RUN), &uuid(TASK), &worktree],
+            )
+            .await?;
+        drop(client);
+
+        let endings = install_endings(&mut rig);
+        let step = build(&fixture, rig.extensions.clone(), provider_stalls)?;
+        assert_eq!(pass(&step).await?, Some(0));
+        rig.later(30);
+        assert_eq!(pass(&step).await?, Some(1));
+        assert!(endings.checkpoints.lock().unwrap().is_empty());
+        assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
+        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [0]);
+        assert_eq!(held(&fixture, RUN).await?["status"], "error");
         Ok(())
     })
 }
