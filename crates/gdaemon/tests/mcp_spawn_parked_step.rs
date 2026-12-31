@@ -81,6 +81,7 @@ fn a_pass_settles_an_earlier_launch_before_it_retries_a_parked_run() -> Result<(
             ("revoke", dead),
             ("prepare", settled[0]),
             ("launch", settled[0]),
+            ("revoke", waiting.run),
             ("prepare", retried[0]),
             ("launch", retried[0]),
         ];

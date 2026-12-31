@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Arc;
 
 use super::natives::{NativeContext, NativeEntry};
-use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop, agent_monitor, unhealthy_agents};
+use super::{NativeFuture, NativeOutcome, NativeStep, NativeStop, agent_monitor};
 use crate::agent_spawn::{SpawnError, SpawnHost, SpawnSlot};
 
 pub(super) const ENTRY: NativeEntry = NativeEntry::existing(
@@ -15,7 +15,7 @@ pub(super) const ENTRY: NativeEntry = NativeEntry::existing(
     false,
     step,
 )
-.cut(unhealthy_agents::CUT, cut_active);
+.cut("CP-WAVE5-CUT", cut_active);
 
 fn cut_active(_id: &str, _context: &NativeContext<'_>) -> bool {
     false
