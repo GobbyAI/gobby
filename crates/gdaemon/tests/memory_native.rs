@@ -1430,7 +1430,10 @@ fn no_worker_fixture_rejects_unsafe_homes_before_serving() -> Result<()> {
     let missing_marker = fixture_command(&fixture, home.path());
 
     for (mut command, diagnostic) in [
-        (unprotected, "Memory no-worker fixture requires test protection"),
+        (
+            unprotected,
+            "Memory no-worker fixture requires test protection",
+        ),
         (
             mismatched_home,
             "Memory no-worker fixture home must match its working directory",
@@ -1439,7 +1442,8 @@ fn no_worker_fixture_rejects_unsafe_homes_before_serving() -> Result<()> {
     ] {
         let output = command.arg("memory-no-worker").output()?;
         assert!(
-            !output.status.success() && String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains(diagnostic),
             "the fixture must refuse before reading the bootstrap: {diagnostic}"
         );
     }

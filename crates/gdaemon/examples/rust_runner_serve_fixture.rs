@@ -54,7 +54,9 @@ fn serve_memory_no_worker() -> anyhow::Result<()> {
     let native_tools = keys
         .iter()
         .map(|key| {
-            let (server, tool) = key.split_once(':').context("invalid Memory fixture tool key")?;
+            let (server, tool) = key
+                .split_once(':')
+                .context("invalid Memory fixture tool key")?;
             Ok(ToolKey::new(server, tool))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
