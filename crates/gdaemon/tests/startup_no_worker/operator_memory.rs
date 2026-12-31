@@ -201,13 +201,6 @@ fn no_worker_operator_memory_requires_verified_write_authority() -> Result<()> {
     let before = fixture.memories()?;
     let (anonymous, _) = fixture.call(MEMORY, "create_memory", "", &arguments)?;
     assert_eq!(anonymous, 401);
-    let (browser_status, browser_reply) =
-        fixture.call(MEMORY, "create_memory", &browser, &arguments)?;
-    assert_eq!(browser_status, 200);
-    assert_eq!(
-        browser_reply["success"], false,
-        "temporary slice 1 refusal until native writes support the ordinary Python login cookie"
-    );
     let (agent_status, agent_reply) = fixture.call(MEMORY, "create_memory", &agent, &arguments)?;
     assert_eq!(agent_status, 200, "{agent_reply}");
     assert_eq!(
@@ -215,6 +208,18 @@ fn no_worker_operator_memory_requires_verified_write_authority() -> Result<()> {
         "temporary workerless refusal until Python-permitted agent writes have native parity"
     );
     assert_eq!(fixture.memories()?, before);
+    // As in Python, an ordinary login cookie may write; without a selector the row is personal.
+    let (status, reply) = fixture.call(MEMORY, "create_memory", &browser, &arguments)?;
+    assert_eq!((status, &reply["success"]), (200, &json!(true)), "{reply}");
+    let created = reply["result"]["memory"]["id"]
+        .as_str()
+        .context("created memory id")?;
+    let row = fixture.row(Uuid::parse_str(created)?)?;
+    assert_eq!(row["content"], arguments["content"]);
+    assert_eq!(row["project_id"], json!(PERSONAL_PROJECT_ID));
+    assert_eq!(row["is_global"], false);
+    assert!(row["source_session_id"].is_null());
+    assert_eq!(fixture.memories()?.len(), before.len() + 1);
     Ok(())
 }
 
