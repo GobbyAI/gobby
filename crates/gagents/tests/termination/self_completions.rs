@@ -372,15 +372,16 @@ fn only_the_runs_own_session_ends_it_as_a_success() {
             assert_eq!(steps, []);
         }
     }
-    // A trusted run without a session is not the run's own session, so its user must own the
-    // machine.
-    let trusted = Tool::EndRun(Caller {
+    // A trusted run id does not help a session of another run.
+    let contradicted = Tool::EndRun(Caller {
         run_id: Some(RUN),
-        session_id: None,
+        session_id: Some(PARENT),
     });
-    let (answer, steps) = daemon(HUB).takes(&fixture, &trusted);
-    assert_eq!(answer, Refusal::MachineNotOwned.answer(RUN));
+    let (answer, steps) = daemon(HUB).takes(&fixture, &contradicted);
+    let error = "Trusted agent run does not match the active session context";
+    assert_eq!(answer, json!({"success": false, "error": error}));
     assert_eq!(steps, []);
+    assert_eq!(handoff_rows(&fixture), [0, 0]);
     assert_eq!(stored_run(&fixture, RUN), before);
 
     // The session is compared with the locked row, not with the admitted one.
@@ -392,6 +393,29 @@ fn only_the_runs_own_session_ends_it_as_a_success() {
     assert_eq!(stored_run(&fixture, RUN), before);
     assert_eq!(terminal_row(&fixture)["state"], "live");
     assert_eq!(node.sent(), []);
+    fixture.teardown();
+
+    // The run id the server trusts is enough when no session contradicts it.
+    let (fixture, _) = own_run("running", true);
+    let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+    let processes = FakeProcesses::new(&fixture, &[]);
+    let daemon = Daemon {
+        machine_id: HUB,
+        user: CallerUser::Bound(None),
+        node: &node,
+        processes: &processes,
+    };
+    let trusted = Tool::EndRun(Caller {
+        run_id: Some(RUN),
+        session_id: None,
+    });
+    let (answer, steps) = daemon.takes(&fixture, &trusted);
+    let handoff_id = answer["handoff_id"].clone();
+    assert!(handoff_id.is_string(), "{answer}");
+    assert_eq!(answer, succeeded(json!({"handoff_id": handoff_id})));
+    assert_eq!(node.sent(), [command(NodeSignal::Term, true)]);
+    assert_eq!(handoff_rows(&fixture), [1, 1]);
+    assert_completed(&fixture, &steps);
     fixture.teardown();
 }
 
