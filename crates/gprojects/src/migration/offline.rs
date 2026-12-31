@@ -19,15 +19,15 @@ type Result<T> = std::result::Result<T, MigrationError>;
 /// A daemon home held from bootstrap admission through singleton acquisition and migration.
 pub struct OfflineMigration {
     home: Directory,
-    destination: Option<PathBuf>,
 }
 
 impl OfflineMigration {
     /// Admit the bootstrap of the selected home and resolve the migration destination.
     pub fn prepare(home: &Path) -> Result<Self> {
         let home = Directory::open(&home.canonicalize()?)?;
-        let destination = destination(&home)?;
-        Ok(Self { home, destination })
+        // Match the CLI's validation and remote refusal before claiming the lock.
+        let _ = destination(&home)?;
+        Ok(Self { home })
     }
 
     /// Acquire the maintenance singleton and move the legacy files under that claim.
@@ -40,7 +40,8 @@ impl OfflineMigration {
             )
         })?;
         self.home.check()?;
-        let destination = self.destination.ok_or_else(|| {
+        // The bootstrap can change while the same home remains in place.
+        let destination = destination(&self.home)?.ok_or_else(|| {
             MigrationError::refusal(
                 "missing_files_home",
                 "files_home is not configured on this daemon",
