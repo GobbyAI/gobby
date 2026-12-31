@@ -616,7 +616,7 @@ fn sanitized_diagnostic(action: &str) -> String {
     format!(
         "{action} failed: could not read <redacted database url> with \
          <redacted credential> or <redacted credential>: permission denied"
-    );
+    )
 }
 
 #[tokio::test]
