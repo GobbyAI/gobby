@@ -66,6 +66,13 @@ async fn foreign_dirty_edit_matches_python() {
     assert_eq!(compared, 34);
 }
 
+fn epoch_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs_f64()
+}
+
 /// The answer of the recorded row `name` when the session's own calls are `calls`.
 async fn answer_with_calls(name: &str, calls: Value) -> (DirtyEditConflict, DirtyEditConflict) {
     let mut case = FIXTURE
@@ -86,10 +93,7 @@ async fn answer_with_calls(name: &str, calls: Value) -> (DirtyEditConflict, Dirt
 #[tokio::test]
 async fn an_unowned_path_names_an_earlier_call_that_is_not_settled() {
     const HINT: &str = "An earlier call from this session is still unsettled in this checkout. Edit credit may be pending. Retry once after that call settles. If the edit is still blocked, report the path.\n";
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock after the epoch")
-        .as_secs_f64();
+    let now = epoch_now();
     let open = |root: &str| json!({"root": root, "started_at": now - 5.0});
     let stale = json!({"root": "/main", "started_at": now - 900.0});
     let ended = json!({"root": "/main", "started_at": now - 900.0, "completed_at": now});
@@ -116,7 +120,8 @@ async fn an_unowned_path_names_an_earlier_call_that_is_not_settled() {
 
 #[tokio::test]
 async fn an_unsettled_call_leaves_the_refusal_of_an_owned_path_unchanged() {
-    let calls = json!({"shell": {"root": "/main", "started_at": 0.0, "completed_at": 1.0}});
+    let now = epoch_now();
+    let calls = json!({"shell": {"root": "/main", "started_at": now, "completed_at": now}});
     let (result, expected) = answer_with_calls("foreign_owner", calls).await;
     assert!(expected.reason.contains(" — session "));
     assert!(!expected.reason.contains("no live session owns it"));
