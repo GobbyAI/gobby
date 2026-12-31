@@ -254,7 +254,7 @@ impl Monitor {
                     continue;
                 }
                 Err(error) => {
-                    tracing::warn!(run_id = %run.id, error_class = error.log_class(), "could not detect stuck progress");
+                    tracing::warn!(run_id = %run.id, error_class = error.class().as_str(), "could not detect stuck progress");
                     continue;
                 }
             };
@@ -513,7 +513,7 @@ impl Monitor {
         let terminal = self
             .lease
             .pool()
-            .read_snapshot(async |tx| repository::get(tx, run.terminal))
+            .read_snapshot(async |tx| repository::get(tx, run.terminal).await)
             .await?;
         Ok(terminal.filter(|terminal| {
             terminal.machine_id == self.machine_id
