@@ -208,19 +208,19 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         event: &HookEvent,
         session: &Uuid,
     ) -> anyhow::Result<Option<JobTree>> {
-        self.receipt_job_tree_until(event, session, None).await
+        let Some(output) = event_receipt(event).and_then(|receipt| receipt.output_path) else {
+            return Ok(None);
+        };
+        self.receipt_job_tree_until(output, session, None).await
     }
 
     pub(crate) async fn receipt_job_tree_until(
         &self,
-        event: &HookEvent,
+        output: String,
         session: &Uuid,
         cutoff: Option<Instant>,
     ) -> anyhow::Result<Option<JobTree>> {
-        let (Some(store), Some(output)) = (
-            self.store(*session),
-            event_receipt(event).and_then(|receipt| receipt.output_path),
-        ) else {
+        let Some(store) = self.store(*session) else {
             return Ok(None);
         };
         let terminal = store.read_until(cutoff).await?.terminal;
@@ -550,7 +550,7 @@ fn event_call_id(event: &HookEvent) -> Option<&str> {
     execution_id(&event.data, event.lifecycle.request_id.as_deref())
 }
 
-fn event_receipt(event: &HookEvent) -> Option<BackgroundReceipt> {
+pub(super) fn event_receipt(event: &HookEvent) -> Option<BackgroundReceipt> {
     background_receipt(&Value::Object(event.data.clone()))
 }
 

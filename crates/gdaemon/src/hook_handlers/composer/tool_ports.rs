@@ -36,7 +36,7 @@ use crate::{
     },
     hook_handlers::{
         after_tool::{AfterToolPorts, FileMutationOutcome},
-        shell_receipts::{ShellReceiptOwner, ShellWriteLedger},
+        shell_receipts::{ShellReceiptOwner, ShellWriteLedger, event_receipt},
         tool::{
             BeforeToolAdmission, BeforeToolOwnershipError, BeforeToolPorts, BeforeToolSkillError,
             BeforeToolTurn,
@@ -526,10 +526,13 @@ impl<B: NodeCheckoutBackend + Send + 'static, L: ShellWriteLedger> AfterToolPort
         event: &HookEvent,
         session: &str,
     ) -> Result<Option<String>, HandlerError> {
+        let Some(output) = event_receipt(event).and_then(|receipt| receipt.output_path) else {
+            return Ok(None);
+        };
         let cutoff = self.receipts.cutoff(self.deadline);
         let owner = self.shell_owner(session, cutoff).await?;
         self.receipts
-            .receipt_job_tree_until(&self.correlated(event), &owner.session, Some(cutoff))
+            .receipt_job_tree_until(output, &owner.session, Some(cutoff))
             .await
             .map_err(|error| self.failed(error))?
             .map(|tree| serde_json::to_string(&tree).map_err(|error| self.failed(error)))

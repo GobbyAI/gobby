@@ -797,6 +797,11 @@ async fn receipt_answers(
     let data = json!({"tool_name": "Bash", "tool_input": {"command": "true"}});
     let before = tool_event(HookEventType::BeforeTool, data.clone());
     let after = tool_event(HookEventType::AfterTool, data);
+    let mut background = after.clone();
+    background.data.insert(
+        "tool_response".to_owned(),
+        json!("Command running in background with ID: job. Output is being written to: /tmp/job-receipt-fixture.log."),
+    );
     let session = SESSION.to_string();
     let turns = RecordedTurns::default();
     with_tools(pool, &turns, binding, Some("call"), async |tools| {
@@ -808,7 +813,10 @@ async fn receipt_answers(
                     .await
                     .map(|()| None),
             ),
-            ("job_tree", tools.receipt_job_tree(&after, &session).await),
+            (
+                "job_tree",
+                tools.receipt_job_tree(&background, &session).await,
+            ),
             (
                 "record",
                 tools
