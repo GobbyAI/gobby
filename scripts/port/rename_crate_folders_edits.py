@@ -286,6 +286,22 @@ EDITS: list[tuple[str, str, str, int]] = [
     ),
     # The source identity hashes of the synthetic workspaces cover the folder names.
     *((name, was, now, 1) for name in (GOLDENS_PY, WORKSPACE_TESTS) for was, now in HASHES),
+    # The manifests and lock files that single tests write into that workspace.
+    (WORKSPACE_TESTS, r"name = \"gdaemon\"", r"name = \"gobby-daemon\"", 5),
+    (WORKSPACE_TESTS, '\nname = "gdaemon"\n', '\nname = "gobby-daemon"\n', 1),
+    # Both values come from the Python implementation, run on the renamed input.
+    (
+        WORKSPACE_TESTS,
+        "f2b20747f3d5a3ca745e79acb45b5a837b591058284946ea5cdf3068fa903c60",
+        "69ebf402d604fbb7202c3b06e5d98e3e5a50eae5952905e27eba0a4ad08999cd",
+        1,
+    ),
+    (
+        "crates/gcode/src/models.rs",
+        "70a283ea-e1d2-50cd-99cb-854f35df711b",
+        "b6033016-f889-53ff-a7e2-2ac0ddd88763",
+        1,
+    ),
     (
         "crates/AGENTS.md",
         "the rebuild/reinstall new-inode requirement) live in `AGENTS.md`.\n",
