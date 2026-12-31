@@ -1,18 +1,88 @@
 use super::{
     control_connection_at, recv_control, recv_response_with_id, send_control, sleep,
-    spawn_native_terminal_with_id, timeout, Duration, TestHost,
+    spawn_native_terminal_with_id, temp_socket_dir, timeout, Duration, TestHost,
 };
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Output;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
 
 const LOCAL_REF: &str = "3:11:7:1";
 const REMOTE_REF: &str = "4:11:7:1";
 const TERMINAL: &str = "150f5e36-7063-4d80-b355-64b4a50b72fc";
 const STALE: &str = "e34391e0-e767-46d2-9463-82ef53a0faf7";
+
+#[tokio::test]
+async fn numeric_direct_write_holds_map_lock_until_host_acknowledges() {
+    let dir = temp_socket_dir();
+    let home = dir.path();
+    let token = "fixture-control-token";
+    std::fs::write(home.join("gterm-control.token"), token).unwrap();
+    install_refs(home, "fixture-epoch", TERMINAL);
+    let listener = UnixListener::bind(home.join("gterm-control.sock")).unwrap();
+    let host = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut requests = BufReader::new(reader).lines();
+        let exchanges = [
+            (
+                json!({"id": "1", "method": "hello", "control_token": token, "protocol_version": 1}),
+                json!({"id": "1", "ok": true, "host_epoch": "fixture-epoch", "version": "fixture", "protocol_version": 1}),
+            ),
+            (
+                json!({"id": "2", "method": "list"}),
+                json!({"id": "2", "ok": true, "epoch": "fixture-epoch", "seq": 0, "terminals": [{
+                    "terminal_id": TERMINAL, "host_terminal_id": "fixture-pane", "commit_state": "committed",
+                    "observation_state": "live"
+                }]}),
+            ),
+            (
+                json!({"id": "3", "method": "write", "operation_seq": 1, "host_terminal_id": "fixture-pane",
+                    "kind": "text", "encoding": "utf8-b64", "data": "bWFya2Vy", "submit": true}),
+                json!({"id": "3", "ok": true, "written": true}),
+            ),
+        ];
+        for (expected, reply) in exchanges {
+            let line = requests.next_line().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+            let map_lock = std::fs::File::open(home.join("direct-pane-refs.lock")).unwrap();
+            // SAFETY: map_lock owns a live descriptor for the duration of flock.
+            let exclusive =
+                unsafe { libc::flock(map_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            assert_eq!(exclusive, -1, "map lock released before host reply");
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    };
+    let args = ["send-keys", LOCAL_REF, "marker", "--direct", "--enter"];
+    let (_, output) = timeout(Duration::from_secs(5), async {
+        tokio::join!(host, client(home, &args))
+    })
+    .await
+    .expect("direct write and host exchange complete");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let map_lock = std::fs::File::open(home.join("direct-pane-refs.lock")).unwrap();
+    // SAFETY: map_lock owns a live descriptor for the duration of flock.
+    assert_eq!(
+        unsafe { libc::flock(map_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+}
 
 fn install_refs(home: &Path, epoch: &str, terminal: &str) {
     let mut file = OpenOptions::new()
