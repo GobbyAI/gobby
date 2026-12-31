@@ -1002,7 +1002,7 @@ impl TelegramReplySpeech for ReplySpeech {
     ) -> BoxFut<'a, Result<Option<Vec<u8>>, TelegramReplySpeechError>> {
         Box::pin(async move {
             self.0.lock().unwrap().push(text.to_owned());
-            if text == "answer: hello" {
+            if text.ends_with("hello") {
                 Ok(Some(b"OggS fixture voice note".to_vec()))
             } else {
                 Err(TelegramReplySpeechError)
@@ -1014,21 +1014,49 @@ impl TelegramReplySpeech for ReplySpeech {
 #[tokio::test]
 async fn composed_telegram_chat_sends_a_voice_note_and_falls_back_to_one_text() -> Result<()> {
     let speech = Arc::new(ReplySpeech::default());
-    let (native, _, channel, _) = composed_with_speech("chat-voice", Some(speech.clone())).await?;
+    let (native, host, channel, _) =
+        composed_with_speech("chat-voice", Some(speech.clone())).await?;
     stored_session(&native, &channel, 901).await?;
     drained(&native).await?;
-    assert_eq!(native.loopback.calls("sendVoice").len(), 1);
+    let voice = native.loopback.calls("sendVoice");
+    assert_eq!(voice.len(), 1);
+    let form = voice[0].as_str().context("sendVoice multipart body")?;
+    assert!(form.contains(&format!("name=\"chat_id\"\r\n\r\n{MEMBER}\r\n")));
+    assert!(!form.contains("name=\"message_thread_id\""));
     assert!(native.sends().is_empty());
 
     session_after(&native, &channel, &message_of(MEMBER, 902, "again")).await?;
     drained(&native).await?;
     assert_eq!(native.loopback.calls("sendVoice").len(), 1);
-    assert_eq!(native.sends().len(), 1);
-    assert_eq!(native.sent("answer: again"), 1);
+    let ran = host.ran();
+    assert_eq!(ran.len(), 2);
+    assert!(ran[1].content.ends_with("\n\nagain"));
+    let fallback = format!("answer: {}", ran[1].content);
+    let sends = native.sends();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["chat_id"], json!(MEMBER.to_string()));
+    assert_eq!(native.sent(&fallback), 1, "{sends:?}");
     assert_eq!(
         *speech.0.lock().unwrap(),
-        ["answer: hello", "answer: again"]
+        ["answer: hello".to_owned(), fallback]
     );
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn composed_telegram_voice_replies_in_the_admitted_topic() -> Result<()> {
+    let (native, _, channel, _) =
+        composed_with_speech("chat-voice-topic", Some(Arc::new(ReplySpeech::default()))).await?;
+    session_after(&native, &channel, &in_topic(901, "@fixture_bot hello")).await?;
+    drained(&native).await?;
+
+    let voice = native.loopback.calls("sendVoice");
+    assert_eq!(voice.len(), 1);
+    let form = voice[0].as_str().context("sendVoice multipart body")?;
+    assert!(form.contains(&format!("name=\"chat_id\"\r\n\r\n{GROUP}\r\n")));
+    assert!(form.contains(&format!("name=\"message_thread_id\"\r\n\r\n{TOPIC}\r\n")));
+    assert!(native.sends().is_empty());
     native.rig.activation.runtime().stop().await;
     Ok(())
 }

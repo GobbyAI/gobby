@@ -1298,7 +1298,11 @@ async fn telegram_request(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let name = uri.path().rsplit('/').next().unwrap_or_default();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let body = if name == "sendVoice" {
+        Value::String(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
     let mut requests = requests.lock().unwrap();
     requests.calls.push((name.into(), body));
     if name == "sendMessage" {
