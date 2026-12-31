@@ -437,7 +437,7 @@ fn a_run_whose_process_cannot_be_ended_stays_as_it_was() {
         let terminal = FakeTerminal::live();
         let processes = FakeProcesses::new(&fixture, &[(PID, process)]);
         let call = processes.call(&terminal, CANCEL);
-        assert_refused(&fixture, &call, &run, expected);
+        assert_eq!(refusal_without_effects(&fixture, &call, &run), expected);
         assert_eq!(processes.sent(), sent);
         fixture.teardown();
     }
@@ -572,7 +572,10 @@ fn a_proven_session_process_is_stopped_before_the_run_ends() {
         found_via: FoundVia::Run,
         after_term: false,
     };
-    assert_refused(&fixture, &processes.call(&terminal, CANCEL), &run, expected);
+    assert_eq!(
+        refusal_without_effects(&fixture, &processes.call(&terminal, CANCEL), &run),
+        expected
+    );
     assert_eq!(processes.sent(), [(SESSION, term), (SESSION, kill)]);
     fixture.teardown();
 
@@ -585,7 +588,10 @@ fn a_proven_session_process_is_stopped_before_the_run_ends() {
         pid: SESSION,
         found_via: FoundVia::TerminalContext,
     };
-    assert_refused(&fixture, &processes.call(&terminal, CANCEL), &run, expected);
+    assert_eq!(
+        refusal_without_effects(&fixture, &processes.call(&terminal, CANCEL), &run),
+        expected
+    );
     fixture.teardown();
 }
 
@@ -631,7 +637,10 @@ fn a_search_signals_only_a_process_proven_to_be_the_runs() {
         found_via: FoundVia::Search,
         after_term: false,
     };
-    assert_refused(&fixture, &processes.call(&terminal, CANCEL), &run, expected);
+    assert_eq!(
+        refusal_without_effects(&fixture, &processes.call(&terminal, CANCEL), &run),
+        expected
+    );
     assert_eq!(processes.sent(), []);
     fixture.teardown();
 }
@@ -647,7 +656,10 @@ fn a_run_without_a_session_never_has_its_pid_signalled() {
         found_via: FoundVia::Run,
         after_term: false,
     };
-    assert_refused(&fixture, &processes.call(&terminal, CANCEL), &run, expected);
+    assert_eq!(
+        refusal_without_effects(&fixture, &processes.call(&terminal, CANCEL), &run),
+        expected
+    );
     fixture.change_binding(&update_run("pid = NULL"));
     let run = admitted(&fixture, RUN);
     let (outcome, _) = processes.call(&terminal, CANCEL).stopped(&fixture, &run);
