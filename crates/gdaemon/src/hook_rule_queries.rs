@@ -21,6 +21,7 @@ use gobby_sessions::variables::{effective_agent_role, effective_agent_role_in};
 use gobby_tasks::detail::{read_rule_task, read_rule_task_in};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference, resolve_task_reference_with};
 use gobby_templates::read_named_agent_definition_in;
+use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead};
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::{
     AgentDefinitions, AgentRunRecord, DefinitionRecord, InvalidDefinition, MessageRecord,
@@ -36,6 +37,7 @@ use gobby_workflows::engine::pass::{
 use gobby_workflows::evidence::{EvidenceReadUnavailable, SessionTranscript, TranscriptScope};
 use gobby_workflows::seams::{CheckoutReads, NodeCheckoutBackend};
 use serde_json::{Map, Value};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::hook_definition_reads::{NameSource, record};
@@ -73,6 +75,7 @@ pub struct HookRuleSessionQueries<'a> {
     pool: &'a Pool,
     scope: ProjectScope,
     local_project_context: bool,
+    composer: Option<&'a Mutex<ComposerLedger>>,
 }
 
 impl<'a> HookRuleSessionQueries<'a> {
@@ -81,7 +84,49 @@ impl<'a> HookRuleSessionQueries<'a> {
             pool,
             scope,
             local_project_context: false,
+            composer: None,
         }
+    }
+
+    /// Lend the ledger the composer states are read from. Without it they answer unavailable.
+    pub(crate) fn with_composer(mut self, ledger: Option<&'a Mutex<ComposerLedger>>) -> Self {
+        self.composer = ledger;
+        self
+    }
+
+    /// The session `reference` names from the requested project within this pass's scope.
+    /// `any_project` answers a session of another project too.
+    async fn find(
+        &self,
+        reference: &str,
+        project_id: Option<&str>,
+        any_project: bool,
+    ) -> Result<Option<SessionRecord>, HelperError> {
+        let requested = project_id
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| HelperError::Exception)?;
+        let project = match self.scope {
+            ProjectScope::Unconfined => requested,
+            ProjectScope::Confined(admitted) => {
+                if requested.is_some_and(|requested| requested != admitted) {
+                    return Ok(None);
+                }
+                Some(admitted)
+            }
+        };
+        self.pool
+            .transaction(None, async |txn| {
+                if !any_project {
+                    return scoped_session(txn, reference, project).await;
+                }
+                match resolve_session_ref(txn, reference, project).await? {
+                    SessionReference::Found(id) => session_record(txn, id, None).await,
+                    _ => Ok(None),
+                }
+            })
+            .await
+            .map_err(|_| HelperError::Exception)
     }
 
     pub(crate) fn with_local_project_context(mut self, admitted: bool) -> Self {
@@ -130,27 +175,15 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         reference: &'a str,
         project_id: Option<&'a str>,
     ) -> QueryFuture<'a, Option<SessionRecord>> {
-        Box::pin(async move {
-            let requested = project_id
-                .map(Uuid::parse_str)
-                .transpose()
-                .map_err(|_| HelperError::Exception)?;
-            let project = match self.scope {
-                ProjectScope::Unconfined => requested,
-                ProjectScope::Confined(admitted) => {
-                    if requested.is_some_and(|requested| requested != admitted) {
-                        return Ok(None);
-                    }
-                    Some(admitted)
-                }
-            };
-            self.pool
-                .transaction(None, async |txn| {
-                    scoped_session(txn, reference, project).await
-                })
-                .await
-                .map_err(|_| HelperError::Exception)
-        })
+        Box::pin(self.find(reference, project_id, false))
+    }
+
+    fn named_session<'a>(
+        &'a mut self,
+        reference: &'a str,
+        project_id: Option<&'a str>,
+    ) -> QueryFuture<'a, Option<SessionRecord>> {
+        Box::pin(self.find(reference, project_id, true))
     }
 
     fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
@@ -188,12 +221,54 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         })
     }
 
+    /// `session_id` is an answer of this host, which may name another project's session.
+    #[cfg(unix)]
+    fn live_terminal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let id = Uuid::parse_str(session_id).map_err(|_| HelperError::Exception)?;
+            let row = self
+                .pool
+                .transaction(None, async |txn| {
+                    session_rows(txn, SessionSelector::SessionIds(&[id]), RowLock::None).await
+                })
+                .await
+                .map_err(|_: TransactionError| HelperError::Exception)?
+                .pop();
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let terminal = crate::terminal_tools::terminal_for_session(
+                self.pool,
+                session_id,
+                Some(row.project_id),
+                &row.session_type,
+                row.terminal_context.as_ref(),
+                true,
+            )
+            .await
+            .map_err(|_| HelperError::Exception)?;
+            Ok(terminal.map(|terminal| terminal.id.to_string()))
+        })
+    }
+
+    #[cfg(not(unix))]
     fn live_terminal<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
         unavailable()
     }
 
-    fn composer<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, String> {
-        unavailable()
+    fn composer<'a>(&'a mut self, terminal_id: &'a str) -> QueryFuture<'a, String> {
+        let Some(ledger) = self.composer else {
+            return unavailable();
+        };
+        Box::pin(async move {
+            let state = match ledger.lock().await.read_for_delivery(terminal_id) {
+                ComposerRead::Empty => "empty",
+                ComposerRead::Draft { .. } => "draft",
+                ComposerRead::Held { .. } => "held",
+                ComposerRead::Blocked(_) => "unknown",
+            };
+            Ok(state.to_owned())
+        })
     }
 
     fn agent_run<'a>(&'a mut self, run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {

@@ -203,6 +203,7 @@ fn recorded_passes(
         activation: Arc::new(UnboundActivation),
         admission: Arc::default(),
         scope: Arc::new(InstalledScope::fixture(Arc::clone(&pool))),
+        composer: None,
         pool,
         hub,
     };

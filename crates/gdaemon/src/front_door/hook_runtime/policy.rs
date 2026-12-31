@@ -346,6 +346,7 @@ pub(super) fn rule_pass_with_commands(
         activation: Arc::clone(&activation),
         admission: Arc::clone(&admission),
         scope,
+        composer: composer.clone(),
         pool,
         hub,
     });

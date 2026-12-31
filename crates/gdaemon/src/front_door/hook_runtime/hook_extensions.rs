@@ -293,7 +293,9 @@ pub(crate) async fn hook_extensions_for_backend(
             runs: Arc::new(UnboundRunTermination::default()),
             pending_tool_contexts: Arc::new(UnboundPendingContexts),
             activation,
-            composer: None,
+            composer: extensions
+                .get::<crate::wake_host::NativeComposerLedger>()
+                .map(|ledger| Arc::clone(&ledger.0)),
         },
         commands,
         extensions.get::<StopConfirmationModel>(),

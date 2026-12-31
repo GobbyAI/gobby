@@ -17,6 +17,7 @@ use gobby_sessions::model::SessionRow;
 use gobby_sessions::ports::ProjectScope;
 use gobby_sessions::store::{RowLock, SessionSelector, session_rows};
 use gobby_tasks::git::{registered_overlay, require_root};
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::condition::helpers::sessions::HelperQueries;
 use gobby_workflows::condition::rule_queries::TaskQueries;
 use gobby_workflows::engine::driver::{
@@ -62,6 +63,8 @@ pub(super) struct GatewayPolicy {
     /// The installed-scope evaluator a native memory write is classified by, shared with the
     /// hook pass's inline calls.
     pub(super) scope: Arc<InstalledScope>,
+    /// The composer states a rule reads. `None` answers unavailable.
+    pub(super) composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
     pub(super) pool: Arc<Pool>,
     pub(super) hub: Uuid,
 }
@@ -267,7 +270,8 @@ impl GatewayPolicy {
         let mut helpers = project.map(|id| {
             HookRuleHelperQueries::new(
                 HookRuleSessionQueries::new(&self.pool, ProjectScope::Confined(id))
-                    .with_local_project_context(local_project_context),
+                    .with_local_project_context(local_project_context)
+                    .with_composer(self.composer.as_deref()),
                 hook_definition_reads(Arc::clone(&self.pool))(),
             )
         });
