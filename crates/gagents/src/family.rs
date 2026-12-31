@@ -29,11 +29,11 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const CLAIMS: &[RouteClaim] = &[
-    read_claim(checkout_queries::WORKTREES),
-    read_claim(checkout_queries::WORKTREE_STATS),
-    operator_read_claim(checkout_queries::OPERATOR_WORKTREES),
-    operator_read_claim(checkout_queries::OPERATOR_CLAIM_SESSION),
-    read_claim(checkout_queries::CLONES),
+    read_claim(checkout_queries::WORKTREES, PeerRule::Any),
+    read_claim(checkout_queries::WORKTREE_STATS, PeerRule::Any),
+    read_claim(checkout_queries::OPERATOR_WORKTREES, PeerRule::LoopbackOnly),
+    read_claim(checkout_queries::OPERATOR_CLAIM_SESSION, PeerRule::LoopbackOnly),
+    read_claim(checkout_queries::CLONES, PeerRule::Any),
     RouteClaim {
         method: Some(Method::POST),
         path: PathMatch::Exact(checkout_cleanup::HTTP_PATH),
@@ -81,21 +81,14 @@ const fn sync_claim(path: &'static str) -> RouteClaim {
     }
 }
 
-const fn read_claim(path: &'static str) -> RouteClaim {
+const fn read_claim(path: &'static str, peer: PeerRule) -> RouteClaim {
     RouteClaim {
         method: Some(Method::GET),
         path: PathMatch::Exact(path),
         gate: Gate::AfterRefusal,
         credential: Credential::AfterAuthenticate,
-        peer: PeerRule::Any,
+        peer,
         kind: Kind::Any,
-    }
-}
-
-const fn operator_read_claim(path: &'static str) -> RouteClaim {
-    RouteClaim {
-        peer: PeerRule::LoopbackOnly,
-        ..read_claim(path)
     }
 }
 
