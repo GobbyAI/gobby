@@ -13,10 +13,12 @@ use gobby_agents::blocked_run::{BlockedRunFacts, BlockedRunHost};
 use gobby_agents::capture::RunTerminal;
 use gobby_agents::effects::EffectFailure;
 use gobby_agents::ending_violation_count;
-use gobby_core::postgres_pool::Pool;
+use gobby_agents::release::{clear_spawn_lease, record_sandbox_retention};
+use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::SessionVariableMutation;
 use gobby_sessions::mutate::{StatusSink, update_status_in};
+use gobby_tasks::write::dispatch_mutex::clear_dispatch_mutex_by_run_in;
 use gobby_tasks::write::run_claim_release::{
     ClaimKind, RunClaim, lock_run_claim_in, release_run_claim_in,
 };
@@ -26,8 +28,8 @@ use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use crate::hook_session_end::{
-    OwnerSessionEndReleases, SessionEndRelease, SessionEndSandboxReaping, SessionEndScope,
-    release_in_order,
+    OwnerSessionEndReleases, SessionEndRelease, SessionEndSandboxReaping, SessionEndSandboxRequest,
+    SessionEndScope, release_in_order,
 };
 use crate::run_terminal::RunTerminals;
 
@@ -66,7 +68,7 @@ const ENDED: &str = "SELECT s.id, s.project_id FROM agent_runs r
 const LOCK_ENDED: &str = "SELECT 1 FROM agent_runs
     WHERE id = $1 AND machine_id = $2 AND child_session_id = $3
       AND status IN ('success', 'error', 'timeout', 'cancelled')
-    FOR SHARE";
+    FOR NO KEY UPDATE";
 
 const LOCK_BOUND: &str =
     "SELECT 1 FROM sessions WHERE id = $1 AND agent_run_id = $2 FOR NO KEY UPDATE";
@@ -192,16 +194,66 @@ impl<S: SpawnOwners + Send> DaemonBlockedRuns<S> {
         .transpose()
     }
 
+    /// Locks the run's row while the run has ended here with this child session.
+    async fn lock_ended(
+        &self,
+        tx: &Transaction<'_>,
+        run_id: Uuid,
+        session_id: Uuid,
+    ) -> anyhow::Result<bool> {
+        let ended = tx
+            .query_opt(LOCK_ENDED, &[&run_id, &self.hub, &session_id])
+            .await?;
+        Ok(ended.is_some())
+    }
+
+    /// The dispatch lease and its marker are the run's own, whoever has the session now.
+    async fn release_lease(&self, run_id: Uuid, session_id: Uuid) -> anyhow::Result<()> {
+        self.pool
+            .fenced_transaction(None, async |tx| {
+                if self.lock_ended(tx, run_id, session_id).await? {
+                    clear_dispatch_mutex_by_run_in(tx, run_id).await?;
+                    clear_spawn_lease(tx, run_id).await?;
+                }
+                anyhow::Ok(())
+            })
+            .await
+    }
+
+    /// The sandbox is the run's own too. It is reaped outside a transaction, so nothing holds
+    /// the run's row meanwhile.
+    async fn reap(&self, request: SessionEndSandboxRequest) -> anyhow::Result<()> {
+        let SessionEndSandboxRequest {
+            session_id, run_id, ..
+        } = request;
+        let ended = self
+            .pool
+            .fenced_transaction(None, async |tx| {
+                self.lock_ended(tx, run_id, session_id).await
+            })
+            .await?;
+        if !ended {
+            return Ok(());
+        }
+        let reaped = self.sandbox.reap(request).await?;
+        self.pool
+            .fenced_transaction(None, async |tx| {
+                if self.lock_ended(tx, run_id, session_id).await? {
+                    record_sandbox_retention(tx, run_id, &reaped.retained, reaped.violations)
+                        .await?;
+                }
+                anyhow::Ok(())
+            })
+            .await
+    }
+
     /// Clears the contested-expiry marker also of a session that had expired before: the ending
     /// is final (`src/gobby/mcp_proxy/tools/agents_termination.py:47-64`). Locks the run, the
     /// session's variables and the session, in that order.
     async fn expire_session(&self, run_id: Uuid, session_id: Uuid) -> anyhow::Result<()> {
         self.pool
             .fenced_transaction(None, async |tx| {
-                let ended = tx
-                    .query_opt(LOCK_ENDED, &[&run_id, &self.hub, &session_id])
-                    .await?;
-                if ended.is_none() {
+                if !self.lock_ended(tx, run_id, session_id).await? {
                     return Ok(());
                 }
                 tx.acquire_lock(&SessionVariableMutation { session_id })
@@ -241,8 +293,9 @@ impl<S: SpawnOwners + Send> BlockedRunHost for DaemonBlockedRuns<S> {
     }
 
     /// Python's order (`src/gobby/mcp_proxy/tools/agents_termination.py:24-81`). Each step proves
-    /// anew that the run has ended and still owns its session. A failed step is logged and the
-    /// next one still runs. A run another writer parked is cleaned up like any other.
+    /// anew that the run has ended. The step instances and the expiry need the session still
+    /// bound to the run; Python takes them from a relaunched session too. A failed step is logged
+    /// and the next one still runs. A run another writer parked is cleaned up like any other.
     fn clean_up(&self, run_id: Uuid, reap_sandbox: bool) -> BoxFut<'_, ()> {
         Box::pin(async move {
             let (session_id, scope) = match self.ended_child(run_id).await {
@@ -253,6 +306,9 @@ impl<S: SpawnOwners + Send> BlockedRunHost for DaemonBlockedRuns<S> {
                     return;
                 }
             };
+            if self.release_lease(run_id, session_id).await.is_err() {
+                tracing::warn!(%run_id, "a blocked run's dispatch lease could not be released");
+            }
             let releases = OwnerSessionEndReleases::for_run(
                 &self.pool,
                 scope,
@@ -260,17 +316,21 @@ impl<S: SpawnOwners + Send> BlockedRunHost for DaemonBlockedRuns<S> {
                 session_id,
                 self.sandbox.as_ref(),
             );
-            let held = [
-                SessionEndRelease::DispatchMutex { run_id },
-                SessionEndRelease::SpawnLeaseMarker { run_id },
-                SessionEndRelease::StepInstances { session_id },
-            ];
-            release_in_order(&releases, &held).await;
+            release_in_order(
+                &releases,
+                &[SessionEndRelease::StepInstances { session_id }],
+            )
+            .await;
             if self.expire_session(run_id, session_id).await.is_err() {
                 tracing::warn!(%run_id, "a blocked run's session could not be expired");
             }
-            if reap_sandbox {
-                release_in_order(&releases, &[SessionEndRelease::Sandbox { run_id }]).await;
+            let request = SessionEndSandboxRequest {
+                scope,
+                session_id,
+                run_id,
+            };
+            if reap_sandbox && self.reap(request).await.is_err() {
+                tracing::warn!(%run_id, "a blocked run's sandbox could not be reaped");
             }
         })
     }
