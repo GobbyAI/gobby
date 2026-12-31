@@ -162,6 +162,7 @@ impl ChatRuntime {
             let target = request.target.clone();
             let selection = host.preparation_selection(&target);
             let abandoned = owner == TurnOwner::Caller;
+            let mut preparation_began = false;
             let mut host_started = false;
             let id = &target.conversation_id;
             let mut mode_unsettled = false;
@@ -225,6 +226,7 @@ impl ChatRuntime {
                 {
                     break;
                 }
+                preparation_began = true;
                 let prepared = tokio::select! {
                     biased;
                     _ = intake.changed() => None,
@@ -338,11 +340,11 @@ impl ChatRuntime {
                         live.project_id == target.project_id && live.session_id == target.session_id
                     })
             });
-            let stale_wake = delivery.hidden_wake
-                && reopen().is_none_or(|runtime| !runtime.state().wake_target_is_current(&target));
             let cleanup = match cleanup_failure {
                 Some(message) => Err(message),
-                None if shutting_down_live || stale_wake => Ok(()),
+                None if shutting_down_live || (delivery.hidden_wake && !preparation_began) => {
+                    Ok(())
+                }
                 None => {
                     host.cancel_preparation(
                         &target,
