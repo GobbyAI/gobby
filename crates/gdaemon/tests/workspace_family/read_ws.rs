@@ -16,6 +16,7 @@ use gobby_terminals::{
 };
 use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, mpsc};
+use tokio_tungstenite::tungstenite::Message;
 
 use super::{
     ClaimMatch, ConfigEpoch, ContextHandles, Extensions, FamilyContext, READ_TYPES, RouteBackend,
@@ -235,6 +236,36 @@ async fn workspace_read_claims_dispatch_when_bound_and_proxy_when_unbound() {
     assert_eq!(fixture.reads.lock().unwrap().len(), 2);
     assert_eq!(fixture.broker.lock().unwrap().attempts, 1);
     assert_eq!(fixture.subscriptions()[&socket.id].workspace_id, "local");
+}
+
+#[tokio::test]
+async fn leg_free_workspace_attach_and_snapshot_use_the_native_read_port() {
+    let fixture = Arc::new(Fixture::default());
+    let context = read_context(WorkspaceRead::new(fixture.clone()));
+    let (mut door, authorization) = crate::terminal_family_ws::terminal_leg_free(context).await;
+    let mut socket = door
+        .open_leg_free(&[("authorization", &authorization)])
+        .await;
+    let welcome: Value =
+        serde_json::from_str(&socket.text("workspace socket welcome").await).unwrap();
+    assert_eq!(welcome["type"], "connection_established");
+    for kind in READ_TYPES {
+        socket
+            .send(Message::text(
+                request(kind, kind, Some("local")).to_string(),
+            ))
+            .await;
+        let reply: Value = serde_json::from_str(&socket.text(kind).await).unwrap();
+        assert_eq!(reply["type"], "workspace_snapshot", "{kind}: {reply}");
+        assert_eq!(reply["request_id"], kind, "{reply}");
+        assert_eq!(reply["workspace"]["id"], "local", "{reply}");
+    }
+    assert_eq!(fixture.reads.lock().unwrap().len(), 2);
+    let subscriptions = fixture.subscriptions();
+    assert_eq!(subscriptions.len(), 1);
+    assert_eq!(subscriptions.values().next().unwrap().workspace_id, "local");
+    door.assert_no_leg("workspace reads");
+    door.shutdown(1).await;
 }
 
 async fn assert_confined_read(

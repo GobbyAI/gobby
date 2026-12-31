@@ -14,7 +14,9 @@ use gobby_core::family::{
 use gobby_daemon::websocket::transport::Settings;
 
 use super::*;
-use crate::native_ws_transport::{handshake, upgrade_request};
+
+#[path = "chat_runtime/retained_ports.rs"]
+mod retained_ports;
 
 const FIRST_CHAT: &str = "chat-alpha";
 const SECOND_CHAT: &str = "chat-bravo";
@@ -212,14 +214,7 @@ impl ChatDoor {
                     .await;
                 (public, Some(leg))
             }
-            Door::LegFree => {
-                let request = upgrade_request("/ws", &headers)
-                    .replace("host: gobby.test\r\n", "host: 127.0.0.1\r\n");
-                let (stream, head, rest) = handshake(self.bridge.address(), request).await;
-                self.bridge
-                    .assert_no_leg("leg-free chat has no Python WebSocket");
-                (Public::upgraded(stream, head, rest).await, None)
-            }
+            Door::LegFree => (self.bridge.open_leg_free(&headers).await, None),
         };
         let welcome = read_json(&mut public, "chat welcome").await;
         assert_eq!(welcome["type"], "connection_established");
