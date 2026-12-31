@@ -1311,10 +1311,24 @@ impl Drop for StdioChild {
 /// The whole exchange, the writes included, has `limit` from the spawn. The server is killed
 /// and reaped however the exchange ends; a failure carries what it wrote to stderr.
 pub fn stdio_exchange(
-    mut command: Command,
+    command: Command,
     name: &str,
     arguments: &Value,
     limit: Duration,
+) -> Result<Value, String> {
+    stdio_call(
+        command,
+        json!({"name": name, "arguments": arguments}),
+        limit,
+        |_| {},
+    )
+}
+
+pub fn stdio_call(
+    mut command: Command,
+    params: Value,
+    limit: Duration,
+    on_spawn: impl FnOnce(u32),
 ) -> Result<Value, String> {
     // A file, because a pipe can fill while the reply is awaited, and a descendant holding its
     // write end can outlive the server.
@@ -1325,7 +1339,8 @@ pub fn stdio_exchange(
         .stderr(stderr.try_clone().expect("share the stderr file"));
     let deadline = Instant::now() + limit;
     let mut child = StdioChild(command.spawn().expect("spawn the stdio server"));
-    let reply = stdio_reply(&mut child.0, name, arguments, deadline);
+    on_spawn(child.0.id());
+    let reply = stdio_reply(&mut child.0, params, deadline);
     drop(child);
     reply.map_err(|error| {
         let mut written = Vec::new();
@@ -1338,12 +1353,7 @@ pub fn stdio_exchange(
 /// Sends `child` the messages of one [`stdio_exchange`] and answers its reply by `deadline`.
 /// The writes and reads run on their own threads, which end once the child is killed, so
 /// neither can hold the exchange past the deadline.
-fn stdio_reply(
-    child: &mut Child,
-    name: &str,
-    arguments: &Value,
-    deadline: Instant,
-) -> Result<Value, String> {
+fn stdio_reply(child: &mut Child, params: Value, deadline: Instant) -> Result<Value, String> {
     let stdout = child.stdout.take().expect("the stdio server's stdout");
     let mut stdin = child.stdin.take().expect("the stdio server's stdin");
     let (lines, received) = mpsc::channel();
@@ -1370,7 +1380,7 @@ fn stdio_reply(
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({
             "jsonrpc": "2.0", "id": STDIO_CALL_ID, "method": "tools/call",
-            "params": {"name": name, "arguments": arguments},
+            "params": params,
         }),
     ];
     // The thread's result keeps stdin open after the last write, because a stdio server may
