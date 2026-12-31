@@ -6,10 +6,9 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 use super::click::{Click, ValueOption};
-use super::operator::{escape_terminal_multiline, OperatorReply};
+use super::operator::{escape_terminal_multiline, OperatorOutput, OperatorReply};
 use super::operator_dispatch::OperatorContext;
 use super::rollback::python_repr;
-use super::OperatorOutput;
 
 const CATALOG_DATA: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
