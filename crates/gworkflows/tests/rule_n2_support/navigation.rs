@@ -204,6 +204,12 @@ fn typed_navigation_outages_require_attributable_output() {
             [false, false],
         ),
         (
+            "rtk --unknown git status --short; gcode outline source.rs",
+            None,
+            None,
+            [false, true],
+        ),
+        (
             "rtk git log --oneline; gcode outline source.rs",
             None,
             None,
