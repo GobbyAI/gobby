@@ -48,15 +48,29 @@ pub(super) struct LocalOperatorListener {
     pub(super) pid_file: PathBuf,
 }
 
+pub(super) enum LocalListenerError {
+    Refused,
+    Unverified,
+}
+
+impl From<LocalListenerError> for CommandError {
+    fn from(error: LocalListenerError) -> Self {
+        match error {
+            LocalListenerError::Refused => Self::connection("daemon request failed"),
+            LocalListenerError::Unverified => LocalOperatorListener::refusal(),
+        }
+    }
+}
+
 impl LocalOperatorListener {
-    pub(super) async fn verify(&self) -> Result<(), CommandError> {
+    pub(super) async fn verify(&self) -> Result<(), LocalListenerError> {
         if let Some(identity) = self.checked_identity().await {
             match listener_owner(identity.pid, self.address.port()).await {
                 Ok(ListenerOwner::Daemon) if self.checked_identity().await == Some(identity) => {
                     return Ok(());
                 }
                 Ok(ListenerOwner::Unobserved) => {}
-                _ => return Err(Self::refusal()),
+                _ => return Err(LocalListenerError::Unverified),
             }
         }
         // The process table can omit an unreadable owner. A TCP refusal is the only
@@ -67,9 +81,9 @@ impl LocalOperatorListener {
         )
         .await;
         if matches!(connection, Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused) {
-            return Err(CommandError::connection("daemon request failed"));
+            return Err(LocalListenerError::Refused);
         }
-        Err(Self::refusal())
+        Err(LocalListenerError::Unverified)
     }
 
     async fn checked_identity(&self) -> Option<CheckedDaemonIdentity> {

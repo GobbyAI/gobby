@@ -12,7 +12,10 @@ use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
-use super::{daemon_probe::LocalOperatorListener, CommandError};
+use super::{
+    daemon_probe::{LocalListenerError, LocalOperatorListener},
+    CommandError,
+};
 
 pub mod probe;
 #[path = "projects.rs"]
@@ -430,27 +433,14 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<Response, CommandError> {
-        self.exchange(method, path, query, project, body, deadline)
-            .await?
+        self.verify_local_listener().await?;
+        self.request_builder(method, path, query, project, body, deadline)?
+            .send()
+            .await
             .map_err(|error| unanswered(&error))
     }
 
-    /// The outer error is a request that cannot be made, the inner one a transport failure.
-    async fn exchange(
-        &self,
-        method: Method,
-        path: &[&str],
-        query: &[(&str, &str)],
-        project: Option<&str>,
-        body: Option<&Value>,
-        deadline: Duration,
-    ) -> Result<reqwest::Result<Response>, CommandError> {
-        self.verify_local_listener().await?;
-        let request = self.request_builder(method, path, query, project, body, deadline)?;
-        Ok(request.send().await)
-    }
-
-    async fn verify_local_listener(&self) -> Result<(), CommandError> {
+    async fn verify_local_listener(&self) -> Result<(), LocalListenerError> {
         if let Some(listener) = &self.local_listener {
             listener.verify().await?;
         }
