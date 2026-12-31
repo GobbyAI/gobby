@@ -334,7 +334,7 @@ pub async fn import_operator_rules(
         return Ok(report);
     };
     let mut entries: Vec<_> = entries.iter().collect();
-    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    entries.sort_unstable_by_key(|(name, _)| *name);
     if canonical {
         pool.transaction::<_, ImportError, _>(None, async |txn| {
             lock_landed_definition_names(txn, entries.iter().map(|(name, _)| name.as_str()))
@@ -417,14 +417,13 @@ async fn write_operator_rule(
     validate_regex_cap(txn, rule.name, &rule.definition.body, extract).await?;
     let mut existing = lock_existing(txn, Kind::Rule, project, rule.name, true).await?;
     let mut adopted = false;
-    if let Some(project) = project.filter(|_| existing.is_none()) {
-        if let Some(row) = global.filter(|row| row.source == "installed" && !global_bundle) {
-            if has_tag(&row.tags()?, USER_TAG) {
-                txn.execute("UPDATE rule_definitions SET project_id = $2::text::uuid WHERE id = $1::text::uuid", &[&row.id, &project]).await?;
-                existing = Some(row);
-                adopted = true;
-            }
-        }
+    if let Some(project) = project.filter(|_| existing.is_none())
+        && let Some(row) = global.filter(|row| row.source == "installed" && !global_bundle)
+        && has_tag(&row.tags()?, USER_TAG)
+    {
+        txn.execute("UPDATE rule_definitions SET project_id = $2::text::uuid WHERE id = $1::text::uuid", &[&row.id, &project]).await?;
+        existing = Some(row);
+        adopted = true;
     }
     let mut marked = false;
     if let Some(row) = &existing {
