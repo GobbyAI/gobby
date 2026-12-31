@@ -17,14 +17,13 @@ use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::mcp::external::ToolVectors;
 use gobby_daemon::mcp::routing::{Backend, ToolKey};
+use gobby_daemon::mcp::runtime;
 use gobby_daemon::mcp::surface::{GatewayMount, GatewaySurface, McpTransport};
 use gobby_daemon::startup::StartForm;
 use gobby_runtime::secrets::SecretStore;
 use tower_service::Service as _;
 
 use super::*;
-use crate::mcp_runtime::{ContextHandles, no_node_name};
-
 const STATUS: &str = "/api/mcp/status";
 const REFRESH: &str = "/api/mcp/refresh";
 const PENDING: &str = include_str!("../../../../tests/contracts/v3/mux_status_pending.json");
@@ -54,13 +53,31 @@ async fn inventory_state(world: &World) -> Result<FrontDoorState> {
     extensions.insert(
         NativeTools::new(registry, table, Arc::new(Unused)).with_external(world.backend.clone()),
     );
-    let mut handles = ContextHandles::new(None, ConfigEpoch::unpublished());
-    handles.serve_pool = Some(world.db.clone());
-    state.context = Arc::new(
-        handles
-            .install(extensions, GatewayMount::Native, no_node_name())
-            .await,
-    );
+    let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let context = |extensions| {
+        FamilyContext::new(ContextParts {
+            publisher: state.context.publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(world.db.clone()),
+            config: config.clone(),
+            home: world.home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher: config_publisher.clone(),
+            startup: None,
+            extensions,
+        })
+    };
+    let native = runtime::start(
+        &context(extensions.clone()),
+        "127.0.0.1",
+        GatewayMount::Native,
+        Arc::new(|| None),
+    )
+    .await;
+    extensions.insert(native);
+    state.context = Arc::new(context(extensions));
     Ok(state)
 }
 
@@ -153,7 +170,7 @@ async fn native_rest_inventory_is_passive_and_filters_before_cold_discovery() ->
 }
 
 #[tokio::test]
-async fn native_rest_schema_and_server_list_share_the_cached_inventory() -> Result<()> {
+async fn native_rest_server_list_refreshes_and_schema_uses_the_cache() -> Result<()> {
     let world = World::new().await?;
     let id = Uuid::from_u128(922);
     world.place(id, PROJECT, "inventory-cache").await?;
@@ -173,10 +190,9 @@ async fn native_rest_schema_and_server_list_share_the_cached_inventory() -> Resu
         json!({"success": true, "server": "inventory-cache", "name": "first_tool",
         "description": "First inventory", "inputSchema": {"type": "object"}})
     );
-    let cached = world.tool_ids(id).await?;
-    assert_eq!(cached.len(), 1);
+    assert_eq!(world.tool_ids(id).await?.len(), 1);
 
-    world.offer(&[tool("second_tool", "Must stay undiscovered")])?;
+    world.offer(&[tool("second_tool", "Refreshed inventory")])?;
     let (status, body) = inventory_request(
         &state,
         agent(PROJECT),
@@ -189,10 +205,16 @@ async fn native_rest_schema_and_server_list_share_the_cached_inventory() -> Resu
     assert_eq!(
         body,
         json!({"success": true, "tool_count": 1, "tools": [
-            tool("first_tool", "First inventory")
+            tool("second_tool", "Refreshed inventory")
         ]})
     );
+    let cached = world.tool_ids(id).await?;
+    assert_eq!(
+        cached.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["second_tool"]
+    );
 
+    world.offer(&[tool("third_tool", "Must stay undiscovered")])?;
     let (status, body) = inventory_request(
         &state,
         agent(PROJECT),
@@ -204,8 +226,23 @@ async fn native_rest_schema_and_server_list_share_the_cached_inventory() -> Resu
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
+        json!({"success": true, "server": "inventory-cache", "name": "second_tool",
+        "description": "Refreshed inventory", "inputSchema": {"type": "object"}})
+    );
+
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        SCHEMA,
+        None,
+        Some(json!({"server_id": id, "tool_name": "third_tool"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
         json!({"success": false, "error":
-        "Failed to get schema for second_tool on inventory-cache: Tool second_tool not found on server inventory-cache"})
+        "Failed to get schema for third_tool on inventory-cache: Tool third_tool not found on server inventory-cache"})
     );
     assert_eq!(world.tool_ids(id).await?, cached);
     world.backend.shutdown().await;
