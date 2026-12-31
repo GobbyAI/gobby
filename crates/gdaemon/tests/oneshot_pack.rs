@@ -117,12 +117,16 @@ fn callers_are_admitted_first() -> anyhow::Result<()> {
 }
 
 fn corpus_archive(directory: &Path, variant: &str) -> anyhow::Result<()> {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let code = "import sys\nfrom pathlib import Path\nfrom tests.contracts.recorder_v3_cli_fixtures import build_archive_fixture\nbuild_archive_fixture(Path(sys.argv[1]), sys.argv[2])";
+    python_archive_fixture(code, directory, variant)
+}
+
+fn python_archive_fixture(code: &str, path: &Path, argument: &str) -> anyhow::Result<()> {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixture = std::process::Command::new("uv")
         .args(["run", "--no-sync", "--offline", "python", "-B", "-c", code])
-        .arg(directory)
-        .arg(variant)
+        .arg(path)
+        .arg(argument)
         .current_dir(repo)
         .env_remove("DATABASE_URL")
         .env_remove("GOBBY_SCHEMA_TEST_DATABASE_URL")
@@ -131,7 +135,7 @@ fn corpus_archive(directory: &Path, variant: &str) -> anyhow::Result<()> {
         .output()?;
     anyhow::ensure!(
         fixture.status.success(),
-        "corpus archive fixture: {}",
+        "Python archive fixture: {}",
         String::from_utf8_lossy(&fixture.stderr)
     );
     Ok(())
@@ -141,7 +145,20 @@ fn corpus_archive(directory: &Path, variant: &str) -> anyhow::Result<()> {
 fn archive_goldens_replay() -> anyhow::Result<()> {
     pack_goldens::assert_all_cases_assigned(Path::new(env!("CARGO_MANIFEST_DIR")))?;
     for name in pack_goldens::ONE_SHOT_CASES {
-        let golden = cli_golden::CliGolden::load(name)?;
+        let mut golden = cli_golden::CliGolden::load(name)?;
+        if name == "cli_v1a_pack_archive" {
+            // The recorder aliased the fixed policy name when it matched the hub user.
+            let policy = "protected @run:hub_user@ database";
+            anyhow::ensure!(
+                golden.response.stderr.contains(policy),
+                "{name} policy text"
+            );
+            golden.response.stderr =
+                golden
+                    .response
+                    .stderr
+                    .replacen(policy, "protected gobby_test database", 1);
+        }
         assert!(
             golden.invocation.stdin.is_none(),
             "{name} requires a stdin fixture"
@@ -237,19 +254,20 @@ fn unpack_disposes_of_docker_volume_members_explicitly() -> anyhow::Result<()> {
     fs::create_dir_all(account.join(".gobby"))?;
     fs::write(account.join(".gobby/bootstrap.yaml"), b"{}\n")?;
 
-    let fixture = root.path().join("fixture");
     let member = "gobby/docker-volumes/fixture-volume.tar.gz";
-    fs::create_dir_all(fixture.join("gobby/docker-volumes"))?;
-    fs::write(fixture.join(member), b"isolated volume fixture\n")?;
     let archive = root.path().join("with-volume.tar.gz");
-    let tar = std::process::Command::new("tar")
-        .arg("-czf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&fixture)
-        .arg(member)
-        .output()?;
-    anyhow::ensure!(tar.status.success(), "volume archive fixture failed");
+    let code = r#"
+import io
+import sys
+import tarfile
+
+data = b"isolated volume fixture\n"
+with tarfile.open(sys.argv[1], "w:gz") as archive:
+    member = tarfile.TarInfo(sys.argv[2])
+    member.size = len(data)
+    archive.addfile(member, io.BytesIO(data))
+"#;
+    python_archive_fixture(code, &archive, member)?;
     let arguments = [
         "unpack".to_owned(),
         archive.display().to_string(),
