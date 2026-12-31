@@ -11,6 +11,7 @@ homepage = "https://gobby.ai"
 keywords = ["gobby", "database", "schema"]
 categories = ["command-line-utilities", "development-tools"]
 autotests = false
+publish = false
 
 [lib]
 name = "gobby_daemon"
@@ -83,7 +84,9 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "server", 
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 # No `stream` feature: it adds a package to the lock, and `Response::chunk` reads a body without it.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+ring = "0.17"
 rmcp = { version = "3.5", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client"] }
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 sse-stream = "=0.2.4"
 schemars = "1.2"
@@ -113,7 +116,8 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.29", default-features = false, features = ["user"] }
+nix = { version = "0.29", default-features = false, features = ["term", "user"] }
+serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 
 # The singleton's prior-PID observation: OpenProcess and a zero-timeout wait.
 [target.'cfg(windows)'.dependencies]
@@ -127,8 +131,6 @@ serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 time = { version = "0.3", features = ["parsing"] }
 assert_cmd = "2"
 tokio = { version = "1", features = ["test-util"] }
-# Ed25519 for the replay's send-time signed header vectors; already locked through rustls.
-ring = "0.17"
 gobby-client = { path = "../gclient" }
 gobby-code = { path = "../gcode" }
 gobby-ingress = { path = "../gingress", features = ["test-support"] }
@@ -152,6 +154,14 @@ path = "tests/code_index_children.rs"
 [[test]]
 name = "transcript_check"
 path = "tests/transcript_check/main.rs"
+
+[[test]]
+name = "release_scripts"
+path = "tests/release_scripts.rs"
+
+[[test]]
+name = "node_setup"
+path = "tests/node_setup.rs"
 
 [[test]]
 name = "mcp_external_dispatch"

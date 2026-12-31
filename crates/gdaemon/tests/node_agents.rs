@@ -36,6 +36,7 @@ use gobby_daemon::nodes::agents::{
     workspace,
 };
 use gobby_daemon::state::NodeServices;
+use gobby_terminals::control::{ControlError, SpawnPrepared};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
@@ -247,6 +248,55 @@ async fn host_epoch_commit_failure_does_not_publish_generation() -> Result<()> {
 }
 
 #[tokio::test]
+async fn stand_in_rejects_spawn_without_reservation() -> Result<()> {
+    let result = stand_in_spawn_with_reservation(None, None).await?;
+    assert!(
+        matches!(&result, Err(ControlError::Host { error, .. }) if error == "invalid_reservation"),
+        "expected invalid_reservation, got {result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stand_in_rejects_spawn_with_nonmatching_reservation() -> Result<()> {
+    let result =
+        stand_in_spawn_with_reservation(Some("unassigned-fixture-id"), Some("fixture-key")).await?;
+    assert!(
+        matches!(&result, Err(ControlError::Host { error, .. }) if error == "invalid_reservation"),
+        "expected invalid_reservation, got {result:?}"
+    );
+    Ok(())
+}
+
+async fn stand_in_spawn_with_reservation(
+    reservation_id: Option<&str>,
+    reserve_key: Option<&str>,
+) -> Result<Result<SpawnPrepared, ControlError>> {
+    use gobby_terminals::control::{ControlClient, SpawnRequest};
+
+    let home = tempfile::tempdir()?;
+    let _host = fake_gterm::FakeGterm::start(home.path()).await?;
+    let stream = tokio::net::UnixStream::connect(home.path().join("gterm-control.sock")).await?;
+    let mut client = ControlClient::new(stream);
+    client.hello(fake_gterm::TOKEN).await?;
+    Ok(client
+        .spawn(&SpawnRequest {
+            terminal_id: "reservation-fixture".into(),
+            spawn_key: "unreserved-attempt".into(),
+            argv: vec!["fake-provider".into()],
+            cwd: home.path().display().to_string(),
+            env: Default::default(),
+            clear_env: false,
+            cols: 80,
+            rows: 24,
+            commit_deadline_ms: 10_000,
+            reservation_id: reservation_id.map(str::to_owned),
+            reserve_key: reserve_key.map(str::to_owned),
+        })
+        .await)
+}
+
+#[tokio::test]
 async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
     use gobby_terminals::control::{ControlClient, SpawnRequest, WriteKind, WriteRequest};
     use serde_json::json;
@@ -257,7 +307,7 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
     let mut client = ControlClient::new(stream);
     client.hello(fake_gterm::TOKEN).await?;
     assert_eq!(client.list().await?.terminals, inventory);
-    let request = SpawnRequest {
+    let mut request = SpawnRequest {
         terminal_id: "new".into(),
         spawn_key: "stable-key".into(),
         argv: vec!["fake-provider".into()],
@@ -270,6 +320,9 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
         reservation_id: None,
         reserve_key: None,
     };
+    let reserved = client.reserve_observer("new", "stable-key").await?;
+    request.reservation_id = reserved["reservation_id"].as_str().map(str::to_owned);
+    request.reserve_key = Some("stable-key".into());
     let prepared = client.spawn(&request).await?;
     assert_eq!(prepared.terminal_id, "new");
     assert_eq!(prepared.spawn_key, "stable-key");
@@ -299,10 +352,13 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
         .await?;
     client.kill(&prepared.host_terminal_id, 0).await?;
     assert_eq!(client.list().await?.terminals, inventory);
+    let reserved = client.reserve_observer("aborted", "abort-key").await?;
     let aborted = client
         .spawn(&SpawnRequest {
             terminal_id: "aborted".into(),
             spawn_key: "abort-key".into(),
+            reservation_id: reserved["reservation_id"].as_str().map(str::to_owned),
+            reserve_key: Some("abort-key".into()),
             ..request
         })
         .await?;
@@ -329,6 +385,8 @@ fn workspace(root: &Path, reused: bool) -> WorkspaceRecord {
         created: !reused,
         #[cfg(unix)]
         removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
     }
 }
 

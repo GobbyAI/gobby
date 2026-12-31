@@ -88,24 +88,34 @@ pub(super) async fn send(
 fn outcome(result: wire::MergeResult) -> Option<MergeOutcome> {
     use wire::MergeOutcome as WireOutcome;
 
-    Some(match result.outcome {
-        WireOutcome::Merged => MergeOutcome::Merged {
-            merge_sha: result.merge_sha.filter(|sha| full_oid(sha))?,
-            target_head_sha: result.target_head_sha.filter(|sha| full_oid(sha))?,
-        },
-        WireOutcome::AlreadyMerged => MergeOutcome::AlreadyMerged {
-            target_head_sha: result.target_head_sha.filter(|sha| full_oid(sha))?,
-        },
-        WireOutcome::Conflict => MergeOutcome::Conflict {
+    let outcome = match (result.outcome, result.merge_sha, result.target_head_sha) {
+        (WireOutcome::Merged, Some(merge_sha), Some(target_head_sha))
+            if full_oid(&merge_sha) && full_oid(&target_head_sha) =>
+        {
+            MergeOutcome::Merged {
+                merge_sha,
+                target_head_sha,
+            }
+        }
+        (WireOutcome::AlreadyMerged, None, Some(target_head_sha)) if full_oid(&target_head_sha) => {
+            MergeOutcome::AlreadyMerged { target_head_sha }
+        }
+        (WireOutcome::Conflict, None, None) => MergeOutcome::Conflict {
             conflicted_files: result.conflicted_files,
         },
-        WireOutcome::TargetDirty => MergeOutcome::TargetDirty {
+        (WireOutcome::TargetDirty, None, None) => MergeOutcome::TargetDirty {
             dirty_paths: result.dirty_paths,
         },
-        WireOutcome::Busy => MergeOutcome::Busy,
-    })
+        (WireOutcome::Busy, None, None) => MergeOutcome::Busy,
+        _ => return None,
+    };
+    Some(outcome)
 }
 
 fn full_oid(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
+
+#[cfg(test)]
+#[path = "workspace_merge/tests.rs"]
+mod tests;

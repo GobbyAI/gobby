@@ -236,7 +236,7 @@ async fn warmup_shutdown_interrupts_a_retry_wait() {
 }
 
 #[tokio::test]
-async fn warmup_backoff_caps_resets_and_retries_on_a_new_epoch() {
+async fn warmup_backoff_caps_and_retries_provisioned_assets_at_the_deadline() {
     let mut delays = RetryDelay::new();
     assert_eq!(
         [(); 6].map(|()| delays.after_failure().as_secs()),
@@ -263,8 +263,19 @@ async fn warmup_backoff_caps_resets_and_retries_on_a_new_epoch() {
     .expect("the initial warmup must wait for missing local assets");
 
     fixture.provision_weights();
+    pause();
     fixture.epoch.revision += 1;
     config.send(fixture.epoch.clone()).unwrap();
+    advance(FIRST_RETRY - Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        runtime
+            .completed_warmups
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    advance(Duration::from_secs(1)).await;
+    resume();
     let ready = wait_for_status(&runtime, &settings, |status| {
         matches!(status, Some(SpeechStatus::Ready))
     })
@@ -272,5 +283,8 @@ async fn warmup_backoff_caps_resets_and_retries_on_a_new_epoch() {
 
     stop.send(()).unwrap();
     timeout(BOUND, task).await.unwrap().unwrap();
-    assert!(ready.is_ok(), "a new epoch should retry before backoff");
+    assert!(
+        ready.is_ok(),
+        "provisioned assets should load after the shared retry deadline"
+    );
 }

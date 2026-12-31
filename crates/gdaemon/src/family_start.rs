@@ -158,12 +158,26 @@ async fn prepare_from(
     if let Some(budget) = &pool.budget
         && let Some(name) = budget.degraded
     {
+        let resolution = &budget.resolution;
+        let limits = resolution.native_control_pools;
+        let serving = resolution
+            .native_pool_max_size
+            .max(gobby_core::database_concurrency::BOOTSTRAP_POOL_SIZE);
+        let allocation = if limits.active == 0 {
+            format!("one shared pool capped at {serving}")
+        } else {
+            format!(
+                "serve {serving}, active {}, terminal writes {}, terminal authority {}",
+                limits.active, limits.terminal_writes, limits.terminal_authority,
+            )
+        };
         start_warning(
             &mut start_warnings,
             format!(
-                "the native pool budget is {} connections, below 8; {name} is degraded and \
-                 each native pool keeps its share of {}",
-                budget.native_budget, budget.share
+                "{name} degraded: database_concurrency.native_pool_share={} has an available \
+                 native budget of {} connections; starting with {allocation}. Review \
+                 database_concurrency.pool_max_size and database_concurrency.native_pool_max_size.",
+                budget.share, budget.native_budget,
             ),
         );
     }

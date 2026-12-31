@@ -27,7 +27,7 @@ pub(super) async fn resolve_project(
         checkout_root(&expanded).await?
     };
     if !create {
-        let projects = daemon.projects().await.map_err(|e| daemon_reason(&e))?;
+        let projects = daemon.projects(None).await.map_err(|e| daemon_reason(&e))?;
         for project in projects {
             if let Some(checkout) = &project.checkout {
                 if fs::canonicalize(&checkout.root_path).await.ok().as_ref() == Some(&root) {

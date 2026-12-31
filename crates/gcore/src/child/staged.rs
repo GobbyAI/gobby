@@ -11,7 +11,10 @@ use super::run::{exited_outcome, finished};
 use super::{CancelSignal, Captured, ChildError, Cleanup, LeaderExit, RunOutcome, RunSpec};
 
 mod feed;
+mod gate;
 mod tap;
+
+use gate::{StageRest, arm, stage_event};
 pub(super) use tap::LineTap;
 
 /// A predicate on complete stdout lines, including the terminating newline.
@@ -157,50 +160,4 @@ pub(super) async fn run_shared(
             cleanup,
         },
     }
-}
-
-struct StageWait {
-    deadline: Instant,
-    matched: oneshot::Receiver<()>,
-    release: oneshot::Sender<()>,
-}
-
-async fn stage_event(wait: &mut Option<StageWait>) -> Result<(), StageCause> {
-    let Some(wait) = wait else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        biased;
-        () = tokio::time::sleep_until(wait.deadline.into()) => Err(StageCause::BoundExpired),
-        result = &mut wait.matched => result.map_err(|_| StageCause::StdoutEnded),
-    }
-}
-
-struct StageRest {
-    bytes: Vec<u8>,
-    release: oneshot::Receiver<()>,
-}
-
-fn arm(
-    stage: StagedInput,
-    deadline: Instant,
-) -> (Option<StageWait>, Option<LineTap>, Option<StageRest>) {
-    let (notify, matched) = oneshot::channel();
-    let (release, gate) = oneshot::channel();
-    let deadline = Instant::now()
-        .checked_add(stage.bound)
-        .unwrap_or(deadline)
-        .min(deadline);
-    (
-        Some(StageWait {
-            deadline,
-            matched,
-            release,
-        }),
-        Some(LineTap::new(stage.matches, stage.line_limit, notify)),
-        Some(StageRest {
-            bytes: stage.rest,
-            release: gate,
-        }),
-    )
 }

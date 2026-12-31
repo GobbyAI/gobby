@@ -65,6 +65,8 @@ pub struct OperatorIoInputs {
     pub telegram_adapter: Option<Arc<TelegramAdapterBuilder>>,
     /// The chat behind comms sessions. Without one, no press answers a decision.
     pub chat_backend: Option<Arc<ChatRuntime>>,
+    /// Speech supplied by the native daemon for completed Telegram replies.
+    pub telegram_reply_speech: Option<Arc<dyn super::chat_sessions::TelegramReplySpeech>>,
     /// Where the browser hears that messages changed. Without one, nobody is told.
     pub publisher: Option<Arc<dyn FramePublisher>>,
 }

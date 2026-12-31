@@ -258,6 +258,7 @@ async fn exercise_socket_root(url: &str) -> Result<()> {
         reused: false,
         created: false,
         removal_witness: None,
+        stale_removal: None,
     };
     seed_worktree(&pool, machine, project, user, run, child, &worktree).await?;
     pool.rebind_fence(WriteFence::new(DEPLOYMENT, 1));
@@ -512,6 +513,7 @@ async fn exercise_worktree_retirement(url: &str) -> Result<()> {
         reused: false,
         created: false,
         removal_witness: None,
+        stale_removal: None,
     };
     workspace::create(&worktree).await?;
     workspace::observe_created(&mut worktree).await;

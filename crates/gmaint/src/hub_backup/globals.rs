@@ -195,5 +195,7 @@ pub(super) async fn apply(
             None,
         )
         .await
-        .map_err(|failure| failure.shown("Docker psql globals restore"))
+        .map_err(|failure| {
+            failure.shown_for_database("Docker psql globals restore", &target.database_url)
+        })
 }

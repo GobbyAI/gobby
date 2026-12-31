@@ -13,7 +13,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -250,12 +249,12 @@ pub struct EpochSnapshot {
 }
 
 pub struct PostgresEpochAuthority {
-    pool: gobby_core::postgres_pool::Pool,
+    pool: Arc<gobby_core::postgres_pool::Pool>,
 }
 
 impl PostgresEpochAuthority {
-    pub fn new(pool: gobby_core::postgres_pool::Pool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<Arc<gobby_core::postgres_pool::Pool>>) -> Self {
+        Self { pool: pool.into() }
     }
 }
 

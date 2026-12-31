@@ -146,6 +146,7 @@ fn largest_share_degrades_without_overflowing_the_budget() {
     let budget = resolve(stored, 123).expect("the largest share is valid");
     assert_eq!(budget.share, u32::MAX);
     assert_eq!(budget.native_budget, 24);
-    assert_eq!(budget.resolution.native_pool_max_size, 8);
+    assert_eq!(budget.resolution.native_pool_max_size, 2);
+    assert_eq!(budget.resolution.native_control_pools.active, 14);
     assert_eq!(budget.degraded, Some("database_pool"));
 }

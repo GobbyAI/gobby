@@ -28,6 +28,8 @@ mod preflight;
 #[path = "expansion_recovery/tools.rs"]
 mod tools;
 
+#[path = "expansion_recovery/compile_logs.rs"]
+mod compile_logs;
 #[path = "expansion_recovery/model_context.rs"]
 mod model_context;
 

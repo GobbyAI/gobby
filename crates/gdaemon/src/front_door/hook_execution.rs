@@ -54,6 +54,7 @@ mod failures;
 pub mod lanes;
 mod lifecycle_route;
 mod mail_effects;
+pub(crate) mod node_checkout;
 mod origin;
 mod pending_messages;
 mod ports;
@@ -84,10 +85,11 @@ use steps::{CodexReads, Translator, bare, forces_continue};
 use transcript_reads::refused_read;
 
 /// The adapter execution binding over the daemon's handles.
+#[derive(Clone)]
 pub struct HookExecution {
     context: FamilyContext,
-    door: OnceLock<DoorLanes>,
-    mailbox_reservations: PendingMessageReservations,
+    door: Arc<OnceLock<DoorLanes>>,
+    mailbox_reservations: Arc<PendingMessageReservations>,
 }
 
 /// What every delivery of one door shares: the lanes, and the manager that remembers a held
@@ -176,8 +178,8 @@ impl HookExecution {
     pub fn new(context: FamilyContext) -> Self {
         Self {
             context,
-            door: OnceLock::new(),
-            mailbox_reservations: PendingMessageReservations::default(),
+            door: Arc::default(),
+            mailbox_reservations: Arc::default(),
         }
     }
 
@@ -487,6 +489,14 @@ impl HookExecution {
         } else {
             None
         };
+        node_checkout::bind_session_project(
+            &rows,
+            scope,
+            header.as_deref(),
+            &envelope,
+            replay_row.as_ref(),
+        )
+        .await?;
         let saved_result = match kind {
             AdapterKind::ClaudeCode if is_post_tool(&envelope.hook_type) => {
                 let agent = verified_agent.as_ref();
@@ -852,7 +862,9 @@ impl HookExecution {
                 );
             }
             let notice = if live {
-                self.window_notice(&pool, &adapter, row.as_ref()).await
+                let raised = crate::hook_handlers::event_time(&event);
+                self.window_notice(&pool, &adapter, row.as_ref(), raised)
+                    .await
             } else {
                 None
             };

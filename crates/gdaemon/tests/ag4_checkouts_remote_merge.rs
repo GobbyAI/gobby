@@ -384,16 +384,16 @@ async fn run_case(db: &TestDb, case: &Value, guard: Guard) -> Result<()> {
     }
 
     let mut expected_result = materialize(&case["expect"]["result"])?;
-    if let Some(error) = expected_result["error"].as_str() {
-        if error.contains("@uuid:1@") {
-            let field = if input["tool"] == "merge_clone" {
-                "clone_id"
-            } else {
-                "worktree_id"
-            };
-            let reference = input["args"][field].as_str().context("unknown reference")?;
-            expected_result["error"] = json!(error.replace("@uuid:1@", reference));
-        }
+    if let Some(error) = expected_result["error"].as_str()
+        && error.contains("@uuid:1@")
+    {
+        let field = if input["tool"] == "merge_clone" {
+            "clone_id"
+        } else {
+            "worktree_id"
+        };
+        let reference = input["args"][field].as_str().context("unknown reference")?;
+        expected_result["error"] = json!(error.replace("@uuid:1@", reference));
     }
     ensure!(
         result == expected_result,

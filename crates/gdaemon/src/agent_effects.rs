@@ -100,7 +100,12 @@ impl MachineEffects for AgentEffects {
                 WorkspaceMode::Clone => "clone",
             };
             let frame: wire::CommandFrame = serde_json::from_value(json!({"type":"command","v":wire::CONTRACT_VERSION,"request_id":id,"command":"workspace.remove","payload":{"project_id":request.project_id,"mode":mode,"path":request.path,"branch_name":request.branch_name,"source_root":request.source_root,"force":request.force,"force_delete_branch":request.force_delete_branch,"merged_into":request.merged_into}})).map_err(|_| failure("invalid_request", Some(DeliveryStage::None)))?;
-            match tokio::time::timeout(Duration::from_secs(30), sender.request(id, frame)).await {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                sender.request(id, frame),
+            )
+            .await
+            {
                 Ok(Some(wire::ReplyFrame::Ok(reply))) => match reply.result {
                     wire::ReplyResult::Remove(result) => Ok(match result.outcome {
                         wire::RemoveOutcome::Removed => RemoveOutcome::Removed,
