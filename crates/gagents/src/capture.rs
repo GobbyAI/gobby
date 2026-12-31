@@ -624,12 +624,68 @@ pub(crate) async fn end_stopped_run_in(
     stopped: &StoppedTerminal,
 ) -> Result<Option<EndedRun>, RunReadError> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
-    let ended = end_run(tx, sessions, request, &error, None, None, EndBinding::Run).await?;
-    Ok(ended.map(|(status, ended_here, _)| EndedRun {
+    let admission = EndAdmission {
+        run: None,
+        binding: EndBinding::Run,
+        classified_provider_error: false,
+        check_eligibility: false,
+    };
+    let ended = end_run(
+        tx,
+        sessions,
+        request,
+        &error,
+        None,
+        admission,
+        &mut async || true,
+    )
+    .await?;
+    Ok(match ended {
+        EndResult::Stored(status, ended_here, _) => Some(EndedRun {
+            status,
+            ended_here,
+            effect: stopped.effect,
+        }),
+        EndResult::Missing | EndResult::Ineligible => None,
+    })
+}
+
+/// Finish an admitted watchdog intent and recheck a terminal-less ending under the run lock.
+pub(crate) async fn end_watchdog_run(
+    pool: &Pool,
+    sessions: StatusSink,
+    request: &RunTermination<'_>,
+    stopped: &StoppedTerminal,
+    admission: EndAdmission<'_>,
+    still_eligible: &mut impl AsyncFnMut() -> bool,
+) -> Result<EndedRun, StopFailure> {
+    let captured = if admission.classified_provider_error {
+        None
+    } else {
+        stopped.captured.as_deref()
+    };
+    let error = error_text(request.intent.reason, captured);
+    let (status, ended_here, _) = pool
+        .fenced_transaction(None, async move |tx| {
+            end_run(
+                tx,
+                sessions,
+                request,
+                &error,
+                None,
+                admission,
+                still_eligible,
+            )
+            .await
+        })
+        .await
+        .map_err(StopFailure::Ending)?
+        .into_stored()?;
+    Ok(EndedRun {
         status,
         ended_here,
         effect: stopped.effect,
-    }))
+    })
 }
 
 /// The status the run ends with, whether this call stored it and the ended row's facts, or

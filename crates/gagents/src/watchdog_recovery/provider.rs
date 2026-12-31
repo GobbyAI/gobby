@@ -581,7 +581,6 @@ impl NativeRecovery<'_> {
             Some(ProviderEnding {
                 startup: Some(attempt),
                 error: &error,
-                quota: action == ProviderAction::FailQuota,
             }),
             &mut still_eligible,
         )
@@ -653,11 +652,6 @@ impl NativeRecovery<'_> {
                     ProviderAction::WaitForInteractiveComposer { .. }
                     | ProviderAction::BlockInteractiveCapacity => return Applied::Refused,
                 };
-                let quota = observed.source == "codex"
-                    && observed
-                        .snapshot
-                        .and_then(|snapshot| snapshot.current_provider_error())
-                        .is_some_and(|error| error.reason() == "usage_limit_exceeded");
                 let diagnostic = match action {
                     ProviderAction::FailQuota
                     | ProviderAction::FailProvider
@@ -669,7 +663,6 @@ impl NativeRecovery<'_> {
                 let provider = diagnostic.as_deref().map(|error| ProviderEnding {
                     startup: None,
                     error,
-                    quota,
                 });
                 let mut guard = async || still_eligible(action).await;
                 match finish_idle_run(self.execution, self.run, failure, provider, &mut guard).await

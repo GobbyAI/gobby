@@ -25,6 +25,8 @@ use super::*;
 mod process_stops;
 #[path = "stops.rs"]
 mod stops;
+#[path = "watchdog_writes.rs"]
+mod watchdog_writes;
 
 use process_stops::NO_PROCESSES;
 
