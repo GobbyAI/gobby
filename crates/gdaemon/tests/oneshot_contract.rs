@@ -60,6 +60,18 @@ const AGENT_TOKEN: &str = "GOBBY_AGENT_API_TOKEN";
 const TOKEN_VALUE: &str = "do-not-print-this-agent-token";
 const UNFILLED: &str = "is not ported yet";
 
+#[test]
+fn memory_backup_requires_a_local_output_before_opening_the_hub() -> anyhow::Result<()> {
+    let hub = Hub::listening()?;
+    let output = hub.run(&["memory-backup"], None)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--output"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(!hub.was_contacted()?);
+    Ok(())
+}
+
 /// A home whose hub address is a listener that this test owns.
 struct Hub {
     home: TempDir,
