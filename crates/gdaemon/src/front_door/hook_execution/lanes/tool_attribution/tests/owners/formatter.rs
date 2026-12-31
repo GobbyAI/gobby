@@ -79,7 +79,9 @@ async fn next_edit(
 }
 
 async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>> {
-    let direct_codex = case == "codex-rustfmt";
+    const ADD_FILE_CALL: &str = "fixture-add-file";
+    let chained_codex = case == "codex-chained-formatter";
+    let direct_codex = chained_codex || case == "codex-rustfmt";
     let source = if direct_codex {
         SessionSource::Codex
     } else {
@@ -165,6 +167,9 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         let call = bindings
             .remove(&format!("claude:{CALL}"))
             .context("fixture tool binding")?;
+        if chained_codex {
+            bindings.insert(format!("codex:{ADD_FILE_CALL}"), call.clone());
+        }
         bindings.insert(format!("codex:{CALL}"), call);
         fs::create_dir(fixture.root.join("nested"))?;
     }
@@ -195,17 +200,33 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         epoch: EpochScope::Local,
         deadline: std::time::Instant::now() + Duration::from_secs(30),
     };
-    let edit = event(
-        &fixture,
-        source,
+    let edit_input = if chained_codex {
+        let path = fixture.root.join(owned_path);
+        let path = path.to_str().context("absolute patch path")?;
+        json!({
+            "tool_name": "apply_patch",
+            "tool_input": format!("*** Begin Patch\n*** Add File: {path}\n+{before}*** End Patch"),
+        })
+    } else {
         json!({
             "tool_name": "Edit", "canonical_structured_mutation": true,
             "canonical_edit_file_paths": [owned_path],
             "tool_input": {"file_path": owned_path}
-        }),
-    )?;
+        })
+    };
+    let mut edit = event(&fixture, source, edit_input)?;
     let mut failures = Vec::new();
     fixture.write(owned_path, before)?;
+    if chained_codex {
+        edit.data
+            .insert("verification_execution_id".into(), json!(ADD_FILE_CALL));
+        lanes
+            .tool_attribution(LOCAL)
+            .services
+            .normalize(EpochScope::Local, &mut edit)
+            .await
+            .map_err(|_| anyhow::anyhow!("Add File normalization failed"))?;
+    }
     edits.record_file_mutation(scope, &edit, true).await?;
     assert!(
         fixture
@@ -213,9 +234,31 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
             .await?
             .get(owned_path)
             .is_some_and(|entry| entry.digest.as_ref() == Some(&blob(before))),
-        "{case} edit"
+        "{case} initial file mutation did not receive edit credit"
     );
-    let shell_input = if direct_codex {
+    let shell_input = if chained_codex {
+        let reads = "sed -n '1,2p' owned.rs; gcode symbol-at owned.rs:1; rg -n untouched . | head";
+        let mut read = event(
+            &fixture,
+            source,
+            json!({"tool_name": "exec_command", "tool_input": {"cmd": reads, "workdir": root}}),
+        )?;
+        read.event_type = HookEventType::BeforeTool;
+        lanes
+            .tool_attribution(LOCAL)
+            .services
+            .normalize(EpochScope::Local, &mut read)
+            .await
+            .map_err(|_| anyhow::anyhow!("read-only prefix normalization failed"))?;
+        assert_eq!(
+            read.data["canonical_read_only"], true,
+            "formatter prefix must be proven read-only"
+        );
+        json!({
+            "tool_name": "exec_command",
+            "tool_input": {"cmd": format!("{reads}; cargo fmt -p probe"), "workdir": root},
+        })
+    } else if direct_codex {
         json!({
             "tool_name": "exec_command",
             "tool_input": {"cmd": format!("rustfmt {owned_path}"), "workdir": root},
@@ -240,6 +283,16 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         .normalize(EpochScope::Local, &mut shell)
         .await
         .map_err(|_| anyhow::anyhow!("normalization failed for {case}"))?;
+    if chained_codex {
+        assert_eq!(
+            shell.data["canonical_formatter_mutation"], true,
+            "the chain must retain the formatter marker"
+        );
+        assert_ne!(
+            shell.data["canonical_mixed_formatter_mutation"], true,
+            "read-only neighbors must preserve formatter-only attribution"
+        );
+    }
     if case == "unbound" {
         let mut state = fixture.variables(OWNER).await?;
         state["task_tool_bindings"] = Value::Null;
@@ -293,10 +346,11 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
     }
     let claimed = fixture.claimed().await?;
     let expected = blob(after);
-    let keep = matches!(
-        case,
-        "formatter" | "codex-rustfmt" | "cd" | "status" | "redirect" | "pipe"
-    );
+    let keep = chained_codex
+        || matches!(
+            case,
+            "formatter" | "codex-rustfmt" | "cd" | "status" | "redirect" | "pipe"
+        );
     if claimed
         .get(owned_path)
         .is_some_and(|entry| entry.digest.as_ref() == Some(&expected))
@@ -338,6 +392,13 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         }
     }
     Ok(failures)
+}
+
+#[tokio::test]
+async fn codex_chained_formatter_keeps_native_add_file_credit() -> anyhow::Result<()> {
+    let failures = formatter_case("codex-chained-formatter", "").await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
 }
 
 #[tokio::test]
