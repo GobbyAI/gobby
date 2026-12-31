@@ -1,9 +1,10 @@
 //! Bounded 6.4 replay: ordinary JSONL backup/restore on one synthetic project.
-use std::{fs, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 use anyhow::Result;
 use assert_cmd::Command;
 use gobby_core::{
+    postgres::connect_readwrite_without_grant,
     postgres_pool::{Pool, PoolSettings},
     write_fence::WriteFence,
 };
@@ -28,6 +29,48 @@ fn private_home() -> std::io::Result<tempfile::TempDir> {
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
     builder.tempdir()
+}
+
+fn tasks_backup_command(home: &Path, url: &str, target: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gdaemon"));
+    command
+        .arg("tasks-backup")
+        .arg("--output")
+        .arg(target)
+        .env_remove("GOBBY_AGENT_RUN_ID")
+        .env_remove("GOBBY_MANAGED_EXECUTION_ID")
+        .env_remove("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
+        .env_remove("GOBBY_AGENT_API_TOKEN")
+        .env("GOBBY_HOME", home)
+        .env("GOBBY_DATABASE_URL", url)
+        .timeout(Duration::from_secs(30));
+    command
+}
+
+#[test]
+fn tasks_backup_one_shot_refuses_disabled_configuration() -> Result<()> {
+    let Some(database) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    let result = (|| {
+        let home = private_home()?;
+        let target = home.path().join("disabled.jsonl");
+        let mut client = connect_readwrite_without_grant(database.url())?;
+        client.execute(
+            "INSERT INTO config_store (key, value) VALUES ('gobby-tasks.enabled', 'false')
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            &[],
+        )?;
+        tasks_backup_command(home.path(), database.url(), &target)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr("Error: gobby-tasks is disabled in configuration\n");
+        assert!(!target.exists());
+        Ok::<(), anyhow::Error>(())
+    })();
+    database.teardown()?;
+    result
 }
 
 #[test]
@@ -68,21 +111,7 @@ fn tasks_backup_one_shot_exports_the_requested_scope() -> Result<()> {
         let output = home.path().join("explicit tasks.jsonl");
         fs::write(&output, b"previous contents")?;
 
-        let command = || {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_gdaemon"));
-            command
-                .arg("tasks-backup")
-                .arg("--output")
-                .arg(&output)
-                .env_remove("GOBBY_AGENT_RUN_ID")
-                .env_remove("GOBBY_MANAGED_EXECUTION_ID")
-                .env_remove("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
-                .env_remove("GOBBY_AGENT_API_TOKEN")
-                .env("GOBBY_HOME", home.path())
-                .env("GOBBY_DATABASE_URL", database.url())
-                .timeout(Duration::from_secs(30));
-            command
-        };
+        let command = || tasks_backup_command(home.path(), database.url(), &output);
         command()
             .args(["--project-id", PROJECT])
             .assert()

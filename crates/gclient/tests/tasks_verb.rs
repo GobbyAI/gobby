@@ -204,6 +204,35 @@ async fn tasks_backup_dispatches_defaults_and_explicit_paths_offline() {
         fs::read_to_string(path).expect("caller-relative output"),
         format!("--project-id\n{PROJECT}\n")
     );
+
+    let marker = project.path().join(".gobby/project.json");
+    fs::write(&marker, [0xff]).expect("undecodable project marker");
+    let blocked = context.cwd.join("blocked.jsonl");
+    let invalid = run(
+        &["tasks".into(), "backup".into(), "--output".into(), "blocked.jsonl".into()],
+        &context,
+    )
+    .await;
+    assert_eq!(invalid.exit, 1);
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(
+        invalid.stderr,
+        "Error: .gobby/project.json is not valid UTF-8\n"
+    );
+    assert!(!blocked.exists(), "invalid scope must not invoke the child");
+
+    fs::remove_file(marker).expect("remove the isolated project marker");
+    let all = run(
+        &["tasks".into(), "backup".into(), "--output".into(), "all.jsonl".into()],
+        &context,
+    )
+    .await;
+    assert_eq!(all.exit, 0, "{}", all.stderr);
+    assert_eq!(all.stdout, "Backed up 7 tasks\n");
+    assert_eq!(
+        fs::read_to_string(context.cwd.join("all.jsonl")).expect("projectless output"),
+        "\n\n"
+    );
 }
 
 #[tokio::test]
