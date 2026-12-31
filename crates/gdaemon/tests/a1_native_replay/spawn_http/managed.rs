@@ -155,7 +155,8 @@ fn spawn_http_waits_for_a_queued_run_to_start() {
                     .db
                     .query_one(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-                         WHERE application_name = $1 AND query_start > $2 AND state = 'idle'
+                         WHERE datname = current_database() AND application_name = $1
+                         AND query_start > $2 AND state = 'idle'
                          AND query = 'SELECT status, pid FROM agent_runs WHERE id = $1')",
                         &[&TEST_POOL, &observed_at],
                     )

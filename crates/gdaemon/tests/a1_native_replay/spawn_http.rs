@@ -652,7 +652,8 @@ async fn wait_for_idle_pool(db: &Client) -> Result<(), String> {
             let active: i64 = db
                 .query_one(
                     "SELECT count(*) FROM pg_stat_activity
-                     WHERE application_name = $1 AND state <> 'idle'",
+                     WHERE datname = current_database() AND application_name = $1
+                     AND state <> 'idle'",
                     &[&TEST_POOL],
                 )
                 .await?
