@@ -163,8 +163,9 @@ fn an_unknown_rtk_option_marks_a_mutation_and_never_a_read() {
 
 /// The facts of a call that name a file or a folder, or that describe a read.
 fn authority_facts(data: &Map<String, Value>) -> Vec<&str> {
-    data.keys()
-        .map(String::as_str)
+    data.iter()
+        .filter(|(_, value)| **value != json!([])) // Every shell call has a list of its reads.
+        .map(|(key, _)| key.as_str())
         .filter(|key| key.starts_with("canonical_"))
         .filter(|key| {
             ["_path", "_paths", "_roots", "_cwds"]
