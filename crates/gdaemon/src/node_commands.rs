@@ -59,6 +59,7 @@ pub(crate) mod checkout_read;
 mod frame_dispatch;
 pub mod skills;
 mod workspace;
+pub mod workspace_actions;
 pub mod workspace_bind;
 
 pub use workspace::{
