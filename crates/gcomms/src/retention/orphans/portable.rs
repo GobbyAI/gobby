@@ -10,7 +10,8 @@
 //!
 //! Named differences: a file that a row still names is kept, a missing or linked directory
 //! is neither created nor swept, and linked entries stay, as on Unix. A file with more than
-//! one hard link stays too, and so does one that another process holds against reading.
+//! one hard link stays too, and so does one that cannot be opened for reading, by its access
+//! rights or because another process holds it.
 
 use std::io;
 use std::path::Path;

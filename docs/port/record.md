@@ -12333,6 +12333,6 @@ Deliberate differences from Python (coordinator rulings, December 30, 2026; to b
 - A file with more than one hard link stays on Windows. Python and the native Unix sweep remove it. No attachment writer makes hard links, and nothing is lost.
 - A file that a message row still names stays, as in the native Unix sweep (#27551). Python removes it by age alone.
 - A missing storage directory is not created, and one that is a link is not swept.
-- An aged file that another process holds against reading is skipped. Python fails to remove it and ends the pass.
+- An aged file that cannot be opened for reading stays. Python needs only its attributes: it removes a file whose contents this user may not read, and fails and ends the pass on one that another process holds.
 
 Owed before the sweep is active on Windows: its Windows tests, and either proof that no other user can replace entries in the storage directory, or a removal through the same file handle whose age was checked.
