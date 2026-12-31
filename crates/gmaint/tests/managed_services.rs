@@ -357,7 +357,7 @@ async fn restart_policy_is_persisted_before_updating_docker()
     fs::write(services.join("docker-compose.services.yml"), COMPOSE)?;
     let bootstrap = home.join("bootstrap.yaml");
     let local = format!(
-        "files_home: {}\ndatabase_url: postgresql://example:example@127.0.0.1:1/example\n",
+        "files_home: {}\ndatabase_url: postgresql://example:synthetic-policy-secret@127.0.0.1:1/example\n",
         home.display()
     );
     fs::write(&bootstrap, &local)?;
@@ -381,7 +381,13 @@ while IFS= read -r line; do
 done < docker-compose.yml
 test "$count" = 3 || exit 97
 printf '%s' "$3" > applied
-test ! -f refuse || exit 19
+if test -f refuse; then
+    printf '%s\n' 'stdout fallback'
+    if test ! -f only-stdout; then
+        printf '%s\n' 'managed container unavailable: synthetic-policy-secret' >&2
+    fi
+    exit 19
+fi
 "#,
     )?;
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o700))?;
@@ -402,11 +408,21 @@ test ! -f refuse || exit 19
         .await
         .expect_err("the fake Docker update must fail");
     assert!(error.contains("19"), "{error}");
+    assert!(error.contains("managed container unavailable"), "{error}");
+    assert!(!error.contains("synthetic-policy-secret"));
+    assert!(!error.contains("stdout fallback"));
     assert_eq!(fs::read_to_string(&manifest)?, COMPOSE);
     assert_eq!(
         fs::read_to_string(services.join("applied"))?,
         "unless-stopped"
     );
+
+    fs::write(services.join("only-stdout"), [])?;
+    let error = installer
+        .set_restart_policy(true, &cancel)
+        .await
+        .expect_err("the fake Docker update must still fail");
+    assert!(error.contains("stdout fallback"), "{error}");
 
     fs::write(&bootstrap, format!("{local}datastore_mode: remote\n"))?;
     fs::remove_file(services.join("applied"))?;

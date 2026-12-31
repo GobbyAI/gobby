@@ -6,6 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use gobby_core::bootstrap::DatastoreMode;
+use gobby_core::degradation::{redact_database_diagnostic, redact_terminal_output};
 use gobby_core::durable_file::FileLock;
 use gobby_core::files_home::held_folder::HeldFolder;
 use gobby_core::local_api_key::publish_bootstrap_expecting;
@@ -40,7 +41,7 @@ impl Services {
         )
         .await?;
         let home = HeldFolder::hold(&self.home).map_err(|error| error.to_string())?;
-        read_bootstrap(&home)?;
+        let (_, bootstrap) = read_bootstrap(&home)?;
         let directory = self.install_assets(&home, &services)?;
         if cancel.is_cancelled() {
             return Err("Interrupted before saving the managed restart policy".into());
@@ -78,10 +79,24 @@ impl Services {
                 DockerError::Failed(error) => saved(&format!("Docker update failed: {error}")),
             })?;
         if output.code != 0 {
-            return Err(saved(&format!(
-                "Docker update exited with status {}",
-                output.code
-            )));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let reason = if stderr.trim().is_empty() {
+                &stdout
+            } else {
+                &stderr
+            };
+            let reason = redact_database_diagnostic(
+                reason,
+                bootstrap.database_url.as_deref().unwrap_or_default(),
+            );
+            let detail = compose::printable(&redact_terminal_output(&reason));
+            let mut status = format!("Docker update exited with status {}", output.code);
+            if !detail.is_empty() {
+                status.push_str(": ");
+                status.push_str(&detail);
+            }
+            return Err(saved(&status));
         }
         Ok(())
     }
