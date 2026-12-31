@@ -12349,3 +12349,9 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### #27607 Checkout metadata copies
+
+Native worktree creation, including the worktree hook, and local clone creation use the D63 metadata guard. The admitted source project ID and the copy come from one bounded read of committed bytes. The source guard is released before the destination write.
+
+The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock sidecar, and pending or unsafe recovery. Python reads the source file directly (`src/gobby/utils/project_context.py:448–456`), follows readable links, and treats a dangling `project.json` link as absent. Native worktree and clone creation use their existing rollback paths when the guard refuses.
