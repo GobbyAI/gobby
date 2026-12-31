@@ -3,9 +3,12 @@ use std::io::{self, Write as _};
 use super::{click_error, field, invalid_response, lookup, stdout, tool, DAYS_OPTION};
 use crate::command::{
     click::{Arguments, Click, ValueOption},
-    operator::{escape_terminal_text, OperatorClient, OperatorOutput},
+    operator::{
+        escape_terminal_text,
+        tasks::{resolve_task, Resolution},
+        OperatorClient, OperatorOutput,
+    },
     operator_dispatch::OperatorContext,
-    tasks::{resolve_task, Resolution},
     CommandError,
 };
 use serde_json::json;
