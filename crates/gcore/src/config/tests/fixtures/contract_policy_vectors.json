@@ -2468,6 +2468,22 @@
       "activation": "live",
       "export": "plain",
       "identityField": null,
+      "key": "hub_backup.volume_restart_health_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
+      "key": "hub_backup.volume_stop_grace_seconds",
+      "public": "plain",
+      "removed": false
+    },
+    {
+      "activation": "live",
+      "export": "plain",
+      "identityField": null,
       "key": "import_mcp_server.candidates",
       "public": "plain",
       "removed": false
