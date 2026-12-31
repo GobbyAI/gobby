@@ -6,9 +6,7 @@ pub(super) mod sender_label;
 use std::sync::Arc;
 
 use gobby_comms::adapter::AdapterError;
-use gobby_comms::attachments::{
-    BindingComms, BindingError, BindingSession, ConversationBindings, TranscriptPoint,
-};
+use gobby_comms::attachments::{BindingComms, BindingError, BindingSession, ConversationBindings};
 use gobby_comms::decision_store::HubDecisionStore;
 use gobby_comms::model::{ChannelConfig, CommsMessage, Direction};
 use gobby_comms::outbound::SessionFacts;
@@ -400,7 +398,6 @@ impl BindingComms for TelegramPublisher {
         channel_id: Uuid,
         conversation_id: &'a str,
         session_id: Option<Uuid>,
-        start: Option<TranscriptPoint>,
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
@@ -409,7 +406,6 @@ impl BindingComms for TelegramPublisher {
                 channel_id,
                 conversation_id,
                 session_id,
-                start,
                 retire_sessions,
             )
             .await
@@ -422,10 +418,11 @@ impl BindingComms for TelegramPublisher {
         Box::pin(async { Ok(()) })
     }
 
-    fn transcript_point<'a>(&'a self, path: &'a str) -> BoxFut<'a, Option<TranscriptPoint>> {
+    fn transcript_offset<'a>(&'a self, path: &'a str) -> BoxFut<'a, u64> {
         Box::pin(async move {
-            let metadata = tokio::fs::metadata(path).await.ok()?;
-            Some(TranscriptPoint::end_of(&metadata))
+            tokio::fs::metadata(path)
+                .await
+                .map_or(0, |metadata| metadata.len())
         })
     }
 }

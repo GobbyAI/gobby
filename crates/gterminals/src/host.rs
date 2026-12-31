@@ -249,12 +249,12 @@ pub struct EpochSnapshot {
 }
 
 pub struct PostgresEpochAuthority {
-    pool: gobby_core::postgres_pool::Pool,
+    pool: Arc<gobby_core::postgres_pool::Pool>,
 }
 
 impl PostgresEpochAuthority {
-    pub fn new(pool: gobby_core::postgres_pool::Pool) -> Self {
-        Self { pool }
+    pub fn new(pool: impl Into<Arc<gobby_core::postgres_pool::Pool>>) -> Self {
+        Self { pool: pool.into() }
     }
 }
 

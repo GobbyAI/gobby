@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use chrono::{DateTime, Utc};
-use gobby_comms::attachments::TELEGRAM_AGENT_TARGET_STARTS;
 use gobby_comms::channels::{
     AddedBy, ChannelCall, ChannelError, ChannelRef, ChannelUpdate, CommsChannels, NewChannel,
 };
@@ -245,8 +244,6 @@ impl Owner {
             config_json: new.config,
             webhook_secret: None,
         };
-        // The daemon alone writes where a chat's transcript starts.
-        channel.config_json.remove(TELEGRAM_AGENT_TARGET_STARTS);
         credentials::refuse_mask(&channel)?;
         let names = credentials::refer(&mut channel, &given);
         if by == AddedBy::Agent {

@@ -159,16 +159,15 @@ mod tests {
 
         let fence = WriteFence::new("chat-attachment-sweep-fixture", 1);
         let url = "postgresql://fixture@127.0.0.1:1/fixture";
-        let active = Arc::new(
-            crate::native_pools::build_set(
-                url,
-                false,
-                Some(&fence),
-                crate::native_pools::lease_pool_share(None),
-            )
-            .expect("build a lazy fenced pool")
-            .active,
-        );
+        let active = crate::native_pools::build_set(
+            url,
+            false,
+            Some(&fence),
+            crate::native_pools::control_pool_caps(None),
+            None,
+        )
+        .expect("build a lazy fenced pool")
+        .active;
         let slot = Arc::new(super::ActiveLeasePool::default());
         let mut extensions = Extensions::new();
         extensions.insert_shared(Arc::clone(&slot));

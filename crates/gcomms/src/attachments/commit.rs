@@ -68,7 +68,6 @@ async fn publish(
                 key.channel_id,
                 &key.conversation_id,
                 Some(session_id),
-                claim.start.filter(|_| is_new_holder),
                 &retire,
             )
             .await
@@ -88,9 +87,9 @@ async fn publish(
         if claim.managed {
             state.managed.insert(key.clone());
         }
-        // Published with the holder, so a failed write keeps the prior start.
+        // Published with the holder, so a failed write keeps the prior offset.
         if is_new_holder {
-            state.set_start(session_id, claim.start);
+            state.mirror_offsets.insert(session_id, claim.offset);
         }
         if claim.switching {
             // Python's pop-then-assign: the key goes last.

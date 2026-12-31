@@ -7,10 +7,11 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use gobby_core::database_concurrency::PostgresCapacity;
 use gobby_core::database_concurrency::pool_budget::{
-    DEFAULT_POOL_SHARE, NATIVE_POOL_SHARE_KEY, PoolBudget, StoredKeys, resolve_pool_budget,
+    DEFAULT_POOL_SHARE, NATIVE_POOL_MAX_SIZE_KEY, NATIVE_POOL_SHARE_KEY, PoolBudget, StoredKeys,
+    resolve_pool_budget,
 };
+use gobby_core::database_concurrency::{BOOTSTRAP_POOL_SIZE, NativeControlPools, PostgresCapacity};
 use gobby_core::postgres_pool::{Pool, PoolSettings, RECYCLE_TIMEOUT_KEY, default_recycle_timeout};
 use gobby_core::write_fence::WriteFence;
 use serde_json::Value;
@@ -18,11 +19,11 @@ use serde_json::Value;
 /// The pools that exist while the native runtime holds the lease.
 pub struct NativePools {
     /// Lease-scoped work: `gobby-gdaemon-active`.
-    pub active: Pool,
+    pub active: Arc<Pool>,
     /// Terminal writes, built only when the daemon owns the terminals.
-    pub terminal_writes: Option<Pool>,
+    pub terminal_writes: Option<Arc<Pool>>,
     /// The terminal epoch authority, built only when the daemon owns the terminals.
-    pub terminal_authority: Option<Pool>,
+    pub terminal_authority: Option<Arc<Pool>>,
 }
 
 /// Publishes the allocated active pool to consumers of the admitted lease.
@@ -64,11 +65,12 @@ const DEGRADED_POOL: &str = "database_pool";
 const SERVE_ACQUIRE_TIMEOUT_KEY: &str = "database_concurrency.serve_pool_acquire_timeout_ms";
 
 /// The keys whose stored values size the pools, in [`StoredKeys`] field order.
-const BUDGET_KEYS: [&str; 4] = [
+const BUDGET_KEYS: [&str; 5] = [
     "database_concurrency.pool_max_size",
     "database_concurrency.executor_max_workers",
     "database_concurrency.coverage_max_concurrency",
     NATIVE_POOL_SHARE_KEY,
+    NATIVE_POOL_MAX_SIZE_KEY,
 ];
 
 /// The stored reset bound, in milliseconds, that pools built after the start read take.
@@ -179,25 +181,48 @@ pub(crate) fn lease_pool_share(budget: Option<&PoolBudget>) -> u32 {
     budget.map_or(DEFAULT_POOL_SHARE, |budget| budget.share)
 }
 
-/// The lease-scoped pools. A daemon that owns the terminals also builds their two pools.
-/// Each is built for one lifetime, so `fence`, that lifetime's write fence, arms every
-/// transaction it runs; without one (no lease) they stay dormant.
+pub fn control_pool_caps(budget: Option<&PoolBudget>) -> NativeControlPools {
+    budget.map_or(
+        NativeControlPools {
+            active: DEFAULT_POOL_SHARE,
+            terminal_writes: DEFAULT_POOL_SHARE,
+            terminal_authority: DEFAULT_POOL_SHARE,
+        },
+        |budget| budget.resolution.native_control_pools,
+    )
+}
+
+fn build_control(url: &str, name: &str, fence: Option<&WriteFence>, size: u32) -> Result<Pool> {
+    let pool = build(url, name, CONTROL_DB_WAIT)?;
+    pool.grow_at_startup(usize::try_from(size)?)?;
+    Ok(match fence {
+        Some(fence) => pool.with_fence(fence.clone()),
+        None => pool,
+    })
+}
+
+pub(crate) fn build_active_pool(url: &str, fence: Option<&WriteFence>, size: u32) -> Result<Pool> {
+    build_control(url, "gobby-gdaemon-active", fence, size)
+}
+
+/// The lease-scoped pools. The caller binds the serving pool to the lease before
+/// sharing it. Separate control pools use the same lease fence and their own caps.
 pub fn build_set(
     url: &str,
     owner: bool,
     fence: Option<&WriteFence>,
-    share: u32,
+    caps: NativeControlPools,
+    serve: Option<&Arc<Pool>>,
 ) -> Result<NativePools> {
-    let max_size = usize::try_from(share)?;
-    let lease_pool = |name: &str| -> Result<Pool> {
-        let pool = build(url, name, CONTROL_DB_WAIT)?;
-        pool.grow_at_startup(max_size)?;
-        Ok(match fence {
-            Some(fence) => pool.with_fence(fence.clone()),
-            None => pool,
-        })
-    };
-    let active = lease_pool("gobby-gdaemon-active")?;
+    if caps.active == 0 {
+        let pool = serve.context("a shared native pool requires the serving pool")?;
+        return Ok(NativePools {
+            active: Arc::clone(pool),
+            terminal_writes: owner.then(|| Arc::clone(pool)),
+            terminal_authority: owner.then(|| Arc::clone(pool)),
+        });
+    }
+    let active = Arc::new(build_active_pool(url, fence, caps.active)?);
     if !owner {
         return Ok(NativePools {
             active,
@@ -207,8 +232,18 @@ pub fn build_set(
     }
     Ok(NativePools {
         active,
-        terminal_writes: Some(lease_pool("gobby-gdaemon-terminal-writes")?),
-        terminal_authority: Some(lease_pool("gobby-gdaemon-terminals")?),
+        terminal_writes: Some(Arc::new(build_control(
+            url,
+            "gobby-gdaemon-terminal-writes",
+            fence,
+            caps.terminal_writes,
+        )?)),
+        terminal_authority: Some(Arc::new(build_control(
+            url,
+            "gobby-gdaemon-terminals",
+            fence,
+            caps.terminal_authority,
+        )?)),
     })
 }
 
@@ -254,12 +289,14 @@ async fn read_stored_keys(pool: &Pool) -> Result<StoredKeys> {
         executor_max_workers,
         coverage_max_concurrency,
         native_pool_share,
+        native_pool_max_size,
     ] = values;
     Ok(StoredKeys {
         pool_max_size,
         executor_max_workers,
         coverage_max_concurrency,
         native_pool_share,
+        native_pool_max_size,
     })
 }
 
@@ -313,21 +350,27 @@ pub fn outcome_for(read: Result<(StoredKeys, PostgresCapacity)>, cpu_count: u32)
     }
 }
 
+fn apply_serve_capacity(pool: &Pool, budget: &PoolBudget) -> Result<()> {
+    let max_size = budget
+        .resolution
+        .native_pool_max_size
+        .max(BOOTSTRAP_POOL_SIZE);
+    pool.grow_at_startup(usize::try_from(max_size)?)?;
+    Ok(())
+}
+
 /// Applies the stored serve bounds and resolved share before admission. An unusable
 /// timeout runs on its default and degrades the pool.
 pub async fn resolve_outcome(pool: &Pool, cpu_count: u32) -> PoolOutcome {
     let recycle_valid = apply_recycle_timeout(pool).await;
     let acquire_valid = apply_serve_acquire_timeout(pool).await;
     let outcome = outcome_for(read_budget_inputs(pool).await, cpu_count);
-    if let PoolOutcome::Ready(budget) = &outcome {
-        let resized = usize::try_from(budget.share)
-            .map_err(anyhow::Error::from)
-            .and_then(|max_size| pool.grow_at_startup(max_size).map_err(anyhow::Error::from));
-        if let Err(error) = resized {
-            return PoolOutcome::Refused {
-                message: error.to_string(),
-            };
-        }
+    if let PoolOutcome::Ready(budget) = &outcome
+        && let Err(error) = apply_serve_capacity(pool, budget)
+    {
+        return PoolOutcome::Refused {
+            message: error.to_string(),
+        };
     }
     with_timeout_bounds(outcome, recycle_valid && acquire_valid)
 }
@@ -365,13 +408,100 @@ mod tests {
         let serve = build_serve(LAZY_URL).expect("the serve pool builds lazily");
         assert_eq!(serve.status().max_size, 2);
 
-        let owner = build_set(LAZY_URL, true, None, DEFAULT_POOL_SHARE)
+        let owner = build_set(LAZY_URL, true, None, control_pool_caps(None), None)
             .expect("the owner set builds lazily");
         assert_eq!(max_sizes(&owner), vec![Some(2), Some(2), Some(2)]);
 
-        let follower = build_set(LAZY_URL, false, None, DEFAULT_POOL_SHARE)
+        let follower = build_set(LAZY_URL, false, None, control_pool_caps(None), None)
             .expect("the follower set builds lazily");
         assert_eq!(max_sizes(&follower), vec![Some(2), None, None]);
+    }
+
+    #[tokio::test]
+    async fn degraded_owner_controls_fit_the_resolved_budget() {
+        let keys = StoredKeys {
+            pool_max_size: Some("64".into()),
+            native_pool_share: Some("8".into()),
+            ..StoredKeys::default()
+        };
+        let capacity = PostgresCapacity {
+            max_connections: 100,
+            superuser_reserved_connections: 3,
+            reserved_connections: 0,
+        };
+        let outcome = outcome_for(Ok((keys, capacity)), 8);
+        let PoolOutcome::Ready(budget) = outcome else {
+            panic!("eight native slots must admit the minimum owner set: {outcome:?}");
+        };
+        assert_eq!(budget.native_budget, 8);
+        assert_eq!(budget.degraded, Some("database_pool"));
+        let serve = build_serve(LAZY_URL).expect("the serve pool builds lazily");
+        apply_serve_capacity(&serve, &budget).expect("apply the serving cap");
+        assert_eq!(serve.status().max_size, 2);
+        let owner = build_set(LAZY_URL, true, None, control_pool_caps(Some(&budget)), None)
+            .expect("the owner set builds lazily");
+        assert_eq!(max_sizes(&owner), vec![Some(2), Some(2), Some(2)]);
+    }
+
+    #[tokio::test]
+    async fn seven_native_slots_share_one_actual_pool() -> Result<()> {
+        let keys = StoredKeys {
+            pool_max_size: Some("65".into()),
+            native_pool_share: Some("8".into()),
+            ..StoredKeys::default()
+        };
+        let capacity = PostgresCapacity {
+            max_connections: 100,
+            superuser_reserved_connections: 3,
+            reserved_connections: 0,
+        };
+        let budget = resolve_pool_budget(&keys, &capacity, 8)?;
+        assert_eq!(budget.native_budget, 7);
+        let serve = Arc::new(build_serve(LAZY_URL)?);
+        apply_serve_capacity(&serve, &budget)?;
+        let owner = build_set(
+            LAZY_URL,
+            true,
+            None,
+            control_pool_caps(Some(&budget)),
+            Some(&serve),
+        )?;
+
+        assert_eq!(serve.status().max_size, 7);
+        assert!(Arc::ptr_eq(&owner.active, &serve));
+        assert!(Arc::ptr_eq(
+            &owner.terminal_writes.context("terminal writes pool")?,
+            &serve
+        ));
+        assert!(Arc::ptr_eq(
+            &owner
+                .terminal_authority
+                .context("terminal authority pool")?,
+            &serve
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_native_budget_builds_the_redistributed_caps() -> Result<()> {
+        let keys = StoredKeys {
+            pool_max_size: Some("40".into()),
+            native_pool_share: Some("8".into()),
+            ..StoredKeys::default()
+        };
+        let capacity = PostgresCapacity {
+            max_connections: 100,
+            superuser_reserved_connections: 3,
+            reserved_connections: 0,
+        };
+        let budget = resolve_pool_budget(&keys, &capacity, 8)?;
+        let serve = build_serve(LAZY_URL)?;
+        apply_serve_capacity(&serve, &budget)?;
+        let owner = build_set(LAZY_URL, true, None, control_pool_caps(Some(&budget)), None)?;
+
+        assert_eq!(serve.status().max_size, 16);
+        assert_eq!(max_sizes(&owner), vec![Some(8), Some(4), Some(4)]);
+        Ok(())
     }
 
     #[test]

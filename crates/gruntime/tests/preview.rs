@@ -448,9 +448,13 @@ async fn deeply_nested_config_is_refused() -> Result<()> {
     ] {
         let (status, refused) = preview(&family, nested(open, inner, close, allowed)).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{open}{inner}: {refused}");
+        // Python's model, field and reason, without the submitted value (#27615).
         assert_eq!(
             refused,
-            json!({"detail": "deep: Extra inputs are not permitted"}),
+            json!({
+                "detail": "1 validation error for ValidationDetectionConfig\ndeep\n  \
+                           Extra inputs are not permitted"
+            }),
             "{open}{inner}"
         );
         for containers in [allowed + 1, 100_000] {

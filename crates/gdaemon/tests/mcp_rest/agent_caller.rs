@@ -189,7 +189,7 @@ fn an_agent_run_bearer_dispatches_as_its_bound_successor() -> Result<()> {
         assert!(matches!(
             fixture.log.callers().as_slice(),
             [Some(ToolCaller::Agent { session_id, project_id, agent_run_id: Some(run), .. })]
-                if session_id == AGENT_SESSION && project_id == CALLER_PROJECT && run == RUN
+                if session_id == CHILD && project_id == CALLER_PROJECT && run == RUN
         ));
         assert!(fixture.log.contexts().is_empty());
         assert!(fixture.log.relays().is_empty());

@@ -6,7 +6,6 @@ use super::{
     NativeSend, Outgoing, Path, PathBuf, Pool, Row, RuntimeView, SendError, StoreError,
     TELEGRAM_AGENT_TARGETS, Uuid, Value, open_transcript,
 };
-use gobby_comms::attachments::TranscriptPoint;
 use gobby_comms::inbound::OperatorSessions;
 use gobby_comms::store;
 use gobby_core::postgres_pool::FenceCapture;
@@ -148,7 +147,6 @@ impl BindingComms for OperatorStore {
         id: Uuid,
         conversation: &'a str,
         session: Option<Uuid>,
-        start: Option<TranscriptPoint>,
         retire_sessions: &'a [Uuid],
     ) -> BoxFut<'a, Result<(), StoreError>> {
         Box::pin(async move {
@@ -170,7 +168,6 @@ impl BindingComms for OperatorStore {
                     id,
                     &conversation,
                     session,
-                    start,
                     &retire_sessions,
                 )
                 .await?;
@@ -189,15 +186,16 @@ impl BindingComms for OperatorStore {
         Box::pin(store::cancel_transcript_messages(&self.pool, session))
     }
 
-    fn transcript_point<'a>(&'a self, path: &'a str) -> BoxFut<'a, Option<TranscriptPoint>> {
+    fn transcript_offset<'a>(&'a self, path: &'a str) -> BoxFut<'a, u64> {
         let (roots, path) = (self.roots.clone(), PathBuf::from(path));
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let metadata = open_transcript(&roots, Path::new(&path))?.metadata().ok()?;
-                Some(TranscriptPoint::end_of(&metadata))
+                open_transcript(&roots, Path::new(&path))
+                    .and_then(|file| file.metadata().ok())
+                    .map_or(0, |metadata| metadata.len())
             })
             .await
-            .ok()?
+            .unwrap_or(0)
         })
     }
 
