@@ -45,9 +45,9 @@ fn workspace_source_registration_returns_each_owned_checkout_kind() -> Result<()
     with_database(async |client| {
         seed_checkouts(&client).await?;
         let actual = [
-            registered_workspace_source(&client, MACHINE, PROJECT, PRIMARY).await?,
-            registered_workspace_source(&client, MACHINE, PROJECT, WORKTREE).await?,
-            registered_workspace_source(&client, MACHINE, PROJECT, CLONE).await?,
+            registered_workspace_source(&client, MACHINE, PROJECT, PRIMARY, None).await?,
+            registered_workspace_source(&client, MACHINE, PROJECT, WORKTREE, None).await?,
+            registered_workspace_source(&client, MACHINE, PROJECT, CLONE, None).await?,
         ];
         assert_eq!(
             actual,
@@ -62,11 +62,30 @@ fn workspace_source_registration_refuses_missing_and_foreign_roots() -> Result<(
     with_database(async |client| {
         seed_checkouts(&client).await?;
         let actual = [
-            registered_workspace_source(&client, MACHINE, PROJECT, MISSING).await?,
-            registered_workspace_source(&client, MACHINE, PROJECT, OTHER_PROJECT).await?,
-            registered_workspace_source(&client, MACHINE, PROJECT, OTHER_MACHINE).await?,
+            registered_workspace_source(&client, MACHINE, PROJECT, MISSING, None).await?,
+            registered_workspace_source(&client, MACHINE, PROJECT, OTHER_PROJECT, None).await?,
+            registered_workspace_source(&client, MACHINE, PROJECT, OTHER_MACHINE, None).await?,
         ];
         assert_eq!(actual, [None, None, None]);
+        Ok(())
+    })
+}
+
+#[test]
+fn workspace_source_registration_returns_only_an_admitted_stored_spelling() -> Result<()> {
+    with_database(async |client| {
+        seed_checkouts(&client).await?;
+        let canonical = "/node/physical/checkout";
+        let different_root = "/node/physical/other-checkout";
+
+        let admitted =
+            registered_workspace_source(&client, MACHINE, PROJECT, canonical, Some(WORKTREE))
+                .await?;
+        assert_eq!(admitted.as_deref(), Some(WORKTREE));
+
+        let refused =
+            registered_workspace_source(&client, MACHINE, PROJECT, different_root, None).await?;
+        assert_eq!(refused, None);
         Ok(())
     })
 }
