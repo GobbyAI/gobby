@@ -12383,3 +12383,15 @@ The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock 
 - Database coverage uses the read-only `gobby-plans:get_coverage_snapshot` tool and the native Plans project selector. Under ruling 50, admitted managed and hand-started callers can explicitly select a registered project through that selector. This differs from the migration 490 own-project tool policy. A project-confined browser is refused before the tool runs.
 - Native coverage refuses an unregistered project UUID through the same selector as the sibling Plans routes. Python filters task rows by UUID and can evaluate an empty task set for an unregistered project.
 - Matrix-file coverage runs locally and checks project scope before attempting to read task evidence. For database evidence, the requested task must belong to the selected project. The daemon returns the artifact path only when the stored checkout ID and path match a worktree or clone on the caller's machine. The checkout can have been reassigned in the meantime. The client runs Git locally.
+
+### #26048 Embeddings switch HTTP responses
+
+- The native client renders 3xx response bodies like Python, without following redirects. HTTP errors start at status 400. The native client limits error bodies to 16 KiB, reports overflow separately from empty detail, and redacts the sent operator credential before rendering error details.
+
+### #26048 Local operator listener proof
+
+- Every verb using the default native operator client checks who owns the local daemon listener before sending credentials, including when a wildcard address resolves to loopback. If the check fails on a listening port, the client reports `Cannot verify the local Gobby daemon listener` and refuses the request. Python sends the request without this check.
+
+### #26048 Remote operator transport
+
+- The default native operator client requires HTTPS for a remote daemon. It refuses plain HTTP before looking up the operator key. Local HTTP still requires listener ownership proof. This is an intentional difference from Python.
