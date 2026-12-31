@@ -32,6 +32,9 @@ mod node_pane_refusal;
 #[path = "config_verb.rs"]
 mod config_verb;
 
+#[path = "pipeline_operator_verbs.rs"]
+mod pipeline_operator_verbs;
+
 #[path = "feedback_verbs.rs"]
 mod feedback_verbs;
 
