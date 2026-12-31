@@ -161,7 +161,7 @@ impl WorkspaceReadStore {
                         Some(node) => format!("Node {} not found", python_repr(node.trim())),
                         None => format!("Local machine {} is not registered", self.machine),
                     };
-                    return Err(Error::NotFound(reason));
+                    return Err(Error::NotFound(reason.into()));
                 }
                 let nodes: Vec<Value> = rows
                     .iter()
