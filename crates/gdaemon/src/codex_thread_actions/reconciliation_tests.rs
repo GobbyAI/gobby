@@ -4,7 +4,7 @@ use gobby_agents::messaging::wake::WAKE_PROMPT;
 use gobby_core::acp::codex::{CodexThreadActionError, QueuePage, RecentTurn};
 use serde_json::{Value, json};
 
-use super::{CheckedWakeRecovery, Reconciliation, reconcile_wake};
+use super::{CheckedWakeRecovery, PriorAdd, Reconciliation, reconcile_wake};
 
 const MESSAGE: &str = "recorded-message";
 const SUBMISSION: &str = "recorded-submission";
@@ -68,9 +68,9 @@ fn turn(client_id: &str) -> RecentTurn {
     .unwrap()
 }
 
-async fn witness(steps: Vec<Step>, expected: Reconciliation) {
+async fn witness(steps: Vec<Step>, prior_add: PriorAdd, expected: Reconciliation) {
     let mut port = CheckedFixture(steps.into());
-    let outcome = reconcile_wake(&mut port, MESSAGE).await;
+    let outcome = reconcile_wake(&mut port, MESSAGE, prior_add).await;
     assert_eq!(outcome, expected, "reconciliation outcome");
     assert!(
         port.0.is_empty(),
@@ -89,6 +89,7 @@ async fn only_the_exact_recorded_input_is_removed_after_both_reads() {
             Step::Turns(Ok(vec![turn("another-message")])),
             Step::Delete(SUBMISSION, Ok(true)),
         ],
+        PriorAdd::MayStillArrive,
         Reconciliation::Removed,
     )
     .await;
@@ -99,6 +100,7 @@ async fn same_message_id_with_different_text_keeps_the_record() {
     let conflicting = queued(SUBMISSION, MESSAGE, "person's queued input");
     witness(
         vec![Step::Queue(None, Ok(page(&[conflicting], None)))],
+        PriorAdd::Ended,
         Reconciliation::Indeterminate,
     )
     .await;
@@ -111,6 +113,7 @@ async fn empty_queue_requires_a_successful_history_read() {
             Step::Queue(None, Ok(page(&[], None))),
             Step::Turns(Ok(vec![turn("another-message")])),
         ],
+        PriorAdd::Ended,
         Reconciliation::Absent,
     )
     .await;
@@ -124,6 +127,7 @@ async fn absence_does_not_clear_a_wake_whose_add_may_still_arrive() {
             Step::Queue(None, Ok(page(&[], None))),
             Step::Turns(Ok(Vec::new())),
         ],
+        PriorAdd::MayStillArrive,
         Reconciliation::Indeterminate,
     )
     .await;
@@ -136,6 +140,7 @@ async fn only_the_exact_client_id_in_full_history_proves_delivery() {
             Step::Queue(None, Ok(page(&[], None))),
             Step::Turns(Ok(vec![turn("another-message"), turn(MESSAGE)])),
         ],
+        PriorAdd::MayStillArrive,
         Reconciliation::Delivered,
     )
     .await;
@@ -150,6 +155,7 @@ async fn absence_across_offset_pages_does_not_clear_the_record() {
             Step::Queue(Some("next-page"), Ok(page(&[], None))),
             Step::Turns(Ok(vec![turn("another-message")])),
         ],
+        PriorAdd::Ended,
         Reconciliation::Indeterminate,
     )
     .await;
@@ -165,6 +171,7 @@ async fn false_delete_without_the_recorded_turn_keeps_the_record() {
             Step::Delete(SUBMISSION, Ok(false)),
             Step::Turns(Ok(vec![turn("another-message")])),
         ],
+        PriorAdd::Ended,
         Reconciliation::Indeterminate,
     )
     .await;
@@ -180,6 +187,7 @@ async fn incomplete_evidence_keeps_the_record() {
                 Err(CodexThreadActionError::UnknownOutcome),
             ),
         ],
+        PriorAdd::Ended,
         Reconciliation::Indeterminate,
     )
     .await;
@@ -188,6 +196,7 @@ async fn incomplete_evidence_keeps_the_record() {
             Step::Queue(None, Ok(page(&[], None))),
             Step::Turns(Err(CodexThreadActionError::InvalidReply)),
         ],
+        PriorAdd::Ended,
         Reconciliation::Indeterminate,
     )
     .await;

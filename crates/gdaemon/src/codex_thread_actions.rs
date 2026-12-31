@@ -41,6 +41,14 @@ pub(crate) enum Reconciliation {
     Indeterminate,
 }
 
+pub(crate) enum PriorAdd {
+    /// The add gave its final answer, or its sender is proven dead and its request cannot
+    /// still reach Codex. A new passive connection generation does not establish this.
+    Ended,
+    /// The earlier request may still reach Codex. Only positive evidence can settle it.
+    MayStillArrive,
+}
+
 enum QueueScan {
     Exact(String),
     MissingOnSinglePage,
@@ -52,6 +60,7 @@ enum QueueScan {
 pub(crate) async fn reconcile_wake(
     port: &mut impl CheckedWakeRecovery,
     message_id: &str,
+    prior_add: PriorAdd,
 ) -> Reconciliation {
     let Ok(queued) = find_queued_wake(port, message_id).await else {
         return Reconciliation::Indeterminate;
@@ -63,8 +72,12 @@ pub(crate) async fn reconcile_wake(
         (QueueScan::MissingOnSinglePage | QueueScan::MissingAcrossPages, true) => {
             Reconciliation::Delivered
         }
-        (QueueScan::MissingOnSinglePage, false) => Reconciliation::Absent,
-        (QueueScan::MissingAcrossPages, false) => Reconciliation::Indeterminate,
+        (QueueScan::MissingOnSinglePage, false) if matches!(prior_add, PriorAdd::Ended) => {
+            Reconciliation::Absent
+        }
+        (QueueScan::MissingOnSinglePage | QueueScan::MissingAcrossPages, false) => {
+            Reconciliation::Indeterminate
+        }
         (QueueScan::Exact(submission_id), delivered) => match port.remove(&submission_id).await {
             Ok(true) if delivered => Reconciliation::Delivered,
             Ok(true) => Reconciliation::Removed,
