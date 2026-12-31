@@ -46,10 +46,15 @@ fn admitted<'a>(snippets: &[&'a str]) -> Vec<(&'a str, Option<GitVerificationErr
     snippets.iter().map(|snippet| (*snippet, None)).collect()
 }
 
-fn unavailable<'a>(snippets: &[&'a str]) -> Vec<(&'a str, Option<GitVerificationError>)> {
+fn refused_attributes<'a>(snippets: &[&'a str]) -> Vec<(&'a str, Option<GitVerificationError>)> {
     snippets
         .iter()
-        .map(|snippet| (*snippet, Some(GitVerificationError::ExecutionUnavailable)))
+        .map(|snippet| {
+            (
+                *snippet,
+                Some(GitVerificationError::RefusedSetting("attributes".into())),
+            )
+        })
         .collect()
 }
 
@@ -179,14 +184,14 @@ fn attributes_that_hide_overlaps_or_convert_text_are_refused() -> Result<()> {
     git(repo.path(), &["add", "."], 0)?;
     assert_eq!(
         refusals(repo.path(), ".gitattributes", &snippets)?,
-        unavailable(&snippets)
+        refused_attributes(&snippets)
     );
     // The two last snippets define a macro, which Git ignores outside the top-level file and
     // the repository's own one.
     fs::create_dir_all(repo.path().join(".git/info"))?;
     assert_eq!(
         refusals(repo.path(), ".git/info/attributes", &snippets)?,
-        unavailable(&snippets)
+        refused_attributes(&snippets)
     );
     Ok(())
 }
@@ -213,7 +218,7 @@ async fn long_names_are_checked_in_batches_that_fit_one_process() -> Result<()> 
     fs::write(root.join(".git/info/attributes"), "1099 filter=fixture\n")?;
     assert_eq!(
         held.check_attrs(None).await,
-        Err(GitVerificationError::ExecutionUnavailable)
+        Err(GitVerificationError::RefusedSetting("attributes".into()))
     );
     Ok(())
 }
@@ -231,7 +236,7 @@ fn an_unusual_blank_or_file_name_hides_no_attribute() -> Result<()> {
     git(repo.path(), &["add", "."], 0)?;
     assert_eq!(
         refusals(repo.path(), ".gitattributes", &snippets)?,
-        unavailable(&snippets)
+        refused_attributes(&snippets)
     );
     // A file system that ignores case gives Git this file for `.gitattributes`.
     fs::create_dir(repo.path().join("nested"))?;
@@ -242,7 +247,7 @@ fn an_unusual_blank_or_file_name_hides_no_attribute() -> Result<()> {
     git(repo.path(), &["add", "."], 0)?;
     assert_eq!(
         status(repo.path()),
-        Some(GitVerificationError::ExecutionUnavailable)
+        Some(GitVerificationError::RefusedSetting("attributes".into()))
     );
     Ok(())
 }

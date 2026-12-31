@@ -341,12 +341,12 @@ async fn incoming_clone_attributes_and_symlinks_are_refused() -> Result<()> {
         let reply = merge(&fixture).await;
         let error = reply["error"].as_str().unwrap_or_default();
         let expected = if attributes {
-            "Git configuration or attribute refused:"
+            "Git configuration or attribute refused: attributes"
         } else {
             "Merge would change a symbolic link: incoming-link"
         };
         assert_eq!(reply["success"], false, "{reply}");
-        assert!(error.starts_with(expected), "{reply}");
+        assert_eq!(error, expected, "{reply}");
         assert_eq!(git(&target, &["rev-parse", "HEAD"])?, head);
         assert_no_temporary_refs(&target)?;
         assert_eq!(clone_status(&fixture).await?, "active");
