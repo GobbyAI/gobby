@@ -32,6 +32,8 @@ mod messaging;
 mod spawn;
 mod spawn_preview;
 mod wait;
+#[cfg(test)]
+mod read_surface_tests;
 
 pub use assignment::install_assignment_notifier;
 pub(crate) use attachment_facts::MailboxFacts;
