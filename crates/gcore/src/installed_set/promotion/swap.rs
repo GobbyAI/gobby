@@ -572,6 +572,14 @@ impl<'a> PreparedSwap<'a> {
         Self::with_order(request, &SET_MEMBERS, None)
     }
 
+    #[cfg(test)]
+    pub(super) fn for_installer(
+        request: SwapRequest<'a>,
+        _identity: &'a crate::installed_set::Identity,
+    ) -> io::Result<Self> {
+        Self::new(request)
+    }
+
     pub(super) fn for_bundle(
         request: SwapRequest<'a>,
         signed_digests: &'a BTreeMap<&'static str, String>,
