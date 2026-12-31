@@ -28,6 +28,9 @@ use crate::lifecycle::ownership::{OwnerKey, ProcessorOwner};
 use crate::lifecycle::services::LifespanEntry;
 use crate::native_seat_repair::SystemProbe;
 
+#[cfg(test)]
+pub(crate) mod codex_shared;
+
 pub(crate) const OWNER: OwnerKey = OwnerKey::Lifespan(LifespanEntry::SessionLivenessMonitor);
 const POLL_INTERVAL_KEY: &str = "session_lifecycle.liveness_poll_interval_seconds";
 

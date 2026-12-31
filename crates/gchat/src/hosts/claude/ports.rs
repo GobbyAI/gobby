@@ -1,7 +1,7 @@
 //! Effects the Claude host needs beyond the shared launch value.
 use std::path::{Path, PathBuf};
 
-use gobby_core::acp::{ChildEnvironment, SandboxPrepare};
+use gobby_core::acp::{ChildEnvironment, SandboxPrepare, SupervisorCommand};
 use gobby_core::postgres_pool::FenceCapture;
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
@@ -13,6 +13,7 @@ use crate::ws_turn::TurnIdentity;
 /// `Debug` implementation.
 pub struct ClaudeProcess {
     pub cli_path: PathBuf,
+    pub supervisor: SupervisorCommand,
     /// Without it the CLI chooses its own model.
     pub model: Option<PreparedModel>,
     /// Prepares every process of a chat whose pinned policy is enabled. Without it such a

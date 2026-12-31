@@ -206,6 +206,10 @@ pub struct FinalBatch {
     pub unsupported_file_types: Vec<UnsupportedFileType>,
     /// Per-path results from earlier requests. Merge each response's `partial` by extending
     /// this map: later entries replace earlier entries for the same path, including on retry.
+    /// Overlay finalization verifies earlier writes against active selectors. Include current
+    /// hashless and explicit removal markers in the final request's `files`.
+    /// Keep a hashed, present file in `present` when parsing later sends `Removed` for it.
+    /// Omit a file from `present` when sending `Absent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior: Option<IndexApplyProgress>,
 }
@@ -217,6 +221,10 @@ pub type IndexApplyProgress = BTreeMap<String, FileApplyOutcome>;
 pub struct FileApplyOutcome {
     /// A hashless present marker (Unhashed or Skipped) must survive the orphan sweep.
     pub retain_state: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tombstones_indexed: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deselected: bool,
     pub indexed_files: usize,
     pub skipped_files: usize,
     pub symbols_indexed: usize,

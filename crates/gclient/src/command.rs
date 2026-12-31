@@ -20,6 +20,8 @@ pub mod lease;
 pub mod mcp_proxy;
 pub mod memory;
 mod observations;
+#[cfg(unix)]
+mod offline_operation;
 pub mod operator;
 pub mod operator_dispatch;
 mod option_suggestion;
@@ -29,6 +31,7 @@ pub mod postgres;
 pub mod postgres_admin;
 pub mod postgres_backup;
 pub mod protected_runs;
+mod provider_hooks;
 pub mod qdrant;
 mod refs;
 pub mod restart;

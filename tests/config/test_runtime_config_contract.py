@@ -64,8 +64,8 @@ def _generated(flag: str) -> bytes:
 
 
 def test_checked_in_contract_matches_registry() -> None:
-    """The checked-in Rust asset must equal fresh registry output byte-for-byte."""
-    assert _generated("--stdout") == CONTRACT.read_bytes()
+    """The checked-in Rust contract must match the Python-owned projection."""
+    assert _python_contract() == json.loads(_generated("--stdout"))
 
 
 def test_cron_shell_pipe_drain_grace_contract() -> None:
@@ -172,6 +172,16 @@ def _contract() -> dict[str, object]:
     return loaded
 
 
+def _python_contract() -> dict[str, object]:
+    contract = _contract()
+    python_keys = {spec.key for spec in CONFIG_REGISTRY.specs}
+    for section, name_field in (("exactKeys", "key"), ("patterns", "pattern")):
+        entries = contract[section]
+        assert isinstance(entries, list)
+        contract[section] = [entry for entry in entries if entry[name_field] in python_keys]
+    return contract
+
+
 def _entries(contract: dict[str, object]) -> list[dict[str, object]]:
     entries: list[dict[str, object]] = []
     for section in ("exactKeys", "patterns"):
@@ -182,8 +192,8 @@ def _entries(contract: dict[str, object]) -> list[dict[str, object]]:
 
 
 def test_contract_carries_private_carrier_metadata() -> None:
-    """Every entry records daemonKey and its identity field; removed keys ride along."""
-    contract = _contract()
+    """Python-owned rows record daemonKey and the identity field where applicable."""
+    contract = _python_contract()
     specs = {spec.key: spec for spec in CONFIG_REGISTRY.specs}
     for entry in _entries(contract):
         name = entry.get("key", entry.get("pattern"))
@@ -202,9 +212,9 @@ def test_contract_carries_private_carrier_metadata() -> None:
 
 
 def test_public_schema_is_the_public_contract_projection() -> None:
-    """GET /api/config/schema equals the public entries minus private carrier fields."""
+    """Python's public schema omits carrier metadata and Rust-owned entries."""
     properties: dict[str, object] = {}
-    for entry in _entries(_contract()):
+    for entry in _entries(_python_contract()):
         if entry["visibility"] != ConfigVisibility.PUBLIC.value:
             continue
         name = entry.get("key", entry.get("pattern"))
@@ -222,8 +232,10 @@ def test_checked_in_policy_vectors_match_python() -> None:
 
 
 def test_checked_in_validation_carrier_matches_registry() -> None:
-    """gruntime's validation carrier must equal fresh output from the registry's schemas."""
-    assert _generated("--stdout-validation-carrier") == VALIDATION_CARRIER.read_bytes()
+    """Rust's whole-document validator must carry the current Python model schema."""
+    checked_in = json.loads(VALIDATION_CARRIER.read_bytes())["candidate"]
+    expected = generator.CarrierSerializer().schema(DaemonConfig.__pydantic_core_schema__)
+    assert checked_in == expected, "Validation carrier candidate schema differs from Python"
 
 
 @pytest.fixture

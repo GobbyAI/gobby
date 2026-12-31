@@ -2571,6 +2571,59 @@ async fn the_idle_prompt_reconcile_idles_a_settled_turn() -> Result<()> {
     Ok(())
 }
 
+fn hold(rig: &Rig, session: Uuid) {
+    rig.hub
+        .host
+        .hold_turn_end_idle(HashSet::from([session.to_string()]));
+}
+
+/// D-R3-24, D-R3-27: every wake of a held session leaves its row active and its message
+/// queued, while a session beside it is idled and woken.
+#[tokio::test]
+async fn a_held_session_stays_active_and_keeps_its_message() -> Result<()> {
+    let rig = Rig::new().await?;
+    let held = active_seat(&rig, 350, "claude", Utc::now()).await?;
+    let other = active_seat(&rig, 352, "claude", Utc::now()).await?;
+    hold(&rig, held);
+    for wake in ["first", "later"] {
+        assert_eq!(
+            rig.dispatch(held).await?,
+            LiveWake::Deferred(Some(WakeMethod::NextCallContext), "session_active"),
+            "{wake} wake"
+        );
+    }
+    assert_eq!(rig.status(held).await?, "active");
+    assert!(rig.pane.writes().is_empty());
+    let queued: i64 = rig
+        .hub
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT count(*) FROM inter_session_messages
+             WHERE to_session = $1 AND delivered_at IS NULL",
+            &[&held],
+        )
+        .await?
+        .get(0);
+    assert_eq!(queued, 1);
+
+    assert_eq!(rig.dispatch(other).await?, delivered());
+    assert_eq!(rig.status(other).await?, "idle");
+    Ok(())
+}
+
+/// D-R3-27: the hold withholds only the inferred idling. A held session whose hook committed
+/// its turn end is woken as usual.
+#[tokio::test]
+async fn a_held_session_with_a_committed_turn_end_is_woken() -> Result<()> {
+    let rig = Rig::new().await?;
+    let (session, _) = rig.seat(354).await?;
+    hold(&rig, session);
+    assert_eq!(rig.dispatch(session).await?, delivered());
+    Ok(())
+}
+
 /// R5: each idling sends exactly one idle status effect; a refused reconcile sends none.
 #[tokio::test]
 async fn each_idling_sends_one_status_effect() -> Result<()> {

@@ -1,5 +1,8 @@
 //! Dormant native Web UI commands.
 
+mod npm;
+mod verbs;
+
 use gobby_core::bootstrap::is_loopback_host;
 use reqwest::{Method, StatusCode, Url};
 use serde_json::Value;
@@ -45,13 +48,10 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
     };
     match name {
         "sign-in-link" => sign_in(rest, context).await,
-        "build" | "dev" | "expose" | "install-deps" | "mcp-expose" | "mcp-unexpose" | "restart"
-        | "start" | "status" | "stop" | "unexpose" => OperatorOutput {
-            exit: 1,
-            stderr: format!("Error: Command '{name}' is not available in gclient.\n"),
-            ..OperatorOutput::default()
+        _ => match verbs::run(name, rest, context).await {
+            Some(output) => output,
+            None => UI.unknown_command(name),
         },
-        _ => UI.unknown_command(name),
     }
 }
 

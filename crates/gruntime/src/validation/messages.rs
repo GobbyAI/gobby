@@ -123,6 +123,20 @@ pub(crate) fn detail(errors: &[LineError]) -> String {
         .join("; ")
 }
 
+pub(crate) fn preview_detail(model: &str, errors: &[LineError]) -> String {
+    use std::fmt::Write as _;
+
+    let plural = if errors.len() == 1 { "" } else { "s" };
+    let mut detail = format!("{} validation error{plural} for {model}", errors.len());
+    for error in errors {
+        if let Some(path) = location(error) {
+            let _ = write!(detail, "\n{path}");
+        }
+        let _ = write!(detail, "\n  {}", error.kind);
+    }
+    detail
+}
+
 /// Each error apart: its dotted location, empty for a root error, and its message.
 pub(crate) fn located(errors: &[LineError]) -> Vec<(String, String)> {
     errors

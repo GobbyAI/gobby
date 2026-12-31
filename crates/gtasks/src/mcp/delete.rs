@@ -75,6 +75,8 @@ async fn delete_task(
     context: ToolContext,
     arguments: Arguments<DeleteTask>,
 ) -> Result<Value, ToolError> {
+    let named = arguments.str("task_id").unwrap_or_default();
+    let context = scope::with_task_project(&pool, context, named).await?;
     let (caller, project_id) = caller(&pool, &context).await?;
     let project = Uuid::parse_str(project_id).map_err(raised)?;
     let reference = arguments

@@ -4,12 +4,12 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use gobby_core::provider_hook_config::{
+    contains_gobby_hook, merge_groups, rewrite_commands, shell_quote,
+};
 use serde_json::{Map, Value, json};
 
-use crate::nodes::agents::repair::{
-    DROID_HOOK_NAMES, DROID_TEMPLATE, contains_gobby_hook, merge_groups, rewrite_commands,
-    shell_quote,
-};
+use crate::nodes::agents::repair::{DROID_HOOK_NAMES, DROID_TEMPLATE};
 
 pub(crate) mod files;
 mod support;

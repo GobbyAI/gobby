@@ -24,6 +24,10 @@ impl OperatorProgram {
         Self { home, executable }
     }
 
+    pub(super) fn cwd(&self) -> &std::path::Path {
+        self.home.path()
+    }
+
     pub(super) fn home(&self) -> &std::path::Path {
         self.home.path()
     }

@@ -11,7 +11,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use super::comms::Console;
 use super::feedback;
@@ -162,6 +161,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
         "init" => super::init::run(rest, context).await,
+        "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
         "observations" => observations::run(rest, context).await,
@@ -177,26 +177,23 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         },
         "qdrant" => qdrant::run(rest, context).await,
         "restart" => restart::run(rest, context).await,
-        "rollback" => rollback::run(
-            rest,
-            &context.bin_dir,
-            context.session.as_deref(),
-            SystemTime::now(),
-        ),
+        "rollback" => rollback::run_operator(rest, context).await,
         "schema" => schema::run(rest, context).await,
         "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,
+        "skills" => skills::run_operator(rest, context).await,
         "start" => start::run(rest, context).await,
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
         "sync" => super::sync::run(rest, context).await,
         "tokens" => super::tokens::run(rest, context).await,
         "ui" => super::ui::run(rest, context).await,
+        "uninstall" => super::provider_hooks::uninstall(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
         "variables" => super::variables::run(rest, context).await,
         "worktrees" => worktrees::run(rest, context).await,
         "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
-        | "skills" | "tasks" => match context.client() {
+        | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -226,7 +223,6 @@ async fn run_with_client(
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
         "rules" => rules::run(arguments, cwd, client).await,
         "sessions" => sessions::run(arguments, cwd, client).await,
-        "skills" => skills::run(arguments, client).await,
         _ => tasks::run(arguments, cwd, client).await,
     }
 }

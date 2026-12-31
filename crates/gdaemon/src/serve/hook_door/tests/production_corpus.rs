@@ -363,3 +363,101 @@ fn production_hook_corpus_binds_the_native_route() -> Result<()> {
         Ok(())
     })
 }
+
+/// Synthetic named-patch control through the native hook door.
+#[test]
+fn native_door_credits_a_named_codex_patch_to_its_claimed_task() -> Result<()> {
+    use gobby_tasks::write::claims::{Claim, ClaimMode, ClaimPath, claim_task};
+
+    const CONVERSATION: &str = "named-patch-control";
+    const CALL: &str = "named-patch-call";
+    const FILE: &str = "named.txt";
+    const PATCH: &str = "*** Begin Patch\n*** Add File: named.txt\n+named edit\n*** End Patch";
+
+    with_hook_database(async |pool| {
+        let mut replay = RouteReplay::new(Arc::clone(&pool)).await?;
+        let hub = replay.hub;
+        let root = replay.checkout.canonicalize()?;
+        ensure!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&root)
+                .status()?
+                .success(),
+            "initialize the fixture checkout"
+        );
+
+        let session = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let client = pool.get().await?;
+        client.execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, session_type)
+             VALUES ($1, $2, $3, 'codex', $4, 'active', 'terminal')",
+            &[&session, &CONVERSATION, &hub, &PROJECT],
+        ).await?;
+        client.execute(
+            "INSERT INTO tasks (id, project_id, title, seq_num) VALUES ($1, $2, 'Named edit', 1)",
+            &[&task, &PROJECT],
+        ).await?;
+        drop(client);
+        let task_id = task.to_string();
+        claim_task(
+            &pool,
+            &Claim {
+                task_id: &task_id,
+                session_id: &session.to_string(),
+                mode: ClaimMode::Guarded,
+                path: ClaimPath::Agent,
+                handed: false,
+            },
+        )
+        .await?;
+
+        let mut row = json!({
+            "source": "codex", "hook_type": "PreToolUse",
+            "payload": {
+                "session_id": CONVERSATION, "cwd": "<project>", "machine_id": "<machine>",
+                "hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                "tool_use_id": CALL, "tool_input": PATCH,
+            },
+        });
+        let (status, before) = replay.deliver(&row, hub).await?;
+        assert_eq!(status, StatusCode::OK, "named patch start");
+        assert_ne!(before["hookSpecificOutput"]["permissionDecision"], "deny");
+        let started: Value = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1",
+                &[&session],
+            )
+            .await?
+            .try_get(0)?;
+        let call_key = format!("codex:{CALL}");
+        assert_eq!(started["task_tool_bindings"][&call_key]["pending"], true);
+        assert_eq!(started["task_tool_bindings"][&call_key]["task_id"], task_id);
+        assert!(started["task_edited_files"][&task_id].is_null());
+
+        fs::write(root.join(FILE), "named edit\n")?;
+        row["hook_type"] = json!("PostToolUse");
+        row["payload"]["hook_event_name"] = json!("PostToolUse");
+        row["payload"]["tool_response"] = json!({"output": "done"});
+        let (status, _) = replay.deliver(&row, hub).await?;
+        assert_eq!(status, StatusCode::OK, "named patch completion");
+        let finished: Value = pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT variables FROM session_variables WHERE session_id = $1",
+                &[&session],
+            )
+            .await?
+            .try_get(0)?;
+        assert_eq!(finished["task_tool_bindings"][&call_key]["pending"], false);
+        assert_eq!(finished["task_edited_files"][&task_id], json!([FILE]));
+        let root = root.to_str().context("canonical checkout path")?;
+        assert!(finished["task_edited_checkout_hashes"][&task_id][root][FILE].is_string());
+        shutdown(Some(replay.served)).await;
+        Ok(())
+    })
+}

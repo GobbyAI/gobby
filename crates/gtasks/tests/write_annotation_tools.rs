@@ -673,6 +673,37 @@ fn sessionless_callers_write_only_unclaimed_tasks() -> Result<()> {
     })
 }
 
+/// Python takes the project from the task a UUID names, so an operator's call needs none of its
+/// own. The claim refusal stays.
+#[test]
+fn an_operator_without_a_project_writes_an_unclaimed_task_by_uuid() -> Result<()> {
+    with_database_url(async |client, url| {
+        seed_project(&client).await?;
+        let registry = candidate(&pool(&url)?)?;
+        let context = || ToolContext {
+            project_id: None,
+            ..sessionless_context(PROJECT)
+        };
+        for (tool, args) in calls(OPEN) {
+            let written = call(&registry, context(), tool, args).await?;
+            assert!(written.get("error").is_none(), "{tool}: {written}");
+        }
+        let stored = annotations(&client, OPEN).await?;
+        assert_eq!(stored["files"], json!({"a.py": "manual"}));
+        assert_eq!(stored["artifacts"]["plan_file_path"], "plans/b.md");
+        let untouched = annotations(&client, CLAIMED).await?;
+        for (tool, args) in calls(CLAIMED) {
+            let refused = call(&registry, context(), tool, args).await?;
+            assert_eq!(
+                refused["error_code"], "SESSION_REQUIRED",
+                "{tool}: {refused}"
+            );
+        }
+        assert_eq!(annotations(&client, CLAIMED).await?, untouched);
+        Ok(())
+    })
+}
+
 #[test]
 fn unresolved_references_answer_as_the_reads_do() -> Result<()> {
     with_database_url(async |client, url| {

@@ -562,6 +562,9 @@ mod oneshot_postgres_backup;
 #[path = "oneshot_project_init.rs"]
 mod oneshot_project_init;
 
+#[path = "oneshot_provider_hook_settings.rs"]
+mod oneshot_provider_hook_settings;
+
 #[path = "oneshot_start_proof.rs"]
 mod oneshot_start_proof;
 
@@ -571,6 +574,9 @@ mod oneshot_status_read;
 mod oneshot_secrets;
 #[path = "oneshot_token_ledger.rs"]
 mod oneshot_token_ledger;
+
+#[path = "oneshot_ui.rs"]
+mod oneshot_ui;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;

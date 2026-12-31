@@ -7,6 +7,7 @@ mod stores;
 
 use std::{
     collections::BTreeMap,
+    fmt,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
@@ -27,6 +28,129 @@ pub struct VerifyContext<'a> {
     pub root: &'a Path,
     pub image: &'a str,
     pub cancel: &'a CancelSignal,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ProofStage {
+    Start,
+    Binding,
+    Readiness,
+    Count,
+    Scroll,
+    Digest,
+    Proof,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FailureClass {
+    Io(io::ErrorKind),
+    Exit(i32),
+    Http(u16),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProofFailure {
+    stage: ProofStage,
+    class: FailureClass,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+struct DiagnosedError {
+    failure: ProofFailure,
+    source: io::Error,
+}
+
+impl ProofFailure {
+    pub(super) fn from_error(error: &io::Error) -> Self {
+        Self::diagnosed(error).unwrap_or(Self {
+            stage: ProofStage::Proof,
+            class: FailureClass::Io(error.kind()),
+        })
+    }
+
+    fn diagnosed(error: &io::Error) -> Option<Self> {
+        error
+            .get_ref()?
+            .downcast_ref::<DiagnosedError>()
+            .map(|error| error.failure)
+    }
+
+    fn attach(self, source: io::Error) -> io::Error {
+        io::Error::new(
+            source.kind(),
+            DiagnosedError {
+                failure: self,
+                source,
+            },
+        )
+    }
+
+    fn at(stage: ProofStage, error: io::Error) -> io::Error {
+        if Self::diagnosed(&error).is_some() {
+            return error;
+        }
+        Self {
+            stage,
+            class: FailureClass::Io(error.kind()),
+        }
+        .attach(error)
+    }
+
+    pub(super) fn exit(stage: ProofStage, code: i32, message: &str) -> io::Error {
+        Self {
+            stage,
+            class: FailureClass::Exit(code),
+        }
+        .attach(io::Error::other(format!("{message} (exit {code})")))
+    }
+
+    fn http(stage: ProofStage, status: reqwest::StatusCode, message: &'static str) -> io::Error {
+        Self {
+            stage,
+            class: FailureClass::Http(status.as_u16()),
+        }
+        .attach(io::Error::other(message))
+    }
+
+    fn with_context(error: io::Error, message: String) -> io::Error {
+        let failure = Self::diagnosed(&error);
+        let source = io::Error::new(error.kind(), message);
+        match failure {
+            Some(failure) => failure.attach(source),
+            None => source,
+        }
+    }
+}
+
+impl fmt::Display for ProofFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let stage = match self.stage {
+            ProofStage::Start => "start",
+            ProofStage::Binding => "binding",
+            ProofStage::Readiness => "readiness",
+            ProofStage::Count => "count",
+            ProofStage::Scroll => "scroll",
+            ProofStage::Digest => "digest",
+            ProofStage::Proof => "proof",
+        };
+        write!(f, "at {stage} (")?;
+        match self.class {
+            FailureClass::Exit(code) => write!(f, "exit {code})"),
+            FailureClass::Http(status) => write!(f, "HTTP {status})"),
+            FailureClass::Io(kind) => {
+                let class = match kind {
+                    io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => "invalid data",
+                    io::ErrorKind::TimedOut => "timeout",
+                    io::ErrorKind::Interrupted => "interrupted",
+                    io::ErrorKind::PermissionDenied => "permission denied",
+                    io::ErrorKind::NotFound => "not found",
+                    _ => "I/O error",
+                };
+                write!(f, "{class})")
+            }
+        }
+    }
 }
 
 pub async fn verify_store(

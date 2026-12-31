@@ -1,5 +1,4 @@
-//! Dormant `gobby rollback` verbs, as `src/gobby/cli/rollback.py` prints them: list, pin,
-//! pin extend, unpin, hold set, hold extend, hold status, hold clear and burn.
+//! Native `gobby rollback` verbs, with arguments and diagnostics matching the Python CLI.
 //!
 //! Arguments are read as Click reads them: options in the order given, then the argument,
 //! then the options not given in declaration order, the first failure printed as a usage
@@ -156,6 +155,7 @@ enum Kind {
     Text,
     Until,
     Bin,
+    Bins,
 }
 
 struct Opt {
@@ -233,10 +233,15 @@ struct Parsed {
     argument: String,
     texts: BTreeMap<&'static str, String>,
     until: Option<DateTime<Utc>>,
-    flag: bool,
+    flags: Vec<&'static str>,
+    members: Vec<&'static str>,
 }
 
 impl Parsed {
+    fn flag(&self, name: &str) -> bool {
+        self.flags.contains(&name)
+    }
+
     fn text(&self, name: &str) -> Option<&str> {
         self.texts.get(name).map(String::as_str)
     }
@@ -244,6 +249,17 @@ impl Parsed {
     /// `--until`, which every command that declares it requires.
     fn until(&self) -> DateTime<Utc> {
         self.until.unwrap_or_default()
+    }
+}
+
+pub(super) async fn run_operator(
+    arguments: &[String],
+    context: &super::operator_dispatch::OperatorContext,
+) -> OperatorOutput {
+    let now = SystemTime::now();
+    match arguments.split_first() {
+        Some((verb, rest)) if verb == "restore" => restore::run(rest, context, now).await,
+        _ => run(arguments, &context.bin_dir, context.session.as_deref(), now),
     }
 }
 
@@ -285,7 +301,6 @@ fn run_with_hold_clear_admission(
         "unpin" => context.command(&UNPIN, rest, Context::unpin),
         "hold" => context.hold_group(rest, admission),
         "burn" => context.command(&BURN, rest, Context::burn),
-        "restore" => restore::run(),
         option if is_option(option) => misused(GROUP_HELP, &no_such_option(option)),
         other => misused(GROUP_HELP, &no_such_command(other)),
     }
@@ -380,7 +395,7 @@ impl Context<'_> {
                 })
             })
             .collect();
-        if parsed.flag {
+        if parsed.flag("--json") {
             return OperatorOutput::json(&Value::Array(rows))
                 .map_err(|error| io::Error::other(error.message));
         }
@@ -451,7 +466,7 @@ impl Context<'_> {
 
     fn hold_status(&self, parsed: &Parsed) -> io::Result<OperatorOutput> {
         let hold = hold_status(self.bin_dir, self.now.into())?;
-        if parsed.flag {
+        if parsed.flag("--json") {
             let value = hold.unwrap_or(Value::Null);
             let mut text = json::dumps(&Json::from(&value), json::PYTHON)
                 .map_err(|error| io::Error::other(format!("{error:?}")))?;
@@ -580,7 +595,10 @@ fn parse(spec: &Spec, arguments: &[String], now: DateTime<Utc>) -> Result<Parsed
                 }
             }
         };
-        match given.iter_mut().find(|(seen, _)| seen.name == option.name) {
+        let existing = given
+            .iter_mut()
+            .find(|(seen, _)| option.kind != Kind::Bins && seen.name == option.name);
+        match existing {
             Some(entry) => entry.1 = value,
             None => given.push((option, value)),
         }
@@ -634,13 +652,13 @@ fn convert(
         )
     };
     match (option.kind, value) {
-        (Kind::Flag, _) => parsed.flag = true,
+        (Kind::Flag, _) => parsed.flags.push(option.name),
         (_, None) => {}
         (Kind::Text, Some(value)) => {
             parsed.texts.insert(option.name, value.to_owned());
         }
-        (Kind::Bin, Some(value)) => {
-            if !MANAGED_BINARIES.contains(&value) {
+        (Kind::Bin | Kind::Bins, Some(value)) => {
+            let Some(&member) = MANAGED_BINARIES.iter().find(|&&member| member == value) else {
                 let choices: Vec<String> = MANAGED_BINARIES
                     .iter()
                     .map(|name| python_repr(name))
@@ -650,8 +668,12 @@ fn convert(
                     python_repr(value),
                     choices.join(", ")
                 )));
+            };
+            if option.kind == Kind::Bins {
+                parsed.members.push(member);
+            } else {
+                parsed.texts.insert(option.name, member.to_owned());
             }
-            parsed.texts.insert(option.name, value.to_owned());
         }
         (Kind::Until, Some(value)) => {
             let Some(until) = relative_until(value, now).or_else(|| fromisoformat(value)) else {

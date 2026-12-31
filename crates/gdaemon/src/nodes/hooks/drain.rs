@@ -22,8 +22,17 @@ use axum::{
     http::{Request, StatusCode},
 };
 use gobby_core::durable_file::FileLock;
+#[cfg(unix)]
+use gobby_ingress::inbox::retention::{
+    QUARANTINE_PRUNE_MAX_ENTRIES, QUARANTINE_RETENTION, QuarantineDirectory,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use std::{
     fs, io,
     path::Path,
@@ -113,6 +122,116 @@ pub fn register_jobs(host: &mut HeartbeatHost, node: Arc<NodeServices>) -> Resul
         let ledger = node.hook_ledger.clone();
         async move { prune(&ledger).await }
     })?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct QuarantinePolicy {
+    interval: Duration,
+    retention: Duration,
+    scan_limit: usize,
+    sidecar_bytes: u64,
+}
+
+#[cfg(unix)]
+impl QuarantinePolicy {
+    fn from_settings(settings: &BTreeMap<String, String>) -> Self {
+        let read = |key: &str, min, max, default| {
+            settings
+                .get(key)
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|value| (min..=max).contains(value))
+                .unwrap_or(default)
+        };
+        Self {
+            interval: Duration::from_secs(read(
+                "hooks.quarantine_interval_seconds",
+                5,
+                31_536_000,
+                3600,
+            )),
+            retention: Duration::from_secs(read(
+                "hooks.quarantine_retention_seconds",
+                1,
+                31_536_000,
+                QUARANTINE_RETENTION.as_secs(),
+            )),
+            scan_limit: read(
+                "hooks.quarantine_scan_limit",
+                1,
+                QUARANTINE_PRUNE_MAX_ENTRIES as u64,
+                QUARANTINE_PRUNE_MAX_ENTRIES as u64,
+            ) as usize,
+            sidecar_bytes: read("hooks.quarantine_sidecar_bytes", 128, 1_048_576, 65_536),
+        }
+    }
+}
+
+/// Run the node cut's initial quarantine pass and register the periodic follow-up.
+#[cfg(unix)]
+pub async fn register_quarantine_job(
+    host: &mut HeartbeatHost,
+    ledger: &Ledger,
+    settings: &BTreeMap<String, String>,
+) -> Result<()> {
+    let policy = QuarantinePolicy::from_settings(settings);
+    let periodic_ledger = ledger.clone();
+    host.register("node-hook-quarantine-prune", policy.interval, move || {
+        let ledger = periodic_ledger.clone();
+        async move { prune_quarantined_hooks(&ledger, SystemTime::now(), policy).await }
+    })?;
+    if let Err(error) = prune_quarantined_hooks(ledger, SystemTime::now(), policy).await {
+        tracing::warn!(target: "gobby.hooks", %error, "Initial node hook quarantine prune failed");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct CancelPrune(Arc<AtomicBool>);
+
+#[cfg(unix)]
+impl Drop for CancelPrune {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
+async fn prune_quarantined_hooks(
+    ledger: &Ledger,
+    now: SystemTime,
+    policy: QuarantinePolicy,
+) -> Result<()> {
+    let quarantine = ledger.inbox.join("quarantine");
+    let cancel_on_drop = CancelPrune::default();
+    let cancelled = Arc::clone(&cancel_on_drop.0);
+    let result =
+        tokio::task::spawn_blocking(move || match QuarantineDirectory::open(&quarantine) {
+            Ok(directory) => directory.prune(
+                now,
+                policy.retention,
+                policy.scan_limit,
+                policy.sidecar_bytes,
+                || cancelled.load(Ordering::Relaxed),
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error),
+        })
+        .await
+        .context("node hook quarantine prune task failed")?
+        .context("could not prune node hook quarantine")?;
+    if result.deleted > 0 {
+        tracing::info!(
+            target: "gobby.hooks",
+            event = "hook_quarantine_pruned",
+            examined = result.examined,
+            deleted = result.deleted,
+            backlog_remaining = result.truncated,
+            "Pruned expired node hook quarantine files"
+        );
+    }
     Ok(())
 }
 
@@ -322,9 +441,11 @@ async fn unlink(path: &Path, identity: &SpoolIdentity) -> Result<bool> {
 }
 
 async fn quarantine(path: &Path, reason: &'static str, identity: &SpoolIdentity) -> Result<()> {
-    hook_spool::quarantine(path, reason, identity, boundary)
-        .await
-        .map(|_| ())
+    #[cfg(unix)]
+    let result = hook_spool::node_quarantine::write(path, reason, identity, boundary).await;
+    #[cfg(not(unix))]
+    let result = hook_spool::quarantine(path, reason, identity, boundary).await;
+    result.map(|_| ())
 }
 
 #[cfg(all(test, unix))]

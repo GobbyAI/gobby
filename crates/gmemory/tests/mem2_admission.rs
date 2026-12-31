@@ -291,6 +291,50 @@ fn native_serve_claims_only_post_for_invalidate() {
 }
 
 #[tokio::test]
+async fn backfill_routes_only_to_native_operator_maintenance() {
+    let path = "/api/memories/backfill-unscoped-lessons";
+    let native = MemoryFamily::serve_records(true);
+    let proxy = MemoryFamily::serve_records(false);
+    let native: &dyn RouteFamily<()> = &native;
+    let proxy: &dyn RouteFamily<()> = &proxy;
+    for method in [Method::POST, Method::GET, Method::PUT, Method::DELETE] {
+        let (parts, _) = Request::builder()
+            .method(method.clone())
+            .uri(path)
+            .body(())
+            .unwrap()
+            .into_parts();
+        assert!(!proxy.claims(&parts));
+        assert_eq!(native.claims(&parts), method == Method::POST, "{method}");
+    }
+
+    let router = native.router();
+    let malformed = format!("{path}?project_id=not-a-uuid");
+    for (caller, status, code) in [
+        (None, StatusCode::UNAUTHORIZED, "missing_auth"),
+        (
+            Some(agent_caller()),
+            StatusCode::UNAUTHORIZED,
+            "route_not_permitted",
+        ),
+        (
+            Some(confined_browser()),
+            StatusCode::FORBIDDEN,
+            "browser_authority_refused",
+        ),
+        (
+            Some(Admission::Admitted(Caller::BreakGlass)),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "memory_unavailable",
+        ),
+    ] {
+        let (actual, body) = send(&router, Method::POST, &malformed, caller).await;
+        assert_eq!(actual, status, "{code}: {body}");
+        assert_eq!(body["code"], code);
+    }
+}
+
+#[tokio::test]
 async fn native_serve_invalidate_checks_operator_before_readiness() {
     let family = MemoryFamily::serve_records(true);
     let family: &dyn RouteFamily<()> = &family;
