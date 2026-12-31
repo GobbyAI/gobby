@@ -21,6 +21,7 @@ const MACHINE: &str = "ab140000-0000-4000-8000-000000000001";
 const PROJECT: &str = "ab140000-0000-4000-8000-000000000002";
 const MEMORY: &str = "ab140000-0000-4000-8000-000000000003";
 const SECOND_MEMORY: &str = "ab140000-0000-4000-8000-000000000004";
+const SECOND_PROJECT: &str = "ab140000-0000-4000-8000-000000000005";
 const CONTENT: &str = "Memory from the caller's JSONL file";
 const BOUND: Duration = Duration::from_secs(15);
 
@@ -41,22 +42,23 @@ impl RestoreFixture {
             database.url(),
             PoolSettings {
                 max_size: 4,
-                application_name: "memory-restore-fixture".into(),
+                application_name: "gobby-gdaemon-memory-restore-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             },
         )?);
         pool.get()
             .await?
             .execute(
-                "INSERT INTO projects (id, name) VALUES ($1::text::uuid, 'restore fixture')",
-                &[&PROJECT],
+                "INSERT INTO projects (id, name) VALUES
+                 ($1::text::uuid, 'restore fixture'), ($2::text::uuid, 'other restore fixture')",
+                &[&PROJECT, &SECOND_PROJECT],
             )
             .await?;
-        let rows: String = [MEMORY, SECOND_MEMORY]
+        let rows: String = [(MEMORY, PROJECT), (SECOND_MEMORY, SECOND_PROJECT)]
             .into_iter()
-            .map(|id| {
+            .map(|(id, project_id)| {
                 let row = json!({
-                    "id": id, "project_id": PROJECT, "is_global": false, "type": "fact",
+                    "id": id, "project_id": project_id, "is_global": false, "type": "fact",
                     "content": CONTENT, "source": "user", "tags": [],
                     "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
                 });
@@ -91,7 +93,6 @@ impl RestoreFixture {
             .current_dir(self.home.path())
             .args(["memory-restore", "--input"])
             .arg(self.home.path().join("memories.jsonl"))
-            .args(["--project-id", PROJECT])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -99,18 +100,21 @@ impl RestoreFixture {
             .spawn()?)
     }
 
-    async fn restored_records(&self) -> Result<Vec<(String, bool)>> {
+    async fn restored_records(&self) -> Result<Vec<(String, String, bool)>> {
         let rows = self
             .pool
             .get()
             .await?
             .query(
-                "SELECT content, vector_needs_reindex FROM memories
-                 WHERE id IN ($1::text::uuid, $2::text::uuid)",
+                "SELECT project_id::text, content, vector_needs_reindex FROM memories
+                 WHERE id IN ($1::text::uuid, $2::text::uuid) ORDER BY id",
                 &[&MEMORY, &SECOND_MEMORY],
             )
             .await?;
-        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+        Ok(rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect())
     }
 
     async fn wait_for_blocked(&self, child: &mut Child, blocker: i32) -> Result<()> {
@@ -159,7 +163,10 @@ async fn restores_with_the_daemon_stopped_and_releases_the_lease() -> Result<()>
     assert_eq!(output.stdout, b"2\n");
     assert_eq!(
         fixture.restored_records().await?,
-        vec![(CONTENT.to_owned(), true); 2]
+        [
+            (PROJECT.to_owned(), CONTENT.to_owned(), true),
+            (SECOND_PROJECT.to_owned(), CONTENT.to_owned(), true),
+        ]
     );
     assert!(next_daemon.try_acquire().await?);
     next_daemon.release().await?;
@@ -180,7 +187,10 @@ async fn restores_beside_the_daemon_without_replacing_its_lease() -> Result<()> 
     assert_eq!(output.stdout, b"2\n");
     assert_eq!(
         fixture.restored_records().await?,
-        vec![(CONTENT.to_owned(), true); 2]
+        [
+            (PROJECT.to_owned(), CONTENT.to_owned(), true),
+            (SECOND_PROJECT.to_owned(), CONTENT.to_owned(), true),
+        ]
     );
     daemon.heartbeat().await?;
     assert_eq!(daemon.fence().expect("unchanged daemon fence").epoch, epoch);
@@ -214,6 +224,7 @@ async fn refuses_every_row_if_the_observed_epoch_is_replaced() -> Result<()> {
     let output = finish(restore).await?;
 
     assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("stale"));
     assert!(fixture.restored_records().await?.is_empty());
     replacement.release().await?;
     Ok(())

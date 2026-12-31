@@ -954,7 +954,7 @@ async fn restore_refuses_an_unarmed_pool_without_writing() {
             db.url(),
             PoolSettings {
                 max_size: 2,
-                application_name: "memory-restore-unarmed-test".into(),
+                application_name: "gobby-gdaemon-memory-unarmed-test".into(),
                 acquire_timeout: Duration::from_secs(1),
             },
         )
