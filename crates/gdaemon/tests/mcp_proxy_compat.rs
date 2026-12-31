@@ -66,6 +66,9 @@ use crate::mcp_intercept::{
 };
 use crate::mcp_runtime::{ContextHandles, no_node_name};
 
+#[path = "mcp_proxy_compat/pipeline_evaluation.rs"]
+mod pipeline_evaluation;
+
 /// The Native fixture server and the Proxy fixture server, which has no entry.
 const NATIVE: &str = "fixture-proxy-native";
 const REMOTE: &str = "fixture-proxy-remote";
@@ -91,6 +94,7 @@ struct Log {
     events: Mutex<Vec<String>>,
     ops: Mutex<Vec<Value>>,
     sends: Mutex<Vec<Value>>,
+    connections: AtomicUsize,
     handed: Mutex<Vec<Handed>>,
     leases: AtomicUsize,
     /// How long the scripted worker takes to answer an after phase, in milliseconds.
@@ -216,6 +220,7 @@ async fn endpoint(log: Arc<Log>, steps: Arc<Mutex<VecDeque<Ep>>>) -> SocketAddr 
     let addr = listener.local_addr().expect("the endpoint address");
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            log.connections.fetch_add(1, Ordering::SeqCst);
             let (log, steps) = (Arc::clone(&log), Arc::clone(&steps));
             tokio::spawn(async move {
                 let Some((target, body)) = read_request(&mut stream).await else {
@@ -492,15 +497,30 @@ impl Fixture {
     /// As [`Fixture::new`], with the endpoint client sending to `unreachable` instead of the
     /// scripted endpoint when it is given.
     async fn with(hub: &Hub, proxy: bool, unreachable: Option<SocketAddr>) -> Self {
+        Self::with_registry(hub, proxy, unreachable, None).await
+    }
+
+    async fn with_registry(
+        hub: &Hub,
+        proxy: bool,
+        unreachable: Option<SocketAddr>,
+        registry: Option<(ToolRegistry, Vec<(ToolKey, Backend)>)>,
+    ) -> Self {
         let log = Arc::new(Log::default());
         let before = Arc::new(Mutex::new(VecDeque::new()));
         let steps = Arc::new(Mutex::new(VecDeque::new()));
         let (driver, client) = generation(&log, &before, 7);
         let (publish, current) = watch::channel(Some(client));
-        let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log)))])
-            .expect("the fixture family composes");
-        let entries = ["native_tool", "large_tool", "rust_only_tool"]
-            .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native));
+        let observe_python = registry.is_some();
+        let (registry, entries) = registry.unwrap_or_else(|| {
+            let registry = ToolRegistry::new(vec![Box::new(Family(Arc::clone(&log)))])
+                .expect("the fixture family composes");
+            let entries = ["native_tool", "large_tool", "rust_only_tool"]
+                .into_iter()
+                .map(|tool| (ToolKey::new(NATIVE, tool), Backend::Native))
+                .collect();
+            (registry, entries)
+        });
         let policy = Arc::new(Preflight::new(WorkerHandle::new(current.clone())));
         let table = BackendTable::new(entries, Some(policy as Arc<dyn PreDispatch>))
             .expect("Native entries build with the preflight bound");
@@ -543,7 +563,11 @@ impl Fixture {
             .expect("the native runtime");
         let sessions = runtime.sessions().expect("the MCP session table");
         sessions.admit(SESSION, api_key_owner(KEY), &sessions.snapshot());
-        let (backend, _) = stub_backend(Arc::new(Mutex::new(200))).await;
+        let backend = if observe_python {
+            scripted
+        } else {
+            stub_backend(Arc::new(Mutex::new(200))).await.0
+        };
         let state = FrontDoorState {
             context: Arc::new(context),
             ..FrontDoorState::new(backend, BackendState::Down, auth(Arc::new(FixedKey(KEY))))
