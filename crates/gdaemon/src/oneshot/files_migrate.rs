@@ -11,7 +11,7 @@ pub(super) fn run() -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("Error: {error}");
+            crate::logging::raw_stderr(&format!("Error: {error}"));
             1
         }
     }
