@@ -17,7 +17,10 @@ mod falkordb;
 mod install;
 pub mod lock;
 
-pub use falkordb::FalkorInstallConfig;
+pub use falkordb::{
+    FALKOR_INSTALL_PORT, FalkorInstallConfig, FalkorInstallOutcome,
+    validate_falkordb_install_password,
+};
 pub use install::InstallTarget;
 
 use docker_guard::{Docker, DockerError, Invocation};

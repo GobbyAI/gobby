@@ -4,11 +4,67 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 
 use anyhow::{Result, anyhow};
+use gobby_runtime::validation::candidate::Binding;
 use gobby_test_support::database::start_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::json;
 
 use super::*;
+
+#[test]
+fn falkordb_install_resolves_only_valid_stored_credentials() -> Result<()> {
+    let mut stored = StoredConfig {
+        overrides: vec![(
+            "databases.published_host".into(),
+            Json::Str(" graph.example ".into()),
+        )],
+        bindings: BTreeMap::new(),
+    };
+    let generated = falkordb_install_config(&stored).map_err(anyhow::Error::msg)?;
+    assert!(generated.generated);
+    assert_eq!(generated.host, "graph.example");
+    assert!(validate_falkordb_install_password(&generated.password).is_ok());
+
+    let password_key = "databases.falkordb.password";
+    stored.overrides.push((
+        "databases.falkordb.port".into(),
+        Json::Int(FALKOR_INSTALL_PORT.to_string()),
+    ));
+    assert_eq!(
+        falkordb_install_config(&stored).err(),
+        Some("Stored FalkorDB configuration requires a SecretStore password reference")
+    );
+    let reference = "$secret:fixture_falkordb";
+    stored
+        .overrides
+        .push((password_key.into(), Json::Str(reference.into())));
+    stored.bindings.insert(
+        password_key.into(),
+        Binding {
+            reference: reference.into(),
+            plaintext: None,
+        },
+    );
+    assert_eq!(
+        falkordb_install_config(&stored).err(),
+        Some("The stored FalkorDB secret is missing")
+    );
+    let binding = stored
+        .bindings
+        .get_mut(password_key)
+        .expect("fixture binding");
+    binding.plaintext = Some("invalid password".into());
+    assert!(falkordb_install_config(&stored).is_err());
+    stored
+        .bindings
+        .get_mut(password_key)
+        .expect("fixture binding")
+        .plaintext = Some("fixture-secret".into());
+    let reused = falkordb_install_config(&stored).map_err(anyhow::Error::msg)?;
+    assert!(!reused.generated);
+    assert!(reused.password == "fixture-secret");
+    Ok(())
+}
 
 #[tokio::test]
 async fn qdrant_install_reports_the_committed_published_url() -> Result<()> {

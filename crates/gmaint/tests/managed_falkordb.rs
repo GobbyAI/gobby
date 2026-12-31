@@ -102,20 +102,26 @@ async fn falkordb_uses_persisted_config_and_its_own_healthy_profile()
         .await?;
     let started = fs::read_to_string(fixture.assets().join("started"));
     assert_eq!(started.as_deref().ok(), Some("ready"), "{started:?}");
-    assert!(generated.is_some_and(|password| password == PASSWORD));
+    assert!(
+        generated
+            .generated_password
+            .is_some_and(|password| password == PASSWORD)
+    );
 
     let reused = fixture
         .services
         .install_falkordb(async || fixture.prepare(false), &cancel)
         .await?;
-    assert!(reused.is_none());
+    assert!(reused.generated_password.is_none());
 
     fs::write(fixture.assets().join("refuse"), [])?;
-    let error = fixture
+    let Err(error) = fixture
         .services
         .install_falkordb(async || fixture.prepare(false), &cancel)
         .await
-        .expect_err("fake Compose refuses the deployment");
+    else {
+        panic!("fake Compose must refuse the deployment");
+    };
     assert!(error.contains("FalkorDB fixture failed: [redacted]"));
     assert!(!error.contains(PASSWORD));
     Ok(())
@@ -130,7 +136,7 @@ async fn a_remote_hub_cannot_prepare_local_falkordb_config()
         "datastore_mode: remote\nhub_daemon_url: https://hub.example.test:60887\n",
     )?;
     let prepared = Cell::new(false);
-    let error = fixture
+    let Err(error) = fixture
         .services
         .install_falkordb(
             async || {
@@ -140,7 +146,9 @@ async fn a_remote_hub_cannot_prepare_local_falkordb_config()
             &CancelSignal::new(),
         )
         .await
-        .expect_err("remote bootstrap refuses local provisioning");
+    else {
+        panic!("remote bootstrap must refuse local provisioning");
+    };
     assert!(error.contains("local hub"), "{error}");
     assert!(!prepared.get());
     assert!(!fixture.home.join("docker.queried").exists());
