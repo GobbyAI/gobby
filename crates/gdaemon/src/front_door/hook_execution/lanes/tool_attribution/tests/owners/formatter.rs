@@ -329,9 +329,8 @@ async fn formatter_case(case: &str, suffix: &str) -> anyhow::Result<Vec<String>>
         }
         "held" => {
             let mut peer = fixture.variables(PEER).await?;
-            let task = PEER_TASK.to_string();
-            peer["task_edited_checkout_hashes"][&task][root][owned_path] = json!(blob(after));
-            peer["task_edited_checkout_times"][&task][root][owned_path] = json!(100.0);
+            peer["session_dirty_files"] = json!([owned_path]);
+            peer["session_dirty_file_checkouts"] = json!({(root): [owned_path]});
             fixture.seed(PEER, &peer).await?;
         }
         "failed" => {
