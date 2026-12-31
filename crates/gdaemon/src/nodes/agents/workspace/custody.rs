@@ -10,7 +10,9 @@ pub struct HeldWorkspace(OwnedFd);
 
 impl HeldWorkspace {
     pub fn open(_project_id: &str, workspace: &WorkspaceRecord, _home: &Path) -> Result<Self> {
-        Ok(Self(Target::hold_root(&workspace.path)?))
+        Target::hold_root(&workspace.path)
+            .map(Self)
+            .map_err(|error| anyhow::anyhow!("hold workspace directory: {error:?}"))
     }
 
     pub fn confirm(self) -> Result<OwnedFd> {
@@ -25,7 +27,7 @@ mod tests {
     use std::path::PathBuf;
 
     use anyhow::ensure;
-    use gobby_core::checkout_admission::removal::{Kind, Witness};
+    use gobby_core::checkout_admission::{Kind, removal::Witness};
     use gobby_core::git_checkout::clean_git;
 
     use super::*;
@@ -71,6 +73,7 @@ mod tests {
             fs::create_dir(&self.record.source_root)?;
             for root in [&self.record.path, &self.record.source_root] {
                 let output = clean_git()
+                    .into_std()
                     .current_dir(root)
                     .args(["init", "-q"])
                     .output()?;
