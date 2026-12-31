@@ -209,7 +209,12 @@ async fn tasks_backup_dispatches_defaults_and_explicit_paths_offline() {
     fs::write(&marker, [0xff]).expect("undecodable project marker");
     let blocked = context.cwd.join("blocked.jsonl");
     let invalid = run(
-        &["tasks".into(), "backup".into(), "--output".into(), "blocked.jsonl".into()],
+        &[
+            "tasks".into(),
+            "backup".into(),
+            "--output".into(),
+            "blocked.jsonl".into(),
+        ],
         &context,
     )
     .await;
@@ -223,7 +228,12 @@ async fn tasks_backup_dispatches_defaults_and_explicit_paths_offline() {
 
     fs::remove_file(marker).expect("remove the isolated project marker");
     let all = run(
-        &["tasks".into(), "backup".into(), "--output".into(), "all.jsonl".into()],
+        &[
+            "tasks".into(),
+            "backup".into(),
+            "--output".into(),
+            "all.jsonl".into(),
+        ],
         &context,
     )
     .await;

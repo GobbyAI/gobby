@@ -115,8 +115,8 @@ fn project_id(cwd: &Path) -> Result<Option<Uuid>, CommandError> {
     let Some(data) = marker.and_then(|path| std::fs::read(path).ok()) else {
         return Ok(None);
     };
-    let text = std::str::from_utf8(&data)
-        .map_err(|_| error(".gobby/project.json is not valid UTF-8"))?;
+    let text =
+        std::str::from_utf8(&data).map_err(|_| error(".gobby/project.json is not valid UTF-8"))?;
     let project = serde_json::from_str::<Value>(text).ok();
     let Some(id) = project.as_ref().and_then(|project| project.get("id")) else {
         return Ok(None);
