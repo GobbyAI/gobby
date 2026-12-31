@@ -115,10 +115,22 @@ async fn list_replays_invalid_state_without_request() {
 async fn tasks_backup_requires_a_value_after_output() {
     let cwd = tempfile::tempdir().expect("isolated working directory");
     let daemon = MockDaemon::start("operator").await;
-    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
-    let arguments = ["backup".to_owned(), "--output".to_owned()];
+    let context = crate::command::operator_dispatch::OperatorContext {
+        cwd: cwd.path().to_owned(),
+        gobby_home: cwd.path().join(".gobby"),
+        bin_dir: cwd.path().join("bin"),
+        search_path: None,
+        session: None,
+        daemon_url: Some(daemon.url().to_owned()),
+        cargo_target_dir: None,
+    };
+    let arguments = [
+        "tasks".to_owned(),
+        "backup".to_owned(),
+        "--output".to_owned(),
+    ];
 
-    let output = tasks::run(&arguments, cwd.path(), &client).await;
+    let output = crate::command::operator_dispatch::run(&arguments, &context).await;
 
     assert_eq!(output.exit, 2);
     assert_eq!(output.stdout, "");
@@ -126,6 +138,72 @@ async fn tasks_backup_requires_a_value_after_output() {
         .stderr
         .ends_with("Error: Option '--output' requires an argument.\n"));
     assert!(daemon.requests().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tasks_backup_dispatches_defaults_and_explicit_paths_offline() {
+    use crate::command::operator_dispatch::{run, OperatorContext};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project_dir();
+    let cwd = project.path().join("nested");
+    let gobby_home = project.path().join("gobby home");
+    let bin_dir = gobby_home.join("bin");
+    fs::create_dir(&cwd).expect("nested caller directory");
+    fs::create_dir_all(&bin_dir).expect("isolated bin directory");
+    let gdaemon = bin_dir.join("gdaemon");
+    fs::write(
+        &gdaemon,
+        concat!(
+            "#!/bin/sh\n",
+            "[ \"$1\" = tasks-backup ] && [ \"$2\" = --output ] || exit 8\n",
+            "printf '%s\\n' \"$4\" \"$5\" > \"$3\" || exit 9\n",
+            "printf '7\\n'\n",
+        ),
+    )
+    .expect("write the count-only fixture");
+    fs::set_permissions(&gdaemon, fs::Permissions::from_mode(0o755))
+        .expect("make the fixture executable");
+    let default = gobby_home.join("backups").join(PROJECT).join("tasks.jsonl");
+    fs::create_dir_all(default.parent().expect("default parent")).expect("backup directory");
+    let context = OperatorContext {
+        cwd,
+        gobby_home,
+        bin_dir,
+        search_path: None,
+        session: None,
+        daemon_url: Some("invalid local listener URL".into()),
+        cargo_target_dir: None,
+    };
+
+    let defaults = run(&["tasks".into(), "backup".into()], &context).await;
+    assert_eq!(defaults.exit, 0, "{}", defaults.stderr);
+    assert_eq!(defaults.stdout, "Backed up 7 tasks\n");
+    assert_eq!(
+        fs::read_to_string(default).expect("default output"),
+        format!("--project-id\n{PROJECT}\n")
+    );
+
+    let explicit = run(
+        &[
+            "tasks".into(),
+            "backup".into(),
+            "--output".into(),
+            "explicit output.jsonl".into(),
+            "-q".into(),
+        ],
+        &context,
+    )
+    .await;
+    assert_eq!(explicit.exit, 0, "{}", explicit.stderr);
+    assert!(explicit.stdout.is_empty());
+    let path = context.cwd.join("explicit output.jsonl");
+    assert_eq!(
+        fs::read_to_string(path).expect("caller-relative output"),
+        format!("--project-id\n{PROJECT}\n")
+    );
 }
 
 #[tokio::test]

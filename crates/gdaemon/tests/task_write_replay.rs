@@ -2,6 +2,7 @@
 use std::{fs, time::Duration};
 
 use anyhow::Result;
+use assert_cmd::Command;
 use gobby_core::{
     postgres_pool::{Pool, PoolSettings},
     write_fence::WriteFence,
@@ -15,6 +16,8 @@ use uuid::Uuid;
 const PROJECT: &str = "d5000000-0000-4000-8000-000000000001";
 const FIRST: &str = "d5000000-0000-4000-8000-000000000002";
 const SECOND: &str = "d5000000-0000-4000-8000-000000000003";
+const OTHER_PROJECT: &str = "d5000000-0000-4000-8000-000000000004";
+const OTHER_TASK: &str = "d5000000-0000-4000-8000-000000000005";
 
 fn private_home() -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
@@ -25,6 +28,83 @@ fn private_home() -> std::io::Result<tempfile::TempDir> {
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
     builder.tempdir()
+}
+
+#[test]
+fn tasks_backup_one_shot_exports_the_requested_scope() -> Result<()> {
+    let Some(database) = crate::fixture_database::ready_database() else {
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let home = private_home()?;
+        let pool = Pool::build(
+            database.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "gobby-gdaemon-task-backup-scope".into(),
+                acquire_timeout: Duration::from_secs(5),
+            },
+        )?;
+        let client = pool.get().await?;
+        client
+            .batch_execute(&format!(
+                "INSERT INTO projects (id, name) VALUES
+                    ('{PROJECT}', 'backup scoped'), ('{OTHER_PROJECT}', 'backup other');
+                 INSERT INTO tasks (id, project_id, title, seq_num, path_cache, created_at, updated_at)
+                    VALUES
+                    ('{FIRST}', '{PROJECT}', 'first', 1, '1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    ('{OTHER_TASK}', '{OTHER_PROJECT}', 'other', 1, '1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');"
+            ))
+            .await?;
+        let scoped = project_backup_path(home.path(), PROJECT.parse()?);
+        assert_eq!(
+            backup(&pool, home.path(), PROJECT.parse()?, BackupFile::Default).await?,
+            1
+        );
+        let expected = fs::read(&scoped)?;
+        let output = home.path().join("explicit tasks.jsonl");
+        fs::write(&output, b"previous contents")?;
+
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_gdaemon"));
+            command
+                .arg("tasks-backup")
+                .arg("--output")
+                .arg(&output)
+                .env_remove("GOBBY_AGENT_RUN_ID")
+                .env_remove("GOBBY_MANAGED_EXECUTION_ID")
+                .env_remove("GOBBY_MANAGED_EXECUTION_BOOTSTRAP")
+                .env_remove("GOBBY_AGENT_API_TOKEN")
+                .env("GOBBY_HOME", home.path())
+                .env("GOBBY_DATABASE_URL", database.url())
+                .timeout(Duration::from_secs(30));
+            command
+        };
+        command()
+            .args(["--project-id", PROJECT])
+            .assert()
+            .success()
+            .stdout("1\n");
+        assert_eq!(fs::read(&output)?, expected);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&output)?.permissions().mode() & 0o777, 0o600);
+        }
+        command().assert().success().stdout("2\n");
+        let records: Vec<serde_json::Value> = fs::read_to_string(&output)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<_>>()?;
+        let ids: Vec<_> = records.iter().map(|record| record["id"].as_str()).collect();
+        assert_eq!(ids, [Some(FIRST), Some(OTHER_TASK)]);
+        Ok::<(), anyhow::Error>(())
+    });
+    database.teardown()?;
+    result
 }
 
 #[test]
