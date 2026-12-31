@@ -217,6 +217,35 @@ fn replaced_install_parent_is_refused_before_publication() -> Result<()> {
 }
 
 #[test]
+fn replaced_install_parent_is_refused_before_staging() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let parent = home.0.path().join("srt");
+    let moved = home.0.path().join("moved");
+    fs::create_dir(&parent)?;
+    let root = parent.join("install");
+    let previous = parent.join(".previous");
+    let held = held_directory::open(&parent)?;
+    fs::rename(&parent, &moved)?;
+    fs::create_dir(&parent)?;
+    let node = Path::new("/fixture/node");
+    let mut written = None;
+
+    let result = stage_and_promote(&held, &root, &previous, node, |_| {
+        written = Some(fs::read_dir(&parent)?.count() + fs::read_dir(&moved)?.count());
+        bail!("fixture acquisition ran")
+    });
+
+    assert!(result.is_err());
+    assert_eq!(
+        written, None,
+        "staging was written and acquisition started after the install parent was replaced"
+    );
+    assert_eq!(fs::read_dir(&parent)?.count(), 0);
+    assert_eq!(fs::read_dir(&moved)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn publication_stays_in_the_held_directory_after_its_name_is_taken() -> Result<()> {
     let home = Home(tempfile::tempdir()?);
     let parent = home.0.path().join("srt");
