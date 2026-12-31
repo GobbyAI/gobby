@@ -1960,6 +1960,18 @@
     {
       "activation": "live",
       "daemonKey": true,
+      "default": 10000,
+      "description": "PostgreSQL statement timeout in milliseconds for gcode grep",
+      "key": "code_index.grep_statement_timeout_ms",
+      "machineExport": true,
+      "namespace": "code_index",
+      "secrecy": "none",
+      "type": "integer",
+      "visibility": "public"
+    },
+    {
+      "activation": "live",
+      "daemonKey": true,
       "default": 900,
       "description": "Timeout for each lightweight maintenance gcode index command",
       "key": "code_index.maintenance_index_timeout_seconds",
