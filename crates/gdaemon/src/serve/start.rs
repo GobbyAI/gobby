@@ -307,12 +307,16 @@ where
             drop(claim);
             return result.map(|()| ServeExit::Exit);
         };
+        let native_external_mcp = runner == RunnerMode::Rust
+            && mount == GatewayMount::Native
+            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp { .. })));
         let Some((state, mut supervisor)) = crate::state::RuntimeState::prepare_claimed(
             &bootstrap,
             home,
             &secret,
             pool.clone(),
             runner,
+            native_external_mcp,
             adopted,
         )?
         else {
@@ -459,10 +463,7 @@ where
             &mut extensions,
         );
         // Before the registry, whose management tools take the gateway's backend as they are built.
-        if runner == RunnerMode::Rust
-            && mount == GatewayMount::Native
-            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp { .. })))
-        {
+        if native_external_mcp {
             let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
             let config = match &fixture {
                 Some(ServeFixture::NativeExternalMcp { config, .. }) => config.clone(),
