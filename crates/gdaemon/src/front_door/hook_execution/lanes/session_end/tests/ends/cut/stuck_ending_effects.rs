@@ -116,6 +116,7 @@ fn install_endings(rig: &mut Rig) -> Arc<Endings> {
 fn an_expired_draft_grace_ends_each_stuck_run_with_its_own_result() -> anyhow::Result<()> {
     run(async |fixture| {
         let mut rig = Rig::new(&fixture, DRAFT).await?;
+        install_stalled_input_rule(&fixture).await?;
         make_stagnant(&fixture, RUN).await?;
         bind_pane(&fixture, OTHER_RUN, OTHER_PANE).await?;
         make_stagnant(&fixture, OTHER_RUN).await?;
@@ -547,19 +548,14 @@ fn checkout_attribution(attribution: CheckoutAttribution) -> anyhow::Result<()> 
                 (uuid(HUB), elsewhere, Some(uuid(TASK)), Some(uuid(SESSION)))
             }
             CheckoutAttribution::OtherTask => {
-                client
-                    .execute(
-                        "INSERT INTO tasks (id, project_id, title, seq_num, labels)
-                     VALUES ($1, $2, 'Foreign checkout', 8, '[]')",
-                        &[&elsewhere, &uuid(PROJECT)],
+                let task = client
+                    .query_one(
+                        "SELECT task_id FROM task_dispatch_mutex WHERE run_id = $1",
+                        &[&uuid(OTHER_RUN)],
                     )
-                    .await?;
-                (
-                    uuid(HUB),
-                    uuid(PROJECT),
-                    Some(elsewhere),
-                    Some(uuid(SESSION)),
-                )
+                    .await?
+                    .try_get(0)?;
+                (uuid(HUB), uuid(PROJECT), Some(task), Some(uuid(SESSION)))
             }
             CheckoutAttribution::Unassigned | CheckoutAttribution::NoRunTask => {
                 (uuid(HUB), uuid(PROJECT), None, None)

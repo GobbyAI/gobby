@@ -18,6 +18,21 @@ mod ending_effects;
 
 const PROVIDER_ERROR: &str = "fixture-provider-stall\n";
 
+async fn install_stalled_input_rule(fixture: &Fixture) -> anyhow::Result<()> {
+    fixture
+        .sql(
+            "UPDATE detection_manifests SET content = content || $rule$
+[[rules]]
+id = 'stalled_input'
+state = 'idle'
+priority = 10
+region = 'whole_recent'
+contains = ['fixture-draft']
+$rule$ WHERE provider_id = 'fixture'",
+        )
+        .await
+}
+
 async fn install_provider_rule(fixture: &Fixture) -> anyhow::Result<()> {
     fixture
         .sql(
@@ -233,6 +248,7 @@ fn a_quarantined_stuck_enter_keeps_its_fingerprint() -> anyhow::Result<()> {
 fn a_live_draft_starts_one_grace_window() -> anyhow::Result<()> {
     run(async |fixture| {
         let rig = Rig::new(&fixture, DRAFT).await?;
+        install_stalled_input_rule(&fixture).await?;
         fixture
             .sql(&format!(
                 "UPDATE agent_runs SET started_at = now() - interval '15 minutes'
