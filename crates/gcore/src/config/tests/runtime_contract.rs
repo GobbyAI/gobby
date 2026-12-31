@@ -165,10 +165,13 @@ mod typed_contract {
         let contract = parsed(CONTRACT);
         assert!(contract["removedKeys"]["keys"].is_array());
         assert!(contract["removedKeys"]["sections"].is_array());
+        let native = parsed(include_str!(
+            "../../../assets/config/native_runtime_contract.json"
+        ));
         let schema = public_config_schema();
         let properties = schema["properties"].as_object().expect("schema properties");
         let mut public = 0;
-        for entry in entries(&contract) {
+        for entry in entries(&contract).into_iter().chain(entries(&native)) {
             let name = entry_name(entry);
             assert!(
                 entry.get("daemonKey").and_then(Value::as_bool).is_some(),

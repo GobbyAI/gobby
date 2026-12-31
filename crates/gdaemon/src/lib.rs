@@ -88,6 +88,7 @@ pub mod mcp_client;
 pub mod native_pools;
 pub mod native_seat_repair;
 pub mod node_commands;
+pub mod node_setup;
 pub mod nodes;
 pub mod oneshot;
 pub mod pane_detection;
