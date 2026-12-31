@@ -112,6 +112,23 @@ async fn list_replays_invalid_state_without_request() {
 }
 
 #[tokio::test]
+async fn tasks_backup_requires_a_value_after_output() {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let arguments = ["backup".to_owned(), "--output".to_owned()];
+
+    let output = tasks::run(&arguments, cwd.path(), &client).await;
+
+    assert_eq!(output.exit, 2);
+    assert_eq!(output.stdout, "");
+    assert!(output
+        .stderr
+        .ends_with("Error: Option '--output' requires an argument.\n"));
+    assert!(daemon.requests().is_empty());
+}
+
+#[tokio::test]
 async fn list_keeps_filtered_ancestors_out_of_the_task_count() {
     let daemon = MockDaemon::start("operator").await;
     let rows = recorded_list_rows();
