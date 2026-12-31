@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 
 use super::super::held_folder::admit_replace_target;
 use super::super::sys::{self, DIRECTORY_FLAGS, TEMP_FLAGS};
-use super::super::{FilesHomeError, Hooks, Untrusted};
+use super::super::{Admitted, FilesHomeError, Hooks, Untrusted};
 use super::{refuse_component, refuse_leaf};
 
 #[derive(Debug)]
@@ -73,6 +73,25 @@ impl Folder {
         }
         check_owned(file.as_fd(), &status, 0o022)?;
         Ok(file)
+    }
+
+    pub(in crate::files_home) fn open_owned_admitted(
+        &self,
+        name: &OsStr,
+    ) -> Result<Admitted<File>, FilesHomeError> {
+        let file = self.open_owned(name)?;
+        let status = sys::fstat(file.as_fd())?;
+        Ok(Admitted {
+            inner: file,
+            identity: sys::identity(&status),
+            len: status.st_size.max(0) as u64,
+        })
+    }
+
+    pub(in crate::files_home) fn same_directory(&self, other: &Self) -> Result<bool, FilesHomeError> {
+        let own = sys::fstat(self.0.as_fd())?;
+        let other = sys::fstat(other.0.as_fd())?;
+        Ok(sys::identity(&own) == sys::identity(&other))
     }
 
     pub(in crate::files_home) fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {

@@ -14,7 +14,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 
-use super::super::FilesHomeError;
+use crate::windows_security::require_user_owner;
+
+use super::super::{Admitted, FilesHomeError};
 use super::super::held_folder::admit_replace_target;
 use super::super::windows_grammar::split_root;
 use super::nt::{self, DIRECTORY_ACCESS, SHARE_ALL};
@@ -63,6 +65,24 @@ impl Folder {
             return Err(FilesHomeError::HardLinked);
         }
         Ok(File::from(handle))
+    }
+
+    pub(in crate::files_home) fn open_owned_admitted(
+        &self,
+        name: &OsStr,
+    ) -> Result<Admitted<File>, FilesHomeError> {
+        let file = self.open(name)?;
+        require_user_owner(&file)?;
+        let info = nt::info(&file)?;
+        Ok(Admitted {
+            inner: file,
+            identity: info.identity,
+            len: info.len,
+        })
+    }
+
+    pub(in crate::files_home) fn same_directory(&self, other: &Self) -> Result<bool, FilesHomeError> {
+        Ok(nt::info(&self.0)?.identity == nt::info(&other.0)?.identity)
     }
 
     pub(in crate::files_home) fn names(&self) -> Result<Vec<OsString>, FilesHomeError> {

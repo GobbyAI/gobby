@@ -69,13 +69,13 @@ impl HeldFolder {
     }
 
     /// Opens an owned regular file and returns the identity of the opened file.
-    pub fn open_owned_admitted(&self, _name: &OsStr) -> Result<Admitted<File>, FilesHomeError> {
-        Err(FilesHomeError::Unsupported)
+    pub fn open_owned_admitted(&self, name: &OsStr) -> Result<Admitted<File>, FilesHomeError> {
+        self.0.open_owned_admitted(name)
     }
 
     /// Compares the directory identities of two held descriptors.
-    pub fn same_directory(&self, _other: &Self) -> Result<bool, FilesHomeError> {
-        Ok(false)
+    pub fn same_directory(&self, other: &Self) -> Result<bool, FilesHomeError> {
+        self.0.same_directory(&other.0)
     }
 
     /// The names in this folder, in no particular order.
@@ -182,6 +182,14 @@ impl Folder {
     }
 
     fn open(&self, _name: &OsStr) -> Result<File, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn open_owned_admitted(&self, _name: &OsStr) -> Result<Admitted<File>, FilesHomeError> {
+        Err(FilesHomeError::Unsupported)
+    }
+
+    fn same_directory(&self, _other: &Self) -> Result<bool, FilesHomeError> {
         Err(FilesHomeError::Unsupported)
     }
 
