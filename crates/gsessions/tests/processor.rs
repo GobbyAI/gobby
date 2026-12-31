@@ -38,7 +38,7 @@ use gobby_sessions::processor::{
 use gobby_sessions::tail_cursor::{
     CursorError, TailCursor, TurnObservation, TurnObserver, lifecycle_interrupt_from_lines,
 };
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, PassWaits, TranscriptMirror};
 use gobby_sessions::transcript_processing::ModelWindows;
 use gobby_sessions::transcripts::index::get_or_build_index;
 use gobby_sessions::transcripts::parser::CliFormat;
@@ -3255,10 +3255,15 @@ struct FakeMirror {
     refusing: Arc<AtomicUsize>,
     /// The transcript position of a later attachment.
     attached_at: Arc<AtomicUsize>,
+    /// What the pass had waited before each call. Every call adds 1 ms.
+    waits: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl FakeMirror {
     fn record(&self, call: Value) {
+        let waits = PassWaits::current();
+        self.waits.lock().unwrap().push(waits.spent());
+        waits.add(Duration::from_millis(1));
         self.trace.lock().unwrap().push(call);
     }
 
@@ -3842,30 +3847,106 @@ async fn a_later_reply_does_not_overtake_a_kept_one() {
     );
 }
 
-/// Control: a reply kept for one attachment never reaches a chat attached after it.
+/// Control: a reply kept for one attachment never reaches a chat attached after it, wherever
+/// that one starts: a new transcript file can put it before the first.
 #[tokio::test]
 async fn a_kept_reply_does_not_reach_a_later_attachment() {
-    let mirror = FakeMirror::default();
-    let (refusing, attached_at) = (mirror.refusing.clone(), mirror.attached_at.clone());
+    let history = mirror_record("assistant", "history", &["Before the first chat"])
+        + &mirror_record("user", "history-question", &["Question"]);
+    let start = history.len();
+    let id = assistant_id("old");
+    for (kept_under, attached_later, delivered) in [
+        (0, None, false),
+        (start, Some(1), false),
+        (start, Some(start), true),
+    ] {
+        let mirror = FakeMirror::default();
+        let (refusing, attached_at) = (mirror.refusing.clone(), mirror.attached_at.clone());
+        let fixture = MirrorFixture::new(&history, Some(mirror), false);
+        let processor = fixture.register().await;
+        attached_at.store(kept_under, Ordering::SeqCst);
+        // Two passes reach the end of the history.
+        for _ in 0..2 {
+            observed(processor.process(SESSION, false).await, "history");
+        }
+        fixture.take_trace();
+
+        refusing.store(1, Ordering::SeqCst);
+        fixture.append(&mirror_record("assistant", "old", &["for the first chat"]));
+        fixture.append(&mirror_record("user", "close-old", &["Continue"]));
+        observed(processor.process(SESSION, false).await, "a refused pass");
+        let hold = block_call("hold", &id, &id, 0, "for the first chat");
+        assert!(fixture.take_trace().contains(&hold), "the hold was refused");
+
+        let end = usize::try_from(fs::metadata(&fixture.path).unwrap().len()).unwrap();
+        attached_at.store(attached_later.unwrap_or(end), Ordering::SeqCst);
+        refusing.store(0, Ordering::SeqCst);
+        let retry = json!(["retry", SESSION]);
+        let first = if delivered {
+            vec![hold, retry.clone()]
+        } else {
+            vec![retry.clone()]
+        };
+        for (label, expected) in [("first pass", first), ("second pass", vec![retry])] {
+            observed(processor.process(SESSION, false).await, label);
+            assert_eq!(
+                delivery_calls(fixture.take_trace()),
+                expected,
+                "{label}, kept under {kept_under}, attached later at {attached_later:?}"
+            );
+        }
+    }
+}
+
+/// A kept reply that the owner itself fails to hold is given up, so it blocks nothing.
+#[tokio::test]
+async fn a_kept_reply_the_owner_fails_to_hold_is_dropped() {
+    let id = assistant_id("failing");
+    let mirror = FakeMirror {
+        fail_hold: Some(id.clone()),
+        ..FakeMirror::default()
+    };
+    let refusing = mirror.refusing.clone();
     let fixture = MirrorFixture::new("", Some(mirror), false);
     let processor = fixture.register().await;
 
     refusing.store(1, Ordering::SeqCst);
-    fixture.append(&mirror_record("assistant", "old", &["for the first chat"]));
-    fixture.append(&mirror_record("user", "close-old", &["Continue"]));
+    fixture.append(&mirror_record("assistant", "failing", &["text"]));
+    fixture.append(&mirror_record("user", "close-failing", &["Continue"]));
     observed(processor.process(SESSION, false).await, "a refused pass");
     fixture.take_trace();
 
-    let end = usize::try_from(fs::metadata(&fixture.path).unwrap().len()).unwrap();
-    attached_at.store(end, Ordering::SeqCst);
     refusing.store(0, Ordering::SeqCst);
-    for label in ["the new chat's first pass", "its second pass"] {
-        observed(processor.process(SESSION, false).await, label);
-        assert_eq!(
-            delivery_calls(fixture.take_trace()),
-            [json!(["retry", SESSION])],
-            "{label}"
-        );
+    let retry = json!(["retry", SESSION]);
+    let hold = block_call("hold", &id, &id, 0, "text");
+    for expected in [vec![hold, retry.clone()], vec![retry]] {
+        observed(processor.process(SESSION, false).await, "an answered pass");
+        assert_eq!(delivery_calls(fixture.take_trace()), expected);
+    }
+}
+
+/// Every mirror call of a pass sees the waits of the calls before it, and the next pass
+/// starts without them.
+#[tokio::test]
+async fn the_mirror_calls_of_one_pass_share_their_waits() {
+    let mirror = FakeMirror::default();
+    let waits = mirror.waits.clone();
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let processor = fixture.register().await;
+    for id in ["one", "two"] {
+        fixture.append(&mirror_record("assistant", id, &["first", "second"]));
+        fixture.append(&mirror_record(
+            "user",
+            &format!("close-{id}"),
+            &["Continue"],
+        ));
+        waits.lock().unwrap().clear();
+        observed(processor.process(SESSION, false).await, "a pass");
+        let seen = std::mem::take(&mut *waits.lock().unwrap());
+        assert!(seen.len() >= 4, "recovery, floor and both blocks: {seen:?}");
+        let each_after_the_last: Vec<_> =
+            (0..seen.len() as u64).map(Duration::from_millis).collect();
+        assert_eq!(seen, each_after_the_last);
     }
 }
 

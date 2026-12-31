@@ -339,6 +339,22 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
         deadline: Instant,
         admission: Admission,
     ) -> Result<Value, (OpError, &'static str)> {
+        self.call_with_place_until(op, params, deadline, deadline, admission, &mut |_| {})
+            .await
+    }
+
+    /// [`Self::call_with_place`], asking for a place only until `place_until`. A call that has
+    /// its place keeps `deadline` for the answer. `waited` learns how long the place took,
+    /// before the try that follows the wait.
+    async fn call_with_place_until(
+        &self,
+        op: &str,
+        params: Value,
+        place_until: Instant,
+        deadline: Instant,
+        admission: Admission,
+        waited: &mut (dyn FnMut(Duration) + Send),
+    ) -> Result<Value, (OpError, &'static str)> {
         loop {
             let answer = self
                 .call_observing(op, params.clone(), deadline, admission, None)
@@ -347,7 +363,7 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 return answer;
             }
             let now = Instant::now();
-            if now >= deadline {
+            if now >= place_until {
                 tracing::warn!(
                     target: "gobby.daemon",
                     class = QUEUE_FULL,
@@ -356,7 +372,8 @@ impl<C: WorkerChannel + Send + 'static> WorkerOpClient<C> {
                 );
                 return answer;
             }
-            tokio::time::sleep_until(deadline.min(now + PLACE_WAIT)).await;
+            tokio::time::sleep_until(place_until.min(now + PLACE_WAIT)).await;
+            waited(now.elapsed());
         }
     }
 
@@ -730,6 +747,29 @@ impl<C: WorkerChannel + Send + 'static> WorkerOps<C> {
             Some(client) => client.invoke(op, params, deadline).await,
             None => Err(OpError::NotServing),
         }
+    }
+
+    /// [`Self::invoke`], waiting for a place in a full queue until `place_until`. `waited`
+    /// learns of every wait, and a refusal names the check that made it.
+    pub(crate) async fn invoke_with_place_until(
+        &self,
+        op: &str,
+        params: Value,
+        place_until: Instant,
+        deadline: Instant,
+        waited: &mut (dyn FnMut(Duration) + Send),
+    ) -> Result<Value, (OpError, &'static str)> {
+        let client = self.current().ok_or((OpError::NotServing, "not_serving"))?;
+        client
+            .call_with_place_until(
+                op,
+                params,
+                place_until,
+                deadline,
+                Admission::Admitted,
+                waited,
+            )
+            .await
     }
 
     /// [`WorkerOpClient::invoke_unadmitted`] on the attached generation; with none attached,

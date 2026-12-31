@@ -42,7 +42,7 @@ use super::super::LaneHandles;
 use crate::lifecycle::worker_handshake::WorkerChannel;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::sessions_windows::{ALIASES_KEY, AiModelWindows};
-use crate::transcript_mirror_ops::WorkerTranscriptMirror;
+use crate::transcript_mirror_ops::{PLACE_WAIT_KEY, WorkerTranscriptMirror};
 
 pub(super) struct EndProcessorHost<C> {
     pool: Arc<Pool>,
@@ -76,7 +76,8 @@ impl<C> EndProcessorHost<C> {
                 Some(Arc::clone(&handles.status)),
                 Some(Arc::clone(&handles.activity)),
             ),
-            mirror: WorkerTranscriptMirror::new(Arc::clone(&handles.pool), ops),
+            mirror: WorkerTranscriptMirror::new(Arc::clone(&handles.pool), ops)
+                .with_place_wait(handles.config.borrow().active_values.get(PLACE_WAIT_KEY)),
             speech: handles.attached_speech.clone(),
             started: Instant::now(),
         }

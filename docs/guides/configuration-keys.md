@@ -616,6 +616,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
+| `python_worker.place_wait_ms` | `integer` | `1000` | ≥ `0`, ≤ `4000` | restart_required | public | Milliseconds that the transcript deliveries of one read may wait in total for a free place in the Python worker's queue, from 0 to 4000. A reply that finds no place is kept and delivered on a later read. |
 | `python_worker.queue_capacity` | `integer` | `4` | ≥ `1`, ≤ `64` | restart_required | public | Calls that can wait for the Python worker, from 1 to 64. The worker serves one call at a time, so a longer queue adds waiting. |
 
 ### recommend_tools
