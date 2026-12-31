@@ -1007,6 +1007,34 @@ fn sole_user_boot_writes_identity_before_admission_and_second_boot_keeps_it() ->
     assert_admitted_without_a_worker(&root, root.ports.http, &run)
 }
 
+#[test]
+fn no_worker_start_refuses_an_existing_database_from_a_fresh_home() -> Result<()> {
+    let Some(run) = ready_database() else {
+        anyhow::bail!("workerless restart refusal test requires the isolated hub");
+    };
+    seed(&mut client(run.url())?, true)?;
+    let original = FixtureRoot::new(run.url());
+    let mut first = boot(&original, "first");
+    wait_for_row_matching(&mut first, original.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    })
+    .map_err(|seen| anyhow::anyhow!("first start did not finish: {seen}\n{}", first.stderr()))?;
+    drop(first);
+
+    let other = FixtureRoot::new(run.url());
+    assert!(!other.path().join(".secret_kek").exists());
+    let mut second = boot(&other, "second");
+    let seen = watch(&mut second, other.ports.http, BOOT_WAIT, false);
+    let stderr = second.stderr();
+    assert!(
+        stderr.contains("Error: active configuration bindings are unavailable"),
+        "the second home cannot open the existing database's bindings ({seen:?}):\n{stderr}"
+    );
+    assert_exit_1(&seen);
+    assert!(!other.path().join(".secret_kek").exists());
+    Ok(())
+}
+
 /// Python resolves a relative home before it creates the key there. A home that contains `..`
 /// is served without a key, because the sandbox policy could deny another directory. Only a
 /// Rust-mode start creates a key, so this boots the Rust-mode example.
@@ -1128,27 +1156,28 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         "/api/memories/graph/rebuild",
         "/api/memories/graph/clear",
     ];
-    let Some(run) = ready_database() else {
-        anyhow::bail!("memory serve wiring test requires the isolated hub");
-    };
-    let mut database = client(run.url())?;
-    seed(&mut database, true)?;
-    let project = Uuid::new_v4();
-    let orphan = Uuid::new_v4();
-    let memory = Uuid::new_v4();
-    database.execute(
-        "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
-        &[&project],
-    )?;
-    database.execute(
-        "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
-        &[&orphan, &project],
-    )?;
-    database.execute(
-        "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
-        &[&memory, &project],
-    )?;
     for native in [false, true] {
+        // One database per home: a second home cannot open the first one's secret store.
+        let Some(run) = ready_database() else {
+            anyhow::bail!("memory serve wiring test requires the isolated hub");
+        };
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        let orphan = Uuid::new_v4();
+        let memory = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'native memory composition')",
+            &[&project],
+        )?;
+        database.execute(
+            "INSERT INTO memory_dream_runs (id, project_id, status) VALUES ($1, $2, 'running')",
+            &[&orphan, &project],
+        )?;
+        database.execute(
+            "INSERT INTO memories (id, project_id, content) VALUES ($1, $2, 'maintenance fixture')",
+            &[&memory, &project],
+        )?;
         let root = memory_fixture_root(run.url(), native)?;
         let signing_key = [0x7a; 32];
         if native {
@@ -1667,17 +1696,18 @@ fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
 
 #[test]
 fn no_worker_memory_retention_stays_withheld_without_core_services() -> Result<()> {
-    let Some(run) = ready_database() else {
-        anyhow::bail!("memory retention test requires the isolated hub");
-    };
-    let mut database = client(run.url())?;
-    seed(&mut database, true)?;
-    let project = Uuid::new_v4();
-    database.execute(
-        "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
-        &[&project],
-    )?;
     for native in [true, false] {
+        // One database per home: a second home cannot open the first one's secret store.
+        let Some(run) = ready_database() else {
+            anyhow::bail!("memory retention test requires the isolated hub");
+        };
+        let mut database = client(run.url())?;
+        seed(&mut database, true)?;
+        let project = Uuid::new_v4();
+        database.execute(
+            "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
+            &[&project],
+        )?;
         let expired = Uuid::new_v4();
         database.execute(
             "INSERT INTO memories (id, project_id, content, dream_action, deleted_at)

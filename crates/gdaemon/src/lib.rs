@@ -37,6 +37,7 @@ pub mod chat_launch;
 pub mod checkout_cargo_link;
 pub mod checkout_create_effects;
 pub mod closure_evaluator;
+mod codex_thread_actions;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
 pub mod codex_thread_seat;
