@@ -1,7 +1,7 @@
 use postgres::Client;
 use postgres::types::ToSql;
 
-use super::{GrepContextLine, GrepOptions, grep_repo};
+use super::{GrepContextLine, GrepFilters, GrepOptions, grep_repo};
 use crate::config::{CodeVectorSettings, Context, ProjectIndexScope};
 use crate::output::Format;
 
@@ -727,7 +727,9 @@ fn literal_grep_prefilter_stops_after_the_first_matching_pinned_chunk() -> anyho
 
     let mut reader = crate::db::connect_readonly(&fixture.ctx.database_url)?;
     reader.batch_execute("BEGIN READ ONLY")?;
-    let files = super::content_prefilter::literal_files(&mut reader, &fixture.ctx, literal)?;
+    let filters = GrepFilters::new(&[], &[])?;
+    let files =
+        super::content_prefilter::literal_files(&mut reader, &fixture.ctx, &filters, literal)?;
     let rows_read: i64 = reader
         .query_one(
             "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
@@ -765,12 +767,16 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
     type ChunkFixture = (u32, u32, &'static str);
     let fixtures: [(&str, &[ChunkFixture]); 3] = [
         ("src/hit.rs", &[(0, 1, "prefilterneedle here")]),
-        ("src/miss.rs", &[(0, 1, "nothing relevant")]),
+        ("src/miss.rs", &[(0, 1, "gobby_grep_unrelated_probe_27596")]),
         (
             "src/context.rs",
             &[
                 (0, 1, "before context line"),
-                (1, 2, "prefilterneedle in second chunk"),
+                (
+                    1,
+                    2,
+                    "prefilterneedle in second chunk\nanother scopedneedle",
+                ),
             ],
         ),
     ];
@@ -895,5 +901,72 @@ fn grep_loads_chunks_of_files_containing_a_literal_with_context() {
     assert_eq!(
         insensitive.scanned_chunks, 4,
         "case-insensitive greps keep the full chunk load"
+    );
+
+    // Count only actual literal comparisons against the marked chunk. Keep the
+    // base relation and strpos's planner properties intact.
+    conn.batch_execute(
+        "BEGIN;
+         SET LOCAL track_functions = 'pl';
+         CREATE SCHEMA grep_probe;
+         CREATE FUNCTION grep_probe.marked_chunk_position(text, text) RETURNS integer
+           LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE COST 1
+           AS $$ BEGIN RETURN pg_catalog.strpos($1, $2); END; $$;
+         CREATE FUNCTION grep_probe.strpos(text, text) RETURNS integer
+           LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE COST 1
+           AS $$ BEGIN
+             IF $1 = 'gobby_grep_unrelated_probe_27596' THEN
+               RETURN grep_probe.marked_chunk_position($1, $2);
+             END IF;
+             RETURN pg_catalog.strpos($1, $2);
+           END; $$;
+         SET LOCAL search_path = grep_probe, pg_catalog, public;",
+    )
+    .expect("instrument literal comparisons in the fixture transaction");
+
+    let probe_calls = "SELECT calls FROM pg_stat_xact_user_functions
+        WHERE funcid = 'grep_probe.marked_chunk_position(text,text)'::regprocedure";
+    grep_repo(
+        &ctx,
+        &mut conn,
+        &GrepOptions {
+            paths: &["src/miss.rs".to_owned()],
+            ..prefilter_options("needle", true, false)
+        },
+    )
+    .expect("grep the marked file for a literal");
+    let initial_calls: i64 = conn
+        .query_one(probe_calls, &[])
+        .expect("find the in-scope literal comparison")
+        .get(0);
+    assert!(
+        initial_calls > 0,
+        "the probe must detect in-scope comparisons"
+    );
+
+    let scoped = grep_repo(
+        &ctx,
+        &mut conn,
+        &GrepOptions {
+            paths: &["src/context.rs".to_owned()],
+            max_count: Some(1),
+            ..prefilter_options("needle", true, false)
+        },
+    )
+    .expect("grep one file for a literal");
+    assert_eq!(scoped.matches.len(), 1, "honor the match limit");
+    let scoped_match = &scoped.matches[0];
+    assert_eq!(scoped_match.path, "src/context.rs");
+    assert_eq!(scoped_match.before, context_match.before);
+    let final_calls: i64 = conn
+        .query_one(probe_calls, &[])
+        .expect("read the marked chunk comparison count")
+        .get(0);
+    conn.batch_execute("ROLLBACK")
+        .expect("remove the fixture probe");
+    let unrelated_content_read = final_calls > initial_calls;
+    assert!(
+        !unrelated_content_read,
+        "a one-file literal grep evaluated another file's chunk content"
     );
 }

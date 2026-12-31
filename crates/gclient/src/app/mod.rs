@@ -113,6 +113,7 @@ pub struct Workspace<D: Daemon = ScriptedDaemon> {
     attention: AttentionState,
     /// This machine's id, the default home for an agent without one.
     local_machine: String,
+    project_scope: Option<String>,
     /// The last rows fetched for the sidebar; `sidebar` is built from them.
     sidebar_rows: SidebarRows,
     sidebar: SidebarModel,
@@ -221,6 +222,7 @@ impl Workspace {
             attach: AttachTarget::default(),
             attention: AttentionState::empty(),
             local_machine: String::new(),
+            project_scope: None,
             sidebar_rows: SidebarRows::default(),
             sidebar: SidebarModel::default(),
             git_refreshed_at: Instant::now(),

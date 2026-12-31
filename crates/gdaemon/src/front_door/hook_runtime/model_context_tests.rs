@@ -204,6 +204,7 @@ fn recorded_passes(
         scope: Arc::new(InstalledScope::fixture(Arc::clone(&pool))),
         pool,
         hub,
+        host: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

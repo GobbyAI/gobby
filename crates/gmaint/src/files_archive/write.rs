@@ -1,13 +1,14 @@
 //! Writes the files home into a private archive.
 
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
 };
 
+use gobby_core::child::CancelSignal;
 use gobby_core::files_home::{FilesHome, FilesHomeError, RelPath};
 use rustix::{
     fd::OwnedFd,
@@ -55,18 +56,23 @@ impl StagedArchive {
         output: &Path,
         claim: &HomeClaim,
         files_home: &Path,
+        project: Option<&OwnedFd>,
     ) -> Result<Self, FilesArchiveError> {
-        Self::stage(output, Some((claim, files_home)))
+        Self::stage(output, Some((claim, files_home, project)))
     }
 
-    fn stage(output: &Path, pack: Option<(&HomeClaim, &Path)>) -> Result<Self, FilesArchiveError> {
+    fn stage(
+        output: &Path,
+        pack: Option<(&HomeClaim, &Path, Option<&OwnedFd>)>,
+    ) -> Result<Self, FilesArchiveError> {
         let output = std::path::absolute(output)?;
         let (Some(parent), Some(name)) = (output.parent(), output.file_name()) else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         };
         let held_parent = open_directory(parent)?;
-        if let Some((claim, files_home)) = pack {
-            check_pack_parent(&held_parent, claim, files_home)?;
+        if let Some((claim, files_home, project)) = pack {
+            check_pack_parent(&held_parent, claim, files_home, project)?;
+            check_pack_target(&held_parent, name)?;
         } else if output.symlink_metadata().is_ok() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
@@ -116,12 +122,27 @@ impl StagedArchive {
         self,
         claim: &HomeClaim,
         files_home: &Path,
+        project: Option<&OwnedFd>,
+        cancel: &CancelSignal,
     ) -> Result<(), FilesArchiveError> {
         self.file.sync_all()?;
-        check_pack_parent(&self.parent, claim, files_home)?;
+        check_pack_parent(&self.parent, claim, files_home, project)?;
+        check_pack_target(&self.parent, &self.name)?;
+        if cancel.is_cancelled() {
+            return Err(FilesArchiveError::Io(io::ErrorKind::Interrupted));
+        }
         fs::renameat(&self.staging, STAGED, &self.parent, &self.name).map_err(io::Error::from)?;
         fs::fsync(&self.parent).map_err(io::Error::from)?;
         Ok(())
+    }
+}
+
+fn check_pack_target(parent: &OwnedFd, name: &OsStr) -> Result<(), FilesArchiveError> {
+    match fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(()),
+        Ok(_) => Err(FilesArchiveError::Io(io::ErrorKind::InvalidInput)),
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(error) => Err(io::Error::from(error).into()),
     }
 }
 
@@ -129,6 +150,7 @@ fn check_pack_parent(
     parent: &OwnedFd,
     claim: &HomeClaim,
     files_home: &Path,
+    project: Option<&OwnedFd>,
 ) -> Result<(), FilesArchiveError> {
     let home = identity(&claim.directory)?;
     let files = identity(&open_root(files_home)?)?;
@@ -138,7 +160,26 @@ fn check_pack_parent(
     if is_within(parent.try_clone()?, home)? || is_within(parent.try_clone()?, files)? {
         return Err(FilesArchiveError::OutputInsideSource);
     }
+    if let Some(project) = project
+        && is_within(parent.try_clone()?, identity(project)?)?
+    {
+        return Err(FilesArchiveError::OutputInsideSource);
+    }
     Ok(())
+}
+
+pub(crate) fn open_pack_project(path: &Path) -> Result<Option<OwnedFd>, FilesArchiveError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let held = FilesHome::hold_archive_project(path)?;
+    let project = open_directory(path)?;
+    if identity(&project)? != held.root_identity() {
+        return Err(FilesArchiveError::Changed);
+    }
+    Ok(Some(project))
 }
 
 /// Archives `files_home` into `output`. Every refusal comes before any file is opened.

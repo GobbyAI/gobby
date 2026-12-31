@@ -1,0 +1,9 @@
+[
+  {"track": "[ahead 2]", "ahead": 2, "behind": 0},
+  {"track": "[behind 1]", "ahead": 0, "behind": 1},
+  {"track": "[ahead 2, behind 1]", "ahead": 2, "behind": 1},
+  {"track": "[gone]", "ahead": 0, "behind": 0},
+  {"track": "", "ahead": 0, "behind": 0},
+  {"track": "[ahead ?, behind 19]", "ahead": 0, "behind": 19},
+  {"track": "[ahead 12, behind ?]", "ahead": 12, "behind": 0}
+]

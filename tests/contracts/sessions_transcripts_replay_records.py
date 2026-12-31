@@ -33,10 +33,9 @@ from gobby.sessions.observation_tracker import ObservationTracker
 from gobby.sessions.transcript_normalization import normalize_transcript_records
 from gobby.sessions.transcript_processing import TranscriptProcessingMixin
 from gobby.sessions.transcript_renderer import render_transcript
-from gobby.sessions.transcripts.base import ParsedMessage
+from gobby.sessions.transcripts.base import ParsedMessage, TranscriptRecord
 from tests.contracts.sessions_transcripts_support import (
     SESSION_ID,
-    TranscriptRecord,
     case_cli_format,
     parse_case,
     record_json,

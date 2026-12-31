@@ -77,7 +77,7 @@ pub(super) async fn reserve(
             .query_opt(
                 "SELECT s.updated_at, s.status, s.last_activity,
                         v.variables ->> 'live_wake_sent_at', v.variables -> $4::text,
-                        wake.newest, wake.selected
+                        wake.newest, wake.selected, s.session_type = 'web_chat'
                  FROM sessions s LEFT JOIN session_variables v ON v.session_id = s.id
                  CROSS JOIN LATERAL (
                      SELECT max(m.sent_at) AS newest,
@@ -126,7 +126,13 @@ pub(super) async fn reserve(
             Intent::Turn { .. } => stamp.turn_end,
             _ => selected.unwrap_or(stamp.turn_end.max(stamp.mail_through)),
         };
-        let delivered = sent
+        // A web-chat dispatch stamp records queue acceptance. The unread query
+        // above remains the authority on whether recovery still owes a wake.
+        let web_chat: Option<bool> = row.try_get(7).map_err(TransactionError::from)?;
+        let recheck_pending_chat = include_web_chat
+            && web_chat == Some(true)
+            && matches!(intent, Intent::Startup | Intent::Retry);
+        let dispatched = sent
             .as_deref()
             .and_then(|sent| DateTime::parse_from_rfc3339(sent).ok())
             .is_some_and(|sent| sent.timestamp_micros() >= boundary.timestamp_micros());
@@ -137,7 +143,7 @@ pub(super) async fn reserve(
                 previous.turn_end.timestamp_micros() >= stamp.turn_end.timestamp_micros()
             }
         });
-        if delivered || reserved {
+        if (dispatched && !recheck_pending_chat) || reserved {
             return Ok(false);
         }
         let updates = Map::from_iter([(REPLAY_STAMP.to_owned(), serde_json::to_value(stamp)?)]);

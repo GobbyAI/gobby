@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use gobby_core::bootstrap::postgres_database_url_from_bootstrap_file;
 use gobby_core::child::{CancelSignal, ProviderEnvironment};
-use gobby_core::degradation::redact_database_url;
+use gobby_core::degradation::{redact_database_diagnostic, redact_database_url};
 use gobby_core::pid_file::{
     MaintenanceAdmission, MaintenanceClaimError, require_maintenance_claim,
 };
@@ -243,7 +243,9 @@ impl PostgresBackup {
         let output = dump.try_clone().map_err(unwritten)?;
         self.exec(&docker, &args, limit, cancel, None, Some(output))
             .await
-            .map_err(|failure| failure.shown("Docker pg_dump"))?;
+            .map_err(|failure| {
+                failure.shown_for_database("Docker pg_dump", &target.database_url)
+            })?;
         dump.sync_all().map_err(unwritten)?;
         self.check_archive(&docker, &target, &archive, cancel)
             .await?;
@@ -520,7 +522,9 @@ impl PostgresBackup {
             files::rewound(archive).map_err(|_| "PostgreSQL dump cannot be read".to_owned())?;
         self.exec(docker, &args, LIST_LIMIT, cancel, Some(input), None)
             .await
-            .map_err(|failure| failure.shown("Docker pg_restore --list"))
+            .map_err(|failure| {
+                failure.shown_for_database("Docker pg_restore --list", &target.database_url)
+            })
     }
 
     pub(crate) async fn exec(
@@ -570,6 +574,11 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
+    pub(crate) fn shown_for_database(mut self, action: &str, database_url: &str) -> String {
+        self.stderr = redact_database_diagnostic(&self.stderr, database_url);
+        self.shown(action)
+    }
+
     /// With the command's own text, when it left one.
     pub(crate) fn shown(self, action: &str) -> String {
         let detail = if self.stderr.is_empty() {
