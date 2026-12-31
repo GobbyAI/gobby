@@ -16,7 +16,8 @@ use gobby_daemon::hub_launch::composition::{
     AdmittedLaunch, LaunchIdentity, LaunchOutcome, LaunchReceipt, LaunchRoute,
 };
 use gobby_daemon::mcp::registry_hook::{ServeDeps, production_registry};
-use gobby_daemon::node_commands::{PromptTransport, Sandbox, SpawnPayload};
+use gobby_daemon::node_commands::{ExitReason, PromptTransport, Sandbox, SpawnPayload};
+use gobby_daemon::nodes::agents::launch::LaunchFailure;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -34,6 +35,8 @@ mod checkout_admission;
 mod codex_prompt;
 #[path = "mcp_spawn_endpoints.rs"]
 mod endpoints;
+#[path = "mcp_spawn_launch_errors.rs"]
+mod launch_errors;
 #[path = "mcp_spawn_lifecycle.rs"]
 mod lifecycle;
 #[path = "mcp_spawn_model_refresh.rs"]
@@ -66,6 +69,8 @@ pub(crate) struct FakeIo {
     hub: AtomicUsize,
     node: AtomicUsize,
     hub_refuses: bool,
+    /// The error of a refused hub launch, in place of the usual one.
+    refusal_text: Option<String>,
     lost_hub_replies: usize,
     node_offline: bool,
     lose_node_reply: bool,
@@ -170,7 +175,7 @@ impl SpawnIo for FakeIo {
         &'a self,
         payload: &'a SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<LaunchPlan>> {
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
         Box::pin(async move {
             self.preflight_modes
                 .lock()
@@ -186,9 +191,12 @@ impl SpawnIo for FakeIo {
                 pause.release.notified().await;
             }
             if self.prepare_refuses {
-                return None;
+                return Err(LaunchFailure::new(
+                    ExitReason::PrepareFailed,
+                    launch_errors::PREPARATION_DETAIL,
+                ));
             }
-            Some(LaunchPlan::new(
+            Ok(LaunchPlan::new(
                 Vec::new(),
                 Default::default(),
                 cwd.to_owned(),
@@ -322,7 +330,12 @@ impl SpawnIo for FakeIo {
                         backend: Some("native".into()),
                         error: self
                             .hub_refuses
-                            .then(|| format!("Synthetic refusal: {FIXTURE_PROMPT}")),
+                            .then(|| self.refusal_text.clone())
+                            .map(|text| {
+                                text.unwrap_or_else(|| {
+                                    format!("Synthetic refusal: {FIXTURE_PROMPT}")
+                                })
+                            }),
                         error_detail: None,
                         message: None,
                         codex_session_id: None,
@@ -464,7 +477,7 @@ impl SpawnIo for PausedPreparation {
         &'a self,
         payload: &'a gobby_daemon::node_commands::SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<gobby_daemon::agent_spawn::LaunchPlan>> {
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
         Box::pin(async move {
             *self.effects.prepared_hub_prompt.lock().unwrap() = Some(PreparedHubPrompt {
                 transport: payload.prompt_transport,
@@ -477,7 +490,7 @@ impl SpawnIo for PausedPreparation {
             if self.succeeds {
                 self.effects.prepare_hub(payload, cwd).await
             } else {
-                None
+                Err(LaunchFailure::new(ExitReason::PrepareFailed, ""))
             }
         })
     }
@@ -532,6 +545,39 @@ async fn call(registry: &ToolRegistry, caller: &str, args: Value) -> Result<Valu
     Ok(registry
         .call("gobby-agents", "spawn_agent", context(caller), args)
         .await?)
+}
+
+/// Starts a spawn on this machine whose launch is held at `reached`, and gives its run and child.
+/// The caller stops waiting there; the launch goes on without it.
+async fn held_launch(
+    pool: &Pool,
+    registry: &ToolRegistry,
+    args: Value,
+    reached: &tokio::sync::Notify,
+) -> Result<(Uuid, Uuid)> {
+    let limit = Duration::from_secs(10);
+    {
+        let mut pending = Box::pin(call(registry, PARENT, args));
+        tokio::select! {
+            held = tokio::time::timeout(limit, reached.notified()) => held?,
+            answer = &mut pending => {
+                let answer = answer?;
+                anyhow::ensure!(answer["success"] == true, "fixture spawn: {answer}");
+                tokio::time::timeout(limit, reached.notified()).await?;
+            }
+        }
+    }
+    let row = pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT id, child_session_id FROM agent_runs
+             WHERE resume_metadata_json ? 'native_spawn_phase'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            &[],
+        )
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
 }
 
 #[tokio::test]

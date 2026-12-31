@@ -297,8 +297,8 @@ pub(super) async fn run(
             .unwrap_or(&payload.source_root);
         let mut preparation = host.io.prepare_hub(&payload, cwd);
         plan = match tokio::time::timeout_at(deadline, &mut preparation).await {
-            Ok(Some(plan)) => plan,
-            Ok(None) => {
+            Ok(Ok(plan)) => plan,
+            Ok(Err(_)) => {
                 tracing::warn!(run_id = %attempt.identity.run_id, stage = "prepare", "Agent launch preparation unavailable");
                 return LaunchOutcome::NotDispatched;
             }

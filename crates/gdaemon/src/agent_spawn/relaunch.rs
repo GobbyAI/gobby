@@ -365,7 +365,7 @@ impl SpawnHost {
         let deadline = Instant::now() + PREPARE_TIMEOUT;
         let mut preparation = self.io.prepare_hub(&payload, &plan.cwd);
         let launch = match tokio::time::timeout_at(deadline, &mut preparation).await {
-            Ok(launch) => launch,
+            Ok(launch) => launch.ok(),
             Err(_) => {
                 // It may still issue a credential, which only a finished one lets us revoke.
                 let _ = preparation.await;

@@ -27,8 +27,9 @@ use super::{
     trust::seed_trust,
     workspace,
 };
+use crate::node_commands::ExitReason;
 #[cfg(unix)]
-use crate::node_commands::{ExitReason, ReportExit, SpawnMode, SpawnPayload};
+use crate::node_commands::{ReportExit, SpawnMode, SpawnPayload};
 #[cfg(unix)]
 use gobby_terminals::control::{ControlError, EventCursor, HostEventKind, SpawnRequest};
 use std::{
@@ -75,7 +76,6 @@ pub struct LaunchContext {
 
 /// Why a launch did not start a child.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(unix)]
 pub struct LaunchFailure {
     pub reason: ExitReason,
     pub detail: String,
@@ -83,9 +83,8 @@ pub struct LaunchFailure {
     pub maybe_launched: bool,
 }
 
-#[cfg(unix)]
 impl LaunchFailure {
-    pub(super) fn new(reason: ExitReason, detail: impl Into<String>) -> Self {
+    pub fn new(reason: ExitReason, detail: impl Into<String>) -> Self {
         Self {
             reason,
             detail: detail.into(),

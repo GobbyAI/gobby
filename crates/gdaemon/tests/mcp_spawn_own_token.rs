@@ -205,9 +205,9 @@ fn pane_text(daemon: &GatewayHarness, host_terminal_id: &str) -> Result<String, 
     })
 }
 
-/// What tells a launched CLI that never ran from one that could not write or still waits. It
-/// holds no grant, environment or process arguments.
-fn silence(daemon: &GatewayHarness, parent: &SessionCredential, run: &str) -> String {
+/// What tells a launch that failed from a launched CLI that never ran, could not write or still
+/// waits. It holds no grant, environment or process arguments.
+fn silence(daemon: &GatewayHarness, parent: &SessionCredential) -> String {
     let home = daemon.gobby_home();
     let project = home.with_file_name("project");
     let managed = files(&home.join("runtime/managed-executions"));
@@ -231,8 +231,13 @@ fn silence(daemon: &GatewayHarness, parent: &SessionCredential, run: &str) -> St
         |_| "no start marker".to_owned(),
         |text| checked(&text, &tokens),
     );
-    let exits: Vec<String> = fs::read_to_string(home.join("logs/daemon.log"))
-        .unwrap_or_default()
+    let log = fs::read_to_string(home.join("logs/daemon.log")).unwrap_or_default();
+    let preparation: Vec<String> = log
+        .lines()
+        .filter(|line| line.contains("Agent launch preparation failed"))
+        .map(|line| checked(line, &tokens))
+        .collect();
+    let exits: Vec<String> = log
         .lines()
         .filter(|line| line.contains("Terminal exited"))
         .filter_map(|line| line.split("exit_code=").nth(1)?.split_whitespace().next())
@@ -249,8 +254,8 @@ fn silence(daemon: &GatewayHarness, parent: &SessionCredential, run: &str) -> St
     let rows = daemon.query(
         "SELECT r.status::text, r.error, t.state::text, t.locator ->> 'host_terminal_id'
          FROM agent_runs r LEFT JOIN terminals t ON t.agent_run_id = r.id
-         WHERE r.id = $1::text::uuid",
-        &[&run],
+         WHERE r.parent_session_id = $1::text::uuid",
+        &[&parent.session_id],
     );
     let state: Vec<[Option<String>; 3]> = rows
         .iter()
@@ -270,8 +275,8 @@ fn silence(daemon: &GatewayHarness, parent: &SessionCredential, run: &str) -> St
         },
     };
     format!(
-        "run status, run error, terminal state: {state:?}\nterminal exit codes: {exits:?}\n\
-         project files: {names:?}\nstand-in path and folder: {started}\n\
+        "run status, run error, terminal state: {state:?}\nfailed preparation: \
+         {preparation:?}\nterminal exit codes: {exits:?}\nproject files: {names:?}\nstand-in path and folder: {started}\n\
          sandbox refusals: {refused}\npane:\n{pane}"
     )
 }
@@ -399,8 +404,10 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
     let parent = daemon.session_credential(SEED_PROJECT_ID);
     let (status, spawned) = spawn(&daemon, &parent, None);
     let shown = masked(&spawned).to_string().replace(&parent.token, MASK);
+    let silence = || silence(&daemon, &parent);
     assert_eq!(status, 200, "the spawn answered {shown}");
-    assert_eq!(spawned["success"], true, "the spawn answered {shown}");
+    let launched = spawned["success"] == true && spawned["result"]["success"] != false;
+    assert!(launched, "the spawn answered {shown}\n{}", silence());
     let spawned = &spawned["result"];
     let id = |name: &str| spawned[name].as_str().expect("an id").to_owned();
     let (run, child) = (id("run_id"), id("child_session_id"));
@@ -413,7 +420,6 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
     );
     assert_eq!(bystander[0].get::<_, String>(0), "active");
     assert_eq!(bystander[0].get::<_, String>(1), SEED_PROJECT_ID);
-    let silence = || silence(&daemon, &parent, &run);
     let (status, _) = answer(&project, "foreign", silence);
     assert_eq!(status, 401, "the token was admitted as another session");
     assert_completed(&answer(&project, "own", silence), OWN);

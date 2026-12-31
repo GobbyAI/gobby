@@ -33,12 +33,12 @@ use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceip
 use crate::hub_launch::native::{NativeLaunches, Surroundings, route_launch};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::{registry_hook::NativeToolsSlot, routing::Backend};
-use crate::node_commands::SpawnPayload;
+use crate::node_commands::{ExitReason, SpawnPayload};
 use crate::nodes::agents::code_index;
 use crate::nodes::agents::codex_prompt::PANE_LINES;
 use crate::nodes::agents::commands::SEED_TIMEOUT;
 use crate::nodes::agents::executable::find_on_path;
-use crate::nodes::agents::launch::{LaunchContext, prepare};
+use crate::nodes::agents::launch::{LaunchContext, LaunchFailure, prepare};
 use crate::nodes::agents::repair::{self, RepairEnv};
 use crate::nodes::agents::sandbox::operator_bootstrap_path;
 use crate::nodes::agents::sandbox::runtime::verify_srt_installation;
@@ -444,8 +444,8 @@ impl SpawnIo for HostIo {
         &'a self,
         payload: &'a SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move {
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
+        let plan = async move {
             let (cwd, branch) =
                 isolation::prepare(&self.pool, &self.home, self.machine, payload, cwd)
                     .await
@@ -538,6 +538,10 @@ impl SpawnIo for HostIo {
             .flatten()?;
             record_socket_root(&self.pool, child, socket_root.as_deref()).await?;
             Some(plan)
+        };
+        Box::pin(async move {
+            plan.await
+                .ok_or_else(|| LaunchFailure::new(ExitReason::PrepareFailed, ""))
         })
     }
 

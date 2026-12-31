@@ -47,6 +47,7 @@ use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
+use crate::nodes::agents::launch::LaunchFailure;
 use crate::nodes::agents::{codex_prompt::typed_prompt, commands::PREPARE_TIMEOUT};
 use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
@@ -78,8 +79,8 @@ pub trait SpawnIo: Send + Sync {
         &'a self,
         _: &'a SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move { Some(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
+        Box::pin(async move { Ok(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
     }
 
     fn build_root<'a>(&'a self, root: &'a str) -> BoxFut<'a, Option<String>> {
