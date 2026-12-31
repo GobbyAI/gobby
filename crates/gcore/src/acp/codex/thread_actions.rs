@@ -47,7 +47,7 @@ impl QueuedSubmission {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase")]
 enum QueueInput {
     Text {
         text: String,
@@ -137,7 +137,7 @@ impl CodexClient {
                 json!({
                     "threadId": thread_id,
                     "clientUserMessageId": message_id,
-                    "input": [{"type": "text", "text": text, "textElements": []}],
+                    "input": [{"type": "text", "text": text, "text_elements": []}],
                 }),
             )
             .await?;

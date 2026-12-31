@@ -38,7 +38,7 @@ async fn exchange(peer: &mut Peer, method: &str, params: Value, result: Value) {
 }
 
 fn input() -> Value {
-    json!([{"type": "text", "text": WAKE, "textElements": []}])
+    json!([{"type": "text", "text": WAKE, "text_elements": []}])
 }
 
 fn queued() -> Value {

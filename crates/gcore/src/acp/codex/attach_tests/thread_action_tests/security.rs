@@ -25,7 +25,7 @@ async fn queue_add_rejects_a_reply_with_a_different_message_id_or_text() {
         let mut reply = queued();
         reply[field] = match field {
             "clientUserMessageId" => json!("unrelated-message-id"),
-            _ => json!([{"type": "text", "text": "unrelated text", "textElements": []}]),
+            _ => json!([{"type": "text", "text": "unrelated text", "text_elements": []}]),
         };
         let mut request = Box::pin(client.queue_add_text(THREAD, MESSAGE, WAKE));
         let id = observe_queue_add(&mut peer, request.as_mut()).await;
