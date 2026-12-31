@@ -394,7 +394,7 @@ impl AcpClient {
         Ok(result)
     }
 
-    async fn select_agy_options(&self, state: &Value) -> Result<(), ClientError> {
+    async fn select_agy_options(&mut self, state: &Value) -> Result<(), ClientError> {
         if self.agy_guard.is_none() {
             return Ok(());
         }

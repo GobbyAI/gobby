@@ -617,8 +617,10 @@ impl ProviderHost for ConfiguredAcpHost {
                 output,
                 callbacks,
                 tools,
-                first_prompt,
-                rewrite_guidance,
+                output::PromptContext {
+                    first_prompt,
+                    rewrite_guidance,
+                },
             )
             .await
             {

@@ -20,6 +20,11 @@ use crate::ws_turn::{TurnChunk, TurnCompletion, TurnOutput, TurnRequest, TurnUsa
 
 pub(super) const AGY_REWRITE_RETRY: &str = "Retry rewritten command";
 
+pub(super) struct PromptContext {
+    pub(super) first_prompt: Arc<Mutex<Option<String>>>,
+    pub(super) rewrite_guidance: Arc<Mutex<Option<String>>>,
+}
+
 #[derive(Default)]
 pub(super) struct ToolObservations {
     grok: bool,
@@ -118,12 +123,12 @@ impl ToolObservations {
                 self.agy_announced.insert(id.to_owned());
                 return Ok(());
             }
-            if admitted.is_none() && lock(&self.rejected).contains(id) {
-                if (terminal && data["success"] == false)
-                    || (!terminal && data["raw_output"].is_null())
-                {
-                    return Ok(());
-                }
+            if admitted.is_none()
+                && lock(&self.rejected).contains(id)
+                && ((terminal && data["success"] == false)
+                    || (!terminal && data["raw_output"].is_null()))
+            {
+                return Ok(());
             }
             if admitted.is_none() || data["agy_shape_unproved"] == true {
                 return Err(StreamFailure::UnapprovedTool);
@@ -403,8 +408,7 @@ pub(super) async fn stream(
     output: &mut TurnOutput<'_>,
     callbacks: Callbacks,
     mut tools: ToolObservations,
-    first_prompt: Arc<Mutex<Option<String>>>,
-    rewrite_guidance: Arc<Mutex<Option<String>>>,
+    context: PromptContext,
 ) -> Result<TurnCompletion, StreamFailure> {
     let mut delivered = false;
     let mut chunk_seen = false;
@@ -412,7 +416,7 @@ pub(super) async fn stream(
     while let Some(event) = prompt.next().await {
         let event = event.map_err(stream_error)?;
         if !delivered && delivery_proof(&event) {
-            *lock(&first_prompt) = None;
+            *lock(&context.first_prompt) = None;
             callbacks
                 .prompt_delivered(&request.request_id)
                 .await
@@ -470,7 +474,7 @@ pub(super) async fn stream(
                     }
                 }
                 if !commands.is_empty() {
-                    *lock(&rewrite_guidance) = Some(format!(
+                    *lock(&context.rewrite_guidance) = Some(format!(
                         "Gobby rejected rewritten shell requests in the previous turn. If the user asks to continue, submit the relevant command from this JSON array as a new tool request for evaluation. Commands: {}",
                         json!(commands)
                     ));

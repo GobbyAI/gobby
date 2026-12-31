@@ -73,18 +73,14 @@ impl AgyGuardLaunch {
                        "command": format!("{command} agy-acp-guard --receipt-socket {endpoint_arg} --deadline-ms {millis}")}],
         }]}});
         tokio::fs::write(&path, settings.to_string()).await?;
-        if let Some(sandbox) = options
-            .sandbox
-            .as_mut()
-            .filter(|sandbox| sandbox.policy["enabled"] == true)
-        {
-            if sandbox.policy["backend"] == "srt" {
-                #[cfg(unix)]
-                add_sandbox_path(&mut sandbox.policy, "allow_unix_sockets", &endpoint)?;
-                add_sandbox_path(&mut sandbox.policy, "extra_read_paths", &path)?;
-                add_sandbox_path(&mut sandbox.policy, "extra_deny_write_paths", &profile_path)?;
-                options.extra_args.push("--sandbox=false".into());
-            }
+        if let Some(sandbox) = options.sandbox.as_mut().filter(|sandbox| {
+            sandbox.policy["enabled"] == true && sandbox.policy["backend"] == "srt"
+        }) {
+            #[cfg(unix)]
+            add_sandbox_path(&mut sandbox.policy, "allow_unix_sockets", &endpoint)?;
+            add_sandbox_path(&mut sandbox.policy, "extra_read_paths", &path)?;
+            add_sandbox_path(&mut sandbox.policy, "extra_deny_write_paths", &profile_path)?;
+            options.extra_args.push("--sandbox=false".into());
         }
         let receipts = Arc::new(AgyReceipts::default());
         let receiver = listen(&endpoint, Arc::clone(&receipts), config.deadline).await?;
