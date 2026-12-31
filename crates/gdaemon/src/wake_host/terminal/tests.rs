@@ -1511,7 +1511,7 @@ async fn watchdog_capacity_retry_uses_the_spawned_writer_and_refuses_changed_inp
         // The episode is current, but the session starts working after the guard's first
         // state read: the policy check before the write refuses it.
         let settled = rig.status(session).await?;
-        Pane::arm(
+        self::Pane::arm(
             &rig.pane.on_foreground,
             Interrupt::Status(session, "active"),
         );
