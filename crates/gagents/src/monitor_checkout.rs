@@ -28,7 +28,8 @@ pub async fn monitor_checkout(
             .query_opt(
                 "SELECT run.task_id, pane.project_id, checkout.path,
                         checkout.machine_id AS checkout_machine,
-                        checkout.project_id AS checkout_project
+                        checkout.project_id AS checkout_project,
+                        child.agent_run_id IS NOT DISTINCT FROM run.id AS child_owns_run
                    FROM agent_runs run
                    JOIN terminals pane ON pane.id = run.terminal_id
                    LEFT JOIN sessions child ON child.id = run.child_session_id
@@ -75,7 +76,7 @@ pub async fn monitor_checkout(
                 return Ok(None);
             }
             path
-        } else if binding.child_session_id.is_some() {
+        } else if row.try_get::<_, bool>("child_owns_run")? {
             let Ok(path) = require_root_in(
                 tx,
                 &project_id.to_string(),
