@@ -294,3 +294,41 @@ fn provider_stall_checkpoints_the_owned_checkout_before_stopping() -> anyhow::Re
         Ok(())
     })
 }
+
+/// P4: a task and session bound to a standalone clone reach the same checkpoint seam.
+#[test]
+fn provider_stall_checkpoints_the_bound_clone_before_stopping() -> anyhow::Result<()> {
+    run(async |fixture| {
+        let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
+        install_provider_rule(&fixture).await?;
+        let checkout = tempfile::tempdir()?;
+        let clone = Uuid::new_v4();
+        let client = fixture.pool.get().await?;
+        let path = checkout.path().to_str().expect("UTF-8 fixture checkout");
+        client.execute(
+            "INSERT INTO clones (id, project_id, machine_id, task_id, agent_session_id, clone_path)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&clone, &uuid(PROJECT), &uuid(HUB), &uuid(TASK), &uuid(SESSION), &path],
+        ).await?;
+        client
+            .execute(
+                "UPDATE agent_runs SET task_id = $2, clone_id = $3 WHERE id = $1",
+                &[&uuid(RUN), &uuid(TASK), &clone],
+            )
+            .await?;
+        drop(client);
+
+        let endings = install_endings(&mut rig);
+        let step = build(&fixture, rig.extensions.clone(), provider_stalls)?;
+        assert_eq!(pass(&step).await?, Some(0));
+        rig.later(30);
+        assert_eq!(pass(&step).await?, Some(1));
+        assert_eq!(
+            *endings.checkpoints.lock().unwrap(),
+            [(uuid(RUN), checkout.path().canonicalize()?)]
+        );
+        assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
+        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1]);
+        Ok(())
+    })
+}

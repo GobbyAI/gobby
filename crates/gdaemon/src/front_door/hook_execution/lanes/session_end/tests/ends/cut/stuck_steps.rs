@@ -107,7 +107,8 @@ fn a_standing_seat_and_a_coordinated_wait_keep_their_run() -> anyhow::Result<()>
         let rig = stuck_fixture(&fixture).await?;
         fixture
             .sql(&format!(
-                "UPDATE agent_runs SET resume_metadata_json = resume_metadata_json ||
+                "UPDATE agent_runs SET resume_metadata_json =
+                     COALESCE(resume_metadata_json, '{{}}'::jsonb) ||
                      '{{\"execution_mode\":\"interactive\"}}'::jsonb WHERE id = '{RUN}'"
             ))
             .await?;
