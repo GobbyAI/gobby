@@ -55,6 +55,10 @@ jobs:
   check:
     name: Check & Test
     runs-on: ubuntu-latest
+    # The hosted runner was lost in mid-build, probably out of memory: build less at once.
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: Initialize isolated test machine identity
         run: |
@@ -356,6 +360,15 @@ jobs:
           mkdir -p "$GOBBY_HOME"
           uuidgen | tr '[:upper:]' '[:lower:]' > "$GOBBY_HOME/machine_id"
 
+      # A schema test has Python update a worktree row, through `uv run`.
+      - name: Install uv for Python interoperability tests
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          enable-cache: true
+
+      - name: Install Python interoperability dependencies
+        run: uv sync --dev
+
       - name: Test gcore schema authority
         run: |
           cargo test -p gobby-core --features postgres --lib schema:: -- --test-threads=1
@@ -388,6 +401,10 @@ jobs:
     name: Coverage (report only)
     runs-on: ubuntu-latest
     continue-on-error: true
+    # As in Check & Test: the hosted runner was lost in mid-build.
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       # The instrumented workspace build exhausts the hosted runner's disk
       # (No space left on device, ld SIGBUS); drop preinstalled SDKs it never uses.

@@ -309,10 +309,13 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for TasksFamily {
   per-segment bound on finish-time estimation. Node-mode timer work uses the
   node `HeartbeatHost`.
 - Pool. A family queries through `FamilyContext::serve_pool`, the shared serve pool.
-  `database_concurrency.native_pool_share` sets each native pool's maximum
-  connections at restart (default and minimum 2). The native budget is bounded by
-  the capacity available after the runtime pool and by four times the share.
-  A budget below four shares marks `database_pool` degraded in the start warnings.
+  At restart, `database_concurrency.native_pool_share` caps each control pool and
+  sets the native budget ceiling at four times the share (default and minimum 2).
+  Actual allocation also fits the capacity left by the runtime pool. The terminal
+  writes and authority pools take at most four each. The serving pool uses the
+  remaining capacity on `database_concurrency.native_pool_max_size=auto`. An
+  explicit serving size must leave room for separate control pools when the budget
+  permits them. Below eight slots the daemon shares one pool and warns at startup.
 - Logging and metrics. `FamilyContext::logger(name)` returns a `FamilyLogger`
   whose namespace is `gobby.<family>` and whose counters and histograms carry a
   `family` label in `gobby_core::telemetry`. A family logs through `tracing` under a

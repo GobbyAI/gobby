@@ -22,14 +22,20 @@ use axum::{
 use gobby_core::{
     bootstrap::RouteBackend,
     deployment::deployment_token,
-    embedding_generation::{EmbeddingGenerationError, EmbeddingServingSlot, ProjectionSourceKind},
+    embedding_generation::{
+        EmbeddingGenerationError, EmbeddingGenerationSnapshot, EmbeddingServingSlot,
+        ProjectionSourceKind, SwitchJournal, SwitchPhase,
+    },
     family::{
         ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
     },
     mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer},
     postgres_pool::Pool,
 };
-use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
+use gobby_runtime::{
+    active_credentials::ActiveCredentials, embedding_switch::EmbeddingSwitchJournal,
+    secrets::SecretStore,
+};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify};
 use uuid::Uuid;
@@ -49,6 +55,7 @@ use crate::{
 
 const MEMORY_COLLECTION: &str = "memories";
 const TOOL_COLLECTION: &str = "tool_embeddings";
+const STAGED_TOOLS: &str = "tool_embeddings@switch-fixture";
 const NATIVE_SERVER: &str = "fixture-native-catalog";
 const NATIVE_TOOL: &str = "fixture_native_lookup";
 const EXTERNAL_TOOL: &str = "fixture_external_lookup";
@@ -405,6 +412,64 @@ async fn acknowledgements(pool: &Pool, id: Uuid) -> Vec<(String, i64, bool)> {
         .into_iter()
         .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect()
+}
+
+fn switch_journal(phase: SwitchPhase, model: &str, dim: u32) -> SwitchJournal {
+    SwitchJournal {
+        run_id: Uuid::new_v4().to_string(),
+        catalog_key: "fixture-next-catalog".into(),
+        target_dim: dim,
+        target_model: model.into(),
+        target_query_prefix: None,
+        target_api_base: None,
+        provider: "fixture".into(),
+        phase,
+        started_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        old_catalog_id: None,
+        old_dim: Some(3),
+        old_physical_names: Default::default(),
+        physical_names: [(TOOL_COLLECTION.into(), STAGED_TOOLS.into())].into(),
+        caught_up_watermark: 0,
+        error: None,
+    }
+}
+
+/// Store or remove the switch journal the way a switch does, which raises the
+/// global configuration revision.
+async fn store_switch_journal(pool: &Arc<Pool>, journal: Option<&SwitchJournal>) -> i64 {
+    let snapshot = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
+    let current = snapshot
+        .rows
+        .iter()
+        .find(|row| row.key == "ai.embeddings.switch_run")
+        .and_then(|row| row.value["run_id"].as_str());
+    let home = tempfile::tempdir().unwrap();
+    let secrets = SecretStore::new(Arc::clone(pool), home.path().to_path_buf());
+    let revision = EmbeddingSwitchJournal::new(pool, &secrets)
+        .compare_and_set_switch_journal(snapshot.revision, current, journal)
+        .await
+        .expect("store the switch journal");
+    assert!(revision > snapshot.revision);
+    revision
+}
+
+async fn write_config(pool: &Pool, key: &str, value: Value) -> i64 {
+    pool.get()
+        .await
+        .unwrap()
+        .query_one(
+            "WITH next AS (
+                 UPDATE config_state SET revision = revision + 1 WHERE id IS TRUE RETURNING revision
+             )
+             INSERT INTO config_store (key, value, revision) SELECT $1, $2, revision FROM next
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, revision = EXCLUDED.revision
+             RETURNING revision",
+            &[&key, &value.to_string()],
+        )
+        .await
+        .unwrap()
+        .get(0)
 }
 
 pub(super) fn point_id(server: &str, tool: &str) -> String {

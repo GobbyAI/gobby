@@ -128,6 +128,157 @@ mod serial_db {
         }
     }
 
+    const GREP_STATEMENT_BUDGET: Duration = Duration::from_secs(1);
+    const GREP_OBSERVATION_SLACK: Duration = Duration::from_secs(2);
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn literal_grep_cancels_a_statement_waiting_for_a_table_lock() {
+        check_blocked_literal_grep("grep-statement-timeout", |child, _, _| {
+            let finished = poll_for(GREP_STATEMENT_BUDGET + GREP_OBSERVATION_SLACK, || {
+                child.try_wait().expect("poll grep client")
+            });
+            if finished.is_none() {
+                let _ = child.kill();
+                child.wait().expect("reap the timed-out fixture grep");
+            }
+            let stderr = child.stderr.take().expect("capture grep stderr");
+            let diagnostics = std::io::read_to_string(stderr).expect("read grep diagnostics");
+            let status = finished.expect("the blocked grep outlasted its fixture budget");
+            assert!(!status.success(), "a cancelled grep should fail");
+            assert!(
+                diagnostics.contains("statement timeout"),
+                "expected PostgreSQL to cancel the blocked statement: {diagnostics}"
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(gcode_postgres_tests),
+        ignore = "requires a PostgreSQL test database URL"
+    )]
+    #[serial_test::serial(serial_db)]
+    fn literal_grep_releases_its_blocked_backend_after_client_exit() {
+        check_blocked_literal_grep("grep-client-exit", |child, observer, backend| {
+            child.kill().expect("terminate the fixture grep client");
+            child.wait().expect("reap the fixture grep client");
+            let ended = poll_for(GREP_STATEMENT_BUDGET + GREP_OBSERVATION_SLACK, || {
+                observer
+                    .query_opt("SELECT 1 FROM pg_stat_activity WHERE pid = $1", &[&backend])
+                    .expect("observe the fixture backend")
+                    .is_none()
+                    .then_some(())
+            });
+            assert!(
+                ended.is_some(),
+                "PostgreSQL kept the disconnected grep backend"
+            );
+        });
+    }
+
+    fn check_blocked_literal_grep(
+        label: &str,
+        check: impl FnOnce(&mut std::process::Child, &mut Client, i32),
+    ) {
+        use std::process::Stdio;
+
+        let project = TestProject::new(label);
+        let indexed = project.run_index("json", true, &[]);
+        assert!(
+            indexed.status.success(),
+            "index the test checkout: {indexed:?}"
+        );
+        let mut grep = Command::new(env!("CARGO_BIN_EXE_gcode"));
+        grep.current_dir(project.root.path()).args([
+            "grep",
+            "-F",
+            "-m",
+            "1",
+            "fn held",
+            "src/held.rs",
+        ]);
+        let (grant_path, grant) = attach_managed_grant(
+            &mut grep,
+            &project.home,
+            &project.project_id,
+            gobby_core::grant::DirectConnections::postgres(project.principal.database_url()),
+        );
+        let settings = gobby_core::grant::CachedSettings {
+            config_revision: grant.config_revision,
+            settings: [(
+                "code_index.grep_statement_timeout_ms".into(),
+                GREP_STATEMENT_BUDGET.as_millis().to_string(),
+            )]
+            .into(),
+        };
+        gobby_core::grant::write_coherent_pair(&grant_path, &grant, &settings)
+            .expect("publish the fixture's effective gobby-config budget");
+        let baseline = grep
+            .output()
+            .expect("verify fixture grep before blocking it");
+        assert!(
+            baseline.status.success(),
+            "read the indexed fixture: {baseline:?}"
+        );
+        assert!(String::from_utf8_lossy(&baseline.stdout).contains("fn held"));
+
+        let mut holder =
+            Client::connect(&project.database_url, NoTls).expect("connect lock holder");
+        let holder_pid: i32 = holder
+            .query_one("SELECT pg_backend_pid()", &[])
+            .expect("read the lock holder PID")
+            .get(0);
+        let mut lock = holder.transaction().expect("start lock transaction");
+        lock.batch_execute("LOCK TABLE code_content_chunks IN ACCESS EXCLUSIVE MODE")
+            .expect("lock fixture content chunks");
+        let mut observer = Client::connect(&project.database_url, NoTls).expect("connect observer");
+        let mut child = grep
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start blocked grep");
+        let backend = poll_for(Duration::from_secs(8), || {
+            observer
+                .query_opt(
+                    "SELECT pid FROM pg_stat_activity
+                      WHERE datname = current_database()
+                        AND application_name = 'gobby-cli'
+                        AND $1 = ANY(pg_blocking_pids(pid))",
+                    &[&holder_pid],
+                )
+                .expect("observe the blocked literal statement")
+                .map(|row| row.get::<_, i32>(0))
+        });
+        if let Some(backend) = backend {
+            check(&mut child, &mut observer, backend);
+        } else {
+            let _ = child.kill();
+            child.wait().expect("reap the unobserved fixture grep");
+            panic!("the fixture's gcode backend never reached the table lock");
+        }
+        lock.rollback().expect("release fixture table lock");
+        child.wait().expect("reap the fixture grep");
+    }
+
+    fn poll_for<T>(limit: Duration, mut sample: impl FnMut() -> Option<T>) -> Option<T> {
+        // test-quality: allow SLEEP_IN_TEST -- observe real lock and subprocess state with a bounded wait.
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(value) = sample() {
+                return Some(value);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     #[test]
     #[cfg_attr(
         not(gcode_postgres_tests),
@@ -1024,7 +1175,7 @@ mod serial_db {
         home: &Path,
         project_id: &str,
         connections: gobby_core::grant::DirectConnections,
-    ) {
+    ) -> (PathBuf, gobby_core::grant::GrantBundle) {
         let machine = std::fs::read_to_string(home.join("machine_id")).expect("read machine id");
         let grant =
             gobby_core::grant::managed_direct_grant(project_id, machine.trim(), &connections);
@@ -1034,7 +1185,8 @@ mod serial_db {
             .env_remove("GOBBY_AGENT_RUN_ID")
             .env_remove("GOBBY_MANAGED_EXECUTION_ID")
             .env("GOBBY_HOME", home)
-            .env("GOBBY_MANAGED_EXECUTION_BOOTSTRAP", path);
+            .env("GOBBY_MANAGED_EXECUTION_BOOTSTRAP", &path);
+        (path, grant)
     }
 
     fn project_lock_key(project_id: &str) -> i64 {

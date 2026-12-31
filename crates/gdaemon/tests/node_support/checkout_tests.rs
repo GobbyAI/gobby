@@ -152,7 +152,7 @@ async fn wait_for_registrations(hub: &FakeHub, count: usize) -> Vec<RecordedRequ
 async fn wait_until_registered(node: &NodeHome, root: &Path) {
     let registered = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if node.node.agents.registered.lock().await.contains(root) {
+            if node.node.agents.registered.lock().await.contains_key(root) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -231,7 +231,7 @@ async fn checkout_registered_on_first_hook() -> Result<()> {
     assert_eq!(requests.len(), 1);
     assert_registration(&requests[0], &root, PROJECT);
     assert!(
-        !node.node.agents.registered.lock().await.contains(&root),
+        !node.node.agents.registered.lock().await.contains_key(&root),
         "a request is not cached before a 2xx"
     );
     release.send(()).expect("release registration response");
@@ -275,7 +275,7 @@ async fn checkout_registration_retries_and_skips_workspaces() -> Result<()> {
     let first = wait_for_registrations(&hub, 1).await;
     assert_registration(&first[0], &root, PROJECT);
     assert!(
-        !node.node.agents.registered.lock().await.contains(&root),
+        !node.node.agents.registered.lock().await.contains_key(&root),
         "failed registration must remain retryable"
     );
     assert_eq!(
@@ -305,7 +305,7 @@ async fn checkout_registration_retries_and_skips_workspaces() -> Result<()> {
                 .registered
                 .lock()
                 .await
-                .contains(&workspace)
+                .contains_key(&workspace)
         );
     }
     let unmarked = tree.path().join("without-project-marker");

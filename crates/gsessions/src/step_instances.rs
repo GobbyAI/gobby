@@ -75,6 +75,33 @@ impl fmt::Debug for StoredStepPolicy {
 }
 
 impl StoredStepPolicy {
+    /// Whether the current workflow step needs a successful Gobby MCP call to progress.
+    /// An invalid snapshot or unresolved current step cannot authorize that shortcut.
+    pub fn watchdog_requires_gobby_mcp(&self) -> Option<bool> {
+        let workflow = snapshot_workflow(&self.snapshot)?;
+        let current = self.current_step.as_deref()?;
+        let step = workflow["steps"]
+            .as_array()?
+            .iter()
+            .find(|step| step["name"].as_str() == Some(current))?;
+        let nonempty = |field: &str| {
+            step[field]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        };
+        let proxy_only = step["allowed_tools"].as_array().is_some_and(|tools| {
+            !tools.is_empty()
+                && tools.iter().all(|tool| {
+                    tool.as_str()
+                        .is_some_and(|tool| tool.starts_with("mcp__gobby__"))
+                })
+        });
+        let mcp_only = nonempty("on_mcp_success")
+            && !nonempty("transitions")
+            && step["exit_when"].as_str().is_none_or(str::is_empty);
+        Some(proxy_only || mcp_only)
+    }
+
     /// The snapshot and the installed workflow as the agent definition model normalizes them
     /// (`src/gobby/workflows/step_instances.py:149-163`, `:209-234`). `None` when the snapshot is
     /// refused. A refused installed workflow is left out, so the snapshot decides.

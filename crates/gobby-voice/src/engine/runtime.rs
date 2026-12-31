@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 use tokio::sync::{oneshot, watch};
 use tokio::time::sleep;
 
-use super::{EngineError, LocalSpeechPaths, SpeechEngine};
+use super::shared::{FIRST_RETRY, MAX_RETRY};
+use super::{EngineError, LocalSpeechPaths, SpeechEngine, shared::SharedSpeech};
 use crate::crane::{CraneSettings, expand_home};
 
 #[cfg(all(test, unix))]
@@ -22,14 +23,24 @@ pub(crate) struct SpeechSettings {
 }
 
 impl SpeechSettings {
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled && self.tts_enabled
+    }
+
     pub(crate) fn read(values: &Map<String, Value>, enabled: bool, tts_enabled: bool) -> Self {
         let read = |key| values.get(key).and_then(Value::as_str);
+        let provider = read("voice.tts_provider").unwrap_or("crane");
+        let url = if provider == "crane" {
+            read("voice.tts_crane_url").unwrap_or("http://127.0.0.1:8080")
+        } else {
+            ""
+        };
         Self {
             enabled,
             tts_enabled,
-            provider: read("voice.tts_provider").unwrap_or("crane").to_owned(),
+            provider: provider.to_owned(),
             crane: CraneSettings::new(
-                read("voice.tts_crane_url").unwrap_or("http://127.0.0.1:8080"),
+                url,
                 PathBuf::from(
                     read("voice.tts_reference_audio").unwrap_or("~/.gobby/voice/reference.wav"),
                 ),
@@ -38,7 +49,7 @@ impl SpeechSettings {
         }
     }
 
-    fn from_epoch(epoch: &ConfigEpoch) -> Self {
+    pub(crate) fn from_epoch(epoch: &ConfigEpoch) -> Self {
         let values = &epoch.active_values;
         let switch = |key, default| values.get(key).and_then(Value::as_bool).unwrap_or(default);
         Self::read(
@@ -85,9 +96,6 @@ struct Selected {
     engine: Option<Arc<dyn SpeechEngine>>,
     status: SpeechStatus,
 }
-
-const FIRST_RETRY: Duration = Duration::from_secs(60);
-const MAX_RETRY: Duration = Duration::from_secs(600);
 
 struct RetryDelay(Duration);
 
@@ -212,7 +220,7 @@ impl SpeechRuntime {
                 tokio::select! {
                     biased;
                     _ = &mut shutdown => break,
-                    changed = config.wait_for(|current| current != &epoch) => {
+                    changed = config.wait_for(|current| SpeechSettings::from_epoch(current) != settings) => {
                         if changed.is_err() { break; }
                         backoff.reset();
                     }
@@ -248,7 +256,7 @@ impl SpeechRuntime {
                 .unwrap_or(crane.reference_audio);
         }
         match self.paths.select(&selected.settings.provider, crane) {
-            Ok(engine) => selected.engine = Some(engine.into()),
+            Ok(engine) => selected.engine = Some(Arc::new(SharedSpeech::new(engine.into()))),
             Err(error) => selected.status = SpeechStatus::Refused(error.to_string()),
         }
         selected

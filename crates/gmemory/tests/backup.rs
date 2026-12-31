@@ -20,7 +20,7 @@ use gobby_core::{
     postgres_pool::{Pool, PoolSettings},
     route_family::RouteFamily,
 };
-use gobby_memory::{BackupFixtureError, MemoryFamily};
+use gobby_memory::{BackupFixtureError, MemoryFamily, backup_to_path};
 use gobby_test_support::database::{RunDatabase, new_run_suffix};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -238,7 +238,7 @@ async fn projectless_operators_restore_configured_records_without_borrowing_a_pr
 }
 
 /// Neither tool runs for `caller`: the configured file and the stored memories stay as they are.
-async fn assert_configured_backup_refused(caller: ToolContext) {
+async fn check_configured_backup_refusal(caller: ToolContext) -> axum::http::StatusCode {
     let db = database(true).await;
     let home = BackupFile::new();
     let path = home.0.join("operator-memories.jsonl");
@@ -255,13 +255,13 @@ async fn assert_configured_backup_refused(caller: ToolContext) {
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), contents);
     let (status, _) = get(&family, &format!("/api/memories/{id}")).await;
-    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    status
 }
 
 #[tokio::test]
 async fn a_projectless_bound_caller_cannot_use_the_configured_backup_manager() {
     let session = uuid::Uuid::new_v4().to_string();
-    assert_configured_backup_refused(ToolContext {
+    let status = check_configured_backup_refusal(ToolContext {
         session_id: Some(session.clone()),
         caller: Some(ToolCaller::Session {
             session_id: session,
@@ -271,15 +271,17 @@ async fn a_projectless_bound_caller_cannot_use_the_configured_backup_manager() {
         ..ToolContext::default()
     })
     .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
 async fn an_operator_with_an_invalid_project_does_not_get_all_projects() {
-    assert_configured_backup_refused(ToolContext {
+    let status = check_configured_backup_refusal(ToolContext {
         project_id: Some("not-a-project-id".to_owned()),
         ..backup_tool_caller()
     })
     .await;
+    assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
 }
 
 async fn check_served_backup_config(epoch: ConfigEpoch, usable: bool) -> [Value; 2] {
@@ -669,6 +671,48 @@ async fn empty_export_keeps_existing_backup() {
         Ok(0)
     );
     assert_eq!(fs::read(&path).unwrap(), b"previous snapshot\n");
+}
+
+#[tokio::test]
+async fn offline_backup_round_trips_and_refuses_a_foreign_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = database(true).await;
+    let source_pool = pool(source.url());
+    let project = PROJECT.parse()?;
+    let output = BackupFile::new();
+    let path = output.path();
+    let foreign = format!("{}\n", json!({"project_id": OTHER_BACKUP_PROJECT}));
+    fs::write(&path, &foreign)?;
+
+    let refusal = backup_to_path(&source_pool, &path, Some(project))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "memory backup file {} may hold another project's memories",
+            path.display()
+        )
+    );
+    assert_eq!(fs::read_to_string(&path)?, foreign);
+    fs::remove_file(&path)?;
+
+    assert_eq!(backup_to_path(&source_pool, &path, Some(project)).await?, 1);
+    let encoded = fs::read_to_string(&path)?;
+    let record: Value = serde_json::from_str(&encoded)?;
+    assert_eq!(record["id"], MEMORY);
+    assert_eq!(record["project_id"], PROJECT);
+    assert!(encoded.ends_with('\n'));
+
+    let destination = database(false).await;
+    seed_project(&destination).await;
+    let destination_family = family(&destination).await;
+    assert_eq!(destination_family.restore_file_fixture(&path).await, Ok(1));
+    let (status, restored) = get(&destination_family, &format!("/api/memories/{MEMORY}")).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(restored["content"], record["content"]);
+    assert_eq!(restored["project_id"], record["project_id"]);
+    Ok(())
 }
 
 async fn assert_trusted_target_round_trip(path: &Path, project: Option<&str>) {

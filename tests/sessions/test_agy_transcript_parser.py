@@ -16,6 +16,7 @@ from gobby.sessions.transcripts.base import (
     ParsedMessage,
     ParsedToolEvent,
     RawLine,
+    TranscriptRecord,
 )
 
 
@@ -77,7 +78,7 @@ def _line(record: dict[str, Any]) -> str:
 
 def _parse(
     parser: AgyTranscriptParser, records: list[dict[str, Any]], *, start_index: int = 0
-) -> list[ParsedMessage | ParsedToolEvent]:
+) -> list[TranscriptRecord]:
     return parser.parse_lines([_line(record) for record in records], start_index=start_index)
 
 

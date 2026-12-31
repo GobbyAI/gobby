@@ -4,6 +4,8 @@
 pub(super) mod artifacts;
 #[path = "launch/private_stdin.rs"]
 mod private_stdin;
+#[cfg(unix)]
+mod reservation;
 
 pub use private_stdin::dispatch_private_stdin;
 #[cfg(all(test, unix))]
@@ -27,8 +29,9 @@ use super::{
     trust::seed_trust,
     workspace,
 };
+use crate::node_commands::ExitReason;
 #[cfg(unix)]
-use crate::node_commands::{ExitReason, ReportExit, SpawnMode, SpawnPayload};
+use crate::node_commands::{ReportExit, SpawnMode, SpawnPayload};
 #[cfg(unix)]
 use gobby_terminals::control::{ControlError, EventCursor, HostEventKind, SpawnRequest};
 use std::{
@@ -75,7 +78,6 @@ pub struct LaunchContext {
 
 /// Why a launch did not start a child.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(unix)]
 pub struct LaunchFailure {
     pub reason: ExitReason,
     pub detail: String,
@@ -83,9 +85,8 @@ pub struct LaunchFailure {
     pub maybe_launched: bool,
 }
 
-#[cfg(unix)]
 impl LaunchFailure {
-    pub(super) fn new(reason: ExitReason, detail: impl Into<String>) -> Self {
+    pub fn new(reason: ExitReason, detail: impl Into<String>) -> Self {
         Self {
             reason,
             detail: detail.into(),
@@ -196,7 +197,8 @@ pub(super) async fn start_planned(
     if agents.state.lock().await.cancelled.contains_key(run_id) {
         return Err(cancelled_failure());
     }
-    let host_terminal_id = start_child(agents, payload, run_id, cwd, argv, env).await?;
+    let (host_terminal_id, host_epoch) =
+        start_child(agents, payload, run_id, cwd, argv, env).await?;
     match record_launched(agents, run_id, &host_terminal_id).await {
         Ok(true) => Ok(()),
         // A cancel landed while the commit was in flight. The commit launched the child and the run
@@ -205,7 +207,7 @@ pub(super) async fn start_planned(
         Err(error) => {
             // The child is live but unrecorded, so it is killed rather than left unowned. The
             // commit already launched it, so its tree is kept for its owner.
-            let abort = abort_child(agents, &host_terminal_id).await;
+            let abort = abort_child(agents, &host_terminal_id, &host_epoch).await;
             let mut failure = LaunchFailure::new(
                 ExitReason::LaunchFailed,
                 format!("record launch: {error}{abort}"),
@@ -224,8 +226,12 @@ pub(super) fn cancelled_failure() -> LaunchFailure {
 
 /// Aborts the child of a run a cancel stopped before launch, and reports the run cancelled.
 #[cfg(unix)]
-async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchFailure {
-    let abort = abort_child(agents, host_terminal_id).await;
+async fn abort_cancelled(
+    agents: &NodeAgents,
+    host_terminal_id: &str,
+    host_epoch: &str,
+) -> LaunchFailure {
+    let abort = abort_child(agents, host_terminal_id, host_epoch).await;
     LaunchFailure::new(
         ExitReason::Cancelled,
         format!("preparation cancelled{abort}"),
@@ -475,7 +481,7 @@ async fn start_child(
     cwd: &Path,
     argv: Vec<String>,
     env: BTreeMap<String, String>,
-) -> Result<String, LaunchFailure> {
+) -> Result<(String, String), LaunchFailure> {
     let request = SpawnRequest {
         terminal_id: payload.terminal_id.clone(),
         spawn_key: run_id.to_owned(),
@@ -489,19 +495,11 @@ async fn start_child(
         reservation_id: None,
         reserve_key: None,
     };
-    let prepared = agents
-        .host
-        .call(|client| {
-            let request = request.clone();
-            Box::pin(async move { client.spawn(&request).await })
-        })
-        .await
-        .map_err(|error| LaunchFailure::new(ExitReason::LaunchFailed, format!("spawn: {error}")))?;
-    let host_terminal_id = prepared.host_terminal_id;
+    let (host_terminal_id, host_epoch) = reservation::prepare(agents, request).await?;
     // The host can report this child's exit during the commit, so the run must name its host
     // terminal before the commit is requested.
     if let Err(error) = record_host(agents, run_id, &host_terminal_id).await {
-        let abort = abort_child(agents, &host_terminal_id).await;
+        let abort = abort_child(agents, &host_terminal_id, &host_epoch).await;
         return Err(LaunchFailure::new(
             ExitReason::LaunchFailed,
             format!("record host: {error}{abort}"),
@@ -515,6 +513,7 @@ async fn start_child(
         .call(|client| {
             let agents = Arc::clone(agents);
             let (terminal_id, spawn_key) = (terminal_id.clone(), spawn_key.clone());
+            let host_epoch = host_epoch.clone();
             let sent = Arc::clone(&sent);
             Box::pin(async move {
                 // Read with the host client held, so a cancel committed while the launch waited
@@ -522,6 +521,7 @@ async fn start_child(
                 if agents.state.lock().await.cancelled.contains_key(&spawn_key) {
                     return Ok(false);
                 }
+                reservation::require_epoch(client, &host_epoch)?;
                 sent.fetch_add(1, Ordering::SeqCst);
                 client
                     .spawn_commit(&terminal_id, &spawn_key, Some(COMMIT_DEADLINE_MS))
@@ -531,11 +531,11 @@ async fn start_child(
         })
         .await;
     match committed {
-        Ok(true) => Ok(host_terminal_id),
+        Ok(true) => Ok((host_terminal_id, host_epoch)),
         Ok(false) => {
             // A cancel that stops a retry sends nothing, but an earlier request whose reply was
             // lost may have launched the child, so its tree is kept for its owner.
-            let mut failure = abort_cancelled(agents, &host_terminal_id).await;
+            let mut failure = abort_cancelled(agents, &host_terminal_id, &host_epoch).await;
             failure.maybe_launched = sent.load(Ordering::SeqCst) > 0;
             Err(failure)
         }
@@ -544,7 +544,7 @@ async fn start_child(
             // other failure, may have launched the child, so its tree is kept for its owner.
             let refused =
                 sent.load(Ordering::SeqCst) == 1 && matches!(error, ControlError::Host { .. });
-            let abort = abort_child(agents, &host_terminal_id).await;
+            let abort = abort_child(agents, &host_terminal_id, &host_epoch).await;
             let mut failure = LaunchFailure::new(
                 ExitReason::LaunchFailed,
                 format!("spawn commit: {error}{abort}"),
@@ -558,12 +558,16 @@ async fn start_child(
 /// Kills a prepared child that will not run. The host has no separate abort, so a kill with
 /// zero grace is the abort. The result is a detail suffix, empty when the kill succeeded.
 #[cfg(unix)]
-async fn abort_child(agents: &NodeAgents, host_terminal_id: &str) -> String {
+async fn abort_child(agents: &NodeAgents, host_terminal_id: &str, host_epoch: &str) -> String {
     let killed = agents
         .host
         .call(|client| {
             let host = host_terminal_id.to_owned();
-            Box::pin(async move { client.kill(&host, 0).await })
+            let host_epoch = host_epoch.to_owned();
+            Box::pin(async move {
+                reservation::require_epoch(client, &host_epoch)?;
+                client.kill(&host, 0).await
+            })
         })
         .await;
     match killed {

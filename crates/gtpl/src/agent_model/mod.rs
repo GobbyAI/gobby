@@ -69,6 +69,15 @@ pub fn format_deleted_at(at: &chrono::DateTime<chrono::Utc>) -> String {
     at.to_rfc3339_opts(precision, false)
 }
 
+/// The raw body `resolve_agent` gives an unstored `default` (`agent_resolver.py:168-176`).
+pub fn builtin_default() -> Value {
+    serde_json::json!({
+        "name": "default",
+        "workflows": {"rule_selectors": {"include": ["tag:default"]}},
+        "prompts": {"agent": "Work from the supplied task prompt."},
+    })
+}
+
 pub struct AgentDefinitionBody {
     normalized: Value,
     capabilities: Vec<String>,

@@ -6,6 +6,7 @@
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use chrono::{DateTime, Utc};
 use gobby_core::write_fence::WriteFence;
 use gobby_ingress::sessions::seat_search::Seat;
 use gobby_terminals::control::{ControlError, Inventory, Snapshot};
@@ -20,9 +21,14 @@ use crate::logging::{LogSettings, routed_layer};
 use crate::run_terminal::{RunHost, RunHostControl};
 use crate::wake_host::TurnProbe;
 
+#[path = "linked_submit_tests.rs"]
+mod linked_submit;
+
 const DEPLOYMENT: &str = "window-code-deployment";
 const OLD: Uuid = HOLDER;
 const HOST_PID: u32 = 10;
+/// The time of the prompt that a code answers, in seconds.
+const SUBMITTED: i64 = 1_700_000_000;
 const SLOT: &str = "slot-1";
 const SECOND_SLOT: &str = "slot-2";
 /// Text beside a code. No log or error may repeat it.
@@ -226,7 +232,13 @@ fn owner(session: Uuid) -> CodeOwner {
         thread: thread.into(),
         session,
         host_pid: HOST_PID,
+        submitted_at: submitted_at(),
     }
+}
+
+/// When the prompt was raised that a code answers.
+fn submitted_at() -> DateTime<Utc> {
+    DateTime::from_timestamp(SUBMITTED, 0).expect("a time")
 }
 
 fn new_linker(
@@ -1148,3 +1160,6 @@ fn daemon_log_records_both_outcomes_of_a_code() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+#[path = "../session_liveness/codex_shared/joined_tests.rs"]
+mod joined_liveness;

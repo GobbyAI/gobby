@@ -541,14 +541,20 @@ fn pool_budget_warnings(families: &ProcessFamilies) -> Vec<&String> {
     families
         .start_warnings
         .iter()
-        .filter(|warning| warning.contains("database_pool") && warning.contains("below 8"))
+        .filter(|warning| {
+            warning.contains("database_pool degraded")
+                && warning.contains("database_concurrency.native_pool_share")
+        })
         .collect()
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_pool_budget_below_eight_is_a_start_warning() {
-    let short = budget_for(Some("66"));
-    assert_eq!(short.native_budget, 6, "the fixture gives a budget of six");
+    let short = budget_for(Some("65"));
+    assert_eq!(
+        short.native_budget, 7,
+        "the fixture gives a budget of seven"
+    );
     let families = prepare_from(
         inputs_reading(Scripted::new(vec![Some(epoch(1, json!({})))]), Vec::new()),
         Some(PoolOutcome::Ready(short)),
@@ -566,6 +572,7 @@ async fn a_pool_budget_below_eight_is_a_start_warning() {
         "the short pool budget is not one start warning: {:?}",
         families.start_warnings
     );
+    assert!(pool_budget_warnings(&families)[0].contains("one shared pool capped at 7"));
 
     let full = prepare_from(
         inputs_reading(Scripted::new(vec![Some(epoch(1, json!({})))]), Vec::new()),

@@ -27,6 +27,7 @@ use crate::hook_handlers::worktree::native::{self, Owner, Registry};
 use crate::hook_handlers::worktree::{
     CreateCheckout, CreateProject, Effect, PinnedBase, Record, WorktreeFailure,
 };
+use crate::hook_rule_queries::enclosing_project;
 
 pub(super) struct PgWorktreeRegistry {
     pool: Arc<Pool>,
@@ -336,18 +337,6 @@ async fn on_blocking_pool<T: Send + 'static>(
         .unwrap_or_else(|error| Err(failed(error)))
 }
 
-/// The project folder holding `path` and its metadata, as Python's `get_project_context` finds
-/// them: the nearest `.gobby/project.json`, or nothing when that file is not an object.
-fn project_context(path: &Path) -> Option<(PathBuf, Value)> {
-    let resolved = resolve_user_path(path);
-    let root = resolved
-        .ancestors()
-        .find(|folder| folder.join(".gobby/project.json").exists())?;
-    let metadata = std::fs::read(root.join(".gobby/project.json")).ok()?;
-    let metadata: Value = serde_json::from_slice(&metadata).ok()?;
-    metadata.is_object().then(|| (root.to_owned(), metadata))
-}
-
 impl Registry for PgWorktreeRegistry {
     type Permit<'a> = ();
 
@@ -580,7 +569,7 @@ impl WorktreeServices for PgWorktreeRegistry {
         Box::pin(on_blocking_pool(move || {
             Ok(cwd
                 .filter(|cwd| cwd.exists())
-                .and_then(|cwd| project_context(&cwd))
+                .and_then(|cwd| enclosing_project(&cwd))
                 .map(|(repo, metadata)| CreateProject {
                     repo,
                     project_id: metadata
@@ -689,7 +678,7 @@ impl WorktreeServices for PgWorktreeRegistry {
         let path = path.to_owned();
         Box::pin(async move {
             on_blocking_pool(move || {
-                Ok(project_context(&path).map(|(root, _)| {
+                Ok(enclosing_project(&path).map(|(root, _)| {
                     read_isolation_marker(&root)
                         .filter(|marker| marker.parent_project_id.is_some())
                         .and_then(|marker| marker.parent_project_path)

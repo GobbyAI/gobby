@@ -104,6 +104,9 @@ FIXTURES = REPOSITORY_ROOT / "crates" / "gruntime" / "tests" / "fixtures"
 CORPUS_PATH = FIXTURES / "config_validation_corpus.json"
 CASEFOLD_PATH = FIXTURES / "casefold_python.json"
 CARRIER_PATH = REPOSITORY_ROOT / "crates" / "gruntime" / "assets" / "runtime_config_validation.json"
+REGISTRY_PATH = (
+    REPOSITORY_ROOT / "crates" / "gcore" / "assets" / "config" / "runtime_config_registry.json"
+)
 DETAIL_WAIVER = "a1-config.patch.validation-detail"
 FIELD_LIMIT_WAIVER = "a1-config.per-key.field-limits"
 PROBE_SEGMENT = "probe"
@@ -2000,6 +2003,30 @@ def _port_answer(case: PortCase) -> dict[str, object]:
     return answer
 
 
+def _rust_only_cases() -> list[dict[str, object]]:
+    """Record primitive validation directly for rows with no Python config key."""
+    cases: list[dict[str, object]] = []
+    for row in json.loads(REGISTRY_PATH.read_bytes())["entries"]:
+        if not row.get("rustOnly"):
+            continue
+        key = row["key"]
+        schema = row["schema"]
+        validator = pydantic_core.SchemaValidator(schema)
+        probes = (json.dumps(row["default"]), *GENERIC_PROBES, *_schema_probes(schema))
+        for text in dict.fromkeys(probes):
+            case: dict[str, object] = {"key": key, "input": text}
+            try:
+                stored = validator.validate_python(json.loads(text))
+            except ValidationError as exc:
+                detail = ConfigMutations._validation_detail(exc)
+                case["error"] = f"Invalid value for configuration key {key!r}: {detail}"
+                case["waiver"] = DETAIL_WAIVER
+            else:
+                case["stored"] = json.dumps(stored)
+            cases.append(case)
+    return cases
+
+
 def build_corpus() -> dict[str, object]:
     seen: set[str] = set()
     cases = [case for probe in _function_free_keys() for case in _key_cases(probe, seen)]
@@ -2008,7 +2035,7 @@ def build_corpus() -> dict[str, object]:
         "pydantic": pydantic.VERSION,
         "pydanticCore": pydantic_core.__version__,
         "perKeyFunctions": per_key_functions(),
-        "cases": [*cases, *_unsupported_field_cases()],
+        "cases": [*cases, *_rust_only_cases(), *_unsupported_field_cases()],
         "ports": [_port_answer(case) for case in PORT_CASES],
         "json": _json_vectors(),
     }

@@ -53,6 +53,33 @@ fn a_process_without_a_terminal_gets_a_fail_intent_and_stays_active() {
     });
 }
 
+/// A later pass compares the start with the run's own, so a run started again is left alone.
+/// The terminal is still unknown, which a terminal the run gains later does not contradict.
+#[test]
+fn the_intent_names_the_start_it_is_for() {
+    fixture(async |pool| {
+        let run = seed_process(pool, run_id(1), Some(PID)).await;
+
+        assert!(record(pool, &run).await);
+
+        let client = pool.get().await.expect("read connection");
+        let named: Option<bool> = client
+            .query_one(
+                "SELECT resume_metadata_json -> 'terminal_intent_attempt' = jsonb_build_object(
+                     'requested_at', EXTRACT(EPOCH FROM termination_requested_at),
+                     'started_at', EXTRACT(EPOCH FROM started_at),
+                     'terminal_id', NULL,
+                     'attempt_generation', NULL)
+                 FROM agent_runs WHERE id = $1",
+                &[&run.id],
+            )
+            .await
+            .expect("named attempt")
+            .get(0);
+        assert_eq!(named, Some(true));
+    });
+}
+
 #[test]
 fn a_run_that_changed_after_its_selection_gets_no_intent() {
     fixture(async |pool| {

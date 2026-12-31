@@ -1,4 +1,134 @@
+use super::binding::{
+    OriginalWorkerLiveness, QueueOperation, classify_original_worker, permits_queue_operation,
+};
 use super::*;
+
+#[test]
+fn checked_queue_allows_read_and_exact_cleanup_during_activity() {
+    let captured = bound("root-thread", 4);
+    let active = CodexThreadSeatSnapshot {
+        row_updated_at: captured.row_updated_at + chrono::TimeDelta::seconds(1),
+        state: CodexThreadState::Active {
+            turn_id: None,
+            waiting_on_approval: true,
+            waiting_on_user_input: true,
+        },
+        ..captured.clone()
+    };
+    let active = observe(&active, CodexThreadSeatRead::Observe);
+    for operation in [
+        QueueOperation::List,
+        QueueOperation::ReadHistory,
+        QueueOperation::DeleteExact,
+    ] {
+        assert!(
+            permits_queue_operation(&captured, &active, operation),
+            "same-incarnation activity must permit {operation:?}"
+        );
+    }
+    assert!(!permits_queue_operation(
+        &captured,
+        &active,
+        QueueOperation::Add
+    ));
+    let idle = observe(&captured, CodexThreadSeatRead::Observe);
+    assert!(permits_queue_operation(
+        &captured,
+        &idle,
+        QueueOperation::Add
+    ));
+}
+
+#[test]
+fn checked_queue_refuses_changed_seat_root_worker_and_generation() {
+    let captured = bound("root-thread", 4);
+    let different_root = bound("different-root", 4);
+    let different_generation = bound("root-thread", 5);
+    let different_epoch = CodexThreadSeatSnapshot {
+        terminal_epoch: "new-epoch".into(),
+        ..captured.clone()
+    };
+    let different_terminal = CodexThreadSeatSnapshot {
+        terminal_id: Uuid::from_u128(9),
+        ..captured.clone()
+    };
+    let different_tui = CodexThreadSeatSnapshot {
+        tui: Seat {
+            create_time: captured.tui.create_time + 60.0,
+            ..captured.tui
+        },
+        ..captured.clone()
+    };
+    let different_worker = CodexThreadSeatSnapshot {
+        worker: CodexWorkerEvidence::Live {
+            process: Seat {
+                pid: 201,
+                create_time: 1_800_000_100.0,
+            },
+            generation: CodexConnectionGeneration(Uuid::from_u128(4)),
+        },
+        ..captured.clone()
+    };
+    for current in [
+        CodexThreadSeatLookup::Unknown,
+        CodexThreadSeatLookup::ProvenUnbound,
+        observe(&different_root, CodexThreadSeatRead::Observe),
+        observe(&different_generation, CodexThreadSeatRead::Observe),
+        observe(&different_epoch, CodexThreadSeatRead::Observe),
+        observe(&different_terminal, CodexThreadSeatRead::Observe),
+        observe(&different_tui, CodexThreadSeatRead::Observe),
+        observe(&different_worker, CodexThreadSeatRead::Observe),
+    ] {
+        for operation in [
+            QueueOperation::List,
+            QueueOperation::ReadHistory,
+            QueueOperation::DeleteExact,
+            QueueOperation::Add,
+        ] {
+            assert!(
+                !permits_queue_operation(&captured, &current, operation),
+                "{operation:?} must refuse changed or missing authority"
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_queue_requires_positive_original_worker_death_evidence() {
+    let worker = Seat {
+        pid: 201,
+        create_time: 1_800_000_000.0,
+    };
+    assert_eq!(
+        classify_original_worker(worker, || Ok(worker.create_time)),
+        OriginalWorkerLiveness::Live
+    );
+    for observation in [Err(ProbeError::Unreadable), Ok(f64::NAN), Ok(0.0)] {
+        assert_eq!(
+            classify_original_worker(worker, || observation),
+            OriginalWorkerLiveness::Unknown
+        );
+    }
+    for invalid_worker in [
+        Seat { pid: 0, ..worker },
+        Seat {
+            create_time: f64::INFINITY,
+            ..worker
+        },
+    ] {
+        assert_eq!(
+            classify_original_worker(invalid_worker, || Err(ProbeError::Gone)),
+            OriginalWorkerLiveness::Unknown
+        );
+    }
+    for observation in [Err(ProbeError::Gone), Ok(worker.create_time + 60.0)] {
+        assert_eq!(
+            classify_original_worker(worker, || observation),
+            OriginalWorkerLiveness::ProvenDead,
+            "missing PID or conclusive birth mismatch must prove the original worker died"
+        );
+    }
+}
 
 fn bound(thread: &str, generation: u128) -> CodexThreadSeatSnapshot {
     CodexThreadSeatSnapshot {

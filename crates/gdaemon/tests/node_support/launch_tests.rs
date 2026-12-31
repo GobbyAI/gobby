@@ -35,6 +35,10 @@ mod codex_prompt_tests;
 mod model_lookup_tests;
 
 #[cfg(unix)]
+#[path = "reservation_tests.rs"]
+mod reservation_tests;
+
+#[cfg(unix)]
 #[test]
 fn private_stdin_entry_preserves_pid_and_environment_and_closes_extra_fds() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -1016,6 +1020,33 @@ fn codex_prunes_stale_projects_only_when_trust_is_pending() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn spawn_refuses_a_root_inside_the_hubs_credentials_before_accepting() -> Result<()> {
+    let mut case = LaunchFixture::build(false).await?;
+    let credentials = case.tree.path("home").join("synthetic-authority");
+    let child = credentials.join("nested");
+    fs::create_dir_all(&child)?;
+    case.payload.run_id = "run-hub-credentials".into();
+    case.payload.credential_authority_roots = vec![credentials.display().to_string()];
+    case.payload.sandbox.extra_write_paths = vec![child.display().to_string()];
+    case.payload.external_write_roots = Some(vec![child.display().to_string()]);
+    let frame = json!({
+        "type": "command",
+        "v": CONTRACT_VERSION,
+        "request_id": "spawn-hub-credentials",
+        "command": "agent.spawn",
+        "payload": case.payload,
+    });
+    let reply = commands::dispatch(case.agents.clone(), Arc::new(case.context), frame).await;
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["error"]["code"], "invalid_write_grant", "{reply}");
+    assert_eq!(reply["error"]["stage"], "none", "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("protected root"), "{reply}");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Result<()> {
     let mut case = LaunchFixture::build(false).await?;
     let missing = case.tree.path("home").join("absent-root");
@@ -1044,6 +1075,52 @@ async fn spawn_refuses_an_unresolvable_external_root_before_accepting() -> Resul
     assert!(!persisted.runs.contains_key("run-missing-root"));
     let requests = case.host.requests();
     assert!(requests.iter().all(|request| request["method"] != "spawn"));
+    Ok(())
+}
+
+/// The strict rule for a requested root does not cover what the operator configured.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_configured_path_starts_where_the_same_requested_root_is_refused() -> Result<()> {
+    let mut case = LaunchFixture::build(false).await?;
+    let inside = case.tree.path("gobby_home").join("gcode-runtime/nested");
+    fs::create_dir_all(&inside)?;
+    let missing = case.tree.path("home").join("absent-root");
+    let configured = [&inside, &missing].map(|path| path.display().to_string());
+    let sandbox = &mut case.payload.sandbox;
+    sandbox.extra_write_paths.extend(configured.clone());
+    case.payload.external_write_roots = Some(Vec::new());
+    case.launch().await?;
+    let requests = case.host.requests();
+    assert!(requests.iter().any(|request| request["method"] == "spawn"));
+
+    let context = Arc::new(case.context);
+    let [inside, missing] = configured;
+    for (requested, refusal) in [
+        (Some(inside), Some("protected root")),
+        (Some(missing), Some("cannot resolve")),
+        (None, None),
+    ] {
+        let run = uuid::Uuid::new_v4().to_string();
+        let mut payload = case.payload.clone();
+        payload.run_id = run.clone();
+        payload.terminal_id = uuid::Uuid::new_v4().to_string();
+        payload.external_write_roots = Some(requested.into_iter().collect());
+        let frame = json!({
+            "type": "command",
+            "v": CONTRACT_VERSION,
+            "request_id": run,
+            "command": "agent.spawn",
+            "payload": payload,
+        });
+        let reply = commands::dispatch(case.agents.clone(), context.clone(), frame).await;
+        assert_eq!(reply["ok"], refusal.is_none(), "{reply}");
+        if let Some(refusal) = refusal {
+            assert_eq!(reply["error"]["code"], "invalid_write_grant", "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(refusal), "{reply}");
+        }
+    }
     Ok(())
 }
 
@@ -1091,12 +1168,12 @@ async fn dispatch_refused_prompt_transport(transport: &str) -> Result<Value> {
 }
 
 #[cfg(unix)]
-struct LaunchFixture {
+struct LaunchFixture<H = fake_gterm::FakeGterm> {
     tree: SrtTree,
     context: LaunchContext,
     payload: SpawnPayload,
     agents: Arc<NodeAgents>,
-    host: fake_gterm::FakeGterm,
+    host: H,
     /// The policy compile's entry marker and release file, when the compile is held.
     policy: Option<(PathBuf, PathBuf)>,
     _monitor: StopMonitor,
@@ -1124,6 +1201,20 @@ impl LaunchFixture {
     }
 
     async fn build_case(block_policy: bool, case: &str) -> Result<Self> {
+        Self::build_case_with_host(block_policy, case, |home| async move {
+            fake_gterm::FakeGterm::start(&home).await
+        })
+        .await
+    }
+}
+
+#[cfg(unix)]
+impl<H> LaunchFixture<H> {
+    async fn build_case_with_host<F: std::future::Future<Output = Result<H>>>(
+        block_policy: bool,
+        case: &str,
+        start_host: impl FnOnce(PathBuf) -> F,
+    ) -> Result<Self> {
         let mut payload = CommandCase::new(case)?.payload;
         let root = tempfile::tempdir()?;
         let (mut tree, inputs) =
@@ -1210,7 +1301,7 @@ impl LaunchFixture {
                 }))?,
             )?;
         }
-        let host = fake_gterm::FakeGterm::start(&home).await?;
+        let host = start_host(home.clone()).await?;
         let agents = Arc::new(NodeAgents::open(&home)?);
         {
             let mut state = agents.state.lock().await;
@@ -1342,6 +1433,107 @@ async fn shared_launch_preparation_continues_with_a_sanitized_index_warning() ->
             .count(),
         1
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn start_reservation_test_host(home: PathBuf) -> Result<tokio::process::Child> {
+    use gobby_daemon::nodes::agents::host::HostControl;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::Stdio;
+
+    let gterm = Path::new(env!("CARGO_BIN_EXE_gdaemon")).with_file_name("gterm");
+    fs::write(
+        home.join("bootstrap.yaml"),
+        "api_key: reservation-fixture\n",
+    )?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(home.join("gterm-control.token"))?
+        .write_all(b"reservation-host-fixture-token\n")?;
+    let mut host = tokio::process::Command::new(gterm)
+        .args(["host", "--socket-dir"])
+        .arg(&home)
+        .env_clear()
+        .env("GOBBY_HOME", &home)
+        .env("GTERM_LOG_FILE", home.join("gterm.log"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(home.join("gterm.stderr"))?)
+        .kill_on_drop(true)
+        .spawn()
+        .context("start gterm fixture built in this checkout")?;
+    let control = HostControl::new(&home);
+    wait_until(Duration::from_secs(10), || async {
+        Ok(control.connect().await.is_ok())
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "gterm startup status: {:?}; stderr: {}",
+            host.try_wait(),
+            fs::read_to_string(home.join("gterm.stderr")).unwrap_or_default()
+        )
+    })?;
+    Ok(host)
+}
+
+#[cfg(unix)]
+fn install_child_witness<H>(fixture: &LaunchFixture<H>) -> Result<PathBuf> {
+    let marker = fixture.agents.home.join("child-started");
+    monitor_node(
+        &fixture.tree,
+        &format!(
+            "case \" $* \" in\n  *' --preflight '*) exit 0 ;;\nesac\nprintf started > '{}'\nexec /bin/sleep 12\n",
+            marker.display()
+        ),
+    )?;
+    Ok(marker)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn node_launch_reserves_and_commits_on_real_gterm() -> Result<()> {
+    use gobby_daemon::nodes::agents::host::HostControl;
+
+    let fixture =
+        LaunchFixture::build_case_with_host(false, "claude-fresh", start_reservation_test_host)
+            .await?;
+    let marker = install_child_witness(&fixture)?;
+    fixture.launch().await.context("real node launch")?;
+    let mut client = HostControl::new(&fixture.agents.home).connect().await?;
+    let info = client.list().await?;
+    let terminal = info
+        .terminals
+        .iter()
+        .find(|row| row["terminal_id"] == fixture.payload.terminal_id)
+        .context("real inventory contains the node terminal")?;
+    assert_eq!(terminal["spawn_key"], fixture.payload.run_id);
+    assert_eq!(terminal["commit_state"], "committed");
+    assert!(
+        terminal["reservation_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    wait_until(Duration::from_secs(5), || async {
+        match fs::read_to_string(&marker) {
+            Ok(text) => Ok(text == "started"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await?;
+    client
+        .kill(
+            terminal["host_terminal_id"]
+                .as_str()
+                .context("host terminal ID")?,
+            0,
+        )
+        .await?;
     Ok(())
 }
 
@@ -1506,6 +1698,41 @@ async fn a_launch_without_an_endpoint_masks_its_keys_for_the_provider() -> Resul
             "injectHosts": ["api.anthropic.com", "*.anthropic.com"],
         }])
     );
+    Ok(())
+}
+
+/// `local-droid-not-on-path` and `local-unknown-provider` of the recorded launch cases.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_or_unknown_provider_program_starts_nothing() -> Result<()> {
+    for (installed, detail) in [
+        (false, "synthetic-cli executable not found in PATH"),
+        (true, "no provider command for `synthetic-cli`"),
+    ] {
+        let mut fixture = LaunchFixture::new().await?;
+        fixture.payload.provider = "synthetic-cli".into();
+        if installed {
+            executable(&fixture.tree.path("bin").join("synthetic-cli"), "exit 0")?;
+        }
+        let failure = launch_with(
+            &fixture.agents,
+            &fixture.context,
+            &fixture.payload.run_id,
+            &fixture.payload,
+            &fixture.tree.path("workspace"),
+        )
+        .await
+        .expect_err("a provider without a program or a command must refuse");
+        assert_eq!(failure.reason, ExitReason::PrepareFailed);
+        assert!(failure.detail.contains(detail), "{}", failure.detail);
+        assert!(
+            !fixture
+                .host
+                .requests()
+                .iter()
+                .any(|request| request["method"] == "spawn")
+        );
+    }
     Ok(())
 }
 

@@ -28,6 +28,8 @@ use crate::spawn_prepare::{
 };
 use crate::spawn_resume_plan::truthy;
 
+pub mod reap;
+
 // Keys of `src/gobby/storage/daemon_resume_keys.py`.
 const PHASE: &str = "daemon_stop_resume_phase";
 const CONSUMED_AT: &str = "daemon_stop_resume_consumed_at";

@@ -16,6 +16,7 @@ use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
@@ -219,12 +220,24 @@ impl Write for Logs {
     }
 }
 
+#[derive(Default)]
+struct RegistryFrames(Mutex<Vec<Value>>);
+
+impl FramePublisher for RegistryFrames {
+    fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
+        assert_eq!(frames, [filter.to_string()]);
+        self.0.lock().unwrap().push(filter.clone());
+        Ok(())
+    }
+}
+
 struct World {
     state: FrontDoorState,
     router: Router,
     pool: Arc<Pool>,
     lease_owner: tokio_postgres::Client,
     events: Arc<Mutex<Vec<Event>>>,
+    frames: Arc<RegistryFrames>,
     lifecycle: LifecyclePort,
     _database: RunDatabase,
     home: tempfile::TempDir,
@@ -289,9 +302,10 @@ impl World {
         let mut extensions = Extensions::new();
         extensions.insert(Arc::clone(&lifecycle));
         let home = tempfile::tempdir()?;
+        let frames = Arc::new(RegistryFrames::default());
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         state.context = Arc::new(FamilyContext::new(ContextParts {
-            publisher: state.context.publisher(),
+            publisher: frames.clone(),
             backend: None,
             lease: None,
             budget: None,
@@ -310,6 +324,7 @@ impl World {
             pool,
             lease_owner,
             events,
+            frames,
             lifecycle,
             _database: database,
             home,
@@ -488,6 +503,29 @@ async fn recorded_management_mutations_match_answers_and_persist_scoped_rows() -
     assert_eq!(
         disconnects, 3,
         "change, disable, and remove invalidate the old connection"
+    );
+    let frames = world.frames.0.lock().unwrap();
+    let observed = frames
+        .iter()
+        .map(|frame| {
+            assert_eq!(frame["type"], "mcp_event");
+            assert!(
+                frame["timestamp"]
+                    .as_str()
+                    .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+            );
+            (frame["event"].as_str(), frame["server_name"].as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        observed,
+        [
+            (Some("server_added"), Some("mux-http-added")),
+            (Some("server_updated"), Some("mux-stdio")),
+            (Some("server_updated"), Some("mux-stdio")),
+            (Some("server_imported"), Some("bulk")),
+            (Some("server_removed"), Some("mux-stdio")),
+        ]
     );
     Ok(())
 }

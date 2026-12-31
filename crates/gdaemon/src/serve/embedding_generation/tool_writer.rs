@@ -7,7 +7,8 @@ use gobby_core::{
     config::{EmbeddingConfig, QdrantConfig},
     embedding_generation::{
         EmbeddingGenerationError as GenerationError, EmbeddingGenerationSnapshot,
-        ProjectionSourceKind, ServingGeneration, SwitchJournal, managed_projection_targets,
+        ProjectionSourceKind, ServingGeneration, SwitchJournal, SwitchPhase,
+        managed_projection_targets,
     },
     loopback::dial_localhost_as_loopback,
     postgres_pool::Pool,
@@ -37,7 +38,8 @@ pub(super) enum WriteError {
     PointCleanup,
 }
 
-/// `qdrant` must come from the same active configuration epoch as `serving`.
+/// `qdrant` comes from the current configuration epoch, which can be newer than the binding
+/// of `serving`. Every write checks that the binding still serves the stored settings.
 pub(in crate::serve) async fn write_cached_tool(
     pool: Arc<Pool>,
     serving: Arc<ServingGeneration>,
@@ -130,29 +132,38 @@ async fn write_admitted(
 
 async fn targets(pool: &Pool, serving: &ServingGeneration) -> anyhow::Result<Vec<String>> {
     serving.lease.assert_serving()?;
-    let snapshot = EmbeddingGenerationSnapshot::read(pool)
+    let mut snapshot = EmbeddingGenerationSnapshot::read(pool)
         .await
         .map_err(|_| GenerationError::Unavailable)?;
-    if snapshot.revision != serving.binding.revision {
-        return Err(GenerationError::StaleRetarget.into());
-    }
+    snapshot.verify_serving(&serving.binding)?;
     let kind = ProjectionSourceKind::Tool;
-    if let Some(row) = snapshot
+    if let Some(index) = snapshot
         .rows
         .iter()
-        .find(|row| row.key == SWITCH_JOURNAL && !row.value.is_null())
+        .position(|row| row.key == SWITCH_JOURNAL && !row.value.is_null())
     {
-        let journal: SwitchJournal = serde_json::from_value(row.value.clone())
+        let journal: SwitchJournal = serde_json::from_value(snapshot.rows[index].value.clone())
             .map_err(|_| GenerationError::InvalidSwitchJournal)?;
         let config = &serving.binding.config;
-        if journal.physical_names.contains_key(TOOL_COLLECTION)
+        let other_config = journal.physical_names.contains_key(TOOL_COLLECTION)
             && (journal.target_model != config.model
                 || journal.target_dim != serving.binding.dim
                 || journal.target_api_base.is_some_and(|base| {
                     base.trim_end_matches('/') != config.api_base.trim_end_matches('/')
-                }))
-        {
-            return Err(WriteError::IncompatibleStaging.into());
+                }));
+        match journal.phase {
+            // The staged collection of an aborted run is being removed.
+            SwitchPhase::Aborted => {
+                snapshot.rows.remove(index);
+            }
+            // The switch replays the ledger into its own collection with its own model.
+            SwitchPhase::Staging | SwitchPhase::Building if other_config => {
+                snapshot.rows.remove(index);
+            }
+            SwitchPhase::Flipping | SwitchPhase::Active | SwitchPhase::Gc if other_config => {
+                return Err(WriteError::IncompatibleStaging.into());
+            }
+            _ => {}
         }
     }
     let primary = serving.binding.collection(kind, TOOL_COLLECTION)?;

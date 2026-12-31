@@ -3,7 +3,10 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -1059,11 +1062,107 @@ async fn default_pool_serves_records_during_graph_queue_write() {
         assert_eq!(checked_out, 1, "graph queue must hold one checkout");
     };
     tokio::select! {
-        result = held_graph_reply::relay(listener, upstream, &entered, &release) => {
+        result = held_graph_reply::relay(
+            listener,
+            upstream,
+            held_graph_reply::ReplyFault::HoldMemoryMerge {
+                entered: &entered,
+                release: &release,
+            },
+        ) => {
             panic!("graph relay ended during the test: {result:?}");
         }
         () = exercise => {}
     }
+}
+
+#[tokio::test]
+async fn failed_existing_relation_lookup_reports_partial_graph_rebuild() {
+    let cases = cases();
+    let mut fixture = Fixture::new(
+        [cases["entities"].clone(), cases["relations"].clone()],
+        None,
+        None,
+    )
+    .await;
+    fixture.seed(&cases, false).await;
+    fixture
+        .graph
+        .query(
+            "CREATE (a:_Entity {entity_key: $source, name: 'Mira', project_id: $project, is_global: false})
+             CREATE (b:_Entity {entity_key: $destination, name: 'Ren', project_id: $project, is_global: false})
+             CREATE (a)-[:FORMERLY_COLLABORATED]->(b)",
+            Some(
+                [
+                    ("source".to_owned(), escape_string(&format!("p:36:{PROJECT}|n:4:mira"))),
+                    ("destination".to_owned(), escape_string(&format!("p:36:{PROJECT}|n:3:ren"))),
+                    ("project".to_owned(), escape_string(PROJECT)),
+                ]
+                .into(),
+            ),
+        )
+        .expect("seed a candidate stale relationship");
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind private graph relay");
+    let mut epoch = fixture.context.config_epoch();
+    let config = Arc::make_mut(&mut epoch.active_values);
+    let upstream = u16::try_from(config["databases.falkordb.port"].as_u64().unwrap()).unwrap();
+    config.insert(
+        "databases.falkordb.port".into(),
+        json!(listener.local_addr().unwrap().port()),
+    );
+    epoch.revision += 1;
+    assert!(
+        fixture
+            .context
+            .config_publisher()
+            .reload(|| async { Ok::<_, std::convert::Infallible>(epoch) })
+            .await
+            .expect("publish graph relay")
+    );
+    let rejected = AtomicBool::new(false);
+    let uri = format!("{REBUILD}?project_id={PROJECT}");
+    let (status, body) = tokio::select! {
+        result = held_graph_reply::relay(
+            listener,
+            upstream,
+            held_graph_reply::ReplyFault::RejectRelationRead(&rejected),
+        ) => panic!("graph relay ended during the test: {result:?}"),
+        response = timeout(BUDGET, request(&fixture, Method::POST, &uri)) => {
+            response.expect("graph rebuild completes")
+        }
+    };
+    assert!(
+        rejected.load(Ordering::Relaxed),
+        "existing-relation read reached relay"
+    );
+    assert_eq!(status, StatusCode::OK, "graph rebuild: {body}");
+    assert_eq!(fixture.mentions(), 2, "remaining graph writes still apply");
+    let previous = fixture
+        .graph
+        .query(
+            "MATCH ()-[r:FORMERLY_COLLABORATED]->() RETURN count(r) AS count",
+            None,
+        )
+        .expect("read the candidate stale relationship");
+    assert_eq!(
+        previous[0]["count"], 1,
+        "failed read must not remove old edges"
+    );
+    assert_eq!(body["status_counts"]["partial_failure"], 1, "{body}");
+    assert_eq!(body["memories_marked_processed"], 0, "{body}");
+    let errors = body["failed_memories"][0]["errors"]
+        .as_array()
+        .expect("partial outcome errors");
+    assert!(
+        errors.iter().any(|error| {
+            error
+                .as_str()
+                .is_some_and(|message| message.starts_with("relation_cleanup:"))
+        }),
+        "{body}"
+    );
 }
 
 #[tokio::test]
