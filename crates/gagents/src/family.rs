@@ -213,6 +213,8 @@ const AGENT_CLAIMS: &[RouteClaim] = &[
         peer: PeerRule::Any,
         kind: Kind::Any,
     },
+    crate::run_detail_route::DETAIL,
+    crate::run_detail_route::NAME,
     spawn_claim(SPAWN),
     spawn_claim(SPAWN_BATCH),
     spawn_claim(SPAWN_PREVIEW),
@@ -302,7 +304,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
                     json!({"detail": "hub unavailable"}),
                 ));
             };
-            if parts.uri.path() == RUNNING_LIST {
+            if let Some(route) = crate::run_detail_route::RunRoute::from_path(parts.uri.path()) {
+                Err(route.serve(&pool, ctx.home()).await)
+            } else if parts.uri.path() == RUNNING_LIST {
                 Err(list_running(&pool, ctx.home()).await)
             } else {
                 Err(list_runs(&pool, ctx.home(), parts.uri.query()).await)

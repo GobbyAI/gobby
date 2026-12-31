@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{PreviewCapabilities, family};
+use crate::nodes::reported_panes::ReportedPaneStore;
 
 const USER: Uuid = Uuid::from_u128(1);
 const MACHINE: Uuid = Uuid::from_u128(2);
@@ -26,14 +27,22 @@ const CAPTURED: Uuid = Uuid::from_u128(6);
 const CAPTURE: Uuid = Uuid::from_u128(7);
 const COMPLETED: Uuid = Uuid::from_u128(8);
 const TERMINAL: Uuid = Uuid::from_u128(9);
+const RESULT_CAPTURE: Uuid = Uuid::from_u128(10);
+const REMOTE_MACHINE: Uuid = Uuid::from_u128(11);
+const REMOTE_CHILD: Uuid = Uuid::from_u128(12);
+const REMOTE_RUN: Uuid = Uuid::from_u128(13);
+const REMOTE_TERMINAL: Uuid = Uuid::from_u128(14);
 const NOW: &str = "2100-01-01T00:00:00+00:00";
 
 const CAPTURE_CASES: &str =
     include_str!("../../../../tests/contracts/agents_launch/cases/agent_capture.json");
 const OUTPUT_CASES: &str =
     include_str!("../../../../tests/contracts/agents_launch/cases/live_output_edges.json");
+const REMOTE_OUTPUT_CASES: &str =
+    include_str!("../../../../tests/contracts/agents_launch/cases/live_output.json");
 const RESULT_CASES: &str =
     include_str!("../../../../tests/contracts/agents_launch/cases/agent_result.json");
+const QUERY_RECORDINGS: &str = include_str!("../../../../tests/contracts/agent_read_tools.json");
 
 fn case(corpus: &str, name: &str) -> Result<Value> {
     let corpus: Value = serde_json::from_str(corpus)?;
@@ -46,6 +55,17 @@ fn case(corpus: &str, name: &str) -> Result<Value> {
         .context("recorded case")
 }
 
+fn recording(tool: &str, arguments: &Value) -> Result<Value> {
+    let recordings: Value = serde_json::from_str(QUERY_RECORDINGS)?;
+    recordings["cases"]
+        .as_array()
+        .context("recorded queries")?
+        .iter()
+        .find(|case| case["tool"] == tool && case["arguments"] == *arguments)
+        .map(|case| case["response"].clone())
+        .context("recorded response")
+}
+
 struct Fixture {
     registry: ToolRegistry,
     database: RunDatabase,
@@ -53,7 +73,11 @@ struct Fixture {
 
 impl Fixture {
     async fn open() -> Result<Self> {
-        tokio::task::spawn_blocking(|| {
+        Self::with_remote(false).await
+    }
+
+    async fn with_remote(remote: bool) -> Result<Self> {
+        tokio::task::spawn_blocking(move || {
             let url = database_url_for_tests()?;
             let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
             let identity = schema_identity();
@@ -90,17 +114,46 @@ impl Fixture {
             )?;
             client.batch_execute(&format!(
                 "UPDATE agent_runs SET terminal_id = '{TERMINAL}' WHERE id = '{RUNNING}';
-                 UPDATE agent_runs SET result = 'Partial synthetic worker result.',
-                     terminal_reason = 'user_cancelled', completed_at = '{NOW}'
+                 UPDATE agent_runs SET terminal_reason = 'user_cancelled', completed_at = '{NOW}'
                      WHERE id = '{COMPLETED}';"
             ))?;
+            let result = case(RESULT_CASES, "local-agent-result-prefers-stored-report")?;
+            let result = result["expect"]["rows"]["agent_runs"][0]["result"].as_str()
+                .context("stored result")?.replace("@capture@", &RESULT_CAPTURE.to_string());
+            client.execute(
+                "UPDATE agent_runs SET result = $1, capture_id = $2 WHERE id = $3",
+                &[&result, &RESULT_CAPTURE.to_string(), &COMPLETED],
+            )?;
             let pool = Arc::new(Pool::build(database.url(), PoolSettings {
                 max_size: 2,
                 application_name: "gobby-agent-read-mcp-test".into(),
                 acquire_timeout: Duration::from_secs(5),
             })?);
+            let mut extensions = Extensions::default();
+            if remote {
+                client.batch_execute(&format!(
+                    "INSERT INTO machines (id, owner_user_id) VALUES ('{REMOTE_MACHINE}', '{USER}');
+                     INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, last_activity)
+                       VALUES ('{REMOTE_CHILD}', 'remote-child', '{REMOTE_MACHINE}', 'claude', '{PROJECT}', 'active', '{NOW}');
+                     INSERT INTO agent_runs (id, machine_id, parent_session_id, child_session_id, provider, status,
+                                             prompt, terminal_id, started_at, created_at, updated_at)
+                       VALUES ('{REMOTE_RUN}', '{REMOTE_MACHINE}', '{PARENT}', '{REMOTE_CHILD}', 'claude', 'running',
+                               'Fixture prompt.', '{REMOTE_TERMINAL}', '{NOW}', '{NOW}', '{NOW}');
+                     INSERT INTO terminals (id, backend, ownership, state, spawn_key, machine_id, project_id, agent_run_id)
+                       VALUES ('{REMOTE_TERMINAL}', 'native', 'gobby', 'pending', 'remote-fixture', '{REMOTE_MACHINE}',
+                               '{PROJECT}', '{REMOTE_RUN}');"
+                ))?;
+                let store = ReportedPaneStore::default();
+                store.record_tail(
+                    &REMOTE_TERMINAL.to_string(),
+                    &REMOTE_MACHINE.to_string(),
+                    &REMOTE_RUN.to_string(),
+                    "synthetic remote line one\nsynthetic remote line two\n".to_owned(),
+                );
+                extensions.insert(store);
+            }
             let registry = ToolRegistry::new(vec![family(
-                pool, None, None, &Extensions::default(), None, PreviewCapabilities::default(),
+                pool, None, None, &extensions, None, PreviewCapabilities::default(),
                 #[cfg(unix)]
                 crate::lifecycle::worker_ops::WorkerOps::new(tokio::sync::watch::channel(None).1),
             )])?;
@@ -161,86 +214,85 @@ async fn get_agent_live_output_matches_python() -> Result<()> {
 }
 
 #[tokio::test]
+async fn get_agent_live_output_matches_reported_remote_tail() -> Result<()> {
+    let fixture = Fixture::with_remote(true).await?;
+    let vector = case(REMOTE_OUTPUT_CASES, "remote-live-output-stored-tail")?;
+    let mut expected = vector["expect"]["result"].clone();
+    expected["run_id"] = json!(REMOTE_RUN);
+    expected["last_progress_at"] = json!(NOW);
+    let actual = fixture
+        .call("get_agent_live_output", json!({"run_id": REMOTE_RUN}))
+        .await?;
+    assert_eq!(actual, expected);
+    fixture.close()
+}
+
+#[tokio::test]
 async fn get_agent_result_matches_python() -> Result<()> {
     let fixture = Fixture::open().await?;
     let vector = case(RESULT_CASES, "local-agent-result-prefers-stored-report")?;
     let actual = fixture
         .call("get_agent_result", json!({"run_id": COMPLETED}))
         .await?;
-    let expected = &vector["expect"]["result"];
-    for field in [
-        "success",
-        "recovery_pending",
-        "status",
-        "result",
-        "error",
-        "provider",
-        "terminal_reason",
-        "live_output",
+    let mut expected = vector["expect"]["result"].clone();
+    expected["run_id"] = json!(COMPLETED);
+    for timestamp in [
+        "last_progress_at",
+        "started_at",
+        "completed_at",
+        "result_at",
     ] {
-        assert_eq!(actual[field], expected[field], "{field}");
+        expected[timestamp] = json!(NOW);
     }
-    assert!(actual.get("prompt").is_none());
+    expected["capture"]["capture_id"] = json!(RESULT_CAPTURE);
+    assert_eq!(actual, expected);
     fixture.close()
 }
 
 #[tokio::test]
 async fn get_running_agent_matches_python() -> Result<()> {
     let fixture = Fixture::open().await?;
-    let actual = fixture
-        .call("get_running_agent", json!({"run_id": RUNNING}))
-        .await?;
-    assert_eq!(actual["success"], true);
-    assert_eq!(actual["agent"]["run_id"], json!(RUNNING));
-    assert_eq!(actual["agent"]["status"], "running");
+    let args = json!({"run_id": RUNNING});
+    let expected = recording("get_running_agent", &args)?;
+    let actual = fixture.call("get_running_agent", args).await?;
+    assert_eq!(actual["success"], expected["success"]);
+    for field in ["run_id", "status"] {
+        assert_eq!(actual["agent"][field], expected["agent"][field], "{field}");
+    }
     assert!(actual["agent"].get("resume_metadata_json").is_none());
-    let invalid = fixture
-        .call("get_running_agent", json!({"run_id": "none"}))
-        .await?;
-    assert_eq!(
-        invalid["error"],
-        "run_id must be a UUID or a hexadecimal prefix of at least 8 characters"
-    );
+    let args = json!({"run_id": "none"});
+    let expected = recording("get_running_agent", &args)?;
+    let invalid = fixture.call("get_running_agent", args).await?;
+    assert_eq!(invalid, expected);
     fixture.close()
 }
 
 #[tokio::test]
 async fn list_agent_runs_matches_python() -> Result<()> {
     let fixture = Fixture::open().await?;
-    let actual = fixture
-        .call("list_agent_runs", json!({"status": "running", "limit": 1}))
-        .await?;
-    assert_eq!(actual["success"], true);
-    assert_eq!(actual["count"], 1);
-    assert_eq!(actual["runs"][0]["run_id"], json!(RUNNING));
-    assert_eq!(actual["runs"][0]["seat"], Value::Null);
+    let args = json!({"status": "running", "limit": 1});
+    let expected = recording("list_agent_runs", &args)?;
+    let actual = fixture.call("list_agent_runs", args).await?;
+    assert_eq!(actual, expected);
     fixture.close()
 }
 
 #[tokio::test]
 async fn list_running_agents_matches_python() -> Result<()> {
     let fixture = Fixture::open().await?;
-    let actual = fixture
-        .call(
-            "list_running_agents",
-            json!({"scope": "build_wide", "status": "running"}),
-        )
-        .await?;
-    assert_eq!(actual["success"], true);
-    assert_eq!(actual["scope"], "all");
-    assert_eq!(actual["status"], "running");
-    assert_eq!(actual["count"], 1);
-    assert_eq!(actual["agents"][0]["run_id"], json!(RUNNING));
+    let args = json!({"scope": "build_wide", "status": "running"});
+    let expected = recording("list_running_agents", &args)?;
+    let actual = fixture.call("list_running_agents", args).await?;
+    assert_eq!(actual, expected);
     fixture.close()
 }
 
 #[tokio::test]
 async fn running_agent_stats_matches_python() -> Result<()> {
     let fixture = Fixture::open().await?;
-    let actual = fixture.call("running_agent_stats", json!({})).await?;
-    assert_eq!(
-        actual,
-        json!({"success": true, "total": 1, "by_parent_count": 1})
-    );
+    let args = json!({});
+    let expected = recording("running_agent_stats", &args)?;
+    let actual = fixture.call("running_agent_stats", args).await?;
+    assert_eq!(actual, expected);
     fixture.close()
 }
