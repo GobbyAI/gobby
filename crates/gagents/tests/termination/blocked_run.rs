@@ -750,7 +750,8 @@ fn an_ending_is_followed_by_recovery_hand_off_and_cleanup_in_that_order() {
 }
 
 /// A run that another writer ended is still cleaned up, and its sandbox is left to that writer.
-/// Nothing follows an ending that failed.
+/// Nothing follows an ending that failed, or a run that is still active because the other writer
+/// has stored only its capture or its intent.
 #[test]
 fn only_an_ended_run_is_cleaned_up_when_this_call_did_not_end_it() {
     let ended = format!(
@@ -762,11 +763,14 @@ fn only_an_ended_run_is_cleaned_up_when_this_call_did_not_end_it() {
              capture_revision = 1
          WHERE id = '{RUN}'"
     );
-    let during_capture = |statement: String| {
+    let requested = format!(
+        "UPDATE agent_runs SET termination_requested_at = to_timestamp(99) WHERE id = '{RUN}'"
+    );
+    let meanwhile = |during: &'static str, statement: String| {
         move |fixture: &Fixture| {
             on(&Arc::new(FakeTerminal::live().meanwhile(
                 fixture,
-                "capture",
+                during,
                 statement.clone(),
             )))
         }
@@ -794,7 +798,7 @@ fn only_an_ended_run_is_cleaned_up_when_this_call_did_not_end_it() {
         Result<(), DriverError>,
         Vec<After>,
     );
-    let cases: [Case<'_>; 6] = [
+    let cases: [Case<'_>; 7] = [
         (
             "ended before the call",
             "running",
@@ -805,16 +809,23 @@ fn only_an_ended_run_is_cleaned_up_when_this_call_did_not_end_it() {
         (
             "ended meanwhile",
             "running",
-            Box::new(during_capture(ended)),
+            Box::new(meanwhile("capture", ended)),
             Ok(()),
-            cleaned.clone(),
+            cleaned,
         ),
         (
             "captured meanwhile",
             "running",
-            Box::new(during_capture(captured)),
+            Box::new(meanwhile("capture", captured)),
             Ok(()),
-            cleaned,
+            Vec::new(),
+        ),
+        (
+            "requested meanwhile",
+            "running",
+            Box::new(meanwhile("stop", requested)),
+            Ok(()),
+            Vec::new(),
         ),
         ("queued", "queued", Box::new(live), UNAVAILABLE, Vec::new()),
         (
