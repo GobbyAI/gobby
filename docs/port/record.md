@@ -6289,6 +6289,7 @@ Differences from Python's `embed_all_tools`:
 <!-- gport:kept debt:S4-HOOKS -->
 
 - Q46 (#26062). The port may refuse `extensions.compatObjectFormat`, `extensions.submodulePathConfig`, reftable, and explicit-path `extensions.refStorage`. The error must say that the repository format is unsupported. Support is tracked after the port in #27706.
+- Q56 (#26062), approved by Josh with “56. Ok”. Python lets Git fetch missing objects using the checkout's effective settings. Native reads fetch automatically for registered repositories when their fetch settings come from protected origins. Other admitted partial clones read local objects and can fetch missing objects after the operator trusts the exact repository and settings on the executing machine. A missing-object refusal gives the trust command. Changes to the repository identity or fetch settings require renewed trust.
 
 <!-- gport:end debt:S4-HOOKS -->
 
