@@ -115,13 +115,21 @@ async fn inventory_request(
     if let Some(project) = spoofed_project {
         builder = builder.header("x-gobby-project-id", project.to_string());
     }
-    let mut request = match body {
+    let request = match body {
         Some(body) => builder
             .method(Method::POST)
             .header("content-type", "application/json")
             .body(Body::from(serde_json::to_vec(&body)?))?,
         None => builder.method(Method::GET).body(Body::empty())?,
     };
+    inventory_response(state, caller, request).await
+}
+
+async fn inventory_response(
+    state: &FrontDoorState,
+    caller: Caller,
+    mut request: Request<Body>,
+) -> Result<(StatusCode, Value)> {
     if !matches!(caller, Caller::BreakGlass) {
         request.extensions_mut().insert(VerifiedCredential::Bearer {
             authorization: HeaderValue::from_static("fixture-only"),
@@ -157,6 +165,33 @@ async fn native_rest_inventory_is_passive_and_filters_before_cold_discovery() ->
     assert_eq!(body["tools"][INTERNAL][0]["name"], "synthetic_tool");
     assert_eq!(body["tools"]["local-inventory"], json!([]));
     assert!(body["tools"].get("foreign-inventory").is_none());
+    assert!(!world.launched());
+
+    let marked = |method, path| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-gobby-project-id", PROJECT.to_string())
+            .header("x-gobby-mcp-wrapper-protocol-version", "1")
+    };
+    let (status, body) = inventory_response(
+        &state,
+        Caller::BreakGlass,
+        marked(Method::GET, TOOLS).body(Body::empty())?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["tools"]["local-inventory"], json!([]));
+    let per_server = marked(Method::GET, "/api/mcp/local-inventory/tools").body(Body::empty())?;
+    let schema = marked(Method::POST, SCHEMA).body(Body::from(
+        json!({"server_name": "local-inventory", "tool_name": "cached_tool"}).to_string(),
+    ))?;
+    for request in [per_server, schema] {
+        let (status, body) = inventory_response(&state, Caller::BreakGlass, request).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["detail"]["error_code"], "SESSION_REQUIRED");
+        assert_eq!(body["detail"]["terminal_context_seen"], false);
+    }
     assert!(!world.launched());
 
     let (status, body) = inventory_request(

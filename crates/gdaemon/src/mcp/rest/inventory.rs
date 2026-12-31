@@ -48,6 +48,11 @@ pub(super) async fn serve(
     } else {
         None
     };
+    if path != TOOLS_PATH
+        && let Some(response) = caller_context::break_glass_wrapper_refusal(&parts)
+    {
+        return response;
+    }
     let Admission::Admitted(caller) = admission::of(&parts) else {
         return Refusal::new(StatusCode::UNAUTHORIZED, None).into_response();
     };
