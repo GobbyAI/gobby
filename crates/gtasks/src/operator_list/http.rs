@@ -19,7 +19,10 @@ const PROJECT_HEADER: &str = "x-gobby-project-id";
 // Match Axum's default body limit for JSON extractors.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-pub fn router<S: Clone + Send + Sync + 'static>(pool: Arc<Pool>, _current_machine: &str) -> Router<S> {
+pub fn router<S: Clone + Send + Sync + 'static>(
+    pool: Arc<Pool>,
+    _current_machine: &str,
+) -> Router<S> {
     Router::new()
         .route("/api/operator/tasks/list", post(list))
         .route("/api/operator/tasks/resolve", post(resolve))

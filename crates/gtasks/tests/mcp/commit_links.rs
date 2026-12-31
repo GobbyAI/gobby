@@ -701,7 +701,7 @@ fn operator_commit_link_refuses_a_key_from_another_machine_before_git() -> Resul
 }
 
 #[tokio::test]
-async fn operator_commit_routes_refuse_browser_and_agent_before_decoding_or_querying() -> Result<()> {
+async fn operator_commit_routes_refuse_browser_and_agent_before_io() -> Result<()> {
     for verb in ["auto", "link", "unlink"] {
         for caller in [
             Caller::Browser {
