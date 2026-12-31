@@ -163,7 +163,8 @@ async fn node_restore_reports_unknown_outcome_after_the_hub_loses_the_reply() {
     let output = run_node_restore(&program).await;
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("outcome is unknown"));
-    assert!(text(&output.stderr).contains("gobby memory list"));
+    assert!(text(&output.stderr).contains("gobby memory list --project <project>"));
+    assert!(text(&output.stderr).contains("Do not retry"));
     hub.await.expect("hub received only one upload");
 }
 
