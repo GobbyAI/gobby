@@ -101,7 +101,9 @@ async fn list(context: &OperatorContext, as_json: bool) -> OperatorOutput {
     if as_json {
         return OperatorOutput::json(&answer).unwrap_or_else(OperatorOutput::from_error);
     }
-    let endpoints = answer["endpoints"].as_array().map_or(&[][..], Vec::as_slice);
+    let endpoints = answer["endpoints"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
     let stdout = if answer["enabled"] != true {
         "Webhook system is disabled in configuration.\nEnable with: hook_extensions.webhooks.enabled: true\n".into()
     } else if endpoints.is_empty() {
@@ -125,13 +127,21 @@ fn list_endpoints(endpoints: &[Value]) -> String {
     let mut stdout = format!("Webhook Endpoints ({}):\n\n", endpoints.len());
     for endpoint in endpoints {
         let name = escape_terminal_text(endpoint["name"].as_str().unwrap_or_default());
-        let status = if endpoint["enabled"] == false { "disabled" } else { "enabled" };
+        let status = if endpoint["enabled"] == false {
+            "disabled"
+        } else {
+            "enabled"
+        };
         let url = match endpoint.get("url") {
             Some(Value::Null) => "None",
             Some(Value::String(url)) => url,
             _ => "not configured",
         };
-        let _ = writeln!(stdout, "  {name} [{status}]\n    URL: {}", escape_terminal_text(url));
+        let _ = writeln!(
+            stdout,
+            "  {name} [{status}]\n    URL: {}",
+            escape_terminal_text(url)
+        );
         let events: Vec<_> = endpoint["events"]
             .as_array()
             .into_iter()
@@ -141,7 +151,11 @@ fn list_endpoints(endpoints: &[Value]) -> String {
         if events.is_empty() {
             stdout.push_str("    Events: all\n");
         } else {
-            let _ = writeln!(stdout, "    Events: {}", escape_terminal_text(&events.join(", ")));
+            let _ = writeln!(
+                stdout,
+                "    Events: {}",
+                escape_terminal_text(&events.join(", "))
+            );
         }
         if endpoint["can_block"] == true {
             stdout.push_str("    Can block: yes\n");
@@ -153,7 +167,14 @@ fn list_endpoints(endpoints: &[Value]) -> String {
 async fn test(context: &OperatorContext, name: &str, event: &str, as_json: bool) -> OperatorOutput {
     let body = json!({"name": name, "event_type": event});
     let name = escape_terminal_text(name);
-    let answer = match request(context, Method::POST, &["api", "webhooks", "test"], Some(&body)).await {
+    let answer = match request(
+        context,
+        Method::POST,
+        &["api", "webhooks", "test"],
+        Some(&body),
+    )
+    .await
+    {
         Ok(answer) => answer,
         Err(error) => return request_failed(&error, &format!("Failed to test webhook: {name}")),
     };
@@ -175,7 +196,9 @@ async fn test(context: &OperatorContext, name: &str, event: &str, as_json: bool)
     let error = escape_terminal_text(answer["error"].as_str().unwrap_or("Unknown error"));
     OperatorOutput {
         exit: 1,
-        stdout: status.filter(|status| *status != 0).map_or_else(String::new, |status| format!("  Status: {status}\n")),
+        stdout: status
+            .filter(|status| *status != 0)
+            .map_or_else(String::new, |status| format!("  Status: {status}\n")),
         stderr: format!("Webhook test failed: {error}\n"),
     }
 }
