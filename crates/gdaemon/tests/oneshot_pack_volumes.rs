@@ -1,9 +1,19 @@
-//! Portable volume fixtures exercise the real oneshot path with Docker absent.
+//! Docker volume members through the real one-shot commands. Docker is absent or a fixture
+//! whose volumes are directories; the commands' own shell scripts run against those.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Output;
 
-use super::{fixture_process, python_archive_fixture};
+use anyhow::Context as _;
+
+use super::{fixture_process, pack_fixture_home, python_archive_fixture};
+
+const FALKORDB: &str = "fixture_falkordb";
+const QDRANT: &str = "fixture_qdrant";
+const FALKORDB_MEMBER: &str = "gobby/docker-volumes/gobby_falkordb_data.tar.gz";
+const QDRANT_MEMBER: &str = "gobby/docker-volumes/gobby_qdrant_data.tar.gz";
 
 const ARCHIVE_FIXTURE: &str = r#"
 import io
@@ -23,6 +33,318 @@ with tarfile.open(sys.argv[1], "w:gz") as archive:
     for role in ("falkordb", "qdrant"):
         add(archive, f"gobby/docker-volumes/gobby_{role}_data.tar.gz", nested.getvalue())
 "#;
+
+/// One archive whose qdrant payload is wrong in the way that the argument names.
+const UNSAFE_FIXTURE: &str = r#"
+import io
+import sys
+import tarfile
+
+def add(archive, name, data, kind=tarfile.REGTYPE, link=""):
+    member = tarfile.TarInfo(name)
+    member.type = kind
+    member.linkname = link
+    member.size = len(data)
+    archive.addfile(member, io.BytesIO(data))
+
+def volume(fault):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as archive:
+        if fault != "empty":
+            add(archive, "./data", b"sample\n")
+        if fault == "duplicate":
+            add(archive, "data", b"other\n")
+        if fault == "symlink":
+            add(archive, "./link", b"", tarfile.SYMTYPE, "/etc/hosts")
+        if fault == "device":
+            add(archive, "./null", b"", tarfile.CHRTYPE)
+    value = data.getvalue()
+    return value[: len(value) // 2] if fault == "truncated" else value
+
+fault = sys.argv[2]
+with tarfile.open(sys.argv[1], "w:gz") as archive:
+    add(archive, "gobby/config.yaml", b"{}\n")
+    add(archive, "gobby/docker-volumes/gobby_falkordb_data.tar.gz", volume(""))
+    name = "gobby_postgres_data" if fault == "unknown" else "gobby_qdrant_data"
+    add(archive, f"gobby/docker-volumes/{name}.tar.gz", volume(fault))
+"#;
+
+/// A volume is a directory, a container is a file named by its ID. A run is refused unless
+/// every container that mounts the volume is stopped.
+const DOCKER: &str = r#"#!/bin/sh
+PATH=/usr/bin:/bin
+printf '%s\n' "$*" | /usr/bin/head -n 1 >> "$FIXTURE_ROOT/calls"
+state() {
+    if [ -f "$FIXTURE_ROOT/running/$1" ]; then
+        printf '{"Running":true,"ExitCode":0}\n'
+    else
+        printf '{"Running":false,"ExitCode":0}\n'
+    fi
+}
+containers() {
+    for file in "$FIXTURE_ROOT/containers"/*; do
+        [ -f "$file" ] || continue
+        read -r service volume < "$file"
+        [ "$volume" = "$1" ] && printf '%s\n' "${file##*/}"
+    done
+}
+last() { for value do :; done; printf '%s' "$value"; }
+case "$1" in
+info) exit 0 ;;
+image)
+    [ -f "$FIXTURE_ROOT/image" ] || exit 1
+    printf 'sha256:%064d\n' 7
+    exit 0
+    ;;
+pull)
+    [ "$2" = alpine ] || exit 60
+    : > "$FIXTURE_ROOT/image"
+    exit 0
+    ;;
+volume)
+    name=$(last "$@")
+    if [ "$2" = create ]; then mkdir -p "$FIXTURE_ROOT/volumes/$name"; fi
+    [ -d "$FIXTURE_ROOT/volumes/$name" ] || exit 1
+    printf '%s\n' "$name"
+    exit 0
+    ;;
+ps)
+    name=$(last "$@")
+    name=${name#volume=}
+    for id in $(containers "$name"); do
+        case " $* " in
+        *' --all '*) printf '%s\n' "$id" ;;
+        *) if [ -f "$FIXTURE_ROOT/running/$id" ]; then printf '%s\n' "$id"; fi ;;
+        esac
+    done
+    exit 0
+    ;;
+stop)
+    shift 3
+    for id do rm -f "$FIXTURE_ROOT/running/$id"; done
+    exit 0
+    ;;
+start)
+    [ ! -f "$FIXTURE_ROOT/start-fails" ] || exit 70
+    : > "$FIXTURE_ROOT/running/$2"
+    exit 0
+    ;;
+inspect | container)
+    id=$(last "$@")
+    if [ ! -f "$FIXTURE_ROOT/containers/$id" ]; then
+        printf 'Error: No such container: %s\n' "$id" >&2
+        exit 1
+    fi
+    read -r service volume < "$FIXTURE_ROOT/containers/$id"
+    case "$*" in
+    *com.docker.compose.service*) printf '%s\n' "$service" ;;
+    *) state "$id" ;;
+    esac
+    exit 0
+    ;;
+run) ;;
+*) exit 60 ;;
+esac
+
+volume=''
+bind=''
+inside=''
+for arg do
+    case "$arg" in
+    type=volume,src=*)
+        volume=${arg#type=volume,src=}
+        volume=${volume%%,*}
+        inside=${arg#*,dst=}
+        inside=${inside%%,*}
+        ;;
+    type=bind,src=*) bind=${arg#type=bind,src=}; bind=${bind%%,*} ;;
+    esac
+done
+[ -n "$volume" ] && [ -n "$bind" ] || exit 61
+for id in $(containers "$volume"); do
+    [ ! -f "$FIXTURE_ROOT/running/$id" ] || exit 68
+done
+if [ -f "$FIXTURE_ROOT/run-fails" ] && [ "$(cat "$FIXTURE_ROOT/run-fails")" = "$volume" ]; then
+    exit 17
+fi
+while [ "$1" != -c ]; do shift; done
+script=$2
+shift 3
+count=$#
+while [ "$count" -gt 0 ]; do
+    case "$1" in
+    "$inside"*) set -- "$@" "$FIXTURE_ROOT/volumes/$volume${1#"$inside"}" ;;
+    /backup*) set -- "$@" "$bind${1#/backup}" ;;
+    *) set -- "$@" "$1" ;;
+    esac
+    shift
+    count=$((count - 1))
+done
+export COPYFILE_DISABLE=1 PATH="$FIXTURE_ROOT/tools:/usr/bin:/bin"
+if [ -f "$FIXTURE_ROOT/extract-fails" ] && [ "$(cat "$FIXTURE_ROOT/extract-fails")" = "$volume" ]; then
+    PATH="$FIXTURE_ROOT/broken:$PATH"
+fi
+exec /bin/sh -c "$script" fixture "$@"
+"#;
+
+/// The container has busybox's `stat -c`; macOS spells the same question differently.
+const STAT: &str = r#"#!/bin/sh
+/usr/bin/stat -c "$2" "$3" 2>/dev/null && exit 0
+case "$2" in
+%u:%g) exec /usr/bin/stat -f %u:%g "$3" ;;
+%a) exec /usr/bin/stat -f %Lp "$3" ;;
+esac
+exit 64
+"#;
+
+/// Fails after it wrote a part of the data, as tar does on a full disk.
+const BROKEN_TAR: &str = r#"#!/bin/sh
+while [ "$1" != -C ]; do shift; done
+printf 'partial\n' > "$2/partial"
+exit 1
+"#;
+
+struct Machine {
+    root: tempfile::TempDir,
+    home: PathBuf,
+    account: PathBuf,
+}
+
+impl Machine {
+    /// An installation whose Compose file renames both volumes, with running services.
+    fn new() -> anyhow::Result<Self> {
+        let root = tempfile::tempdir()?;
+        let (home, account) = pack_fixture_home(root.path(), None)?;
+        let machine = Self {
+            root,
+            home,
+            account,
+        };
+        machine.compose(&format!(
+            "services:\n\
+             \x20 falkordb: {{volumes: ['graph:/var/lib/falkordb/data']}}\n\
+             \x20 qdrant: {{volumes: ['vectors:/qdrant/storage']}}\n\
+             \x20 postgres: {{volumes: ['hub:/var/lib/postgresql']}}\n\
+             volumes:\n\
+             \x20 graph: {{name: {FALKORDB}}}\n\
+             \x20 vectors: {{name: {QDRANT}}}\n\
+             \x20 hub: {{name: fixture_postgres}}\n"
+        ))?;
+        let docker = machine.docker();
+        for directory in ["volumes", "containers", "running", "tools", "broken"] {
+            fs::create_dir_all(docker.join(directory))?;
+        }
+        for (path, script) in [
+            ("docker", DOCKER),
+            ("tools/stat", STAT),
+            ("broken/tar", BROKEN_TAR),
+        ] {
+            fs::write(docker.join(path), script)?;
+            fs::set_permissions(docker.join(path), fs::Permissions::from_mode(0o700))?;
+        }
+        fs::write(docker.join("image"), [])?;
+        for (id, service, volume) in [("a", "falkordb", FALKORDB), ("b", "qdrant", QDRANT)] {
+            let id = id.repeat(64);
+            fs::write(
+                docker.join("containers").join(&id),
+                format!("services/{service} {volume}\n"),
+            )?;
+            fs::write(docker.join("running").join(&id), [])?;
+            let data = machine.volume(volume);
+            fs::create_dir_all(data.join("nested/deeper"))?;
+            fs::write(data.join("data"), format!("{service} data\n"))?;
+            fs::write(data.join(".hidden"), b"hidden\n")?;
+            fs::write(data.join("nested/deeper/leaf"), b"leaf\n")?;
+        }
+        Ok(machine)
+    }
+
+    fn docker(&self) -> PathBuf {
+        self.root.path().join("docker-fixture")
+    }
+
+    fn volume(&self, name: &str) -> PathBuf {
+        self.docker().join("volumes").join(name)
+    }
+
+    fn compose(&self, text: &str) -> anyhow::Result<()> {
+        fs::create_dir_all(self.home.join("services"))?;
+        fs::write(self.home.join("services/docker-compose.yml"), text)?;
+        Ok(())
+    }
+
+    fn fault(&self, name: &str, volume: &str) -> anyhow::Result<()> {
+        fs::write(self.docker().join(name), volume)?;
+        Ok(())
+    }
+
+    fn run(&self, arguments: &[&str]) -> anyhow::Result<Output> {
+        let arguments: Vec<_> = arguments.iter().map(|&argument| argument.into()).collect();
+        Ok(
+            fixture_process(&self.account, &self.home, self.root.path(), &arguments)?
+                .env("PATH", self.docker())
+                .env("FIXTURE_ROOT", self.docker())
+                .env("GOBBY_TEST_ALLOW_DOCKER", "1")
+                .output()?,
+        )
+    }
+
+    fn pack(&self) -> anyhow::Result<(PathBuf, Output)> {
+        let archive = self.root.path().join("out.tar.gz");
+        let output = self.run(&["pack", path(&archive)?])?;
+        Ok((archive, output))
+    }
+
+    fn unpack(&self, archive: &Path) -> anyhow::Result<Output> {
+        self.run(&["unpack", path(archive)?, "--no-postgres", "--force"])
+    }
+
+    fn calls(&self) -> anyhow::Result<String> {
+        Ok(fs::read_to_string(self.docker().join("calls"))?)
+    }
+
+    fn running(&self) -> anyhow::Result<usize> {
+        Ok(fs::read_dir(self.docker().join("running"))?.count())
+    }
+}
+
+fn path(path: &Path) -> anyhow::Result<&str> {
+    path.to_str().context("a UTF-8 fixture path")
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn tar(arguments: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let output = std::process::Command::new("tar").args(arguments).output()?;
+    anyhow::ensure!(output.status.success(), "tar {arguments:?}: {output:?}");
+    Ok(output.stdout)
+}
+
+/// Every path below `root` with the content of its files.
+fn tree(root: &Path) -> anyhow::Result<Vec<(PathBuf, Option<Vec<u8>>)>> {
+    let mut found = Vec::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let name = path.strip_prefix(root)?.to_path_buf();
+            if path.is_dir() {
+                directories.push(path);
+                found.push((name, None));
+            } else {
+                found.push((name, Some(fs::read(path)?)));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
 
 #[test]
 fn unpack_checks_nested_volume_paths_before_restoring_files() -> anyhow::Result<()> {
@@ -55,5 +377,226 @@ fn unpack_checks_nested_volume_paths_before_restoring_files() -> anyhow::Result<
             assert!(stderr.contains("../escape"), "{stderr}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn volumes_travel_under_python_member_names_while_their_services_are_stopped() -> anyhow::Result<()>
+{
+    let machine = Machine::new()?;
+    let preview = machine.run(&["pack", "--dry-run"])?;
+    let shown = text(&preview);
+    for volume in [FALKORDB, QDRANT] {
+        assert!(
+            shown.contains(&format!("docker-volumes/{volume}.tar.gz (size unknown)")),
+            "{shown}"
+        );
+    }
+    assert!(!machine.calls()?.contains("stop "), "a preview stopped");
+
+    let before = [FALKORDB, QDRANT].map(|volume| tree(&machine.volume(volume)));
+    let (archive, output) = machine.pack()?;
+    assert!(output.status.success(), "{}", text(&output));
+    let archive_name = path(&archive)?;
+    let members = String::from_utf8(tar(&["-tzf", archive_name])?)?;
+    for member in [FALKORDB_MEMBER, QDRANT_MEMBER] {
+        assert!(members.lines().any(|name| name == member), "{members}");
+    }
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&tar(&["-xOzf", archive_name, "gobby/manifest.json"])?)?;
+    assert_eq!(
+        manifest["docker_volumes"],
+        serde_json::json!(["gobby_falkordb_data", "gobby_qdrant_data"])
+    );
+    let packed = machine.calls()?;
+    let order = ["stop ", "run ", "start "].map(|call| packed.find(call));
+    assert!(order.is_sorted() && order[0].is_some(), "{packed}");
+    assert_eq!(machine.running()?, 2);
+
+    for volume in [FALKORDB, QDRANT] {
+        let data = machine.volume(volume);
+        fs::write(data.join("data"), b"changed\n")?;
+        fs::write(data.join(".stale"), b"stale\n")?;
+        fs::remove_dir_all(data.join("nested"))?;
+        fs::write(data.join("nested"), b"now a file\n")?;
+    }
+    fs::remove_file(machine.docker().join("image"))?;
+    let output = machine.unpack(&archive)?;
+    assert!(output.status.success(), "{}", text(&output));
+    for (volume, before) in [FALKORDB, QDRANT].into_iter().zip(before) {
+        assert_eq!(tree(&machine.volume(volume))?, before?, "{volume}");
+    }
+    let restored = machine.calls()?;
+    let restored = &restored[packed.len()..];
+    let order = ["pull alpine", "stop ", "run ", "start "].map(|call| restored.find(call));
+    assert!(order.is_sorted() && order[0].is_some(), "{restored}");
+    assert_eq!(machine.running()?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_failed_import_keeps_the_old_volume_and_the_rest_continues() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    let (archive, output) = machine.pack()?;
+    assert!(output.status.success(), "{}", text(&output));
+    for volume in [FALKORDB, QDRANT] {
+        fs::write(machine.volume(volume).join("data"), b"newer\n")?;
+    }
+    let newer = tree(&machine.volume(FALKORDB))?;
+    machine.fault("extract-fails", FALKORDB)?;
+
+    let output = machine.unpack(&archive)?;
+    // The client keeps the daemon stopped on this code, because the restore is incomplete.
+    assert_eq!(output.status.code(), Some(4), "{}", text(&output));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains(&format!("Warning: Failed to import {FALKORDB}")),
+        "{stderr}"
+    );
+    assert_eq!(tree(&machine.volume(FALKORDB))?, newer);
+    assert_eq!(
+        fs::read(machine.volume(QDRANT).join("data"))?,
+        b"qdrant data\n"
+    );
+    assert_eq!(machine.running()?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_failed_export_is_named_and_left_out_of_the_manifest() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    machine.fault("run-fails", FALKORDB)?;
+    let (archive, output) = machine.pack()?;
+    assert!(output.status.success(), "{}", text(&output));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains(&format!("Warning: Failed to export {FALKORDB}")),
+        "{stderr}"
+    );
+    let archive = path(&archive)?;
+    let members = String::from_utf8(tar(&["-tzf", archive])?)?;
+    assert!(!members.contains(FALKORDB_MEMBER), "{members}");
+    assert!(members.contains(QDRANT_MEMBER), "{members}");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&tar(&["-xOzf", archive, "gobby/manifest.json"])?)?;
+    assert_eq!(
+        manifest["docker_volumes"],
+        serde_json::json!(["gobby_qdrant_data"])
+    );
+    assert_eq!(machine.running()?, 2);
+    Ok(())
+}
+
+#[test]
+fn a_volume_that_does_not_exist_is_not_packed() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    fs::remove_dir_all(machine.volume(FALKORDB))?;
+    let (archive, output) = machine.pack()?;
+    assert!(output.status.success(), "{}", text(&output));
+    let members = String::from_utf8(tar(&["-tzf", path(&archive)?])?)?;
+    assert!(!members.contains(FALKORDB_MEMBER), "{members}");
+    assert!(members.contains(QDRANT_MEMBER), "{members}");
+    Ok(())
+}
+
+#[test]
+fn a_failed_service_restart_fails_the_pack_after_the_archive_is_written() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    machine.fault("start-fails", "")?;
+    let (archive, output) = machine.pack()?;
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(text(&output).contains("restart"), "{}", text(&output));
+    let members = String::from_utf8(tar(&["-tzf", path(&archive)?])?)?;
+    assert!(members.contains(QDRANT_MEMBER), "{members}");
+    Ok(())
+}
+
+#[test]
+fn unsafe_volume_payloads_are_refused_before_anything_changes() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    let before = tree(&machine.volume(FALKORDB))?;
+    for (fault, expected) in [
+        ("duplicate", "more than once"),
+        ("symlink", "linked or special member"),
+        ("device", "linked or special member"),
+        ("empty", "0 members"),
+        ("truncated", "gobby_qdrant_data"),
+        ("unknown", "gobby_postgres_data"),
+    ] {
+        let archive = machine.root.path().join(format!("{fault}.tar.gz"));
+        python_archive_fixture(UNSAFE_FIXTURE, &archive, fault)?;
+        let output = machine.unpack(&archive)?;
+        assert_eq!(output.status.code(), Some(1), "{fault}: {}", text(&output));
+        assert!(
+            text(&output).contains(expected),
+            "{fault}: {}",
+            text(&output)
+        );
+        assert!(!machine.home.join("config.yaml").exists(), "{fault}");
+        assert!(!machine.docker().join("calls").exists(), "{fault}");
+    }
+    assert_eq!(tree(&machine.volume(FALKORDB))?, before);
+
+    let archive = machine.root.path().join("unknown.tar.gz");
+    let output = machine.run(&["unpack", path(&archive)?, "--no-postgres", "--no-docker"])?;
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(machine.home.join("config.yaml").exists());
+    assert_eq!(tree(&machine.volume(FALKORDB))?, before);
+    Ok(())
+}
+
+#[test]
+fn compose_volumes_that_are_not_two_own_named_volumes_are_refused() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    let archive = machine.root.path().join("input.tar.gz");
+    python_archive_fixture(ARCHIVE_FIXTURE, &archive, "./data")?;
+    for (source, name) in [
+        ("/var/lib/shared", FALKORDB),
+        ("./data", FALKORDB),
+        ("${GRAPH_VOLUME}", FALKORDB),
+        ("missing", FALKORDB),
+        ("graph", "${GRAPH_VOLUME}"),
+        ("graph", "../escape"),
+        ("graph", "fixture_postgres"),
+        ("graph", QDRANT),
+        ("hub", FALKORDB),
+    ] {
+        machine.compose(&format!(
+            "services:\n\
+             \x20 falkordb: {{volumes: ['{source}:/var/lib/falkordb/data']}}\n\
+             \x20 qdrant: {{volumes: ['vectors:/qdrant/storage']}}\n\
+             \x20 postgres: {{volumes: ['hub:/var/lib/postgresql']}}\n\
+             volumes:\n\
+             \x20 graph: {{name: '{name}'}}\n\
+             \x20 vectors: {{name: {QDRANT}}}\n\
+             \x20 hub: {{name: fixture_postgres}}\n"
+        ))?;
+        for output in [machine.unpack(&archive)?, machine.pack()?.1] {
+            let shown = text(&output);
+            assert_eq!(output.status.code(), Some(1), "{source} as {name}: {shown}");
+            assert!(shown.contains("falkordb"), "{source} as {name}: {shown}");
+        }
+        assert!(!machine.home.join("config.yaml").exists());
+        assert!(!machine.root.path().join("out.tar.gz").exists());
+        assert!(!machine.docker().join("calls").exists(), "Docker was asked");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_machine_gets_the_default_volumes() -> anyhow::Result<()> {
+    let machine = Machine::new()?;
+    fs::remove_dir_all(machine.home.join("services"))?;
+    let archive = machine.root.path().join("input.tar.gz");
+    python_archive_fixture(ARCHIVE_FIXTURE, &archive, "./data")?;
+    let output = machine.unpack(&archive)?;
+    assert!(output.status.success(), "{}", text(&output));
+    for volume in ["gobby_falkordb_data", "gobby_qdrant_data"] {
+        assert_eq!(
+            fs::read(machine.volume(volume).join("data"))?,
+            b"sample volume data\n"
+        );
+    }
+    assert!(!machine.calls()?.contains("stop "), "{}", machine.calls()?);
     Ok(())
 }

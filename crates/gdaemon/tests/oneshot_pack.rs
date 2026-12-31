@@ -278,19 +278,12 @@ with tarfile.open(sys.argv[1], "w:gz") as archive:
         "--no-postgres".to_owned(),
     ];
     let child = fixture_process(&account, &home, root.path(), &arguments)?.output()?;
-    if child.status.success() {
-        let stdout = String::from_utf8(child.stdout)?;
-        assert!(
-            stdout.contains("fixture-volume") && stdout.to_ascii_lowercase().contains("skip"),
-            "unreported skipped volume: {stdout}"
-        );
-    } else {
-        let stderr = String::from_utf8(child.stderr)?;
-        assert!(
-            stderr.to_ascii_lowercase().contains("docker volume"),
-            "volume refusal did not explain the unsupported operation: {stderr}"
-        );
-    }
+    assert_eq!(child.status.code(), Some(1), "an unknown volume was taken");
+    let stderr = String::from_utf8(child.stderr)?;
+    assert!(
+        stderr.contains("fixture-volume") && stderr.contains("Docker volume"),
+        "volume refusal did not name the member: {stderr}"
+    );
     assert!(!home.join("docker-volumes").exists());
     Ok(())
 }
