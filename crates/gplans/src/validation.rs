@@ -73,12 +73,22 @@ pub enum PlanStructureError<'a> {
     },
 }
 
-/// Run the structural stage of implementation plan draft validation on supplied bytes.
-pub fn validate_implementation_structure<'a>(
+pub(crate) struct ImplementationDraft<'a> {
+    pub source_hash: String,
+    pub lines: Vec<&'a str>,
+    pub sections: Vec<PlanSection<'a>>,
+    pub details: PlanSectionDetails<'a>,
+    plan_id: Option<&'a str>,
+    identity_line: usize,
+    has_manifest_entries: bool,
+}
+
+/// Parse the structural facts shared by coverage and expansion validation.
+pub(crate) fn parse_implementation_draft<'a>(
     path: &'a Path,
     bytes: &'a [u8],
     plan_id_override: Option<&'a str>,
-) -> Result<PlanStructure<'a>, Vec<PlanStructureError<'a>>> {
+) -> Result<ImplementationDraft<'a>, Vec<PlanStructureError<'a>>> {
     use PlanStructureError as Error;
 
     let source = decode_plan(bytes).map_err(|error| vec![Error::Decode(error)])?;
@@ -119,16 +129,35 @@ pub fn validate_implementation_structure<'a>(
     if !errors.is_empty() {
         return Err(errors);
     }
-    let Some(plan_id) = identity
-        .plan_id
-        .filter(|_| !identity.missing_implementation_id)
-    else {
+    Ok(ImplementationDraft {
+        source_hash: source.source_hash,
+        lines: source.lines,
+        sections: outline.sections,
+        details,
+        plan_id: identity
+            .plan_id
+            .filter(|_| !identity.missing_implementation_id),
+        identity_line: identity.source_line,
+        has_manifest_entries: !manifest.entries.is_empty(),
+    })
+}
+
+/// Run the structural stage of implementation plan draft validation on supplied bytes.
+pub fn validate_implementation_structure<'a>(
+    path: &'a Path,
+    bytes: &'a [u8],
+    plan_id_override: Option<&'a str>,
+) -> Result<PlanStructure<'a>, Vec<PlanStructureError<'a>>> {
+    use PlanStructureError as Error;
+
+    let draft = parse_implementation_draft(path, bytes, plan_id_override)?;
+    let Some(plan_id) = draft.plan_id else {
         return Err(vec![Error::MissingPlanId {
-            line: identity.source_line,
+            line: draft.identity_line,
         }]);
     };
 
-    let deliverable_count = outline
+    let deliverable_count = draft
         .sections
         .iter()
         .filter(|section| section.kind == PlanSectionKind::Deliverable)
@@ -138,7 +167,7 @@ pub fn validate_implementation_structure<'a>(
     }
     let mut phases: Vec<(&str, String)> = Vec::new();
     let mut places: HashMap<&str, usize> = HashMap::new();
-    for section in &outline.sections {
+    for section in &draft.sections {
         let Some(number) = phase_number(section.section_id) else {
             continue;
         };
@@ -156,7 +185,8 @@ pub fn validate_implementation_structure<'a>(
     }
 
     // Section details only supply acceptance items for accepted deliverables.
-    for item in details
+    for item in draft
+        .details
         .sections
         .iter()
         .flat_map(|section| &section.acceptance_items)
@@ -175,10 +205,10 @@ pub fn validate_implementation_structure<'a>(
         plan_id,
         phases,
         deliverable_count,
-        details,
-        lines: source.lines,
-        sections: outline.sections,
-        has_manifest_entries: !manifest.entries.is_empty(),
+        details: draft.details,
+        lines: draft.lines,
+        sections: draft.sections,
+        has_manifest_entries: draft.has_manifest_entries,
     })
 }
 
