@@ -592,6 +592,113 @@ fn rule_pass_reads_dirty_ownership_in_the_admitted_checkout() -> Result<()> {
 }
 
 #[test]
+fn rule_pass_releases_only_clean_paths_after_git_in_a_linked_checkout() -> Result<()> {
+    let hub = Hub::new(Some(HUB))?;
+    hub.session(SESSION, EXTERNAL, HUB, "claude", PROJECT)?;
+    let main = Path::new(&hub.project_dir).canonicalize()?;
+    let temp = tempfile::tempdir()?;
+    let linked = temp.path().canonicalize()?.join("linked");
+    let linked_text = linked.to_string_lossy();
+    let git = |root: &Path, args: &[&str]| -> Result<()> {
+        let result = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(result.status.success(), "fixture git {args:?}: {result:?}");
+        Ok(())
+    };
+    git(&main, &["init", "--quiet", "--initial-branch=main"])?;
+    for path in ["committed.txt", "uncommitted.txt"] {
+        std::fs::write(main.join(path), "base\n")?;
+    }
+    git(&main, &["add", "--", "committed.txt", "uncommitted.txt"])?;
+    git(&main, &["commit", "-qm", "initial"])?;
+    git(&main, &["worktree", "add", "-qb", "fixture", &linked_text])?;
+    std::fs::write(linked.join("committed.txt"), "to commit\n")?;
+    std::fs::write(linked.join("uncommitted.txt"), "still dirty\n")?;
+    std::fs::write(main.join("committed.txt"), "a separate dirty edit\n")?;
+
+    let mut admin = connect_readwrite_without_grant(hub.database.url())?;
+    let main_text = main.to_string_lossy();
+    admin.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path) VALUES ($1, $2, $3)",
+        &[&uuid(HUB)?, &uuid(PROJECT)?, &main_text.as_ref()],
+    )?;
+    admin.execute(
+        "INSERT INTO worktrees (id, project_id, machine_id, branch_name, worktree_path,
+                                base_branch, status, last_activity_at, workspace_role)
+         VALUES (gen_random_uuid(), $1, $2, 'fixture', $3, 'main', 'active', now(), 'task')",
+        &[&uuid(PROJECT)?, &uuid(HUB)?, &linked_text.as_ref()],
+    )?;
+    let task = "4f3f2067-9008-4af5-b3c2-f7e2c64189bf";
+    let history = json!({(task): ["committed.txt", "uncommitted.txt"]});
+    let variables = json!({
+        "session_dirty_files": ["committed.txt", "uncommitted.txt"],
+        "session_dirty_file_checkouts": {
+            (linked_text.as_ref()): ["committed.txt", "uncommitted.txt"],
+            (main_text.as_ref()): ["committed.txt"],
+        },
+        "task_edited_files": history,
+    });
+    admin.execute(
+        "INSERT INTO session_variables (session_id, variables)
+         VALUES ($1::text::uuid, $2::text::jsonb)
+         ON CONFLICT (session_id) DO UPDATE SET variables = EXCLUDED.variables",
+        &[&SESSION, &variables.to_string()],
+    )?;
+    drop(admin);
+    seed_rule(
+        &hub,
+        "fixture-policy-git-completion",
+        10,
+        json!({"event": "after_tool", "effects": [
+            {"type": "set_variable", "variable": "fixture_git_completion", "value": true},
+        ]}),
+    )?;
+
+    let frames = Arc::new(Frames::default());
+    let worker = Arc::new(Mutex::new(Vec::new()));
+    let passes = rule_pass(Arc::clone(&hub.pool), uuid(HUB)?, seams(&hub));
+    let port = adapter_execution(context(&hub, &frames, &worker, passes.hook)?);
+    let mut payload = tool("Bash", &hub);
+    payload["cwd"] = json!(linked_text);
+    payload["tool_use_id"] = json!("fixture-linked-commit");
+    payload["tool_input"] = json!({"command": "git commit -m fixture -- committed.txt"});
+    let before =
+        Delivery::claude("pre-tool-use", EpochScope::Local, payload.clone()).header(SESSION);
+    let outcome = run(&port, &before)?.map_err(|error| anyhow!("commit admission: {error:?}"))?;
+    assert_permission(&outcome.response, false, format_args!("fixture commit"));
+    git(
+        &linked,
+        &["commit", "-qm", "fixture", "--", "committed.txt"],
+    )?;
+    payload["hook_event_name"] = json!("PostToolUse");
+    payload["tool_response"] = json!({"exit_code": 0});
+    let after = Delivery::claude("post-tool-use", EpochScope::Local, payload).header(SESSION);
+    run(&port, &after)?.map_err(|error| anyhow!("commit completion: {error:?}"))?;
+
+    let variables = session_variables(&hub)?;
+    assert_eq!(
+        variables.get("fixture_git_completion"),
+        Some(&json!(true)),
+        "the native after-tool rule ran"
+    );
+    let checkouts = &variables["session_dirty_file_checkouts"];
+    assert_eq!(checkouts[linked_text.as_ref()], json!(["uncommitted.txt"]));
+    assert_eq!(checkouts[main_text.as_ref()], json!(["committed.txt"]));
+    assert_eq!(variables["task_edited_files"], history);
+    Ok(())
+}
+
+#[test]
 fn rule_pass_reads_live_owners_once_per_before_tool() -> Result<()> {
     let hub = Hub::new(Some(HUB))?;
     let owner = "2ef96b1d-b810-48ca-88ab-a1db929e26d4";
