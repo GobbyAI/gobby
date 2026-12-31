@@ -1,13 +1,17 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use gobby_core::installed_set::native_bin_name;
+use gobby_core::installed_set::{native_bin_name, validate_identity};
 use gobby_core::version_pins::MANAGED_BIN_VERSION_PINS;
+use serde_json::json;
 
 #[path = "../src/command/install/managed_binaries.rs"]
 mod managed_binaries;
 
 use managed_binaries::{
-    plan_native_install, verify_homebrew_helpers, Acquisition, BinaryInstall, VerifiedHelper,
+    plan_native_install, promote_workspace_companion, promote_workspace_install,
+    verify_homebrew_helpers, Acquisition, BinaryInstall, PromotionTarget, VerifiedHelper,
+    WorkspaceCandidate,
 };
 
 fn floor(name: &str) -> &'static str {
@@ -20,6 +24,83 @@ fn floor(name: &str) -> &'static str {
 
 fn binary(directory: &Path, name: &str) -> PathBuf {
     directory.join(native_bin_name(name))
+}
+
+#[test]
+fn workspace_install_reports_missing_member_before_probing_other_candidates() {
+    let temp = tempfile::tempdir().unwrap();
+    let artifacts = temp.path().join("artifacts");
+    let installed = temp.path().join("bin");
+    fs::create_dir(&artifacts).unwrap();
+    fs::create_dir(&installed).unwrap();
+    let gcode = binary(&artifacts, "gcode");
+    let gdaemon = binary(&artifacts, "gdaemon");
+    let ghook = binary(&artifacts, "ghook");
+    fs::write(&gcode, b"not an executable").unwrap();
+    fs::write(&ghook, b"not an executable").unwrap();
+    let old_gcode = binary(&installed, "gcode");
+    fs::write(&old_gcode, b"installed gcode").unwrap();
+
+    let target = PromotionTarget {
+        bin_dir: &installed,
+        hold_token: None,
+        signing_identity: None,
+    };
+    let expected = validate_identity(&json!({
+        "runner_protocol": 1,
+        "baseline_version": 1,
+        "latest_version": 1,
+        "baseline_checksum": "baseline",
+        "latest_checksum": "latest",
+        "assets_root_hash": "assets",
+    }))
+    .unwrap();
+    let candidates =
+        [("gcode", &gcode), ("gdaemon", &gdaemon), ("ghook", &ghook)].map(|(name, path)| {
+            WorkspaceCandidate {
+                name,
+                path,
+                source_identity: "unused before candidate admission",
+            }
+        });
+
+    let error = promote_workspace_install(&target, temp.path(), &expected, &candidates)
+        .expect_err("the missing candidate must be detected before probing gcode");
+
+    assert!(
+        error.contains("workspace binary set member gdaemon is missing"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&old_gcode).unwrap(), b"installed gcode");
+}
+
+#[test]
+fn workspace_companion_promotion_refuses_coherent_set_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("bin");
+    fs::create_dir(&installed).unwrap();
+    let old_gcode = binary(&installed, "gcode");
+    fs::write(&old_gcode, b"installed gcode").unwrap();
+    let path = binary(temp.path(), "gcode");
+    let target = PromotionTarget {
+        bin_dir: &installed,
+        hold_token: None,
+        signing_identity: None,
+    };
+    let candidate = WorkspaceCandidate {
+        name: "gcode",
+        path: &path,
+        source_identity: "unused before candidate admission",
+    };
+
+    let error = promote_workspace_companion(&target, temp.path(), &candidate)
+        .expect_err("gcode must use coherent set promotion");
+
+    assert!(
+        error.contains("gcode is not a workspace companion"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&old_gcode).unwrap(), b"installed gcode");
 }
 
 #[test]
