@@ -54,7 +54,9 @@ fn classified(root: &Path, command: &str) -> Map<String, Value> {
     .expect("fixture object")
     .clone();
     normalize_tool_fields(&mut reads, &mut data, false).expect("shell call normalizes");
-    data.remove("tool_input");
+    for text in ["tool_input", "_raw_tool_input", "command"] {
+        data.remove(text);
+    }
     data
 }
 
@@ -144,6 +146,18 @@ fn a_global_git_option_still_selects_the_folder() {
     );
     let wrapped = classified(elsewhere.path(), &format!("rtk git -C {root} merge topic"));
     assert_eq!(wrapped, plain);
+}
+
+/// Git behind an unknown option counts where that restricts the call and proves nothing for it.
+#[test]
+fn an_unknown_rtk_option_marks_a_mutation_and_never_a_read() {
+    let folder = repository();
+    for option in ["--unknown", "--unknown value"] {
+        let merge = classified(folder.path(), &format!("rtk {option} git merge topic"));
+        assert_eq!(merge.get("canonical_git_mutation"), Some(&json!(true)));
+        let status = classified(folder.path(), &format!("rtk {option} git status --short"));
+        assert_eq!(status.get("canonical_read_only"), Some(&json!(false)));
+    }
 }
 
 fn selection(command: &str, subcommand: &str) -> CommandSelection {

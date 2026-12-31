@@ -601,6 +601,30 @@ async fn foreign_landing_merge_is_projected_after_tool() {
     }
 }
 
+/// An unknown rtk option proves no landing and cannot hide a second reviewed Git call.
+#[tokio::test]
+async fn an_unknown_rtk_option_never_proves_a_foreign_landing() {
+    let world = ReviewWorld {
+        owner: Read::Available(Some(FOREIGN_OWNER.to_string())),
+        ..ReviewWorld::new()
+    };
+    for command in [
+        format!("rtk --unknown {LANDING_MERGE}"),
+        format!("{LANDING_MERGE} && rtk --unknown value git commit -m sample"),
+    ] {
+        let witnessed = deliver(
+            HookEventType::AfterTool,
+            Some(SESSION),
+            &command,
+            &world,
+            Some(ROOT),
+            Map::new(),
+        )
+        .await;
+        assert_eq!(witnessed, seen(&[]), "{command}");
+    }
+}
+
 /// Any ownership ambiguity spends freshness: the session's own branch, an unregistered or
 /// unreadable owner, no session, no lent reads, and the before-tool event all answer false.
 #[tokio::test]
