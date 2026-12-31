@@ -213,7 +213,7 @@ impl Store<'_> {
                     return Ok(());
                 }
                 let checkout = self.checkout(root);
-                let mut candidates = ledger.claimed_paths(txn, checkout).await?;
+                let mut candidates = ledger.claimed_paths(txn, checkout, Some(&claimed)).await?;
                 candidates.retain(|path, owned| {
                     claimed.contains(&owned.task_id)
                         && checkout_fingerprint(checkout.root, path)

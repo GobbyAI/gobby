@@ -3,13 +3,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use gobby_agents::attention::AttentionStore;
 use gobby_core::family::ConfigEpoch;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use gobby_core::postgres_pool::Pool;
 use gobby_sessions::status_sink_from;
 use gobby_sessions::transcript_service::HubTranscripts;
 use gobby_sessions::transcripts::paths::TranscriptFolders;
 use tokio::sync::watch;
 
 use super::{LaneHandles, TurnComposer};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::codex_window_code::LinkedSubmit;
 use crate::wake_host::NativeComposerLedger;
 
 #[cfg(test)]
@@ -35,6 +41,18 @@ pub(super) fn native_composer(
             Arc::clone(&handles.attention),
         )),
     )
+}
+
+/// Settles the prompts that printed codes answered, in the composer ledger this daemon owns.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn linked_submit(
+    pool: Arc<Pool>,
+    machine: uuid::Uuid,
+    ledger: Arc<NativeComposerLedger>,
+    attention: Arc<AttentionStore>,
+) -> Arc<dyn LinkedSubmit> {
+    let native = worker::NativeLedger::new(machine, Some(ledger), attention);
+    Arc::new(worker::LinkedLedger { pool, native })
 }
 
 fn build_composer(

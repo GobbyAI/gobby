@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
+use gobby_core::mcp::{LauncherScope, ToolCaller, ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_plans::expansion::{validate_applied_run, validate_compiled_spec};
 use gobby_plans::expansion_runs::{self, ExpansionRun};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::update::caller;
 use super::{Arguments, pool_failure, raised, read_tool, recorded, scope, tool};
 
 const RUN_SCHEMA: &str = r#"{"type":"object","properties":{"run_id":{"type":"string","description":"Expansion run ID"}},"required":["run_id"]}"#;
@@ -45,7 +46,8 @@ pub(super) fn tools(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
             "save_expansion_qa_result",
             "Persist QA findings on an expansion run.",
             "Persist QA findings on an expansion run. Requires: run_id, qa_result",
-            |pool, _, args| async move {
+            |pool, context, args| async move {
+                require_expansion_writer(&pool, &context, "save_expansion_qa_result").await?;
                 let run_id = args.str("run_id").unwrap_or_default();
                 let id = parse_run_id(run_id)?;
                 let qa = args
@@ -80,6 +82,26 @@ pub(super) fn tools(pool: &Arc<Pool>) -> Vec<ToolDefinition> {
             },
         ),
     ]
+}
+
+pub(super) async fn require_expansion_writer(
+    pool: &Pool,
+    context: &ToolContext,
+    tool: &str,
+) -> Result<(), ToolError> {
+    if let Some(ToolCaller::DaemonOwned { launcher }) = &context.caller
+        && (launcher.run_fact().is_some()
+            || matches!(
+                launcher,
+                LauncherScope::Bound {
+                    user_id: Some(_),
+                    ..
+                }
+            ))
+    {
+        return Ok(());
+    }
+    caller(pool, context, tool).await.map(|_| ())
 }
 
 pub(super) fn transaction_failure(error: TransactionError) -> ToolError {

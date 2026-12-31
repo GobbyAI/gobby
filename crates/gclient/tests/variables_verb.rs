@@ -1,6 +1,7 @@
 use crate::command::operator::{cli_golden::CliGolden, OperatorOutput};
 use crate::command::operator_dispatch::{run, OperatorContext};
 use crate::mock_daemon::{MockDaemon, RequestRecord};
+use gobby_core::pid_file::{claim_pid_file, Role};
 use serde_json::{json, Value};
 
 const SESSION: &str = "c5a00000-0000-4000-8000-000000000002";
@@ -16,6 +17,9 @@ async fn invoke(
         daemon.enqueue("POST", target, status, body);
     }
     let home = tempfile::tempdir().expect("isolated Gobby home");
+    let _claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)
+        .expect("claim fixture daemon PID file")
+        .expect("fixture daemon PID file available");
     std::fs::write(home.path().join("bootstrap.yaml"), "api_key: operator\n")
         .expect("write mock daemon credential");
     let context = OperatorContext {

@@ -30,6 +30,9 @@ use std::{
 #[cfg(unix)]
 pub(crate) const MAX_ENVELOPE_BYTES: u64 = 16 * 1024 * 1024;
 
+#[cfg(unix)]
+pub(crate) mod node_quarantine;
+
 pub(crate) fn directory(path: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
     match fs::read_dir(path) {
         Ok(entries) => Ok(Some(entries).into_iter().flatten()),

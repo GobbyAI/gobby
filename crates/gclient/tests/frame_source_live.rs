@@ -135,11 +135,12 @@ impl TestHost {
             .permissions();
         permissions.set_mode(0o600);
         std::fs::set_permissions(&control_token, permissions).expect("protect control token");
+        let files_home = serde_json::to_string(dir.path()).expect("encode files home");
         std::fs::write(
             dir.path().join("bootstrap.yaml"),
-            format!("api_key: {LOCAL_TOKEN}\n"),
+            format!("api_key: {LOCAL_TOKEN}\nfiles_home: {files_home}\n"),
         )
-        .expect("write API key");
+        .expect("write local bootstrap");
         let stderr_path = dir.path().join("gterm.stderr");
         let stderr_file = std::fs::File::create(&stderr_path).expect("gterm stderr");
         let private_bin = dir.path().join("gterm");

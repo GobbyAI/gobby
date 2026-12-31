@@ -1,5 +1,6 @@
 //! Dormant native management for external MCP registry rows.
 
+pub(crate) mod files;
 mod http;
 mod store;
 pub(crate) mod tools;

@@ -211,6 +211,7 @@ fn hub_reads_run_as_the_principal_machine() -> anyhow::Result<()> {
         machine_id: machine_id.clone(),
         project_id: project_id.clone(),
         overlay_project_id: None,
+        overlay_index_roots: None,
     };
     let node_scope = NodeScope {
         root: foreign_root.clone(),
@@ -670,6 +671,7 @@ fn overlay_hub(pair: &OverlayPair) -> HubScope {
         machine_id: pair.machine_id.clone(),
         project_id: pair.parent_id.clone(),
         overlay_project_id: Some(pair.overlay_id.clone()),
+        overlay_index_roots: None,
     }
 }
 

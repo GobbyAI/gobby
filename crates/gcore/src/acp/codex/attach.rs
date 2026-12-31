@@ -13,7 +13,7 @@ use super::super::transport::Writer;
 use super::CodexLaunchOptions;
 
 #[cfg(unix)]
-pub(super) use socket::connect;
+pub(super) use socket::{connect, connect_passive};
 
 /// The write side of the frame seam: one JSON-RPC message per stdin line or per
 /// WebSocket text frame.
@@ -135,6 +135,8 @@ mod socket {
     use super::super::rpc::{Delivery, Reading, Shared};
     use super::super::{CodexCallbacks, CodexClient, CodexClock, CodexLaunchOptions, wait_for};
     use super::{Outbound, refuse_unreachable};
+    use crate::child::peer_pid;
+    use crate::process_identity::process_birth_identity;
 
     type Connection = WebSocketStream<UnixStream>;
 
@@ -236,6 +238,30 @@ mod socket {
         options: CodexLaunchOptions,
         callbacks: CodexCallbacks,
     ) -> Result<CodexClient, ClientError> {
+        connect_inner(socket, options, callbacks, None).await
+    }
+
+    pub(in super::super) async fn connect_passive(
+        socket: &Path,
+        options: CodexLaunchOptions,
+        pid: u32,
+        birth: f64,
+    ) -> Result<CodexClient, ClientError> {
+        connect_inner(
+            socket,
+            options,
+            CodexCallbacks::default(),
+            Some((pid, birth)),
+        )
+        .await
+    }
+
+    async fn connect_inner(
+        socket: &Path,
+        options: CodexLaunchOptions,
+        callbacks: CodexCallbacks,
+        expected_peer: Option<(u32, f64)>,
+    ) -> Result<CodexClient, ClientError> {
         refuse_unreachable(&options)?;
         let credentials = credential_values(&options.parent_env);
         let failure = |error: &str| {
@@ -245,18 +271,25 @@ mod socket {
             );
             ClientError::Launch(redact(&message, &credentials))
         };
-        let (sink, frames) = open(socket).await.map_err(|error| failure(&error))?;
+        let stream = UnixStream::connect(socket)
+            .await
+            .map_err(|error| failure(&error.to_string()))?;
+        if let Some((pid, birth)) = expected_peer {
+            verify_peer(&stream, pid, birth).map_err(ClientError::Refused)?;
+        }
+        let (sink, frames) = open(stream).await.map_err(|error| failure(&error))?;
         let abandoned = Arc::new(Notify::new());
         let sink = Sink {
             sink: Mutex::new(Some(sink)),
             retired: AtomicBool::new(false),
             abandoned: abandoned.clone(),
         };
-        let shared = Arc::new(Shared::new(
-            Outbound::Socket(sink),
-            callbacks,
-            credentials.clone(),
-        ));
+        let shared = Shared::new(Outbound::Socket(sink), callbacks, credentials.clone());
+        let shared = Arc::new(if expected_peer.is_some() {
+            shared.passive()
+        } else {
+            shared
+        });
         let reader = shared.clone();
         CodexClient::start(
             shared,
@@ -268,13 +301,24 @@ mod socket {
         .await
     }
 
-    /// Connect and do the client handshake, bounded like a request.
+    fn verify_peer(stream: &UnixStream, pid: u32, birth: f64) -> Result<(), String> {
+        // SAFETY: geteuid has no arguments or memory preconditions.
+        let owner = unsafe { libc::geteuid() };
+        if peer_pid(stream) != Some(pid)
+            || !stream
+                .peer_cred()
+                .is_ok_and(|credential| credential.uid() == owner)
+            || !process_birth_identity(pid).is_some_and(|identity| identity.created_at == birth)
+        {
+            return Err("Codex daemon peer identity did not match the verified worker".into());
+        }
+        Ok(())
+    }
+
+    /// Complete the client handshake on the connected stream, bounded like a request.
     async fn open(
-        socket: &Path,
+        stream: UnixStream,
     ) -> Result<(SplitSink<Connection, Message>, SplitStream<Connection>), String> {
-        let stream = UnixStream::connect(socket)
-            .await
-            .map_err(|error| error.to_string())?;
         let handshake = tokio_tungstenite::client_async("ws://localhost/", stream);
         let (connection, _response) = wait_for(CodexClock::Response, handshake)
             .await

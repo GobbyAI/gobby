@@ -86,6 +86,7 @@ impl ChatRuntime {
             let id = &conversation;
             let mut state = runtime.state();
             state.conversations.remove(id);
+            state.forget_voice_admissions_for(id);
             state.retirement_events.remove(id);
             state.provider_modes.remove(id);
             state.tool_contexts.remove(id);
@@ -96,6 +97,7 @@ impl ChatRuntime {
             state
                 .connections
                 .retain(|_, binding| binding.conversation_id != *id);
+            runtime.release_web_voice(&mut state, id);
             Ok::<_, String>(())
         });
         if let Err(message) = task

@@ -5717,6 +5717,10 @@
       "definition": "text|text|YES||NEVER"
     },
     {
+      "name": "workspace_panes.no_wakes",
+      "definition": "boolean|bool|NO|false|NEVER"
+    },
+    {
       "name": "workspace_panes.owns_terminal",
       "definition": "boolean|bool|NO||NEVER"
     },

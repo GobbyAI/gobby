@@ -31,6 +31,9 @@ const READ_BUFFER_BYTES: usize = 64 * 1024;
 /// logs grow; Python bounds a single event tail at 16 MiB, and this allows four such reads.
 pub(crate) const LISTING_READ_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
+mod detail_events;
+pub(crate) use detail_events::recent_events;
+
 /// The summary for one run: `raw` is its stored `resume_metadata_json -> 'sandbox'`, and
 /// `active` says its status is queued, pending or running. A log read spends `budget`; a count
 /// the budget cut short is marked truncated.

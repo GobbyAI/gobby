@@ -6,6 +6,10 @@
 //! serves Unix sockets and signals, so it and `src/ipc.rs`, its socket layer,
 //! compile only on Unix.
 
+pub mod control;
+#[cfg(unix)]
+pub mod direct_pane_refs;
+
 #[cfg(feature = "vt-engine")]
 pub(crate) const GTERM_ENV_VAR: &str = "GTERM_ENV";
 #[cfg(feature = "vt-engine")]

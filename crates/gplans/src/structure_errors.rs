@@ -41,6 +41,15 @@ pub fn structural_errors(plan_path: &Path, errors: &[PlanStructureError<'_>]) ->
         .collect()
 }
 
+/// The error's line in the plan, also where the text leaves it out.
+pub(crate) fn error_line(error: &PlanStructureError<'_>) -> Option<usize> {
+    match error {
+        PlanStructureError::MissingPlanId { line }
+        | PlanStructureError::InvalidTestArtifact { line, .. } => Some(*line),
+        _ => describe(error, "").0,
+    }
+}
+
 /// The error's text, with its line if it is a parse error.
 fn describe(error: &PlanStructureError<'_>, path: &str) -> (Option<usize>, String) {
     use PlanStructureError as Error;

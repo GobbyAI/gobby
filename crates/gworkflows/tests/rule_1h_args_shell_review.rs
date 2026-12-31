@@ -78,6 +78,26 @@ async fn review_consumption_recognizes_git_subcommands() {
     .await;
 }
 
+/// `rtk [options] git …` runs Git. Python does not read it; operator decision, #27661.
+#[tokio::test]
+async fn review_consumption_recognizes_git_through_rtk() {
+    assert_predicate(
+        "shell_command_consumes_code_review",
+        &[
+            ("'rtk git commit -m x'", true),
+            ("'/opt/tools/rtk git merge topic'", true),
+            ("'rtk -vv --skip-env git rebase topic'", true),
+            ("'cd checkout && A=1 rtk git -C other revert abc1234'", true),
+            ("'rtk --unknown git commit'", true),
+            ("'rtk --unknown git status git commit -m x'", true),
+            ("'rtk --unknown git status git log'", false),
+            ("'rtk git status --short'", false),
+            ("'rtk grep git commit'", false),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn ocr_review_recognizes_rule_and_excludes_preview() {
     assert_predicate(

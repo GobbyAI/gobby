@@ -37,6 +37,7 @@ use super::util::{
 };
 
 mod git;
+pub(crate) mod remote;
 
 use git::overlay_divergent_relative_paths;
 

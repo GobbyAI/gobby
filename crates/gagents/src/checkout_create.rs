@@ -477,14 +477,18 @@ async fn create(plan: Plan<'_>) -> Result<Result<Value, Failure>, DomainError> {
             )));
         }
     };
-    let marker = plan
-        .effects
-        .isolation_marker(plan.project, &plan.repo, &path, &base.commit)
-        .await;
+    let marker = crate::effects::write_isolation_marker(
+        plan.effects.as_ref(),
+        plan.project,
+        &plan.repo,
+        &path,
+        &base.commit,
+    )
+    .await;
     if let Err(error) = marker {
         discard(&plan, &undo, id, &version).await?;
         return Ok(Err(Failure::new(
-            format!("Failed to write isolation marker: {error}"),
+            format!("Failed to write isolation marker: {}", error.message(&path)),
             "isolation_marker_failed",
         )));
     }

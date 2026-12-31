@@ -300,16 +300,6 @@ fn every_command_prints_pythons_help() {
 }
 
 #[test]
-fn unported_commands_refuse_until_their_pair_lands() {
-    let bin = bin();
-
-    assert_eq!(
-        rollback(bin.path(), &["restore", "1"]),
-        failed(1, "Error: gobby rollback restore is not ported yet.\n"),
-    );
-}
-
-#[test]
 fn list_reports_that_there_are_no_generations() {
     let bin = bin();
 
@@ -1175,3 +1165,7 @@ fn burn_refuses_a_binary_outside_the_managed_set() {
         ),
     );
 }
+
+#[cfg(unix)]
+#[path = "restore_tests.rs"]
+mod restore_tests;

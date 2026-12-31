@@ -1,0 +1,108 @@
+{
+  "provenance": {
+    "source_commit": "c460dbd363c8c7ec5c31ed31567de6a0d37817b9",
+    "source": "src/gobby/mcp_proxy/tools/agents_query_tools.py",
+    "fixture": "Python handlers with one synthetic running agent and its parent session"
+  },
+  "cases": [
+    {
+      "tool": "get_running_agent",
+      "arguments": {
+        "run_id": "00000000-0000-0000-0000-000000000005"
+      },
+      "response": {
+        "success": true,
+        "agent": {
+          "run_id": "00000000-0000-0000-0000-000000000005",
+          "status": "running"
+        }
+      }
+    },
+    {
+      "tool": "get_running_agent",
+      "arguments": {
+        "run_id": "none"
+      },
+      "response": {
+        "success": false,
+        "status": "error",
+        "error": "run_id must be a UUID or a hexadecimal prefix of at least 8 characters",
+        "error_code": "INVALID_ARGUMENTS",
+        "run_id": "none"
+      }
+    },
+    {
+      "tool": "list_agent_runs",
+      "arguments": {
+        "status": "running",
+        "limit": 1
+      },
+      "response": {
+        "success": true,
+        "runs": [
+          {
+            "child_status": null,
+            "wait_kind": null,
+            "blocked_on_parent": null,
+            "last_progress_at": "2100-01-01T00:00:00+00:00",
+            "progress_age_seconds": 0.0,
+            "stall_suspected": false,
+            "run_id": "00000000-0000-0000-0000-000000000005",
+            "task_ref": null,
+            "agent_name": "synthetic-agent",
+            "status": "running",
+            "started_at": "2100-01-01T00:00:00+00:00",
+            "branch_name": null,
+            "tool_calls_count": 0,
+            "turns_used": 0,
+            "seat": null
+          }
+        ],
+        "count": 1
+      }
+    },
+    {
+      "tool": "list_running_agents",
+      "arguments": {
+        "scope": "build_wide",
+        "status": "running"
+      },
+      "response": {
+        "success": true,
+        "agents": [
+          {
+            "child_status": null,
+            "wait_kind": null,
+            "blocked_on_parent": null,
+            "last_progress_at": "2100-01-01T00:00:00+00:00",
+            "progress_age_seconds": 0.0,
+            "stall_suspected": false,
+            "run_id": "00000000-0000-0000-0000-000000000005",
+            "task_ref": null,
+            "agent_name": "synthetic-agent",
+            "status": "running",
+            "started_at": "2100-01-01T00:00:00+00:00",
+            "branch_name": null,
+            "tool_calls_count": 0,
+            "turns_used": 0,
+            "seat": null
+          }
+        ],
+        "count": 1,
+        "scope": "all",
+        "status": "running",
+        "parent_session_id": null,
+        "task_id": null
+      }
+    },
+    {
+      "tool": "running_agent_stats",
+      "arguments": {},
+      "response": {
+        "success": true,
+        "total": 1,
+        "by_parent_count": 1
+      }
+    }
+  ]
+}

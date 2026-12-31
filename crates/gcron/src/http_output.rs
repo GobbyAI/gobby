@@ -121,15 +121,6 @@ fn missing_capture() -> DomainError {
     DomainError::new(Class::Missing, "Cron output not found")
 }
 
-pub(crate) fn serve_unpublished(request: &Parts, active: bool) -> Response<Body> {
-    let error = match http_spec(request) {
-        Err(error) => error,
-        Ok(_) if active => active_capture(),
-        Ok(_) => missing_capture(),
-    };
-    error_response(error)
-}
-
 /// Read a committed capture from its durable metadata and held output root.
 pub async fn serve_stored_output(
     db: &Client,

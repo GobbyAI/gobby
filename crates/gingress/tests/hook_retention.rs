@@ -385,3 +385,57 @@ fn workflow_audit_retention_beyond_timestamp_range_deletes_nothing() -> Result<(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn quarantine_prune_stays_with_the_open_directory() -> Result<()> {
+    use gobby_ingress::inbox::retention::QuarantineDirectory;
+
+    let home = tempfile::tempdir()?;
+    let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
+    let inbox = home.path().join("hooks/inbox");
+    let path = inbox.join("quarantine");
+    let previous = inbox.join("previous");
+    let name = "n-1-old.json";
+    fs::create_dir_all(&path)?;
+    touch(&path.join(name), now - DAY - SECOND)?;
+    let opened = QuarantineDirectory::open(&path)?;
+    fs::rename(&path, &previous)?;
+    fs::create_dir(&path)?;
+    touch(&path.join(name), now - DAY - SECOND)?;
+
+    let result = opened.prune(now, DAY, 10, 64 * 1024, || false)?;
+
+    assert_eq!(result.deleted, 1);
+    assert!(!previous.join(name).try_exists()?);
+    assert!(path.join(name).try_exists()?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantine_prune_ignores_oversize_sidecars_and_preserves_orphan_expiry() -> Result<()> {
+    use gobby_ingress::inbox::retention::QuarantineDirectory;
+
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join("hooks/inbox/quarantine");
+    fs::create_dir_all(&dir)?;
+    let now = UNIX_EPOCH + Duration::from_secs(1_769_904_000);
+    let payload = dir.join("n-1-fresh.json");
+    let meta = dir.join("n-1-fresh.json.meta.json");
+    let orphan = dir.join("n-2-orphan.json");
+    let legacy_orphan = dir.join("n-3-orphan.meta.json");
+    touch(&payload, now)?;
+    let old_metadata = r#"{"quarantined_at":"2026-01-30T23:59:59Z"}"#;
+    fs::write(&meta, format!("{old_metadata}{:128}", ""))?;
+    touch(&orphan, now - DAY - SECOND)?;
+    touch(&legacy_orphan, now - DAY - SECOND)?;
+
+    let result = QuarantineDirectory::open(&dir)?.prune(now, DAY, 10, 128, || false)?;
+
+    assert_eq!(result.deleted, 2);
+    assert!(payload.try_exists()? && meta.try_exists()?);
+    assert!(!orphan.try_exists()?);
+    assert!(!legacy_orphan.try_exists()?);
+    Ok(())
+}

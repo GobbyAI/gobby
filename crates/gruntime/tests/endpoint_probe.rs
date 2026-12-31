@@ -14,7 +14,9 @@
 //! a key, the port differs on purpose, so those cases are this suite's own
 //! ([`no_outcome_shows_part_of_the_key`]) and not the corpus's. So are the cases whose
 //! deadline expires while the chain stops a `codex` process, which Python leaves running
-//! ([`no_codex_outlives_a_deadline_during_stop`]).
+//! ([`no_codex_outlives_a_deadline_during_stop`]), and the cases whose answer depends on the
+//! OpenSSL version that Python was built with
+//! ([`no_ca_behind_a_malformed_first_index_is_trusted`]).
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -41,6 +43,7 @@ const CHILD_CASE: &str = "GOBBY_PROBE_CHILD_CASE";
 const CORPUS_TEST: &str = "endpoint_probe::corpus_wire_logs_equal_python";
 const KEY_TEST: &str = "endpoint_probe::no_outcome_shows_part_of_the_key";
 const STOP_TEST: &str = "endpoint_probe::no_codex_outlives_a_deadline_during_stop";
+const TLS_TEST: &str = "endpoint_probe::no_ca_behind_a_malformed_first_index_is_trusted";
 const PROCESS_EXIT: Duration = Duration::from_secs(10);
 /// How much of a differing log value a failure shows.
 const SHOWN_CHARACTERS: usize = 160;
@@ -1011,6 +1014,31 @@ fn stop_cases() -> Result<Vec<(Inputs, Ending)>> {
     )])
 }
 
+/// The corpus's cases whose CA is found in `SSL_CERT_DIR`, with that CA at index `.1`
+/// behind a malformed `.0`.
+fn malformed_index_cases() -> Result<Vec<(Inputs, Ending)>> {
+    let cases: Vec<(Inputs, Ending)> = corpus()?
+        .cases
+        .into_iter()
+        .filter(|case| {
+            [
+                "openai-compatible_tls_ca_in_ssl_cert_dir",
+                "ollama_tls_ca_in_ssl_cert_dir",
+            ]
+            .contains(&case.inputs.name.as_str())
+        })
+        .map(|Case { mut inputs, .. }| {
+            inputs.name.push_str("_after_malformed_first_index");
+            inputs
+                .trust
+                .insert("SSL_CERT_DIR".to_owned(), "bad_first".to_owned());
+            (inputs, Ending::Failed)
+        })
+        .collect();
+    ensure!(cases.len() == 2, "the corpus lacks a trusted CA case");
+    Ok(cases)
+}
+
 /// Runs native-only `cases` with their probes in child processes running as `test`, and
 /// checks how each ends.
 async fn native_cases(cases: &[(Inputs, Ending)], test: &str) -> Result<()> {
@@ -1077,6 +1105,17 @@ async fn no_outcome_shows_part_of_the_key() -> Result<()> {
         return answer_call(Path::new(&directory)).await;
     }
     native_cases(&key_cases()?, KEY_TEST).await
+}
+
+/// OpenSSL reads a subject hash's files in order and stops at the first unloadable one, so
+/// a CA behind a malformed `.0` stays untrusted. Each case is the corpus's own that
+/// activates with its CA in `certs`, so only the certificate directory can fail it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_ca_behind_a_malformed_first_index_is_trusted() -> Result<()> {
+    if let Some(directory) = std::env::var_os(CHILD_CASE) {
+        return answer_call(Path::new(&directory)).await;
+    }
+    native_cases(&malformed_index_cases()?, TLS_TEST).await
 }
 
 /// A deadline that expires while the chain stops a `codex` process returns after that

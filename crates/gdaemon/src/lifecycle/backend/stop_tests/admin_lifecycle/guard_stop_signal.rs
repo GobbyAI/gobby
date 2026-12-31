@@ -16,7 +16,7 @@ use tokio::time::{sleep, timeout};
 
 use super::{APPLICATION, MACHINE, PgHandoffGuard, pool, run_database, staging_admitted};
 use crate::front_door::peer_identity::{AcceptedTuple, ProcessTable};
-use crate::oneshot::stop_signal::{Outcome, Ports, Request, TargetProcess, stop};
+use crate::oneshot::stop_signal::{HomeMarker, Outcome, Ports, Request, TargetProcess, stop};
 
 /// This process owns every connection.
 struct OwnTable;
@@ -130,11 +130,13 @@ async fn the_handoff_lock_is_held_through_both_signals() -> Result<()> {
         machine: &machine,
         identity: &identity,
         force: false,
+        restart: false,
     };
     let ports = Ports {
         table: &OwnTable,
         guard: &guard,
         process: &process,
+        marker: &HomeMarker(home.path()),
         exit_limit: Duration::from_secs(3),
     };
     let outcome = tokio::select! {
