@@ -1,11 +1,162 @@
-use super::{AheadBehind, Checkout, CheckpointView, HeldCheckoutGit, Unavailable};
+use super::{
+    AheadBehind, Checkout, CheckpointCommit, CheckpointView, HeldCheckoutGit, ObjectImportFailure,
+    Unavailable,
+};
 use std::collections::BTreeSet;
 use std::fs::{self, File, FileTimes};
 use std::io::{ErrorKind, Read as _};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
+
+#[tokio::test]
+async fn checkpoint_object_import_inserts_private_objects_without_changing_refs_or_index()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let original_head = git(root, &["rev-parse", "HEAD"])?;
+    let original_refs = git(root, &["for-each-ref"])?;
+    let original_index = fs::read(fixture.worktree_metadata().join("index"))?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    assert!(git(root, &["cat-file", "-e", checkpoint.as_str()]).is_err());
+
+    let imported = view
+        .import_loose_objects(&held, &checkpoint)
+        .await
+        .map_err(|error| anyhow::anyhow!("import the prepared private objects: {error}"))?;
+    assert_eq!(imported.checkpoint(), &checkpoint);
+    assert_eq!(imported.inserted(), paths.len());
+    assert_eq!(imported.verified_existing(), 0);
+    assert_eq!(
+        git(
+            root,
+            &["show", &format!("{}:tracked.txt", checkpoint.as_str())]
+        )?,
+        b"checkpoint import contents\n"
+    );
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original_head);
+    assert_eq!(git(root, &["for-each-ref"])?, original_refs);
+    assert_eq!(
+        fs::read(fixture.worktree_metadata().join("index"))?,
+        original_index
+    );
+    assert!(!fixture.source.join(".git/objects/info/alternates").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_keeps_a_matching_collision() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let existing = fixture.source.join(".git/objects").join(&paths[0]);
+    fs::create_dir_all(existing.parent().expect("loose object fanout"))?;
+    let original = fs::read(view.private_git_dir().join("objects").join(&paths[0]))?;
+    fs::write(&existing, &original)?;
+    let inode = fs::metadata(&existing)?.ino();
+
+    let imported = view
+        .import_loose_objects(&held, &checkpoint)
+        .await
+        .map_err(|error| anyhow::anyhow!("accept an existing matching object: {error}"))?;
+    assert_eq!(imported.inserted(), paths.len() - 1);
+    assert_eq!(imported.verified_existing(), 1);
+    assert_eq!(fs::metadata(&existing)?.ino(), inode);
+    assert_eq!(fs::read(existing)?, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_reports_mismatch_and_retries_partial_insertion()
+-> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let authoritative = fixture.source.join(".git/objects");
+    let private = view.private_git_dir().join("objects");
+    let (last, earlier) = paths.split_last().expect("prepared loose objects");
+    let collision = authoritative.join(last);
+    fs::create_dir_all(collision.parent().expect("loose object fanout"))?;
+    let other_object = fs::read(private.join(&earlier[0]))?;
+    fs::write(&collision, &other_object)?;
+
+    let error = view
+        .import_loose_objects(&held, &checkpoint)
+        .await
+        .expect_err("an object at the wrong name must be refused");
+    assert_eq!(error.failure, ObjectImportFailure::Collision);
+    assert_eq!(error.inserted, earlier.len());
+    assert_eq!(fs::read(&collision)?, other_object);
+    for relative in earlier {
+        assert_eq!(
+            fs::read(authoritative.join(relative))?,
+            fs::read(private.join(relative))?
+        );
+    }
+
+    fs::remove_file(&collision)?;
+    let imported = view.import_loose_objects(&held, &checkpoint).await?;
+    assert_eq!(imported.checkpoint(), &checkpoint);
+    assert_eq!(imported.inserted(), 1);
+    assert_eq!(imported.verified_existing(), earlier.len());
+    git(&fixture.worktree, &["cat-file", "-e", checkpoint.as_str()])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_object_import_refuses_replaced_authoritative_store() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let (held, mut view, checkpoint, paths) = prepare_checkpoint_objects(&fixture).await?;
+    let authoritative = fixture.source.join(".git/objects");
+    let moved = fixture.source.join(".git/old-objects");
+    fs::rename(&authoritative, &moved)?;
+    fs::create_dir(&authoritative)?;
+
+    let error = view
+        .import_loose_objects(&held, &checkpoint)
+        .await
+        .expect_err("the object store must still be held");
+    assert_eq!(error.failure, ObjectImportFailure::Unavailable);
+    assert_eq!(error.inserted, 0);
+    for path in paths {
+        assert!(!authoritative.join(&path).exists());
+        assert!(!moved.join(path).exists());
+    }
+    Ok(())
+}
+
+async fn prepare_checkpoint_objects(
+    fixture: &Fixture,
+) -> anyhow::Result<(
+    HeldCheckoutGit,
+    CheckpointView,
+    CheckpointCommit,
+    Vec<PathBuf>,
+)> {
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    fs::write(root.join("tracked.txt"), "checkpoint import contents\n")?;
+    let mut view = CheckpointView::open(&held).await?;
+    view.stage_tracked().await?;
+    let tree = view.write_tree().await?;
+    let parent = view.head().await?;
+    let checkpoint = view
+        .commit_tree(&tree, &parent, "object import fixture")
+        .await?;
+    let blob = git(
+        view.private_git_dir(),
+        &["rev-parse", &format!("{}:tracked.txt", tree.as_str())],
+    )?;
+    let blob = std::str::from_utf8(blob.trim_ascii_end())?;
+    let mut paths = Vec::new();
+    for oid in [checkpoint.as_str(), tree.as_str(), blob] {
+        let (fanout, name) = oid.split_at(2);
+        let path = Path::new(fanout).join(name);
+        assert!(view.private_git_dir().join("objects").join(&path).is_file());
+        paths.push(path);
+    }
+    paths.sort();
+    Ok((held, view, checkpoint, paths))
+}
 
 #[tokio::test]
 async fn checkpoint_view_keeps_the_index_and_new_objects_private() -> anyhow::Result<()> {

@@ -20,13 +20,47 @@ impl CheckpointTree {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointCommit(String);
 
 impl CheckpointCommit {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImportedCheckpointObjects {
+    checkpoint: CheckpointCommit,
+    inserted: usize,
+    verified_existing: usize,
+}
+
+impl ImportedCheckpointObjects {
+    pub fn checkpoint(&self) -> &CheckpointCommit {
+        &self.checkpoint
+    }
+
+    pub fn inserted(&self) -> usize {
+        self.inserted
+    }
+
+    pub fn verified_existing(&self) -> usize {
+        self.verified_existing
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectImportFailure {
+    Unavailable,
+    Collision,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("checkpoint object import stopped after {inserted} insertions ({failure:?})")]
+pub struct ObjectImportError {
+    pub inserted: usize,
+    pub failure: ObjectImportFailure,
 }
 
 /// A held checkout with an owned index, object store and ref snapshot.
@@ -176,6 +210,17 @@ impl CheckpointView {
             ],
         )
         .await
+    }
+
+    pub async fn import_loose_objects(
+        &mut self,
+        _held: &HeldCheckoutGit,
+        _checkpoint: &CheckpointCommit,
+    ) -> Result<ImportedCheckpointObjects, ObjectImportError> {
+        Err(ObjectImportError {
+            inserted: 0,
+            failure: ObjectImportFailure::Unavailable,
+        })
     }
 
     async fn commit_with_options(
