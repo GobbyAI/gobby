@@ -8,8 +8,6 @@ use uuid::Uuid;
 
 #[path = "transcript_delivery/sender.rs"]
 mod sender;
-#[path = "transcript_delivery/stored_start.rs"]
-mod stored_start;
 
 use super::browser_events::{Browser, only_frame};
 use super::{
@@ -438,41 +436,20 @@ async fn committed_same_tuple_reattach_restores_no_old_transcript_queue() -> Res
     // Only storage participates until the fresh owner is composed. There is no old
     // in-memory holder to publish either durable target mutation.
     let conversation = format!("dm:{CHAT}");
-    store::set_telegram_agent_target(
-        &rig.pool,
-        channel.id,
-        &conversation,
-        Some(session),
-        None,
-        &[],
-    )
-    .await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
+        .await?;
     let queued = seed_transcript_queue(&rig, channel.id, session).await?;
     // Empty caller inputs force the store to find the displaced holder under its row lock.
-    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, None, None, &[]).await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, None, &[]).await?;
     assert_eq!(
         rig.config(&channel).await?["telegram_agent_targets"],
         json!({})
     );
-    store::set_telegram_agent_target(
-        &rig.pool,
-        channel.id,
-        &conversation,
-        Some(session),
-        None,
-        &[],
-    )
-    .await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
+        .await?;
     let new = seed_transcript_row(&rig, channel.id, session, "after-reattach", "pending").await?;
-    store::set_telegram_agent_target(
-        &rig.pool,
-        channel.id,
-        &conversation,
-        Some(session),
-        None,
-        &[],
-    )
-    .await?;
+    store::set_telegram_agent_target(&rig.pool, channel.id, &conversation, Some(session), &[])
+        .await?;
 
     assert_eq!(
         assert_restart_restores_retired_attachment(&rig, &telegram, &channel.name, session, queued)
@@ -559,6 +536,7 @@ fn restart_transcript_owner(rig: &Rig, telegram: &TelegramLoopback) -> Result<Co
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher: None,
             transcript_roots: vec![root.clone()],
             telegram_adapter: Some(Arc::new(move |writer| {
@@ -627,6 +605,7 @@ async fn rig_with_publisher(
         OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
             publisher,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(move |writer| {

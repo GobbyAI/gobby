@@ -1,5 +1,6 @@
 //! Dormant checks for a retained binary generation before restore.
 
+use std::collections::BTreeMap;
 use std::fs::{self, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -56,6 +57,13 @@ pub struct RetainedMember {
     pub files: Vec<PathBuf>,
 }
 
+#[derive(Default)]
+struct RestoreMetadata {
+    schema_identity: Value,
+    source_identities: BTreeMap<&'static str, String>,
+    source_commits: BTreeMap<&'static str, String>,
+}
+
 /// Check the selected retained members without replacing any installed files.
 ///
 /// The caller supplies an owner-controlled bin directory and trusted retained
@@ -97,8 +105,10 @@ fn stage_admitted_with_probe(
     let bin_dir = request.bin_dir;
     let id = request.generation_id;
     stage::require_bin(bin_dir)?;
-    let members = admit(request, Some(source))?;
-    stage::stage_checked_restore(bin_dir, id, members, probe)
+    let (members, metadata) = admit(request, Some(source))?;
+    let mut stage = stage::stage_checked_restore(bin_dir, id, members, probe)?;
+    stage.metadata = metadata;
+    Ok(stage)
 }
 
 fn preflight_admitted_with_probe(
@@ -124,7 +134,7 @@ fn preflight(
 ) -> Result<Vec<RetainedMember>, String> {
     let id = request.generation_id;
     let generation = request.bin_dir.join("generations").join(id);
-    let members = admit(request, source)?;
+    let (members, _) = admit(request, source)?;
     probe_versions(&generation, id, &members, probe)?;
     Ok(members)
 }
@@ -132,7 +142,7 @@ fn preflight(
 fn admit(
     request: RestoreRequest<'_>,
     source: Option<RestoreSource<'_>>,
-) -> Result<Vec<RetainedMember>, String> {
+) -> Result<(Vec<RetainedMember>, RestoreMetadata), String> {
     let id = request.generation_id;
     if id.is_empty()
         || !id
@@ -192,7 +202,23 @@ fn admit(
             return Err(reason);
         }
     }
-    Ok(members)
+    let recorded_text = |field: &str| {
+        names
+            .iter()
+            .filter_map(|&name| {
+                let value = records[name][field]
+                    .as_str()
+                    .filter(|value| !value.is_empty())?;
+                Some((name, value.to_owned()))
+            })
+            .collect()
+    };
+    let metadata = RestoreMetadata {
+        schema_identity: manifest["schema_identity"].clone(),
+        source_identities: recorded_text("source_identity"),
+        source_commits: recorded_text("source_commit"),
+    };
+    Ok((members, metadata))
 }
 
 fn probe_versions(

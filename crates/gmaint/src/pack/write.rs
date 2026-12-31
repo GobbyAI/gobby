@@ -2,21 +2,23 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::{self, Write},
-    os::unix::ffi::OsStringExt,
+    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
 use flate2::{Compression, write::GzEncoder};
+use gobby_core::child::CancelSignal;
 use rustix::{
     fd::OwnedFd,
-    fs::{self, AtFlags, FileType, Mode, OFlags},
+    fs::{self, AtFlags, FileType, Mode, OFlags, Stat},
 };
 use tar::{Builder, EntryType, Header};
 
 use crate::files_archive::{
     FilesArchiveError, HomeClaim, OperatorPath, SpecialKind,
-    write::{StagedArchive, append_pack_files, state},
+    write::{StagedArchive, append_pack_files, open_pack_project, state},
 };
+use crate::postgres_backup::{DUMP_NAME, Database, METADATA_NAME, PostgresBackup, SUMS_NAME};
 
 use super::{ArchiveError, Locations, require_claim};
 
@@ -28,6 +30,7 @@ pub struct PackArchive<'a> {
     staged: StagedArchive,
     claim: &'a HomeClaim,
     files_home: PathBuf,
+    project: Option<OwnedFd>,
 }
 
 impl<'a> PackArchive<'a> {
@@ -37,7 +40,9 @@ impl<'a> PackArchive<'a> {
         claim: &'a HomeClaim,
     ) -> Result<Self, ArchiveError> {
         require_claim(locations.home, claim)?;
-        let mut staged = StagedArchive::create_for_pack(output, claim, locations.files_home)?;
+        let project = open_pack_project(locations.project_gobby)?;
+        let mut staged =
+            StagedArchive::create_for_pack(output, claim, locations.files_home, project.as_ref())?;
         let gzip = GzEncoder::new(staged.file().try_clone()?, Compression::default());
         let mut writer = Builder::new(gzip);
         writer.sparse(false);
@@ -46,6 +51,7 @@ impl<'a> PackArchive<'a> {
             staged,
             claim,
             files_home: locations.files_home.to_owned(),
+            project,
         })
     }
 
@@ -57,6 +63,19 @@ impl<'a> PackArchive<'a> {
             self.writer = None;
         }
         result
+    }
+
+    /// Add the held project state, if present when the pack was staged.
+    pub fn append_project(&mut self) -> Result<bool, ArchiveError> {
+        require_claim(self.claim.gobby_home(), self.claim)?;
+        let Some(project) = &self.project else {
+            return Ok(false);
+        };
+        let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
+        let status = fs::fstat(project)?;
+        append_directory(&mut writer, project, Path::new("project-gobby"), &status)?;
+        self.writer = Some(writer);
+        Ok(true)
     }
 
     pub fn append_files_home(&mut self) -> Result<(), ArchiveError> {
@@ -75,16 +94,94 @@ impl<'a> PackArchive<'a> {
         result
     }
 
+    /// Takes and stores a logical database backup while this archive's home claim is held.
+    pub async fn append_postgres(
+        &mut self,
+        postgres: &PostgresBackup,
+        database: &impl Database,
+        cancel: &CancelSignal,
+    ) -> Result<(), ArchiveError> {
+        require_claim(self.claim.gobby_home(), self.claim)?;
+        let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
+        let stage = tempfile::Builder::new()
+            .prefix("gobby-pack-backup-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let backup = postgres
+            .backup_with_claim(
+                database,
+                Some(&stage.path().join("postgres")),
+                cancel,
+                Some(self.claim),
+            )
+            .await
+            .map_err(ArchiveError::Postgres)?;
+        for name in [DUMP_NAME, METADATA_NAME, SUMS_NAME] {
+            let file = File::from(fs::open(
+                backup.directory.join(name),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(io::Error::from(io::ErrorKind::InvalidData).into());
+            }
+            append_private(
+                &mut writer,
+                &Path::new("gobby/postgres").join(name),
+                metadata.len(),
+                file,
+            )?;
+        }
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    pub fn append_manifest(&mut self, bytes: &[u8]) -> Result<(), ArchiveError> {
+        require_claim(self.claim.gobby_home(), self.claim)?;
+        let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
+        append_private(
+            &mut writer,
+            Path::new("gobby/manifest.json"),
+            bytes.len() as u64,
+            bytes,
+        )?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
     pub fn publish(self) -> Result<(), ArchiveError> {
+        self.publish_with_cancel(&CancelSignal::new())
+    }
+
+    /// Finish the archive and replace the destination unless cancellation was requested.
+    pub fn publish_with_cancel(self, cancel: &CancelSignal) -> Result<(), ArchiveError> {
         require_claim(self.claim.gobby_home(), self.claim)?;
         self.writer
             .ok_or(ArchiveError::FailedStage)?
             .into_inner()?
             .finish()?;
-        self.staged
-            .publish_replacing(self.claim, &self.files_home)?;
+        self.staged.publish_replacing(
+            self.claim,
+            &self.files_home,
+            self.project.as_ref(),
+            cancel,
+        )?;
         Ok(())
     }
+}
+
+fn append_private(
+    writer: &mut Writer,
+    path: &Path,
+    size: u64,
+    contents: impl io::Read,
+) -> io::Result<()> {
+    let mut header = Header::new_gnu();
+    header.set_entry_type(EntryType::Regular);
+    header.set_mode(0o600);
+    header.set_size(size);
+    writer.append_data(&mut header, path, contents)
 }
 
 fn append_home_path(writer: &mut Writer, root: &OwnedFd, path: &Path) -> Result<(), ArchiveError> {
@@ -125,24 +222,13 @@ fn append_source(
     archive_name: &Path,
 ) -> Result<(), ArchiveError> {
     let status = fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    let mut header = Header::new_gnu();
-    header.set_mode((status.st_mode as u64 & 0o777) as u32);
     match FileType::from_raw_mode(status.st_mode) {
         FileType::Directory => {
             let child = open_directory(directory, name)?;
             if state(&fs::fstat(&child)?) != state(&status) {
                 return Err(FilesArchiveError::Changed.into());
             }
-            header.set_entry_type(EntryType::Directory);
-            header.set_size(0);
-            writer.append_data(&mut header, archive_name, io::empty())?;
-            let names = directory_names(&child)?;
-            for name in names {
-                append_source(writer, &child, &name, &archive_name.join(&name))?;
-            }
-            if state(&fs::fstat(&child)?) != state(&status) {
-                return Err(FilesArchiveError::Changed.into());
-            }
+            append_directory(writer, &child, archive_name, &status)?;
         }
         FileType::RegularFile => {
             let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -170,6 +256,26 @@ fn append_source(
             };
             return Err(special_source(kind, archive_name));
         }
+    }
+    Ok(())
+}
+
+fn append_directory(
+    writer: &mut Builder<impl Write>,
+    directory: &OwnedFd,
+    archive_name: &Path,
+    status: &Stat,
+) -> Result<(), ArchiveError> {
+    let mut header = Header::new_gnu();
+    header.set_mode((status.st_mode as u64 & 0o777) as u32);
+    header.set_entry_type(EntryType::Directory);
+    header.set_size(0);
+    writer.append_data(&mut header, archive_name, io::empty())?;
+    for name in directory_names(directory)? {
+        append_source(writer, directory, &name, &archive_name.join(&name))?;
+    }
+    if state(&fs::fstat(directory)?) != state(status) {
+        return Err(FilesArchiveError::Changed.into());
     }
     Ok(())
 }

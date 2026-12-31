@@ -409,7 +409,13 @@ impl<'a> HookPreparationOwner<'a> {
                 row.source == SessionSource::Codex.as_str()
             };
             if should_repair {
-                repair.repair(&row).await.map_err(storage_unavailable)?;
+                let refusal = repair.repair(&row).await.map_err(storage_unavailable)?;
+                // Codex repairs on every hook; the prompt alone keeps this to a line a turn.
+                if event == HookEventType::BeforeAgent
+                    && let Some(reason) = refusal
+                {
+                    tracing::info!(target: "gobby.hooks", session = %id, reason, "seat repair refused");
+                }
             }
         }
         if let Some(pane) = pane {

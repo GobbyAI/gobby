@@ -109,6 +109,7 @@ pub(super) fn take(
         check_lines(&shallow, |line| is_hex(line, hex))?;
         fs::write(directory.join("shallow"), shallow)?;
     }
+    copy_common_exclude(&metadata.common, directory)?;
     let holds_gitlink = copy_index(&metadata.own, &directory.join("index"), hex / 2)?;
     link_objects(&objects, &directory.join("objects"))?;
 
@@ -305,6 +306,20 @@ fn has_grafts(common: &OwnedFd) -> io::Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn copy_common_exclude(common: &OwnedFd, snapshot: &Path) -> io::Result<()> {
+    let info = match open_at(common.as_raw_fd(), c"info", DIRECTORY_FLAGS, 0) {
+        Ok(info) => info,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Some(exclude) = optional(&info, c"exclude", LIST_CAP)? {
+        let destination = snapshot.join("info");
+        fs::create_dir(&destination)?;
+        fs::write(destination.join("exclude"), exclude)?;
+    }
+    Ok(())
 }
 
 fn reject_executable_config(bytes: &[u8]) -> io::Result<()> {

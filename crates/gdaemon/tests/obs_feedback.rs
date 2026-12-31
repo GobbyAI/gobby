@@ -987,17 +987,17 @@ async fn obs_feedback_successor_interrupts_abandoned_run_and_retries_once() -> R
     assert_eq!(blocked["status"], "no_rows");
     assert_eq!(reviewer.calls.load(Ordering::SeqCst), 0);
     let stale_mark = old_lease
-        .scope(gobby_daemon::feedback_reviewer::mark_orphans(&retired))
+        .scope(gobby_daemon::review_launch::mark_orphans(&retired))
         .await;
     assert!(stale_mark.is_err());
     assert_eq!(fixture.rows(RUN).await?, frozen);
-    let first_mark = gobby_daemon::feedback_reviewer::mark_orphans(&successor).await;
+    let first_mark = gobby_daemon::review_launch::mark_orphans(&successor).await;
     assert!(
         matches!(first_mark, Ok(1)),
         "first orphan mark: {first_mark:?}"
     );
     assert_eq!(
-        gobby_daemon::feedback_reviewer::mark_orphans(&successor).await?,
+        gobby_daemon::review_launch::mark_orphans(&successor).await?,
         0
     );
     let recovered = fixture.rows(RUN).await?;

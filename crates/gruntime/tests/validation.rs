@@ -1,11 +1,11 @@
 //! Per-key config validation: the carrier, its census, `validate_value` over
-//! Python's recorded per-key corpus, the validator ports' model-level and
+//! the frozen Python per-key corpus, the validator ports' model-level and
 //! per-key cases, `json.rs` and `pystr` case mappings.
 
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
-use gobby_core::config::{Activation, activation_of, is_registered_runtime_key};
+use gobby_core::config::{Activation, activation_of, exact_key_default, is_registered_runtime_key};
 use gobby_runtime::json::{self, Json};
 use gobby_runtime::pystr;
 use gobby_runtime::validation::{self, validate_value};
@@ -13,6 +13,9 @@ use serde_json::Value;
 
 const CORPUS: &str = include_str!("fixtures/config_validation_corpus.json");
 const CASEFOLD: &str = include_str!("fixtures/casefold_python.json");
+const CARRIER: &str = include_str!("../assets/runtime_config_validation.json");
+const FROZEN_POLICY: &str =
+    include_str!("../../gcore/src/config/tests/fixtures/contract_policy_vectors.json");
 
 fn corpus() -> Result<Value> {
     serde_json::from_str(CORPUS).context("parse config_validation_corpus.json")
@@ -98,6 +101,252 @@ fn reachable_census_is_validators_md() -> Result<()> {
         per_key, measured,
         "per-key functions differ from what _validate_value reaches"
     );
+    Ok(())
+}
+
+// Follow the same JSON-strict branches as the Python recorder's function census.
+fn calls_function(schema: &Value) -> bool {
+    match schema {
+        Value::Object(fields) => match fields.get("type").and_then(Value::as_str) {
+            Some("json-or-python") => calls_function(&schema["json_schema"]),
+            Some("lax-or-strict") => calls_function(&schema["strict_schema"]),
+            Some(kind) if kind.starts_with("function-") => true,
+            _ => fields.iter().any(|(name, value)| {
+                !matches!(
+                    name.as_str(),
+                    "metadata" | "serialization" | "config" | "function"
+                ) && calls_function(value)
+            }),
+        },
+        Value::Array(elements) => elements.iter().any(calls_function),
+        _ => false,
+    }
+}
+
+fn probe_key(pattern: &str, field: &str) -> String {
+    pattern
+        .split('.')
+        .map(|part| match part {
+            "{field}" => field,
+            placeholder if placeholder.starts_with('{') => "probe",
+            literal => literal,
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+#[test]
+fn corpus_covers_every_function_free_key() -> Result<()> {
+    let fixture = corpus()?;
+    let cases = array(&fixture, "cases")?;
+    let covered = cases
+        .iter()
+        .map(|case| text(case, "key"))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let frozen_policy =
+        serde_json::from_str(FROZEN_POLICY).context("parse frozen policy vectors")?;
+    let mut frozen = array(&frozen_policy, "vectors")?
+        .iter()
+        .map(|row| text(row, "key"))
+        .collect::<Result<BTreeSet<_>>>()?;
+    // These expansion limits have frozen validation rows even though the policy vectors predate them.
+    frozen.extend([
+        "gobby-tasks.expansion.repository_context_file_max_bytes",
+        "gobby-tasks.expansion.repository_context_total_max_bytes",
+    ]);
+
+    let carrier = serde_json::from_str(CARRIER).context("parse runtime validation carrier")?;
+    let mut expected = BTreeSet::new();
+    for spec in array(&carrier, "specs")? {
+        let pattern = text(spec, "key")?;
+        let fields = array(spec, "fields")?;
+        let is_pattern = spec["pattern"].as_bool().context("carrier pattern flag")?;
+        let probes = if is_pattern && !fields.is_empty() {
+            fields.as_slice()
+        } else {
+            std::slice::from_ref(spec)
+        };
+        for probe in probes {
+            let key = if is_pattern {
+                probe_key(
+                    pattern,
+                    probe.get("name").and_then(Value::as_str).unwrap_or("probe"),
+                )
+            } else {
+                pattern.to_owned()
+            };
+            if frozen.contains(key.as_str()) && !calls_function(&probe["schema"]) {
+                expected.insert(key);
+            }
+        }
+    }
+    ensure!(
+        !expected.is_empty(),
+        "empty frozen function-free key census"
+    );
+    let missing: Vec<_> = expected
+        .iter()
+        .filter(|key| !covered.contains(key.as_str()))
+        .collect();
+    ensure!(
+        missing.is_empty(),
+        "missing frozen validation rows: {missing:?}"
+    );
+    ensure!(cases.iter().any(|case| case.get("stored").is_some()));
+    ensure!(
+        cases
+            .iter()
+            .any(|case| case["waiver"] == "a1-config.patch.validation-detail")
+    );
+    ensure!(cases.iter().any(|case| {
+        case["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("non-finite"))
+    }));
+
+    let mut witnessed = array(&fixture, "ports")?
+        .iter()
+        .map(|case| text(case, "function").map(str::to_owned))
+        .collect::<Result<BTreeSet<_>>>()?;
+    port_cases_match("frozen validator", |_| true)?;
+    // The frozen rows name neither of these IDs. Exercise their dispatch through the model.
+    for (model, validator, input, detail) in [
+        (
+            "gobby.config.ai.DecisionsConfig",
+            "validate_api_base",
+            r#"{"api_base":"ws://h","model":"m"}"#,
+            "api_base must use http/https",
+        ),
+        (
+            "gobby.config.sessions.WakeReplayDelayConfig",
+            "validate_delay_order",
+            r#"{"min_seconds":2,"max_seconds":1}"#,
+            "min_seconds must be less than or equal to max_seconds",
+        ),
+    ] {
+        let answer = validation::validate_model(model, &parse(input)?);
+        ensure!(
+            matches!(&answer, Err(validation::ModelError::Invalid(message)) if message.contains(detail)),
+            "unexpected validation result for {model}.{validator}: {answer:?}"
+        );
+        witnessed.insert(format!("{model}.{validator}"));
+    }
+    let reachable = validation::carrier().reachable_functions();
+    let missing: Vec<_> = reachable.difference(&witnessed).collect();
+    ensure!(
+        missing.is_empty(),
+        "reachable validators without a port case: {missing:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn retired_python_contract_cases_hold() -> Result<()> {
+    let defaults = validation::validate_model("gobby.config.app.DaemonConfig", &parse("{}")?)?;
+    let defaults: Value = serde_json::from_str(&json::dumps(&defaults))?;
+    let skill_key = "workflow.tdd_skill";
+    let skill_default = defaults["workflow"]["tdd_skill"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .context("workflow.tdd_skill has no nonempty model default")?;
+    assert_eq!(
+        exact_key_default(skill_key).and_then(Value::as_str),
+        Some(skill_default)
+    );
+    for source in [r#""fixture-check""#, "null"] {
+        assert_eq!(
+            json::dumps(&validate_value(skill_key, &parse(source)?)?),
+            source,
+            "{skill_key}: {source}"
+        );
+    }
+
+    for (key, pointer, default, accepted, rejected) in [
+        (
+            "max_active_agents",
+            "/max_active_agents",
+            20,
+            &["1", "1000"][..],
+            &["0", "1001"][..],
+        ),
+        (
+            "workflow.ownership_release_lock_timeout_ms",
+            "/workflow/ownership_release_lock_timeout_ms",
+            1000,
+            &["250"][..],
+            &["0", "-1", "2.5", r#""250""#, "null", "true"][..],
+        ),
+        (
+            "workflow.ownership_release_statement_timeout_ms",
+            "/workflow/ownership_release_statement_timeout_ms",
+            5000,
+            &["250"][..],
+            &["0", "-1", "2.5", r#""250""#, "null", "true"][..],
+        ),
+        (
+            "workflow.checkout_root_cache_max_entries",
+            "/workflow/checkout_root_cache_max_entries",
+            1024,
+            &["3"][..],
+            &["0", "-1", "2.5", r#""3""#, "null", "true"][..],
+        ),
+    ] {
+        assert_eq!(
+            defaults.pointer(pointer).and_then(Value::as_i64),
+            Some(default),
+            "{key} model default"
+        );
+        assert_eq!(
+            exact_key_default(key).and_then(Value::as_i64),
+            Some(default),
+            "{key} contract default"
+        );
+        for source in accepted {
+            assert_eq!(
+                json::dumps(&validate_value(key, &parse(source)?)?),
+                *source,
+                "{key}: {source}"
+            );
+        }
+        for source in rejected {
+            let answer = validate_value(key, &parse(source)?);
+            ensure!(
+                matches!(&answer, Err(validation::ValueError::Invalid { key: actual, .. }) if actual == key),
+                "expected {key} to reject {source}, got {answer:?}"
+            );
+        }
+    }
+
+    for key in [
+        "mcp_client_proxy.description_prompt_bytes",
+        "mcp_client_proxy.description_output_bytes",
+    ] {
+        assert_eq!(json::dumps(&validate_value(key, &parse("1")?)?), "1");
+        for source in ["0", "-1"] {
+            let answer = validate_value(key, &parse(source)?);
+            ensure!(
+                matches!(&answer, Err(validation::ValueError::Invalid { key: actual, .. }) if actual == key),
+                "expected {key} to reject {source}, got {answer:?}"
+            );
+        }
+    }
+    for (field, default) in [
+        ("pending_message_context_budget", 6500),
+        ("pending_message_inline_limit", 2000),
+        ("grok_pending_message_selection", 16),
+    ] {
+        let key = format!("hooks.{field}");
+        assert_eq!(
+            defaults["hooks"][field].as_i64(),
+            Some(default),
+            "{key} model default"
+        );
+        assert_eq!(
+            exact_key_default(&key).and_then(Value::as_i64),
+            Some(default),
+            "{key} contract default"
+        );
+    }
     Ok(())
 }
 
@@ -379,6 +628,38 @@ fn terminal_probe_timeout_is_live_and_bounded() -> Result<()> {
             error.to_string(),
             format!("Invalid value for configuration key '{key}': {reason}"),
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn hub_backup_service_timings_are_live_positive_u32_seconds() -> Result<()> {
+    for key in [
+        "hub_backup.volume_stop_grace_seconds",
+        "hub_backup.volume_restart_health_seconds",
+    ] {
+        assert_eq!(activation_of(key), Some(Activation::Live));
+        for valid in ["1", "12", "51", "4294967295"] {
+            assert_eq!(json::dumps(&validate_value(key, &parse(valid)?)?), valid);
+        }
+        for (invalid, reason) in [
+            ("0", "Input should be greater than or equal to 1"),
+            ("-1", "Input should be greater than or equal to 1"),
+            (
+                "4294967296",
+                "Input should be less than or equal to 4294967295",
+            ),
+            ("1.25", "Input should be a valid integer"),
+            ("\"45\"", "Input should be a valid integer"),
+            ("true", "Input should be a valid integer"),
+        ] {
+            let error =
+                validate_value(key, &parse(invalid)?).expect_err("invalid timing must be refused");
+            assert_eq!(
+                error.to_string(),
+                format!("Invalid value for configuration key '{key}': {reason}"),
+            );
+        }
     }
     Ok(())
 }

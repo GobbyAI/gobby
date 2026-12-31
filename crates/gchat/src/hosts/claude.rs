@@ -5,14 +5,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use gobby_core::acp::claude::ClaudeEvent;
+use gobby_core::acp::claude::{ClaudeEvent, ClaudeInitialization};
 use gobby_core::acp::{ClientError, PromptInput};
 use gobby_core::route_family::BoxFut;
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
+use super::connect_task::{ConnectCancel, ConnectTask};
 use super::launch::{LaunchHistory, ProviderLaunch};
 use super::state::Callbacks;
 use super::{ProviderHost, StopOutcome, UNAVAILABLE};
@@ -57,12 +58,19 @@ struct Chat {
     target: TurnIdentity,
     port: Arc<dyn ClaudePort>,
     /// The inputs of the next process. Held while a process starts or ends.
-    launch: AsyncMutex<ProviderLaunch>,
+    launch: AsyncMutex<Launch>,
     /// Held by whoever reads the CLI's events.
     reading: AsyncMutex<()>,
     /// A stop has begun, so no process may start or take a prompt, and no model may load.
     stopped: watch::Sender<bool>,
+    serving_stop: ConnectCancel,
     state: Mutex<ChatState>,
+}
+
+struct Launch {
+    plan: ProviderLaunch,
+    spawn: ConnectTask<Result<(Process, ClaudeInitialization), StartError>>,
+    starting: Option<Arc<Process>>,
 }
 
 struct ChatState {
@@ -105,8 +113,8 @@ impl Host {
     }
 
     /// Stop the chat and forget it, but never another chat that took its place.
-    async fn end(&self, chat: &Arc<Chat>) -> Result<bool, String> {
-        let ended = chat.stop().await.map_err(|_| UNAVAILABLE)?;
+    async fn end(&self, chat: &Arc<Chat>, deadline: Option<Instant>) -> Result<bool, String> {
+        let ended = chat.stop(deadline).await.map_err(|_| UNAVAILABLE)?;
         let mut chats = self.chats();
         if chats
             .get(&chat.target)
@@ -166,9 +174,14 @@ impl Chat {
         Self {
             target,
             port,
-            launch: AsyncMutex::new(launch),
+            launch: AsyncMutex::new(Launch {
+                plan: launch,
+                spawn: ConnectTask::default(),
+                starting: None,
+            }),
             reading: AsyncMutex::new(()),
             stopped: watch::Sender::new(false),
+            serving_stop: ConnectCancel::new(),
             state: Mutex::new(state),
         }
     }
@@ -237,23 +250,25 @@ impl Chat {
                 return Ok(process.clone());
             }
         }
-        self.end_process().await.map_err(|error| failure(&error))?;
+        self.end_process(&mut launch, None)
+            .await
+            .map_err(|error| failure(&error))?;
         {
             let mut state = self.state();
-            launch.model.clone_from(&state.model);
-            launch.provider_resume_id.clone_from(&state.resume);
+            launch.plan.model.clone_from(&state.model);
+            launch.plan.provider_resume_id.clone_from(&state.resume);
             // A switch while the process starts sets it again.
             state.stale = false;
         }
         if let Some(mode) = mode {
-            launch.permission_mode = mode;
+            launch.plan.permission_mode = mode;
         }
-        let (process, prepared) = match self.start_process(&launch).await {
+        let (process, prepared) = match self.start_process(&mut launch).await {
             Ok(started) => started,
             Err(StartError::ResumeUnconfirmed(error)) => {
                 let history = self
                     .port
-                    .history(&self.target, launch.source_session_id.as_deref());
+                    .history(&self.target, launch.plan.source_session_id.as_deref());
                 let history = self.unless_stopped(history).await.ok_or(internal)?;
                 let LaunchHistory::Loaded(messages) = &history else {
                     return Err(error);
@@ -262,9 +277,9 @@ impl Chat {
                 {
                     return Err(error);
                 }
-                launch.provider_resume_id = None;
+                launch.plan.provider_resume_id = None;
                 let started = self
-                    .start_process(&launch)
+                    .start_process(&mut launch)
                     .await
                     .map_err(StartError::into_stream)?;
                 let mut state = self.state();
@@ -274,16 +289,19 @@ impl Chat {
             }
             Err(error) => return Err(error.into_stream()),
         };
-        let process = Arc::new(process);
         {
             let mut state = self.state();
             state.process = Some(process.clone());
             state.prepared = prepared;
             state.busy = false;
         }
+        launch.starting = None;
         if self.is_stopped() {
-            // The stop may have given up waiting for `launch`.
-            self.end_process().await.map_err(|error| failure(&error))?;
+            if !self.serving_stop.is_cancelled() {
+                self.end_process(&mut launch, None)
+                    .await
+                    .map_err(|error| failure(&error))?;
+            }
             return Err(internal);
         }
         Ok(process)
@@ -291,45 +309,107 @@ impl Chat {
 
     async fn start_process(
         self: &Arc<Self>,
-        launch: &ProviderLaunch,
-    ) -> Result<(Process, Option<PreparedModel>), StartError> {
+        launch: &mut Launch,
+    ) -> Result<(Arc<Process>, Option<PreparedModel>), StartError> {
         let internal = || StartError::Failed(TurnStreamError::Internal);
-        let inputs = self.unless_stopped(self.port.process(&self.target, launch));
+        let inputs = self.unless_stopped(self.port.process(&self.target, &launch.plan));
         let inputs = inputs.await.and_then(Result::ok).ok_or_else(internal)?;
         if self.is_stopped() {
             return Err(internal());
         }
-        // Once the CLI starts, this call owns it through initialization and any teardown.
         let prepared = inputs.model.clone();
         let control = hooks::control(Arc::downgrade(self));
-        let process = Process::start(inputs, self, launch, control).await?;
+        let spawn = Process::prepare(inputs, self, &launch.plan, control).await?;
+        if !launch.spawn.spawn(spawn) {
+            return Err(internal());
+        }
+        let (process, initialize) = launch
+            .spawn
+            .join()
+            .await
+            .map_err(|_| internal())?
+            .ok_or_else(internal)??;
+        let process = Arc::new(process);
+        launch.starting = Some(process.clone());
+        let initialize = async {
+            let client = process.client.read().await;
+            initialize.run(&client).await
+        };
+        let initialized = tokio::select! {
+            biased;
+            () = self.serving_stop.cancelled() => return Err(internal()),
+            result = initialize => result,
+        };
+        if let Err(error) = initialized {
+            let resuming = launch.plan.provider_resume_id.is_some();
+            self.end_process(launch, None)
+                .await
+                .map_err(|error| StartError::Failed(failure(&error)))?;
+            return Err(StartError::initialize(error, resuming));
+        }
         Ok((process, prepared))
     }
 
     /// End the process, if there is one. A call that is cut short can be repeated. The caller
     /// holds `launch`, so no other process can take its place meanwhile.
-    async fn end_process(&self) -> Result<bool, ClientError> {
-        let Some(process) = self.state().process.clone() else {
-            return Ok(false);
+    async fn end_process(
+        &self,
+        launch: &mut Launch,
+        deadline: Option<Instant>,
+    ) -> Result<bool, ClientError> {
+        let end = async {
+            if let Some(Ok((process, _))) = launch.spawn.join().await.map_err(|_| {
+                ClientError::UnexpectedEof("Claude launch ownership is unconfirmed".into())
+            })? {
+                launch.starting = Some(Arc::new(process));
+            }
+            let process = launch
+                .starting
+                .clone()
+                .or_else(|| self.state().process.clone());
+            let Some(process) = process else {
+                return Ok(false);
+            };
+            let client = process.client.read().await;
+            if let Some(deadline) = deadline {
+                client.disconnect_serving(deadline).await?;
+            } else {
+                client.disconnect().await?;
+            }
+            if launch.starting.take().is_none() {
+                self.state().process = None;
+            }
+            Ok(true)
         };
-        process.client.read().await.disconnect().await?;
-        self.state().process = None;
-        Ok(true)
+        if deadline.is_some() {
+            end.await
+        } else {
+            tokio::select! {
+                biased;
+                () = self.serving_stop.cancelled() => {
+                    Err(ClientError::UnexpectedEof("Claude is stopping with the daemon".into()))
+                }
+                result = end => result,
+            }
+        }
     }
 
-    async fn stop(&self) -> Result<bool, ClientError> {
+    async fn stop(&self, deadline: Option<Instant>) -> Result<bool, ClientError> {
+        if deadline.is_some() {
+            self.serving_stop.cancel();
+        }
         // Before the wait for `launch`, which a start holds while a model loads.
         self.stopped.send_replace(true);
         self.state().turn = None;
-        let _launch = self.launch.lock().await;
-        self.end_process().await
+        let mut launch = self.launch.lock().await;
+        self.end_process(&mut launch, deadline).await
     }
 
     /// History the next prompt owes. A failed read leaves it owed.
     async fn owed_history(&self) -> Option<String> {
         let unreadable = matches!(self.state().history, LaunchHistory::Unreadable);
         if unreadable {
-            let source = self.launch.lock().await.source_session_id.clone();
+            let source = self.launch.lock().await.plan.source_session_id.clone();
             let history = self.port.history(&self.target, source.as_deref()).await;
             self.state().history = history;
         }
@@ -384,7 +464,11 @@ impl Chat {
         });
         self.state().turn = Some(turn.clone());
         let slot = Slot(self);
-        let result = self.follow(&process, &turn, request, output).await;
+        let result = tokio::select! {
+            biased;
+            () = self.serving_stop.cancelled() => return Err(TurnStreamError::Connection),
+            result = self.follow(&process, &turn, request, output) => result,
+        };
         drop(slot);
         let unfinished = result.is_err() && self.state().busy;
         if unfinished {
@@ -682,7 +766,9 @@ impl ProviderHost for Host {
                 Entry::Occupied(_) => return Err(UNAVAILABLE.into()),
             }
             let Ok(process) = chat.ready(None).await else {
-                self.end(&chat).await?;
+                if !chat.serving_stop.is_cancelled() {
+                    self.end(&chat, None).await?;
+                }
                 return Err(UNAVAILABLE.into());
             };
             Ok(TurnSession {
@@ -742,7 +828,27 @@ impl ProviderHost for Host {
             let Some(chat) = self.chat(target) else {
                 return Ok(StopOutcome::AlreadyGone);
             };
-            Ok(if self.end(&chat).await? {
+            Ok(if self.end(&chat, None).await? {
+                StopOutcome::Stopped
+            } else {
+                StopOutcome::AlreadyGone
+            })
+        })
+    }
+
+    fn stop_serving<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        deadline: Instant,
+    ) -> BoxFut<'a, Result<StopOutcome, String>> {
+        Box::pin(async move {
+            let Some(chat) = self.chat(target) else {
+                return Ok(StopOutcome::AlreadyGone);
+            };
+            let stopped = timeout_at(deadline, self.end(&chat, Some(deadline)))
+                .await
+                .map_err(|_| UNAVAILABLE.to_string())??;
+            Ok(if stopped {
                 StopOutcome::Stopped
             } else {
                 StopOutcome::AlreadyGone

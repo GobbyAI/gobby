@@ -400,7 +400,7 @@ async fn has_readiness_listener(pid: u32, port: u16) -> Result<bool, ReadinessEr
 }
 
 #[cfg(unix)]
-fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
+pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironment {
     [
         (
             "GOBBY_HOME".into(),
@@ -472,16 +472,13 @@ pub(super) fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> Stri
 
     let mut safe = text.to_owned();
     if let Some(database) = &bootstrap.database_url {
-        safe = safe.replace(database, "<redacted database url>");
+        safe = gobby_core::degradation::redact_database_diagnostic(&safe, database);
         if let Ok(url) = Url::parse(database) {
             if let Some(host) = url.host_str().filter(|host| !host.is_empty()) {
                 if let Some(port) = url.port() {
                     safe = safe.replace(&format!("{host}:{port}"), "<redacted database address>");
                 }
                 safe = safe.replace(host, "<redacted database host>");
-            }
-            if let Some(password) = url.password().filter(|password| !password.is_empty()) {
-                safe = safe.replace(password, "<redacted credential>");
             }
         }
     }

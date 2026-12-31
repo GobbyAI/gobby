@@ -14,7 +14,7 @@ use gobby_core::family::FamilyContext;
 use gobby_core::git_child::run_git_in_held_directory_capped;
 use gobby_core::held_directory;
 use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
-use gobby_core::project_metadata::{self, MetadataGuard, MetadataRefusal};
+use gobby_core::project_metadata::MetadataRefusal;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use tokio::sync::oneshot;
@@ -24,7 +24,7 @@ use crate::checkout_attribution::frozen_refusal;
 use crate::checkout_create::{self, Base, checkout_dir_name, checkout_root, select_base};
 use crate::checkout_gate::{Principal, admit};
 use crate::checkout_tools::clone_input_schema;
-use crate::effects::CreateEffects;
+use crate::effects::{CreateEffects, IsolationMarkerFailure, snapshot_isolation_metadata};
 use files::{Destination, Owned};
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -328,15 +328,20 @@ async fn populate(
     confirm_path(owned, path)?;
     if source == "local" {
         checkpoint(&plan.pool, cancelled).await?;
-        let source_path = plan.repo.clone();
-        let guard = tokio::task::spawn_blocking(move || metadata_guard(&source_path))
+        let snapshot = snapshot_isolation_metadata(plan.project, &plan.repo)
             .await
-            .map_err(|_| Failure::plain("Project metadata is unavailable"))??;
-        if let Some(_guard) = guard {
+            .map_err(|failure| match failure {
+                IsolationMarkerFailure::Metadata(refusal) => metadata_failure(refusal),
+                _ => Failure::plain(format!(
+                    "Failed to write isolation marker: {}",
+                    failure.message(path)
+                )),
+            })?;
+        if let Some(snapshot) = snapshot {
             checkpoint(&plan.pool, cancelled).await?;
             confirm_path(owned, path)?;
             plan.effects
-                .isolation_marker(plan.project, &plan.repo, path, &base.commit)
+                .isolation_marker(plan.project, &plan.repo, path, &base.commit, snapshot)
                 .await
                 .map_err(|error| {
                     Failure::plain(format!("Failed to write isolation marker: {error}"))
@@ -359,17 +364,6 @@ async fn populate(
         "index_source": source,
         "message": format!("Created clone at {}", path.display()),
     }))
-}
-
-fn metadata_guard(path: &Path) -> Result<Option<MetadataGuard>, Failure> {
-    match std::fs::symlink_metadata(path.join(".gobby")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        _ => {}
-    }
-    let guard =
-        project_metadata::lock(path, project_metadata::MAX_LOCK_WAIT).map_err(metadata_failure)?;
-    guard.read_bounded(1024 * 1024).map_err(metadata_failure)?;
-    Ok(Some(guard))
 }
 
 fn metadata_failure(refusal: MetadataRefusal) -> Failure {

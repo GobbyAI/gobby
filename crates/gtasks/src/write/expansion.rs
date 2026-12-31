@@ -488,7 +488,8 @@ async fn apply_in(
             column::<String>(&row, 0)?
         )));
     }
-    expansion_runs::append_log(tx, run.id, "Applying compiled expansion", json!({})).await?;
+    expansion_runs::append_log(tx, run.id, "info", "Applying compiled expansion", json!({}))
+        .await?;
 
     // New children need an open parent: an apply to a task that closed with its last child resumes
     // the work.
@@ -644,6 +645,7 @@ async fn apply_in(
     expansion_runs::append_log(
         tx,
         run.id,
+        "info",
         "Expansion apply completed",
         json!({"created_count": created_count, "multi_phase": multi_phase}),
     )

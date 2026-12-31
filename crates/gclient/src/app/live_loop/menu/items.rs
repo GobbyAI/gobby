@@ -119,7 +119,7 @@ fn move_targets(
 /// A pane's context menu items, in order: rename, clear the
 /// label it has, swap with the focused pane when it is another pane, the
 /// splits, zoom or unzoom by the active tab, respond while an attention entry
-/// blocks on it, copy mode, the right-click passthrough flip, close.
+/// blocks on it, copy mode, right-click passthrough, wake policy, close.
 pub(super) fn pane_items<W: WorkspaceView>(ws: &W, chrome: &Chrome, pane: PaneId) -> Vec<MenuItem> {
     let state = ws.pane(pane);
     let zoomed = chrome.is_zoomed();
@@ -159,6 +159,13 @@ pub(super) fn pane_items<W: WorkspaceView>(ws: &W, chrome: &Chrome, pane: PaneId
         item(
             passthrough_label(state),
             MenuAction::TogglePassthrough(pane),
+        ),
+        item(
+            "No wakes",
+            MenuAction::LoadPaneWakePolicy {
+                pane,
+                request: None,
+            },
         ),
         item("Close", MenuAction::Act(Action::ClosePane)),
     ]);

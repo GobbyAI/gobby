@@ -2,9 +2,12 @@
 //! group's order where the agents family runs Native, and the worker keeps the step elsewhere
 //! and on code defaults.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use gobby_core::bootstrap::RouteBackend;
 
 use super::{HUB_BOOTSTRAP, NODE_BOOTSTRAP, SegmentSpec, lease_home, unused};
+use crate::front_door::registry::{FAMILIES, activation_plan};
 use crate::periodic::natives::{NATIVE_STEPS, NativeEntry};
 use crate::periodic::registry::Registry;
 use crate::periodic::steps::groups;
@@ -22,6 +25,21 @@ fn registration() -> &'static NativeEntry {
         panic!("expected one {STEP} registration, got {}", entries.len());
     };
     entry
+}
+
+/// The registered agents route is what opens the family gate of the agents steps: closed on
+/// compiled defaults, open under a Native route.
+#[test]
+fn the_agents_route_opens_the_family_gate() {
+    let open = |routes: &BTreeMap<String, RouteBackend>| {
+        super::super::native_families(&activation_plan(FAMILIES, routes)).contains("agents")
+    };
+
+    assert!(!open(&BTreeMap::new()));
+    assert!(open(&BTreeMap::from([(
+        "agents".to_owned(),
+        RouteBackend::Native
+    )])));
 }
 
 /// The monitor group's steps in order, each with whether a native owner runs it.

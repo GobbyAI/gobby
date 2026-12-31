@@ -39,6 +39,8 @@ const HELD_BACK: &[(&str, &str)] = &[
     ("tool-result-cleanup", "tool-result-cleanup"),
     ("agent-monitor", "terminal-run-sessions"),
     ("agent-monitor", "dispatch-mutex-refresh"),
+    ("agent-monitor", "reconcile-pending-terminations"),
+    ("agent-monitor", "initialization-timeout"),
     #[cfg(unix)]
     ("agent-monitor", "acknowledged-stale-sweep"),
     ("zombie-message-cleanup", "zombie-message-cleanup"),

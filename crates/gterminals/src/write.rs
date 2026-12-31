@@ -37,6 +37,7 @@ pub use held::{AdmittedWrite, PromptIdentity, RowCheck};
 use wake_dispatch::dispatch_wake;
 
 mod held;
+mod sequence;
 pub mod verified_submit;
 mod wake_dispatch;
 
@@ -354,8 +355,6 @@ pub struct SequenceReport {
     pub result: Result<Outcome, Refusal>,
 }
 
-type Stop = (Option<usize>, Result<Outcome, Refusal>);
-
 #[derive(Debug, Clone)]
 pub struct WakeRequest {
     pub result_id: String,
@@ -439,110 +438,6 @@ impl Coordinator {
     pub async fn write(&self, request: WriteRequest) -> Result<Outcome, Refusal> {
         let held = self.acquire(request.terminal_id).await;
         self.write_held(&held, request).await
-    }
-
-    /// One logical action as ordered steps under the terminal lock. It stops
-    /// at the first step that is not delivered and reports that step.
-    ///
-    /// `latch: false` skips the write-ahead latch for an action whose steps are
-    /// idempotent on the terminal, such as a composer drain; quarantine still
-    /// applies to it.
-    pub async fn run_sequence(&self, request: SequenceRequest) -> SequenceReport {
-        let _held = self.acquire(request.terminal_id).await;
-        let (step, result) = match self.sequence_locked(&request).await {
-            Ok(outcome) => (None, Ok(outcome)),
-            Err(stop) => stop,
-        };
-        SequenceReport { step, result }
-    }
-
-    async fn sequence_locked(&self, request: &SequenceRequest) -> Result<Outcome, Stop> {
-        let id = request.terminal_id;
-        let key = request.action_key.as_str();
-        let preflight = |error| (None, Err(error));
-        for (index, step) in request.steps.iter().enumerate() {
-            if let SequenceStep::Write(step) = step
-                && let Some(failure) = invalid_key(step.kind, &step.payload)
-            {
-                return Err((Some(index), Err(Refusal::Write(failure))));
-            }
-        }
-        let terminal = self.require(id).await.map_err(preflight)?;
-        refuse_pending_launch(&terminal, request.origin).map_err(preflight)?;
-        if let Some(blocked) = blocked_automatic(&terminal, key, request.origin) {
-            return Ok(blocked);
-        }
-        let runtime = self.runtime_for(&terminal).map_err(preflight)?;
-        if request.latch {
-            self.revalidate(id, request.origin, request.lease)
-                .await
-                .map_err(preflight)?;
-            self.persist(id, key, request.origin, None, None, None)
-                .await
-                .map_err(preflight)?;
-        }
-        let mut dispatched = false;
-        for (index, step) in request.steps.iter().enumerate() {
-            let step = match step {
-                SequenceStep::Delay(delay) => {
-                    tokio::time::sleep(*delay).await;
-                    continue;
-                }
-                SequenceStep::Write(step) => step,
-            };
-            if let Err(refusal) = self.revalidate(id, request.origin, request.lease).await {
-                return Err(self.stop(id, key, !dispatched, index, refusal).await);
-            }
-            if !request.fence.as_ref().is_none_or(Fence::holds) {
-                return Err(self
-                    .stop(id, key, !dispatched, index, Refusal::RetiredToken)
-                    .await);
-            }
-            let stage = if dispatched {
-                Stage::Partial
-            } else {
-                Stage::None
-            };
-            if let Err(failure) = self.check_authority(stage) {
-                // The latch stays: a lost lease cannot clear it.
-                return Err(self
-                    .stop(id, key, false, index, Refusal::Write(failure))
-                    .await);
-            }
-            let result = runtime.write(&terminal, step).await;
-            let earlier = dispatched;
-            dispatched = true;
-            match result {
-                Ok(Delivery::Delivered) => {}
-                Ok(Delivery::Uncertain { detail }) => {
-                    return Err((Some(index), Ok(Outcome::Uncertain { detail })));
-                }
-                Err(failure) => {
-                    let release = !earlier && failure.stage == Stage::None;
-                    return Err(self
-                        .stop(id, key, release, index, Refusal::Write(failure))
-                        .await);
-                }
-            }
-        }
-        self.clear(id, key).await.map_err(preflight)?;
-        Ok(Outcome::Delivered)
-    }
-
-    /// A refusal ends the sequence; its latch is released only when no step
-    /// could have emitted bytes.
-    async fn stop(
-        &self,
-        id: Uuid,
-        key: &str,
-        release: bool,
-        index: usize,
-        refusal: Refusal,
-    ) -> Stop {
-        if release && let Err(error) = self.clear(id, key).await {
-            return (Some(index), Err(error));
-        }
-        (Some(index), Err(refusal))
     }
 
     /// Latches and orders one bounded native-host wake batch. Each target's

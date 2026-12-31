@@ -1,9 +1,16 @@
 mod mcp_server;
+mod node_dispatch;
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("mcp-server")) {
-        mcp_server::launch(args);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("mcp-server") => mcp_server::launch(args),
+        Some("node") => {
+            if let Some(status) = node_dispatch::dispatch(args) {
+                std::process::exit(status);
+            }
+        }
+        _ => {}
     }
 
     if let Err(err) = gobby_client::startup::run() {

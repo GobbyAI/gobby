@@ -5,12 +5,13 @@ use std::collections::HashSet;
 use std::fmt;
 
 use gobby_core::config::regex_cap::{self, KEY as REGEX_CAP_KEY};
-use gobby_core::postgres_pool::{Pool, Transaction as PoolTransaction, TransactionError};
+use gobby_core::postgres_pool::{Transaction as PoolTransaction, TransactionError};
 use serde_json::Value;
 use tokio_postgres::{Error, Row};
 
 use super::BUNDLED_TAG;
 use super::revisions::{database_error, pool_database_error, touch_revision_in_pool};
+use super::store_handle::StoreHandle;
 use crate::agent_model::python::repr;
 
 const PROJECT_IMPORT_TAG: &str = "project-workflow-import";
@@ -127,15 +128,15 @@ fn has_tag(tags: Option<&str>, tag: &str) -> bool {
 }
 
 pub(super) async fn bundled_collision(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     name: &str,
     tag: &str,
 ) -> Result<bool, TransactionError> {
     if tag == BUNDLED_TAG {
         return Ok(false);
     }
-    let row = pool
-        .transaction(None, async |txn| {
+    let row = store
+        .transaction(async |txn| {
             txn.query_opt(
                 "SELECT tags::text FROM rule_definitions
              WHERE name = $1 AND project_id IS NULL AND deleted_at IS NULL",
@@ -148,13 +149,13 @@ pub(super) async fn bundled_collision(
 }
 
 pub(super) async fn publish(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     mut rule: RuleWrite<'_>,
     extract: RegexExtractor,
 ) -> Result<Publication, PublishError> {
     let body = rule.definition.body.to_string();
     let sources = rule.sources.map(Value::to_string);
-    let committed = pool.transaction(None, async |txn| {
+    let committed = store.transaction(async |txn| {
     let existing = txn
         .query_opt(
             "SELECT id::text, project_id::text, source, tags::text, deleted_at IS NOT NULL
@@ -246,10 +247,9 @@ pub(super) async fn publish(
         Ok(publication) => return Ok(publication),
         Err(tags) => tags,
     };
-    pool.transaction(None, async |txn| {
-        insert(txn, &rule, &body, &sources, &tags).await
-    })
-    .await?;
+    store
+        .transaction(async |txn| insert(txn, &rule, &body, &sources, &tags).await)
+        .await?;
     Ok(Publication::Created)
 }
 
@@ -409,14 +409,14 @@ pub fn collect_regex_fields<'a>(
 }
 
 pub(super) async fn retire_missing(
-    pool: &Pool,
+    store: StoreHandle<'_, '_>,
     on_disk: &HashSet<(String, Option<String>)>,
     tag: &str,
     project_id: Option<&str>,
     orphaned: &mut usize,
 ) -> Result<(), TransactionError> {
-    let rows = pool
-        .transaction(None, async |txn| {
+    let rows = store
+        .transaction(async |txn| {
             txn.query(
                 "SELECT id::text, name, project_id::text, updated_at::text
              FROM rule_definitions
@@ -434,8 +434,8 @@ pub(super) async fn retire_missing(
         }
         let id: &str = row.get(0);
         let stamp: &str = row.get(3);
-        let count = pool
-            .transaction(None, async |txn| {
+        let count = store
+            .transaction(async |txn| {
                 let count = txn
                     .execute(
                         "UPDATE rule_definitions

@@ -7,6 +7,7 @@ use anyhow::{anyhow, Result};
 use gobby_client::command::operator::OperatorOutput;
 use gobby_client::command::operator_dispatch::{run, OperatorContext};
 use gobby_core::api_key_format;
+use gobby_core::pid_file::{claim_pid_file, PidFileClaim, Role};
 use serde_json::json;
 
 use super::config_verb::{text, OperatorProgram};
@@ -21,6 +22,7 @@ const KEYS: &str = "/api/auth/keys";
 const STATUS: &str = "/api/auth/status";
 
 struct KeyFixture {
+    _claim: PidFileClaim,
     _home: tempfile::TempDir,
     daemon: MockDaemon,
     context: OperatorContext,
@@ -32,6 +34,8 @@ struct KeyFixture {
 impl KeyFixture {
     async fn new() -> Result<Self> {
         let home = tempfile::tempdir()?;
+        let claim = claim_pid_file(&home.path().join("gobby.pid"), Role::Daemon)?
+            .ok_or_else(|| anyhow!("fixture daemon PID file unavailable"))?;
         let current = api_key_format::encode(&[31; 32]);
         let successor = api_key_format::encode(&[32; 32]);
         let daemon = MockDaemon::start(&current).await;
@@ -54,6 +58,7 @@ impl KeyFixture {
             daemon_url: Some(daemon.url().to_owned()),
         };
         Ok(Self {
+            _claim: claim,
             _home: home,
             daemon,
             context,

@@ -65,6 +65,8 @@ pub struct OperatorIoInputs {
     pub telegram_adapter: Option<Arc<TelegramAdapterBuilder>>,
     /// The chat behind comms sessions. Without one, no press answers a decision.
     pub chat_backend: Option<Arc<ChatRuntime>>,
+    /// Speech supplied by the native daemon for completed Telegram replies.
+    pub telegram_reply_speech: Option<Arc<dyn super::chat_sessions::TelegramReplySpeech>>,
     /// Where the browser hears that messages changed. Without one, nobody is told.
     pub publisher: Option<Arc<dyn FramePublisher>>,
 }
@@ -388,8 +390,7 @@ impl OperatorIo for NativeOperator {
             let file = tokio::task::spawn_blocking(move || open_transcript(&roots, &path))
                 .await
                 .map_err(|_| StoreError::Insert)?;
-            let start = self.bindings.attachment_start(session);
-            Ok(file.map(|file| (file, start.map_or(0, |start| start.offset))))
+            Ok(file.map(|file| (file, self.bindings.attachment_mirror_offset(session))))
         })
     }
 

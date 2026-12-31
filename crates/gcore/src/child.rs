@@ -37,12 +37,16 @@ pub use env::{
     is_drive_relative, resolve_executable,
 };
 pub use owned::{OwnedChild, OwnerLoss, StdioSpec, Watchdog};
+#[cfg(unix)]
+pub use run::run_cooperative;
 pub use run::{
     CancelSignal, Capture, Captured, ChildError, ChildSpec, Cleanup, LeaderExit, RunOutcome,
     RunSpec, SpawnFailure, StopLadder, run, run_blocking, run_blocking_cancellable,
     run_with_checked_stdin,
 };
 pub use staged::{LinePredicate, StageCause, StagedInput, run_staged};
+#[cfg(all(unix, feature = "acp-client"))]
+pub(crate) use unix::peer_pid;
 #[cfg(unix)]
 pub use unix::wait_child_exit_unreaped;
 pub use watchdog::{FRAME_LIMIT, WATCHDOG_ARG, WATCHDOG_REFUSED, dispatch_watchdog};

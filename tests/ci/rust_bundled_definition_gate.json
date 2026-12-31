@@ -1,4 +1,8 @@
 {
   "system_definitions": ["default", "expand-task", "expansion-qa"],
-  "bundled_tree_readers": ["gworkflows/src/condition/helpers/definition_pins.rs"]
+  "bundled_tree_readers": {
+    "gtasks/src/landing/policy.rs": "Matches a landed path against the agents directory to pick its activation class, as landing_policy.py does. It names no definition.",
+    "gtasks/tests/land_commit_tool.rs": "Lands synthetic files under the agents directory to test that activation class. It names no bundled definition.",
+    "gworkflows/src/condition/helpers/definition_pins.rs": "Recognizes the tree's path in source text to find new pins of bundled definitions. It names no definition."
+  }
 }

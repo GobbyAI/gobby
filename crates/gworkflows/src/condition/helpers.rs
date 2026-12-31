@@ -559,7 +559,7 @@ pub(crate) fn call_checkout_write_paths_match<B: NodeCheckoutBackend>(
     let mut host = PathHost::default();
     if pattern_text.starts_with("~/") {
         host.resolved_home = reads
-            .hub_home()
+            .delivery_home()
             .map_err(Fault::from)?
             .ok_or(HelperError::Exception)?;
     }

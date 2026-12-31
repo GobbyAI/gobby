@@ -14,7 +14,9 @@ use futures_util::{
 };
 use gobby_core::{
     config::QdrantConfig,
-    embedding_generation::{EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration},
+    embedding_generation::{
+        EmbeddingGenerationSnapshot, EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration,
+    },
     family::ConfigEpochPublisher,
     postgres_pool::Pool,
     qdrant::{self, QdrantError},
@@ -152,7 +154,7 @@ impl ToolEmbeddingFill {
             return SearchState::Unavailable;
         };
         let present = count_existing_points(&serving, qdrant, &tools).await;
-        if !self.is_current(&serving) {
+        if !self.is_current(&serving).await {
             return SearchState::Unavailable;
         }
         match present {
@@ -213,7 +215,7 @@ impl ToolEmbeddingFill {
             let present =
                 count_existing_points(&serving, qdrant.clone(), std::slice::from_ref(&tool))
                     .await?;
-            if !self.is_current(&serving) {
+            if !self.is_current(&serving).await {
                 return Err(FillError::Unavailable);
             }
             if present != 0 {
@@ -294,22 +296,24 @@ impl ToolEmbeddingFill {
             .collect())
     }
 
-    /// The serving generation and the vector service of the same configuration epoch.
+    /// The serving generation and the current vector service.
     async fn services(&self) -> Result<(Arc<ServingGeneration>, QdrantConfig), FillError> {
         // `current` answers only while the lease serves.
         let serving = self.slot.current().ok_or(FillError::Unavailable)?;
-        let epoch = self.config.current();
-        if epoch.revision != serving.binding.revision {
+        if !self.is_current(&serving).await {
             return Err(FillError::Unavailable);
         }
+        let epoch = self.config.current();
         let qdrant = active_qdrant(&epoch, self.credentials.as_deref())
             .await
             .map_err(|_| FillError::Unavailable)?;
         Ok((serving, qdrant))
     }
 
-    fn is_current(&self, serving: &Arc<ServingGeneration>) -> bool {
-        self.config.current().revision == serving.binding.revision
+    async fn is_current(&self, serving: &Arc<ServingGeneration>) -> bool {
+        EmbeddingGenerationSnapshot::read(&self.pool)
+            .await
+            .is_ok_and(|snapshot| snapshot.verify_serving(&serving.binding).is_ok())
             && self
                 .slot
                 .current()

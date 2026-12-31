@@ -10,9 +10,11 @@ use gobby_core::acp::codex::{
 };
 use gobby_core::acp::{
     ChildEnvironment, ClientError, SandboxOptions, SandboxPrepare, SandboxRequest, SessionId,
+    SupervisorCommand,
 };
 use gobby_core::child::{BASE_ENV_ALLOW, EnvPolicy, compose_env};
 use serde_json::json;
+use tokio::time::Instant;
 
 use super::Authority;
 use super::approvals::Approvals;
@@ -23,6 +25,7 @@ use crate::ws_turn::TurnIdentity;
 #[derive(Clone, Default)]
 pub(super) struct ProcessConfig {
     pub(super) executable: PathBuf,
+    pub(super) supervisor: Option<SupervisorCommand>,
     pub(super) sandbox_prepare: Option<SandboxPrepare>,
     pub(super) parent_env: Option<ChildEnvironment>,
 }
@@ -44,14 +47,38 @@ pub(super) enum ConnectFailure {
 }
 
 impl Connection {
-    pub(super) async fn stop(&self) -> Result<(), ClientError> {
+    pub(super) async fn stop(&self, deadline: Option<Instant>) -> Result<(), ClientError> {
         #[cfg(test)]
         if self.refuse_next_stop.swap(false, Ordering::AcqRel) {
             return Err(ClientError::Io(std::io::Error::other(
                 "fixture stop refused",
             )));
         }
-        self.client.stop().await
+        stop_client(&self.client, deadline).await
+    }
+}
+
+pub(super) async fn stop_client(
+    client: &CodexClient,
+    deadline: Option<Instant>,
+) -> Result<(), ClientError> {
+    if let Some(deadline) = deadline {
+        client.stop_serving(deadline).await
+    } else {
+        client.stop().await
+    }
+}
+
+async fn retire_failed(client: CodexClient, cancel: &ConnectCancel) -> ConnectFailure {
+    let stopped = tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        result = client.stop() => result.is_ok(),
+    };
+    if stopped {
+        ConnectFailure::Unavailable
+    } else {
+        ConnectFailure::Unreaped(Box::new(client))
     }
 }
 
@@ -67,6 +94,10 @@ impl ProcessConfig {
         if !self.executable.is_absolute() || cancel.is_cancelled() {
             return Err(ConnectFailure::Unavailable);
         }
+        let supervisor = self
+            .supervisor
+            .as_ref()
+            .ok_or(ConnectFailure::Unavailable)?;
         let cwd = tokio::fs::canonicalize(&launch.cwd)
             .await
             .map_err(|_| ConnectFailure::Unavailable)?;
@@ -154,9 +185,21 @@ impl ProcessConfig {
         let authority = Authority::new(cwd_text.into(), resume.clone(), sandbox);
         let approvals = Arc::new(Approvals::default());
         // Permit approval decisions in fake-provider tests until the live wire is verified.
-        let client = CodexClient::connect(options, approvals.callbacks(cfg!(all(test, unix))))
-            .await
-            .map_err(|_| ConnectFailure::Unavailable)?;
+        let (mut client, initialize) = CodexClient::spawn_supervised(
+            options,
+            approvals.callbacks(cfg!(all(test, unix))),
+            supervisor,
+        )
+        .await
+        .map_err(|_| ConnectFailure::Unavailable)?;
+        let initialized = tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            result = initialize.run(&mut client) => result.is_ok(),
+        };
+        if !initialized {
+            return Err(retire_failed(client, cancel).await);
+        }
         client.register_notification_observer("thread/settings/updated", authority.observer());
         client.register_notification_observer("item/started", approvals.file_observer());
         let thread_options = CodexThreadOptions {
@@ -198,9 +241,6 @@ impl ProcessConfig {
                 refuse_next_stop: AtomicBool::new(false),
             });
         }
-        match client.stop().await {
-            Ok(()) => Err(ConnectFailure::Unavailable),
-            Err(_) => Err(ConnectFailure::Unreaped(Box::new(client))),
-        }
+        Err(retire_failed(client, cancel).await)
     }
 }

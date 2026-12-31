@@ -23,11 +23,6 @@ use gobby_core::falkor::GraphClient;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::front_door::FrontDoor;
-use gobby_daemon::lifecycle::worker_handshake::RunnerMode;
-use gobby_daemon::mcp::routing::ToolKey;
-use gobby_daemon::mcp::surface::GatewayMount;
-use gobby_daemon::startup::StartForm;
-use gobby_daemon::startup::readiness::{ProbeError, ReadinessConfig, ReadinessProbes};
 use gobby_daemon::state::NodeServices;
 use gobby_runtime::config_write::{ConfigWrite, commit};
 use gobby_runtime::secrets::SecretStore;
@@ -52,7 +47,6 @@ const MEMORY_LEDGER: &str =
 const REMAINDER_LEDGER: &str =
     include_str!("../../../docs/contracts/parity-ledger-status.d/remainder.json");
 const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/contracts/v3");
-const CHILD_TEST: &str = "memory_native::no_worker_child";
 const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const INLINE_MEMORY: &str = "Saffron kestrel archive review memory fixture";
@@ -102,9 +96,14 @@ class ReplayEvidence(httpx.HTTPTransport):
         self.exchange = {"status": None}
         self.seeded_read = None
         self.seeded_read_verified = False
+        self.project_scope = None
 
     def handle_request(self, request):
         self.exchange = {"method": request.method, "path": request.url.path, "status": None}
+        if self.project_scope is not None:
+            requests, project_id = self.project_scope
+            if (request.method, request.url.path) in requests:
+                request.headers["x-gobby-project-id"] = project_id
         if self.seeded_read is not None and request.method == "POST":
             path, kind, project_id, database_url = self.seeded_read
             if request.url.path == path:
@@ -238,6 +237,13 @@ refusal_tables = (
     ("memory_dream_snapshots", ["id"]),
     ("memory_crossrefs", ["source_id", "target_id"]),
 )
+project_scoped_tools = {
+    "create_memory", "delete_memory", "move_memory", "restore_memory", "update_memory",
+    "promote_memory_to_global", "demote_memory_from_global", "restore_memories",
+    "list_check_keys", "recall_review_context", "recall_review_lessons_by_class",
+    "recall_review_lessons_for_files", "record_review_lesson", "retire_review_lesson",
+    "densify_knowledge_graph_cooccurrence", "recluster_knowledge_graph_entities",
+}
 for path in paths:
     case = json.loads(Path(path).read_text())
     name = case["name"]
@@ -361,22 +367,19 @@ for path in paths:
                     step = seed.get("http")
                     if step is not None and step.get("credential") == "session:caller":
                         step["credential"] = mcp_caller
-        expected_refusal = None
         if mcp_caller in {"api_key:minted", "cookie:caller"} and case["kind"] == "mcp":
-            tool = case["invocation"]["tool"]
-            if tool in {
-                "create_memory", "delete_memory", "move_memory", "restore_memory",
-                "promote_memory_to_global", "demote_memory_from_global",
-            }:
-                expected_refusal = "Memory write policy refused"
-            elif tool == "search_knowledge_graph":
-                expected_refusal = "Memory reads require a verified project"
-            if expected_refusal is not None:
-                case["response"] = {"success": False, "error": expected_refusal}
-                case["normalizers"] = {}
-                case["db_delta"] = []
-                case["side_effects"] = []
-            elif tool == "review_task_memories":
+            invocation = case["invocation"]
+            tool = invocation["tool"]
+            if name == f"memory_mcp_{tool}_ok" and tool in project_scoped_tools:
+                # Replay the original session's project for both the call and its HTTP seeds.
+                requests = {("POST", f"/api/mcp/{invocation['server']}/tools/{tool}")}
+                requests.update(
+                    (step["method"], step["path"])
+                    for seed in case.get("seed", [])
+                    if (step := seed.get("http")) is not None
+                )
+                evidence.project_scope = (requests, case_project_id(name))
+            if tool == "review_task_memories":
                 case["response"] = {
                     "success": False,
                     "error": "missing_session_identity",
@@ -388,7 +391,10 @@ for path in paths:
                 case["response"]["result"]["project_id"] = PERSONAL_PROJECT_ID
             elif tool == "memory_stats":
                 case["response"]["result"]["stats"]["project_id"] = None
-            elif tool == "surface_memories":
+            elif name == "memory_mcp_create_memory_ok":
+                # This replay replaces the recording session with an unbound operator.
+                case["response"]["result"]["memory"]["created_by_agent"] = None
+            elif tool == "surface_memories" and mcp_caller == "cookie:caller":
                 case["response"]["result"].pop("reshow_after_injections", None)
         expected = case["response"]
         refused = (
@@ -465,9 +471,6 @@ for path in paths:
             if verdict.pointer is not None:
                 result["expected"] = receipt_value(case, verdict.pointer)
                 result["observed"] = receipt_value(actual, verdict.pointer)
-            if (expected_refusal is not None and response.get("success") is False
-                    and response.get("error") == expected_refusal):
-                result = {"outcome": "passed"}
             expected_tags = sorted(tag for tag in case.get("tags", []) if tag.startswith(OBSERVED_TAG_PREFIX))
             if check_no_write and any(any(delta.values()) for delta in observed["db_delta"][-len(refusal_tables):]):
                 result["outcome"] = "refusal_changed_memory_rows"
@@ -487,6 +490,13 @@ for path in paths:
                 and response.get("body") == {"detail": "Not Found"}
             ):
                 result["outcome"] = "unclaimed_memory_http"
+        if (result["outcome"] == "passed" and mcp_caller == "api_key:minted"
+                and name == "memory_mcp_densify_knowledge_graph_cooccurrence_ok"):
+            with httpx.Client(base_url=url, timeout=20, trust_env=False) as client:
+                projectless = send_mcp_rest(client, case["invocation"], operator=operator)
+            if (projectless.get("success") is not True
+                    or projectless.get("result", {}).get("project_id", "missing") is not None):
+                result["outcome"] = "operator_projectless_densify_scope"
     except Exception as error:
         frames = traceback.extract_tb(error.__traceback__)
         seed = any(frame.name in {"seed_http", "send_seed_http"} for frame in frames)
@@ -1063,22 +1073,6 @@ fn replay_recorded_cases(
     Ok(failures)
 }
 
-struct IsolatedProbes;
-
-impl ReadinessProbes for IsolatedProbes {
-    async fn postgres(&self) -> Result<bool, ProbeError> {
-        Ok(true)
-    }
-
-    async fn qdrant(&self, _url: &str) -> bool {
-        true
-    }
-
-    async fn falkor(&self, _config: &ReadinessConfig, _graph: &str) -> bool {
-        true
-    }
-}
-
 pub(super) struct MemoryDependencies {
     runtime: tokio::runtime::Runtime,
     server: tokio::task::JoinHandle<()>,
@@ -1421,30 +1415,38 @@ fn dependency_routes(vectors: Arc<Mutex<MemoryCollection>>) -> Router {
 }
 
 #[test]
-#[ignore = "launched by the isolated memory serve acceptance test"]
-fn no_worker_child() -> Result<()> {
-    ensure!(std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"));
-    ensure!(
-        std::env::var_os("GOBBY_HOME").as_deref() == Some(std::env::current_dir()?.as_os_str())
-    );
-    ensure!(Path::new(".memory-no-worker-fixture").is_file());
-    gobby_daemon::logging::install_pre_config();
-    let native_tools: Vec<_> = OWNED_ROWS
-        .iter()
-        .flat_map(|(_, rows)| rows.iter())
-        .filter_map(|row| row.strip_prefix("MCP "))
-        .map(|key| {
-            let (server, tool) = key.split_once(':').expect("memory server and tool key");
-            ToolKey::new(server, tool)
-        })
-        .collect();
-    gobby_daemon::serve::run_form_with_native_tools(
-        StartForm::NoWorker,
-        RunnerMode::Rust,
-        GatewayMount::Native,
-        &native_tools,
-        |_| IsolatedProbes,
-    )?;
+fn no_worker_fixture_rejects_unsafe_homes_before_serving() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let other_home = tempfile::tempdir()?;
+    // Even the regular serve fixture must stop at config parsing in this home.
+    fs::write(home.path().join("bootstrap.yaml"), "[")?;
+    fs::write(other_home.path().join("bootstrap.yaml"), "[")?;
+
+    let fixture = crate::common::rust_serve();
+    let mut unprotected = fixture_command(&fixture, home.path());
+    unprotected.env_remove("GOBBY_TEST_PROTECT");
+    let mut mismatched_home = fixture_command(&fixture, home.path());
+    mismatched_home.env("GOBBY_HOME", other_home.path());
+    let missing_marker = fixture_command(&fixture, home.path());
+
+    for (mut command, diagnostic) in [
+        (
+            unprotected,
+            "Memory no-worker fixture requires test protection",
+        ),
+        (
+            mismatched_home,
+            "Memory no-worker fixture home must match its working directory",
+        ),
+        (missing_marker, "missing Memory no-worker fixture marker"),
+    ] {
+        let output = command.arg("memory-no-worker").output()?;
+        assert!(
+            !output.status.success()
+                && String::from_utf8_lossy(&output.stderr).contains(diagnostic),
+            "the fixture must refuse before reading the bootstrap: {diagnostic}"
+        );
+    }
     Ok(())
 }
 
@@ -1468,13 +1470,21 @@ impl NoWorker {
         bootstrap["front_door"]["routes"]["memory"] = json!("native");
         fs::write(bootstrap_path, serde_json::to_vec(&bootstrap)?)?;
         fs::write(root.path().join("machine_id"), SEED_MACHINE_ID)?;
-        fs::write(root.path().join(".memory-no-worker-fixture"), [])?;
+        let native_tools: Vec<_> = OWNED_ROWS
+            .iter()
+            .flat_map(|(_, rows)| rows.iter())
+            .filter_map(|row| row.strip_prefix("MCP "))
+            .collect();
+        fs::write(
+            root.path().join(".memory-no-worker-fixture"),
+            serde_json::to_vec(&native_tools)?,
+        )?;
         configure(&root)?;
 
-        let mut command = fixture_command(&std::env::current_exe()?, root.path());
+        let mut command = fixture_command(&crate::common::rust_serve(), root.path());
         assert_fixture_isolation(&root, &command);
         let child = command
-            .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
+            .arg("memory-no-worker")
             .stdin(Stdio::null())
             .stdout(File::create(root.path().join("memory-serve.stdout"))?)
             .stderr(File::create(root.path().join("memory-serve.stderr"))?)
@@ -1888,7 +1898,7 @@ fn replay_without_worker(
 
 fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
     let failures = if let ReplayScope::Matrix(caller) = scope {
-        replay_workerless_groups(hub, caller)?
+        replay_workerless_groups(hub, caller, None)?
     } else {
         let database =
             ready_database().context("Memory replay requires the isolated test database")?;
@@ -1915,8 +1925,12 @@ fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
             invalidate.then_some(&*dependencies.vectors),
         )?
     };
+    assert_workerless_receipts(&failures)
+}
+
+fn assert_workerless_receipts(failures: &[Value]) -> Result<()> {
     let mut counts = BTreeMap::new();
-    for receipt in &failures {
+    for receipt in failures {
         let outcome = receipt["outcome"]
             .as_str()
             .context("memory receipt outcome")?;
@@ -1929,11 +1943,36 @@ fn assert_workerless_replay(hub: bool, scope: ReplayScope<'_>) -> Result<()> {
     Ok(())
 }
 
-fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value>> {
+const HUB_API_KEY_GROUPS: [&str; 4] = [
+    "memory/mcp",
+    "memory/mcp_global",
+    "memory/mcp_reindex",
+    "memory/mcp_stats",
+];
+
+fn replay_workerless_groups(
+    hub: bool,
+    caller: Option<&str>,
+    only_group: Option<&str>,
+) -> Result<Vec<Value>> {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = checkout_python(&repo);
+    let mut groups = recorder_groups(ReplayScope::Matrix(caller))?;
+    if let Some(selected) = only_group {
+        let group_names: BTreeSet<_> = groups.iter().map(|(group, _)| group.as_str()).collect();
+        let expected: BTreeSet<_> = HUB_API_KEY_GROUPS.into_iter().collect();
+        ensure!(
+            group_names == expected,
+            "API-key rows must cover all recorder groups"
+        );
+        groups.retain(|(group, _)| group == selected);
+        ensure!(
+            groups.len() == 1,
+            "missing API-key recorder group {selected}"
+        );
+    }
     let mut failures = Vec::new();
-    for (group, names) in recorder_groups(ReplayScope::Matrix(caller))? {
+    for (group, names) in groups {
         let database =
             ready_database().context("Memory replay requires the isolated test database")?;
         let database_url = database.url();
@@ -1972,72 +2011,108 @@ fn replay_workerless_groups(hub: bool, caller: Option<&str>) -> Result<Vec<Value
 
 #[test]
 fn workerless_hub_session() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(None))
+    assert_workerless_replay(true, ReplayScope::Matrix(None))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_managed_agent() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(Some("agent_run:caller")))
+    assert_workerless_replay(true, ReplayScope::Matrix(Some("agent_run:caller")))?;
+    Ok(())
+}
+
+fn replay_hub_api_key_group(group: &str) -> Result<Vec<Value>> {
+    replay_workerless_groups(true, Some("api_key:minted"), Some(group))
 }
 
 #[test]
-fn workerless_hub_api_key() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(Some("api_key:minted")))
+fn workerless_hub_api_key_mcp() -> Result<()> {
+    let failures = replay_hub_api_key_group("memory/mcp")?;
+    assert_workerless_receipts(&failures)
+}
+
+#[test]
+fn workerless_hub_api_key_mcp_global() -> Result<()> {
+    let failures = replay_hub_api_key_group("memory/mcp_global")?;
+    assert_workerless_receipts(&failures)
+}
+
+#[test]
+fn workerless_hub_api_key_mcp_reindex() -> Result<()> {
+    let failures = replay_hub_api_key_group("memory/mcp_reindex")?;
+    assert_workerless_receipts(&failures)
+}
+
+#[test]
+fn workerless_hub_api_key_mcp_stats() -> Result<()> {
+    let failures = replay_hub_api_key_group("memory/mcp_stats")?;
+    assert_workerless_receipts(&failures)
 }
 
 #[test]
 fn workerless_hub_cookie() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Matrix(Some("cookie:caller")))
+    assert_workerless_replay(true, ReplayScope::Matrix(Some("cookie:caller")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_session() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(None))
+    assert_workerless_replay(false, ReplayScope::Matrix(None))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_managed_agent() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(Some("agent_run:caller")))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("agent_run:caller")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_api_key() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(Some("api_key:minted")))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("api_key:minted")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_cookie() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Matrix(Some("cookie:caller")))
+    assert_workerless_replay(false, ReplayScope::Matrix(Some("cookie:caller")))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_http_dream_start() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Isolated(HTTP_DREAM_START))
+    assert_workerless_replay(true, ReplayScope::Isolated(HTTP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_mcp_dream_start() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Isolated(MCP_DREAM_START))
+    assert_workerless_replay(true, ReplayScope::Isolated(MCP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_hub_invalidate() -> Result<()> {
-    assert_workerless_replay(true, ReplayScope::Isolated(INVALIDATE))
+    assert_workerless_replay(true, ReplayScope::Isolated(INVALIDATE))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_http_dream_start() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Isolated(HTTP_DREAM_START))
+    assert_workerless_replay(false, ReplayScope::Isolated(HTTP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_mcp_dream_start() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Isolated(MCP_DREAM_START))
+    assert_workerless_replay(false, ReplayScope::Isolated(MCP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
 fn workerless_standalone_invalidate() -> Result<()> {
-    assert_workerless_replay(false, ReplayScope::Isolated(INVALIDATE))
+    assert_workerless_replay(false, ReplayScope::Isolated(INVALIDATE))?;
+    Ok(())
 }
 
 fn assert_proxy_replay(scope: ReplayScope<'_>) -> Result<()> {
@@ -2340,7 +2415,8 @@ impl Drop for RecorderStores {
 
 #[test]
 fn proxy_http_dream_start() -> Result<()> {
-    assert_proxy_replay(ReplayScope::Isolated(HTTP_DREAM_START))
+    assert_proxy_replay(ReplayScope::Isolated(HTTP_DREAM_START))?;
+    Ok(())
 }
 
 #[test]
@@ -2350,14 +2426,9 @@ fn proxy_mcp_dream_start() -> Result<()> {
 }
 
 #[test]
-#[ignore = "standalone seed diagnostic; the Proxy matrix also covers this case"]
-fn proxy_retire_review_lesson() -> Result<()> {
-    assert_proxy_replay(ReplayScope::Isolated("memory_mcp_retire_review_lesson_ok"))
-}
-
-#[test]
 fn proxy_invalidate() -> Result<()> {
-    assert_proxy_replay(ReplayScope::Isolated(INVALIDATE))
+    assert_proxy_replay(ReplayScope::Isolated(INVALIDATE))?;
+    Ok(())
 }
 
 #[tokio::test]

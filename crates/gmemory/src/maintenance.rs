@@ -22,7 +22,12 @@ use std::{
 };
 
 use axum::Router;
-use gobby_core::{family::FamilyContext, postgres_pool::FenceCapture};
+use gobby_core::{
+    embedding_generation::EmbeddingGenerationState,
+    family::FamilyContext,
+    postgres_pool::FenceCapture,
+    project_fence::{ProjectFenceError, ProjectWriteFence},
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -33,8 +38,11 @@ use crate::{
     dream::DreamStoredVectors,
     graph::prompts::PromptError,
     store::{ListFilter, MemoryStore, RECORD, Result, StoreError, Visibility, decode},
-    write::projection::{
-        VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
+    write::{
+        projection::{
+            VectorRepairError, mark_recreated, rebuild_links, reconcile_vector, repair_vector,
+        },
+        store::append,
     },
 };
 pub(crate) use http::{maintenance_claims, maintenance_router, status_claims};
@@ -85,6 +93,45 @@ impl Maintenance {
             graph_exclusion: Arc::clone(&coordination.graph_exclusion),
             reindex: Reindex::default(),
         }))
+    }
+
+    async fn backfill_unscoped_lessons(&self, project: Option<Uuid>) -> Result<usize> {
+        let fence = ProjectWriteFence::new(self.store.shared_pool());
+        let generation = EmbeddingGenerationState::new(self.store.shared_pool());
+        fence
+            .writer_on_session(project, async |session| {
+                self.store
+                    .pool()
+                    .fenced_transaction_on(session, async |tx| {
+                        let stamped = tx
+                            .query(
+                                r#"UPDATE memories
+                                   SET tags = tags || '["scope:unscoped"]'::jsonb, updated_at = now()
+                                   WHERE deleted_at IS NULL AND memory_type = 'pattern'
+                                     AND ($1::uuid IS NULL OR (project_id = $1 AND NOT is_global))
+                                     AND tags @> '["review-lesson", "confirmed"]'::jsonb
+                                     AND NOT tags ? 'lesson-domain:plan'
+                                     AND NOT tags ? 'scope:unscoped'
+                                     AND NOT EXISTS (
+                                         SELECT 1 FROM jsonb_array_elements_text(tags) AS tag
+                                         WHERE starts_with(tag, 'path:')
+                                     )
+                                   RETURNING id"#,
+                                &[&project],
+                            )
+                            .await?;
+                        for row in &stamped {
+                            append(tx, &generation, row.try_get(0)?, false).await?;
+                        }
+                        Ok(stamped.len())
+                    })
+                    .await
+            })
+            .await
+            .map_err(|error| match error {
+                ProjectFenceError::MissingProject(_) => StoreError::NotFound,
+                _ => StoreError::Projection("Review lesson backfill project admission failed"),
+            })?
     }
 
     /// Ends with an error, and writes nothing more, once the pass no longer holds the write fence
@@ -544,28 +591,39 @@ pub(super) async fn fixture_tool(
     tool: &str,
     arguments: &Value,
 ) -> Option<Value> {
-    let service = Maintenance::new(context)?;
-    match tool {
-        "rebuild_crossrefs" => {
-            let project = arguments["project_id"].as_str();
-            let limit = arguments["limit"].as_i64().unwrap_or(500);
-            let result = service.rebuild_crossrefs(project, Some(limit)).await;
-            Some(match result {
-                Ok(mut report) => {
-                    report["success"] = json!(true);
-                    report
-                }
-                Err(_) => {
-                    tracing::warn!("Memory cross-reference rebuild failed");
-                    json!({"success": false, "error": "Cross-reference rebuild failed"})
-                }
-            })
+    Maintenance::new(context)?
+        .invoke_tool(tool, arguments)
+        .await
+}
+
+impl Maintenance {
+    pub(crate) async fn invoke_tool(
+        self: &Arc<Self>,
+        tool: &str,
+        arguments: &Value,
+    ) -> Option<Value> {
+        match tool {
+            "rebuild_crossrefs" => {
+                let project = arguments["project_id"].as_str();
+                let limit = arguments["limit"].as_i64().unwrap_or(500);
+                let result = self.rebuild_crossrefs(project, Some(limit)).await;
+                Some(match result {
+                    Ok(mut report) => {
+                        report["success"] = json!(true);
+                        report
+                    }
+                    Err(_) => {
+                        tracing::warn!("Memory cross-reference rebuild failed");
+                        json!({"success": false, "error": "Cross-reference rebuild failed"})
+                    }
+                })
+            }
+            "reindex_embeddings" => Some(self.reindex(None).await),
+            "rebuild_knowledge_graph" => Some(self.rebuild_graph_tool(arguments).await),
+            "densify_knowledge_graph_cooccurrence" => Some(self.densify_tool(arguments).await),
+            "recluster_knowledge_graph_entities" => Some(self.recluster_tool(arguments).await),
+            _ => None,
         }
-        "reindex_embeddings" => Some(service.reindex(None).await),
-        "rebuild_knowledge_graph" => Some(service.rebuild_graph_fixture(arguments).await),
-        "densify_knowledge_graph_cooccurrence" => Some(service.densify_fixture(arguments).await),
-        "recluster_knowledge_graph_entities" => Some(service.recluster_fixture(arguments).await),
-        _ => None,
     }
 }
 
@@ -577,7 +635,7 @@ pub(super) async fn fixture_project_reindex(
 }
 
 impl Maintenance {
-    async fn rebuild_graph_fixture(self: &Arc<Self>, arguments: &Value) -> Value {
+    async fn rebuild_graph_tool(self: &Arc<Self>, arguments: &Value) -> Value {
         // Python treats an empty project as every project (rebuild.py:225-228).
         let project = match arguments["project_id"].as_str().filter(|id| !id.is_empty()) {
             Some(id) => match Uuid::parse_str(id) {
@@ -590,28 +648,18 @@ impl Maintenance {
         };
         // A caller without a limit keeps the rebuild's own cap.
         let limit = arguments["limit"].as_i64();
-        let result = match self.prepare_graph().await {
-            Ok(Some(run)) => {
-                let run = match limit {
-                    Some(limit) => run.with_limit(limit),
-                    None => run,
-                };
-                self.run_graph(run, project, None).await
-            }
+        match self.run_graph_tool(project, limit).await {
+            Ok(Some(report)) => json!({"success": true, "result": report}),
             Ok(None) => {
-                return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
+                json!({"success": false, "error": "KnowledgeGraphService not initialized"})
             }
-            Err(_) => return json!({"success": false, "error": "Knowledge graph rebuild failed"}),
-        };
-        match result {
-            Ok(report) => json!({"success": true, "result": report}),
             Err(_) => json!({"success": false, "error": "Knowledge graph rebuild failed"}),
         }
     }
 }
 
 impl Maintenance {
-    async fn recluster_fixture(&self, arguments: &Value) -> Value {
+    async fn recluster_tool(&self, arguments: &Value) -> Value {
         let Some(graph) = self.store.settings().graph_store() else {
             return json!({"success": false, "error": "Knowledge graph service not available"});
         };

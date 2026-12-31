@@ -1,7 +1,7 @@
 //! Private staging for managed binary promotion.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,7 +88,7 @@ fn missing_component() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "provide a staged companion")
 }
 
-fn verify_signed_digest(path: &Path, expected: &str) -> io::Result<()> {
+pub(super) fn verify_signed_digest(path: &Path, expected: &str) -> io::Result<()> {
     if signed_stage_digest(path)? != expected {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -110,12 +110,12 @@ impl fmt::Debug for StagedCandidate {
 /// A kept exec stage is swept once older than this. macOS Gatekeeper scans an exec'd path
 /// after the process starts; a path gone before that scan crashed syspolicyd (ENOENT in
 /// `staticValidate`). The longest observed lag was seconds, so an hour is a wide margin.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) const STAGE_SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// Stage directory prefixes this module creates under the bin directory, before the
 /// 32-digit lowercase hex suffix.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn stage_prefixes() -> impl Iterator<Item = String> {
     SET_MEMBERS
         .into_iter()
@@ -124,7 +124,7 @@ fn stage_prefixes() -> impl Iterator<Item = String> {
         .chain([".gobby-restore-".to_owned()])
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_stage_name(name: &str) -> bool {
     stage_prefixes().any(|prefix| {
         name.strip_prefix(&prefix).is_some_and(|suffix| {
@@ -181,11 +181,94 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             stale.push(bin_dir.join(name));
         }
     }
-    // Removed after the listing: removing entries mid-listing can make it skip others.
+    // std's remove_dir_all removes a symbolic link itself and never follows one inside.
+    Ok(remove_stages(stale, |path| fs::remove_dir_all(path)))
+}
+
+/// Remove kept exec stages under `bin_dir` older than [`STAGE_SWEEP_AGE`]: only real
+/// directories with a stage name that carry the owner-only descriptor
+/// [`StagingDirectory::create`] sets, inspected through the held directory without following
+/// links, and removed through the inspected handle. An entry whose descriptor this user may not
+/// read, or that another process holds, is kept. Returns how many were removed.
+#[cfg(windows)]
+pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<usize> {
+    use std::fs::{File, Metadata};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    use windows_sys::Wdk::Storage::FileSystem::FILE_OPEN;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_TRAVERSE,
+        READ_CONTROL, SYNCHRONIZE,
+    };
+
+    use crate::files_home::windows::nt::{self, SHARE_ALL};
+    use crate::windows_security::verify_owner_only;
+
+    let real_directory = |metadata: &Metadata| {
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    };
+    let directory = match OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(bin_dir)
+    {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if !real_directory(&directory.metadata()?) {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(bin_dir)? {
+        let name = entry?.file_name();
+        if !name.to_str().is_some_and(is_stage_name) {
+            continue;
+        }
+        let owned = nt::open_at(
+            &directory,
+            &nt::entry_name(&name)?,
+            READ_CONTROL | DELETE,
+            SHARE_ALL,
+            FILE_OPEN,
+            0,
+        )
+        .and_then(|stage| verify_owner_only(&stage).map(|()| File::from(stage)));
+        let stage = match owned {
+            Ok(stage) => stage,
+            Err(error)
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let metadata = stage.metadata()?;
+        let old = now
+            .duration_since(metadata.modified()?)
+            .is_ok_and(|age| age > STAGE_SWEEP_AGE);
+        if real_directory(&metadata) && old {
+            stale.push(stage);
+        }
+    }
+    Ok(remove_stages(stale, nt::delete_tree))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Result<usize> {
+    Ok(0)
+}
+
+/// Remove the listed stages and return how many went. Runs after the listing: removing
+/// entries mid-listing can make it skip others.
+#[cfg(any(unix, windows))]
+fn remove_stages<T>(stale: Vec<T>, remove: impl Fn(&T) -> io::Result<()>) -> usize {
     let mut removed = 0;
-    for path in stale {
-        // std's remove_dir_all removes a symbolic link itself and never follows one inside.
-        match fs::remove_dir_all(&path) {
+    for stage in stale {
+        match remove(&stage) {
             Ok(()) => removed += 1,
             Err(error) => tracing::warn!(
                 error_kind = ?error.kind(),
@@ -193,12 +276,7 @@ pub(super) fn sweep_stale_stages(bin_dir: &Path, now: SystemTime) -> io::Result<
             ),
         }
     }
-    Ok(removed)
-}
-
-#[cfg(not(unix))]
-pub(super) fn sweep_stale_stages(_bin_dir: &Path, _now: SystemTime) -> io::Result<usize> {
-    Ok(0)
+    removed
 }
 
 /// Sweep before staging; a sweep failure never blocks the promotion.
@@ -217,9 +295,12 @@ pub(super) struct StagingDirectory {
 }
 
 impl StagingDirectory {
+    /// Creates the directory private to this user: mode 0700 on Unix, the owner-only
+    /// descriptor naming this user as owner on Windows.
+    #[cfg(not(windows))]
     pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
         let path = parent.join(format!(".{prefix}-{}", uuid::Uuid::new_v4().simple()));
-        let create = DirBuilder::new();
+        let create = fs::DirBuilder::new();
         #[cfg(unix)]
         let create = {
             use std::os::unix::fs::DirBuilderExt as _;
@@ -229,6 +310,35 @@ impl StagingDirectory {
         };
         create.create(&path)?;
         Ok(Self { path, kept: false })
+    }
+
+    #[cfg(windows)]
+    pub(super) fn create(parent: &Path, prefix: &str) -> io::Result<Self> {
+        use windows_sys::Wdk::Storage::FileSystem::{FILE_CREATE, FILE_DIRECTORY_FILE};
+        use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
+        use crate::files_home::windows::nt::{self, SHARE_ALL};
+        use crate::windows_security::{
+            OwnerOnlySecurity, ParentAccess, open_parent, verify_owner_only,
+        };
+
+        let name = format!(".{prefix}-{}", uuid::Uuid::new_v4().simple());
+        let created = nt::open_at_with_security(
+            &open_parent(parent, ParentAccess::Create)?,
+            &nt::entry_name(name.as_ref())?,
+            READ_CONTROL,
+            SHARE_ALL,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+            Some(&OwnerOnlySecurity::for_process_user()?),
+        )?;
+        // Built before the check, so a refused directory is removed on return.
+        let staging = Self {
+            path: parent.join(name),
+            kept: false,
+        };
+        verify_owner_only(&created)?;
+        Ok(staging)
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -484,4 +594,26 @@ fn validate_stamp(
         ));
     }
     Ok(Some(payload))
+}
+
+pub(super) fn stage_bundle_member(
+    member: &'static str,
+    source: &Path,
+    bin_dir: &Path,
+    version: &str,
+    digest: &str,
+) -> Result<(StagedCandidate, String), String> {
+    let mut staged = copy_candidate(member, source, bin_dir, version)?;
+    if staged.artifact_sha256 != digest {
+        return Err(format!(
+            "{member}: staged executable differs from the signed SHA-256 digest"
+        ));
+    }
+    sign(staged.path(), None)?;
+    let signed_digest = signed_stage_digest(staged.path())
+        .map_err(|error| format!("{member}: cannot hash signed executable: {error}"))?;
+    if SET_MEMBERS.contains(&member) {
+        staged.directory.keep_for_exec_scan();
+    }
+    Ok((staged, signed_digest))
 }

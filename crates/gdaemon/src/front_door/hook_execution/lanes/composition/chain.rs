@@ -51,7 +51,7 @@ use crate::hook_dispatch_composition::LaneHookOwners;
 use crate::hook_handlers::session_start::terminal_owner::LocalCliProof;
 use crate::hook_handlers::session_start::terminal_owner::native::ProvenPane;
 use crate::hook_handlers::session_start::terminal_owner::native::reported_pane::PaneProbe;
-use crate::hook_rule_queries::{HookRuleSessionQueries, HookRuleTaskQueries};
+use crate::hook_rule_queries::{HookRuleHost, HookRuleSessionQueries, HookRuleTaskQueries};
 use crate::native_seat_repair::SystemProbe;
 
 /// The help routing of a delivery that carries no prompt: the deferred start consults routing
@@ -233,6 +233,8 @@ struct HeldEffects<'a> {
     project: Uuid,
     rows: &'a HookRows<'a>,
     hub: Uuid,
+    /// Where the pass's checkout and session folder helpers answer.
+    host: HookRuleHost,
     bound: Option<Uuid>,
     adopts: bool,
     picked: &'a OnceLock<SessionRow>,
@@ -337,7 +339,8 @@ impl RuleDriver for HeldEffects<'_> {
             // project.
             let definitions = hook_definition_reads(Arc::clone(self.pool));
             let mut helpers = HookRuleHelperQueries::new(
-                HookRuleSessionQueries::new(self.pool, ProjectScope::Confined(self.project)),
+                HookRuleSessionQueries::new(self.pool, ProjectScope::Confined(self.project))
+                    .with_host(self.host.clone()),
                 definitions(),
             );
             let mut tasks =
@@ -574,6 +577,10 @@ impl Lanes {
             project,
             rows,
             hub: self.handles.hub,
+            host: HookRuleHost {
+                machine: self.handles.hub,
+                workspaces: self.handles.home.join("agents_workspaces"),
+            },
             bound: session,
             adopts,
             picked,
