@@ -18,6 +18,63 @@ use crate::mcp_gw2_agent::{CALL_PATH, NOTHING, assert_completed, counts, events,
 use super::external_harness;
 
 #[test]
+fn native_external_mcp_keeps_python_chat_on_the_bridged_socket() {
+    let harness = external_harness(&[NATIVE_EXTERNAL_FIXTURE]);
+    let before = mark(&harness);
+    let python = harness.backend_log().len();
+    let child_calls = harness.recorded_calls().len();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a WebSocket client runtime");
+    runtime.block_on(async {
+        let mut socket = open_public_socket(&harness).await;
+        socket
+            .send(Message::text(
+                json!({"type": "detach_from_session", "session_id": SEED_PROJECT_ID}).to_string(),
+            ))
+            .await
+            .expect("send a chat observation frame");
+        assert_eq!(
+            read_frame(&mut socket).await,
+            json!({"type": "detach_from_session_result", "session_id": SEED_PROJECT_ID}),
+            "the unclaimed chat observation reaches the Python WS handler"
+        );
+        socket
+            .send(Message::text(
+                json!({"type": "tool_call", "request_id": "external-bridged", "mcp": RECORDING_SERVER,
+                    "tool": RECORDING_TOOL, "args": {"payload": "bridged result"}})
+                .to_string(),
+            ))
+            .await
+            .expect("send the external tool frame on the same socket");
+        let reply = read_frame(&mut socket).await;
+        assert_eq!(reply["type"], "tool_result", "{reply}");
+        assert_eq!(reply["request_id"], "external-bridged", "{reply}");
+        assert_eq!(reply["result"]["content"][0]["text"], "bridged result", "{reply}");
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    });
+    assert_eq!(
+        &harness.recorded_calls()[child_calls..],
+        &[json!({"payload": "bridged result"})]
+    );
+    assert_eq!(
+        harness.backend_log()[python..]
+            .iter()
+            .filter(|event| event["event"] == "websocket_bridge")
+            .count(),
+        1,
+        "one Python WebSocket leg carried the chat observation"
+    );
+    for event in ["context_request", "op", "call_request", "dispatch"] {
+        assert!(
+            events(&harness, &before, event).is_empty(),
+            "Python tool event: {event}"
+        );
+    }
+}
+
+#[test]
 fn a_served_leg_free_socket_calls_the_native_external_backend() {
     let harness = external_harness(&[NATIVE_EXTERNAL_FIXTURE]);
     assert_eq!(
@@ -34,17 +91,6 @@ fn a_served_leg_free_socket_calls_the_native_external_backend() {
         1,
         "the selected project shadows the global recording server",
     );
-    let (front, _, _, _, _) = harness.replay_target();
-    let address = front.trim_start_matches("http://").trim_end_matches('/');
-    let mut request = format!("ws://{address}/ws")
-        .into_client_request()
-        .expect("a public WebSocket request");
-    request.headers_mut().insert(
-        "authorization",
-        format!("Bearer {}", harness.operator_key())
-            .parse()
-            .expect("the fixture operator key is a header value"),
-    );
     let before = mark(&harness);
     let python = harness.backend_log().len();
     let child_calls = harness.recorded_calls().len();
@@ -53,17 +99,7 @@ fn a_served_leg_free_socket_calls_the_native_external_backend() {
         .build()
         .expect("a WebSocket client runtime");
     let reply = runtime.block_on(async {
-        let (mut socket, _) = timeout(Duration::from_secs(10), async {
-            let stream = TcpStream::connect(address).await?;
-            tokio_tungstenite::client_async(request, stream).await
-        })
-        .await
-        .expect("the public WebSocket answers without a worker leg")
-        .expect("the operator's WebSocket upgrades without a worker leg");
-        assert_eq!(
-            read_frame(&mut socket).await["type"],
-            "connection_established"
-        );
+        let mut socket = open_public_socket(&harness).await;
         socket
             .send(Message::text(
                 json!({
@@ -101,6 +137,32 @@ fn a_served_leg_free_socket_calls_the_native_external_backend() {
             "the socket call reached Python: {event}",
         );
     }
+}
+
+async fn open_public_socket(harness: &GatewayHarness) -> WebSocketStream<TcpStream> {
+    let (front, _, _, _, _) = harness.replay_target();
+    let address = front.trim_start_matches("http://").trim_end_matches('/');
+    let mut request = format!("ws://{address}/ws")
+        .into_client_request()
+        .expect("a public WebSocket request");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", harness.operator_key())
+            .parse()
+            .expect("the fixture operator key is a header value"),
+    );
+    let (mut socket, _) = timeout(Duration::from_secs(10), async {
+        let stream = TcpStream::connect(address).await?;
+        tokio_tungstenite::client_async(request, stream).await
+    })
+    .await
+    .expect("the public WebSocket answers")
+    .expect("the operator's WebSocket upgrades");
+    assert_eq!(
+        read_frame(&mut socket).await["type"],
+        "connection_established"
+    );
+    socket
 }
 
 async fn read_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
