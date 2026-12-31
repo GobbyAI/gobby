@@ -8,7 +8,7 @@ use std::time::Duration;
 use gobby_core::bootstrap::HubDatabaseBootstrap;
 use gobby_core::pid_file::CheckedDaemonIdentity;
 
-use super::super::daemon_probe::{listener_owner, ListenerOwner, HEALTH_PATH};
+use super::super::daemon_probe::{serving_daemon, HEALTH_PATH};
 use super::super::operator::{probe::Probe, OperatorClient, OperatorOutput};
 use super::super::operator_dispatch::OperatorContext;
 use super::super::protected_runs::clear_proved_runs;
@@ -88,25 +88,6 @@ pub(super) async fn restart(
     }
     stop_and_start(context, options, output).await;
     Ok(())
-}
-
-/// The singleton's daemon, once it is also proved to be the only listener on its port.
-async fn serving_daemon(
-    pid_file: &Path,
-    port: u16,
-) -> Result<Option<CheckedDaemonIdentity>, String> {
-    let Some(identity) = stop::checked_identity(pid_file.to_owned()).await? else {
-        return Ok(None);
-    };
-    match listener_owner(identity.pid, port).await {
-        Ok(ListenerOwner::Daemon) => Ok(Some(identity)),
-        Ok(ListenerOwner::Unobserved) => Ok(None),
-        Ok(ListenerOwner::Foreign) => Err(format!(
-            "the listener on port {port} does not belong exclusively to daemon PID {}",
-            identity.pid
-        )),
-        Err(_) => Err("could not inspect the daemon's listener".into()),
-    }
 }
 
 struct Route<'a> {

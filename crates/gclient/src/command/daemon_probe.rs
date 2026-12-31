@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gobby_core::pid_file::{read_checked_daemon, CheckedDaemonIdentity};
@@ -13,6 +13,7 @@ use serde_json::Value;
 use tokio::time::{sleep_until, Instant};
 
 use super::operator::{escape_terminal_text, probe::Probe, OperatorClient};
+use super::stop::checked_identity;
 use super::CommandError;
 
 pub(super) const HEALTH_PATH: &[&str] = &["api", "health"];
@@ -102,6 +103,30 @@ impl LocalOperatorListener {
         }
         let port = url.port_or_known_default().ok_or_else(Self::refusal)?;
         Ok(SocketAddr::new(ip, port))
+    }
+}
+
+/// The singleton's daemon, once it is also proved to be the only listener on its port.
+pub(super) async fn serving_daemon(
+    pid_file: &Path,
+    port: u16,
+) -> Result<Option<CheckedDaemonIdentity>, String> {
+    let Some(identity) = checked_identity(pid_file.to_owned()).await? else {
+        return Ok(None);
+    };
+    match listener_owner(identity.pid, port).await {
+        // The PID can be reused during the inspection, so the identity must still be the same.
+        Ok(ListenerOwner::Daemon) => match checked_identity(pid_file.to_owned()).await? {
+            Some(current) if current == identity => Ok(Some(identity)),
+            Some(_) => Err("the daemon identity changed during the listener check".into()),
+            None => Ok(None),
+        },
+        Ok(ListenerOwner::Unobserved) => Ok(None),
+        Ok(ListenerOwner::Foreign) => Err(format!(
+            "the listener on port {port} does not belong exclusively to daemon PID {}",
+            identity.pid
+        )),
+        Err(_) => Err("could not inspect the daemon's listener".into()),
     }
 }
 

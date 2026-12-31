@@ -12297,6 +12297,9 @@ Dec 29, 2026, 7:53 PM Central, Josh, Telegram `ab1cf136`:
 - Windows always refuses the signal. `--terminals` refuses too, because a signal cannot carry that choice to the daemon.
 - Before SIGTERM, `gdaemon stop-signal` writes the stop record, `cli_stop` or for a restart `cli_restart`, as Python's CLI does.
 - **Accepted limit:** when the signal is then refused, the record stays, as Python leaves it (#27373). While it is fresh, an exit of the daemon for another reason can count as that stop or restart. A later stop writes its own record over it.
+- `gobby stop` and `gdaemon stop-signal` take the port from the configured daemon address only when that is plain HTTP on loopback, and otherwise from `bootstrap.yaml` (#27597). An unparsable or `https` address is no error.
+- A daemon that listens nowhere is refused before the protected-run check. As in Python, `--force` stops it anyway (#27597): the stop says that the protected runs are unknown, and `gdaemon stop-signal` signals on the singleton record alone. That holds only while the connection is refused; any other connect error refuses.
+- **Activation condition:** an exit by SIGKILL counts as a failure, so an installed service manager may start a new daemon before the service is stopped. This holds for the 503 path and for a daemon without a listener. The installed-service proof must cover both before native restart is switched on.
 
 ### Native `gobby restart` (#27373, dormant)
 
