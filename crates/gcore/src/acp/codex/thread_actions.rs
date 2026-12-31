@@ -104,9 +104,15 @@ impl RecentTurn {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 enum HistoryItem {
-    UserMessage { client_id: Option<String> },
+    UserMessage {
+        client_id: Option<String>,
+    },
     #[serde(other)]
     Other,
 }
