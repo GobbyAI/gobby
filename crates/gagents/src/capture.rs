@@ -769,7 +769,8 @@ async fn end_run(
             RunStatus::Error,
             Some(error),
             request.terminal_reason.filter(|_| {
-                matches!(binding, EndBinding::Sweep { .. }) || admission.classified_provider_error
+                matches!(admission.binding, EndBinding::Sweep { .. })
+                    || admission.classified_provider_error
             }),
         ),
         TerminalAction::Timeout => (RunStatus::Timeout, Some(error), None),
