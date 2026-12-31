@@ -226,12 +226,12 @@ const AGENT_CLAIMS: &[RouteClaim] = &[
     spawn_claim(SPAWN_PREVIEW),
     agent_mutation_routes::CLAIM,
     agent_mutation_routes::CLEANUP_CLAIM,
-    read_claim(OPERATOR_RUNS),
-    read_claim(OPERATOR_RUN_DETAIL),
-    read_claim(OPERATOR_RUN_STATS),
-    read_claim(OPERATOR_STEPS),
-    read_claim(OPERATOR_CHECK),
-    read_claim(CLEANUP_PREVIEW),
+    read_claim(OPERATOR_RUNS, PeerRule::Any),
+    read_claim(OPERATOR_RUN_DETAIL, PeerRule::Any),
+    read_claim(OPERATOR_RUN_STATS, PeerRule::Any),
+    read_claim(OPERATOR_STEPS, PeerRule::Any),
+    read_claim(OPERATOR_CHECK, PeerRule::Any),
+    read_claim(CLEANUP_PREVIEW, PeerRule::Any),
 ];
 
 /// The agents family, registered and left with Python by default.
