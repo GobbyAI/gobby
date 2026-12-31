@@ -1,4 +1,5 @@
 use flate2::read::GzDecoder;
+use gobby_core::child::Captured;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 
@@ -110,6 +111,67 @@ fn failed_publish_restores_the_previous_tree() -> Result<()> {
     assert!(failure.to_string().contains("publish the staged"));
     assert_eq!(fs::read(root.join("runner.mjs"))?, b"// earlier runner\n");
     assert!(!previous.exists());
+    Ok(())
+}
+
+#[test]
+fn interrupted_promotion_restores_the_verified_previous_tree() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join(SRT_RELEASE.version);
+    let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
+    stage_and_promote(&root, &previous, Path::new("/fixture/node"), stage_package)?;
+    rename_install(&root, &previous)?;
+
+    let failure = install_locked(&root, OsStr::new("")).unwrap_err();
+
+    assert!(
+        failure.to_string().contains("Node.js is required"),
+        "{failure:#}"
+    );
+    assert!(
+        root.is_dir(),
+        "the verified tree moved aside by the interrupted promotion was not restored"
+    );
+    verify_tree(&root)?;
+    assert!(!previous.exists());
+    Ok(())
+}
+
+#[test]
+fn interrupted_promotion_never_publishes_an_unverifiable_previous_tree() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join(SRT_RELEASE.version);
+    let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
+    fs::create_dir(&previous)?;
+    fs::write(previous.join("runner.mjs"), b"// unverifiable runner\n")?;
+
+    assert!(install_locked(&root, OsStr::new("")).is_err());
+
+    assert!(!root.exists(), "published an unverifiable previous tree");
+    Ok(())
+}
+
+#[test]
+fn unconfirmed_npm_cleanup_keeps_the_staging_tree() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let root = home.0.path().join("install");
+    let previous = home.0.path().join(".previous");
+    let mut used = None;
+
+    let result = stage_and_promote(&root, &previous, Path::new("/fixture/node"), |staging| {
+        used = Some(staging.to_owned());
+        require_npm_success(RunOutcome::TimedOut {
+            capture: Captured::default(),
+            cleanup: Cleanup::Unconfirmed,
+        })
+    });
+
+    assert!(result.is_err());
+    assert!(!root.exists());
+    assert!(
+        used.context("acquisition did not run")?.is_dir(),
+        "staging was deleted while an npm process could still use it"
+    );
     Ok(())
 }
 

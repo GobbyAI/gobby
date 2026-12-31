@@ -258,22 +258,3 @@ printf 'v21.0.0\n'
         Ok(())
     }
 }
-
-#[test]
-fn interrupted_promotion_restores_the_previous_tree_when_reinstall_fails() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let root = runtime_root(home.path());
-    let previous = root.with_file_name(format!(".{SRT_VERSION}.previous"));
-    fs::create_dir_all(&previous)?;
-    fs::write(previous.join("runner.mjs"), b"// previous runner\n")?;
-
-    assert_install_requires_npm(home.path())?;
-
-    assert!(
-        root.is_dir(),
-        "the tree moved aside by the interrupted promotion was not restored"
-    );
-    assert_eq!(fs::read(root.join("runner.mjs"))?, b"// previous runner\n");
-    assert!(!previous.exists());
-    Ok(())
-}

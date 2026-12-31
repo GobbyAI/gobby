@@ -43,14 +43,14 @@ pub(crate) fn install_srt(home: &Path) -> Result<(), SandboxError> {
         .create(parent)
         .map_err(|error| lockout(format!("create managed SRT install directory: {error}")))?;
     with_install_lock(&root, || {
-        install_locked(&root).map_err(|error| lockout(format!("{error:#}")))
+        let search = std::env::var_os("PATH").unwrap_or_default();
+        install_locked(&root, &search).map_err(|error| lockout(format!("{error:#}")))
     })
 }
 
-fn install_locked(root: &Path) -> Result<()> {
+fn install_locked(root: &Path, search: &OsStr) -> Result<()> {
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
-    let search = std::env::var_os("PATH").unwrap_or_default();
-    let node = trust::find_absolute_tool(&search, "node")
+    let node = trust::find_absolute_tool(search, "node")
         .context("Node.js is required to install Gobby's managed SRT runtime")?;
     let node = trust::admit_node(&node)?;
     let verified = fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir())
@@ -67,7 +67,7 @@ fn install_locked(root: &Path) -> Result<()> {
         return remove_tree(&previous).context("clean the previous managed SRT installation");
     }
 
-    let npm = trust::find_absolute_tool(&search, "npm")
+    let npm = trust::find_absolute_tool(search, "npm")
         .context("npm is required to install Gobby's managed SRT runtime")?;
     let npm = trust::admit_npm(&npm)?;
     probe_node(&node)?;
@@ -272,18 +272,23 @@ async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> 
         stderr: Capture::Head(0),
         leader_exit: LeaderExit::AwaitEof,
     };
-    match run(
+    let outcome = run(
         spec,
         Instant::now() + Duration::from_secs(180),
         CancelSignal::new(),
     )
-    .await
-    {
+    .await;
+    require_npm_success(outcome)?;
+    home.close().context("clean managed SRT npm home")
+}
+
+fn require_npm_success(outcome: RunOutcome) -> Result<()> {
+    match outcome {
         RunOutcome::Exited {
             code: 0,
             capture,
             cleanup: Cleanup::Confirmed,
-        } if capture.io.is_none() => home.close().context("clean managed SRT npm home"),
+        } if capture.io.is_none() => Ok(()),
         RunOutcome::TimedOut { .. } => bail!("npm timed out installing managed SRT"),
         RunOutcome::Exited { code, .. } if code != 0 => {
             bail!("npm failed to install managed SRT (exit code {code})")
