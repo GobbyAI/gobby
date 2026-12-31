@@ -98,11 +98,10 @@ fn summary_archive(root: &Path) -> anyhow::Result<PathBuf> {
 #[test]
 #[ignore = "needs GOBBY_TEST_CLIENT_BINARY, the built test binary of gobby-client's library"]
 fn unpack_replaces_a_running_daemon() -> anyhow::Result<()> {
+    // test-quality: allow UNCONDITIONAL_SKIP -- needs another crate's test binary, so it is selected explicitly
     let client = PathBuf::from(std::env::var_os(CLIENT).with_context(|| format!("set {CLIENT}"))?);
     let client = client.canonicalize()?;
-    let Some(_url) = test_hub() else {
-        return Ok(());
-    };
+    test_hub().context("the row needs the isolated test hub")?;
     // The harness refuses the live hub, and chooses a free port and a home in a temporary folder.
     let daemon = start_daemon()?;
     assert!(wait_for(|| admission_open(&daemon)), "the daemon is ready");
@@ -120,7 +119,9 @@ fn unpack_replaces_a_running_daemon() -> anyhow::Result<()> {
     fs::write(bin.join("gdaemon"), WRAPPER)?;
     fs::set_permissions(bin.join("gdaemon"), fs::Permissions::from_mode(0o755))?;
     let archive = summary_archive(&root)?;
-    let native = Path::new(GDAEMON).parent().context("gdaemon has a folder")?;
+    let native = Path::new(GDAEMON)
+        .parent()
+        .context("gdaemon has a folder")?;
 
     let replacement = Replacement {
         pid_file,
