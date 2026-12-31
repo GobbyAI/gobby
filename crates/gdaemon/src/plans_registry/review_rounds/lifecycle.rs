@@ -148,16 +148,13 @@ async fn publish_capture(
     Caller::admit_for_publication(tx, request).await?;
     if let CaptureBinding::Stage { task_id, .. } = binding
         && tx
-            .query_opt(
-                "SELECT id FROM tasks WHERE id = $1 AND project_id = $2 FOR SHARE",
-                &[&task_id, &caller.project],
-            )
+            .query_opt("SELECT id FROM tasks WHERE id = $1 FOR SHARE", &[&task_id])
             .await?
             .is_none()
     {
         return Err(EvidenceError::refusal(
             "invalid_attempt_binding",
-            "stage-bound task must belong to the review project",
+            "stage-bound task does not exist",
         ));
     }
     let file = file.verify().await?;
