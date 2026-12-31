@@ -8,7 +8,7 @@ use gobby_agents::runs::store::HubRuns;
 use gobby_agents::runs::{AgentRunRow, RunRowRead};
 use gobby_agents::termination_authority::{STOP_ANY_SEAT, not_owned_refusal};
 use gobby_agents::termination_execution::{
-    Executed, Execution, KillMode, NotPorted, Refusal, Stopped, kill_run, stop_run,
+    Executed, Execution, KillMode, Refusal, Stopped, kill_run, stop_run,
 };
 use gobby_agents::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
@@ -20,7 +20,7 @@ mod process_stops;
 #[path = "stops.rs"]
 mod stops;
 
-use process_stops::NO_PROCESSES;
+pub(super) use process_stops::NO_PROCESSES;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 const SEAT: Uuid = Uuid::from_u128(302);
@@ -562,15 +562,14 @@ fn a_parked_run_that_recovery_took_over_is_an_ordinary_finished_run() {
 }
 
 #[test]
-fn a_run_ending_itself_as_a_success_is_refused_as_not_ported() {
+fn a_kill_never_ends_a_run_as_a_success() {
     let (fixture, run) = seeded("running", "live");
     let terminal = FakeTerminal::live();
     let call = Call {
         caller: Some(session_for(RUN)),
         ..Call::new(&terminal, Tool::Kill(KillStatus::Success))
     };
-    let expected = Refusal::NotPorted(NotPorted::SelfCompletion);
-    assert_refused(&fixture, &call, &run, expected);
+    assert_refused(&fixture, &call, &run, Refusal::SuccessOfAnother);
     fixture.teardown();
 }
 
@@ -632,11 +631,7 @@ fn refusals_answer_in_the_tools_words() {
         plain("Cannot stop agent in status: success".into())
     );
     assert_eq!(
-        Refusal::NotPorted(NotPorted::SelfCompletion).answer(RUN),
-        json!({
-            "success": false,
-            "error": "Ending an agent's own run as a success is not ported yet",
-            "error_code": "not_ported",
-        })
+        Refusal::SuccessOfAnother.answer(RUN),
+        plain("status='success' is only allowed for self-termination".into())
     );
 }

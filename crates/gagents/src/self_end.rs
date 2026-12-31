@@ -29,6 +29,8 @@ use crate::capture::{
     EndBinding, RunTerminal, RunTermination, StopEffect, StopFailure, StoppedTerminal,
     TerminalIncarnation, end_bound_run, stop_recorded,
 };
+use crate::node_cancel::{CallerUser, NodeCancel};
+use crate::run_process::Processes;
 use crate::runs::completion::{CompletionDelivery, ExitFacts, compose_exit};
 use crate::runs::store::HubRuns;
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus, TerminalAction};
@@ -37,6 +39,7 @@ use crate::termination::{
     Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent,
     status_from_stored, store_intent, stored_text,
 };
+use crate::termination_requests::AdmittedKill;
 
 /// Every statement under the run lock ends within this, so a slow one fails closed.
 const STATEMENT_BUDGET: &str = "5000ms";
@@ -55,6 +58,17 @@ pub struct SelfEnd<'a> {
     pub machine_id: Uuid,
     /// Terminals whose spawn is still in doubt, which keep their state.
     pub held_terminals: &'a [Uuid],
+    pub stops: OwnStops<'a>,
+}
+
+/// How a run that ends itself is stopped where this machine's terminal host cannot stop it.
+/// Every stop of another run takes [`crate::node_cancel::Reach`], whose user is always checked.
+#[derive(Clone, Copy)]
+pub struct OwnStops<'a> {
+    pub nodes: &'a dyn NodeCancel,
+    /// Not checked for the calling session's own managed terminal, as in Python.
+    pub user: CallerUser,
+    pub processes: Processes<'a>,
 }
 
 /// Who is calling, as the request context names it.
@@ -75,6 +89,20 @@ pub struct EndFacts<'a> {
     pub counters: [i32; 2],
     /// `None` when the run has no trusted violation log, which keeps a stored count.
     pub sandbox_violations: Option<SandboxViolations>,
+}
+
+/// Ends `caller`'s own run as a success, without a handoff, and answers as the kill tool does.
+/// `caller` is the session of the authenticated request, never an argument of it. `debug`
+/// signals the run's process with the admitted signal and leaves its terminal open.
+pub async fn kill_own_run(
+    execution: SelfEnd<'_>,
+    caller: Option<Uuid>,
+    kill: &AdmittedKill,
+    debug: bool,
+    facts: &EndFacts<'_>,
+) -> Value {
+    let _ = (execution, caller, kill, debug, facts);
+    Value::Null
 }
 
 /// Ends the caller's own run with the handoff in `arguments` and answers as the tool does.

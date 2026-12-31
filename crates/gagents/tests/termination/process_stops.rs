@@ -14,6 +14,8 @@ use super::*;
 mod http_cancels;
 #[path = "parked_kills.rs"]
 mod parked_kills;
+#[path = "self_completions.rs"]
+mod self_completions;
 
 /// The pid every seeded run recorded.
 const PID: i32 = 4242;
@@ -30,7 +32,7 @@ const EVERY: [KillSignal; 5] = [
 /// A table that no stop may touch.
 struct Untouched;
 
-pub(super) const NO_PROCESSES: Processes<'static> = Processes {
+pub(crate) const NO_PROCESSES: Processes<'static> = Processes {
     table: &Untouched,
     grace: Duration::ZERO,
 };

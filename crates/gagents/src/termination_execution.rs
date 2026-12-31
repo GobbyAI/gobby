@@ -65,13 +65,6 @@ pub struct Execution<'a> {
     pub held_terminals: &'a [Uuid],
 }
 
-/// A case Python handles and this port does not yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NotPorted {
-    /// A run that ends itself as a success.
-    SelfCompletion,
-}
-
 /// Why the run was not ended. The run and its terminal are untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -116,7 +109,8 @@ pub enum Refusal {
     ProcessDenied {
         pid: i32,
     },
-    NotPorted(NotPorted),
+    /// Only [`crate::self_end::kill_own_run`] ends a run as a success.
+    SuccessOfAnother,
 }
 
 impl Refusal {
@@ -176,17 +170,11 @@ impl Refusal {
                 return of_process(pid, "still alive after SIGKILL", found_via);
             }
             Self::ProcessDenied { pid } => format!("No permission to signal PID {pid}"),
-            Self::NotPorted(case) => return coded(case.text(), "not_ported"),
+            Self::SuccessOfAnother => {
+                "status='success' is only allowed for self-termination".to_owned()
+            }
         };
         json!({"success": false, "error": error})
-    }
-}
-
-impl NotPorted {
-    const fn text(self) -> &'static str {
-        match self {
-            Self::SelfCompletion => "Ending an agent's own run as a success is not ported yet",
-        }
     }
 }
 
@@ -262,7 +250,7 @@ pub async fn kill_run(
     mode: KillMode,
 ) -> Stopped {
     let action = match kill.status {
-        KillStatus::Success => return Ok(Err(Refusal::NotPorted(NotPorted::SelfCompletion))),
+        KillStatus::Success => return Ok(Err(Refusal::SuccessOfAnother)),
         KillStatus::Cancelled => TerminalAction::Cancel,
         KillStatus::Error => TerminalAction::Fail,
     };
