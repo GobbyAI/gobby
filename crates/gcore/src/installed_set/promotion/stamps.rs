@@ -75,6 +75,15 @@ pub fn promote_staged_workspace(
     )
 }
 
+/// Promote a staged workspace set from the installer.
+pub fn promote_staged_install(
+    request: WorkspaceRequest<'_>,
+    settle: impl FnMut(&str) -> io::Result<()>,
+    after_swap: impl FnOnce() -> io::Result<()>,
+) -> SwapReport {
+    promote_staged_workspace(request, settle, after_swap)
+}
+
 #[cfg(test)]
 fn promote_with_probe(
     request: WorkspaceRequest<'_>,
