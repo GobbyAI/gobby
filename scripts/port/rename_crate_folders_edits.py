@@ -22,6 +22,32 @@ PROGRAMS = {
     "gmcp": "gmcp",
     "gterm": "gterminal",
 }
+HASHES = (
+    (
+        "2d51d9d6e0ea216605b899821ef29630a62231abd9bab0087a044e12a7aa7c40",
+        "f897df6091bd2bd90e80e523e77f8d52a11bfa2e02202d45b1ae23b5990dd3b4",
+    ),
+    (
+        "04f71cb7435ba9c5595b1b1e755a1d86c12a5523920b2e4a882241561eb2e157",
+        "fb0b95c55a9d60740faea31f19e32788da1b4758385b64e12791182b472f6784",
+    ),
+    (
+        "01d60c3d3923bccab099c8c82633c7525734b5b99f585cf74354b28c73b43d36",
+        "7de0fcdc1fb4b90018c710a0ea42b226cd1fdb75f4632ebd8b5f001b791873d9",
+    ),
+    (
+        "2452997e5fff0daf6832ddbbfc689f1badc8a349d1222307544d9a71c9ebbc16",
+        "adda23fa1c3eac7110c5c2f37b216a59cdc813a2a3e417e8eb31067e5063ccf2",
+    ),
+    (
+        "bbea242649543747cbe0f9ac9fc3ee0d0c3578b512db57103e37dbd778b5e34f",
+        "5caf260e7e50a46f4e4f0d7bfb1d7c1399713faf57130ca973fdf74938fdc0c2",
+    ),
+    (
+        "9ee556709bceff51af217f93436f8a8ab933d92b29bab6f1930b8d035106d254",
+        "d5ebbee53ecd1ada76da81420242aebb5aa4bb2614733ceae524b5191b130f54",
+    ),
+)
 
 
 def _named(text: str) -> str:
@@ -257,5 +283,27 @@ EDITS: list[tuple[str, str, str, int]] = [
         '_declare_embedded(workspace, "gdaemon", ',
         '_declare_embedded(workspace, "gobby-daemon", ',
         7,
+    ),
+    # The source identity hashes of the synthetic workspaces cover the folder names.
+    *((name, was, now, 1) for name in (GOLDENS_PY, WORKSPACE_TESTS) for was, now in HASHES),
+    # A rename makes the commit hooks look at every moved file. This one is test data.
+    (
+        ".pre-commit-config.yaml",
+        r"docs/port/map-v2\.md$|",
+        r"docs/port/map-v2\.md$|"
+        r"crates/gobby-terminal/tests/fixtures/keyboard_protocol_corpus\.tsv$|",
+        1,
+    ),
+    (
+        "crates/gterminal/src/ghostty/render_pre.rs",
+        "    Ok(Some(String::from_utf8_lossy(&buffer).into_owned()))\n}\n\n",
+        "    Ok(Some(String::from_utf8_lossy(&buffer).into_owned()))\n}\n",
+        1,
+    ),
+    (
+        "crates/gterminal/src/ghostty/terminal_ops.rs",
+        "    raw: ffi::GhosttyKittyGraphicsPlacementIterator,\n}\n\n",
+        "    raw: ffi::GhosttyKittyGraphicsPlacementIterator,\n}\n",
+        1,
     ),
 ]
