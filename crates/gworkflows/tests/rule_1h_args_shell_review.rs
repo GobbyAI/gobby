@@ -88,9 +88,9 @@ async fn review_consumption_recognizes_git_through_rtk() {
             ("'/opt/tools/rtk git merge topic'", true),
             ("'rtk -vv --skip-env git rebase topic'", true),
             ("'cd checkout && A=1 rtk git -C other revert abc1234'", true),
+            ("'rtk --unknown git commit'", true),
             ("'rtk git status --short'", false),
             ("'rtk grep git commit'", false),
-            ("'rtk --unknown git commit'", false),
         ],
     )
     .await;

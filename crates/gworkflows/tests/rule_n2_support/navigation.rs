@@ -198,6 +198,24 @@ fn typed_navigation_outages_require_attributable_output() {
             [false, false],
         ),
         (
+            "rtk -v git status --short; echo '---'; gcode outline source.rs 2>&1 | tail -n +2",
+            None,
+            Some(ROOT),
+            [false, false],
+        ),
+        (
+            "rtk git log --oneline; gcode outline source.rs",
+            None,
+            None,
+            [false, true],
+        ),
+        (
+            "rtk git status --short > notes.txt; gcode outline source.rs",
+            None,
+            None,
+            [false, true],
+        ),
+        (
             "gcode --project ../external outline archive.rs",
             Some("../external"),
             Some(external),

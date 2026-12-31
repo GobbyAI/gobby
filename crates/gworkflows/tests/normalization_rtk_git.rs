@@ -182,13 +182,30 @@ fn a_rule_pattern_anchored_on_git_selects_it() {
     }
 }
 
+/// An option this code does not know must not hide the Git call behind it.
+#[test]
+fn an_unknown_rtk_option_before_git_still_counts_as_git() {
+    for command in [
+        "rtk --unknown git push",
+        "rtk -x git push",
+        "rtk --unknown=value git push",
+        "rtk -v --unknown git push",
+    ] {
+        assert_eq!(
+            selection(command, "push"),
+            CommandSelection::Selected,
+            "{command}"
+        );
+    }
+}
+
 #[test]
 fn text_and_other_rtk_commands_are_not_git() {
     for command in [
         "echo rtk git push",
         "rtk grep 'git push' notes.txt",
         "rtk read git push",
-        "rtk --unknown git push",
+        "rtk --unknown read git push",
         "rtk",
         "rtk -v",
     ] {
