@@ -700,31 +700,39 @@ fn an_attempt_replaced_without_a_host_call_is_not_ended() {
     fixture.teardown();
 }
 
-/// Another writer that ends the run before this ending is stored keeps its ending: the call
-/// answers that the run is already terminal, releases no claim and hands nothing off.
+/// Another writer that ends the run before this ending is stored keeps its ending. The tool
+/// answers that the run did not succeed, and its waiters hear of the stored ending
+/// (`src/gobby/agents/run_completion.py:378-417`).
 #[test]
-fn a_run_another_writer_ends_first_is_not_handed_off() {
+fn a_run_another_writer_ends_first_is_handed_off_as_stored() {
     let fixture = seeded();
     let terminal = Arc::new(FakeTerminal::live().meanwhile(
         &fixture,
         "present",
-        format!("UPDATE agent_runs SET status = 'error' WHERE id = '{RUN}'"),
+        format!(
+            "UPDATE agent_runs SET status = 'error', error = 'rival synthetic error',
+                 pending_terminal_action = NULL, pending_terminal_reason = NULL,
+                 termination_requested_at = NULL, pid = NULL, completed_at = to_timestamp(42)
+             WHERE id = '{RUN}'"
+        ),
     ));
-    terminal.leave();
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(
         answer,
-        failure(
-            "agent run already terminal (status=error)",
-            "already_terminal"
-        )
+        json!({
+            "success": false,
+            "run_id": RUN,
+            "status": "error",
+            "error": "Self-termination did not complete with success status",
+        })
     );
-    assert_eq!(steps, []);
+    let stored = ComposedResult {
+        status: "error".to_owned(),
+        error: Some("rival synthetic error".to_owned()),
+        ..clean_exit(RUN).1
+    };
+    assert_eq!(steps, [handed_off(stored, clean_message(RUN), "error")]);
     assert_eq!(stored_run(&fixture, RUN)["status"], json!("error"));
-    assert_eq!(
-        fixture.stored(TERMINAL_ROW, terminal_for(RUN))["state"],
-        json!("live")
-    );
     fixture.teardown();
 }
 
