@@ -66,7 +66,11 @@ async fn backup(
             .join("backups")
             .join(id.to_string())
             .join("tasks.jsonl"),
-        (None, None) => return Err(error("project_id is required when backup_path is not provided")),
+        (None, None) => {
+            return Err(error(
+                "project_id is required when backup_path is not provided",
+            ))
+        }
     };
     let mut arguments = vec![
         OsString::from("tasks-backup"),
@@ -74,7 +78,10 @@ async fn backup(
         target.into_os_string(),
     ];
     if let Some(id) = project_id {
-        arguments.extend([OsString::from("--project-id"), OsString::from(id.to_string())]);
+        arguments.extend([
+            OsString::from("--project-id"),
+            OsString::from(id.to_string()),
+        ]);
     }
     let reply = context.gdaemon()?.read(arguments, &[]).await?;
     if reply.exit != 0 {
