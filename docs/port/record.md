@@ -12382,3 +12382,8 @@ The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock 
 
 - Python holds the per-memory lock and project writer admission during embedding. Native reconciliation and repair check project admission, release it, and compute the embedding without holding a pool connection. A purge already in progress can still refuse embedding.
 - Before writing the vector, native reacquires admission and checks the memory snapshot and serving generation under the write protections. A purge or superseded result leaves the durable repair flag set. Josh approved the ordering difference in Q39 on December 30, 2026.
+
+### #27662 A CA behind a malformed first index
+
+- `SSL_CERT_DIR` holds an unloadable `<hash>.0` and the CA at `<hash>.1`. Native refuses that CA, as Python 3.13.12 with OpenSSL 3.5.5 does. Python 3.13.18 with OpenSSL 3.5.10 and Python 3.14.11 with OpenSSL 4.1.1 accept it. Measured on macOS; Linux was not run.
+- The case left the Python comparison for that reason. A native-only row keeps the refusal for both protocols.
