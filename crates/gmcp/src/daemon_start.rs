@@ -29,7 +29,7 @@ async fn probe(dialer: &Arc<Dialer>) -> anyhow::Result<HealthProbe> {
 }
 
 async fn startup(dialer: Arc<Dialer>) -> anyhow::Result<()> {
-    let target = url::Url::parse(&gobby_core::daemon_url::daemon_url()?)?;
+    let target = url::Url::parse(&gobby_core::daemon_url::daemon_url_for_runtime()?)?;
     let local = matches!(target.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     let health = probe(&dialer).await?;
     if !local {
@@ -50,21 +50,10 @@ async fn startup(dialer: Arc<Dialer>) -> anyhow::Result<()> {
         eprintln!("gmcp: error: refusing to start a daemon from an agent process");
         return Ok(());
     }
-    let record = gobby_core::gobby_home()?.join("gmcp-daemon-start.json");
-    let bytes = match std::fs::read(record) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("gmcp: no start command recorded; run `gobby start`");
-            return Ok(());
-        }
-        Err(error) => return Err(error).context("read daemon start record"),
+    let Some(argv) = start_arguments()? else {
+        eprintln!("gmcp: no start command recorded; run `gobby start`");
+        return Ok(());
     };
-    let argv: Vec<String> = serde_json::from_slice(&bytes)
-        .context("daemon start record must be a non-empty JSON array of strings")?;
-    anyhow::ensure!(
-        !argv.is_empty() && !argv[0].is_empty(),
-        "daemon start record has no command"
-    );
     match run_start_command(&argv, START_WAIT, OUTPUT_TAIL_CHARS).await? {
         StartOutcome::Exited { code: Some(0), .. } => {}
         StartOutcome::Exited { code, tail } => {
@@ -79,8 +68,47 @@ async fn startup(dialer: Arc<Dialer>) -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    wait_for_health(dialer).await
+}
+
+fn start_arguments() -> anyhow::Result<Option<Vec<String>>> {
+    let home = gobby_core::gobby_home()?;
+    if let Some(path) = std::env::var_os(gobby_core::bootstrap::BOOTSTRAP_PATH_ENV) {
+        let operator = gobby_core::installed_set::native_bin_dir()
+            .context("cannot resolve the native operator directory")?
+            .join(gobby_core::installed_set::native_bin_name("gobby"));
+        // Older start records can name the Python entry point, which aliases a sibling file.
+        return Ok(Some(vec![
+            operator
+                .to_str()
+                .context("operator path is not UTF-8")?
+                .into(),
+            "--config".into(),
+            path.into_string()
+                .map_err(|_| anyhow::anyhow!("bootstrap path is not UTF-8"))?,
+            "start".into(),
+        ]));
+    }
+    let record = home.join("gmcp-daemon-start.json");
+    let bytes = match std::fs::read(record) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error).context("read daemon start record"),
+    };
+    let argv: Vec<String> = serde_json::from_slice(&bytes)
+        .context("daemon start record must be a non-empty JSON array of strings")?;
+    anyhow::ensure!(
+        !argv.is_empty() && !argv[0].is_empty(),
+        "daemon start record has no command"
+    );
+    Ok(Some(argv))
+}
+
+async fn wait_for_health(dialer: &Arc<Dialer>) -> anyhow::Result<()> {
     for attempt in 0..HEALTH_ATTEMPTS {
-        if probe(&dialer).await? == HealthProbe::Healthy {
+        if probe(dialer).await? == HealthProbe::Healthy {
             eprintln!("gmcp: daemon healthy");
             return Ok(());
         }

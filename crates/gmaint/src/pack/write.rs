@@ -65,6 +65,25 @@ impl<'a> PackArchive<'a> {
         result
     }
 
+    /// Archive the selected runtime file under the portable bootstrap entry.
+    pub fn append_bootstrap(&mut self, path: &Path) -> Result<(), ArchiveError> {
+        require_claim(self.claim.gobby_home(), self.claim)?;
+        let mut writer = self.writer.take().ok_or(ArchiveError::FailedStage)?;
+        let (parent, name) = path
+            .parent()
+            .zip(path.file_name())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let directory: OwnedFd = gobby_core::held_directory::open(parent)?.into();
+        let archive_name = Path::new("gobby/bootstrap.yaml");
+        let status = fs::statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        }
+        append_regular(&mut writer, &directory, name, archive_name, &status)?;
+        self.writer = Some(writer);
+        Ok(())
+    }
+
     /// Add the held project state, if present when the pack was staged.
     pub fn append_project(&mut self) -> Result<bool, ArchiveError> {
         require_claim(self.claim.gobby_home(), self.claim)?;
@@ -230,22 +249,7 @@ fn append_source(
             }
             append_directory(writer, &child, archive_name, &status)?;
         }
-        FileType::RegularFile => {
-            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-            let fd = fs::openat(directory, name, flags, Mode::empty())?;
-            let opened = fs::fstat(&fd)?;
-            if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
-                || state(&opened) != state(&status)
-            {
-                return Err(FilesArchiveError::Changed.into());
-            }
-            // Each name gets regular file data even when two source names share an inode.
-            let mut file = File::from(fd);
-            writer.append_file(archive_name, &mut file)?;
-            if state(&fs::fstat(&file)?) != state(&status) {
-                return Err(FilesArchiveError::Changed.into());
-            }
-        }
+        FileType::RegularFile => append_regular(writer, directory, name, archive_name, &status)?,
         kind => {
             let kind = match kind {
                 FileType::Symlink => SpecialKind::Symlink,
@@ -256,6 +260,30 @@ fn append_source(
             };
             return Err(special_source(kind, archive_name));
         }
+    }
+    Ok(())
+}
+
+fn append_regular(
+    writer: &mut Builder<impl Write>,
+    directory: &OwnedFd,
+    name: &OsStr,
+    archive_name: &Path,
+    status: &Stat,
+) -> Result<(), ArchiveError> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let fd = fs::openat(directory, name, flags, Mode::empty())?;
+    let opened = fs::fstat(&fd)?;
+    if FileType::from_raw_mode(opened.st_mode) != FileType::RegularFile
+        || state(&opened) != state(status)
+    {
+        return Err(FilesArchiveError::Changed.into());
+    }
+    // Each name gets regular file data even when two source names share an inode.
+    let mut file = File::from(fd);
+    writer.append_file(archive_name, &mut file)?;
+    if state(&fs::fstat(&file)?) != state(status) {
+        return Err(FilesArchiveError::Changed.into());
     }
     Ok(())
 }

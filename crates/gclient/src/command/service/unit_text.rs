@@ -4,6 +4,7 @@ use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use gobby_core::bootstrap::BOOTSTRAP_PATH_ENV;
 use gobby_core::pid_file::{SERVICE_LAUNCH_ENV, SERVICE_NONCE_ENV};
 
 use super::{Backend, ServicePaths};
@@ -27,13 +28,16 @@ pub(super) fn render(
     .map_err(|_| invalid_value())?;
     let log = paths.gobby_home.join("logs/runtime.log");
     let nonce = paths.gobby_home.join("gobby.pid.service-nonce");
-    let values = [
+    let mut values = vec![
         ("HOME", path_text(&paths.home)?),
         ("PATH", text(&search)?),
         ("GOBBY_HOME", path_text(&paths.gobby_home)?),
         (SERVICE_LAUNCH_ENV, "1"),
         (SERVICE_NONCE_ENV, path_text(&nonce)?),
     ];
+    if let Some(path) = &paths.config_path {
+        values.push((BOOTSTRAP_PATH_ENV, path_text(path)?));
+    }
     let daemon = path_text(daemon)?;
     let log = path_text(&log)?;
     match backend {

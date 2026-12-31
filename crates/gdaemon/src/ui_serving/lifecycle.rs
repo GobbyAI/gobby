@@ -128,7 +128,9 @@ struct Endpoint {
 
 impl Endpoint {
     fn read(home: &Path) -> anyhow::Result<Self> {
-        let bootstrap = read_hub_database_bootstrap_file(&home.join("bootstrap.yaml"))?;
+        let bootstrap = read_hub_database_bootstrap_file(
+            &gobby_core::bootstrap::runtime_bootstrap_path(&home),
+        )?;
         Ok(match bootstrap {
             Some(bootstrap) => Self {
                 bind_host: bootstrap.bind_host,

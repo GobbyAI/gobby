@@ -307,7 +307,11 @@ async fn stop_for_archive(
         return error(&reason);
     }
     let url = gobby_core::daemon_url::local_daemon_url(&bootstrap.bind_host, port);
-    let client = match OperatorClient::for_local_listener(&url, &context.gobby_home) {
+    let client = match OperatorClient::for_local_listener(
+        &url,
+        &context.gobby_home,
+        &context.bootstrap_path(),
+    ) {
         Ok(client) => client,
         Err(failure) => return error(&failure.message),
     };

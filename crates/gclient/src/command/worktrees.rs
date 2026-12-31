@@ -113,10 +113,9 @@ pub(super) async fn run(arguments: &[String], context: &OperatorContext) -> Oper
             escape_terminal_text(days)
         ));
     };
-    let client = match context
-        .daemon_url()
-        .and_then(|url| OperatorClient::for_local_listener(&url, &context.gobby_home))
-    {
+    let client = match context.daemon_url().and_then(|url| {
+        OperatorClient::for_local_listener(&url, &context.gobby_home, &context.bootstrap_path())
+    }) {
         Ok(client) => client,
         Err(error) => return OperatorOutput::from_error(error),
     };

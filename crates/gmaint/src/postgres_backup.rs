@@ -143,7 +143,16 @@ impl PostgresBackup {
 
     async fn target_at(&self, home: &Path) -> Result<Target, String> {
         // The error could quote the file, which holds the password.
-        let database_url = postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
+        let path = self
+            .environment
+            .get(std::ffi::OsStr::new(
+                gobby_core::bootstrap::BOOTSTRAP_PATH_ENV,
+            ))
+            .map_or_else(
+                || gobby_core::bootstrap::bootstrap_path_in(home),
+                PathBuf::from,
+            );
+        let database_url = postgres_database_url_from_bootstrap_file(&path)
             .map_err(
                 |_| "Unable to resolve PostgreSQL bootstrap DSN: bootstrap.yaml cannot be read",
             )?

@@ -74,8 +74,8 @@ fn perform(action: ArchiveCommand) -> Result<i32, String> {
 }
 
 fn destination_files(home: &Path) -> Result<PathBuf, String> {
-    let view =
-        read_files_home_view_at(&home.join("bootstrap.yaml")).map_err(|error| error.to_string())?;
+    let view = read_files_home_view_at(&gobby_core::bootstrap::runtime_bootstrap_path(home))
+        .map_err(|error| error.to_string())?;
     Ok(view.files_home.unwrap_or_else(|| home.join("files")))
 }
 
@@ -148,7 +148,13 @@ async fn pack(
         .chain(pack_directories(options.no_transcripts))
     {
         check_pack_cancel(cancel)?;
-        if exists(&home.join(item))? {
+        let source = pack_source(home, item);
+        if item == "bootstrap.yaml" && source != home.join(item) {
+            archive
+                .append_bootstrap(&source)
+                .map_err(|error| error.to_string())?;
+            items.push(format!("gobby/{item}"));
+        } else if exists(&source)? {
             archive
                 .append_home(Path::new(item))
                 .map_err(|error| error.to_string())?;
@@ -205,7 +211,7 @@ fn check_pack_cancel(cancel: &CancelSignal) -> Result<(), String> {
 }
 
 fn pack_has_postgres(home: &Path) -> Result<bool, String> {
-    postgres_database_url_from_bootstrap_file(&home.join("bootstrap.yaml"))
+    postgres_database_url_from_bootstrap_file(&gobby_core::bootstrap::runtime_bootstrap_path(home))
         .map(|url| url.is_some())
         .map_err(|error| error.to_string())
 }
@@ -395,8 +401,9 @@ fn pack_preview(
     let mut total = 0_u64;
     let mut skipped = Vec::new();
     for file in FILES {
-        if exists(&home.join(file))? {
-            let size = fs::symlink_metadata(home.join(file))
+        let source = pack_source(home, file);
+        if source != home.join(file) || exists(&source)? {
+            let size = fs::symlink_metadata(source)
                 .map_err(|error| error.to_string())?
                 .len();
             total = total.saturating_add(size);
@@ -467,6 +474,14 @@ fn show_directory(name: &str, root: &Path) -> Result<u64, String> {
     }
     println!("  {name}/ ({}, {count} files)", human_size(bytes));
     Ok(bytes)
+}
+
+fn pack_source(home: &Path, name: &str) -> PathBuf {
+    if name == "bootstrap.yaml" {
+        gobby_core::bootstrap::runtime_bootstrap_path(home)
+    } else {
+        home.join(name)
+    }
 }
 
 fn exists(path: &Path) -> Result<bool, String> {

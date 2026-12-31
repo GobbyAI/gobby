@@ -67,6 +67,7 @@ fn fixture() -> Result<(TempDir, OperatorContext)> {
         }))?,
     )?;
     let context = OperatorContext {
+        config_path: None,
         cwd: canonical,
         gobby_home,
         bin_dir,

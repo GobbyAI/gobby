@@ -158,9 +158,8 @@ pub(super) fn host_bootstrap(context: &OperatorContext) -> Result<HubDatabaseBoo
     if let Some(reason) = gobby_core::dependencies::unsupported_platform_error() {
         return Err(reason.into());
     }
-    let bootstrap =
-        gobby_core::bootstrap::private::read(&context.gobby_home.join("bootstrap.yaml"))
-            .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
+    let bootstrap = gobby_core::bootstrap::private::read(&context.bootstrap_path())
+        .map_err(|error| format!("Invalid bootstrap.yaml: {error}"))?;
     if bootstrap.mode == RunMode::Node {
         return Err(NODE_REFUSAL.into());
     }
@@ -409,6 +408,10 @@ pub(super) fn launch_environment(context: &OperatorContext) -> ProviderEnvironme
         (
             "GOBBY_NATIVE_BIN_DIR".into(),
             context.bin_dir.as_os_str().to_owned(),
+        ),
+        (
+            gobby_core::bootstrap::BOOTSTRAP_PATH_ENV.into(),
+            context.bootstrap_path().as_os_str().to_owned(),
         ),
     ]
     .into()

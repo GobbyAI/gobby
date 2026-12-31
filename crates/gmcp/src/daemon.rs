@@ -4,7 +4,7 @@ use crate::{contract::WRAPPER_CONTRACT, handshake_bound, session_binding, termin
 use anyhow::Context;
 use gobby_core::grant::{DEFAULT_HANDSHAKE_BOUND, RUNTIME_CONFIG_PATH};
 use gobby_core::session_credential::{self, SESSION_ID_HEADER, SessionCredential};
-use gobby_core::{daemon_url::daemon_url, local_token, project};
+use gobby_core::{daemon_url::daemon_url_for_runtime, local_token, project};
 use serde_json::{Map, Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -222,7 +222,7 @@ fn unpadded(id: &str) -> anyhow::Result<&str> {
 impl Dialer {
     /// Probe the current endpoint without authentication, retries, or starting anything.
     pub fn probe_health(&self) -> anyhow::Result<HealthProbe> {
-        let base = daemon_url()?;
+        let base = daemon_url_for_runtime()?;
         let answer = self
             .agent
             .get(&format!("{}/api/health", base.trim_end_matches('/')))
@@ -422,7 +422,7 @@ impl Dialer {
         if let Some(credential) = self.thread_credentials.lock().ok()?.get(thread) {
             return Some(credential.clone());
         }
-        let machine_key = local_token::read_api_key().ok()?;
+        let machine_key = local_token::read_api_key_for_runtime().ok()?;
         if dispatch.is_some_and(CallDispatch::is_cancelled) {
             return None;
         }
@@ -449,7 +449,7 @@ impl Dialer {
         // refuses locally, before any connection, so the machine key never travels for it.
         let managed = session_credential::is_managed_environment();
         // A restart may change the port; resolve the endpoint on every request.
-        let base = daemon_url()?.trim_end_matches('/').to_owned();
+        let base = daemon_url_for_runtime()?.trim_end_matches('/').to_owned();
         let mut binding = session_binding::cli_binding();
         let mut bound_thread = None;
         if binding.is_none() && session_binding::under_shared_host() {
@@ -835,7 +835,7 @@ fn caller_project(cwd: &Path) -> Option<String> {
 }
 
 fn auth_headers() -> anyhow::Result<Headers> {
-    let token = local_token::read_api_key()?;
+    let token = local_token::read_api_key_for_runtime()?;
     let mut headers = Headers::from([(
         "Authorization".into(),
         local_token::authorization_bearer(&token),

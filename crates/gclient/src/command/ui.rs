@@ -81,11 +81,8 @@ async fn sign_in(arguments: &[String], context: &OperatorContext) -> OperatorOut
 
 async fn mint_link(context: &OperatorContext) -> Option<String> {
     let daemon_url = context.daemon_url().ok()?;
-    let client = OperatorClient::for_browser_sign_in(
-        &daemon_url,
-        &context.gobby_home.join("bootstrap.yaml"),
-    )
-    .ok()?;
+    let client =
+        OperatorClient::for_browser_sign_in(&daemon_url, &context.bootstrap_path()).ok()?;
     let reply = client
         .request(
             Method::POST,

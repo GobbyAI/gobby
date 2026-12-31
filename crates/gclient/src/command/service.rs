@@ -294,6 +294,7 @@ struct ServicePaths {
     home: PathBuf,
     config_home: Option<PathBuf>,
     gobby_home: PathBuf,
+    config_path: Option<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -309,6 +310,7 @@ impl ServicePaths {
             home,
             config_home,
             gobby_home: context.gobby_home.clone(),
+            config_path: context.config_path.clone(),
         })
     }
 

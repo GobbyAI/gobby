@@ -11,6 +11,7 @@ async fn goldens_replay() -> anyhow::Result<()> {
     pack_goldens::assert_all_cases_assigned(Path::new(env!("CARGO_MANIFEST_DIR")))?;
     let root = tempfile::tempdir().expect("isolated command directory");
     let context = OperatorContext {
+        config_path: None,
         cwd: root.path().to_path_buf(),
         gobby_home: root.path().join("home"),
         bin_dir: root.path().join("bin"),
@@ -183,6 +184,7 @@ exit 99
             let bin = root.path().join("bin");
             start_proof_fixture(&bin, refusal)?;
             let context = OperatorContext {
+                config_path: None,
                 cwd: root.path().to_path_buf(),
                 gobby_home: home.clone(),
                 bin_dir: bin.clone(),
@@ -305,6 +307,7 @@ exit 1
         )?;
         fs::set_permissions(&gdaemon, fs::Permissions::from_mode(0o755))?;
         let context = OperatorContext {
+            config_path: None,
             cwd: root.path().to_path_buf(),
             gobby_home: home,
             bin_dir: bin,
@@ -367,6 +370,7 @@ esac
         fs::write(&gdaemon, format!("{wrapper}{child}"))?;
         fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o755))?;
         Ok(OperatorContext {
+            config_path: None,
             cwd: root.to_path_buf(),
             gobby_home: home,
             bin_dir: bin,
@@ -617,6 +621,7 @@ exit 98
         )?;
         fs::set_permissions(gdaemon, fs::Permissions::from_mode(0o755))?;
         let context = OperatorContext {
+            config_path: None,
             cwd: root.path().to_path_buf(),
             gobby_home: root.path().join("home"),
             bin_dir: bin,

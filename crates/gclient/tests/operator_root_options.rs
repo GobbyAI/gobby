@@ -392,6 +392,42 @@ async fn root_config_routes_operator_reads() {
 
 #[cfg(unix)]
 #[test]
+fn root_config_reaches_the_stdio_mcp_server() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let gobby = Gobby::new();
+    gobby.write_bootstrap("state/bootstrap.yaml", "daemon_port: 12345\n");
+    gobby.write_bootstrap("state/selected config.yaml", "daemon_port: 23456\n");
+    let bin = gobby.home.path().join("state/bin");
+    std::fs::create_dir(&bin).expect("create fixture bin directory");
+    let helper = bin.join("gmcp");
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\n\
+         [ \"$#\" -eq 1 ] && [ \"$1\" = --fixture ] || exit 97\n\
+         /bin/cat \"${GOBBY_BOOTSTRAP_PATH:-$GOBBY_HOME/bootstrap.yaml}\"\n",
+    )
+    .expect("write the stdio fixture");
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))
+        .expect("make the stdio fixture executable");
+
+    assert_eq!(
+        gobby.run(&["mcp-server", "--fixture"]),
+        (0, "daemon_port: 12345\n".into(), String::new())
+    );
+    assert_eq!(
+        gobby.run(&[
+            "--config",
+            "state/selected config.yaml",
+            "mcp-server",
+            "--fixture"
+        ]),
+        (0, "daemon_port: 23456\n".into(), String::new())
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn root_config_reaches_read_only_daemon_children() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -64,7 +64,7 @@ pub(super) async fn restart(
                 &bootstrap.bind_host,
                 bootstrap.daemon_port,
             );
-            let key = gobby_core::local_token::read_api_key_for(&context.gobby_home).ok();
+            let key = context.daemon_api_key();
             let client = OperatorClient::new(&url, key.as_deref().map(str::trim))
                 .map_err(|error| Halt::Refused(error.message))?;
             if matches!(
