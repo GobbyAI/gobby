@@ -257,9 +257,9 @@ fn held_git_view_reads_a_relative_linked_git_directory() -> anyhow::Result<()> {
 fn held_git_view_preserves_an_active_worktree_config_override() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let private = private_index_dir(&fixture.home)?;
-    git(
-        &fixture.source,
-        &["config", "extensions.worktreeConfig", "true"],
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[extensions]\n\tworktreeConfig = \"true\"\n",
     )?;
     git(
         &fixture.source,
@@ -293,6 +293,49 @@ fn held_git_view_uses_common_config_without_the_worktree_extension() -> anyhow::
 
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
     assert_private_filemode(&checkout, private.path(), &effective)
+}
+
+#[test]
+fn held_git_view_accepts_git_boolean_spellings_in_worktree_config() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.source,
+        &["config", "extensions.worktreeConfig", "true"],
+    )?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+
+    for (setting, value) in [
+        ("filemode = \"true\"", "true\n"),
+        ("filemode = 2", "true\n"),
+        ("filemode = -1", "true\n"),
+        ("filemode = 0x10", "true\n"),
+        ("filemode = 0k", "false\n"),
+        ("filemode = 1g", "true\n"),
+        ("filemode = yes", "true\n"),
+        ("filemode = on", "true\n"),
+        ("filemode", "true\n"),
+    ] {
+        fs::write(
+            fixture.worktree_metadata().join("config.worktree"),
+            format!("[core]\n\t{setting}\n"),
+        )?;
+        let effective = git(
+            &fixture.worktree,
+            &["config", "--type=bool", "--get", "core.filemode"],
+        )?;
+        assert_eq!(effective, value.as_bytes(), "{setting}");
+
+        let private = private_index_dir(&fixture.home)?;
+        let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+        anyhow::Context::with_context(
+            assert_private_filemode(&checkout, private.path(), &effective),
+            || format!("snapshot config for {setting}"),
+        )?;
+    }
+    Ok(())
 }
 
 fn assert_private_filemode(
