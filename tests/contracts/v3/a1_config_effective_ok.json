@@ -26,12 +26,18 @@
     "body": {
       "revision": 1,
       "config": {
+        "agent_sandbox.startup_reap_artifact_bytes": "16777216",
+        "agent_sandbox.startup_reap_entry_limit": "25000",
         "ai.embeddings.dim": "1024",
         "ai.embeddings.model": "qwen3-embedding:0.6b-q8_0",
         "ai.embeddings.routing": "daemon",
         "databases.falkordb.host": "127.0.0.1",
         "databases.falkordb.port": "16379",
         "databases.qdrant.url": "@default_vectors_url@",
+        "hooks.quarantine_interval_seconds": "3600",
+        "hooks.quarantine_retention_seconds": "86400",
+        "hooks.quarantine_scan_limit": "100000",
+        "hooks.quarantine_sidecar_bytes": "65536",
         "indexing.respect_gitignore": "true",
         "runtime_handshake_timeout_seconds": "30.0"
       }

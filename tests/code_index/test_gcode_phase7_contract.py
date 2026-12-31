@@ -260,6 +260,8 @@ def _iter_crate_sources() -> list[Path]:
             and path.suffix in {".rs", ".toml", ".json", ".md"}
             and path.name != "CHANGELOG.md"
             and "tests" not in path.parts
+            # Unit test modules beside the source name the variables to prove they are withheld.
+            and not path.name.endswith("_tests.rs")
         )
     return files
 
