@@ -424,7 +424,7 @@ impl OperatorClient {
         Self::read_reply(response).await.map(Fetched::Refused)
     }
 
-    async fn send(
+    pub(super) async fn send(
         &self,
         method: Method,
         path: &[&str],
