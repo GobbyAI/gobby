@@ -254,7 +254,11 @@ fn admitted_session_can_read_another_projects_run_by_id() -> Result<()> {
     })
 }
 
-fn run_write_scope(tool: &str, (name, recording, sql): (&str, &str, &str)) -> Result<()> {
+fn run_write_scope(
+    tool: &str,
+    (name, recording, sql): (&str, &str, &str),
+    assert_refused: impl FnOnce(bool),
+) -> Result<()> {
     database(async move |client, pool| {
         let registry = expansion_registry(pool)?;
         seed_caller(&client).await?;
@@ -288,27 +292,30 @@ fn run_write_scope(tool: &str, (name, recording, sql): (&str, &str, &str)) -> Re
             format!("{missing:?}").replace(&missing_id, "<run>"),
             "{tool} discloses whether the run exists to an unadmitted dispatch"
         );
-        assert!(
-            foreign.is_err() || foreign.is_ok_and(|value| value.get("error").is_some()),
-            "{tool} must refuse the unadmitted dispatch"
-        );
+        assert_refused(foreign.is_err() || foreign.is_ok_and(|value| value.get("error").is_some()));
         Ok(())
     })
 }
 
 #[test]
 fn save_run_qa_requires_verified_dispatch_scope() -> Result<()> {
-    run_write_scope("save_expansion_qa_result", CASES[8])
+    run_write_scope("save_expansion_qa_result", CASES[8], |refused| {
+        assert!(refused, "unadmitted dispatch must not save QA results");
+    })
 }
 
 #[test]
 fn wire_run_files_requires_verified_dispatch_scope() -> Result<()> {
-    run_write_scope(WIRE, WIRED)
+    run_write_scope(WIRE, WIRED, |refused| {
+        assert!(refused, "unadmitted dispatch must not wire files");
+    })
 }
 
 #[test]
 fn reset_run_output_requires_verified_dispatch_scope() -> Result<()> {
-    run_write_scope(RESET, RESET_RUN)
+    run_write_scope(RESET, RESET_RUN, |refused| {
+        assert!(refused, "unadmitted dispatch must not reset output");
+    })
 }
 
 #[test]
