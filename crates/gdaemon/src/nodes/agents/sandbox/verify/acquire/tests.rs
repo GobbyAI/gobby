@@ -35,7 +35,8 @@ impl Drop for Home {
     }
 }
 
-fn stage_package(staging: &Path) -> Result<()> {
+fn stage_package(staging: &Staging) -> Result<()> {
+    let staging = &staging.path;
     let package = staging.join("node_modules").join(SRT_RELEASE.package);
     fs::create_dir_all(&package)?;
     fs::write(
@@ -87,7 +88,7 @@ fn invalid_staging_leaves_the_previous_tree_untouched() -> Result<()> {
     let node = Path::new("/fixture/node");
     let result = stage_and_promote(&held, &root, &previous, node, |staging| {
         stage_package(staging)?;
-        fs::write(staging.join(PROXY_PATCHES[0].0), b"wrong proxy")?;
+        fs::write(staging.path.join(PROXY_PATCHES[0].0), b"wrong proxy")?;
         Ok(())
     });
 
@@ -170,7 +171,7 @@ fn unconfirmed_npm_cleanup_keeps_the_staging_tree() -> Result<()> {
     let node = Path::new("/fixture/node");
 
     let result = stage_and_promote(&held, &root, &previous, node, |staging| {
-        used = Some(staging.to_owned());
+        used = Some(staging.path.clone());
         require_npm_success(RunOutcome::TimedOut {
             capture: Captured::default(),
             cleanup: Cleanup::Unconfirmed,
@@ -199,8 +200,8 @@ fn replaced_install_parent_is_refused_before_publication() -> Result<()> {
 
     let result = stage_and_promote(&held, &root, &previous, node, |staging| {
         fs::rename(&parent, &moved)?;
-        fs::create_dir_all(staging)?;
-        stage_package_inputs(staging)?;
+        fs::create_dir_all(&staging.path)?;
+        stage_package_inputs(&held_directory::open(&staging.path)?)?;
         stage_package(staging)
     });
 
@@ -242,6 +243,28 @@ fn replaced_install_parent_is_refused_before_staging() -> Result<()> {
     );
     assert_eq!(fs::read_dir(&parent)?.count(), 0);
     assert_eq!(fs::read_dir(&moved)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn staging_stays_in_the_held_directory_after_its_name_is_taken() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let parent = home.0.path().join("srt");
+    let moved = home.0.path().join("moved");
+    fs::create_dir(&parent)?;
+    let held = held_directory::open(&parent)?;
+    fs::rename(&parent, &moved)?;
+    fs::create_dir(&parent)?;
+
+    let staging = Staging::create(&held, &parent)?;
+    stage_package_inputs(&staging.directory)?;
+
+    let name = staging.path.file_name().context("staging has no name")?;
+    assert_eq!(
+        fs::read(moved.join(name).join("package-lock.json"))?,
+        LOCKFILE
+    );
+    assert_eq!(fs::read_dir(&parent)?.count(), 0);
     Ok(())
 }
 

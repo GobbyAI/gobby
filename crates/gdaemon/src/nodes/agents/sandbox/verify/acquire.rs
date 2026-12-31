@@ -9,16 +9,19 @@ use gobby_core::child::{
     RunOutcome, RunSpec, run, run_blocking,
 };
 use gobby_core::held_directory;
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, chmodat, fchmod, openat, statat, unlinkat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, Mode, OFlags, chmodat, fchmod, mkdirat, openat, statat, unlinkat,
+};
 use rustix::io::Errno;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io;
-use std::os::fd::AsFd;
+use std::io::{self, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
@@ -141,7 +144,7 @@ fn stage_and_promote(
     root: &Path,
     previous: &Path,
     node: &Path,
-    acquire: impl FnOnce(&Path) -> Result<()>,
+    acquire: impl FnOnce(&Staging) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         sha256_hex(LOCKFILE) == SRT_RELEASE.lockfile_sha256,
@@ -154,33 +157,79 @@ fn stage_and_promote(
     let parent = root
         .parent()
         .context("managed SRT install root is invalid")?;
-    let staging = tempfile::Builder::new()
-        .prefix(&format!(".{}-", SRT_RELEASE.version))
-        .tempdir_in(parent)?
-        .keep();
-    let result = stage_package_inputs(&staging)
+    require_held(held, root)?;
+    let staging = Staging::create(held, parent)?;
+    let result = stage_package_inputs(&staging.directory)
+        .and_then(|()| Ok(require_held(held, root)?))
         .and_then(|()| acquire(&staging))
         .and_then(|()| Ok(require_held(held, root)?))
-        .and_then(|()| finish_staging(&staging, node))
+        .and_then(|()| finish_staging(&staging.path, node))
         .and_then(|()| Ok(require_held(held, root)?))
-        .and_then(|()| promote(held, &staging, root, previous));
+        .and_then(|()| promote(held, &staging.path, root, previous));
     if let Err(error) = &result
         && error.is::<NpmCleanupUnconfirmed>()
     {
         return result
-            .with_context(|| format!("kept managed SRT staging at {}", staging.display()));
+            .with_context(|| format!("kept managed SRT staging at {}", staging.path.display()));
     }
-    // After a swap the staging tree may be in either directory, so leave it alone.
-    require_held(held, root)?;
-    let cleanup = remove_tree(held, &staging).context("clean managed SRT staging directory");
-    result.and(cleanup)
+    let cleanup = remove_tree(held, &staging.path).context("clean managed SRT staging directory");
+    result.and(cleanup)?;
+    Ok(require_held(held, root)?)
 }
 
-fn stage_package_inputs(staging: &Path) -> Result<()> {
-    fs::write(staging.join("package-lock.json"), LOCKFILE)?;
-    fs::write(
-        staging.join("package.json"),
-        serde_json::to_vec(&json!({
+/// A new directory inside the held install directory, with its own held descriptor.
+struct Staging {
+    path: PathBuf,
+    directory: Arc<File>,
+}
+
+impl Staging {
+    fn create(held: &File, parent: &Path) -> io::Result<Self> {
+        let (directory, path) = tempfile::Builder::new()
+            .prefix(&format!(".{}-", SRT_RELEASE.version))
+            .disable_cleanup(true)
+            .make_in(parent, |path| {
+                create_directory(held, path.file_name().ok_or(io::ErrorKind::InvalidInput)?)
+            })?
+            .into_parts();
+        Ok(Self {
+            path: path.to_path_buf(),
+            directory: Arc::new(directory),
+        })
+    }
+}
+
+fn create_directory(parent: &File, name: &OsStr) -> io::Result<File> {
+    mkdirat(parent, name, Mode::RWXU)?;
+    Ok(open_directory(parent, name)?.into())
+}
+
+fn open_directory(parent: impl AsFd, name: &OsStr) -> rustix::io::Result<OwnedFd> {
+    openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// Write a file that must not exist yet in an open directory.
+fn write_new(directory: &File, name: &str, content: &[u8]) -> io::Result<()> {
+    let file = openat(
+        directory,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    File::from(file).write_all(content)
+}
+
+fn stage_package_inputs(staging: &File) -> Result<()> {
+    write_new(staging, "package-lock.json", LOCKFILE)?;
+    write_new(
+        staging,
+        "package.json",
+        &serde_json::to_vec(&json!({
             "name": "gobby-managed-srt",
             "version": "0.0.0",
             "private": true,
@@ -292,19 +341,11 @@ fn remove_entry(parent: impl AsFd, name: &OsStr) -> io::Result<()> {
         Some(FileType::Directory) => {}
         Some(_) => return Ok(unlinkat(parent, name, AtFlags::empty())?),
     }
-    let open = || {
-        openat(
-            parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    };
-    let directory = match open() {
+    let directory = match open_directory(parent, name) {
         // Linux has no such chmod without following links, so there this stays an error.
         Err(Errno::ACCESS) => {
             chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
-            open()?
+            open_directory(parent, name)?
         }
         opened => opened?,
     };
@@ -320,17 +361,16 @@ fn remove_entry(parent: impl AsFd, name: &OsStr) -> io::Result<()> {
     Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
 }
 
-async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> {
-    fs::write(staging.join(TARBALL), download_tarball().await?)?;
-    let home = tempfile::Builder::new()
-        .prefix(".npm-")
-        .tempdir_in(staging)?
-        .keep();
+async fn acquire_package(staging: &Staging, node: &Path, npm: &Path) -> Result<()> {
+    write_new(&staging.directory, TARBALL, &download_tarball().await?)?;
+    let home_name = OsStr::new(".npm-home");
+    create_directory(&staging.directory, home_name)?;
+    let home = staging.path.join(home_name);
     let environment = ProviderEnvironment::from([
         ("HOME".into(), home.as_os_str().to_owned()),
         ("TMPDIR".into(), home.as_os_str().to_owned()),
     ]);
-    let child = ChildSpec::new(node, staging)
+    let child = ChildSpec::new(node, &staging.path)
         .args([
             OsStr::new("--no-global-search-paths"),
             npm.as_os_str(),
@@ -355,7 +395,8 @@ async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> 
         stdout: Capture::Head(0),
         stderr: Capture::Head(0),
         leader_exit: LeaderExit::AwaitEof,
-    };
+    }
+    .with_working_directory(Arc::clone(&staging.directory));
     let outcome = run(
         spec,
         Instant::now() + Duration::from_secs(180),
@@ -363,7 +404,7 @@ async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> 
     )
     .await;
     require_npm_success(outcome)?;
-    fs::remove_dir_all(home).context("clean managed SRT npm home")
+    remove_entry(&staging.directory, home_name).context("clean managed SRT npm home")
 }
 
 fn require_npm_success(outcome: RunOutcome) -> Result<()> {
