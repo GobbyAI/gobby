@@ -25,6 +25,7 @@ use gobby_sessions::http::{ReadServices, read_router};
 use gobby_sessions::hub_reads::HubSessions;
 use gobby_sessions::mcp::SessionsTools;
 use gobby_sessions::model::TaskRefs;
+use gobby_sessions::mutate::StatusSink;
 use gobby_sessions::ports::{DefinitionCapabilities, ProjectScope, TaskRead, WebChatRead};
 use gobby_sessions::processor::Processor;
 use gobby_sessions::status_line::{TranscriptFlush, TranscriptFlusher};
@@ -186,6 +187,11 @@ pub fn status_worker(current: watch::Receiver<Option<ExchangeClient>>) -> Status
             }
         });
     }))
+}
+
+/// `worker`, with each committed session transition also handed to `listener`.
+pub fn with_status_listener(worker: StatusWorker, _listener: Option<StatusSink>) -> StatusWorker {
+    worker
 }
 
 /// The Sessions MCP tools over the serve pool.

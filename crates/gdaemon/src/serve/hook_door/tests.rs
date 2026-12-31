@@ -39,6 +39,7 @@ use crate::periodic::registry::{BoundStep, Registry};
 
 mod archived_calls;
 mod classification;
+mod comms_handles;
 mod production_corpus;
 mod replay;
 mod run_first_hook;
@@ -1092,7 +1093,16 @@ fn hold_parts(
     pool: &Arc<Pool>,
     lookup: Option<Arc<dyn ConversationLookup>>,
 ) -> (FamilyContext, ContextParts, RecoveryRegistry) {
-    let mut served = Extensions::default();
+    hold_parts_with(home, pool, lookup, Extensions::default())
+}
+
+/// The same with what else serve published in `served`.
+fn hold_parts_with(
+    home: &Path,
+    pool: &Arc<Pool>,
+    lookup: Option<Arc<dyn ConversationLookup>>,
+    mut served: Extensions,
+) -> (FamilyContext, ContextParts, RecoveryRegistry) {
     served.insert(BroadcastBroker::default());
     served.insert(StatusWorker(Arc::new(|_, _| {})));
     let registry = RecoveryRegistry::default();
