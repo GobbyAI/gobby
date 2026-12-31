@@ -55,6 +55,25 @@ pub fn promote_staged_workspace(
     settle: impl FnMut(&str) -> io::Result<()>,
     after_swap: impl FnOnce() -> io::Result<()>,
 ) -> SwapReport {
+    promote_with_receipts(request, ReleaseCheck::Workspace, settle, after_swap)
+}
+
+/// Promote a staged workspace install, rechecking partial schema agreement
+/// under the generation lock before replacing any member.
+pub fn promote_staged_install(
+    request: WorkspaceRequest<'_>,
+    settle: impl FnMut(&str) -> io::Result<()>,
+    after_swap: impl FnOnce() -> io::Result<()>,
+) -> SwapReport {
+    promote_with_receipts(request, ReleaseCheck::Installer, settle, after_swap)
+}
+
+fn promote_with_receipts(
+    request: WorkspaceRequest<'_>,
+    release_check: ReleaseCheck,
+    settle: impl FnMut(&str) -> io::Result<()>,
+    after_swap: impl FnOnce() -> io::Result<()>,
+) -> SwapReport {
     if let Some(member) = request
         .swap
         .members
@@ -68,20 +87,11 @@ pub fn promote_staged_workspace(
     }
     promote(
         request,
-        ReleaseCheck::Workspace,
+        release_check,
         probe_native_version,
         settle,
         after_swap,
     )
-}
-
-/// Promote a staged workspace set from the installer.
-pub fn promote_staged_install(
-    request: WorkspaceRequest<'_>,
-    settle: impl FnMut(&str) -> io::Result<()>,
-    after_swap: impl FnOnce() -> io::Result<()>,
-) -> SwapReport {
-    promote_staged_workspace(request, settle, after_swap)
 }
 
 #[cfg(test)]
@@ -106,7 +116,11 @@ fn promote(
         identity,
         metadata,
     } = request;
-    let prepared = match PreparedSwap::new(swap) {
+    let prepared = match release_check {
+        ReleaseCheck::Installer => PreparedSwap::for_installer(swap, identity),
+        ReleaseCheck::Skip | ReleaseCheck::Workspace => PreparedSwap::new(swap),
+    };
+    let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(cause) => return SwapReport::preparation_failed(cause),
     };

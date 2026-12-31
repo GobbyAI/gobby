@@ -13,10 +13,11 @@ use super::release::native::probe_native_version;
 use super::release::{
     ReleaseIdentity, file_digest, open_regular, recheck_component_release, write_release_identity,
 };
+use super::require_installed_agreement;
 use super::stage::{COMPANION_MEMBERS, StagedCandidate, StagingDirectory, verify_signed_digest};
 use super::stamps::write_stamp;
 use super::trust::trusted_bin_dir;
-use crate::installed_set::{SET_MEMBERS, native_bin_name};
+use crate::installed_set::{Identity, SET_MEMBERS, native_bin_name};
 use crate::pid_file::platform::open_regular_read;
 use crate::version_pins::MANAGED_BIN_VERSION_PINS;
 
@@ -416,6 +417,7 @@ fn swap_with(
 pub(super) enum ReleaseCheck {
     Skip,
     Workspace,
+    Installer,
 }
 
 pub(super) fn swap_prepared(
@@ -447,6 +449,7 @@ fn swap_prepared_with(
         ordered,
         hold_token,
         bundle_digests,
+        partial_install_identity,
     } = prepared;
     let mut report = SwapReport::default();
     let retained = if bundle_digests.is_some() {
@@ -473,6 +476,19 @@ fn swap_prepared_with(
                 });
                 return report;
             }
+        }
+    }
+
+    if let Some(identity) = partial_install_identity {
+        let members: Vec<_> = ordered
+            .iter()
+            .map(|(entry, _)| (entry.staged.member, identity.clone()))
+            .collect();
+        if let Err(error) = require_installed_agreement(&members, &bin_dir) {
+            return SwapReport::preparation_failed(io::Error::new(
+                io::ErrorKind::InvalidData,
+                error,
+            ));
         }
     }
 
@@ -548,7 +564,8 @@ fn checked_workspace_release(
     source: &Path,
     entry: &SwapMember<'_>,
 ) -> io::Result<Option<ReleaseIdentity>> {
-    let (ReleaseCheck::Workspace, Some(receipt)) = (check, entry.receipt) else {
+    let (ReleaseCheck::Workspace | ReleaseCheck::Installer, Some(receipt)) = (check, entry.receipt)
+    else {
         return Ok(None);
     };
     let name = entry.staged.member;
@@ -565,6 +582,7 @@ pub(super) struct PreparedSwap<'a> {
     ordered: OrderedMembers<'a>,
     hold_token: Option<&'a str>,
     bundle_digests: Option<&'a BTreeMap<&'static str, String>>,
+    partial_install_identity: Option<&'a Identity>,
 }
 
 impl<'a> PreparedSwap<'a> {
@@ -572,12 +590,15 @@ impl<'a> PreparedSwap<'a> {
         Self::with_order(request, &SET_MEMBERS, None)
     }
 
-    #[cfg(test)]
     pub(super) fn for_installer(
         request: SwapRequest<'a>,
-        _identity: &'a crate::installed_set::Identity,
+        identity: &'a Identity,
     ) -> io::Result<Self> {
-        Self::new(request)
+        let mut prepared = Self::new(request)?;
+        if prepared.ordered.len() < SET_MEMBERS.len() {
+            prepared.partial_install_identity = Some(identity);
+        }
+        Ok(prepared)
     }
 
     pub(super) fn for_bundle(
@@ -642,6 +663,7 @@ impl<'a> PreparedSwap<'a> {
             ordered,
             hold_token: request.hold_token,
             bundle_digests,
+            partial_install_identity: None,
         })
     }
 
