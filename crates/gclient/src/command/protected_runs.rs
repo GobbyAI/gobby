@@ -256,4 +256,4 @@ pub(super) fn unknown_runs(reason: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

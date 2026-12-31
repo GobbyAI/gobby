@@ -439,6 +439,29 @@ printf '%s\n' "$answer"
 
 #[cfg(unix)]
 #[tokio::test]
+async fn checked_only_shutdown_refuses_503_without_signalling() -> anyhow::Result<()> {
+    for force in [false, true] {
+        let options = Options {
+            force,
+            checked_only: true,
+            ..Options::default()
+        };
+        // The fixture checks the exact force value on every shutdown request.
+        let seen = unavailable_shutdown(true, options, &[r#"{"status":"signalled"}"#]).await?;
+        assert_eq!(
+            seen.result.as_ref().err().map(String::as_str),
+            Some("the checked shutdown endpoint is unavailable")
+        );
+        assert!(
+            seen.arguments.is_empty(),
+            "a 503 must not invoke stop-signal"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_unavailable_daemon_is_stopped_by_the_proven_signal() -> anyhow::Result<()> {
     for force in [false, true] {
         for checked in [false, true] {

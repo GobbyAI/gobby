@@ -384,6 +384,38 @@ fn terminal_probe_timeout_is_live_and_bounded() -> Result<()> {
 }
 
 #[test]
+fn hub_backup_service_timings_are_live_positive_u32_seconds() -> Result<()> {
+    for key in [
+        "hub_backup.volume_stop_grace_seconds",
+        "hub_backup.volume_restart_health_seconds",
+    ] {
+        assert_eq!(activation_of(key), Some(Activation::Live));
+        for valid in ["1", "12", "51", "4294967295"] {
+            assert_eq!(json::dumps(&validate_value(key, &parse(valid)?)?), valid);
+        }
+        for (invalid, reason) in [
+            ("0", "Input should be greater than or equal to 1"),
+            ("-1", "Input should be greater than or equal to 1"),
+            (
+                "4294967296",
+                "Input should be less than or equal to 4294967295",
+            ),
+            ("1.25", "Input should be a valid integer"),
+            ("\"45\"", "Input should be a valid integer"),
+            ("true", "Input should be a valid integer"),
+        ] {
+            let error =
+                validate_value(key, &parse(invalid)?).expect_err("invalid timing must be refused");
+            assert_eq!(
+                error.to_string(),
+                format!("Invalid value for configuration key '{key}': {reason}"),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn per_key_core_cases_match_python() -> Result<()> {
     let corpus = corpus()?;
     let mut failures = Vec::new();
