@@ -2856,8 +2856,23 @@
     {
       "activation": "restart_required",
       "daemonKey": true,
+      "default": "auto",
+      "description": "Native serving pool maximum, or 'auto' for the rest of the native budget.",
+      "key": "database_concurrency.native_pool_max_size",
+      "machineExport": false,
+      "namespace": "database_concurrency",
+      "secrecy": "none",
+      "type": [
+        "string",
+        "integer"
+      ],
+      "visibility": "public"
+    },
+    {
+      "activation": "restart_required",
+      "daemonKey": true,
       "default": 2,
-      "description": "Maximum connections in each native PostgreSQL pool.",
+      "description": "Ceiling for each native control pool and basis of the native budget.",
       "key": "database_concurrency.native_pool_share",
       "machineExport": false,
       "namespace": "database_concurrency",
