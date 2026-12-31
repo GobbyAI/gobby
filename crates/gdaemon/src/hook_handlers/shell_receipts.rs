@@ -150,15 +150,23 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         let state = store.read().await?;
         let formatter = event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true));
         let input = CheckoutInput::from_event(event);
+        let uncredited = |reason| {
+            if formatter {
+                credit::log_formatter(*session, reason);
+            }
+        };
         let Some(root) = tokio::task::spawn_blocking(move || input.root()).await? else {
+            uncredited("its folder was not proven");
             return Ok(());
         };
         if !store.registered(&root).await? {
+            uncredited("its checkout is not registered");
             return Ok(());
         }
         let bound = binding(event, call_id, &root, &state.variables);
         let binding = bound.as_ref().map(|(binding, _, _)| *binding);
         if formatter && !binding.is_some_and(|binding| binding.attributable) {
+            uncredited("no claimed task was bound");
             return Ok(());
         }
         let before = if binding.is_some() {
@@ -167,7 +175,10 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
             None
         };
         match store::begin(true, false, binding, before.is_some()) {
-            store::Begin::Ignore => Ok(()),
+            store::Begin::Ignore => {
+                uncredited("the first scan failed");
+                Ok(())
+            }
             store::Begin::SnapshotClaimed => store.snapshot(&self.ledger, &root, call_id).await,
             store::Begin::Register(binding) => {
                 let before = before
@@ -302,6 +313,7 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     .is_some()
                     && event.metadata.get("is_failure") == Some(&Value::Bool(true));
                 let after = if failed_formatter {
+                    credit::log_formatter(*session, "the formatter failed");
                     None
                 } else {
                     let after = dirty_digests_until(root.clone(), cutoff).await?;
