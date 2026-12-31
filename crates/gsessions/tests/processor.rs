@@ -3251,11 +3251,23 @@ struct FakeMirror {
     delivery: HashMap<String, Result<bool, MirrorError>>,
     fail_mirror: Option<String>,
     fail_hold: Option<String>,
+    /// While nonzero, the owner refuses every send, hold and ledger retry.
+    refusing: Arc<AtomicUsize>,
+    /// The transcript position of a later attachment.
+    attached_at: Arc<AtomicUsize>,
 }
 
 impl FakeMirror {
     fn record(&self, call: Value) {
         self.trace.lock().unwrap().push(call);
+    }
+
+    fn admit(&self) -> Result<(), MirrorError> {
+        if self.refusing.load(Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(MirrorError::SeamUnavailable)
+        }
     }
 }
 
@@ -3269,6 +3281,7 @@ impl TranscriptMirror for FakeMirror {
     ) -> Effect<'a, ()> {
         Box::pin(async move {
             self.record(json!(["mirror", session_id, message_id, content, metadata]));
+            self.admit()?;
             mirror_result(&self.fail_mirror, message_id)
         })
     }
@@ -3276,14 +3289,15 @@ impl TranscriptMirror for FakeMirror {
     fn retry_transcript_deliveries<'a>(&'a self, session_id: &'a str) -> Effect<'a, ()> {
         Box::pin(async move {
             self.record(json!(["retry", session_id]));
-            Ok(())
+            self.admit()
         })
     }
 
     fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
         Box::pin(async move {
             self.record(json!(["floor", session_id]));
-            Ok(self.floor)
+            let attached_at = self.attached_at.load(Ordering::SeqCst) as u64;
+            Ok(self.floor.max(attached_at))
         })
     }
 
@@ -3296,6 +3310,7 @@ impl TranscriptMirror for FakeMirror {
     ) -> Effect<'a, ()> {
         Box::pin(async move {
             self.record(json!(["hold", session_id, message_id, content, metadata]));
+            self.admit()?;
             mirror_result(&self.fail_hold, message_id)
         })
     }
@@ -3740,6 +3755,118 @@ async fn processor_mirror_hold_failure_stops_later_holds() {
             json!(["broadcast", SESSION, id, true]),
         ]
     );
+}
+
+/// The sends and holds of a trace, and the ledger retries between them.
+fn delivery_calls(trace: Vec<Value>) -> Vec<Value> {
+    trace
+        .into_iter()
+        .filter(|call| matches!(call[0].as_str(), Some("mirror" | "hold" | "retry")))
+        .collect()
+}
+
+/// A reply whose send and hold the owner both refused is kept. The next pass holds it once,
+/// before the ledger retry that sends it, and needs no new transcript line for that.
+#[tokio::test]
+async fn a_reply_refused_twice_is_held_once_by_the_next_pass() {
+    let mirror = FakeMirror::default();
+    let refusing = mirror.refusing.clone();
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let processor = fixture.register().await;
+    let id = assistant_id("kept");
+    let first = format!("{id}#0");
+    let pass = async |label: &str| {
+        observed(processor.process(SESSION, false).await, label);
+        delivery_calls(fixture.take_trace())
+    };
+
+    refusing.store(1, Ordering::SeqCst);
+    fixture.append(&mirror_record("assistant", "kept", &["first", "second"]));
+    fixture.append(&mirror_record("user", "close-kept", &["Continue"]));
+    let retry = json!(["retry", SESSION]);
+    assert_eq!(
+        pass("the owner refuses everything").await,
+        [
+            retry.clone(),
+            block_call("mirror", &id, &first, 0, "first"),
+            block_call("hold", &id, &first, 0, "first"),
+        ]
+    );
+
+    refusing.store(0, Ordering::SeqCst);
+    assert_eq!(
+        pass("the owner answers again").await,
+        [
+            block_call("hold", &id, &first, 0, "first"),
+            block_call("hold", &id, &id, 1, "second"),
+            retry.clone(),
+        ]
+    );
+    assert_eq!(pass("nothing is left").await, [retry]);
+}
+
+/// A later reply waits behind a kept one, so both reach the ledger in transcript order.
+#[tokio::test]
+async fn a_later_reply_does_not_overtake_a_kept_one() {
+    let mirror = FakeMirror::default();
+    let refusing = mirror.refusing.clone();
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let processor = fixture.register().await;
+    let (earlier, later) = (assistant_id("earlier"), assistant_id("later"));
+
+    refusing.store(1, Ordering::SeqCst);
+    for (id, text) in [("earlier", "one"), ("later", "two")] {
+        fixture.append(&mirror_record("assistant", id, &[text]));
+        fixture.append(&mirror_record(
+            "user",
+            &format!("close-{id}"),
+            &["Continue"],
+        ));
+        observed(processor.process(SESSION, false).await, "a refused pass");
+    }
+    let sent: Vec<_> = delivery_calls(fixture.take_trace())
+        .into_iter()
+        .filter(|call| call[0] == "mirror")
+        .collect();
+    assert_eq!(sent, [block_call("mirror", &earlier, &earlier, 0, "one")]);
+
+    refusing.store(0, Ordering::SeqCst);
+    observed(processor.process(SESSION, false).await, "an answered pass");
+    assert_eq!(
+        delivery_calls(fixture.take_trace()),
+        [
+            block_call("hold", &earlier, &earlier, 0, "one"),
+            block_call("hold", &later, &later, 0, "two"),
+            json!(["retry", SESSION]),
+        ]
+    );
+}
+
+/// Control: a reply kept for one attachment never reaches a chat attached after it.
+#[tokio::test]
+async fn a_kept_reply_does_not_reach_a_later_attachment() {
+    let mirror = FakeMirror::default();
+    let (refusing, attached_at) = (mirror.refusing.clone(), mirror.attached_at.clone());
+    let fixture = MirrorFixture::new("", Some(mirror), false);
+    let processor = fixture.register().await;
+
+    refusing.store(1, Ordering::SeqCst);
+    fixture.append(&mirror_record("assistant", "old", &["for the first chat"]));
+    fixture.append(&mirror_record("user", "close-old", &["Continue"]));
+    observed(processor.process(SESSION, false).await, "a refused pass");
+    fixture.take_trace();
+
+    let end = usize::try_from(fs::metadata(&fixture.path).unwrap().len()).unwrap();
+    attached_at.store(end, Ordering::SeqCst);
+    refusing.store(0, Ordering::SeqCst);
+    for label in ["the new chat's first pass", "its second pass"] {
+        observed(processor.process(SESSION, false).await, label);
+        assert_eq!(
+            delivery_calls(fixture.take_trace()),
+            [json!(["retry", SESSION])],
+            "{label}"
+        );
+    }
 }
 
 /// Ruling 1e3ff273's replay proof for the mirror's delivery rows: a first start mirrors

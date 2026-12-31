@@ -127,4 +127,6 @@ impl<C: WorkerChannel + Send + Sync + 'static> TranscriptMirror for WorkerTransc
 }
 
 #[cfg(test)]
+mod full_queue_tests;
+#[cfg(test)]
 mod lost_lease_tests;
