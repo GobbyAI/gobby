@@ -138,7 +138,7 @@ async fn surface(
     let Some((Some(project), last_assistant)) = row else {
         return Ok(None);
     };
-    if scope.session_exact
+    if scope.confined
         && scope
             .current_project
             .is_none_or(|id| id.to_string() != project)
