@@ -148,7 +148,6 @@ impl HostPorts for Ports {
                 source_session_id: None,
                 history: LaunchHistory::None,
                 system_prompt_override: Some("fixture instructions".into()),
-                agy_hook_proof: None,
             })
         })
     }

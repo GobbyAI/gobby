@@ -22,6 +22,7 @@ use clap::Parser;
 use std::process::ExitCode;
 
 mod action;
+mod agy_acp_guard;
 mod args;
 mod cli_config;
 mod daemon_down;
@@ -47,6 +48,19 @@ mod transport;
 use args::{Args, Command};
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("agy-acp-guard")) {
+        return match Args::try_parse() {
+            Ok(Args {
+                command:
+                    Some(Command::AgyAcpGuard {
+                        receipt_socket,
+                        deadline_ms,
+                    }),
+                ..
+            }) => agy_acp_guard::run(receipt_socket, deadline_ms),
+            _ => agy_acp_guard::answer(false),
+        };
+    }
     let args = Args::parse();
 
     if let Some(Command::SchemaIdentity { json }) = &args.command {

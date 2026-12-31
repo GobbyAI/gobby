@@ -100,6 +100,12 @@ class HookTimeoutConfig(BaseModel):
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
     )
+    agy_acp_guard_timeout_ms: int = Field(
+        default=30_000,
+        ge=1,
+        le=30_000,
+        description="AGY ACP receipt deadline in milliseconds, leaving time for the guard to deny.",
+    )
     codex_thread_action_timeout_ms: int = Field(
         default=5_000,
         ge=500,

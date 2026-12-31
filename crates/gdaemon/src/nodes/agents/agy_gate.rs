@@ -49,16 +49,25 @@ pub fn ensure_agy_support_within(
     let Some(binary) = find_on_path(path_env, "agy") else {
         return Err(refusal("none"));
     };
+    ensure_binary_within(&binary, cwd, probe_timeout)
+}
+
+/// Apply the same version floor to the exact executable a managed host will start.
+pub fn ensure_agy_binary(binary: &Path, cwd: &Path) -> Result<(), String> {
+    ensure_binary_within(binary, cwd, PROBE_TIMEOUT)
+}
+
+fn ensure_binary_within(binary: &Path, cwd: &Path, probe_timeout: Duration) -> Result<(), String> {
     for _ in 0..PROBE_ATTEMPTS {
-        let Some(before) = identity(&binary) else {
+        let Some(before) = identity(binary) else {
             return Err(refusal("none"));
         };
         if let Some(record) = records().get(&before).cloned() {
             return record;
         }
-        let output = probe(&binary, cwd, probe_timeout);
+        let output = probe(binary, cwd, probe_timeout);
         // A binary replaced during its own probe has no trustworthy record; probe the new one.
-        if identity(&binary).as_ref() != Some(&before) {
+        if identity(binary).as_ref() != Some(&before) {
             continue;
         }
         // A probe without an answer says nothing about the binary; the next launch probes again.

@@ -280,7 +280,6 @@ async fn enabled_sandbox_renders_owned_claude_settings_with_protected_paths() ->
         source_session_id: None,
         history: LaunchHistory::None,
         system_prompt_override: None,
-        agy_hook_proof: None,
     };
     let request = TurnRequest {
         target: TurnIdentity {

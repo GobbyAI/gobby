@@ -93,7 +93,6 @@ pub(super) fn launch(cwd: PathBuf) -> ProviderLaunch {
         source_session_id: None,
         history: LaunchHistory::None,
         system_prompt_override: None,
-        agy_hook_proof: None,
     }
 }
 

@@ -36,6 +36,9 @@ fn counted_policy() -> (PreToolCallback, Arc<AtomicUsize>) {
 #[tokio::test]
 async fn agy_missing_duplicate_and_different_receipts_never_reach_policy() {
     let receipts = Arc::new(AgyReceipts::default());
+    let _turn = receipts
+        .begin_turn("session-1")
+        .expect("trusted test session");
     let (policy, evaluated) = counted_policy();
     let original = json!({"CommandLine": "printf fixture"});
     let changed = json!({"CommandLine": "printf different"});
@@ -62,6 +65,9 @@ async fn agy_missing_duplicate_and_different_receipts_never_reach_policy() {
 #[tokio::test]
 async fn agy_child_tool_receipt_binds_conversation_and_call_id_and_is_consumed_once() {
     let receipts = Arc::new(AgyReceipts::default());
+    let _turn = receipts
+        .begin_turn("session-1")
+        .expect("trusted test session");
     let args = json!({"CommandLine": "touch fixture-marker"});
     assert!(receipts.register(&hook_receipt("child-session", "call_shell", args.clone())));
     let (policy, evaluated) = counted_policy();

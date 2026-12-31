@@ -182,6 +182,9 @@ async fn agy_registered_edit_obeys_gobby_plan_mode() {
     let rig = Rig::new();
     let callbacks = start_grok(&rig).await;
     let receipts = Arc::new(AgyReceipts::default());
+    let _turn = receipts
+        .begin_turn("local-acp")
+        .expect("trusted test session");
     let gate = receipts.permission_callback(permission_callback(callbacks.clone(), TURN.into()));
     for (call_id, plan_mode) in [("normal-edit", false), ("plan-edit", true)] {
         if plan_mode {

@@ -18,8 +18,12 @@ pub type AfterProcessSpawned = Arc<dyn Fn() -> CallbackFuture<()> + Send + Sync>
 pub type SandboxPrepare =
     Arc<dyn Fn(SandboxRequest) -> CallbackFuture<SandboxLaunch> + Send + Sync>;
 
+mod agy_launch;
 mod agy_receipts;
-pub use agy_receipts::AgyReceipts;
+mod agy_wire;
+pub use agy_launch::AgyGuardConfig;
+pub use agy_receipts::{AgyReceiptTurn, AgyReceipts};
+pub use agy_wire::normalize_agy_acp_tool;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -124,6 +128,7 @@ pub struct AcpCallbacks {
     pub pre_tool: Option<PreToolCallback>,
     pub after_process_spawned: Option<AfterProcessSpawned>,
     pub sandbox_prepare: Option<SandboxPrepare>,
+    pub agy_guard: Option<AgyGuardConfig>,
 }
 
 pub enum PromptInput {
@@ -170,6 +175,7 @@ pub struct AcpClient {
     #[cfg(any(unix, windows))]
     process: crate::child::OwnedChild,
     sandbox_cleanup: launch::SandboxCleanup,
+    agy_guard: Option<agy_launch::AgyGuardLaunch>,
     session_id: Option<SessionId>,
     cwd: PathBuf,
     additional_directories: Vec<String>,

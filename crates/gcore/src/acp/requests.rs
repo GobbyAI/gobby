@@ -127,6 +127,16 @@ pub(crate) async fn dispatch(
 ) -> (Vec<AcpEvent>, Option<PendingWrite>) {
     let id = field(request, "id").clone();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+    if conn.cli_name == "agy" && (method.starts_with("fs/") || method.starts_with("terminal/")) {
+        conn.writer
+            .error(
+                &id,
+                -32601,
+                "AGY ACP tool requests require scoped permissions",
+            )
+            .await;
+        return (Vec::new(), None);
+    }
     let mut events = Vec::new();
     let mut write = None;
     match method {
@@ -448,6 +458,7 @@ fn nonblank(value: &Value) -> Option<&str> {
 fn scoped_permission_tool(
     params: &Map<String, Value>,
     prompt_session_id: &str,
+    agy: bool,
 ) -> Option<PreToolRequest> {
     let provider_session_id = nonblank(params.get("sessionId")?)?;
     // ACP supplies a session ID, not a prompt ID. A delayed request on the same
@@ -465,6 +476,32 @@ fn scoped_permission_tool(
     let input = tool_input.as_object()?;
     if inputs.any(|other| other != tool_input) {
         return None;
+    }
+    if agy {
+        if tool_call.get("rawInput") != Some(tool_input)
+            || tool_call.get("args").is_some_and(|args| args != tool_input)
+        {
+            return None;
+        }
+        let (tool_name, normalized) = tool_call
+            .get("name")
+            .and_then(nonblank)
+            .and_then(|name| super::normalize_agy_acp_tool(name, kind, input))
+            .or_else(|| {
+                tracing::warn!(target: "gobby.acp", fields = ?input.keys().collect::<Vec<_>>(),
+                    "AGY sent an unsupported permission shape");
+                None
+            })?;
+        return Some(PreToolRequest {
+            tool_name: tool_name.into(),
+            tool_input: Value::Object(normalized),
+            tool_use_id: Some(tool_use_id.into()),
+            permission: Some(PermissionRequest {
+                tool_call: tool_call.clone(),
+                provider_session_id: provider_session_id.into(),
+                prompt_session_id: prompt_session_id.into(),
+            }),
+        });
     }
     let tool_name = match tool_call.get("name") {
         Some(name) => nonblank(name)?.trim(),
@@ -515,15 +552,34 @@ pub(crate) async fn scoped_permission_option<'a>(
     {
         return None;
     }
-    let tool = scoped_permission_tool(params, prompt_session_id)?;
+    let agy = conn.cli_name == "agy";
+    let tool = scoped_permission_tool(params, prompt_session_id, agy)?;
     tokio::select! {
         biased;
         _ = cancelled.wait_for(|cancelled| *cancelled) => None,
         result = tokio::time::timeout(conn.prompt_timeout, async { callback(tool).await }) => {
-            matches!(result, Ok(Ok(Some(PreToolDecision::Allow { .. }))))
-                .then_some(option_id)
+            match result {
+                Ok(Ok(Some(PreToolDecision::Allow { .. }))) => Some(option_id),
+                Ok(Ok(Some(PreToolDecision::Deny { .. }))) if agy => agy_reject_option(options),
+                _ => None,
+            }
         }
     }
+}
+
+fn agy_reject_option(options: &Value) -> Option<&str> {
+    let options = options.as_array()?;
+    let mut rejects = options
+        .iter()
+        .filter(|option| option["kind"] == "reject_once");
+    let id = nonblank(rejects.next()?.get("optionId")?)?;
+    (rejects.next().is_none()
+        && options
+            .iter()
+            .filter(|option| option["optionId"] == id)
+            .count()
+            == 1)
+        .then_some(id)
 }
 
 fn permission_tool_details(params: &Map<String, Value>) -> (String, Value) {

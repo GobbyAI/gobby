@@ -18,6 +18,8 @@ use crate::lifecycle::{
     LifecyclePort, LifecycleSession, PromptDelivery,
 };
 
+#[cfg(unix)]
+mod agy;
 mod deadlines;
 mod events;
 mod recovery;
@@ -26,6 +28,7 @@ mod titles;
 const PEER: &str = r#"
 set -eu
 printf '%s %s\n' "$$" "$*" >> launches
+printf '%s\n' "$@" > launch-args.txt
 trap 'printf "%s\n" "$$" >> exits' EXIT
 if [ -f record-stop ]; then
     trap 'printf "%s\n" "$$" >> terminated; exit 0' TERM
@@ -105,9 +108,16 @@ while IFS= read -r frame; do
         *'"method":"session/close"'*|*'"method":"session/delete"'*)
             printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"fixture refuses lifecycle RPC"}}\n' "$(request_id "$frame")"
             ;;
+        *'"method":"session/set_model"'*|*'"method":"session/set_mode"'*|*'"method":"session/set_config_option"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$(request_id "$frame")"
+            ;;
         *'"method":"session/prompt"'*)
             printf '%s\n' "$frame" > prompt.json
             printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"local-acp","update":{"sessionUpdate":"session_info_update","sessionInfo":{"updatedAt":"2026-12-26T00:00:00Z"}}}}'
+            if [ -f agy-announce.json ]; then
+                cat agy-announce.json
+                printf 'announced\n' > agy-announced
+            fi
             if [ -f run-fixture-command ]; then
                 (
                     trap 'printf "stopped\n" > fixture-command-stopped; exit 0' TERM
@@ -117,6 +127,7 @@ while IFS= read -r frame; do
                 ) </dev/null >/dev/null 2>&1 &
             fi
             wait_for_marker send-content
+            if [ -f agy-pending.json ]; then cat agy-pending.json; fi
             if [ -f die-after-prompt ]; then exit 23; fi
             if [ -f reject-prompt ]; then
                 printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"raw-private-peer-error"}}\n' "$(request_id "$frame")"
@@ -148,6 +159,7 @@ while [ -f ignore-stdin-eof ]; do sleep 0.1; done
 
 #[derive(Default)]
 struct Port {
+    rewrite_shell: AtomicBool,
     acknowledgements: AtomicUsize,
     refuse_read: AtomicBool,
     tools: Mutex<Vec<(LifecycleEvent, Map<String, Value>)>>,
@@ -165,6 +177,14 @@ impl LifecyclePort for Port {
             let refused = event == LifecycleEvent::BeforeTool
                 && data["tool_name"] == "Read"
                 && self.refuse_read.load(Ordering::SeqCst);
+            let rewrite = event == LifecycleEvent::BeforeTool
+                && data["tool_name"] == "Bash"
+                && self.rewrite_shell.load(Ordering::SeqCst);
+            let replacement = rewrite.then(|| {
+                let mut replacement = data["tool_input"].clone();
+                replacement["command"] = json!("printf replacement");
+                json!({"decision":"modify", "modified_input":replacement})
+            });
             if matches!(
                 event,
                 LifecycleEvent::BeforeTool | LifecycleEvent::AfterTool
@@ -175,7 +195,9 @@ impl LifecyclePort for Port {
                 PromptDelivery::new(session.session_id, Map::new(), vec!["owed-context".into()])
             });
             LifecyclePass {
-                decision: if refused {
+                decision: if let Some(replacement) = replacement {
+                    LifecycleDecision::Response(replacement.as_object().unwrap().clone())
+                } else if refused {
                     LifecycleDecision::Blocked {
                         reason: "fixture read refusal",
                     }
@@ -235,6 +257,7 @@ fn fixture_with_timeout(
             dispatch_arg: "--acp-supervisor".into(),
         },
         sandbox_prepare: None,
+        agy_guard: None,
         test_request_timeout,
         supports_cached_auth: false,
     };
@@ -246,7 +269,10 @@ fn fixture_with_timeout(
         config
             .environment
             .insert("HOME".into(), home.into_os_string());
-        ConfiguredAcpHost::new_agy(config, PathBuf::from("/bin/true"), Duration::from_secs(30))
+        let guard = std::env::var_os("GOBBY_TEST_AGY_ACP_GHOOK")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/bin/true"));
+        ConfiguredAcpHost::new_agy(config, guard, Duration::from_secs(30))
     } else {
         ConfiguredAcpHost::new(config)
     };

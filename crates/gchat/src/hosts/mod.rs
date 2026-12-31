@@ -18,8 +18,6 @@ use crate::ws_turn::{
 
 mod acp;
 pub use acp::{AcpProviderConfig, ConfiguredAcpHost};
-mod agy;
-pub use agy::{Host as AgyHost, LaunchConfig as AgyHostConfig};
 pub mod claude;
 pub mod codex;
 mod connect_task;
@@ -330,7 +328,7 @@ impl ChatHosts {
                 ("codex", Arc::new(codex::Unavailable)),
                 ("grok", Arc::new(acp::Host)),
                 ("droid", Arc::new(droid::Host::default())),
-                ("agy", Arc::new(agy::Unavailable)),
+                ("agy", Arc::new(acp::Unavailable)),
             ]),
         )
     }

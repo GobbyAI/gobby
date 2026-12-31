@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gobby_core::acp::{
-    AcpCallbacks, AcpClient, AcpLaunchOptions, ChildEnvironment, ClientError, SandboxOptions,
-    SandboxPrepare, SessionId, SupervisorCommand, normalize_available_commands,
+    AcpCallbacks, AcpClient, AcpLaunchOptions, AgyGuardConfig, ChildEnvironment, ClientError,
+    SandboxOptions, SandboxPrepare, SessionId, SupervisorCommand, normalize_available_commands,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ pub struct AcpProviderConfig {
     pub environment: ChildEnvironment,
     pub supervisor: SupervisorCommand,
     pub sandbox_prepare: Option<SandboxPrepare>,
+    pub agy_guard: Option<AgyGuardConfig>,
     #[cfg(test)]
     pub(crate) test_request_timeout: Option<Duration>,
     pub supports_cached_auth: bool,
@@ -49,11 +50,13 @@ pub struct ConfiguredAcpHost {
 impl ConfiguredAcpHost {
     /// Prepare an AGY ACP host with its registered guard.
     pub fn new_agy(
-        _config: AcpProviderConfig,
-        _guard: PathBuf,
-        _inner_deadline: Duration,
+        mut config: AcpProviderConfig,
+        guard: PathBuf,
+        inner_deadline: Duration,
     ) -> Result<Self, String> {
-        Err(UNAVAILABLE.into())
+        config.agy_guard =
+            Some(AgyGuardConfig::new(guard, inner_deadline).map_err(|error| error.to_string())?);
+        Self::new(config)
     }
 
     pub fn new(config: AcpProviderConfig) -> Result<Self, String> {
@@ -62,6 +65,9 @@ impl ConfiguredAcpHost {
             || !config.supervisor.executable.is_absolute()
         {
             return Err("ACP requires a provider name and absolute executable paths".into());
+        }
+        if (config.name == "agy") != config.agy_guard.is_some() {
+            return Err("AGY ACP requires a managed tool guard".into());
         }
         let clients = Arc::new(RunningClients::default());
         Ok(Self {
@@ -239,6 +245,7 @@ impl AcpProviderConfig {
         });
         AcpCallbacks {
             sandbox_prepare,
+            agy_guard: self.agy_guard.clone(),
             ..Default::default()
         }
     }
@@ -255,6 +262,7 @@ pub(super) struct SessionLaunch {
     websocket_port: u16,
     system_prompt: Option<String>,
     first_prompt: Arc<Mutex<Option<String>>>,
+    rewrite_guidance: Arc<Mutex<Option<String>>>,
     pub(super) connection: Arc<()>,
     has_history: bool,
     awaiting_prompt: bool,
@@ -290,6 +298,7 @@ impl ConnectionFailure {
 
 impl SessionLaunch {
     pub(super) fn remember_session(&mut self, client: &AcpClient) {
+        self.rewrite_guidance = Arc::new(Mutex::new(None));
         if self.has_history
             && let Some(id) = client.session_id()
         {
@@ -461,6 +470,7 @@ impl ProviderHost for ConfiguredAcpHost {
                 websocket_port: launch.websocket_port,
                 system_prompt: launch.system_prompt_override,
                 first_prompt: Arc::new(Mutex::new(None)),
+                rewrite_guidance: Arc::new(Mutex::new(None)),
                 connection: Arc::new(()),
                 has_history: saved_history,
                 awaiting_prompt: true,
@@ -573,7 +583,12 @@ impl ProviderHost for ConfiguredAcpHost {
             let launch = live.launch.as_mut().ok_or(TurnStreamError::Internal)?;
             let first_prompt = launch.first_prompt.clone();
             let connection = launch.connection.clone();
-            let input = output::prompt_input(request, &first_prompt);
+            let rewrite_guidance = launch.rewrite_guidance.clone();
+            let guidance = rewrite_guidance
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            let input = output::prompt_input(request, &first_prompt, guidance.as_deref());
             let tools = output::ToolObservations::new(&self.config.name);
             let permission = tools.permission(callbacks.clone(), request.request_id.clone());
             // A failed or cancelled write may already have reached the provider.
@@ -597,6 +612,7 @@ impl ProviderHost for ConfiguredAcpHost {
                 callbacks,
                 tools,
                 first_prompt,
+                rewrite_guidance,
             )
             .await
             {
@@ -624,10 +640,11 @@ impl ProviderHost for ConfiguredAcpHost {
             if let Some(slot) = self.clients.get(target)
                 && let Some(live) = slot.lock().await.as_mut()
             {
-                if live
-                    .launch
-                    .as_ref()
-                    .is_some_and(|launch| launch.awaiting_prompt)
+                if self.config.name == "agy"
+                    || live
+                        .launch
+                        .as_ref()
+                        .is_some_and(|launch| launch.awaiting_prompt)
                 {
                     // The interrupted turn never took ownership of this launch.
                     return self.clients.pause(&slot, live).await;
