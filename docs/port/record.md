@@ -12500,3 +12500,10 @@ Owed before the sweep is active on Windows: its Windows tests, and either proof 
   - The callers of the reap use 24 hours and 100 runs.
   - The daemon drains `SelfEndJobs` before it retires its write fence. The deadline covers the grace between SIGTERM and SIGKILL and the node command: a stop by process stores no intent, so work cut off after its signal can leave the run active.
   - The HTTP cancel route always passes a `Reach` with the request's own user, never none.
+
+### #27722 Native config schema, config values and machine ID reads (dormant)
+
+- `get_config_schema`, `get_config_values` and `get_machine_id` have native handlers. Nothing switches them on.
+- **Machine ID, difference from Python:** Python creates an absent `machine_id` file. The native read creates nothing and answers Python's not-found body. It opens the file once without blocking, takes only a regular file and refuses more than 4096 bytes.
+- **Large results without a dispatch project:** an operator may name no project. Python then stores every large result under the global project. The native gateway does so only for the two config reads, which answer every caller the same.
+- **Open point (#26041):** any other large native result of such an operator is answered as an envelope without a `result_id`, so its remainder cannot be read. The native `get_tool_result` and `search_tool_result` answer not-found to a caller without a dispatch project, also for a stored config read. Storing more under the global project first needs proof of who can page and search those rows.

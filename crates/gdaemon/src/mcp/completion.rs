@@ -42,6 +42,13 @@ use native_after::{ArmedNativeAfter, NativeAfterFailure, NativeAfterOutcome};
 /// The error code of a dispatch that ran with a pair other than the authorized one.
 pub const DISPATCH_SCOPE_MISMATCH: &str = "DISPATCH_SCOPE_MISMATCH";
 
+/// The reads every caller may make with the same answer. Only their large results are stored
+/// under the global project when the call has no dispatch project; Python stores every one.
+const PUBLIC_READS: [(&str, &str); 2] = [
+    ("gobby-config", "get_config_schema"),
+    ("gobby-config", "get_config_values"),
+];
+
 /// One dispatched call as completion sees it.
 pub struct CompletionInput<'a> {
     /// How the call reached the gateway.
@@ -220,22 +227,28 @@ impl<C: WorkerChannel + Send + 'static> Completion<C> {
             }
             OffloadDecision::Store(serialized) => {
                 let total = serialized.text.chars().count();
-                let request = SaveRequest {
-                    // An operator may name no project; Python then stores under the global one.
-                    project_id: input
-                        .scope
-                        .dispatch_project_id()
-                        .or(input.scope.project_id())
-                        .unwrap_or(GLOBAL_PROJECT_ID),
-                    session_id: input.scope.session_id(),
-                    server_name: server,
-                    tool_name: tool,
-                    content: &serialized.text,
-                    content_kind: serialized.content_kind,
-                    total_chars: total,
-                    chunk_chars: cfg.chunk_chars,
+                let project_id = input.scope.dispatch_project_id().or_else(|| {
+                    PUBLIC_READS
+                        .contains(&(server, tool))
+                        .then_some(GLOBAL_PROJECT_ID)
+                });
+                let saved = match project_id {
+                    Some(project_id) => {
+                        let request = SaveRequest {
+                            project_id,
+                            session_id: input.scope.session_id(),
+                            server_name: server,
+                            tool_name: tool,
+                            content: &serialized.text,
+                            content_kind: serialized.content_kind,
+                            total_chars: total,
+                            chunk_chars: cfg.chunk_chars,
+                        };
+                        save(&self.pool, &request).await
+                    }
+                    None => Err(StoreError::EmptyProject),
                 };
-                match save(&self.pool, &request).await {
+                match saved {
                     Ok(stored) => {
                         let matches = match bounded_intent(input.intent) {
                             Some(intent) => self
