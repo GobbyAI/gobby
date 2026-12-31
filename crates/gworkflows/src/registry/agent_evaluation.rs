@@ -4,15 +4,18 @@ mod diagnostics;
 mod trace;
 
 use gobby_core::mcp::{ToolContext, ToolError};
+use gobby_core::postgres_pool::{Pool, TransactionError};
 use gobby_templates::{
+    Definition, DefinitionReadError,
     agent_model::{AgentDefinitionBody, InputMode},
-    read_effective_agent_definition,
+    read_effective_agent_definition, resolve_definition,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use uuid::Uuid;
 
-use super::RuleServices;
+use super::{AgentMcpInventoryReader, RuleServices};
 
 #[derive(Deserialize, JsonSchema)]
 pub(super) struct EvaluateAgent {
@@ -96,6 +99,52 @@ pub(super) async fn evaluate(
             .or_insert_with(|| stored.identity.name.into());
         AgentDefinitionBody::validate(Value::Object(stored.body), InputMode::IgnoreExtras).ok()
     });
+    let inventory = services
+        .agent_mcp_inventory()
+        .map(|reader| (reader, project));
+    evaluate_definition(name, agent, inventory).await
+}
+
+/// Evaluates an installed definition for the admitted operator's CLI without MCP inventory.
+pub async fn evaluate_installed_agent(
+    pool: &Pool,
+    name: &str,
+    project: Option<Uuid>,
+) -> Result<Value, ToolError> {
+    let stored = pool
+        .read_snapshot(async |tx| {
+            Ok::<_, TransactionError>(resolve_definition(tx, name, project).await)
+        })
+        .await
+        .map_err(|_| super::tools::raised())?;
+    let agent = match stored {
+        Ok(Definition::Found(stored)) => Some(stored.body),
+        Ok(Definition::Missing) if name == "default" => Some(
+            AgentDefinitionBody::validate(json!({"name": "default"}), InputMode::IgnoreExtras)
+                .map_err(|_| super::tools::raised())?,
+        ),
+        Ok(Definition::Missing) => None,
+        Ok(Definition::Invalid) | Err(DefinitionReadError::RetiredTerminalBackend) => {
+            let mut result = Evaluation::new(name.to_owned());
+            result.finding(
+                "structure",
+                "error",
+                "INVALID_AGENT_DEFINITION",
+                format!("Agent '{name}' has an invalid definition"),
+                Value::Null,
+            );
+            return serde_json::to_value(result).map_err(|_| super::tools::raised());
+        }
+        Err(DefinitionReadError::Failed) => return Err(super::tools::raised()),
+    };
+    evaluate_definition(name.to_owned(), agent, None).await
+}
+
+async fn evaluate_definition(
+    name: String,
+    agent: Option<AgentDefinitionBody>,
+    inventory: Option<(&dyn AgentMcpInventoryReader, &str)>,
+) -> Result<Value, ToolError> {
     let mut result = Evaluation::new(name.clone());
     let Some(agent) = agent else {
         result.finding(
@@ -141,8 +190,8 @@ pub(super) async fn evaluate(
         );
     }
 
-    match services.agent_mcp_inventory() {
-        Some(reader) => match reader.read(project).await {
+    match inventory {
+        Some((reader, project)) => match reader.read(project).await {
             Ok(inventory) => diagnostics::inventory(&mut result, &owner, agent, steps, &inventory),
             Err(_) => result.finding(
                 "semantics",

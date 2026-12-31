@@ -42,6 +42,8 @@ pub mod idle_activity;
 pub mod init_timeout;
 pub mod mcp;
 pub mod messaging;
+mod operator_cleanup_preview;
+mod operator_run_reads;
 pub mod parked;
 pub mod personas;
 pub mod recovery;

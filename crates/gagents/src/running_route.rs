@@ -20,7 +20,7 @@ use axum::{
 use chrono::Utc;
 use gobby_core::{
     domain_error::{DomainError, DomainErrorClass, http},
-    postgres_pool::{Pool, TransactionError},
+    postgres_pool::{Pool, Transaction, TransactionError},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -114,7 +114,7 @@ const DETAIL_TEXT: [(usize, &str); 4] = [
 ];
 
 /// One running run's projection with its stored sandbox metadata.
-type Running = (Value, Option<Value>);
+pub(crate) type Running = (Value, Option<Value>);
 
 /// Answers the running list. `gobby_home` is the daemon's home directory, under which a run's
 /// sandbox violation logs and retained files are trusted.
@@ -149,37 +149,44 @@ async fn running(pool: &Pool) -> Result<Vec<Running>, TransactionError> {
             .map(|row| row.try_get(0))
             .collect::<Result<Vec<Uuid>, _>>()
             .map_err(TransactionError::from)?;
-        let now = Utc::now();
-        let mut runs = HashMap::new();
-        for row in tx.query(LISTED, &[&ids]).await? {
-            let id: Uuid = row.try_get(0).map_err(TransactionError::from)?;
-            let sandbox: Option<Value> = row.try_get(15).map_err(TransactionError::from)?;
-            runs.insert(id, (projection(&row, now)?, sandbox));
-        }
-        for row in tx.query(DETAIL, &[&ids]).await? {
-            let id: Uuid = row.try_get(0).map_err(TransactionError::from)?;
-            let Some((Value::Object(run), _)) = runs.get_mut(&id) else {
-                continue;
-            };
-            for (index, key) in DETAIL_TEXT {
-                let text: Option<String> = row.try_get(index).map_err(TransactionError::from)?;
-                run.insert(key.into(), json!(text));
-            }
-            // `normalize_resume_metadata`: an object, or null.
-            let metadata: Option<Value> = row.try_get(5).map_err(TransactionError::from)?;
-            run.insert(
-                "resume_metadata_json".into(),
-                metadata.filter(Value::is_object).unwrap_or(Value::Null),
-            );
-        }
-        Ok(ids.iter().filter_map(|id| runs.remove(id)).collect())
+        full_runs(tx, &ids).await
     })
     .await
 }
 
+pub(crate) async fn full_runs(
+    tx: &Transaction<'_>,
+    ids: &[Uuid],
+) -> Result<Vec<Running>, TransactionError> {
+    let now = Utc::now();
+    let mut runs = HashMap::new();
+    for row in tx.query(LISTED, &[&ids]).await? {
+        let id: Uuid = row.try_get(0)?;
+        let sandbox: Option<Value> = row.try_get(15)?;
+        runs.insert(id, (projection(&row, now)?, sandbox));
+    }
+    for row in tx.query(DETAIL, &[&ids]).await? {
+        let id: Uuid = row.try_get(0)?;
+        let Some((Value::Object(run), _)) = runs.get_mut(&id) else {
+            continue;
+        };
+        for (index, key) in DETAIL_TEXT {
+            let text: Option<String> = row.try_get(index)?;
+            run.insert(key.into(), json!(text));
+        }
+        // `normalize_resume_metadata`: an object, or null.
+        let metadata: Option<Value> = row.try_get(5)?;
+        run.insert(
+            "resume_metadata_json".into(),
+            metadata.filter(Value::is_object).unwrap_or(Value::Null),
+        );
+    }
+    Ok(ids.iter().filter_map(|id| runs.remove(id)).collect())
+}
+
 /// Each run with its detail `sandbox` record. A log read happens on a blocking thread after the
 /// snapshot has ended, within one listing's read budget.
-async fn with_sandbox(runs: Vec<Running>, home: PathBuf) -> Option<Vec<Value>> {
+pub(crate) async fn with_sandbox(runs: Vec<Running>, home: PathBuf) -> Option<Vec<Value>> {
     tokio::task::spawn_blocking(move || {
         let mut budget = LISTING_READ_BUDGET_BYTES;
         runs.into_iter()

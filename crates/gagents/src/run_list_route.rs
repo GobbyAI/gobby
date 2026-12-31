@@ -124,6 +124,7 @@ struct ListQuery {
     /// `None` when no status filters; `Some(None)` for a status no run can hold.
     status: Option<Option<RunStatus>>,
     project: Option<Uuid>,
+    parent: Option<Uuid>,
     limit: NonZeroUsize,
 }
 
@@ -136,7 +137,16 @@ pub async fn list_runs(pool: &Pool, gobby_home: &Path, query: Option<&str>) -> R
     };
     let runs = match query.status {
         Some(None) => Ok(Vec::new()),
-        status => listed(pool, status.flatten(), query.project, query.limit).await,
+        status => {
+            listed(
+                pool,
+                status.flatten(),
+                query.project,
+                query.parent,
+                query.limit,
+            )
+            .await
+        }
     };
     let runs = match runs {
         Ok(runs) => with_sandbox(runs, gobby_home.to_path_buf()).await,
@@ -158,11 +168,12 @@ pub async fn list_runs(pool: &Pool, gobby_home: &Path, query: Option<&str>) -> R
 impl ListQuery {
     /// FastAPI keeps the last value of a repeated scalar query key.
     fn parse(query: Option<&str>) -> Result<Self, DomainError> {
-        let (mut status, mut project, mut limit) = (None, None, None);
+        let (mut status, mut project, mut parent, mut limit) = (None, None, None, None);
         for (key, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
             match key.as_ref() {
                 "status" => status = Some(value.into_owned()),
                 "project_id" => project = Some(value.into_owned()),
+                "session_id" => parent = Some(value.into_owned()),
                 "limit" => limit = Some(value.into_owned()),
                 _ => {}
             }
@@ -181,11 +192,16 @@ impl ListQuery {
                 Some(Uuid::parse_str(&text).map_err(|_| invalid("project_id must be a UUID"))?)
             }
         };
+        let parent = parent
+            .filter(|text| !text.is_empty())
+            .map(|text| Uuid::parse_str(&text).map_err(|_| invalid("session_id must be a UUID")))
+            .transpose()?;
         Ok(Self {
             status: status
                 .filter(|text| !text.is_empty())
                 .map(|text| RunStatus::parse(&text)),
             project,
+            parent,
             limit: NonZeroUsize::new(limit).unwrap_or(NonZeroUsize::MIN),
         })
     }
@@ -198,7 +214,10 @@ fn invalid(message: &str) -> DomainError {
 /// Each run with its `sandbox` summary (`crate::run_sandbox_record`). An active run's count
 /// reads its violation log, so the summaries are built on a blocking thread after the
 /// snapshot has ended, all within one listing's read budget.
-async fn with_sandbox(runs: Vec<(Value, Option<Value>)>, home: PathBuf) -> Option<Vec<Value>> {
+pub(crate) async fn with_sandbox(
+    runs: Vec<(Value, Option<Value>)>,
+    home: PathBuf,
+) -> Option<Vec<Value>> {
     tokio::task::spawn_blocking(move || {
         let mut budget = LISTING_READ_BUDGET_BYTES;
         runs.into_iter()
@@ -233,11 +252,35 @@ async fn listed(
     pool: &Pool,
     status: Option<RunStatus>,
     project: Option<Uuid>,
+    parent: Option<Uuid>,
     limit: NonZeroUsize,
 ) -> Result<Vec<(Value, Option<Value>)>, RunReadError> {
     pool.read_snapshot(async |tx| {
-        let selected = run_list_in(tx, &HubRuns, status, project, limit.get(), limit).await?;
-        let ids: Vec<Uuid> = selected.iter().map(|joined| joined.run.id).collect();
+        let selected: Vec<(Uuid, Uuid)> = if let Some(parent) = parent {
+            let status = status.map(RunStatus::as_str);
+            let limit = i64::try_from(limit.get()).unwrap_or(i64::MAX);
+            tx.query(
+                "SELECT ar.id FROM agent_runs ar
+                 JOIN sessions parent ON parent.id = ar.parent_session_id
+                 WHERE ar.parent_session_id = $1
+                   AND ($2::text IS NULL OR ar.status = $2)
+                   AND ($3::uuid IS NULL OR parent.project_id = $3)
+                 ORDER BY ar.created_at DESC, ar.id DESC LIMIT $4",
+                &[&parent, &status, &project, &limit],
+            )
+            .await?
+            .iter()
+            .map(|row| row.try_get(0).map(|id| (id, parent)))
+            .collect::<Result<_, _>>()
+            .map_err(TransactionError::from)?
+        } else {
+            run_list_in(tx, &HubRuns, status, project, limit.get(), limit)
+                .await?
+                .into_iter()
+                .map(|joined| (joined.run.id, joined.run.parent_session_id))
+                .collect()
+        };
+        let ids: Vec<Uuid> = selected.iter().map(|(id, _)| *id).collect();
         let mut rows = HashMap::new();
         let now = Utc::now();
         for row in tx.query(LISTED, &[&ids]).await? {
@@ -250,13 +293,13 @@ async fn listed(
             }
             rows.insert(id, (listed, sandbox));
         }
-        let stored = selected.iter().map(|joined| joined.run.parent_session_id);
+        let stored = selected.iter().map(|(_, parent)| *parent);
         let live = nearest_live_parent_ids(tx, stored.collect()).await?;
         Ok(selected
             .iter()
-            .filter_map(|joined| {
-                let (mut listed, sandbox) = rows.remove(&joined.run.id)?;
-                let parent = live.get(&joined.run.parent_session_id).copied().flatten();
+            .filter_map(|(id, parent)| {
+                let (mut listed, sandbox) = rows.remove(id)?;
+                let parent = live.get(parent).copied().flatten();
                 listed["parent_session_id"] = json!(parent);
                 Some((listed, sandbox))
             })

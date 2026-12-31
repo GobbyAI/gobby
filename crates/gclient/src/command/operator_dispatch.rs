@@ -153,6 +153,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         };
     }
     match verb.as_str() {
+        "agents" => super::agents::run(rest, context).await,
         "auth" => super::auth::run(rest, context).await,
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
