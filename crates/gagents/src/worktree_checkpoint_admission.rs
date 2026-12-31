@@ -63,7 +63,7 @@ async fn lookup(
         )));
     };
     let status: &str = run.get(0);
-    if matches!(status, "pending" | "running") {
+    if matches!(status, "queued" | "pending" | "running") {
         return Ok(Err(error(
             "run_active",
             format!("Agent run {run_ref} is still {status}; terminate it before checkpointing"),
@@ -73,6 +73,15 @@ async fn lookup(
         return Ok(Err(error(
             "coordinator_required",
             "Only the terminal run's parent coordinator may checkpoint its worktree",
+        )));
+    }
+    if !matches!(
+        status,
+        "success" | "error" | "timeout" | "cancelled" | "completed"
+    ) {
+        return Ok(Err(error(
+            "invalid_agent_boundary",
+            "Agent run has no recognized terminal status",
         )));
     }
     let (Some(child), Some(task_id)) =

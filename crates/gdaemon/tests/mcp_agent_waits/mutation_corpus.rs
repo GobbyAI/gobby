@@ -17,10 +17,10 @@ struct Case {
     result: Value,
 }
 
-fn replay(tool: &str) -> anyhow::Result<()> {
+fn replay(tool: &str) -> anyhow::Result<usize> {
     let cases: Vec<Case> = serde_json::from_str(include_str!("agent_mutation_recording.json"))?;
     let selected: Vec<_> = cases.into_iter().filter(|case| case.tool == tool).collect();
-    assert!(!selected.is_empty(), "no Python cases for {tool}");
+    let case_count = selected.len();
     let completions = Arc::new(RecordingCompletion::default());
     let recorded = Arc::clone(&completions);
     fixture_with(
@@ -67,7 +67,8 @@ fn replay(tool: &str) -> anyhow::Result<()> {
                 }
             }
         },
-    )
+    )?;
+    Ok(case_count)
 }
 
 #[derive(Default)]
@@ -88,30 +89,59 @@ impl CompletionDelivery for RecordingCompletion {
 
 #[test]
 fn stop_agent_matches_python() -> anyhow::Result<()> {
-    replay("stop_agent")
+    assert_eq!(replay("stop_agent")?, 2);
+    Ok(())
 }
 
 #[test]
 fn kill_agent_matches_python() -> anyhow::Result<()> {
-    replay("kill_agent")
+    assert_eq!(replay("kill_agent")?, 2);
+    Ok(())
 }
 
 #[test]
 fn end_agent_run_matches_python() -> anyhow::Result<()> {
-    replay("end_agent_run")
+    assert_eq!(replay("end_agent_run")?, 1);
+    Ok(())
 }
 
 #[test]
 fn unregister_agent_matches_python() -> anyhow::Result<()> {
-    replay("unregister_agent")
+    assert_eq!(replay("unregister_agent")?, 3);
+    Ok(())
 }
 
 #[test]
 fn cancel_stale_helpers_matches_python() -> anyhow::Result<()> {
-    replay("cancel_stale_helpers")
+    assert_eq!(replay("cancel_stale_helpers")?, 1);
+    Ok(())
 }
 
 #[test]
 fn checkpoint_agent_worktree_matches_python() -> anyhow::Result<()> {
-    replay("checkpoint_agent_worktree")
+    assert_eq!(replay("checkpoint_agent_worktree")?, 4);
+    Ok(())
+}
+
+#[test]
+fn checkpoint_refuses_a_queued_run_before_publication() -> anyhow::Result<()> {
+    fixture(async |pool, registry, _| {
+        pool.get()
+            .await
+            .expect("connect to fixture database")
+            .execute(
+                "UPDATE agent_runs SET status = 'queued' WHERE id = $1::text::uuid",
+                &[&ACTIVE],
+            )
+            .await
+            .expect("queue the fixture run before it starts");
+        let answer = call(
+            &registry,
+            "checkpoint_agent_worktree",
+            json!({"run_id": ACTIVE}),
+        )
+        .await;
+        assert_eq!(answer["error_code"], "run_active");
+        assert_eq!(answer["success"], false);
+    })
 }

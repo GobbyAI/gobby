@@ -181,10 +181,18 @@ pub struct CleanupHandler(
     pub for<'a> fn(&'a FamilyContext, u64) -> BoxFut<'a, anyhow::Result<Vec<Uuid>>>,
 );
 
-pub(crate) async fn cleanup(ctx: &FamilyContext, body: Body) -> Response<Body> {
-    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+pub(crate) async fn cleanup(
+    ctx: &FamilyContext,
+    request: axum::http::Request<Body>,
+) -> Response<Body> {
+    use axum::{body::Bytes, extract::FromRequest, response::IntoResponse};
+
+    let bytes = match Bytes::from_request(request, &()).await {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(rejection) => {
+            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return rejection.into_response();
+            }
             return detail(
                 StatusCode::BAD_REQUEST,
                 "There was an error parsing the body",

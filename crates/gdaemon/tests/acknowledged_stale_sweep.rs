@@ -339,6 +339,25 @@ fn mutation_corpus_cleanup_executes_the_acknowledged_sweep() -> Result<()> {
             ).await?;
             Ok::<_, TransactionError>(())
         }).await?;
+        let mut oversized = Request::post("/api/agents/cleanup")
+            .header("content-type", "application/json")
+            .body(Body::from(vec![b' '; 2 * 1024 * 1024 + 1]))?;
+        oversized
+            .extensions_mut()
+            .insert(Admission::Admitted(Caller::BreakGlass));
+        let response = <AgentsFamily as RouteFamily<()>>::serve_claim(
+            &family,
+            &(),
+            ([127, 0, 0, 1], 4100).into(),
+            oversized,
+        )
+        .await
+        .expect_err("the native cleanup route refuses oversized requests");
+        assert_eq!(response.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(status(pool, RUNNING).await?, "running");
+        assert_eq!(status(pool, PENDING).await?, "pending");
+        assert!(deliveries.accepted.lock().unwrap().is_empty());
+
         assert_eq!(call().await?, (200, json!({"run_ids": [RUNNING, PENDING]})));
         assert_eq!(status(pool, RUNNING).await?, "timeout");
         assert_eq!(status(pool, PENDING).await?, "error");

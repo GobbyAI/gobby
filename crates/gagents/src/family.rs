@@ -301,7 +301,9 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
                 return Err(agent_mutation_routes::serve(&ctx, caller, run_id).await);
             }
             if parts.uri.path() == agent_mutation_routes::CLEANUP_PATH {
-                return Err(agent_mutation_routes::cleanup(&ctx, body).await);
+                return Err(
+                    agent_mutation_routes::cleanup(&ctx, Request::from_parts(parts, body)).await,
+                );
             }
             let Some(pool) = ctx.serve_pool() else {
                 return Err(response(
