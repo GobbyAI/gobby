@@ -177,23 +177,13 @@ fn memory_rows_survive_the_change_of_backend_both_ways() {
     let first = writer(&daemon, &definition);
     let content = format!("Written by Python before the change {suffix}");
     let from_python = create(&daemon, &first, &first.session_id, &content, true);
-    let [http, _] = read(&daemon, &first, &from_python, true);
-    assert_eq!(http["content"], content, "{http}");
+    let before = read(&daemon, &first, &from_python, true);
+    assert_eq!(before[0]["content"], content, "{}", before[0]);
 
-    // Without a route the default backend serves the same row.
+    // Without a route the default backend serves the same row, over HTTP and as a tool.
     restart_on(&mut daemon, None);
     let agent = writer(&daemon, &definition);
-    for record in read(&daemon, &agent, &from_python, false) {
-        for field in [
-            "id",
-            "content",
-            "project_id",
-            "memory_type",
-            "source_session_id",
-        ] {
-            assert_eq!(record[field], http[field], "{field}: {record}");
-        }
-    }
+    assert_eq!(read(&daemon, &agent, &from_python, false), before);
 
     // Rust writes, before and after the agent's `/clear`.
     let content = format!("Written by Rust after the change {suffix}");
