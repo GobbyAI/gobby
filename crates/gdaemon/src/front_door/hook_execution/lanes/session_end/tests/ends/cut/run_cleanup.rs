@@ -366,8 +366,10 @@ impl Runner {
             .join("run/sandbox")
             .join(run)
             .join("assets/settings.json");
+        // On macOS `/bin/sh` starts another shell in its place, and its arguments cannot be
+        // read during that exec.
         Ok(Self(
-            Command::new("/bin/sh")
+            Command::new("/bin/bash")
                 .args(["-c", "read _; exit 0", "runner.mjs"])
                 .arg(settings)
                 .stdin(Stdio::piped())
