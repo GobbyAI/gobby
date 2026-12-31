@@ -94,10 +94,20 @@ pub(crate) async fn before_read(host: &dyn ProcessorHost, registration: &Registr
     let Some(mirror) = host.transcript_mirror() else {
         return;
     };
+    registration.waits.reset();
+    let calls = recover_deliveries(host, mirror, registration);
+    registration.waits.scope(calls).await;
+}
+
+async fn recover_deliveries(
+    host: &dyn ProcessorHost,
+    mirror: &dyn TranscriptMirror,
+    registration: &Registration,
+) {
     let session_id = registration.session_id;
     let session = session_id.to_string();
     if let Err(error) = mirror.retry_transcript_deliveries(&session).await {
-        let class = failure_class(&error);
+        let class = error.class();
         tracing::warn!(%session_id, class, "Transcript delivery recovery failed");
     }
     retry_waiting(host, mirror, registration).await;
@@ -118,7 +128,7 @@ pub(crate) async fn before_read(host: &dyn ProcessorHost, registration: &Registr
         Some(id) => match mirror.get_transcript_delivery(&session, &id).await {
             Ok(delivered) => delivered,
             Err(error) => {
-                let class = failure_class(&error);
+                let class = error.class();
                 tracing::warn!(%session_id, class, "Transcript delivery lookup failed");
                 false
             }
@@ -141,14 +151,15 @@ pub(crate) async fn refresh_floor(host: &dyn ProcessorHost, registration: &Regis
     };
     let session_id = registration.session_id;
     let session = session_id.to_string();
-    let answer = mirror.transcript_mirror_start_offset(&session).await;
+    let read = mirror.transcript_mirror_start_offset(&session);
+    let answer = registration.waits.scope(read).await;
     let mut progress = registration.progress();
     let state = &mut *progress;
     let start = match answer {
         Ok(start) => start,
         Err(error) => {
             if state.attachment.known {
-                let class = failure_class(&error);
+                let class = error.class();
                 tracing::warn!(%session_id, class, "Transcript mirror start unavailable");
             }
             state.attachment.known = false;
@@ -310,7 +321,8 @@ async fn hand_over_at(
     };
     reply.admit(floor);
     let session = registration.session_id.to_string();
-    let done = hand_over(mirror, &session, &mut reply, first).await;
+    let calls = hand_over(mirror, &session, &mut reply, first);
+    let done = registration.waits.scope(calls).await;
     let mut progress = registration.progress();
     let waiting = &mut progress.mirror_eligibility.waiting;
     if done {
@@ -441,7 +453,7 @@ async fn hand_over(
         if let Err(error) = hold.await {
             let refused = error == MirrorError::Refused;
             if first || refused {
-                let class = failure_class(&error);
+                let class = error.class();
                 tracing::warn!(%key, class, "Holding transcript block failed");
             }
             if !refused {
@@ -451,18 +463,10 @@ async fn hand_over(
         reply.next += 1;
     }
     if let Some(error) = failed.filter(|_| first) {
-        let class = failure_class(&error);
+        let class = error.class();
         tracing::warn!(message_id = %turn, class, "Transcript mirror failed");
     }
     reply.next >= reply.texts.len()
-}
-
-fn failure_class(error: &MirrorError) -> &'static str {
-    match error {
-        MirrorError::SeamUnavailable => "seam_unavailable",
-        MirrorError::Failed(_) => "failed",
-        MirrorError::Refused => "refused",
-    }
 }
 
 /// The speech feed, whose failure is ignored, then the broadcast.

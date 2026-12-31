@@ -7,6 +7,10 @@
 //! `get_transcript_delivery` (communications/manager.py:252-261,339-363), and
 //! `hold_transcript_message` (communications/transcript_order.py:18).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use chrono::TimeDelta;
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value};
@@ -17,6 +21,9 @@ pub enum MirrorError {
     /// No owner is bound to the seam.
     #[error("transcript mirror seam unavailable")]
     SeamUnavailable,
+    /// The owner's queue had no free place, so nothing was sent to it.
+    #[error("transcript mirror refused: queue_full")]
+    QueueFull,
     /// The bound owner refused or failed the effect; the text carries no transcript content.
     #[error("transcript mirror failed: {0}")]
     Failed(String),
@@ -24,6 +31,58 @@ pub enum MirrorError {
     /// to another session or key.
     #[error("transcript mirror refused the message")]
     Refused,
+}
+
+impl MirrorError {
+    /// Whether the owner gave no answer of its own, so the same call may succeed later.
+    pub(crate) fn is_unreached(&self) -> bool {
+        matches!(self, Self::SeamUnavailable | Self::QueueFull)
+    }
+
+    /// The name warnings carry in place of the error text.
+    pub(crate) fn class(&self) -> &'static str {
+        match self {
+            Self::SeamUnavailable => "seam_unavailable",
+            Self::QueueFull => "queue_full",
+            Self::Failed(_) => "failed",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// How long the mirror calls of one pass have waited together for a place in their
+/// owner's queue. An owner that waits reads it before a wait and adds to it after.
+#[derive(Debug, Clone, Default)]
+pub struct PassWaits(Arc<AtomicU64>);
+
+tokio::task_local! {
+    static PASS_WAITS: PassWaits;
+}
+
+impl PassWaits {
+    /// The waits of the pass that makes the current call; none yet outside a pass.
+    pub fn current() -> Self {
+        PASS_WAITS.try_with(Self::clone).unwrap_or_default()
+    }
+
+    pub fn spent(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Adds a wait, rounded up so that many short ones still count.
+    pub fn add(&self, waited: Duration) {
+        let millis = u64::try_from(waited.as_micros().div_ceil(1000)).unwrap_or(u64::MAX);
+        self.0.fetch_add(millis, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    /// Runs `calls` as part of the pass these waits belong to.
+    pub async fn scope<T>(&self, calls: impl Future<Output = T>) -> T {
+        PASS_WAITS.scope(self.clone(), calls).await
+    }
 }
 
 /// A mirror effect or observation.

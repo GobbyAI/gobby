@@ -11921,11 +11921,22 @@ deadline expiry, or lease loss prevents dispatch. The #27418 launch hold applies
 - These calls wait: the composer release (#27242), the handoff hops, the continuation after a compact, and the live wakes with their result poll. The live wakes include DAEMON BACK and the wake after a provider error.
 - The poll for a wake's result has no lease check. It only reads a result.
 - A call that gets its place with less than `MIN_WRITE_BUDGET` (100 milliseconds) left sends nothing and ends with class `caller_gone`. No test row covers this.
-- **Accepted remainder:** four callers still give up at once on a full queue:
+- **Accepted remainder:** three callers still give up at once on a full queue (the transcript mirror was the fourth until #27702):
   - Resume finalization (`crates/gdaemon/src/hook_resume_finalize.rs`): the hook is answered as retryable and sent again. The loss is a delay.
-  - Transcript mirror (`crates/gdaemon/src/transcript_mirror_ops.rs`): a block that fails at session end is held through the same queue. If both calls are refused, a linked channel misses the last text. The transcript stays complete.
   - Managed restart admission (`crates/gdaemon/src/admin_lifecycle/bindings.rs`): the caller gets "unavailable" and nothing is started. The caller has to ask again.
   - Terminal inventory (`crates/gdaemon/src/state_services/terminal_ws.rs`): a row has no process data until the next read.
+
+### #27702 Transcript replies that meet a full worker queue
+
+- The mirror calls of one transcript read share one wait for free places in the worker's queue: `python_worker.place_wait_ms`, 1000 by default, 0 to 4000 allowed, read when a host is built. The maximum stays below the 5 seconds after which a session-end flush and a turn completion end. A call that finds the wait used up still tries once. The deadline for the worker's answer is separate and unchanged.
+- A reply whose send and hold both failed to reach the worker is kept in memory. The next read holds it again, in transcript order and before the ledger retry that sends it. While something is kept, later replies of the session wait behind it.
+- A hold that the worker itself answers with a failure is dropped with a warning, as before. Warnings name the message key or the session and the failure class, and no text.
+- **Difference from Python:** Python writes a hold in its own process, so a full queue cannot refuse it.
+- **Limits:**
+  - Temporary, until #27264 writes the hold natively without the worker: when a busy or missing worker refuses a hold and the daemon restarts before a later read has held the reply, the linked chat misses it. The transcript stays complete. Both readers start after the end of the file at a restart (`src/gobby/sessions/processor_lifecycle.py:114`, `Progress::open` in `crates/gsessions/src/processor_transcripts.rs`), so nothing already written is mirrored again.
+  - A replaced or ended registration drops them, and so does a lost lease.
+  - A reply is dropped when the session's attachment position is now different and not 0. A new chat attached at 0 cannot be told from a restarted worker, so it can receive a reply kept for the chat before it.
+  - The kept text has no size limit while no worker answers.
 
 ### #27486 A hidden system prompt ends the mirrored turn
 

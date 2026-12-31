@@ -23,7 +23,7 @@ use crate::processor_usage::{
 };
 use crate::reported_usage::collect_runs;
 use crate::tail_cursor::latest_lifecycle_interrupt;
-use crate::transcript_mirror::{MirrorError, MirrorStart};
+use crate::transcript_mirror::{MirrorError, MirrorStart, PassWaits};
 use crate::transcript_processing::has_tokens;
 use crate::transcripts::index::file_identity;
 use crate::transcripts::index_sidecar::{
@@ -212,6 +212,8 @@ pub(crate) struct Registration {
     /// shares it, so one that replaces another waits for the other's work to finish.
     pub(crate) turn: TurnLock,
     progress: Mutex<Progress>,
+    /// Outside the progress, which starts over when the transcript is replaced.
+    pub(crate) waits: PassWaits,
 }
 
 /// The turn lock that every registration of one session shares.
@@ -231,6 +233,7 @@ impl Registration {
             source,
             turn,
             progress: Mutex::new(progress),
+            waits: PassWaits::default(),
         }
     }
 
