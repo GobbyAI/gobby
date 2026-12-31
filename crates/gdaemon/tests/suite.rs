@@ -550,6 +550,9 @@ mod oneshot_hub_backup;
 #[path = "oneshot_auth_credentials.rs"]
 mod oneshot_auth_credentials;
 
+#[path = "oneshot_files_migrate.rs"]
+mod oneshot_files_migrate;
+
 #[path = "oneshot_pack.rs"]
 mod oneshot_pack;
 
