@@ -405,32 +405,52 @@ enum CheckoutAttribution {
 
 #[test]
 fn provider_stall_checkpoints_the_childs_registered_checkout() -> anyhow::Result<()> {
-    run(async |fixture| {
+    registered_checkout_for_child(RUN)
+}
+
+#[test]
+fn provider_stall_skips_the_registered_checkout_after_the_child_moves_to_another_run()
+-> anyhow::Result<()> {
+    registered_checkout_for_child(OTHER_RUN)
+}
+
+fn registered_checkout_for_child(agent_run_id: &'static str) -> anyhow::Result<()> {
+    run(async move |fixture| {
         let mut rig = Rig::new(&fixture, PROVIDER_ERROR).await?;
         install_provider_rule(&fixture).await?;
         let checkout = tempfile::tempdir()?;
         register_checkout(&fixture, checkout.path()).await?;
-        fixture
-            .pool
-            .get()
-            .await?
+        let client = fixture.pool.get().await?;
+        client
             .execute(
                 "UPDATE agent_runs SET task_id = $2, worktree_id = NULL, clone_id = NULL WHERE id = $1",
                 &[&uuid(RUN), &uuid(TASK)],
             )
             .await?;
+        client
+            .execute(
+                "UPDATE sessions SET agent_run_id = $2 WHERE id = $1",
+                &[&uuid(SESSION), &uuid(agent_run_id)],
+            )
+            .await?;
+        drop(client);
 
         let endings = install_endings(&mut rig);
         let step = build(&fixture, rig.extensions.clone(), provider_stalls)?;
         assert_eq!(pass(&step).await?, Some(0));
         rig.later(30);
         assert_eq!(pass(&step).await?, Some(1));
-        assert_eq!(
-            *endings.checkpoints.lock().unwrap(),
-            [(uuid(RUN), checkout.path().canonicalize()?)],
-        );
+        let expected = if agent_run_id == RUN {
+            vec![(uuid(RUN), checkout.path().canonicalize()?)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(*endings.checkpoints.lock().unwrap(), expected);
         assert_eq!(*endings.stops.lock().unwrap(), [uuid(PANE)]);
-        assert_eq!(*endings.checkpoint_counts_at_stop.lock().unwrap(), [1]);
+        assert_eq!(
+            *endings.checkpoint_counts_at_stop.lock().unwrap(),
+            [expected.len()]
+        );
         assert_eq!(held(&fixture, RUN).await?["status"], "error");
         Ok(())
     })
