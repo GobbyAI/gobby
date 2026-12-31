@@ -41,6 +41,9 @@ pub(super) async fn dirty_paths(pool: &Pool, run: &Value, machine: Option<Uuid>)
     let Some(task) = run["task_id"].as_str().filter(|task| !task.is_empty()) else {
         return json!([]);
     };
+    let Some(machine) = machine else {
+        return json!([]);
+    };
     let worktree = run["worktree_id"].as_str().filter(|id| !id.is_empty());
     let clone = run["clone_id"].as_str().filter(|id| !id.is_empty());
     let child = uuid_of(&run["child_session_id"]);
@@ -48,17 +51,18 @@ pub(super) async fn dirty_paths(pool: &Pool, run: &Value, machine: Option<Uuid>)
         .read_snapshot(async |tx| -> Result<_, TransactionError> {
             let root = if let Some(worktree) = worktree {
                 tx.query_opt(
-                    "SELECT worktree_path FROM worktrees WHERE id::text = $1",
-                    &[&worktree],
+                    "SELECT worktree_path FROM worktrees WHERE id::text = $1 AND machine_id = $2",
+                    &[&worktree, &machine],
                 )
                 .await?
             } else if let Some(clone) = clone {
                 tx.query_opt(
-                    "SELECT clone_path FROM clones WHERE id::text = $1",
-                    &[&clone],
+                    "SELECT clone_path FROM clones
+                     WHERE id::text = $1 AND machine_id = $2 AND status <> 'cleanup'",
+                    &[&clone, &machine],
                 )
                 .await?
-            } else if let (Some(child), Some(machine)) = (child, machine) {
+            } else if let Some(child) = child {
                 tx.query_opt(
                     "SELECT checkout.root_path FROM sessions s JOIN project_checkouts checkout
                    ON checkout.project_id = s.project_id AND checkout.machine_id = s.machine_id

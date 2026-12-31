@@ -4,7 +4,7 @@ use std::path::Path;
 
 use axum::{
     body::Body,
-    http::{Method, Response, StatusCode},
+    http::{HeaderValue, Method, Response, StatusCode, header::CONTENT_TYPE},
 };
 use chrono::Utc;
 use gobby_core::{
@@ -61,7 +61,7 @@ impl<'a> RunRoute<'a> {
             ))
         };
         let Ok(id) = Uuid::parse_str(reference) else {
-            return missing();
+            return self.internal_error();
         };
         let run: Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> = match self {
             Self::Name(_) => pool
@@ -75,10 +75,25 @@ impl<'a> RunRoute<'a> {
             Ok(None) => missing(),
             Err(error) => {
                 tracing::warn!(%error, "agent run read failed");
-                respond((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"detail": "Internal server error"}),
-                ))
+                self.internal_error()
+            }
+        }
+    }
+
+    fn internal_error(self) -> Response<Body> {
+        match self {
+            Self::Detail(_) => respond((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"detail": "Internal server error"}),
+            )),
+            Self::Name(_) => {
+                let mut response = Response::new(Body::from("Internal Server Error"));
+                *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                response.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                response
             }
         }
     }

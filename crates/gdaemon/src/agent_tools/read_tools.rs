@@ -292,7 +292,7 @@ impl ReadTools {
                     .as_ref()
                     .and_then(|store| store.get(&terminal_id.to_string(), &machine.to_string()));
                 let tail = reported
-                    .filter(|entry| !entry.stopped)
+                    .filter(|entry| !entry.stopped && Uuid::parse_str(&entry.run_id) == Ok(run_id))
                     .and_then(|entry| entry.pane)
                     .map_or_else(String::new, |pane| pane.tail);
                 read_payload::reported_tail(live, &tail);

@@ -204,7 +204,13 @@ fn pretty_ascii_len(value: &Value) -> usize {
     serde_json::to_string_pretty(value).map_or(usize::MAX, |encoded| {
         encoded
             .chars()
-            .map(|ch| if ch.is_ascii() { 1 } else { 6 * ch.len_utf16() })
+            .map(|ch| {
+                if ch.is_ascii() && ch != '\u{7f}' {
+                    1
+                } else {
+                    6 * ch.len_utf16()
+                }
+            })
             .sum()
     })
 }
