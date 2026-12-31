@@ -12,6 +12,7 @@ use gobby_ingress::pipeline::receipt::ReceiptPreparation;
 use gobby_ingress::receipt_store::HubReceiptPreparation;
 use gobby_sessions::model::SessionRow;
 use gobby_sessions::transcripts::raw_read::TranscriptRoots;
+use gobby_terminals::composer_ledger::ComposerLedger;
 use gobby_workflows::engine::driver::RuleDriver;
 use gobby_workflows::seams::{NodeCheckoutBackend, NodeReadError, NodeReply, NodeRequest};
 use uuid::Uuid;
@@ -27,6 +28,8 @@ pub struct RulePass {
     pub driver: Arc<dyn RuleDriver>,
     pub tools: Arc<dyn RegisteredTools>,
     pub activation: Arc<dyn SessionActivation>,
+    /// The composer states a rule reads. `None` answers unavailable.
+    pub composer: Option<Arc<tokio::sync::Mutex<ComposerLedger>>>,
 }
 
 /// Builds the Codex observations for one delivery from its admitted scope, this hub's

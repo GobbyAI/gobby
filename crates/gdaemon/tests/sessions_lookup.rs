@@ -159,7 +159,7 @@ fn hook_rule_session_queries_separate_misses_from_unavailable_reads() {
             Err(HelperError::Exception)
         );
         assert_eq!(
-            queries.live_terminal(SESSION).await,
+            queries.project_context(".").await,
             Err(HelperError::UnavailableReader)
         );
     });

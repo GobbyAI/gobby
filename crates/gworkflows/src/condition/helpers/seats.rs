@@ -62,7 +62,8 @@ pub async fn session_composer_state(
     let Some(caller) = reads.session(caller, None).await? else {
         return none();
     };
-    let Some(target) = reads.session(target, caller.project_id.as_deref()).await? else {
+    let project = caller.project_id.as_deref();
+    let Some(target) = reads.queries().named_session(target, project).await? else {
         return none();
     };
     let Some(terminal) = reads.queries().live_terminal(&target.id).await? else {
