@@ -569,6 +569,9 @@ mod oneshot_secrets;
 #[path = "oneshot_token_ledger.rs"]
 mod oneshot_token_ledger;
 
+#[path = "oneshot_ui.rs"]
+mod oneshot_ui;
+
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;
 

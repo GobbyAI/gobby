@@ -24,6 +24,7 @@ pub mod start_proof;
 pub mod status_read;
 pub mod stop_signal;
 pub mod token_ledger;
+pub mod ui;
 
 use clap::Subcommand;
 use gobby_core::local_token::AGENT_API_TOKEN_ENV;
@@ -111,6 +112,9 @@ pub enum Oneshot {
     /// Restore an archive of an installation.
     #[command(hide = true)]
     Unpack(pack::UnpackOptions),
+    /// Change or report the web UI's exposures, or print its settings.
+    #[command(hide = true)]
+    Ui(ui::Options),
 }
 
 impl Oneshot {
@@ -133,6 +137,7 @@ impl Oneshot {
             Self::HubBackup(options) => hub_backup::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
+            Self::Ui(options) => ui::run(options, caller),
         }
     }
 }
