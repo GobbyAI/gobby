@@ -67,18 +67,47 @@ async fn merge_operator_claims_only_admit_api_keys_and_break_glass() -> Result<(
     Ok(())
 }
 
-async fn seed_worktree(pool: &Pool, root: &Path, project: &str) -> Result<Uuid> {
+async fn seed_worktree(
+    pool: &Pool,
+    root: &Path,
+    project: &str,
+    machine: &str,
+    branch: &str,
+) -> Result<Uuid> {
     let id = Uuid::new_v4();
     let root = root.to_str().expect("fixture root is UTF-8");
     pool.get()
         .await?
         .execute(
             "INSERT INTO worktrees (id,project_id,machine_id,worktree_path,branch_name,status)
-             VALUES ($1,$2::text::uuid,$3::text::uuid,$4,'main','active')",
-            &[&id, &project, &LOCAL_MACHINE, &root],
+             VALUES ($1,$2::text::uuid,$3::text::uuid,$4,$5,'active')",
+            &[&id, &project, &machine, &root, &branch],
         )
         .await?;
     Ok(id)
+}
+
+struct OperatorKey;
+
+impl KeyResolver for OperatorKey {
+    fn resolve<'a>(&'a self, _key_hash: &'a str) -> ResolveFuture<'a> {
+        Box::pin(async {
+            Ok(Some(KeyIdentity {
+                user_id: OWNER.into(),
+                machine_id: LOCAL_MACHINE.into(),
+                key_id: IDENTITY.into(),
+            }))
+        })
+    }
+}
+
+fn operator_state(addr: SocketAddr) -> Result<FrontDoorState> {
+    let auth = AuthState::new(
+        "merge-operator-fixture-auth".into(),
+        Some(Arc::new(OperatorKey)),
+        Default::default(),
+    )?;
+    Ok(FrontDoorState::new(addr, BackendState::Down, Arc::new(auth)))
 }
 
 fn request(method: Method, path: &str, query: &[(&str, &str)], body: Value) -> Result<Request> {
@@ -139,13 +168,18 @@ fn merge_operator_start_inserts_or_reuses_without_running_git() -> Result<()> {
         let head = git(&["rev-parse", "HEAD"])?;
         let index = std::fs::read(root.join(".git/index"))?;
         seed_project(&pool, PROJECT, "merge-start", false).await?;
-        let worktree = seed_worktree(&pool, &root, PROJECT).await?;
+        let worktree = seed_worktree(&pool, &root, PROJECT, LOCAL_MACHINE, "main").await?;
+        let foreign_directory = tempfile::tempdir()?;
+        let foreign = foreign_directory.path().canonicalize()?;
+        let remote = foreign.join("remote");
+        let unregistered = foreign.join("unregistered");
+        std::fs::create_dir(&remote)?;
+        std::fs::create_dir(&unregistered)?;
+        seed_project(&pool, OTHER, "merge-wrong-project", false).await?;
+        seed_worktree(&pool, &remote, PROJECT, REMOTE_MACHINE, "main").await?;
         arm_checkout_fence(&pool).await?;
         let (addr, mut proxy) = stub_backend().await?;
-        let door = native_door(
-            started_family(pool.clone()).await?,
-            source_state(addr, OWNER)?,
-        );
+        let door = native_door(started_family(pool.clone()).await?, operator_state(addr)?);
         let payload = json!({
             "project_id": PROJECT, "cwd": root, "source_branch": "absent-topic",
             "target_branch": "main", "strategy": "human",
@@ -157,21 +191,43 @@ fn merge_operator_start_inserts_or_reuses_without_running_git() -> Result<()> {
         assert_eq!(first["resolution"]["status"], "pending");
         assert_eq!(first["resolution"]["tier_used"], "human");
         assert_eq!(first["resolution"]["worktree_id"], worktree.to_string());
-        let mut wrong_checkout = payload.clone();
-        wrong_checkout["cwd"] = json!(root.with_file_name("unregistered"));
-        let wrong_checkout = request(Method::POST, START, &[], wrong_checkout)?;
-        let response = door.handle(wrong_checkout, PEER, false).await;
-        assert!(response.status().is_client_error());
+        for (project, cwd) in [
+            (OTHER, &root),
+            (PROJECT, &remote),
+            (PROJECT, &unregistered),
+        ] {
+            for path in [START, RESOLVE, APPLY, ABORT] {
+                let mut wrong_scope = match path {
+                    START => payload.clone(),
+                    RESOLVE => json!({"file_path": "tracked", "strategy": "human"}),
+                    _ => json!({}),
+                };
+                wrong_scope["project_id"] = json!(project);
+                wrong_scope["cwd"] = json!(cwd);
+                let request = request(Method::POST, path, &[], wrong_scope)?;
+                let response = door.handle(request, PEER, false).await;
+                assert!(
+                    matches!(
+                        response.status(),
+                        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                    ),
+                    "{path} did not refuse {project} {cwd:?}: {}",
+                    response.status()
+                );
+            }
+        }
         let row = pool
             .get()
             .await?
             .query_one(
-                "SELECT count(*), count(git_operation) FROM merge_resolutions WHERE worktree_id=$1",
-                &[&worktree],
+                "SELECT count(*), count(git_operation), count(*) FILTER (WHERE status='pending')
+                 FROM merge_resolutions",
+                &[],
             )
             .await?;
         assert_eq!(row.get::<_, i64>(0), 1);
         assert_eq!(row.get::<_, i64>(1), 0);
+        assert_eq!(row.get::<_, i64>(2), 1);
         assert_eq!(git(&["rev-parse", "HEAD"])?, head);
         assert_eq!(std::fs::read(root.join(".git/index"))?, index);
         assert_eq!(std::fs::read_to_string(root.join("tracked"))?, "original\n");
@@ -190,8 +246,8 @@ fn merge_operator_pending_order_and_file_selection_stay_in_current_checkout() ->
         std::fs::create_dir_all(root.join("nested"))?;
         std::fs::create_dir(&other)?;
         seed_project(&pool, PROJECT, "merge-pending", false).await?;
-        let worktree = seed_worktree(&pool, &root, PROJECT).await?;
-        let other_worktree = seed_worktree(&pool, &other, PROJECT).await?;
+        let worktree = seed_worktree(&pool, &root, PROJECT, LOCAL_MACHINE, "main").await?;
+        let other_worktree = seed_worktree(&pool, &other, PROJECT, LOCAL_MACHINE, "other").await?;
         let mut resolutions = Vec::new();
         let mut conflicts = Vec::new();
         let db = pool.get().await?;
@@ -220,7 +276,7 @@ fn merge_operator_pending_order_and_file_selection_stay_in_current_checkout() ->
         }
         drop(db);
         let (addr, mut proxy) = stub_backend().await?;
-        let door = native_door(started_family(pool).await?, source_state(addr, OWNER)?);
+        let door = native_door(started_family(pool).await?, operator_state(addr)?);
         let cwd = root.join("nested");
         let query = [
             ("project_id", PROJECT),
