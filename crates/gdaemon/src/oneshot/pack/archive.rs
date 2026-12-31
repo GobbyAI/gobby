@@ -19,6 +19,7 @@ use gobby_maintenance::{
 use serde_json::{Value, json};
 
 use super::{ArchiveCommand, Options, UnpackOptions};
+use crate::logging::raw_stderr;
 use crate::oneshot::managed_services::cancel_on_signal;
 
 const FILES: [&str; 4] = [
@@ -44,7 +45,7 @@ pub(super) fn run(action: ArchiveCommand) -> i32 {
     match perform(action) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("Error: {}.", error.trim_end_matches('.'));
+            raw_stderr(&format!("Error: {}.", error.trim_end_matches('.')));
             1
         }
     }
@@ -272,8 +273,8 @@ async fn unpack(
         return Err("Docker volume restoration is unavailable. Use the Python command or pass --no-docker to skip those members".into());
     }
     if !options.force && plan.would_overwrite().map_err(|error| error.to_string())? {
-        eprintln!(
-            "Error: Archive members would overwrite existing files. Use --force to grant overwrite consent."
+        raw_stderr(
+            "Error: Archive members would overwrite existing files. Use --force to grant overwrite consent.",
         );
         return Ok(OVERWRITE_REFUSAL);
     }
@@ -287,7 +288,7 @@ async fn unpack(
     println!("Unpacking {}...", options.archive.display());
     show_manifest(&summary, false);
     if let Err(error) = apply_unpack(&options, &claim, &plan, &summary, cancel).await {
-        eprintln!("Error: {}.", error.trim_end_matches('.'));
+        raw_stderr(&format!("Error: {}.", error.trim_end_matches('.')));
         return Ok(UNPACK_MAY_HAVE_WRITTEN);
     }
     println!("\nUnpack complete.");

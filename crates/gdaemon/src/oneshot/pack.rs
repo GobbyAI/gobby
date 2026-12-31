@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use gobby_core::activation;
 
 use super::Caller;
+use crate::logging::raw_stderr;
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod archive;
@@ -65,7 +66,7 @@ pub fn run_admitted(
         ArchiveCommand::Unpack(_) => "unpack",
     };
     if let Some(reason) = refusal(command) {
-        eprintln!("Error: {reason}");
+        raw_stderr(&format!("Error: {reason}"));
         return 1;
     }
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -74,7 +75,7 @@ pub fn run_admitted(
     }
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     {
-        eprintln!("Error: Native archives are not supported on this platform.");
+        raw_stderr("Error: Native archives are not supported on this platform.");
         1
     }
 }
