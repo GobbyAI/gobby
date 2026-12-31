@@ -285,8 +285,8 @@ enum Way {
     /// By this machine's terminal host, with the intent stored. `None` once the terminal had
     /// exited, so the host is not called.
     Host(TerminalIncarnation, Option<CaptureState>),
-    /// By the node of the run's machine. No intent is stored: its exit event would adopt it
-    /// although the stop may fail.
+    /// By the node of the run's machine, with the intent stored: a report of the dead terminal
+    /// that arrives before its reply leaves the run to this call.
     Node(TerminalIncarnation),
     /// By a signal to its process, which leaves a terminal open.
     Process(Box<Target>),
@@ -425,6 +425,9 @@ async fn lock(
             Way::Host(TerminalIncarnation::from(terminal), running)
         }
         Some(terminal) => {
+            if !matches!(store_intent(tx, intent).await?, IntentOutcome::Recorded(_)) {
+                return changed();
+            }
             // Its node may already have stopped the run when another request is stored.
             admitted.requested_at = None;
             Way::Node(TerminalIncarnation::from(terminal))
