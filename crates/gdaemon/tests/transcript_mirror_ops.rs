@@ -6,14 +6,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::TimeDelta;
-use gobby_comms::retention::RETENTION_DAYS;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_daemon::lifecycle::worker_exchange::ExchangeDriver;
 use gobby_daemon::lifecycle::worker_handshake::{ChannelError, WorkerChannel, WorkerSession};
 use gobby_daemon::lifecycle::worker_ops::{StopFlag, WorkerOpClient, WorkerOps};
 use gobby_daemon::transcript_mirror_ops::WorkerTranscriptMirror;
-use gobby_sessions::transcript_mirror::{MirrorError, MirrorStart, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{MirrorError, TranscriptMirror};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 
@@ -121,14 +119,7 @@ async fn transcript_mirror_ops_send_python_call_shapes() {
         Ok(())
     );
     assert_eq!(mirror.retry_transcript_deliveries(SESSION).await, Ok(()));
-    assert_eq!(
-        mirror.transcript_mirror_start_offset(SESSION).await,
-        Ok(Some(MirrorStart {
-            offset: 42,
-            expired: false,
-            kept_for: TimeDelta::days(RETENTION_DAYS),
-        }))
-    );
+    assert_eq!(mirror.transcript_mirror_start_offset(SESSION).await, Ok(42));
     assert_eq!(
         mirror
             .hold_transcript_message(SESSION, MESSAGE, "held", &metadata)

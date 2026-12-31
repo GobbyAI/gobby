@@ -2,19 +2,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::{TimeDelta, Utc};
+use chrono::Utc;
 use gobby_comms::adapter::{OutboundMessage, TranscriptSendError};
-use gobby_comms::attachments::{
-    ConversationBindings, TELEGRAM_AGENT_TARGETS, TranscriptBinding, TranscriptBindingGuard,
-};
+use gobby_comms::attachments::{ConversationBindings, TranscriptBinding, TranscriptBindingGuard};
 use gobby_comms::model::{CommsMessage, Direction};
 use gobby_comms::outbound::{rate_limits, transcript as ledger};
 use gobby_comms::rate_limiter::TokenBucketRateLimiter;
-use gobby_comms::retention::RETENTION_DAYS;
 use gobby_comms::runtime::ChannelRuntime;
 use gobby_comms::store;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
-use gobby_sessions::transcript_mirror::{Effect, MirrorError, MirrorStart, TranscriptMirror};
+use gobby_sessions::transcript_mirror::{Effect, MirrorError, TranscriptMirror};
 use serde_json::{Map, Value, json};
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
@@ -102,12 +99,7 @@ impl NativeTranscriptMirror {
         if let Some(row) = &existing {
             if row.session_id != Some(session) || row.metadata_json["transcript_message_id"] != key
             {
-                // Holding is the last way to hand a block over, so its answer is final.
-                return Err(if hold {
-                    MirrorError::Refused
-                } else {
-                    unavailable()
-                });
+                return Err(unavailable());
             }
             if hold {
                 return Ok(());
@@ -120,7 +112,7 @@ impl NativeTranscriptMirror {
             }
         }
         let Some(binding) = self.resolve_binding(&gate, session).await? else {
-            return self.require_no_pending_chat(session).await;
+            return Ok(());
         };
         let row = match existing {
             Some(row) => row,
@@ -209,26 +201,6 @@ impl NativeTranscriptMirror {
         session: Uuid,
     ) -> Result<Option<TranscriptBinding>, MirrorError> {
         gate.resolve(session).await.map_err(storage)
-    }
-
-    /// Fails, so that the reply waits, while an enabled channel's stored target names the
-    /// session but no chat of it is in memory: its target is not restored yet.
-    async fn require_no_pending_chat(&self, session: Uuid) -> Result<(), MirrorError> {
-        let mut holders = self.bindings.raw_bindings().into_iter();
-        if holders.any(|holder| holder.session_id == session) {
-            return Ok(());
-        }
-        let channels = store::list_channels(&self.pool, true)
-            .await
-            .map_err(storage)?;
-        let named = channels
-            .iter()
-            .filter(|channel| channel.channel_type == "telegram")
-            .filter_map(|channel| channel.config_json.get(TELEGRAM_AGENT_TARGETS)?.as_object())
-            .flat_map(Map::values)
-            .filter_map(|target| target.as_str()?.parse::<Uuid>().ok())
-            .any(|target| target == session);
-        if named { Err(unavailable()) } else { Ok(()) }
     }
 
     async fn retire_other_routes(
@@ -456,26 +428,12 @@ impl TranscriptMirror for NativeTranscriptMirror {
         }))
     }
 
-    fn transcript_mirror_start_offset<'a>(
-        &'a self,
-        session_id: &'a str,
-    ) -> Effect<'a, Option<MirrorStart>> {
+    fn transcript_mirror_start_offset<'a>(&'a self, session_id: &'a str) -> Effect<'a, u64> {
         Box::pin(async move {
-            let session = session_id.parse().map_err(|_| unavailable())?;
-            let Some(start) = self.bindings.attachment_start(session) else {
-                self.require_no_pending_chat(session).await?;
-                return Ok(None);
-            };
-            Ok(Some(MirrorStart {
-                offset: start.offset,
-                expired: start.expired,
-                kept_for: TimeDelta::days(RETENTION_DAYS),
-            }))
+            Ok(self
+                .bindings
+                .attachment_mirror_offset(session_id.parse().map_err(|_| unavailable())?))
         })
-    }
-
-    fn kept_for(&self) -> Option<TimeDelta> {
-        Some(TimeDelta::days(RETENTION_DAYS))
     }
 
     fn hold_transcript_message<'a>(
