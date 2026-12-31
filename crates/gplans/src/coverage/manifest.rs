@@ -338,10 +338,10 @@ fn refuse_case_aliases(
     expected: [&str; 3],
 ) -> Result<(), ManifestError> {
     let mut folders = vec![(coverage_root.to_owned(), true)];
-    if let Some(parent) = target.parent() {
-        if !parent.starts_with(coverage_root) {
-            folders.push((parent.to_owned(), false));
-        }
+    if let Some(parent) = target.parent()
+        && !parent.starts_with(coverage_root)
+    {
+        folders.push((parent.to_owned(), false));
     }
     while let Some((folder, recursive)) = folders.pop() {
         let entries = match fs::read_dir(folder) {
