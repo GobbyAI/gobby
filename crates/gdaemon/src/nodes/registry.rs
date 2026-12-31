@@ -211,6 +211,10 @@ pub enum PersistOutcome<T> {
 }
 
 impl Registry {
+    pub fn release_target_cache(&self) -> &release_target_cache::ReleaseTargetCache {
+        todo!("attach the hub release target cache to the registry")
+    }
+
     pub fn register(
         &self,
         machine: Uuid,
