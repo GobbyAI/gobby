@@ -20,6 +20,8 @@ use crate::periodic::natives::NativeContext;
 use crate::periodic::unhealthy_agents::step;
 use crate::run_cleanup::{self, RunCleanup};
 
+mod parked;
+
 const OTHER_RUN: &str = "5e5d0000-0000-4000-8000-0000000000b1";
 const OTHER_TASK: &str = "5e5d0000-0000-4000-8000-0000000000b2";
 

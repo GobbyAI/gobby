@@ -2,16 +2,25 @@
 //! `src/gobby/mcp_proxy/tools/agent_cancellation.py` do for a managed terminal.
 
 use gobby_agents::messaging::admission::{DefinitionFacts, DefinitionSource};
+use gobby_agents::node_cancel::Reach;
+use gobby_agents::run_process::Processes;
 use gobby_agents::runs::store::HubRuns;
 use gobby_agents::runs::{AgentRunRow, RunRowRead};
 use gobby_agents::termination_authority::{STOP_ANY_SEAT, not_owned_refusal};
 use gobby_agents::termination_execution::{
-    Executed, Execution, NotPorted, Refusal, kill_run, stop_run,
+    Executed, Execution, KillMode, NotPorted, Refusal, Stopped, kill_run, stop_run,
 };
 use gobby_agents::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 
 use super::*;
+
+#[path = "process_stops.rs"]
+mod process_stops;
+#[path = "stops.rs"]
+mod stops;
+
+use process_stops::NO_PROCESSES;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
 const SEAT: Uuid = Uuid::from_u128(302);
@@ -56,6 +65,8 @@ enum Tool {
     Kill(KillStatus),
     /// `kill_agent` with `debug=true`.
     Debug,
+    /// `kill_agent` with this signal.
+    Signal(KillSignal),
 }
 
 const CANCEL: Tool = Tool::Kill(KillStatus::Cancelled);
@@ -65,10 +76,15 @@ const FAIL: Tool = Tool::Kill(KillStatus::Error);
 struct Call<'a> {
     terminal: &'a FakeTerminal,
     tool: Tool,
+    reach: Option<Reach<'a>>,
+    /// By default a table that fails the test when it is touched.
+    processes: Processes<'a>,
     caller: Option<Uuid>,
     definitions: Definitions,
     machine_id: Uuid,
     admission_closed: bool,
+    /// Whether a kill also ends the run.
+    stop: bool,
 }
 
 impl<'a> Call<'a> {
@@ -76,15 +92,25 @@ impl<'a> Call<'a> {
         Self {
             terminal,
             tool,
+            reach: None,
+            processes: NO_PROCESSES,
             caller: Some(PARENT),
             definitions: Definitions::Plain,
             machine_id: MACHINE,
             admission_closed: false,
+            stop: true,
         }
     }
 
     /// Runs the tool on `run`, the row its request was admitted with.
     fn on(&self, fixture: &Fixture, run: &AgentRunRow) -> (Executed, Vec<Delivery>) {
+        let (stopped, deliveries) = self.stopped(fixture, run);
+        let outcome = stopped.map(|answer| answer.map(|stopped| stopped.ended));
+        (outcome, deliveries)
+    }
+
+    /// As [`Self::on`], with what became of the run's process.
+    fn stopped(&self, fixture: &Fixture, run: &AgentRunRow) -> (Stopped, Vec<Delivery>) {
         let pool = fixture.armed_pool("gobby-gdaemon-execution-candidate");
         let recorder = Recorder::new(fixture, run.id, self.admission_closed);
         let sessions = ignore_transitions();
@@ -97,18 +123,26 @@ impl<'a> Call<'a> {
             machine_id: self.machine_id,
             held_terminals: &[],
         };
-        let kill = |status| AdmittedKill {
+        let (signal, status, debug) = match self.tool {
+            Tool::Stop | Tool::Debug => (KillSignal::Term, KillStatus::Cancelled, true),
+            Tool::Kill(status) => (KillSignal::Term, status, false),
+            Tool::Signal(signal) => (signal, KillStatus::Cancelled, false),
+        };
+        let kill = AdmittedKill {
             run: run.clone(),
-            signal: KillSignal::Term,
+            signal,
             status,
         };
         let outcome = runtime().block_on(async {
-            match self.tool {
-                Tool::Stop => stop_run(execution, self.caller, run).await,
-                Tool::Kill(status) => kill_run(execution, self.caller, &kill(status), false).await,
-                Tool::Debug => {
-                    kill_run(execution, self.caller, &kill(KillStatus::Cancelled), true).await
-                }
+            if matches!(self.tool, Tool::Stop) {
+                stop_run(execution, self.reach, self.processes, self.caller, run).await
+            } else {
+                let (reach, processes) = (self.reach, self.processes);
+                let mode = KillMode {
+                    debug,
+                    stop: self.stop,
+                };
+                kill_run(execution, reach, processes, self.caller, &kill, mode).await
             }
         });
         (outcome, recorder.finish())
@@ -504,60 +538,11 @@ fn a_run_that_is_gone_is_reported_as_missing() {
 }
 
 #[test]
-fn a_run_on_another_machine_is_refused_as_not_ported() {
-    let (fixture, run) = seeded("running", "live");
-    for tool in [Tool::Stop, CANCEL, FAIL] {
-        let terminal = FakeTerminal::live();
-        let call = Call {
-            machine_id: Uuid::from_u128(7),
-            ..Call::new(&terminal, tool)
-        };
-        let expected = Refusal::NotPorted(NotPorted::OtherMachine);
-        assert_refused(&fixture, &call, &run, expected);
-    }
-    fixture.teardown();
-}
-
-#[test]
-fn a_stop_that_needs_a_process_signal_is_refused_as_not_ported() {
-    let expected = Refusal::NotPorted(NotPorted::ProcessSignal);
-    let terminal = FakeTerminal::live();
-    let (fixture, run) = seeded("running", "live");
-    assert_refused(&fixture, &Call::new(&terminal, Tool::Debug), &run, expected);
-    fixture.teardown();
-
-    // A run whose terminal row cannot be stopped through the host.
-    let (fixture, run) = seeded("running", "orphaned");
-    for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected);
-    }
-    fixture.teardown();
-
-    // A finished run whose terminal still runs.
-    let (fixture, run) = seeded("success", "live");
-    assert_refused(&fixture, &Call::new(&terminal, CANCEL), &run, expected);
-    fixture.teardown();
-
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    let run = admitted(&fixture, RUN);
-    for tool in [Tool::Stop, CANCEL] {
-        assert_refused(&fixture, &Call::new(&terminal, tool), &run, expected);
-    }
-    fixture.teardown();
-}
-
-#[test]
-fn a_kill_of_a_run_parked_by_a_daemon_stop_is_refused_as_not_ported() {
+fn a_parked_run_that_recovery_took_over_is_an_ordinary_finished_run() {
     let (fixture, _) = seeded("cancelled", "exited");
     fixture.change_binding(&update_run("terminal_reason = 'daemon_stop'"));
-    let run = admitted(&fixture, RUN);
     let terminal = FakeTerminal::live();
     let call = Call::new(&terminal, CANCEL);
-    let expected = Refusal::NotPorted(NotPorted::ParkedRun);
-    assert_refused(&fixture, &call, &run, expected);
-
-    // Once recovery takes the run over, it is an ordinary finished run.
     for marker in [
         "daemon_stop_resume_consumed_at",
         "daemon_stop_orphan_reap_started_at",
@@ -646,27 +631,12 @@ fn refusals_answer_in_the_tools_words() {
         Refusal::NotActive { status }.answer(RUN),
         plain("Cannot stop agent in status: success".into())
     );
-    for (case, error) in [
-        (
-            NotPorted::ProcessSignal,
-            "Stopping an agent by process signal is not ported yet",
-        ),
-        (
-            NotPorted::ParkedRun,
-            "Killing an agent parked by a daemon stop is not ported yet",
-        ),
-        (
-            NotPorted::OtherMachine,
-            "Stopping an agent on another machine is not ported yet",
-        ),
-        (
-            NotPorted::SelfCompletion,
-            "Ending an agent's own run as a success is not ported yet",
-        ),
-    ] {
-        assert_eq!(
-            Refusal::NotPorted(case).answer(RUN),
-            json!({"success": false, "error": error, "error_code": "not_ported"})
-        );
-    }
+    assert_eq!(
+        Refusal::NotPorted(NotPorted::SelfCompletion).answer(RUN),
+        json!({
+            "success": false,
+            "error": "Ending an agent's own run as a success is not ported yet",
+            "error_code": "not_ported",
+        })
+    );
 }
