@@ -346,6 +346,81 @@ async fn the_manifest_is_refreshed_and_keeps_a_disabled_restart_policy() {
 }
 
 #[tokio::test]
+async fn restart_policy_is_persisted_before_updating_docker()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().canonicalize()?;
+    let services = home.join("services");
+    fs::create_dir(&services)?;
+    let manifest = services.join("docker-compose.yml");
+    fs::write(&manifest, COMPOSE)?;
+    fs::write(services.join("docker-compose.services.yml"), COMPOSE)?;
+    let bootstrap = home.join("bootstrap.yaml");
+    let local = format!(
+        "files_home: {}\ndatabase_url: postgresql://example:example@127.0.0.1:1/example\n",
+        home.display()
+    );
+    fs::write(&bootstrap, &local)?;
+    fs::set_permissions(&bootstrap, fs::Permissions::from_mode(0o600))?;
+
+    let docker = home.join("docker");
+    fs::write(
+        &docker,
+        r#"#!/bin/sh
+test "$#" = 6 && test "$1" = update && test "$2" = --restart &&
+    test "$4" = gobby-postgres && test "$5" = services-falkordb-1 &&
+    test "$6" = services-qdrant-1 || exit 95
+case "$3" in
+    no) pattern='restart: "no"' ;;
+    unless-stopped) pattern='restart: unless-stopped' ;;
+    *) exit 96 ;;
+esac
+count=0
+while IFS= read -r line; do
+    case "$line" in *"$pattern") count=$((count + 1)) ;; esac
+done < docker-compose.yml
+test "$count" = 3 || exit 97
+printf '%s' "$3" > applied
+test ! -f refuse || exit 19
+"#,
+    )?;
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700))?;
+    let environment = ProviderEnvironment::from([("PATH".into(), home.as_os_str().into())]);
+    let installer = Services::new(home, services.clone(), environment);
+    let cancel = CancelSignal::new();
+
+    installer.set_restart_policy(false, &cancel).await?;
+    assert_eq!(
+        fs::read_to_string(&manifest)?,
+        COMPOSE.replace("unless-stopped", "\"no\"")
+    );
+    assert_eq!(fs::read_to_string(services.join("applied"))?, "no");
+
+    fs::write(services.join("refuse"), [])?;
+    let error = installer
+        .set_restart_policy(true, &cancel)
+        .await
+        .expect_err("the fake Docker update must fail");
+    assert!(error.contains("19"), "{error}");
+    assert_eq!(fs::read_to_string(&manifest)?, COMPOSE);
+    assert_eq!(
+        fs::read_to_string(services.join("applied"))?,
+        "unless-stopped"
+    );
+
+    fs::write(&bootstrap, format!("{local}datastore_mode: remote\n"))?;
+    fs::remove_file(services.join("applied"))?;
+    let error = installer
+        .set_restart_policy(false, &cancel)
+        .await
+        .expect_err("a remote datastore must refuse local policy changes");
+    assert!(error.contains("local hub"), "{error}");
+    assert_eq!(fs::read_to_string(manifest)?, COMPOSE);
+    assert!(!services.join("applied").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_lock_names_its_holder() {
     let home = tempfile::tempdir().expect("home");
     let cancel = CancelSignal::new();

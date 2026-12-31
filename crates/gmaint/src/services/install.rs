@@ -22,6 +22,15 @@ pub enum InstallTarget {
 }
 
 impl Services {
+    /// Persists and applies the restart policy for the managed local stack.
+    pub async fn set_restart_policy(
+        &self,
+        _enabled: bool,
+        _cancel: &CancelSignal,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Checks the managed-install prerequisites before the client deploys any assets.
     pub async fn install_preflight(&self) -> Result<(), String> {
         self.check_install_docker().await?;
