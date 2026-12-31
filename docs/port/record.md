@@ -11516,6 +11516,10 @@ The following nine cases remain pinned as unmeasured. The hook lead accepted the
   2. A new or changed channel whose secret name would overwrite another channel's secret is refused with 409, for every caller. Python overwrites it silently.
   3. A token stored as plain text stays masked in answers. Python shows it.
   4. Approval by reaction is not ported. In Python nothing writes `approval_context`, so it never ran.
+- **Activation condition of #27264: restart position of transcript replies.** It goes live only in the cut in which the native owner holds every writer of a chat's target: attach, switch, clear, the settings update and the communications tool that calls `update_channel`. Legacy writers still in flight must have ended. If one writer stays with Python in that cut, it is decided first.
+- **Known limits of transcript replies across a restart (#27264).**
+  1. A turn that a completion confirmed and that began before its chat was attached can get other message ids after a restart. At worst one message arrives twice.
+  2. When a target's session cannot be read while the daemon restores its targets, that is not tried again before the next restart or attachment. The replies wait until then, and none goes to a wrong chat.
 <!-- gport:end found:COMMS-2 -->
 
 ### MCP-FLIP
