@@ -237,6 +237,7 @@ fn run_rehearsal_action(line: Line, account: PathBuf) -> anyhow::Result<()> {
 fn preflight_leaves_live_claim_and_files_untouched() -> anyhow::Result<()> {
     // test-quality: allow UNCONDITIONAL_SKIP -- selected explicitly on the disposable rehearsal stack
     use gobby_core::pid_file::{Role, claim_pid_file};
+    use gobby_test_support::full_daemon::pid_alive;
 
     const COPY: &str = "GOBBY_TEST_HUB_PREFLIGHT_COPY";
     if let Some(output) = std::env::var_os(COPY) {
@@ -265,7 +266,24 @@ fn preflight_leaves_live_claim_and_files_untouched() -> anyhow::Result<()> {
     let before = entries()?;
     let output = home.join("preflight-must-not-create-me");
     let (_, module) = module_path!().split_once("::").expect("a test module");
-    for valid_profile in [true, false] {
+    let mut ended = std::process::Command::new("/usr/bin/true").spawn()?;
+    let ended_pid = ended.id();
+    ended.wait()?;
+    let ended_record = ended_pid.to_string().into_bytes();
+    // This process holds the lock in every case. Only the PID record or the profile changes.
+    for (record, valid_profile, refusal) in [
+        (&ended_record, true, None),
+        (
+            &record,
+            true,
+            Some("rehearsal requires a daemonless private home"),
+        ),
+        (&record, false, Some("Error: ")),
+    ] {
+        fs::write(&pid_file, record)?;
+        if refusal.is_none() {
+            ensure!(!pid_alive(ended_pid), "the ended PID is in use again");
+        }
         let mut child = Command::new(std::env::current_exe()?);
         child
             .args(["--exact", "--ignored", "--nocapture", "--test-threads=2"])
@@ -277,25 +295,21 @@ fn preflight_leaves_live_claim_and_files_untouched() -> anyhow::Result<()> {
             child.env(PROFILE_ENV, home.join("missing-rehearsal-profile.json"));
         }
         let result = child.timeout(Duration::from_secs(30)).output()?;
-        if valid_profile {
-            assert_eq!(result.status.code(), Some(0));
-            let stdout = String::from_utf8(result.stdout)?;
-            // The test runner prints its own banner. The one-shot contributes one JSON line.
-            let reports: Vec<serde_json::Value> = stdout
-                .lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect();
-            assert_eq!(reports, [serde_json::json!({"mode": "rehearsal"})]);
-        } else {
+        let stdout = String::from_utf8(result.stdout)?;
+        // The test runner prints its own banner. The one-shot contributes one JSON line.
+        let reports: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if let Some(refusal) = refusal {
             assert_eq!(result.status.code(), Some(1));
-            let stdout = String::from_utf8(result.stdout)?;
-            assert!(
-                !stdout
-                    .lines()
-                    .any(|line| serde_json::from_str::<serde_json::Value>(line).is_ok())
-            );
+            assert!(reports.is_empty());
+            assert!(String::from_utf8(result.stderr)?.contains(refusal));
+        } else {
+            assert_eq!(result.status.code(), Some(0));
+            assert_eq!(reports, [serde_json::json!({"mode": "rehearsal"})]);
         }
-        assert_eq!(fs::read(&pid_file)?, record);
+        assert_eq!(&fs::read(&pid_file)?, record);
         assert_eq!(entries()?, before);
         assert!(!output.exists());
     }
