@@ -2,6 +2,7 @@
 //! `srt_socket_paths.py`). One broker per runner identity serves every darwin SRT run;
 //! each run receives the version-addressed socket it must reach.
 
+pub(crate) mod started;
 #[cfg(test)]
 #[path = "monitor/tests.rs"]
 mod tests;
