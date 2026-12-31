@@ -496,6 +496,11 @@ async fn execute(
                 kept
             } else {
                 let admitted = &target.admitted;
+                // Bound to the run alone, as Python's `kill_agent`
+                // (`src/gobby/agents/kill.py:388`), which never reads the terminal's attempt.
+                // Python replaces an attempt only while its terminal is pending without a host
+                // terminal (`src/gobby/storage/terminal_settlement.py:530`), and ends the run
+                // then too.
                 end(
                     execution,
                     &ending,

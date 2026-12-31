@@ -708,7 +708,7 @@ async fn admit(
     }))
 }
 
-async fn is_active(pool: &Pool, run_id: Uuid) -> Result<bool, RunReadError> {
+pub(crate) async fn is_active(pool: &Pool, run_id: Uuid) -> Result<bool, RunReadError> {
     pool.read_snapshot(async |tx| {
         let row = tx
             .query_opt("SELECT status FROM agent_runs WHERE id = $1", &[&run_id])

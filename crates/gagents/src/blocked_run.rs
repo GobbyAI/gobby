@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gobby_core::postgres_pool::{Pool, Transaction};
 use gobby_core::route_family::BoxFut;
 use gobby_sessions::mutate::StatusSink;
-use gobby_terminals::repository::get_for_update;
+use gobby_terminals::repository::{State, get_for_update};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::hub_enforcement;
 use uuid::Uuid;
@@ -28,6 +28,7 @@ use crate::termination::{
     Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
     release_intent, status_from_stored, store_intent,
 };
+use crate::unhealthy::is_active;
 
 /// What only the daemon side knows about a run that is about to end.
 pub struct BlockedRunFacts {
@@ -177,7 +178,10 @@ impl Shared {
     async fn end(&self, run_id: Uuid, error: &str) -> Result<(), Failure> {
         let facts = self.host.facts(run_id).await.map_err(|_| Failure::Facts)?;
         match self.store(run_id, error, &facts).await {
-            Ok(true) => {
+            Ok(Some(left)) => {
+                if left == Left::NoTerminal {
+                    self.host.recover_claim(run_id).await;
+                }
                 // The run is already ended, so a refusal while the daemon stops changes nothing
                 // here.
                 let _ = self
@@ -187,22 +191,35 @@ impl Shared {
                         message: Some(format!("Agent {run_id} failed")),
                     })
                     .await;
+                self.host.clean_up(run_id, left != Left::Terminal).await;
                 Ok(())
             }
-            // Another writer ended the run, or its capture says it is about to.
-            Ok(false) | Err(StopFailure::CaptureConflict) => Ok(()),
-            Err(StopFailure::NotActive { status }) if status != RunStatus::Queued => Ok(()),
+            // Another writer ended the run, or has stored only its intent or capture. Its stop can
+            // still fail then, so a run that is still active keeps everything.
+            Ok(None) | Err(StopFailure::CaptureConflict) => {
+                let active = is_active(&self.pool, run_id)
+                    .await
+                    .map_err(|error| Failure::Stop(StopFailure::Storage(error)))?;
+                if !active {
+                    self.host.clean_up(run_id, false).await;
+                }
+                Ok(())
+            }
+            Err(StopFailure::NotActive { status }) if status != RunStatus::Queued => {
+                self.host.clean_up(run_id, false).await;
+                Ok(())
+            }
             Err(failure) => Err(Failure::Stop(failure)),
         }
     }
 
-    /// Whether this call stored the ending.
+    /// What the run had left to stop. `None` when this call did not store the ending.
     async fn store(
         &self,
         run_id: Uuid,
         error: &str,
         facts: &BlockedRunFacts,
-    ) -> Result<bool, StopFailure> {
+    ) -> Result<Option<Left>, StopFailure> {
         let request = RunTermination {
             intent: TerminationIntent {
                 run_id,
@@ -217,7 +234,11 @@ impl Shared {
             held_terminals: &facts.held_terminals,
         };
         let intent = &request.intent;
-        let Admission { admitted, attempt } = self
+        let Admission {
+            admitted,
+            attempt,
+            left,
+        } = self
             .pool
             .fenced_transaction(None, async |tx| admit(tx, intent, facts).await)
             .await
@@ -283,12 +304,23 @@ impl Shared {
         {
             return Err(StopFailure::OtherAttempt);
         }
-        Ok(ended.ended_here)
+        Ok(ended.ended_here.then_some(left))
     }
+}
+
+/// What a run had left to stop when its ending was admitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    NoTerminal,
+    /// Its own terminal, which had exited.
+    Exited,
+    /// A terminal not proven to be gone, or not proven to be its own.
+    Terminal,
 }
 
 /// The run instance the ending is for.
 struct Admission {
+    left: Left,
     admitted: Admitted,
     /// The attempt to stop, with the capture state its stored intent left. `None` when the run
     /// has no terminal, or only one in doubt that is not proven to be its own.
@@ -346,6 +378,11 @@ async fn admit(
         };
         return Ok(if nothing_to_stop {
             Ok(Admission {
+                left: if terminal_id.is_none() {
+                    Left::NoTerminal
+                } else {
+                    Left::Terminal
+                },
                 admitted,
                 attempt: None,
             })
@@ -362,6 +399,11 @@ async fn admit(
     // attempt.
     admitted.requested_at = Some(bind_intent(tx, intent.run_id).await?);
     Ok(Ok(Admission {
+        left: if own.state == State::Exited {
+            Left::Exited
+        } else {
+            Left::Terminal
+        },
         admitted,
         attempt: Some((state, TerminalIncarnation::from(&own))),
     }))
