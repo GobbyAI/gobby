@@ -271,7 +271,7 @@ pub(crate) fn execution_context_is_read_only(parts: &[String]) -> bool {
         {
             return false; // env also accepts names outside the shell assignment grammar.
         }
-        if possible_rtk_git(&unwrapped.words).is_some() {
+        if !possible_rtk_git(&unwrapped.words).is_empty() {
             return false; // `unwrap` resolved every known form; this option is unknown.
         }
         let execution = unwrap_execution_command(&unwrapped.words, None);

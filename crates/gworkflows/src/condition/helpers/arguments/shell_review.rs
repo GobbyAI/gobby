@@ -99,7 +99,11 @@ pub(super) fn ocr(segment: &[String]) -> bool {
 
 pub(super) fn git(segment: &[String]) -> bool {
     let words = strip_prefixes(segment);
-    let [head, arguments @ ..] = possible_rtk_git(words).unwrap_or(words) else {
+    git_operation(words) || possible_rtk_git(words).into_iter().any(git_operation)
+}
+
+fn git_operation(words: &[String]) -> bool {
+    let [head, arguments @ ..] = words else {
         return false;
     };
     if shell_command_name(head) != "git" {

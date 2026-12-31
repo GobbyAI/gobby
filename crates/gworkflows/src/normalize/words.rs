@@ -381,17 +381,20 @@ pub(crate) fn rtk_git(words: &[String]) -> Option<&[String]> {
     rtk_subcommand(words).filter(|rest| rest.first().is_some_and(|word| word == "git"))
 }
 
-/// [`rtk_git`], and also Git behind an option rtk does not document. Such an option may take the
-/// next word as its value, so any later `git` word counts. Use this only to restrict a call.
-pub(crate) fn possible_rtk_git(words: &[String]) -> Option<&[String]> {
-    let rest = rtk_subcommand(words)?;
-    let git = if rest.first()?.starts_with('-') {
-        rest.iter().position(|word| word == "git")?
+/// Every Git argv that an `rtk` call may run: the one of [`rtk_git`], or behind an option rtk does
+/// not document one for each later `git` word, because such an option may take a value. Use this
+/// only to restrict a call.
+pub(crate) fn possible_rtk_git(words: &[String]) -> Vec<&[String]> {
+    let rest = rtk_subcommand(words).unwrap_or_default();
+    let starts = if rest.first().is_some_and(|word| word.starts_with('-')) {
+        rest.len()
     } else {
-        0
+        rest.len().min(1)
     };
-    rest.get(git..)
-        .filter(|rest| rest.first().is_some_and(|word| word == "git"))
+    (0..starts)
+        .filter(|&start| rest[start] == "git")
+        .map(|start| &rest[start..])
+        .collect()
 }
 
 pub(crate) fn unwrap(words: &[String], options: UnwrapOptions) -> Unwrapped {

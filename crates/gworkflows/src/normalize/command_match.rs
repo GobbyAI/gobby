@@ -293,9 +293,7 @@ pub(crate) fn wrapper_scripts(stages: &[Vec<String>], resolve_uv_run: bool) -> V
             continue;
         };
         let name = shell_command_name(first);
-        if let Some(git) = possible_rtk_git(&unwrapped) {
-            scripts.push(shlex_join(git));
-        }
+        scripts.extend(possible_rtk_git(&unwrapped).into_iter().map(shlex_join));
         if name == "find" {
             find_scripts(&unwrapped, &mut scripts);
             continue;

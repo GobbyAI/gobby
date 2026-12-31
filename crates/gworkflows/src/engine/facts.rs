@@ -160,7 +160,7 @@ fn merge_branch_name(command: &Value) -> Option<String> {
     // Git behind an unknown rtk option may be a second operation, so nothing is proven.
     if segments.iter().any(|segment| {
         let words = after_prefix_words(segment);
-        rtk_git(words).is_none() && possible_rtk_git(words).is_some()
+        rtk_git(words).is_none() && !possible_rtk_git(words).is_empty()
     }) {
         return None;
     }
