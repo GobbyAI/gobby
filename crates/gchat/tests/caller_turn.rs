@@ -5,14 +5,14 @@ use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
 use gobby_chat::speech::ChatSpeech;
 use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
-use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
 use gobby_chat::ws_turn::{
     TurnChunk, TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest,
     TurnSession,
 };
 use gobby_core::admission::{Caller, Confinement};
 use gobby_core::family::websocket::{
-    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsLifecyclePort, WsSendRefused, WsSender,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Value, json};
@@ -78,6 +78,7 @@ enum Event {
 #[derive(Default)]
 struct FakeHost {
     events: Mutex<Vec<Event>>,
+    unavailable: Mutex<Option<String>>,
     started: Notify,
     ended: Notify,
     finish: Notify,
@@ -108,12 +109,18 @@ impl TurnHost for FakeHost {
         conversation: &'a str,
         _session_hint: Option<&'a str>,
     ) -> BoxFut<'a, Result<Option<TurnIdentity>, String>> {
-        Box::pin(async move { Ok(Some(target(conversation))) })
+        Box::pin(async move {
+            let unavailable = self.unavailable.lock().expect("owner availability");
+            Ok((unavailable.as_deref() != Some(conversation)).then(|| target(conversation)))
+        })
     }
 
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.push(Event::Prepared(request.request_id.clone()));
+            if request.request_id == "refused-start" {
+                return Err("scripted first preparation failure".into());
+            }
             Ok(TurnSession {
                 config: LiveConfig {
                     mode: ChatMode::Plan,
@@ -184,6 +191,13 @@ impl TurnHost for FakeHost {
 struct SpeechLog(Mutex<Vec<String>>);
 
 impl ChatSpeech for SpeechLog {
+    fn last_web_chat_released(&self) {
+        self.0
+            .lock()
+            .expect("speech")
+            .push("last web chat released".into());
+    }
+
     fn set_speech<'a>(
         &'a self,
         _connection: WsConnectionId,
@@ -195,7 +209,7 @@ impl ChatSpeech for SpeechLog {
 
     fn final_reply<'a>(
         &'a self,
-        _session_id: &'a str,
+        _target: &'a TurnIdentity,
         _reply_id: &'a str,
         _text: &'a str,
     ) -> BoxFut<'a, ()> {
@@ -604,6 +618,378 @@ async fn caller_turns_make_no_speech_calls() {
     finished_turn(&runtime, "first").await;
     assert_eq!(host.events(), [Event::Prepared("first".into())]);
     assert!(speech.0.lock().expect("speech").is_empty());
+}
+
+#[tokio::test]
+async fn voice_turn_cannot_use_an_admission_from_before_same_session_replacement() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, output) = web_connection();
+    let live = || gobby_chat::ws_heartbeat::LiveConversation {
+        project_id: PROJECT.into(),
+        session_id: SESSION.into(),
+        last_activity: chrono::Utc::now(),
+    };
+    runtime.register_conversation(SHARED.into(), live());
+    dispatch(
+        &runtime,
+        &connection,
+        json!({
+            "type": "heartbeat", "conversation_id": SHARED,
+        }),
+    )
+    .await;
+    let recording = runtime
+        .capture_voice_admission(&connection, Some(SHARED))
+        .expect("voice admitted to the bound chat");
+
+    dispatch(
+        &runtime,
+        &connection,
+        json!({
+            "type": "clear_chat", "conversation_id": SHARED, "session_id": SESSION,
+        }),
+    )
+    .await;
+    let cleared = output.take();
+    assert_eq!(cleared[0]["type"], "chat_cleared");
+    runtime.register_conversation(SHARED.into(), live());
+    dispatch(
+        &runtime,
+        &connection,
+        json!({
+            "type": "heartbeat", "conversation_id": SHARED,
+        }),
+    )
+    .await;
+    assert_eq!(
+        host.events(),
+        [Event::Ended(target(SHARED), TurnEnd::Clear)]
+    );
+    runtime
+        .submit_voice_transcript(
+            &connection,
+            &recording,
+            json!({
+                "type": "chat_message", "conversation_id": SHARED, "session_id": SESSION,
+                "project_id": PROJECT, "request_id": "stale-voice", "content": "stale speech",
+            }),
+        )
+        .await
+        .expect("sent chat refusal");
+
+    let refused = output.take();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["type"], "error");
+    assert_eq!(refused[0]["request_id"], "stale-voice");
+    assert!(host.events().is_empty());
+
+    let recording = runtime
+        .capture_voice_admission(&connection, Some(SHARED))
+        .expect("voice admitted to the replacement");
+    dispatch(
+        &runtime,
+        &connection,
+        json!({ "type": "heartbeat", "conversation_id": SHARED }),
+    )
+    .await;
+    runtime
+        .submit_voice_transcript(
+            &connection,
+            &recording,
+            json!({
+                "type": "chat_message", "conversation_id": SHARED, "session_id": SESSION,
+                "project_id": PROJECT, "request_id": "fresh-voice", "content": "current speech",
+            }),
+        )
+        .await
+        .expect("submitted current transcript");
+    output.wait_for_done().await;
+    assert_eq!(host.events(), [Event::Prepared("fresh-voice".into())]);
+}
+
+#[derive(Default)]
+struct HeldSpeechStop {
+    stopping: Notify,
+    resume: Notify,
+}
+
+impl ChatSpeech for HeldSpeechStop {
+    fn last_web_chat_released(&self) {}
+
+    fn set_speech<'a>(&'a self, _: WsConnectionId, _: &'a str, _: bool) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn final_reply<'a>(&'a self, _: &'a TurnIdentity, _: &'a str, _: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn stop<'a>(&'a self, _: &'a str) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.stopping.notify_one();
+            self.resume.notified().await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn voice_turn_is_refused_when_its_admission_is_replaced_before_reservation() {
+    let host = Arc::new(FakeHost::default());
+    let speech = Arc::new(HeldSpeechStop::default());
+    let runtime = runtime(&host).with_speech(speech.clone());
+    let (connection, output) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    assert!(runtime.bind_voice_chat(&connection, SHARED).await.is_some());
+    let older = runtime
+        .capture_voice_admission(&connection, Some(SHARED))
+        .expect("first recording admitted");
+
+    // The turn passes its first admission check, then waits while speech stops.
+    let (submitted, newer) = tokio::join!(
+        runtime.submit_voice_transcript(
+            &connection,
+            &older,
+            json!({ "request_id": "older-voice", "content": "older speech" }),
+        ),
+        async {
+            tokio::time::timeout(WAIT, speech.stopping.notified())
+                .await
+                .expect("turn reached the speech stop");
+            let newer = runtime
+                .capture_voice_admission(&connection, Some(SHARED))
+                .expect("second recording admitted");
+            speech.resume.notify_one();
+            newer
+        }
+    );
+    assert!(!submitted.expect("sent chat refusal"));
+    let refused = output.take();
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0]["type"], "error");
+    assert_eq!(refused[0]["request_id"], "older-voice");
+    assert!(host.events().is_empty());
+
+    // The refusal leaves the newer recording admitted.
+    speech.resume.notify_one();
+    assert!(
+        runtime
+            .submit_voice_transcript(
+                &connection,
+                &newer,
+                json!({ "request_id": "newer-voice", "content": "newer speech" }),
+            )
+            .await
+            .expect("submitted newer transcript")
+    );
+    output.wait_for_done().await;
+    assert_eq!(host.events(), [Event::Prepared("newer-voice".into())]);
+}
+
+#[tokio::test]
+async fn a_verified_socket_can_start_a_stored_chat_with_its_first_voice_turn() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, output) = web_connection();
+    assert!(runtime.bind_voice_chat(&connection, SHARED).await.is_none());
+    runtime.connected(&connection).await.expect("connected");
+    let selected = runtime
+        .bind_voice_chat(&connection, SHARED)
+        .await
+        .expect("stored chat resolved through the turn owner");
+    assert_eq!(selected, target(SHARED));
+    let recording = runtime
+        .capture_voice_admission(&connection, Some(SHARED))
+        .expect("voice admitted to the stored chat");
+    runtime
+        .submit_voice_transcript(
+            &connection,
+            &recording,
+            json!({ "request_id": "first-voice", "content": "first voice turn" }),
+        )
+        .await
+        .expect("completed voice admission");
+    output.wait_for_done().await;
+}
+
+#[tokio::test]
+async fn a_stored_voice_prefill_does_not_authorize_controls_or_rebind_the_socket() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, _) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    assert_eq!(
+        runtime.bind_voice_chat(&connection, SHARED).await,
+        Some(target(SHARED))
+    );
+    assert!(
+        runtime
+            .bind_voice_chat(&connection, "other")
+            .await
+            .is_none()
+    );
+    assert!(
+        runtime
+            .voice_chat_target(&connection, Some(SHARED))
+            .is_none()
+    );
+    assert!(
+        runtime
+            .capture_voice_admission(&connection, Some(SHARED))
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn an_owner_refusal_retires_a_cached_voice_prefill() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, _) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    assert!(runtime.bind_voice_chat(&connection, SHARED).await.is_some());
+    *host.unavailable.lock().expect("owner availability") = Some(SHARED.into());
+    assert!(runtime.bind_voice_chat(&connection, SHARED).await.is_none());
+    assert!(
+        runtime
+            .capture_voice_admission(&connection, Some(SHARED))
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn voice_broadcast_requires_a_live_binding_to_the_exact_target() {
+    let host = Arc::new(FakeHost::default());
+    let runtime = runtime(&host);
+    let (connection, output) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    let target = runtime
+        .bind_voice_chat(&connection, SHARED)
+        .await
+        .expect("stored target");
+    assert!(!runtime.voice_broadcast_recipient(connection.id, &target));
+    let admission = runtime
+        .capture_voice_admission(&connection, Some(SHARED))
+        .expect("first audio admission");
+    assert!(
+        runtime
+            .submit_voice_transcript(
+                &connection,
+                &admission,
+                json!({
+                    "request_id": "first-voice", "content": "first voice turn",
+                })
+            )
+            .await
+            .expect("submitted")
+    );
+    output.wait_for_done().await;
+    assert!(runtime.voice_broadcast_recipient(connection.id, &target));
+    assert!(!runtime.voice_broadcast_recipient(
+        connection.id,
+        &TurnIdentity {
+            project_id: "other-project".into(),
+            ..target
+        }
+    ));
+}
+
+#[tokio::test]
+async fn clearing_and_deleting_the_last_web_chat_retires_speech_with_caller_chat_open() {
+    let host = Arc::new(FakeHost::default());
+    let speech = Arc::new(SpeechLog::default());
+    let runtime = runtime(&host).with_speech(speech.clone());
+    finished_turn(&runtime, "caller").await;
+    let (connection, output) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    for conversation in ["web-a", "web-b"] {
+        runtime.handle(&connection, "chat_message", json!({
+            "conversation_id": conversation, "content": "web chat", "request_id": conversation,
+        })).await.expect("web message");
+        output.wait_for_done().await;
+        output.take();
+    }
+    runtime
+        .handle(
+            &connection,
+            "clear_chat",
+            json!({"conversation_id": "web-a"}),
+        )
+        .await
+        .expect("clear");
+    assert!(
+        !speech
+            .0
+            .lock()
+            .expect("speech")
+            .iter()
+            .any(|event| event == "last web chat released")
+    );
+    runtime
+        .handle(
+            &connection,
+            "delete_chat",
+            json!({"conversation_id": "web-b"}),
+        )
+        .await
+        .expect("delete");
+    assert_eq!(
+        speech
+            .0
+            .lock()
+            .expect("speech")
+            .iter()
+            .filter(|event| *event == "last web chat released")
+            .count(),
+        1
+    );
+    assert!(runtime.live_configuration(SHARED).is_some());
+}
+
+#[tokio::test]
+async fn a_failed_first_start_does_not_keep_models_loaded_after_idle_chat_cleanup() {
+    let host = Arc::new(FakeHost::default());
+    let speech = Arc::new(SpeechLog::default());
+    let runtime = runtime(&host).with_speech(speech.clone());
+    let now = chrono::Utc::now();
+    runtime.register_conversation(
+        "live-web".into(),
+        LiveConversation {
+            project_id: PROJECT.into(),
+            session_id: SESSION.into(),
+            last_activity: now - chrono::TimeDelta::hours(1),
+        },
+    );
+    let (connection, output) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    runtime.handle(&connection, "chat_message", json!({
+        "conversation_id": "failed-web", "content": "first turn", "request_id": "refused-start",
+    })).await.expect("web message");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if output
+                .take()
+                .iter()
+                .any(|frame| frame["type"] == "chat_error")
+            {
+                break;
+            }
+            output.1.notified().await;
+        }
+    })
+    .await
+    .expect("preparation error");
+    assert!(runtime.conversation("failed-web").is_none());
+    runtime.sweep_idle(now).await;
+    assert!(runtime.conversation("live-web").is_none());
+    assert!(runtime.web_chat_idle());
+    assert!(
+        speech
+            .0
+            .lock()
+            .expect("speech")
+            .iter()
+            .any(|event| event == "last web chat released")
+    );
 }
 
 #[tokio::test]

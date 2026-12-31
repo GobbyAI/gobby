@@ -5,6 +5,7 @@ use gobby_runtime::classifier::shlex::parse_shell_command;
 use regex::Regex;
 use serde_json::Value;
 
+use crate::normalize::words::rtk_git;
 use crate::normalize::{
     ShellDialect, ShellParseError, contains_unexpanded_shell_reference, opens_ansi_c_quote,
     scan_shell_command,
@@ -138,7 +139,7 @@ pub(super) fn parse_fast_forward(command: &Value) -> Option<(String, Option<Stri
 }
 
 fn git_arguments(tokens: &[String]) -> Option<&[String]> {
-    let (program, args) = tokens.split_first()?;
+    let (program, args) = rtk_git(tokens).unwrap_or(tokens).split_first()?;
     (program.rsplit('/').next() == Some("git")).then_some(args)
 }
 
@@ -192,7 +193,7 @@ fn cd_tail_chdir<'a>(command: &str, cd: &'a [String], tail: &[String]) -> Option
 fn chained_add_paths(segments: &[Vec<String>]) -> Option<Vec<String>> {
     let mut paths = Vec::new();
     for segment in segments {
-        let [program, operation, operands @ ..] = segment.as_slice() else {
+        let [program, operation, operands @ ..] = rtk_git(segment).unwrap_or(segment) else {
             return None;
         };
         if program != "git" || operation != "add" {

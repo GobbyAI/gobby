@@ -103,6 +103,12 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             cross: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            cross: false
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            cross: true
 
     runs-on: ${{ matrix.os }}
     name: ${{ matrix.target }}
@@ -125,20 +131,42 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
 
+      - name: Configure MSVC for Windows ARM64
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64_arm64
+
       - name: Build gmcp
         run: cargo build --release --target ${{ matrix.target }} -p gobby-mcp
 
-      - name: Package
+      - name: Package (Unix)
+        if: "!startsWith(matrix.os, 'windows')"
         run: |
           cd target/${{ matrix.target }}/release
           tar czf ../../../gmcp-${{ matrix.target }}.tar.gz gmcp
           cd ../../..
 
-      - name: Upload artifact
+      - name: Package (Windows)
+        if: startsWith(matrix.os, 'windows')
+        run: |
+          cd target/${{ matrix.target }}/release
+          Compress-Archive -Path gmcp.exe -DestinationPath ../../../gmcp-${{ matrix.target }}.zip
+          cd ../../..
+
+      - name: Upload Unix artifact
+        if: "!startsWith(matrix.os, 'windows')"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: gmcp-${{ matrix.target }}
           path: gmcp-${{ matrix.target }}.tar.gz
+
+      - name: Upload Windows artifact
+        if: startsWith(matrix.os, 'windows')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gmcp-${{ matrix.target }}
+          path: gmcp-${{ matrix.target }}.zip
 
   publish:
     needs: test
@@ -162,8 +190,14 @@ jobs:
   release:
     needs: [build, publish]
     runs-on: ubuntu-latest
+    environment: release
 
     steps:
+      - name: Check out release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -174,9 +208,19 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          for asset in gmcp-*.tar.gz; do
+          for asset in gmcp-*.tar.gz gmcp-*.zip; do
             sha256sum "$asset" > "$asset.sha256"
           done
+
+      - name: Sign checksums
+        shell: bash
+        env:
+          GOBBY_RELEASE_SIGNING_KEY: ${{ secrets.GOBBY_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          printf '%s\n' "${GITHUB_REF#refs/tags/}" > release-tag
+          "$GITHUB_WORKSPACE/scripts/release/sign_release.sh" sums release-tag gmcp-*.tar.gz gmcp-*.zip gmcp-*.tar.gz.sha256 gmcp-*.zip.sha256
 
       - name: Create GitHub Release
         env:
@@ -185,9 +229,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           tag="${GITHUB_REF#refs/tags/}"
-          assets=(gmcp-*.tar.gz gmcp-*.tar.gz.sha256)
+          assets=(gmcp-*.tar.gz gmcp-*.zip gmcp-*.tar.gz.sha256 gmcp-*.zip.sha256)
           if [ "${#assets[@]}" -eq 0 ]; then
             echo "::error::No gmcp release assets found." >&2
             exit 1
           fi
+          assets+=(release-tag SHA256SUMS SHA256SUMS.sig)
           gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag --latest=false

@@ -659,6 +659,7 @@ async fn unattended_workspace_remove_is_not_admitted_on_the_node() -> Result<()>
             "branch_name": "unattended-checkout",
             "force": false,
             "force_delete_branch": false,
+            "merged_into": null,
         }),
     );
     error(

@@ -305,8 +305,8 @@ impl Lifetime {
             Arc::new(SessionAdmission::default()),
             inbox(fixture),
             slot,
-        )
-        .with_test_budget(budget);
+            budget,
+        );
         let dispatch = AdmittedDispatch::new(Arc::clone(pool), home.clone(), Arc::new(replay));
         let drain = HubInboxDrain::new(
             Arc::clone(pool),

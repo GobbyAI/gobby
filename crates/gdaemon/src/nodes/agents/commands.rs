@@ -8,6 +8,8 @@ mod model_lookup;
 #[cfg(unix)]
 mod spawn_check;
 #[cfg(unix)]
+mod stale_remove;
+#[cfg(unix)]
 mod stop_exact;
 
 use super::{NodeAgents, launch::LaunchContext};
@@ -59,6 +61,8 @@ pub(crate) const SEED_TIMEOUT: Duration = Duration::from_secs(180);
 /// when it names a run; a cancel or write waits for them before it acts.
 pub enum Admitted {
     Answered(Dispatched),
+    #[cfg(unix)]
+    StaleRemoval(Arc<NodeAgents>, crate::node_commands::RemoveCommand),
     /// A checked spawn whose model is asked for before the run is accepted.
     #[cfg(unix)]
     Lookup {
@@ -99,6 +103,8 @@ impl Admitted {
     pub async fn run(self) -> Dispatched {
         match self {
             Self::Answered(dispatched) => dispatched.in_turn().await,
+            #[cfg(unix)]
+            Self::StaleRemoval(agents, command) => stale_remove::run(&agents, command).await,
             #[cfg(unix)]
             Self::Lookup {
                 agents,
@@ -350,6 +356,13 @@ pub async fn admit(
             Ok(command) => write(agents, request_id, command.payload).await,
             Err(error) => answered(invalid_payload(&request_id, &error)),
         },
+        #[cfg(unix)]
+        "workspace.remove" => {
+            match serde_json::from_value::<crate::node_commands::RemoveCommand>(frame) {
+                Ok(command) => Admitted::StaleRemoval(Arc::clone(agents), command),
+                Err(error) => answered(invalid_payload(&request_id, &error)),
+            }
+        }
         "workspace.bind" => match serde_json::from_value::<WorkspaceBindCommand>(frame) {
             Ok(command) => {
                 match super::workspace_bind::bind(context.home.clone(), command.payload).await {

@@ -36,6 +36,7 @@ tracing = "0.1"
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 gobby-core = { path = "../gcore", features = ["postgres-pool", "route-family"] }
+gobby-terminal = { path = "../gterminal", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

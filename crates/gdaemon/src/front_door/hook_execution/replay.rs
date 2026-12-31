@@ -43,7 +43,7 @@ use super::{
     unavailable,
 };
 use crate::hook_inbox_drain::{
-    BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
+    DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
 };
 
 pub(crate) type ExecutionSlot = Arc<OnceLock<Weak<HookExecution>>>;
@@ -169,8 +169,7 @@ pub(crate) struct InboxReplay {
     ledger: Ledger,
     pool: Arc<Pool>,
     execution: ExecutionSlot,
-    #[cfg(test)]
-    test_budget: std::time::Duration,
+    budget: std::time::Duration,
 }
 
 impl InboxReplay {
@@ -179,20 +178,20 @@ impl InboxReplay {
         admission: Arc<SessionAdmission>,
         inbox: PathBuf,
         execution: ExecutionSlot,
+        budget: std::time::Duration,
     ) -> Self {
         Self {
             door: Door::new(admission),
             ledger: Ledger::new(inbox),
             pool,
             execution,
-            #[cfg(test)]
-            test_budget: BARRIER_BUDGET,
+            budget,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_test_budget(mut self, budget: std::time::Duration) -> Self {
-        self.test_budget = budget;
+        self.budget = budget;
         self
     }
 
@@ -221,10 +220,7 @@ impl InboxReplay {
                     envelope,
                     hub: binding.hub_machine,
                     session: binding.session.map(|session| session.id),
-                    #[cfg(not(test))]
-                    timeout: BARRIER_BUDGET,
-                    #[cfg(test)]
-                    timeout: self.test_budget,
+                    timeout: self.budget,
                 },
                 move |delivery| {
                     Box::pin(async move {
@@ -322,16 +318,12 @@ impl ReplayDispatch for InboxReplay {
             let Some(door) = execution.door() else {
                 return DispatchOutcome::Failed;
             };
-            #[cfg(not(test))]
-            let budget = BARRIER_BUDGET;
-            #[cfg(test)]
-            let budget = self.test_budget;
-            let deadline = tokio::time::Instant::now() + budget;
+            let deadline = tokio::time::Instant::now() + self.budget;
             let session = pending.session.to_string();
             let Some(_admission) = self
                 .door
                 .admission()
-                .acquire(&session, budget, deadline)
+                .acquire(&session, self.budget, deadline)
                 .await
             else {
                 return DispatchOutcome::Duplicate;
@@ -380,16 +372,12 @@ impl ReplayDispatch for InboxReplay {
         binding: ReplayBinding,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            #[cfg(not(test))]
-            let budget = BARRIER_BUDGET;
-            #[cfg(test)]
-            let budget = self.test_budget;
             close_archived(
                 &self.execution,
                 envelope,
                 binding,
                 EpochScope::Local,
-                budget,
+                self.budget,
             )
             .await
         })
@@ -680,6 +668,13 @@ impl HookExecution {
             _ => project,
         };
         let picked = OnceLock::new();
+        if matches!(binding.scope, EpochScope::Remote(_)) {
+            let checkout = super::node_checkout::NodeCheckout::current();
+            checkout.require_project(project);
+            if let Some(row) = &row {
+                checkout.require_project(row.project_id);
+            }
+        }
         let session_id = row.as_ref().map(|row| row.id);
         if session_id.is_none() {
             refuse_missing_claude_node_session(binding, event, project).await?;
@@ -805,6 +800,54 @@ impl HookExecution {
 
     /// Runs one delivery, then settles the claim its caller proved. A failed hook settles none.
     pub(super) async fn run(
+        &self,
+        delivery: AdmittedDelivery,
+        mode: SweepMode,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        use super::node_checkout::{DELIVERY, NodeCheckout};
+        use gobby_agents::effects::MachineEffects;
+
+        let (EpochScope::Remote(machine), Some(pool), Some(effects)) = (
+            delivery.scope,
+            self.context.serve_pool(),
+            self.context.extension::<Arc<dyn MachineEffects>>(),
+        ) else {
+            return self.run_delivery(delivery, mode).await;
+        };
+        super::origin::bind(delivery.hub, delivery.scope)?;
+        let cwd = delivery
+            .envelope
+            .input_data
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let checkout = NodeCheckout::admit(
+            Arc::clone(&pool),
+            Arc::clone(effects.as_ref()),
+            machine,
+            cwd,
+            delivery.deadline,
+        )
+        .await;
+        let runtime = tokio::runtime::Handle::current();
+        let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+        let execution = self.clone();
+        let (_caller, cancelled) = tokio::sync::oneshot::channel::<()>();
+        // The hosted rule engine has synchronous read callbacks. Its worker waits for the
+        // node sender on the daemon runtime, whose own threads remain available to route it.
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(capture.scope(DELIVERY.scope(checkout, async move {
+                tokio::select! {
+                    _ = cancelled => Err(super::unavailable("the hook delivery was dropped")),
+                    answer = execution.run_delivery(delivery, mode) => answer,
+                }
+            })))
+        })
+        .await
+        .map_err(|_| super::unavailable("the remote hook worker did not finish"))?
+    }
+
+    async fn run_delivery(
         &self,
         delivery: AdmittedDelivery,
         mode: SweepMode,

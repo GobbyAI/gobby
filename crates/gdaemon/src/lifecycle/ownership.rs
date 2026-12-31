@@ -17,6 +17,7 @@ use super::service_inventory::{
     LIFESPAN_START_ORDER, LifespanEntry, SERVICE_START_ORDER, StartEntry,
 };
 use crate::agent_tools::coordination_wait::WaitsOwner;
+use crate::hook_handoff_delivery::ProductionHandoff;
 use crate::mcp::registry_hook::ServeMemory;
 use crate::periodic::{GroupSpec, SegmentSpec, natives, steps};
 
@@ -84,6 +85,17 @@ pub const OWNER_TABLE: &[OwnerRow] = &[
                 ctx.extension::<ProcessorOwner>().as_deref(),
                 Some(ProcessorOwner::Native(_))
             )
+        },
+    },
+    // Only a processor composed with the native terminal owner registers this step.
+    OwnerRow {
+        keys: &[OwnerKey::Recovery(RecoverySlot::DeadHandoffResume)],
+        family: "hooks",
+        cut: |ctx| {
+            matches!(
+                ctx.extension::<ProcessorOwner>().as_deref(),
+                Some(ProcessorOwner::Native(_))
+            ) && ctx.extension::<ProductionHandoff>().is_some()
         },
     },
     OwnerRow {

@@ -507,6 +507,10 @@ mod node_terminate_verdict;
 #[path = "node_workspace_bind.rs"]
 mod node_workspace_bind;
 
+#[cfg(unix)]
+#[path = "node_stale_workspace_resume.rs"]
+mod node_stale_workspace_resume;
+
 #[path = "nodes.rs"]
 mod nodes;
 
