@@ -1,14 +1,15 @@
 //! An agent ending its own run, as `end_agent_run` in
 //! `src/gobby/mcp_proxy/tools/agents_lifecycle_tools.py` does for a managed terminal on this
-//! machine, with Python's answers.
+//! machine, with Python's answers. `self_completions.rs` has the other runs.
 
-use gobby_agents::self_end::{Caller, EndFacts, SelfEnd, end_agent_run};
+use gobby_agents::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeStop};
+use gobby_agents::self_end::{Caller, EndFacts, OwnStops, SelfEnd, end_agent_run};
 use serde_json::Map;
 
+use super::execution::NO_PROCESSES;
 use super::*;
 
 const MACHINE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0001);
-const ELSEWHERE: Uuid = Uuid::from_u128(0x6000_0000_0000_0000_0000_0000_0000_0002);
 const OTHER_PARENT: Uuid = Uuid::from_u128(303);
 const ATTEMPT: i32 = 3;
 const CANDIDATE: &str = "gobby-gdaemon-self-end-candidate";
@@ -17,7 +18,7 @@ const NEXT_STEP: &str = "synthetic next step";
 const CHANGED: &str = "agent run changed before its termination was recorded";
 
 /// The handoff an agent leaves.
-fn handoff() -> Map<String, Value> {
+pub(super) fn handoff() -> Map<String, Value> {
     let Value::Object(arguments) = json!({"current_state": STATE, "next_steps": [NEXT_STEP]})
     else {
         unreachable!("a literal object")
@@ -26,7 +27,7 @@ fn handoff() -> Map<String, Value> {
 }
 
 /// The run's own session calling.
-fn own_session() -> Caller {
+pub(super) fn own_session() -> Caller {
     Caller {
         run_id: None,
         session_id: Some(session_for(RUN)),
@@ -42,11 +43,19 @@ fn seeded() -> Fixture {
     fixture
 }
 
-/// One call, on `machine_id`, with a clean exit.
-fn end_on(
+/// No run of this file is stopped through a node.
+struct NoNode;
+
+impl NodeCancel for NoNode {
+    fn cancel(&self, stop: NodeStop) -> BoxFut<'_, NodeAnswer> {
+        panic!("sent {stop:?}")
+    }
+}
+
+/// One call with a clean exit.
+fn end_with(
     fixture: &Fixture,
     terminal: &FakeTerminal,
-    machine_id: Uuid,
     caller: Caller,
     arguments: &Map<String, Value>,
 ) -> (Value, Vec<TailStep>) {
@@ -73,8 +82,13 @@ fn end_on(
             delivery: &tail,
             claims: &tail,
             sessions: &sessions,
-            machine_id,
+            machine_id: MACHINE,
             held_terminals: &[],
+            stops: OwnStops {
+                nodes: &NoNode,
+                user: CallerUser::Unbound,
+                processes: NO_PROCESSES,
+            },
         };
         let answer = end_agent_run(execution, caller, arguments, &facts).await;
         (answer, tail.steps.into_inner().expect("tail recorder"))
@@ -82,11 +96,11 @@ fn end_on(
 }
 
 fn end(fixture: &Fixture, terminal: &FakeTerminal, caller: Caller) -> (Value, Vec<TailStep>) {
-    end_on(fixture, terminal, MACHINE, caller, &handoff())
+    end_with(fixture, terminal, caller, &handoff())
 }
 
 /// Handoff records, then delivery receipts.
-fn handoff_rows(fixture: &Fixture) -> [i64; 2] {
+pub(super) fn handoff_rows(fixture: &Fixture) -> [i64; 2] {
     let mut client = connect_readwrite_without_grant(fixture.database.url()).expect("count");
     ["session_handoffs", "session_handoff_deliveries"].map(|table| {
         client
@@ -187,7 +201,7 @@ fn an_invalid_handoff_is_refused_and_nothing_is_written() {
             unreachable!("a literal object")
         };
         let terminal = FakeTerminal::live();
-        let (answer, steps) = end_on(&fixture, &terminal, MACHINE, own_session(), &arguments);
+        let (answer, steps) = end_with(&fixture, &terminal, own_session(), &arguments);
         assert_eq!(
             answer,
             json!({"success": false, "error": error, "error_code": "invalid_handoff"})
@@ -260,43 +274,6 @@ fn a_run_without_its_child_session_is_refused() {
             "success": false,
             "error": "Agent run is missing its child or parent session boundary",
             "error_code": "invalid_agent_boundary",
-        })
-    );
-    assert_untouched(&fixture, &terminal, &before, &steps);
-    fixture.teardown();
-}
-
-#[test]
-fn a_run_on_another_machine_is_refused_as_not_ported() {
-    let fixture = seeded();
-    let before = stored_run(&fixture, RUN);
-    let terminal = FakeTerminal::live();
-    let (answer, steps) = end_on(&fixture, &terminal, ELSEWHERE, own_session(), &handoff());
-    assert_eq!(
-        answer,
-        json!({
-            "success": false,
-            "error": "Ending an agent's own run on another machine is not ported yet",
-            "error_code": "not_ported",
-        })
-    );
-    assert_untouched(&fixture, &terminal, &before, &steps);
-    fixture.teardown();
-}
-
-#[test]
-fn a_run_without_a_managed_terminal_is_refused_as_not_ported() {
-    let fixture = Fixture::new();
-    fixture.seed_run(RUN, "running", None);
-    let before = stored_run(&fixture, RUN);
-    let terminal = FakeTerminal::live();
-    let (answer, steps) = end(&fixture, &terminal, own_session());
-    assert_eq!(
-        answer,
-        json!({
-            "success": false,
-            "error": "Ending an agent's own run without a managed terminal is not ported yet",
-            "error_code": "not_ported",
         })
     );
     assert_untouched(&fixture, &terminal, &before, &steps);

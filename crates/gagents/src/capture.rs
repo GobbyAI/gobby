@@ -616,16 +616,18 @@ pub(crate) async fn end_bound_run(
     Ok((ended, stored))
 }
 
-/// [`end_stopped_run`] in the caller's transaction. `None` when the run is gone.
-pub(crate) async fn end_stopped_run_in(
+/// [`end_admitted_run`] in the caller's transaction. `None` when the run is gone.
+pub(crate) async fn end_admitted_run_in(
     tx: &Transaction<'_>,
     sessions: StatusSink,
     request: &RunTermination<'_>,
     stopped: &StoppedTerminal,
-) -> Result<Option<EndedRun>, RunReadError> {
+    composed: Option<&ComposedResult>,
+    admitted: Option<&Admitted>,
+) -> Result<Option<(EndedRun, StoredEnding)>, RunReadError> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
     let admission = EndAdmission {
-        run: None,
+        run: admitted,
         binding: EndBinding::Run,
         classified_provider_error: false,
         check_eligibility: false,
@@ -635,17 +637,20 @@ pub(crate) async fn end_stopped_run_in(
         sessions,
         request,
         &error,
-        None,
+        composed,
         admission,
         &mut async || true,
     )
     .await?;
     Ok(match ended {
-        EndResult::Stored(status, ended_here, _) => Some(EndedRun {
-            status,
-            ended_here,
-            effect: stopped.effect,
-        }),
+        EndResult::Stored(status, ended_here, stored) => Some((
+            EndedRun {
+                status,
+                ended_here,
+                effect: stopped.effect,
+            },
+            stored,
+        )),
         EndResult::Missing | EndResult::Ineligible => None,
     })
 }

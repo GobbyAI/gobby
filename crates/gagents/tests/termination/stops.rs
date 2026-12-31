@@ -15,10 +15,12 @@ pub(super) const LOCK_PROBE: &str = "SELECT 1 FROM agent_runs LEFT JOIN terminal
     ON terminals.id = agent_runs.terminal_id FOR UPDATE OF agent_runs NOWAIT;
     SELECT 1 FROM terminals FOR UPDATE NOWAIT;";
 
-/// A node that records what it is sent and gives one answer.
+/// A node that records what it is sent.
 pub(super) struct FakeNode {
     url: String,
     answer: NodeAnswer,
+    /// What it answers every command after the first, when that differs.
+    then: Option<NodeAnswer>,
     /// What another connection does while the node works.
     meanwhile: String,
     sent: Mutex<Vec<NodeStop>>,
@@ -29,12 +31,20 @@ impl FakeNode {
         Self {
             url: fixture.database.url().to_owned(),
             answer,
+            then: None,
             meanwhile: String::new(),
             sent: Mutex::new(Vec::new()),
         }
     }
 
-    fn meanwhile(self, statement: String) -> Self {
+    pub(super) fn then(self, answer: NodeAnswer) -> Self {
+        Self {
+            then: Some(answer),
+            ..self
+        }
+    }
+
+    pub(super) fn meanwhile(self, statement: String) -> Self {
         Self {
             meanwhile: statement,
             ..self
@@ -72,7 +82,10 @@ impl NodeCancel for FakeNode {
                     .join()
                     .expect("node work");
             });
-            self.answer.clone()
+            match &self.then {
+                Some(later) if self.sent().len() > 1 => later.clone(),
+                _ => self.answer.clone(),
+            }
         })
     }
 }

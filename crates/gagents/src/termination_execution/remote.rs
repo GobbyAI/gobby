@@ -6,14 +6,15 @@
 
 use gobby_core::postgres_pool::Transaction;
 use gobby_terminals::repository::{exit_run_terminal_in, get_for_update, mark_exited_in};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{Execution, Refusal};
 use crate::capture::{
     EndedRun, RunTermination, StopEffect, StopFailure, StoppedTerminal, TerminalIncarnation,
-    end_stopped_run_in,
+    end_admitted_run_in,
 };
-use crate::node_cancel::{NodeAnswer, NodeCancel, NodeSignal, NodeStop};
+use crate::node_cancel::{CallerUser, NodeAnswer, NodeCancel, NodeSignal, NodeStop};
 use crate::runs::{RunReadError, RunStatus};
 use crate::termination_requests::KillSignal;
 
@@ -21,7 +22,7 @@ use crate::termination_requests::KillSignal;
 const NOT_FOUND: &str = "not_found";
 
 /// The signal a node accepts for `signal`, if it accepts it.
-pub(super) const fn node_signal(signal: KillSignal) -> Option<NodeSignal> {
+pub(crate) const fn node_signal(signal: KillSignal) -> Option<NodeSignal> {
     match signal {
         KillSignal::Term => Some(NodeSignal::Term),
         KillSignal::Kill => Some(NodeSignal::Kill),
@@ -29,11 +30,16 @@ pub(super) const fn node_signal(signal: KillSignal) -> Option<NodeSignal> {
     }
 }
 
-pub(super) async fn owns_machine(
+pub(crate) async fn owns_machine(
     tx: &Transaction<'_>,
     machine_id: Uuid,
-    user: Uuid,
+    user: CallerUser,
 ) -> Result<bool, RunReadError> {
+    let user = match user {
+        CallerUser::Unbound => return Ok(true),
+        CallerUser::Bound(None) => return Ok(false),
+        CallerUser::Bound(Some(user)) => user,
+    };
     let owner = tx
         .query_opt(
             "SELECT owner_user_id FROM machines WHERE id = $1",
@@ -41,6 +47,26 @@ pub(super) async fn owns_machine(
         )
         .await?;
     Ok(owner.is_some_and(|row| row.get::<_, Uuid>(0) == user))
+}
+
+/// How the terminal came to be gone when `answer` proves it is.
+pub(crate) fn proven(answer: NodeAnswer, machine_id: Uuid) -> Result<StopEffect, Refusal> {
+    match answer {
+        NodeAnswer::Stopped => Ok(StopEffect::Killed),
+        NodeAnswer::Failed(code) if code == NOT_FOUND => Ok(StopEffect::AlreadyAbsent),
+        NodeAnswer::StillRunning => Err(Refusal::NotStopped { machine_id }),
+        NodeAnswer::Unreadable => Err(Refusal::ReplyLost { machine_id }),
+        NodeAnswer::Failed(code) => Err(Refusal::NodeFailed { code }),
+    }
+}
+
+/// The words of `kill_agent` for a run its node stopped.
+pub(crate) fn stopped_by_node(run_id: Uuid, machine_id: Uuid) -> Value {
+    json!({
+        "success": true,
+        "method": "node_command",
+        "message": format!("Stopped run {run_id} on machine {machine_id}"),
+    })
 }
 
 /// Sends `stop` once, with no transaction open, and ends the run only when the node proves
@@ -55,13 +81,9 @@ pub(super) async fn stop(
     open: Option<RunStatus>,
     ending: &RunTermination<'_>,
 ) -> super::Executed {
-    let machine_id = stop.machine_id;
-    let effect = match nodes.cancel(stop).await {
-        NodeAnswer::Stopped => StopEffect::Killed,
-        NodeAnswer::Failed(code) if code == NOT_FOUND => StopEffect::AlreadyAbsent,
-        NodeAnswer::StillRunning => return Ok(Err(Refusal::NotStopped { machine_id })),
-        NodeAnswer::Unreadable => return Ok(Err(Refusal::ReplyLost { machine_id })),
-        NodeAnswer::Failed(code) => return Ok(Err(Refusal::NodeFailed { code })),
+    let effect = match proven(nodes.cancel(stop).await, stop.machine_id) {
+        Ok(effect) => effect,
+        Err(refusal) => return Ok(Err(refusal)),
     };
     let stopped = StoppedTerminal {
         effect,
@@ -80,12 +102,12 @@ pub(super) async fn stop(
                     ended_here: false,
                     effect,
                 }),
-                None => end_stopped_run_in(tx, sessions, ending, &stopped).await?,
+                None => end_admitted_run_in(tx, sessions, ending, &stopped, None, None)
+                    .await?
+                    .map(|(ended, _)| ended),
             };
             if stop.close_terminal && !execution.held_terminals.contains(&bound.terminal_id) {
-                // Together they settle every state a terminal can be in.
-                exit_run_terminal_in(tx, bound.terminal_id, &[]).await?;
-                mark_exited_in(tx, bound.terminal_id).await?;
+                close_terminal_in(tx, bound.terminal_id).await?;
             }
             Ok::<Option<EndedRun>, RunReadError>(ended)
         })
@@ -94,9 +116,19 @@ pub(super) async fn stop(
     ended.map(Ok).ok_or(StopFailure::CaptureConflict)
 }
 
+/// Marks a terminal its node closed as exited, whatever state its row is in.
+pub(crate) async fn close_terminal_in(
+    tx: &Transaction<'_>,
+    terminal_id: Uuid,
+) -> Result<(), RunReadError> {
+    exit_run_terminal_in(tx, terminal_id, &[]).await?;
+    mark_exited_in(tx, terminal_id).await?;
+    Ok(())
+}
+
 /// Locks the run and its terminal. False once the run is gone or its terminal is another
 /// attempt.
-async fn still_bound(
+pub(crate) async fn still_bound(
     tx: &Transaction<'_>,
     run_id: Uuid,
     bound: &TerminalIncarnation,

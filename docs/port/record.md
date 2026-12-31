@@ -12295,3 +12295,20 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### #27620 Native stop, kill, cancel and self end of an agent run (dormant)
+
+- `crates/gagents/src/termination_execution.rs` and `self_end.rs` with their submodules port the stop, the kill, the HTTP cancel and an agent's own ending. `crates/gdaemon/src/run_cleanup/parked.rs` ports the reap of runs that a daemon stop parked. No production caller is bound.
+- **Runs on another machine, differences from Python:**
+  - A failed stop answers the node's code in both the error and the code field. The node's message is dropped.
+  - HUP, INT and QUIT are refused before anything is sent.
+  - A run that is finished and whose terminal has exited answers its stored ending. Nothing is sent.
+  - A stop, kill or cancel of another run stores no intent before the node is asked. A stop that fails or conflicts writes nothing.
+- **Own ending on another machine:** the complete intent is stored before the node is asked, as in Python. When the node does not stop the run, the run stays active with that intent, and the agent can ask again. A node's exit event that ends the run first stands, and the call answers `already_terminal`.
+- **Signals, differences from Python:** a signal goes to the process group, as in Python, except in the daemon's own group, where it reaches only the process. A process of another user reads as "does not match", where Python says "No permission".
+- **HTTP cancel, differences from Python:** a run whose process could not be stopped is not cancelled, and nothing is stored. Python cancels a local run even then. A finished run on another machine answers that it has already ended. A finished local run still answers from its process, as in Python.
+- **Reap:** the stored payload always has the key `dirty_paths`, with null as its value. The waiters of a parked run are told once, from the reap. Python's kill also delivers an existing ending for a parked run and with `stop=false`. The terminal of a reaped run closes at the next `run_recovery` pass. Waiters whose hand-off was refused get the stored ending at the next daemon start, as in Python.
+- **Activation conditions (#26041):**
+  - Nothing binds the reap before `run_recovery` and `CompletionSubscriberRecovery` are active.
+  - The request boundary passes `Bound(None)` for a bound caller without a user, and `Unbound` only for an unbound or break-glass caller.
+  - The callers of the reap use 24 hours and 100 runs.
