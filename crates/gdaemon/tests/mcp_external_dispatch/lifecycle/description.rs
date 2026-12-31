@@ -77,7 +77,9 @@ fn router(world: &World, model: &Arc<Model>) -> Result<Router> {
         "ai.generation.endpoints.fixture-description.api_base": "http://127.0.0.1:9000/v1",
         "ai.generation.endpoints.fixture-description.model": "fixture-model",
         "ai.generation.endpoints.fixture-description.protocol": "openai-compatible",
-        "tool_summarizer.candidates": ["endpoint:fixture-description/fixture-model"]
+        "tool_summarizer.candidates": ["endpoint:fixture-description/fixture-model"],
+        "tool_summarizer.server_description_prompt_path": "fixture/description-user",
+        "tool_summarizer.server_description_system_prompt_path": "fixture/description-system"
     });
     let document = serde_json::from_value(json!({
         "active_values": active_values,
@@ -120,6 +122,20 @@ async fn description_generated_after_lease_replacement_is_not_published() -> Res
 async fn description_after_revocation(replace: bool) -> Result<()> {
     let world = World::new().await?;
     world.hold_epoch(1).await?;
+    world
+        .db
+        .get()
+        .await?
+        .execute(
+            "INSERT INTO prompts (id, name, content, scope) VALUES
+                (gen_random_uuid(), 'fixture/description-user', $1, 'global'),
+                (gen_random_uuid(), 'fixture/description-system', $2, 'global')",
+            &[
+                &"Fixture user prompt: {{ server_name | untrusted }}\n{{ tools_list | untrusted }}",
+                &"Fixture system prompt",
+            ],
+        )
+        .await?;
     let (log, _subscriber) = capture_daemon_log();
     let store = SecretStore::new(world.db.clone(), world.home.path().to_path_buf());
     store
@@ -189,6 +205,18 @@ async fn description_after_revocation(replace: bool) -> Result<()> {
         .unwrap()
         .take()
         .context("fake generation request")?;
+    let messages = request["messages"]
+        .as_array()
+        .context("generation messages")?;
+    assert!(messages.iter().any(|message| {
+        message["role"] == "system" && message["content"] == "Fixture system prompt"
+    }));
+    assert!(messages.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|content| content.starts_with("Fixture user prompt:"))
+    }));
     assert!(
         request["messages"]
             .to_string()

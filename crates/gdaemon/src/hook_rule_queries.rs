@@ -1,5 +1,6 @@
 //! Owner reads for the dormant native hook rule pass.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
@@ -32,8 +33,11 @@ use uuid::Uuid;
 
 use crate::hook_definition_reads::{NameSource, record};
 
+mod reads;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use reads::enclosing_project;
 
 /// Bind transcript evidence to the admitted session row.
 pub fn bind_hook_transcript_evidence(
@@ -60,16 +64,51 @@ pub fn bind_hook_transcript_evidence(
     Ok((scope, reader))
 }
 
+/// The hub host whose checkouts and session folders the path reads answer for. Without one those
+/// reads have no filesystem to ask and stay unavailable.
+#[derive(Clone, Debug)]
+pub struct HookRuleHost {
+    /// The hub's machine id.
+    pub machine: Uuid,
+    /// `<gobby_home>/agents_workspaces`.
+    pub workspaces: PathBuf,
+}
+
 /// Session helper host for one pass, limited to the admitted caller's scope.
 pub struct HookRuleSessionQueries<'a> {
     pool: &'a Pool,
     scope: ProjectScope,
+    host: Option<HookRuleHost>,
 }
 
 impl<'a> HookRuleSessionQueries<'a> {
     pub fn new(pool: &'a Pool, scope: ProjectScope) -> Self {
-        Self { pool, scope }
+        Self {
+            pool,
+            scope,
+            host: None,
+        }
     }
+
+    /// Answers the checkout and session folder reads on `host`.
+    pub fn with_host(mut self, host: impl Into<Option<HookRuleHost>>) -> Self {
+        self.host = host.into();
+        self
+    }
+}
+
+/// One of the shared `reads` in a transaction of its own.
+macro_rules! pooled {
+    ($pool:expr, $read:ident, $($arg:expr),+) => {{
+        let pool = $pool;
+        Box::pin(async move {
+            pool.transaction(None, async |txn| {
+                Ok::<_, TransactionError>(reads::$read(txn, $($arg),+).await)
+            })
+            .await
+            .map_err(|_| HelperError::Seam)?
+        })
+    }};
 }
 
 /// The session `reference` names in `project`, or in any project when that is `None`.
@@ -135,8 +174,8 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         })
     }
 
-    fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
-        unavailable()
+    fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        pooled!(self.pool, has_pending_messages, session_id)
     }
 
     fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
@@ -152,8 +191,8 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         })
     }
 
-    fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
-        unavailable()
+    fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
+        pooled!(self.pool, pending_message_count, session_id)
     }
 
     fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
@@ -178,31 +217,40 @@ impl SessionQueries for HookRuleSessionQueries<'_> {
         unavailable()
     }
 
-    fn agent_run<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
-        unavailable()
+    fn agent_run<'a>(&'a mut self, run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
+        pooled!(self.pool, agent_run, run_id)
     }
 
-    fn message<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
-        unavailable()
+    fn message<'a>(&'a mut self, message_id: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
+        pooled!(self.pool, message, message_id)
     }
 
     fn project_context<'a>(
         &'a mut self,
-        _: &'a str,
+        path: &'a str,
     ) -> QueryFuture<'a, Option<Map<String, Value>>> {
-        unavailable()
+        Box::pin(reads::project_context(path))
     }
 
-    fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
-        unavailable()
+    fn assigned_run_checkout<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> QueryFuture<'a, Option<String>> {
+        let Some(host) = &self.host else {
+            return unavailable();
+        };
+        pooled!(self.pool, assigned_run_checkout, session_id, host)
     }
 
     fn predecessor_folder_readable<'a>(
         &'a mut self,
-        _: &'a str,
-        _: &'a str,
+        caller: &'a str,
+        folder: &'a str,
     ) -> QueryFuture<'a, bool> {
-        unavailable()
+        let Some(host) = &self.host else {
+            return unavailable();
+        };
+        pooled!(self.pool, predecessor_folder_readable, caller, folder, host)
     }
 }
 
@@ -415,15 +463,29 @@ async fn step_session(
 
 /// The reads behind the session and task helpers of a step handler's `when`. Each runs in the
 /// step check's own transaction, confined to its verified project, and takes no other connection.
-pub fn step_helper_reads() -> (SessionHelperReads, TaskHelperReads) {
-    (Arc::new(step_sessions), Arc::new(step_tasks))
+/// The checkout and session folder reads answer on `host` and stay unavailable without one.
+pub fn step_helper_reads(host: Option<HookRuleHost>) -> (SessionHelperReads, TaskHelperReads) {
+    let sessions = session_reads(move |txn, project| step_sessions(txn, project, host.clone()));
+    (sessions, Arc::new(step_tasks))
+}
+
+/// Gives a capturing closure the higher-ranked signature that inference does not find by itself.
+fn session_reads<F>(build: F) -> SessionHelperReads
+where
+    F: for<'t> Fn(&'t Transaction<'_>, Uuid) -> Box<dyn HelperQueries + Send + 't>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(build)
 }
 
 fn step_sessions<'t>(
     txn: &'t Transaction<'_>,
     project: Uuid,
+    host: Option<HookRuleHost>,
 ) -> Box<dyn HelperQueries + Send + 't> {
-    Box::new(StepSessionQueries { txn, project })
+    Box::new(StepSessionQueries { txn, project, host })
 }
 
 fn step_tasks<'t>(txn: &'t Transaction<'_>, project: Uuid) -> Box<dyn TaskQueries + Send + 't> {
@@ -434,6 +496,7 @@ fn step_tasks<'t>(txn: &'t Transaction<'_>, project: Uuid) -> Box<dyn TaskQuerie
 struct StepSessionQueries<'t, 'c> {
     txn: &'t Transaction<'c>,
     project: Uuid,
+    host: Option<HookRuleHost>,
 }
 
 impl SessionQueries for StepSessionQueries<'_, '_> {
@@ -456,8 +519,8 @@ impl SessionQueries for StepSessionQueries<'_, '_> {
         })
     }
 
-    fn has_pending_messages<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, bool> {
-        unavailable()
+    fn has_pending_messages<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
+        Box::pin(reads::has_pending_messages(self.txn, session_id))
     }
 
     fn has_pending_stop_signal<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, bool> {
@@ -470,8 +533,8 @@ impl SessionQueries for StepSessionQueries<'_, '_> {
         })
     }
 
-    fn pending_message_count<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, u64> {
-        unavailable()
+    fn pending_message_count<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, u64> {
+        Box::pin(reads::pending_message_count(self.txn, session_id))
     }
 
     fn role<'a>(&'a mut self, session_id: &'a str) -> QueryFuture<'a, SessionRole> {
@@ -492,31 +555,42 @@ impl SessionQueries for StepSessionQueries<'_, '_> {
         unavailable()
     }
 
-    fn agent_run<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
-        unavailable()
+    fn agent_run<'a>(&'a mut self, run_id: &'a str) -> QueryFuture<'a, Option<AgentRunRecord>> {
+        Box::pin(reads::agent_run(self.txn, run_id))
     }
 
-    fn message<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
-        unavailable()
+    fn message<'a>(&'a mut self, message_id: &'a str) -> QueryFuture<'a, Option<MessageRecord>> {
+        Box::pin(reads::message(self.txn, message_id))
     }
 
     fn project_context<'a>(
         &'a mut self,
-        _: &'a str,
+        path: &'a str,
     ) -> QueryFuture<'a, Option<Map<String, Value>>> {
-        unavailable()
+        Box::pin(reads::project_context(path))
     }
 
-    fn assigned_run_checkout<'a>(&'a mut self, _: &'a str) -> QueryFuture<'a, Option<String>> {
-        unavailable()
+    fn assigned_run_checkout<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> QueryFuture<'a, Option<String>> {
+        let Some(host) = &self.host else {
+            return unavailable();
+        };
+        Box::pin(reads::assigned_run_checkout(self.txn, session_id, host))
     }
 
     fn predecessor_folder_readable<'a>(
         &'a mut self,
-        _: &'a str,
-        _: &'a str,
+        caller: &'a str,
+        folder: &'a str,
     ) -> QueryFuture<'a, bool> {
-        unavailable()
+        let Some(host) = &self.host else {
+            return unavailable();
+        };
+        Box::pin(reads::predecessor_folder_readable(
+            self.txn, caller, folder, host,
+        ))
     }
 }
 

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 #[test]
-fn release_workflow_builds_publishes_and_packages_gdaemon() {
+fn release_workflow_builds_and_packages_gdaemon() {
     let workflow_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release-gdaemon.yml");
     let workflow = fs::read_to_string(&workflow_path)
@@ -12,7 +12,6 @@ fn release_workflow_builds_publishes_and_packages_gdaemon() {
         "tags:\n      - \"gdaemon-v*\"",
         "cargo clippy -p gobby-daemon --all-targets -- -D warnings",
         "cargo nextest run --profile ci -p gobby-daemon",
-        "cargo publish -p gobby-daemon",
         "cargo build --release --target ${{ matrix.target }} -p gobby-daemon",
         "gh release create \"$tag\"",
         ".sha256",
@@ -27,6 +26,10 @@ fn release_workflow_builds_publishes_and_packages_gdaemon() {
         !workflow.contains("--no-default-features"),
         "release-gdaemon.yml must check gdaemon with its default features only"
     );
+    assert!(!workflow.contains("cargo publish"));
+    assert!(!workflow.contains("\n  publish:"));
+    let manifest = include_str!("../Cargo.toml");
+    assert!(manifest.lines().any(|line| line == "publish = false"));
 
     for target in [
         "x86_64-unknown-linux-gnu",
@@ -117,5 +120,32 @@ fn unpinned_actions_are_refused_in_the_workflow_and_in_local_actions() {
         ),
     ] {
         assert!(check(workflow, definition).is_err(), "{case} was accepted");
+    }
+}
+
+#[test]
+fn release_workflow_publishes_node_bundles() {
+    let workflow = include_str!("../../../.github/workflows/release-gdaemon.yml");
+    let (_, jobs) = workflow.split_once("\n  prepare-bundles:\n").unwrap();
+    let (prepare, jobs) = jobs.split_once("\n  probe-bundles:\n").unwrap();
+    let (probe, release) = jobs.split_once("\n  release:\n").unwrap();
+    let (seal, signing) = release.split_once("- name: Sign checksums").unwrap();
+    let (signing, upload) = signing.split_once("- name: Create GitHub Release").unwrap();
+    assert!(prepare.contains("contents: read"));
+    assert!(prepare.contains("node_bundle.sh\" prepare --tag \"$tag\""));
+    assert!(probe.contains("node_bundle.sh\" probe --tag \"$tag\""));
+    assert!(probe.contains("contents: read"));
+    for job in [prepare, probe] {
+        assert!(!job.contains("GOBBY_RELEASE_SIGNING_KEY"));
+        assert!(!job.contains("environment: release"));
+    }
+    assert!(seal.contains("- name: Generate SHA-256 checksums"));
+    assert!(seal.contains("node_bundle.sh\" seal --tag \"$tag\""));
+    assert!(seal.contains("needs.prepare-bundles.outputs.manifest-sha256"));
+    assert!(!release.contains("node_bundle.sh\" prepare"));
+    assert!(!release.contains("node_bundle.sh\" probe"));
+    for step in [signing, upload] {
+        assert!(step.contains("gobby-node-*.tar.gz"));
+        assert!(step.contains("node-release.json node-release.json.sig"));
     }
 }

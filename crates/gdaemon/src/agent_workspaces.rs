@@ -12,7 +12,7 @@ use gobby_agents::workspaces::spawn_grants::{
     SpawnWorkspaceGrants, SpawnWorkspaceRequest, local_spawn_workspace,
 };
 use gobby_core::git_child::{GitExit, run_git};
-use gobby_core::postgres_pool::Transaction;
+use gobby_core::postgres_pool::{Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_core::session_variables::merge_variables_in;
 use serde_json::{Map, Value, json};
@@ -25,7 +25,7 @@ pub mod routed;
 
 use folders::{
     FolderBinding, bind_folder, canonical_path, checked_absolute_path, checked_workspace_path,
-    directory_exists, prepare_hub_project, within,
+    directory_exists, hub_project_anchor, prepare_hub_project, within,
 };
 
 /// Binds a session's definition workspace under the supplied root.
@@ -131,31 +131,52 @@ async fn project_name(
     tx: &Transaction<'_>,
     project_id: Uuid,
 ) -> Result<String, WorkspaceUnavailable> {
-    let lock = format!("workspace-project:{project_id}");
-    tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock])
-        .await
-        .map_err(|_| unavailable())?;
-    let name: String = tx
-        .query_opt("SELECT name FROM projects WHERE id = $1", &[&project_id])
+    registered_name(tx, project_id)
         .await
         .map_err(|_| unavailable())?
-        .ok_or_else(unavailable)?
-        .try_get(0)
-        .map_err(|_| unavailable())?;
+        .ok_or_else(unavailable)
+}
+
+/// The project's folder name under its workspace lock, or `None` when the project is not
+/// registered or its name cannot anchor a folder.
+async fn registered_name(
+    tx: &Transaction<'_>,
+    project_id: Uuid,
+) -> Result<Option<String>, TransactionError> {
+    let lock = format!("workspace-project:{project_id}");
+    tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock])
+        .await?;
+    let Some(row) = tx
+        .query_opt("SELECT name FROM projects WHERE id = $1", &[&project_id])
+        .await?
+    else {
+        return Ok(None);
+    };
+    let name: String = row.try_get(0)?;
     if !valid_project_name(&name) {
-        return Err(unavailable());
+        return Ok(None);
     }
     let collision = tx
         .query_opt(
             "SELECT 1 FROM projects WHERE lower(name) = lower($1) AND id <> $2 LIMIT 1",
             &[&name, &project_id],
         )
+        .await?;
+    Ok(collision.is_none().then_some(name))
+}
+
+/// The project's workspace folder under `root`, holding its ownership receipt: the receipt is
+/// written when neither it nor the folder exists. `None` where Python's
+/// `workspace_project_name` refuses the name or the folder; an error is a failed read or write.
+pub(crate) async fn project_anchor(
+    tx: &Transaction<'_>,
+    root: &Path,
+    project_id: Uuid,
+) -> Result<Option<PathBuf>, WorkspaceUnavailable> {
+    let name = registered_name(tx, project_id)
         .await
         .map_err(|_| unavailable())?;
-    if collision.is_some() {
-        return Err(unavailable());
-    }
-    Ok(name)
+    name.map_or(Ok(None), |name| hub_project_anchor(root, project_id, &name))
 }
 
 pub(crate) fn valid_project_name(name: &str) -> bool {
@@ -339,7 +360,7 @@ impl AgentWorkspaceBinding {
     }
 }
 
-fn verified_checkout(path: PathBuf) -> Result<Option<PathBuf>, WorkspaceUnavailable> {
+pub(crate) fn verified_checkout(path: PathBuf) -> Result<Option<PathBuf>, WorkspaceUnavailable> {
     checked_absolute_path(&path)?;
     let canonical = match path.canonicalize() {
         Ok(canonical) => canonical,

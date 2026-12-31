@@ -41,7 +41,7 @@ use uuid::Uuid;
 
 use super::failures::UnreadableInput;
 use super::replay_evidence::DeliveryCaller;
-use super::{CodexObservationsPort, UnboundCheckoutBackend, failed};
+use super::{CodexObservationsPort, failed, node_checkout::NodeCheckout};
 use crate::nodes::hooks::codex_observations::CodexObservationLimits;
 use crate::nodes::hooks::codex_observations::held_read::{ReadWindow, read_held};
 
@@ -327,7 +327,9 @@ impl Translator {
         &self,
         answer: HookResponse,
     ) -> Result<Map<String, Value>, AdapterExecutionError> {
-        self.with_adapter(move |native, _, _| native.to_native(answer, None, &mut |_| Ok(())))
+        self.with_adapter(NodeCheckout::current(), move |native, _, _| {
+            native.to_native(answer, None, &mut |_| Ok(()))
+        })
     }
 
     /// The channel and variable of the hook's carried queue and its rows: the queue
@@ -386,13 +388,14 @@ impl Translator {
         + Send
         + 'static,
     ) -> Result<T, AdapterExecutionError> {
+        let checkout = NodeCheckout::current();
         let Some(permit) = permit else {
-            return self.with_adapter(step);
+            return self.with_adapter(checkout, step);
         };
         let translator = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            translator.with_adapter(step)
+            translator.with_adapter(checkout, step)
         })
         .await
         .map_err(|_| failed("the adapter step did not finish"))?
@@ -400,6 +403,7 @@ impl Translator {
 
     fn with_adapter<T>(
         &self,
+        mut backend: NodeCheckout,
         step: impl FnOnce(&dyn Native, &AdapterDelivery<'_>, &Recorder<'_>) -> Result<T, NativeError>,
     ) -> Result<T, AdapterExecutionError> {
         let delivery = self.delivery();
@@ -411,7 +415,6 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or("");
         let local = LocalCheckout::default();
-        let mut backend = UnboundCheckoutBackend;
         let mut reads = CheckoutReads::new(self.scope, cwd, &local, &mut backend);
         // Every adapter counts through this one sink. A hook its provider does not declare
         // counts as `unknown`, and no detail reaches the counter.
@@ -502,7 +505,7 @@ trait Native {
     ) -> Result<Map<String, Value>, NativeError>;
 }
 
-impl Native for ClaudeAdapter<'_, '_, UnboundCheckoutBackend> {
+impl Native for ClaudeAdapter<'_, '_, NodeCheckout> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         self.translate_to_hook_event(delivery)
     }
@@ -517,7 +520,7 @@ impl Native for ClaudeAdapter<'_, '_, UnboundCheckoutBackend> {
     }
 }
 
-impl Native for CodexAdapter<'_, '_, UnboundCheckoutBackend> {
+impl Native for CodexAdapter<'_, '_, NodeCheckout> {
     fn to_event(&self, delivery: &AdapterDelivery<'_>) -> Result<Option<HookEvent>, NativeError> {
         self.translate_to_hook_event(delivery)
     }
@@ -537,7 +540,7 @@ struct GrokStep<'a, 'checkout> {
     hook_type: &'a str,
     scope: EpochScope,
     overflow: Option<&'a GrokOverflow>,
-    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, NodeCheckout>>,
     record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
@@ -575,7 +578,7 @@ struct DroidStep<'a, 'checkout> {
     hook_type: &'a str,
     scope: EpochScope,
     transcript: Option<&'a TranscriptRead>,
-    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, NodeCheckout>>,
     record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 
@@ -620,7 +623,7 @@ struct AgyStep<'a, 'checkout> {
     hook: &'a str,
     scope: EpochScope,
     transcript: Option<&'a TranscriptRead>,
-    reads: RefCell<&'a mut CheckoutReads<'checkout, UnboundCheckoutBackend>>,
+    reads: RefCell<&'a mut CheckoutReads<'checkout, NodeCheckout>>,
     record: &'a dyn Fn(AdapterDegradation<'_>),
 }
 

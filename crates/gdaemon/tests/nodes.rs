@@ -409,7 +409,7 @@ async fn node_startup_requires_a_pinned_hub() {
     let error = NodeServices::prepare(&bootstrap, &path, home.path())
         .err()
         .expect("missing pin refusal");
-    assert!(error.to_string().contains("gobby auth login"));
+    assert!(error.to_string().contains("gobby node enroll"));
     assert!(
         error
             .to_string()
