@@ -413,10 +413,10 @@ fn pack_preview(
             skipped.push(format!("{directory}/"));
         }
     }
-    if let Some(files_home) = bootstrap.files_home() {
-        if exists(files_home)? {
-            total = total.saturating_add(show_directory("gobby/files", files_home)?);
-        }
+    if let Some(files_home) = bootstrap.files_home()
+        && exists(files_home)?
+    {
+        total = total.saturating_add(show_directory("gobby/files", files_home)?);
     }
     if exists(project)? {
         let resolved = project.canonicalize().map_err(|error| error.to_string())?;
