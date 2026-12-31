@@ -210,6 +210,7 @@ impl Rig {
             })),
             screen: Arc::new(Host(Arc::clone(&pane))),
             clock: Arc::new(move || *clock.now.lock().unwrap()),
+            memory: Default::default(),
         });
         let rig = Self {
             pane,
