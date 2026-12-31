@@ -193,7 +193,7 @@ fn links_are_never_followed() -> TestResult {
     let stale = home.reaper().stale_roots(later, later);
     let reaped = home.reaper().reap_stale(OTHER, &listed(&stale, OTHER));
 
-    assert_eq!(listed(&stale, OTHER), [entry.clone()]);
+    assert_eq!(listed(&stale, OTHER), std::slice::from_ref(&entry));
     assert_eq!(stale.by_name.len(), 1, "a linked parent is left alone");
     assert_eq!(reaped.removed_roots, 1);
     assert!(absent(&entry));
