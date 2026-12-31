@@ -180,7 +180,7 @@ pub(super) async fn open_hub(url: &str) -> Result<Arc<Pool>, String> {
     Ok(pool)
 }
 
-fn database_url(home: &Path) -> Result<String, String> {
+pub(super) fn database_url(home: &Path) -> Result<String, String> {
     if let Ok(url) = std::env::var("GOBBY_DATABASE_URL")
         && !url.trim().is_empty()
     {

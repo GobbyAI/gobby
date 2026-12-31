@@ -195,6 +195,9 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
         "sync" => super::sync::run(rest, context).await,
+        "tasks" if rest.first().is_some_and(|command| command == "backup") => {
+            tasks::backup::run(&rest[1..], context).await
+        }
         "tokens" => super::tokens::run(rest, context).await,
         "ui" => super::ui::run(rest, context).await,
         "uninstall" => super::provider_hooks::uninstall(rest, context).await,

@@ -667,6 +667,8 @@ Source: the P0-RECORD chunk goal in docs/port/map-v2.json. gport check-slice enf
 
 **Resolved by:** none recorded
 
+The same local one-shot boundary applies to Tasks and Memory backup (#27681, #27682). The client resolves the caller's project and output path before any HTTP client initialization. The one-shot opens the local hub, writes the native JSONL backup under the caller's OS permissions, and returns only the count on stdout.
+
 ### D70: The app lifespan expires every pending interaction row on each start (src/gobby/servers/_app_lifecycle.py:120-131; src/gobby/servers/pending_interactions.py:385-420), so from CP-WAVE3-CUT a plain restart's new worker would expire CHAT-2's live rows. That call is neither on D4's list nor one of the two starts D98 lets R5 edit in that file. May R5 edit it too?
 
 **Default:** One D4 exception: R5 makes the lifespan's pending-interaction expire (:127) read the worker's start list, the list D98's two starts read. The edit is dormant until CP-RUNNER-CUT: with its entry on, or without the worker marker, the expire runs as it does today. CP-WAVE3-CUT's activation takes the entry off when CHAT-2's expire pass takes over, and S3-DELETE deletes the file. Alternative needing no edit to that file: the worker package replaces the manager's expire at boot, which hides the gate from anyone reading the lifespan.
