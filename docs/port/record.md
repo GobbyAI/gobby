@@ -12430,3 +12430,15 @@ The guard refuses a symlinked source `.gobby` or `project.json`, an unsafe lock 
 
 - `SSL_CERT_DIR` holds an unloadable `<hash>.0` and the CA at `<hash>.1`. Native refuses that CA, as Python 3.13.12 with OpenSSL 3.5.5 does. Python 3.13.18 with OpenSSL 3.5.10 and Python 3.14.11 with OpenSSL 4.1.1 accept it. Measured on macOS; Linux was not run.
 - The case left the Python comparison for that reason. A native-only row keeps the refusal for both protocols.
+
+### Native `gobby pack` and `gobby unpack` (#27377, dormant)
+
+- Native pack requires a valid `files_home` in a local bootstrap. Python may omit the files from the archive when that configuration cannot be read. Pack can run without a configured PostgreSQL database and records that the archive contains no database backup.
+- Pack previews and archives the current project's `.gobby` state. A missing output parent or a non-regular destination is refused before looking up PostgreSQL or stopping the daemon.
+- Native pack refuses links, sockets and other special files nested in a project's `.gobby` directory. Python pack can include links that Python unpack refuses.
+- Native unpack refuses archives with a newline inside a PAX metadata value, which can occur in archives repacked with macOS tar. Python unpack reads these values. Gobby's pack writers do not emit them.
+- The archive commands refuse before stopping the daemon when a protected run is active or the run list cannot be read. Python pack and unpack do not make that protected-run check. Unpack's `--force` grants archive overwrite consent. Clearing the stop protection requires a separate `gobby stop --force` or `gobby stop --wait`.
+- After an unpack error, the daemon returns automatically when the restore failed before it began writing. Once database or file changes may have started, the daemon stays stopped and the command names `gobby start` for recovery after inspection.
+- PostgreSQL archive commands use the resolved maintenance home for Docker. Native pack reports that it skips Docker volume export. Native unpack refuses Docker volume members unless the operator explicitly chooses `--no-docker`, in which case it reports the skipped members.
+- The archived API key can be published only after the ordinary files have been restored and the archived machine ID matches the destination machine ID. Both checks use the same maintenance claim.
+- Before activation, run an isolated archive exercise with the installed gclient and its paired installed gdaemon. Confirm Git hook reinstallation after unpack and decide whether pack should include Docker volumes.
