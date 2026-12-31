@@ -51,6 +51,22 @@ async fn write_points(
     AxumJson(json!({"status": "ok", "result": {"status": "completed"}}))
 }
 
+/// The stored points among the requested IDs.
+async fn read_points(
+    State(store): State<Arc<Store>>,
+    AxumJson(body): AxumJson<Value>,
+) -> AxumJson<Value> {
+    let points = store.points.lock().expect("stored points");
+    let found: Vec<Value> = body["ids"]
+        .as_array()
+        .expect("the requested point IDs")
+        .iter()
+        .filter_map(|id| points.get(id.as_str().expect("a point ID")))
+        .map(|point| json!({"id": point["id"], "vector": point["vector"]}))
+        .collect();
+    AxumJson(json!({"status": "ok", "result": found}))
+}
+
 async fn search_points(
     State(store): State<Arc<Store>>,
     AxumJson(body): AxumJson<Value>,
@@ -100,7 +116,10 @@ async fn world(hub: &Hub) -> anyhow::Result<(Vectors, Arc<Store>, FamilyContext)
                 }}}}))
             }),
         )
-        .route("/collections/tool_embeddings/points", put(write_points))
+        .route(
+            "/collections/tool_embeddings/points",
+            put(write_points).post(read_points),
+        )
         .route(
             "/collections/tool_embeddings/points/delete",
             post(|| async { AxumJson(json!({"status": "ok", "result": {"status": "completed"}})) }),
