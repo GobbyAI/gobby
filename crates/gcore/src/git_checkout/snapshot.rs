@@ -113,10 +113,22 @@ impl HeldCheckoutGit {
     pub(super) fn write_effective_config(
         &self,
         destination: &Path,
+        home: Option<&Path>,
+    ) -> io::Result<()> {
+        self.write_effective_config_after_layout(destination, home, || Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_effective_config_after_layout(
+        &self,
+        destination: &Path,
         _home: Option<&Path>,
+        after_layout: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let config = read_capped(&self.metadata.common, c"config", CONFIG_CAP)?;
-        fs::write(destination, Carried::parse(&config)?.render())
+        let config = Carried::parse(&config)?;
+        after_layout()?;
+        fs::write(destination, config.render())
     }
 }
 

@@ -447,6 +447,107 @@ fn private_filemode(
     )
 }
 
+#[test]
+fn held_git_layout_accepts_a_quoted_repository_format_version() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[core]\n\trepositoryformatversion = \"0\"\n",
+    )?;
+    assert_eq!(
+        git(
+            &fixture.worktree,
+            &[
+                "config",
+                "--type=int",
+                "--get",
+                "core.repositoryformatversion"
+            ],
+        )?,
+        b"0\n",
+    );
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("effective-config");
+    checkout.write_effective_config(&destination, None)?;
+    assert_eq!(
+        git(
+            private.path(),
+            &[
+                "config",
+                "--file",
+                "effective-config",
+                "--get",
+                "core.repositoryformatversion"
+            ],
+        )?,
+        b"0\n",
+    );
+    Ok(())
+}
+
+#[test]
+fn held_git_layout_accepts_a_bracket_in_a_quoted_subsection() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "true"],
+    )?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[url \"https://[::1]/\"]\n\tinsteadOf = fixture://\n",
+    )?;
+    assert_eq!(
+        git(
+            &fixture.worktree,
+            &["config", "--get", "url.https://[::1]/.insteadof"]
+        )?,
+        b"fixture://\n",
+    );
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    assert_eq!(
+        private_filemode(&checkout, private.path(), None)?,
+        b"true\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn held_git_layout_refuses_when_common_config_changes_between_reads() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("effective-config");
+    let common_config = fixture.source.join(".git/config");
+    let result = checkout.write_effective_config_after_layout(&destination, None, || {
+        let mut replacement = fs::read(&common_config)?;
+        replacement.extend_from_slice(b"\n[core]\n\tfilemode = false\n");
+        let temporary = common_config.with_extension("replacement");
+        fs::write(&temporary, replacement)?;
+        fs::rename(&temporary, &common_config)
+    });
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert!(!destination.exists());
+    Ok(())
+}
+
+#[test]
+fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    append(
+        &fixture.source.join(".git/config"),
+        "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tunsupportedfixture = true\n",
+    )?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("effective-config");
+    let result = checkout.write_effective_config(&destination, None);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+    assert!(!destination.exists());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_clean_linked_worktree_reads_as_python_reports_it() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
