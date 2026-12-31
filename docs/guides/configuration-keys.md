@@ -329,6 +329,12 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | `databases.qdrant.port` | `integer` | `6333` | — | restart_required | public | HTTP port for Qdrant server |
 | `databases.qdrant.url` | `string or null` | `null` | — or null | restart_required | public | URL for Qdrant server (Docker-managed). |
 
+### gobby-daemon
+
+| Key | Type | Default | Allowed values | Activation | Visibility | Description |
+| --- | --- | --- | --- | --- | --- | --- |
+| `gobby-daemon.node_release_manifest_max_bytes` | `integer` | `1048576` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node release manifest |
+
 ### gobby-tasks
 
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
@@ -593,6 +599,7 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | Key | Type | Default | Allowed values | Activation | Visibility | Description |
 | --- | --- | --- | --- | --- | --- | --- |
 | `node.enrollment_max_response_bytes` | `integer` | `65536` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum bytes accepted for a node enrollment response |
+| `node.service_command_timeout_seconds` | `integer` | `15` | ≥ `1`, ≤ `18446744073709551615` | live | public | Maximum seconds for one node setup service manager command |
 
 ### node_checkouts
 
