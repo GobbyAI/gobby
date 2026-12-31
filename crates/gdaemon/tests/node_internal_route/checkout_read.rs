@@ -3,7 +3,8 @@ use std::sync::Arc;
 use gobby_agents::effects::{
     CheckoutQuery, CheckoutRead, CheckoutReadReply, DeliveryStage, EffectFailure, MachineEffects,
 };
-use gobby_daemon::agent_effects::AgentEffects;
+use gobby_core::bootstrap::parse_hub_database_bootstrap;
+use gobby_daemon::{agent_effects::AgentEffects, nodes::channel::run_client, state::NodeServices};
 
 use super::*;
 
@@ -17,6 +18,60 @@ fn sender(hub: &ChannelHub) -> AgentEffects {
         Some(Arc::clone(&hub.nodes)),
         Arc::clone(&hub.nodes.db),
     )
+}
+
+#[tokio::test]
+async fn authenticated_checkout_channel_refuses_unbound_working_directory() -> Result<()> {
+    channel_database(async |db| {
+        let timing = channel_timing();
+        let hub = channel_hub(db, timing).await?;
+        let home = tempfile::tempdir()?;
+        let bootstrap_path =
+            write_bootstrap(home.path(), &format!("http://{}", hub.addr), None, None);
+        let bootstrap = parse_hub_database_bootstrap(&std::fs::read_to_string(&bootstrap_path)?)?
+            .context("node bootstrap")?;
+        let (node, _claim) = NodeServices::prepare(&bootstrap, &bootstrap_path, home.path())?
+            .context("node services")?;
+
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path().canonicalize()?;
+        std::fs::create_dir(root.join(".gobby"))?;
+        std::fs::write(
+            root.join(".gobby/project.json"),
+            serde_json::to_vec(&json!({"id": Uuid::new_v4()}))?,
+        )?;
+        let file = root.join("fixture.txt");
+        std::fs::write(&file, b"synthetic unbound content")?;
+        let effects = sender(&hub);
+        let check = timeout(TIMEOUT, async {
+            let mut poll = tokio::time::interval(Duration::from_millis(5));
+            while !hub.nodes.registry.is_connected(db.machine) {
+                poll.tick().await;
+            }
+            effects
+                .checkout_read(
+                    db.machine,
+                    CheckoutRead {
+                        cwd: root.to_str().context("checkout path")?.into(),
+                        query: CheckoutQuery::Files {
+                            paths: vec![file.to_str().context("file path")?.into()],
+                            read_limit: Some(128),
+                        },
+                    },
+                )
+                .await
+                .err()
+                .context("unbound checkout should refuse the read")
+        });
+        let failure = tokio::select! {
+            () = run_client(node, timing) => anyhow::bail!("node exited before checkout refusal"),
+            result = check => result.context("authenticated node channel and checkout reply")??,
+        };
+        assert_eq!(failure.code, "outside");
+        assert_eq!(failure.stage, Some(DeliveryStage::None));
+        Ok(())
+    })
+    .await
 }
 
 async fn checkout_exchange(

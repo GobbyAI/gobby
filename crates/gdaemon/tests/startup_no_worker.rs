@@ -74,6 +74,9 @@ const SECRET_VECTOR: &str = include_str!("../../gruntime/tests/fixtures/secret_s
 const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
 /// How long a boot may take to bind or to exit.
 const BOOT_WAIT: Duration = Duration::from_secs(20);
+// Template publication performs serial database writes before reporting ready.
+// Match STARTUP_READINESS_TIMEOUT_SECONDS used by the gobby start progress poll.
+const TEMPLATE_BOOT_WAIT: Duration = Duration::from_secs(300);
 /// How long a boot that applies the whole schema may take to accept connections.
 const SCHEMA_BOOT_WAIT: Duration = Duration::from_secs(75);
 /// How long a failing boot may take to exit.
@@ -171,7 +174,10 @@ fn ungated_native_hook_carries_mail_once_before_acknowledgement() -> Result<()> 
     )?;
     let mut boot = boot(&root, "mail");
     wait_accept(&mut boot, root.ports.http);
-    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT).map_err(anyhow::Error::msg)?;
+    let row = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    })
+    .map_err(anyhow::Error::msg)?;
     assert_eq!(row["done"], true);
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -513,11 +519,20 @@ fn assert_admitted_without_a_worker(
     port: u16,
     run: &RunDatabase,
 ) -> Result<()> {
+    assert_admitted_without_a_worker_within(root, port, run, BOOT_WAIT)
+}
+
+fn assert_admitted_without_a_worker_within(
+    root: &FixtureRoot,
+    port: u16,
+    run: &RunDatabase,
+    within: Duration,
+) -> Result<()> {
     let started = Instant::now();
     let mut answers: Vec<String> = Vec::new();
     let row = loop {
         match get(port, "/api/admin/startup-progress") {
-            Some((200, body)) => break Some(body),
+            Some((200, body)) if body["done"] == true => break Some(body),
             Some(answer) => {
                 let answer = format!("{answer:?}");
                 if !answers.contains(&answer) {
@@ -526,13 +541,13 @@ fn assert_admitted_without_a_worker(
             }
             None => {}
         }
-        if started.elapsed() >= BOOT_WAIT {
+        if started.elapsed() >= within {
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     let row = row.with_context(|| {
-        format!("the native row answers 200 within {BOOT_WAIT:?}; it answered: {answers:?}")
+        format!("the native row reports done within {within:?}; it answered: {answers:?}")
     })?;
     assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
 
@@ -769,7 +784,7 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
         let mut boot = boot_with(&root, name, &fixture_path(), |command| {
             command.arg("--publish-embedded-templates");
         });
-        assert_admitted_without_a_worker(&root, root.ports.http, &run)
+        assert_admitted_without_a_worker_within(&root, root.ports.http, &run, TEMPLATE_BOOT_WAIT)
             .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
         wait_for_content_marker(&mut boot, &root, name, "embedded-publication-complete")?;
         Ok(boot)
@@ -845,7 +860,7 @@ fn no_worker_start_imports_landed_definitions_after_template_publication() -> Re
     let mut boot = boot_with(&root, "landed-start", &fixture_path(), |command| {
         command.args(["--publish-embedded-templates", "--import-landed"]);
     });
-    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+    assert_admitted_without_a_worker_within(&root, root.ports.http, &run, TEMPLATE_BOOT_WAIT)
         .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
     wait_for_content_marker(&mut boot, &root, "landed-start", "landed-import-complete")?;
     assert!(root.path().join("embedded-publication-complete").exists());
@@ -2195,12 +2210,14 @@ fn hub_step_shows_on_the_live_row() -> Result<()> {
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
 
-    let row = wait_for_row(&mut boot, root.ports.http, BOOT_WAIT);
+    let row = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    });
 
     let body = match row {
         Ok(body) => body,
         Err(seen) => panic!(
-            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+            "the native row reports done within {BOOT_WAIT:?}; it answered:\n{seen}\n\
              fixture stderr:\n{}",
             boot.stderr()
         ),
@@ -2314,10 +2331,13 @@ fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()
     let mut boot = boot(&root, "boot");
     wait_accept(&mut boot, root.ports.http);
 
-    let row = match wait_for_row(&mut boot, root.ports.http, BOOT_WAIT) {
+    let ready = wait_for_row_matching(&mut boot, root.ports.http, BOOT_WAIT, |row| {
+        row["done"] == true
+    });
+    let row = match ready {
         Ok(body) => body,
         Err(seen) => panic!(
-            "the native row answers 200 within {BOOT_WAIT:?}; it answered:\n{seen}\n\
+            "the native row reports done within {BOOT_WAIT:?}; it answered:\n{seen}\n\
              fixture stderr:\n{}",
             boot.stderr()
         ),

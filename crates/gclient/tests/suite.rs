@@ -29,6 +29,9 @@ mod command_mode;
 #[path = "node_pane_refusal.rs"]
 mod node_pane_refusal;
 
+#[path = "nodes_verbs.rs"]
+mod nodes_verbs;
+
 #[path = "config_verb.rs"]
 mod config_verb;
 

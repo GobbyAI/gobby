@@ -174,6 +174,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
+        "nodes" => super::nodes::run(rest, context).await,
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
         "plan" => plan_coverage::run(rest, context).await,
