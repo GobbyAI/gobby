@@ -32,7 +32,10 @@ fn served_cold_evaluation_uses_scoped_native_inventory_without_worker_connection
         },
         &[NATIVE_EXTERNAL_FIXTURE, "gobby-workflows:evaluate_agent"],
     );
-    for (server, project) in [(PROJECT_SERVER, SEED_PROJECT_ID), (FOREIGN_SERVER, OTHER_PROJECT)] {
+    for (server, project) in [
+        (PROJECT_SERVER, SEED_PROJECT_ID),
+        (FOREIGN_SERVER, OTHER_PROJECT),
+    ] {
         assert_eq!(
             harness.execute(
                 "INSERT INTO mcp_servers (id, name, project_id, transport, command, args)
@@ -79,7 +82,10 @@ fn served_cold_evaluation_uses_scoped_native_inventory_without_worker_connection
     let backend_events = harness.backend_log().len();
     let worker_connections = accepted_connections(&harness);
     for server in [RECORDING_SERVER, PROJECT_SERVER, FOREIGN_SERVER] {
-        assert!(cached_tools(&harness, server).is_empty(), "{server} was warm");
+        assert!(
+            cached_tools(&harness, server).is_empty(),
+            "{server} was warm"
+        );
     }
 
     let cold = evaluate();
@@ -114,9 +120,15 @@ fn served_cold_evaluation_uses_scoped_native_inventory_without_worker_connection
     );
     assert_eq!(cached_tools(&harness, PROJECT_SERVER), [CACHED_TOOL]);
     assert!(cached_tools(&harness, FOREIGN_SERVER).is_empty());
-    assert!(harness.recorded_calls().is_empty(), "evaluation called a peer tool");
+    assert!(
+        harness.recorded_calls().is_empty(),
+        "evaluation called a peer tool"
+    );
     for event in ["context_request", "op", "call_request", "dispatch"] {
-        assert!(events(&harness, &before, event).is_empty(), "worker {event}");
+        assert!(
+            events(&harness, &before, event).is_empty(),
+            "worker {event}"
+        );
     }
     assert!(
         harness.backend_log()[backend_events..]
@@ -131,10 +143,9 @@ fn served_cold_evaluation_uses_scoped_native_inventory_without_worker_connection
     );
 
     // A bare connection proves the probe observes accepts before HTTP routing.
-    let bootstrap = gobby_daemon::serve::load_enabled_bootstrap(
-        &harness.gobby_home().join("bootstrap.yaml"),
-    )
-    .expect("the isolated bootstrap");
+    let bootstrap =
+        gobby_daemon::serve::load_enabled_bootstrap(&harness.gobby_home().join("bootstrap.yaml"))
+            .expect("the isolated bootstrap");
     let (port, _) = backend_ports(bootstrap.daemon_port, bootstrap.websocket_port)
         .expect("the isolated worker HTTP port");
     drop(TcpStream::connect(("127.0.0.1", port)).expect("connect to the isolated worker"));
