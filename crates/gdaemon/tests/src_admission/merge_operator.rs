@@ -107,7 +107,11 @@ fn operator_state(addr: SocketAddr) -> Result<FrontDoorState> {
         Some(Arc::new(OperatorKey)),
         Default::default(),
     )?;
-    Ok(FrontDoorState::new(addr, BackendState::Down, Arc::new(auth)))
+    Ok(FrontDoorState::new(
+        addr,
+        BackendState::Down,
+        Arc::new(auth),
+    ))
 }
 
 fn request(method: Method, path: &str, query: &[(&str, &str)], body: Value) -> Result<Request> {
@@ -191,11 +195,7 @@ fn merge_operator_start_inserts_or_reuses_without_running_git() -> Result<()> {
         assert_eq!(first["resolution"]["status"], "pending");
         assert_eq!(first["resolution"]["tier_used"], "human");
         assert_eq!(first["resolution"]["worktree_id"], worktree.to_string());
-        for (project, cwd) in [
-            (OTHER, &root),
-            (PROJECT, &remote),
-            (PROJECT, &unregistered),
-        ] {
+        for (project, cwd) in [(OTHER, &root), (PROJECT, &remote), (PROJECT, &unregistered)] {
             for path in [START, RESOLVE, APPLY, ABORT] {
                 let mut wrong_scope = match path {
                     START => payload.clone(),
