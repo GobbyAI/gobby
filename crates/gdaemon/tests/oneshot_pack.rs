@@ -540,7 +540,7 @@ fn unpack_refreshes_git_hooks_only_after_restore() -> anyhow::Result<()> {
     unpack_hook_fixture(&account, &home, &cwd, &archive, false)?
         .assert()
         .success();
-    assert_eq!(fs::read(project)?, b"{}");
+    assert_eq!(fs::read(project)?, b"{}\n");
     let installed = fs::read_to_string(stale)?;
     assert!(installed.contains("GOBBY HOOK START"), "{installed}");
     assert!(!installed.contains("stale fixture"), "{installed}");
@@ -567,7 +567,7 @@ fn unpack_reports_git_hook_failure_after_a_successful_restore() -> anyhow::Resul
     let output = unpack_hook_fixture(&account, &home, &cwd, &archive, false)?.output()?;
     let stderr = String::from_utf8(output.stderr)?;
     assert!(output.status.success(), "{stderr}");
-    assert_eq!(fs::read(project)?, b"{}");
+    assert_eq!(fs::read(project)?, b"{}\n");
     assert_eq!(fs::read(private)?, b"outside hook");
     assert!(
         stderr.contains("Warning: Could not open the Git hooks directory"),
