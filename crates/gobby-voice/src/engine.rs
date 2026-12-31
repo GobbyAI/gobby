@@ -82,13 +82,37 @@ pub trait SpeechEngine: Send + Sync {
 
     /// Checks the engine's inputs and readiness without synthesizing.
     fn ready(&self) -> BoxFut<'_, Result<(), EngineError>>;
+    /// Next shared readiness attempt, when the engine owns that retry schedule.
+    fn readiness_retry_at(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+    /// Whether this selection has already passed its shared readiness check.
+    fn has_ready_snapshot(&self) -> bool {
+        false
+    }
     /// Synthesizes `text` as a stream of PCM chunks.
     fn synthesize<'a>(&'a self, text: &'a str) -> BoxFut<'a, Result<SpeechStream, EngineError>>;
     /// Releases the engine's connections and cancels its live replies.
     fn unload(&self) -> BoxFut<'_, ()>;
+    /// Closes an engine that has been replaced or whose owner is shutting down.
+    fn close(&self) -> BoxFut<'_, ()> {
+        self.unload()
+    }
     /// Retires a cached model so the same selected engine can serve again.
     fn retire_idle(&self) -> BoxFut<'_, ()> {
         self.unload()
+    }
+
+    /// Cancels an optional retirement that has yet to claim an idle engine.
+    fn retire_idle_with_cancel<'a>(
+        &'a self,
+        cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            if !cancel.is_cancelled() {
+                self.retire_idle().await;
+            }
+        })
     }
 }
 

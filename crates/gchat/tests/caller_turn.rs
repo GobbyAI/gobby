@@ -5,7 +5,7 @@ use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
 use gobby_chat::speech::ChatSpeech;
 use gobby_chat::turn_output::TurnStreamError;
 use gobby_chat::ws_config::{ChatMode, LiveConfig};
-use gobby_chat::ws_heartbeat::ChatRuntime;
+use gobby_chat::ws_heartbeat::{ChatRuntime, LiveConversation};
 use gobby_chat::ws_turn::{
     TurnChunk, TurnCompletion, TurnEnd, TurnHost, TurnIdentity, TurnOutput, TurnRequest,
     TurnSession,
@@ -118,6 +118,9 @@ impl TurnHost for FakeHost {
     fn prepare<'a>(&'a self, request: &'a TurnRequest) -> BoxFut<'a, Result<TurnSession, String>> {
         Box::pin(async move {
             self.push(Event::Prepared(request.request_id.clone()));
+            if request.request_id == "refused-start" {
+                return Err("scripted first preparation failure".into());
+            }
             Ok(TurnSession {
                 config: LiveConfig {
                     mode: ChatMode::Plan,
@@ -859,6 +862,53 @@ async fn clearing_and_deleting_the_last_web_chat_retires_speech_with_caller_chat
         1
     );
     assert!(runtime.live_configuration(SHARED).is_some());
+}
+
+#[tokio::test]
+async fn a_failed_first_start_does_not_keep_models_loaded_after_idle_chat_cleanup() {
+    let host = Arc::new(FakeHost::default());
+    let speech = Arc::new(SpeechLog::default());
+    let runtime = runtime(&host).with_speech(speech.clone());
+    let now = chrono::Utc::now();
+    runtime.register_conversation(
+        "live-web".into(),
+        LiveConversation {
+            project_id: PROJECT.into(),
+            session_id: SESSION.into(),
+            last_activity: now - chrono::TimeDelta::hours(1),
+        },
+    );
+    let (connection, output) = web_connection();
+    runtime.connected(&connection).await.expect("connected");
+    runtime.handle(&connection, "chat_message", json!({
+        "conversation_id": "failed-web", "content": "first turn", "request_id": "refused-start",
+    })).await.expect("web message");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if output
+                .take()
+                .iter()
+                .any(|frame| frame["type"] == "chat_error")
+            {
+                break;
+            }
+            output.1.notified().await;
+        }
+    })
+    .await
+    .expect("preparation error");
+    assert!(runtime.conversation("failed-web").is_none());
+    runtime.sweep_idle(now).await;
+    assert!(runtime.conversation("live-web").is_none());
+    assert!(runtime.web_chat_idle());
+    assert!(
+        speech
+            .0
+            .lock()
+            .expect("speech")
+            .iter()
+            .any(|event| event == "last web chat released")
+    );
 }
 
 #[tokio::test]

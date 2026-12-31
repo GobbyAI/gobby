@@ -120,6 +120,11 @@ impl VoiceAudioTarget {
 
 /// The connection owner and the Voice operations available in this composition.
 pub trait VoiceWsHost: Send + Sync {
+    /// Whether this caller may control daemon-wide speech model preparation.
+    fn permits_model_controls(&self, _connection: &WsConnection) -> bool {
+        true
+    }
+
     /// Resolve the conversation and speech scope using verified connection ownership.
     /// The CLI target is handled separately, after transcription.
     fn resolve<'a>(
@@ -490,7 +495,11 @@ impl VoiceWs {
             )
             .await;
         };
-        let Some(bytes) = decode_audio(input, self.host.max_message_bytes()) else {
+        let max_message = connection
+            .sender
+            .inbound_message_limit()
+            .unwrap_or_else(|| self.host.max_message_bytes());
+        let Some(bytes) = decode_audio(input, max_message) else {
             return send(
                 connection,
                 audio_status(target, request_id, "error", Some(RECORDING_INVALID)),
@@ -628,6 +637,8 @@ impl WsClaimPort for VoiceWs {
                     .iter()
                     .any(|claim| claim.message_type == message_type)
                 || !frame.is_object()
+                || (!matches!(message_type, "voice_audio" | "tts_stop" | "tts_pin")
+                    && !self.host.permits_model_controls(connection))
             {
                 return Err(WsHandlerError);
             }

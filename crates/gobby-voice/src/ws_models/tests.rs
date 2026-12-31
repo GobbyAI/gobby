@@ -151,6 +151,12 @@ async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
     {
         let mut retirement = std::pin::pin!(engine.retire_idle());
         assert!(futures_util::poll!(&mut retirement).is_pending());
+        let concurrent = terminal.synthesize_stream("Concurrent non-web reply");
+        tokio::pin!(concurrent);
+        assert!(matches!(
+            futures_util::poll!(&mut concurrent),
+            std::task::Poll::Ready(Ok(_))
+        ));
     }
     let engine: Arc<dyn SpeechEngine> = engine.clone();
     let models = VoiceModelRuntime::new(config, Some(stt.clone()), move |_| Some(engine.clone()));
@@ -158,6 +164,8 @@ async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
     until(|| stt.unloaded.load(Ordering::SeqCst) == 1).await;
     tokio::task::yield_now().await;
     assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    models.prepare(Some(true), Some(false));
+    until(|| models.status(Some(true), Some(false))["voice_ready"] == true).await;
     drop(reply);
     until(|| tts.unloaded.load(Ordering::SeqCst) == 1).await;
     tts.hold_stream.store(false, Ordering::SeqCst);
@@ -169,6 +177,134 @@ async fn last_web_release_waits_for_an_active_shared_stream_and_rewarms() {
             .await
             .expect("stream after rewarm"),
     );
+}
+
+#[tokio::test]
+async fn forced_engine_replacement_closes_the_old_handle_during_retirement() {
+    let probe = Arc::new(Probe::default());
+    probe.hold_stream.store(true, Ordering::SeqCst);
+    let engine = SharedSpeech::new(probe.clone());
+    let reply = engine.synthesize("Existing reply").await.expect("stream");
+    let mut retirement = std::pin::pin!(engine.retire_idle());
+    assert!(futures_util::poll!(&mut retirement).is_pending());
+    engine.unload().await;
+    assert_eq!(probe.unloaded.load(Ordering::SeqCst), 1);
+    let mut ready = std::pin::pin!(engine.ready());
+    assert!(matches!(
+        futures_util::poll!(&mut ready),
+        std::task::Poll::Ready(Err(EngineError::Unavailable))
+    ));
+    let mut stale = std::pin::pin!(engine.synthesize("Stale handle"));
+    assert!(matches!(
+        futures_util::poll!(&mut stale),
+        std::task::Poll::Ready(Err(EngineError::Unavailable))
+    ));
+    drop(reply);
+    retirement.await;
+    assert_eq!(probe.unloaded.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn websocket_prepare_shares_the_selected_engines_readiness_backoff() {
+    let (_publisher, config) = watch::channel(config());
+    let tts = Arc::new(Probe::default());
+    tts.fails.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    assert_eq!(engine.ready().await, Err(EngineError::Unavailable));
+    let models = VoiceModelRuntime::new(config, None, move |_| Some(engine.clone()));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["tts_warmup_status"] == "error").await;
+    assert_eq!(tts.warmed.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tts.fails.store(false, Ordering::SeqCst);
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["voice_ready"] == true).await;
+    assert_eq!(tts.warmed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn websocket_status_observes_recovery_by_the_selected_engine_owner() {
+    let (_publisher, config) = watch::channel(config());
+    let tts = Arc::new(Probe::default());
+    tts.fails.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    let selected = engine.clone();
+    let models = VoiceModelRuntime::new(config, None, move |_| Some(selected.clone()));
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["tts_warmup_status"] == "error").await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tts.fails.store(false, Ordering::SeqCst);
+    engine.ready().await.expect("readiness recovered at owner");
+    let snapshot = models.status(Some(false), Some(true));
+    assert_eq!(snapshot["voice_ready"], true);
+    assert_eq!(snapshot["tts_warmup_status"], "ready");
+    assert_eq!(snapshot["tts_warmup_error"], "");
+}
+
+#[tokio::test]
+async fn returning_web_prepare_cancels_pending_tts_retirement() {
+    let (_publisher, config) = watch::channel(config());
+    let stt = Arc::new(Probe::default());
+    let tts = Arc::new(Probe::default());
+    tts.hold_stream.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    let reply = engine
+        .synthesize("Active non-web reply")
+        .await
+        .expect("stream");
+    let models = VoiceModelRuntime::new(config, Some(stt.clone()), move |_| Some(engine.clone()));
+    models.unload();
+    until(|| stt.unloaded.load(Ordering::SeqCst) == 1).await;
+    let mut old_retirement = models
+        .state()
+        .tts_unloading
+        .as_ref()
+        .expect("pending TTS retirement")
+        .state
+        .clone();
+    models.prepare(Some(false), Some(true));
+    until(|| models.status(Some(false), Some(true))["voice_ready"] == true).await;
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    drop(reply);
+    old_retirement
+        .wait_for(|done| *done)
+        .await
+        .expect("old retirement resolved");
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    models.unload();
+    until(|| tts.unloaded.load(Ordering::SeqCst) == 1).await;
+}
+
+#[tokio::test]
+async fn a_second_idle_release_is_kept_when_a_cancelled_retirement_has_not_settled() {
+    let (_publisher, config) = watch::channel(config());
+    let tts = Arc::new(Probe::default());
+    tts.hold_stream.store(true, Ordering::SeqCst);
+    let engine: Arc<dyn SpeechEngine> = Arc::new(SharedSpeech::new(tts.clone()));
+    let reply = engine
+        .synthesize("Active external reply")
+        .await
+        .expect("stream");
+    let models = VoiceModelRuntime::new(config, None, move |_| Some(engine.clone()));
+    models.unload();
+    models.prepare(Some(false), Some(true));
+    // No yield occurs between returning demand and the next release.
+    models.unload();
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 0);
+    drop(reply);
+    let mut removal = models
+        .state()
+        .tts_unloading
+        .as_ref()
+        .expect("latest release")
+        .state
+        .clone();
+    tokio::time::timeout(Duration::from_secs(2), removal.wait_for(|done| *done))
+        .await
+        .expect("release completed")
+        .expect("release outcome");
+    assert_eq!(tts.unloaded.load(Ordering::SeqCst), 1);
 }
 
 async fn until(predicate: impl Fn() -> bool) {

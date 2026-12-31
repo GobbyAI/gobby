@@ -531,6 +531,7 @@ impl ChatRuntime {
             state.pending_configuration.remove(&id);
         }
         if let Some(connection) = &delivery.connection {
+            state.web_conversations.insert(id.clone());
             state.forget_voice_admission(connection.id);
             state.connections.insert(
                 connection.id,

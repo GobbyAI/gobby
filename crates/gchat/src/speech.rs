@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gobby_core::family::websocket::WsConnectionId;
 use gobby_core::route_family::BoxFut;
 
-use crate::ws_heartbeat::ChatRuntime;
+use crate::ws_heartbeat::{ChatRuntime, ChatState};
 use crate::ws_turn::TurnIdentity;
 
 /// Best-effort speech for web chat sessions. Every call receives an identity the
@@ -40,5 +40,15 @@ impl ChatRuntime {
     pub fn with_speech(mut self, speech: Arc<dyn ChatSpeech>) -> Self {
         self.speech = Some(speech);
         self
+    }
+
+    pub(crate) fn release_web_voice(&self, state: &mut ChatState, conversation: &str) {
+        if state.web_conversations.remove(conversation)
+            && state.web_conversations.is_empty()
+            && !*state.intake_closed.borrow()
+            && let Some(speech) = &self.speech
+        {
+            speech.last_web_chat_released();
+        }
     }
 }
