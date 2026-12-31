@@ -1,7 +1,7 @@
 use postgres::Client;
 use postgres::types::ToSql;
 
-use super::{GrepContextLine, GrepOptions, grep_repo};
+use super::{GrepContextLine, GrepFilters, GrepOptions, grep_repo};
 use crate::config::{CodeVectorSettings, Context, ProjectIndexScope};
 use crate::output::Format;
 
@@ -727,7 +727,9 @@ fn literal_grep_prefilter_stops_after_the_first_matching_pinned_chunk() -> anyho
 
     let mut reader = crate::db::connect_readonly(&fixture.ctx.database_url)?;
     reader.batch_execute("BEGIN READ ONLY")?;
-    let files = super::content_prefilter::literal_files(&mut reader, &fixture.ctx, literal)?;
+    let filters = GrepFilters::new(&[], &[])?;
+    let files =
+        super::content_prefilter::literal_files(&mut reader, &fixture.ctx, &filters, literal)?;
     let rows_read: i64 = reader
         .query_one(
             "SELECT seq_tup_read + idx_tup_fetch FROM pg_stat_xact_user_tables
