@@ -109,12 +109,15 @@ fn spawn_decision(
     let outcome = run(port, &delivery)?
         .map_err(|error| anyhow!("the spawn hook delivery failed: {error:?}"))?;
     ensure!(outcome.evaluated, "the native spawn hook did not evaluate");
-    let output = &outcome.response["hookSpecificOutput"];
+    let output = outcome.response.get("hookSpecificOutput");
+    let text = |key: &str| {
+        output
+            .and_then(|output| output.get(key))
+            .and_then(Value::as_str)
+    };
     Ok((
-        output["permissionDecision"] == "deny",
-        output["permissionDecisionReason"]
-            .as_str()
-            .map(str::to_owned),
+        text("permissionDecision") == Some("deny"),
+        text("permissionDecisionReason").map(str::to_owned),
     ))
 }
 
