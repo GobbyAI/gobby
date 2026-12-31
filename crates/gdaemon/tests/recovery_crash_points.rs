@@ -373,13 +373,86 @@ fn native_fault_failures(case: &Value, home: &Path, database_url: &str, run: &st
     }
 }
 
+fn needs_hook_route(case: &Value) -> bool {
+    case["needs"]
+        .as_array()
+        .is_some_and(|needs| needs.contains(&json!("hook_route")))
+}
+
+/// Whether the case's kill lands on gdaemon's own inbox drain. The worker bootstrap parks only
+/// Python's drain, so an obstructed ledger holds the native one before its first dispatch.
+fn native_drain_kill(case: &Value, leg: Leg) -> bool {
+    leg == Leg::Rust && needs_hook_route(case) && kills_before(case, DRAIN_SLOT)
+}
+
+fn ledger(home: &Path) -> PathBuf {
+    home.join("hooks/inbox/processed")
+}
+
+/// Makes the native marker lookup fail: a plain file takes the place of the ledger's directory.
+fn obstruct_ledger(home: &Path) -> Result<(), String> {
+    let ledger = ledger(home);
+    std::fs::remove_dir(&ledger)
+        .and_then(|()| std::fs::write(&ledger, []))
+        .map_err(|error| format!("obstruct the fixture ledger: {error}"))
+}
+
+/// The phase of each dispatch the native drain settled for the envelope, from its own log event.
+/// Python's drain writes no such event.
+fn native_settlements(home: &Path, envelope: &str) -> Vec<&'static str> {
+    std::fs::read_to_string(home.join("logs/hooks.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("hook_inbox_dispatch_settled") && line.contains(envelope))
+        .map(|line| {
+            ["recovery", "periodic"]
+                .into_iter()
+                .find(|phase| line.contains(&format!("phase={phase}")))
+                .unwrap_or("unknown")
+        })
+        .collect()
+}
+
+/// Checks that the native drain settled each seeded envelope once: a residue envelope in the
+/// recovery pass, a live one in a periodic pass. `settled` is false before the relaunch.
+fn native_drain_failures(case: &Value, home: &Path, settled: bool) -> Vec<String> {
+    let ids: Value = std::fs::read_to_string(home.join("recovery-envelopes.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let mut failures = Vec::new();
+    for envelope in case["seed"]["envelopes"].as_array().into_iter().flatten() {
+        let label = envelope["label"].as_str().unwrap_or("");
+        let Some(id) = ids[label].as_str() else {
+            failures.push(format!("fixture: the seed names no envelope {label}"));
+            continue;
+        };
+        let expected = match envelope["kind"].as_str() {
+            _ if !settled => vec![],
+            Some("residue") => vec!["recovery"],
+            _ => vec!["periodic"],
+        };
+        let phases = native_settlements(home, id);
+        if phases != expected {
+            failures.push(format!(
+                "the native drain settled {label} in {expected:?}: {phases:?}"
+            ));
+        }
+    }
+    failures
+}
+
 fn seed_step(
-    case: Value,
+    mut case: Value,
     leg: Leg,
     seeded: Arc<Mutex<Seeded>>,
 ) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
     move |context| {
         let key = python_seed(context)?;
+        let native_drain = native_drain_kill(&case, leg);
+        if native_drain {
+            case["point"] = json!({"kind": "none", "step": null});
+        }
         // These crash points wrap Python's drain. Keep the original fault matrix on that owner.
         if leg == Leg::Rust
             && point_step(&case) == DRAIN_SLOT
@@ -406,6 +479,9 @@ fn seed_step(
         slot.run_ids = output["run_ids"].clone();
         if native_classification(&case, leg) {
             seed_native_fault(&case, &mut slot)?;
+        }
+        if native_drain {
+            obstruct_ledger(context.home)?;
         }
         Ok(key)
     }
@@ -630,8 +706,32 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
             ));
         }
     }
+    let native_drain = native_drain_kill(case, leg);
+    if native_drain {
+        let mut first = Value::Null;
+        let ended = wait_until(RECOVERY_WAIT, || {
+            first = std::fs::read(home.join(READY))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or(Value::Null);
+            !first.is_null()
+        });
+        if !ended {
+            return Err(format!(
+                "the native drain failed before the kill: no {READY} within {RECOVERY_WAIT:?}{}",
+                boots_note(&home, launches)
+            ));
+        }
+        if first["failed_steps"] != json!([DRAIN_SLOT, "periodic_monitor_not_admittable"]) {
+            failures.push(format!(
+                "the native drain is the one failed slot before the kill: {}",
+                first["failed_steps"]
+            ));
+        }
+        failures.extend(native_drain_failures(case, &home, false));
+    }
     let signal = match kind {
-        _ if native => None,
+        _ if native || native_drain => None,
         "kill" | "park" => Some(PARKED),
         "raise" => Some(RAISED),
         "fail_run_lookup" => Some(LOOKUP_FAILED),
@@ -680,6 +780,10 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
         }
         for file in [PARK, PARKED, RAISED, LOOKUP_FAILED, READY] {
             let _ = std::fs::remove_file(home.join(file));
+        }
+        if native_drain {
+            std::fs::remove_file(ledger(&home))
+                .map_err(|error| format!("clear the fixture ledger: {error}"))?;
         }
         daemon
             .relaunch()
@@ -807,6 +911,9 @@ fn run_case(case: &Value, leg: Leg, replaced: Option<bool>) -> Result<Run, Strin
     std::thread::sleep(STABILITY_GAP);
     let second = take(&daemon)?;
     let seams = wake_seams(&home, &session_ids, &run_ids);
+    if leg == Leg::Rust && needs_hook_route(case) {
+        failures.extend(native_drain_failures(case, &home, true));
+    }
     match daemon.teardown() {
         Ok(report) if report.processes_alive_at_drop => {
             failures.push("teardown left processes alive".to_owned());
@@ -854,11 +961,7 @@ fn native_hook_drain_failure_keeps_residue_for_the_replacement() -> anyhow::Resu
         .serve_binary(&rust_serve())
         .seed(move |context| {
             let key = seed(context)?;
-            let ledger = context.home.join("hooks/inbox/processed");
-            // A plain file at the ledger's directory makes the native marker lookup fail.
-            std::fs::remove_dir(&ledger)
-                .and_then(|()| std::fs::write(&ledger, []))
-                .map_err(|error| format!("obstruct the fixture ledger: {error}"))?;
+            obstruct_ledger(context.home)?;
             Ok(key)
         })
         .start()?;
@@ -890,7 +993,7 @@ fn native_hook_drain_failure_keeps_residue_for_the_replacement() -> anyhow::Resu
         json!(["residue", "stale-permission", "stale-tool"])
     );
 
-    std::fs::remove_file(home.join("hooks/inbox/processed"))?;
+    std::fs::remove_file(ledger(&home))?;
     assert!(
         wait_until(RECOVERY_WAIT, || {
             let Ok(bytes) = std::fs::read(&ready) else {
