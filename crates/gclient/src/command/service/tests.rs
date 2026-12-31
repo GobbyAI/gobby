@@ -1517,6 +1517,44 @@ fn unit_paths_stay_in_the_test_home() -> io::Result<()> {
     Ok(())
 }
 
+const SERVICE_LOOKUP_REFUSAL: &str =
+    "a test reached the installed service: set GOBBY_TEST_PROTECT=1 or inject service paths";
+
+/// Test builds never resolve the host's own unit. Every route to it calls this first.
+pub(super) fn refuse_installed_service() {
+    panic!("{SERVICE_LOOKUP_REFUSAL}");
+}
+
+#[test]
+fn a_test_cannot_look_up_the_installed_service() -> anyhow::Result<()> {
+    const CHILD: &str = "GOBBY_TEST_SERVICE_LOOKUP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let context = Fixture::new()?.context;
+        println!("lookup answered: {}", super::installed_for_start(&context)?);
+        return Ok(());
+    }
+    // The child's home holds a fake unit, so even a missing guard finds only that one.
+    let fixture = Fixture::new()?;
+    let backend = Backend::host().expect("a supported service manager");
+    fixture.install_unit(backend)?;
+    let child = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "command::service::tests::a_test_cannot_look_up_the_installed_service",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("HOME", fixture.directory.path())
+        .env(CHILD, "1")
+        .output()?;
+    let text = [child.stdout, child.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(!child.status.success(), "{text}");
+    assert!(text.contains(SERVICE_LOOKUP_REFUSAL), "{text}");
+    assert!(!text.contains("lookup answered"), "{text}");
+    Ok(())
+}
+
 #[test]
 fn a_spawned_agent_cannot_mutate_service() -> anyhow::Result<()> {
     const CHILD: &str = "GOBBY_TEST_SERVICE_SPAWNED_CHILD";

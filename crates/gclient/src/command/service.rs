@@ -299,6 +299,8 @@ struct ServicePaths {
 #[cfg(unix)]
 impl ServicePaths {
     fn host(context: &OperatorContext) -> Option<Self> {
+        #[cfg(test)]
+        tests::refuse_installed_service();
         let home = std::env::home_dir().filter(|path| path.is_absolute())?;
         let config_home = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
