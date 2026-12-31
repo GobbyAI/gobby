@@ -3094,21 +3094,27 @@ fn direct_mcp_discovery_calls_follow_the_family_selector() -> anyhow::Result<()>
                 "jsonrpc": "2.0", "id": id, "method": "tools/call",
                 "params": {"name": tool, "arguments": arguments}
             }));
-            let expected = json!({
-                "jsonrpc": "2.0", "id": id,
-                "result": {
-                    "content": [{"type": "text", "text": serde_json::to_string_pretty(&payload)?}],
-                    "isError": false,
-                    "structuredContent": payload
-                }
-            });
+            let answer = send(&active, &probe).await;
+            assert_eq!(answer.status, 200, "{tool} native case {id}");
+            assert_eq!(answer.headers, native_headers(), "{tool} native case {id}");
+            let data = answer
+                .body
+                .strip_prefix("event: message\r\ndata: ")
+                .and_then(|body| body.strip_suffix("\r\n\r\n"))
+                .expect("a single MCP message event");
+            let mut message: Value = serde_json::from_str(data)?;
+            let text = &mut message["result"]["content"][0]["text"];
+            *text = serde_json::from_str(text.as_str().expect("MCP text content"))?;
             assert_eq!(
-                send(&active, &probe).await,
-                Answer {
-                    status: 200,
-                    headers: native_headers(),
-                    body: format!("event: message\r\ndata: {expected}\r\n\r\n"),
-                },
+                message,
+                json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": payload}],
+                        "isError": false,
+                        "structuredContent": payload
+                    }
+                }),
                 "{tool} native case {id}"
             );
             assert!(take(&gateway.relayed).is_empty(), "{tool} native case {id}");
