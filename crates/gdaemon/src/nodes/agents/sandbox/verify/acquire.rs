@@ -9,10 +9,14 @@ use gobby_core::child::{
     RunOutcome, RunSpec, run, run_blocking,
 };
 use gobby_core::held_directory;
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, chmodat, fchmod, openat, statat, unlinkat};
+use rustix::io::Errno;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -69,14 +73,15 @@ fn install_locked(held: &File, root: &Path, search: &OsStr) -> Result<()> {
         require_held(held, root)
     };
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
-    let interrupted = matches!(
-        fs::symlink_metadata(root),
-        Err(error) if error.kind() == io::ErrorKind::NotFound
-    );
+    let interrupted = held_entry(held, root)
+        .context("inspect the existing managed SRT installation")?
+        .is_none();
     if interrupted
-        && fs::symlink_metadata(&previous).is_ok_and(|metadata| metadata.is_dir())
+        && held_entry(held, &previous).context("inspect the previous managed SRT installation")?
+            == Some(FileType::Directory)
         && verify_tree(&previous).is_ok()
     {
+        require_held(held, root)?;
         restore_previous(held, &previous, root)
             .context("restore the managed SRT installation after an interrupted promotion")?;
     }
@@ -87,14 +92,15 @@ fn install_locked(held: &File, root: &Path, search: &OsStr) -> Result<()> {
         && verify_tree(root).is_ok();
     if verified {
         probe(&node)?;
-        return remove_tree(&previous).context("clean the previous managed SRT installation");
+        return remove_tree(held, &previous).context("clean the previous managed SRT installation");
     }
     if matches!(
         restage_runner(root, || probe(&node))?,
         RunnerRestage::Restaged
     ) {
         verify_tree(root)?;
-        return remove_tree(&previous).context("clean the previous managed SRT installation");
+        require_held(held, root)?;
+        return remove_tree(held, &previous).context("clean the previous managed SRT installation");
     }
 
     let npm = trust::find_absolute_tool(search, "npm")
@@ -164,9 +170,9 @@ fn stage_and_promote(
         return result
             .with_context(|| format!("kept managed SRT staging at {}", staging.display()));
     }
-    // After a swap the staging path belongs to another directory, so leave it alone.
+    // After a swap the staging tree may be in either directory, so leave it alone.
     require_held(held, root)?;
-    let cleanup = remove_tree(&staging).context("clean managed SRT staging directory");
+    let cleanup = remove_tree(held, &staging).context("clean managed SRT staging directory");
     result.and(cleanup)
 }
 
@@ -217,14 +223,12 @@ fn finish_staging(staging: &Path, node: &Path) -> Result<()> {
 }
 
 fn promote(held: &File, staging: &Path, root: &Path, previous: &Path) -> Result<()> {
-    match fs::symlink_metadata(root) {
-        Ok(_) => {
-            remove_tree(previous)?;
-            rename_install(held, root, previous)
-                .context("move the old managed SRT installation aside")?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("inspect the existing managed SRT installation"),
+    let existing =
+        held_entry(held, root).context("inspect the existing managed SRT installation")?;
+    if existing.is_some() {
+        remove_tree(held, previous)?;
+        rename_install(held, root, previous)
+            .context("move the old managed SRT installation aside")?;
     }
     if let Err(error) = rename_install(held, staging, root) {
         restore_previous(held, previous, root).with_context(|| {
@@ -232,17 +236,29 @@ fn promote(held: &File, staging: &Path, root: &Path, previous: &Path) -> Result<
         })?;
         return Err(error).context("publish the staged managed SRT installation");
     }
-    remove_tree(previous).context("clean the previous managed SRT installation")
+    remove_tree(held, previous).context("clean the previous managed SRT installation")
 }
 
 fn restore_previous(held: &File, previous: &Path, root: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(previous) {
-        Ok(_) => match rename_install(held, previous, root) {
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-            result => result,
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    if held_entry(held, previous)?.is_none() {
+        return Ok(());
+    }
+    match rename_install(held, previous, root) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
+/// Type of the entry with `path`'s file name in the held install directory, if there is one.
+fn held_entry(held: &File, path: &Path) -> io::Result<Option<FileType>> {
+    entry_type(held, path.file_name().ok_or(io::ErrorKind::InvalidInput)?)
+}
+
+fn entry_type(directory: impl AsFd, name: &OsStr) -> io::Result<Option<FileType>> {
+    match statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(FileType::from_raw_mode(stat.st_mode))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -264,21 +280,44 @@ fn rename_install(_held: &File, _source: &Path, _destination: &Path) -> io::Resu
     ))
 }
 
-fn remove_tree(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(info) if info.is_dir() => {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            for child in walk(path) {
-                if fs::symlink_metadata(&child)?.is_dir() {
-                    fs::set_permissions(child, fs::Permissions::from_mode(0o700))?;
-                }
-            }
-            fs::remove_dir_all(path)
-        }
-        Ok(_) => fs::remove_file(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+/// Remove `path`'s file name from the held install directory, whatever its path names by now.
+fn remove_tree(held: &File, path: &Path) -> io::Result<()> {
+    remove_entry(held, path.file_name().ok_or(io::ErrorKind::InvalidInput)?)
+}
+
+fn remove_entry(parent: impl AsFd, name: &OsStr) -> io::Result<()> {
+    let parent = parent.as_fd();
+    match entry_type(parent, name)? {
+        None => return Ok(()),
+        Some(FileType::Directory) => {}
+        Some(_) => return Ok(unlinkat(parent, name, AtFlags::empty())?),
     }
+    let open = || {
+        openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    };
+    let directory = match open() {
+        // Linux has no such chmod without following links, so there this stays an error.
+        Err(Errno::ACCESS) => {
+            chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
+            open()?
+        }
+        opened => opened?,
+    };
+    fchmod(&directory, Mode::RWXU)?;
+    // Read every name first: removing entries while reading can skip some.
+    let entries = Dir::read_from(&directory)?.collect::<Result<Vec<_>, _>>()?;
+    for entry in entries {
+        let child = OsStr::from_bytes(entry.file_name().to_bytes());
+        if child != "." && child != ".." {
+            remove_entry(&directory, child)?;
+        }
+    }
+    Ok(unlinkat(parent, name, AtFlags::REMOVEDIR)?)
 }
 
 async fn acquire_package(staging: &Path, node: &Path, npm: &Path) -> Result<()> {

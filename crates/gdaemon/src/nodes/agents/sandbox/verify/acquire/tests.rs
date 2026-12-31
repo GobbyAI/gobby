@@ -29,7 +29,9 @@ struct Home(tempfile::TempDir);
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = remove_tree(self.0.path());
+        if let Some(Ok(held)) = self.0.path().parent().map(held_directory::open) {
+            let _ = remove_tree(&held, self.0.path());
+        }
     }
 }
 
