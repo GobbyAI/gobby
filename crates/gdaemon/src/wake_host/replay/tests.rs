@@ -114,7 +114,8 @@ fn recorder(hub: &Hub) -> (WakeReplay, Arc<Mutex<Vec<Uuid>>>) {
     )
 }
 
-fn web_chat_recheck_config() -> Arc<gobby_core::family::ConfigEpochPublisher> {
+pub(in crate::wake_host) fn web_chat_recheck_config()
+-> Arc<gobby_core::family::ConfigEpochPublisher> {
     config_channel(ConfigEpoch {
         revision: 1,
         active_values: Arc::new(serde_json::Map::from_iter([(

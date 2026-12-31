@@ -4,6 +4,8 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
+use gobby_agents::host::WakeEffect;
+use gobby_agents::messaging::wake::WebChatWake;
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind};
 use gobby_core::family::{ConfigEpoch, config_channel};
@@ -1249,6 +1251,57 @@ async fn native_chat_start_publishes_one_runtime_for_websocket_and_hold_lookup()
         .context("held interactions must use the published runtime")?;
     let same_runtime: Arc<dyn ConversationLookup> = runtime;
     ensure!(Arc::ptr_eq(&same_runtime, lookup.as_ref()));
+    Ok(())
+}
+
+/// Native chat starts before the pool has a lease, so start must succeed and the bound wake
+/// must refuse by the fence. Without native chat the wake keeps answering that no chat is live.
+#[tokio::test]
+async fn only_a_native_chat_start_binds_the_web_chat_wake() -> Result<()> {
+    for native in [false, true] {
+        let home = tempfile::tempdir()?;
+        let inputs = test_inputs(home.path());
+        let pool = Arc::clone(&inputs.pool);
+        fs::write(home.path().join("machine_id"), inputs.hub.to_string())?;
+        let mut extensions = Extensions::default();
+        extensions.insert(TranscriptHost::new(
+            Arc::clone(&pool),
+            home.path().to_owned(),
+        ));
+        extensions.insert(NativeToolsSlot::default());
+        extensions.insert(gateway_slot::GatewaySlot::default());
+        extensions.insert(BroadcastBroker::default());
+        let parts = serve_parts(home.path(), &pool, extensions);
+        let entries = [ActivationEntry {
+            family: &gobby_chat::CHAT,
+            backend: if native {
+                RouteBackend::Native
+            } else {
+                RouteBackend::Proxy
+            },
+        }];
+        let parts = crate::serve::install_mcp_runtime(parts, &entries)
+            .await
+            .map_err(|failure| anyhow::anyhow!(failure.message))?;
+        let ctx = FamilyContext::new(parts);
+        let served = bind(&ctx).context("the hook door must be bound first")?;
+        let wake = ctx
+            .extension::<FencedWebChatWake>()
+            .context("startup must publish the one web chat wake")?;
+        let effect = wake.wake_web_chat(Uuid::new_v4()).await;
+        shutdown(Some(served)).await;
+        if native {
+            ensure!(
+                matches!(effect, WakeEffect::Refused("write_fence_revoked")),
+                "native chat start must bind the web chat wake"
+            );
+        } else {
+            ensure!(
+                matches!(effect, WakeEffect::Failed("no_live_web_chat_session")),
+                "the web chat wake must stay unbound without native chat"
+            );
+        }
+    }
     Ok(())
 }
 

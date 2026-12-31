@@ -51,8 +51,8 @@ use crate::native_seat_repair::SystemProbe;
 use crate::run_terminal::GtermRunHost;
 use crate::wake_host::replay::{self, Dispatch, WakeReplay};
 use crate::wake_host::{
-    ComposerFeed, NativeAttentionHost, NativeWebChatWake, SeatForeground, SlotRoute,
-    TerminalHandles, TranscriptTurn, focus_observer,
+    ComposerFeed, FencedWebChatWake, NativeAttentionHost, NativeWebChatWake, SeatForeground,
+    SlotRoute, TerminalHandles, TranscriptTurn, focus_observer,
 };
 use crate::websocket::broker::{BroadcastBroker, BroadcastBrokerPublisher};
 
@@ -169,6 +169,9 @@ async fn install_with_processor(
     let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
     let mut replay = None;
+    parts
+        .extensions
+        .insert(FencedWebChatWake::new(Arc::clone(&inputs.pool), hub));
     let wake_host = Arc::new_cyclic(|host| {
         let terminal = handles
             .as_ref()
