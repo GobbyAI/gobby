@@ -30,9 +30,6 @@ use super::{
 const HELD: &str = "Native archives are not active yet. Use the Python gobby command.";
 #[cfg(unix)]
 const OVERWRITE_REFUSAL: i32 = 3;
-// gdaemon uses this status when unpack may have modified the installation.
-#[cfg(unix)]
-const UNPACK_MAY_HAVE_WRITTEN: i32 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verb {
@@ -381,7 +378,12 @@ async fn launch_offline(
                 code,
                 capture,
                 cleanup,
-            } => (code, capture, cleanup, code == UNPACK_MAY_HAVE_WRITTEN),
+            } => (
+                code,
+                capture,
+                cleanup,
+                !matches!(code, 0..=OVERWRITE_REFUSAL),
+            ),
             RunOutcome::Signaled {
                 signal,
                 capture,

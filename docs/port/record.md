@@ -12299,6 +12299,7 @@ Follow-up: #27597.
 
 - Native pack requires a valid `files_home` in a local bootstrap. Python may omit the files from the archive when that configuration cannot be read. Pack can run without a configured PostgreSQL database and records that the archive contains no database backup.
 - Pack previews and archives the current project's `.gobby` state. A missing output parent or a non-regular destination is refused before looking up PostgreSQL or stopping the daemon.
+- Native pack refuses links, sockets and other special files nested in a project's `.gobby` directory. Python pack can include links that Python unpack refuses.
 - The archive commands refuse before stopping the daemon when a protected run is active or the run list cannot be read. Python pack and unpack do not make that protected-run check. Unpack's `--force` grants archive overwrite consent. Clearing the stop protection requires a separate `gobby stop --force` or `gobby stop --wait`.
 - After an unpack error, the daemon returns automatically when the restore failed before it began writing. Once database or file changes may have started, the daemon stays stopped and the command names `gobby start` for recovery after inspection.
 - PostgreSQL archive commands use the resolved maintenance home for Docker. Native pack reports that it skips Docker volume export. Native unpack refuses Docker volume members unless the operator explicitly chooses `--no-docker`, in which case it reports the skipped members.

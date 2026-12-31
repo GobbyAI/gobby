@@ -36,7 +36,6 @@ gobby-core = { path = "../gcore", version = "0.10.0", features = ["child-process
 gobby-terminal = { path = "../gterminal", version = "0.1.0", default-features = false }
 gobby-terminals = { path = "../gterminals" }
 libc = "0.2"
-percent-encoding = "2"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
