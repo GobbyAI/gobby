@@ -12416,6 +12416,12 @@ Follow-up: #27597.
 
 - The default native operator client requires HTTPS for a remote daemon. It refuses plain HTTP before looking up the operator key. Local HTTP still requires listener ownership proof. This is an intentional difference from Python.
 
+### #26059 Atomic publication of node enrollment
+
+Plan 5.4 specified a fixed `tls/hub.pem` path. Native enrollment writes a new owner-only `tls/hub-<key-id>.pem`, then atomically publishes a bootstrap that selects the key and certificate together. Previously referenced certificates stay available to readers that already loaded an older bootstrap. On a failed publication, settlement reads the bootstrap while holding its lock. It cleans up the staged pin and revokes the new key only when publication rolled back.
+
+Native node startup and the native and Python key clients read the certificate path from `hub_cert`. The legacy Python enrollment writer still snapshots and writes `tls/hub.pem` before publishing its own bootstrap reference. It leaves the native certificate file intact, and a native reader follows the legacy bootstrap reference. Frozen HTTP auth guidance and its parity corpus change together at enrollment activation.
+
 ### #27607 Checkout metadata copies
 
 Native worktree creation, including the worktree hook, and local clone creation use the D63 metadata guard. The admitted source project ID and the copy come from one bounded read of committed bytes. The source guard is released before the destination write.

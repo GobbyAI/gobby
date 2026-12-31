@@ -11,6 +11,7 @@ homepage = "https://gobby.ai"
 keywords = ["gobby", "database", "schema"]
 categories = ["command-line-utilities", "development-tools"]
 autotests = false
+publish = false
 
 [lib]
 name = "gobby_daemon"
@@ -115,7 +116,8 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-nix = { version = "0.29", default-features = false, features = ["user"] }
+nix = { version = "0.29", default-features = false, features = ["term", "user"] }
+serde_yaml = { package = "yaml_serde", version = "0.10.4" }
 
 # The singleton's prior-PID observation: OpenProcess and a zero-timeout wait.
 [target.'cfg(windows)'.dependencies]
@@ -151,6 +153,14 @@ path = "tests/code_index_children.rs"
 [[test]]
 name = "transcript_check"
 path = "tests/transcript_check/main.rs"
+
+[[test]]
+name = "release_scripts"
+path = "tests/release_scripts.rs"
+
+[[test]]
+name = "node_setup"
+path = "tests/node_setup.rs"
 
 [[test]]
 name = "mcp_external_dispatch"
