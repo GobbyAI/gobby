@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, bail, ensure, Context};
+use anyhow::{bail, ensure, Context};
 use gobby_core::deployment::resolve_user_path;
 use gobby_core::durable_file::{try_exclusive_lock, FileLock};
 use gobby_core::files_home::{
