@@ -13,6 +13,8 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
 use crate::mcp_gw2_harness::create_rule;
 
+#[path = "memory_serve/maintenance_tools.rs"]
+mod maintenance_tools;
 #[path = "memory_serve/read_tools.rs"]
 mod read_tools;
 
