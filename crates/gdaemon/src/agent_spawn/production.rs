@@ -449,7 +449,7 @@ impl SpawnIo for HostIo {
             let (cwd, branch) =
                 isolation::prepare(&self.pool, &self.home, self.machine, payload, cwd)
                     .await
-                    .ok()?;
+                    .map_err(unprepared)?;
             if branch.is_some() {
                 let hooks_dir = self.home.join("hooks");
                 let claude_json = self.launch.home.join(".claude.json");
@@ -468,10 +468,11 @@ impl SpawnIo for HostIo {
                     &repair,
                 )
                 .await
-                .ok()?;
+                .map_err(unprepared)?;
             }
-            let run = payload.run_id.parse().ok()?;
-            let child = payload.session_id.parse().ok()?;
+            let run = payload.run_id.parse::<Uuid>().map_err(unprepared)?;
+            let child = payload.session_id.parse::<Uuid>().map_err(unprepared)?;
+            let project = payload.project_id.parse::<Uuid>().map_err(unprepared)?;
             let runtime = issue_spawn_grant(
                 &self.pool,
                 &self.credentials,
@@ -479,9 +480,9 @@ impl SpawnIo for HostIo {
                     fence: &self.fence,
                     home: &self.home,
                     user_home: &self.launch.home,
-                    workspace: cwd.to_str()?,
+                    workspace: utf8(&cwd)?,
                     machine: self.machine,
-                    project: payload.project_id.parse().ok()?,
+                    project,
                     child,
                     run,
                 },
@@ -489,7 +490,7 @@ impl SpawnIo for HostIo {
             .await;
             let Ok(runtime) = runtime else {
                 tracing::warn!(run_id = %run, stage = "credential_grant", "Agent launch credential unavailable");
-                return None;
+                return Err(unprepared("the launch credential is unavailable"));
             };
             let (home, mut context, mut payload) =
                 (self.home.clone(), self.launch.clone(), payload.clone());
@@ -497,12 +498,12 @@ impl SpawnIo for HostIo {
                 &mut payload.prompt,
                 payload.workspace.mode,
                 branch.as_deref(),
-                cwd.to_str()?,
+                utf8(&cwd)?,
                 &payload.source_root,
             );
             context.cache_env.insert(
                 code_index::BOOTSTRAP.to_owned(),
-                runtime.grant_path.to_str()?.to_owned(),
+                utf8(&runtime.grant_path)?.to_owned(),
             );
             context
                 .cache_env
@@ -515,34 +516,32 @@ impl SpawnIo for HostIo {
                     code_index::warning_body(&payload, warning),
                 )
                 .await
-                .ok()??;
+                .map_err(unprepared)?
+                .ok_or_else(|| unprepared("the run has no child session on this machine"))?;
             }
             let prompt_path = super::launch_prompt_source(&payload)
                 .and_then(|_| runtime.grant_path.parent())
                 .map(|root| root.join("assets/prompt.md"));
             let (plan, socket_root) = tokio::task::spawn_blocking(move || {
                 let (argv, mut env, socket_root) =
-                    prepare(&home, &context, &payload.run_id, &payload, &cwd).ok()?;
+                    prepare(&home, &context, &payload.run_id, &payload, &cwd)?;
                 env.extend(runtime.env);
-                let cwd = cwd.into_os_string().into_string().ok()?;
                 let plan = LaunchPlan {
                     argv,
                     env,
-                    cwd,
+                    cwd: utf8(&cwd)?.to_owned(),
                     prompt_path,
                 };
-                Some((plan, socket_root))
+                Ok::<_, LaunchFailure>((plan, socket_root))
             })
             .await
-            .ok()
-            .flatten()?;
-            record_socket_root(&self.pool, child, socket_root.as_deref()).await?;
-            Some(plan)
+            .map_err(unprepared)??;
+            record_socket_root(&self.pool, child, socket_root.as_deref())
+                .await
+                .ok_or_else(|| unprepared("the run's socket root was not recorded"))?;
+            Ok(plan)
         };
-        Box::pin(async move {
-            plan.await
-                .ok_or_else(|| LaunchFailure::new(ExitReason::PrepareFailed, ""))
-        })
+        Box::pin(plan)
     }
 
     fn compensate(&self, run: Uuid, clean_isolation: bool) -> BoxFut<'_, bool> {
@@ -662,6 +661,15 @@ impl SpawnIo for HostIo {
             }
         })
     }
+}
+
+fn unprepared(error: impl std::fmt::Display) -> LaunchFailure {
+    LaunchFailure::new(ExitReason::PrepareFailed, format!("{error:#}"))
+}
+
+fn utf8(path: &Path) -> Result<&str, LaunchFailure> {
+    path.to_str()
+        .ok_or_else(|| unprepared("a launch path is not valid UTF-8"))
 }
 
 /// `record_run_socket_root`: the child session carries the socket root this launch was granted.

@@ -2,6 +2,8 @@
 
 use std::io::Write;
 
+use anyhow::Context as _;
+
 use super::*;
 
 const SECRET: &str = "launch-fixture-secret";
@@ -211,6 +213,64 @@ fn a_failed_placed_preparation_is_answered_with_its_reason() -> Result<()> {
     refused.assert_answered("Agent launch preparation failed: prepare_failed");
     refused.assert_preparation_logged();
     Ok(())
+}
+
+/// Python's answer for a placed spawn that started (`_response.py`, `build_spawn_response`).
+#[test]
+fn a_started_placed_launch_is_answered_as_recorded() -> Result<()> {
+    let recording: Value = serde_json::from_str(LOCAL)?;
+    let case = recording["cases"]
+        .as_array()
+        .and_then(|cases| {
+            cases
+                .iter()
+                .find(|case| case["id"] == "local-placed-launch")
+        })
+        .expect("the recorded placed launch");
+    let mut expected = case["expect"]["result"]["spawn"].clone();
+    fixture_with_binding(FakeIo::default(), async |pool, registry, _, binding, _| {
+        let started = call(registry, PARENT, spawn_arguments()).await?;
+        wait_for_status(pool, read_id(&started, "run_id"), "running").await?;
+        pool.get()
+            .await?
+            .execute(
+                "UPDATE machines SET ref = 0 WHERE id = $1::text::uuid",
+                &[&MACHINE],
+            )
+            .await?;
+
+        let launch = Arc::new(Pause::default());
+        let io = Arc::new(FakeIo {
+            launch_pause: Some(Arc::clone(&launch)),
+            ..FakeIo::default()
+        });
+        let args = codex_prompt::placed_spawn(pool, binding, &io).await?;
+        // Only a live terminal takes its pane, so it is live before the launch answers.
+        let live = async {
+            tokio::time::timeout(Duration::from_secs(10), launch.entered.notified()).await?;
+            let run = io.last_launch().expect("the held launch").run_id;
+            relaunch::promote_terminal(pool, run).await?;
+            launch.release.notify_one();
+            anyhow::Ok(())
+        };
+        let (answer, live) = tokio::join!(call(registry, PARENT, args), live);
+        let answer = answer?;
+        live.with_context(|| format!("the placed launch answered {answer}"))?;
+
+        let run = read_id(&answer, "run_id");
+        let child = read_id(&answer, "child_session_id");
+        for name in ["run_id", "agent_run_id"] {
+            expected[name] = json!(run);
+        }
+        expected["child_session_id"] = json!(child);
+        expected["terminal_id"] = json!(relaunch::terminal_of(pool, run).await?);
+        expected["message"] = json!(format!("codex agent spawned with session {child}"));
+        // The synthetic launcher and definition name these two.
+        expected["status"] = json!("running");
+        expected["reasoning"] = started["reasoning"].clone();
+        assert_eq!(answer, expected);
+        Ok(())
+    })
 }
 
 #[test]

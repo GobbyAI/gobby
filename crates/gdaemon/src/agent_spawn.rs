@@ -1,6 +1,7 @@
 //! The lease-scoped host for native agent spawn.
 
 mod admission;
+mod answer;
 mod authority;
 mod checkout;
 mod codex_prompt;
@@ -52,6 +53,7 @@ use crate::nodes::agents::{codex_prompt::typed_prompt, commands::PREPARE_TIMEOUT
 use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
 use self::admission::{Attempt, Reservation};
+use self::answer::RemoteAnswer;
 use self::request::{SpawnArgs, refusal, refusal_on, routed_refusal};
 
 const OWN_CREDENTIALS: &str = "An agent definition cannot use the daemon's own credentials";
@@ -589,21 +591,8 @@ impl SpawnHost {
                 "claim": args.claim,
             })
         } else {
-            let reasoning = selection.reasoning(&args);
-            json!({
-                "success": true, "status": "starting", "run_id": id.run_id,
-                "child_session_id": id.child_session_id, "claim": args.claim,
-                "external_write_grant": grant,
-                "worktree_id": selection.checkout.worktree, "clone_id": selection.checkout.clone,
-                "branch_name": selection.checkout.branch, "checkout_mode": selection.checkout.mode_name(),
-                "reasoning": {
-                    "requested_effort": reasoning.requested_effort,
-                    "effective_effort": reasoning.effective_effort,
-                    "required": reasoning.reasoning_required,
-                    "status": reasoning.status.as_str(),
-                    "message": reasoning.message,
-                },
-            })
+            let (run, child) = (id.run_id, id.child_session_id);
+            answer::starting(&selection, &args, run, child, grant.as_ref())
         };
         let mut payload = dispatch::payload(&attempt, &selection, &args, sandbox);
         payload.credential_authority_roots = credential_roots;
@@ -633,6 +622,7 @@ impl SpawnHost {
         payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
         let run = id.run_id;
         let terminal = id.terminal_id;
+        let placement = attempt.placement;
         let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();
         let (response, receipt) = tokio::sync::oneshot::channel();
         {
@@ -653,9 +643,14 @@ impl SpawnHost {
                 }
             }));
         }
-        if remote || wait_for_prompt {
+        if remote || wait_for_prompt || placement.is_some() {
             match receipt.await {
                 Ok(RemoteAnswer::Accepted) => {}
+                Ok(RemoteAnswer::Started(reply)) => {
+                    if let Some(placement) = placement {
+                        return Ok(answer::placed(&self.pool, placement, &reply, &answer).await);
+                    }
+                }
                 Ok(RemoteAnswer::PromptFailed(reason)) => {
                     return Ok(json!({
                         "success": false,
@@ -664,6 +659,10 @@ impl SpawnHost {
                         "run_id": run,
                         "terminal_id": terminal,
                     }));
+                }
+                Ok(RemoteAnswer::Refused(reason)) if placement.is_some() => {
+                    let error = reason.as_deref().unwrap_or(answer::NOT_STARTED);
+                    return Ok(answer::placed_failure(&self.pool, run, error, &answer).await);
                 }
                 Ok(RemoteAnswer::Refused(reason)) => {
                     let reason =
@@ -767,7 +766,17 @@ impl SpawnHost {
         } else {
             None
         };
-        match dispatch::run(self, &attempt, payload, budget, launch.as_mut()).await {
+        let outcome = match dispatch::run(self, &attempt, payload, budget, launch.as_mut()).await {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                let run = attempt.identity.run_id;
+                let error = answer::failed_preparation(run, &failure, &args.prompt);
+                self.fail(&attempt, &error, clean_isolation).await;
+                let _ = response.send(RemoteAnswer::Refused(Some(error)));
+                return;
+            }
+        };
+        match outcome {
             LaunchOutcome::HubReply(reply) if reply.success => {
                 let id = &attempt.identity;
                 let receipt_terminal = reply.terminal_id.as_deref().and_then(|id| id.parse().ok());
@@ -839,8 +848,8 @@ impl SpawnHost {
                                 return;
                             }
                         }
-                        let _ = response.send(RemoteAnswer::Accepted);
                     }
+                    let _ = response.send(RemoteAnswer::Started(reply));
                     tokio::join!(
                         self.health_check(&attempt, &args.prompt, clean_isolation),
                         self.type_codex_prompt(id, typed.as_deref(), clean_isolation),
@@ -880,13 +889,14 @@ impl SpawnHost {
                 self.fail(&attempt, &reason, clean_isolation).await;
                 let _ = response.send(RemoteAnswer::Refused(Some(reason)));
             }
-            LaunchOutcome::HubReply(_) | LaunchOutcome::NotDispatched => {
-                self.fail(
-                    &attempt,
-                    "Agent launch failed before startup",
-                    clean_isolation,
-                )
-                .await;
+            LaunchOutcome::HubReply(reply) => {
+                let error = answer::refused_launch(reply.error.as_deref(), &args.prompt);
+                self.fail(&attempt, &error, clean_isolation).await;
+                let _ = response.send(RemoteAnswer::Refused(Some(error)));
+            }
+            LaunchOutcome::NotDispatched => {
+                self.fail(&attempt, answer::NOT_STARTED, clean_isolation)
+                    .await;
                 let _ = response.send(RemoteAnswer::Refused(None));
             }
         }
@@ -981,12 +991,4 @@ impl SpawnHost {
         }
         false
     }
-}
-
-enum RemoteAnswer {
-    Accepted,
-    /// With the reason that the node gave, if it gave one.
-    Refused(Option<String>),
-    InDoubt,
-    PromptFailed(&'static str),
 }
