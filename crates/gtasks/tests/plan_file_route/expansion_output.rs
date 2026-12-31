@@ -34,6 +34,25 @@ async fn seed_caller(client: &Client) -> Result<()> {
         .await?)
 }
 
+async fn register_wire_checkout(client: &Client, project: &str, root: &Path) -> Result<()> {
+    let root = root.to_str().context("fixture checkout path")?;
+    client
+        .execute(
+            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+             SELECT machine_id, $1::text::uuid, $2 FROM sessions WHERE id = $3::text::uuid",
+            &[&project, &root, &CALLER],
+        )
+        .await?;
+    client
+        .execute(
+            "UPDATE expansion_runs SET triggering_session_id = $2::text::uuid
+             WHERE project_id = $1::text::uuid",
+            &[&project, &CALLER],
+        )
+        .await?;
+    Ok(())
+}
+
 /// The rows of a table that a recorded case compares.
 async fn rows(client: &Client, table: &str) -> Result<Vec<Value>> {
     let columns = match table {
@@ -83,12 +102,16 @@ fn expansion_output_tools_are_dormant_and_listed_in_the_candidate() -> Result<()
 #[test]
 fn expansion_output_replays_the_recorded_cases() -> Result<()> {
     database(async |client, pool| {
+        let checkout = Temp::new()?;
         let registry = expansion_registry(pool)?;
         require(&registry)?;
         seed_caller(&client).await?;
         for (name, recording, sql) in OUTPUT_CASES {
             let case = parsed(recording);
             let project = seed_case(&client, name, sql).await?;
+            if name == WIRED.0 {
+                register_wire_checkout(&client, project, &checkout.0).await?;
+            }
             let tool = case["invocation"]["tool"]
                 .as_str()
                 .context("recorded tool")?;
@@ -130,6 +153,46 @@ fn expansion_output_replays_the_recorded_cases() -> Result<()> {
                 assert_eq!(after[1..], before[1..], "{name}");
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn rewiring_refuses_out_of_checkout_declarations_without_replacing_files() -> Result<()> {
+    database(async |client, pool| {
+        let sandbox = Temp::new()?;
+        let checkout = sandbox.0.join("repo");
+        fs::create_dir(&checkout)?;
+        let sibling = sandbox.0.join("fixture.txt");
+        fs::write(&sibling, b"synthetic sibling checkout")?;
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let (name, recording, sql) = WIRED;
+        let project = seed_case(&client, name, sql).await?;
+        register_wire_checkout(&client, project, &checkout).await?;
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let run = args["run_id"].as_str().context("run id")?;
+        let context = session_context(CALLER, project);
+        let wired = registry
+            .call(OPS, WIRE, context.clone(), args.clone())
+            .await?;
+        assert_eq!(wired["wired"], 1);
+        let before = output_rows(&client).await?;
+
+        client
+            .execute(
+                "UPDATE expansion_runs
+                 SET compiled_spec_json = jsonb_set(compiled_spec_json, '{tasks,0,affected_files}', $2)
+                 WHERE id = $1::text::uuid",
+                &[&run, &json!(["synthetic/replacement.py", "../fixture.txt"])],
+            )
+            .await?;
+        registry
+            .call(OPS, WIRE, context, args)
+            .await
+            .expect_err("rewiring must refuse a declaration outside the checkout");
+        assert_eq!(output_rows(&client).await?, before);
+        assert_eq!(fs::read(sibling)?, b"synthetic sibling checkout");
         Ok(())
     })
 }

@@ -1,6 +1,34 @@
 //! A first expansion of a task. T = `expansion/test_tasks_expansion_apply.py`.
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn apply_refuses_declarations_outside_the_registered_checkout() -> Result<()> {
+    database(async |fx| {
+        let parent = fx.parent().await?;
+        let sibling = fx.checkout.0.join("sibling");
+        std::fs::create_dir(&sibling)?;
+        let marker = sibling.join("fixture.txt");
+        std::fs::write(&marker, b"synthetic sibling checkout")?;
+        std::os::unix::fs::symlink(&sibling, fx.checkout.0.join("repo").join("linked"))?;
+
+        for path in ["../sibling/fixture.txt", "linked/fixture.txt"] {
+            let mut leaf = plain_leaf("leaf-1", "phase-1", "Leaf 1");
+            leaf["affected_files"] = json!(["src/valid.rs", path]);
+            let run = fx.run(parent, &spec(&[leaf], &[])).await?;
+            let before = fx.snapshot().await?;
+            let error = fx
+                .apply(run)
+                .await
+                .expect_err("declaration must stay in checkout");
+            assert!(matches!(error, WriteError::Invalid(_)), "{error}");
+            assert_eq!(fx.snapshot().await?, before, "declaration {path}");
+        }
+        assert_eq!(std::fs::read(marker)?, b"synthetic sibling checkout");
+        Ok(())
+    })
+}
+
 fn two_phases() -> Value {
     spec(
         &[
