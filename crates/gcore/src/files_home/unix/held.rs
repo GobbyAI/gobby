@@ -88,7 +88,10 @@ impl Folder {
         })
     }
 
-    pub(in crate::files_home) fn same_directory(&self, other: &Self) -> Result<bool, FilesHomeError> {
+    pub(in crate::files_home) fn same_directory(
+        &self,
+        other: &Self,
+    ) -> Result<bool, FilesHomeError> {
         let own = sys::fstat(self.0.as_fd())?;
         let other = sys::fstat(other.0.as_fd())?;
         Ok(sys::identity(&own) == sys::identity(&other))

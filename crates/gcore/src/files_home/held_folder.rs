@@ -4,11 +4,11 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::path::Path;
 
-use super::{Admitted, FilesHomeError};
 #[cfg(unix)]
 use super::unix::held::Folder;
 #[cfg(windows)]
 use super::windows::held::Folder;
+use super::{Admitted, FilesHomeError};
 
 /// A folder held open, so every read and write below it starts from the folder itself.
 ///

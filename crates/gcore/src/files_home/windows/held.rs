@@ -16,9 +16,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::windows_security::require_user_owner;
 
-use super::super::{Admitted, FilesHomeError};
 use super::super::held_folder::admit_replace_target;
 use super::super::windows_grammar::split_root;
+use super::super::{Admitted, FilesHomeError};
 use super::nt::{self, DIRECTORY_ACCESS, SHARE_ALL};
 use super::refuse_leaf;
 
@@ -81,7 +81,10 @@ impl Folder {
         })
     }
 
-    pub(in crate::files_home) fn same_directory(&self, other: &Self) -> Result<bool, FilesHomeError> {
+    pub(in crate::files_home) fn same_directory(
+        &self,
+        other: &Self,
+    ) -> Result<bool, FilesHomeError> {
         Ok(nt::info(&self.0)?.identity == nt::info(&other.0)?.identity)
     }
 

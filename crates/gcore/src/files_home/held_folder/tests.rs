@@ -28,7 +28,9 @@ fn admitted_owned_file_identity_follows_the_opened_object() {
         .open_owned_admitted(name)
         .expect("admit original file");
 
-    folder.rename_new(name, saved).expect("rename original file");
+    folder
+        .rename_new(name, saved)
+        .expect("rename original file");
     create(&folder, "original", "same contents");
     let captured = folder.open_owned_admitted(saved).expect("admit saved file");
     let replacement = folder
