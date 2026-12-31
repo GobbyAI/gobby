@@ -316,7 +316,13 @@ fn delete_declined_at_confirmation_matches_the_recording() {
         .stdin
         .take()
         .expect("input pipe")
-        .write_all(case.invocation.stdin.as_deref().expect("captured input").as_bytes())
+        .write_all(
+            case.invocation
+                .stdin
+                .as_deref()
+                .expect("captured input")
+                .as_bytes(),
+        )
         .expect("decline confirmation");
     let output = child.wait_with_output().expect("collect native CLI output");
     case.assert_output(

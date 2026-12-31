@@ -158,7 +158,13 @@ async fn claim(
     let resolved = client
         .request(
             Method::GET,
-            &["api", "source-control", "worktrees", "operator", "claim-session"],
+            &[
+                "api",
+                "source-control",
+                "worktrees",
+                "operator",
+                "claim-session",
+            ],
             &query,
             None,
             None,

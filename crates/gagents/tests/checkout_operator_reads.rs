@@ -250,12 +250,17 @@ async fn claim_session_preserves_the_python_reference_outcomes() -> Result<()> {
     for (reference, message) in [
         ("missing", "Session 'missing' not found"),
         ("20000000", "Ambiguous session '20000000' matches:"),
-        ("%237", "Cannot resolve session #7: project context is required"),
+        (
+            "%237",
+            "Cannot resolve session #7: project context is required",
+        ),
     ] {
         let path = format!("{CLAIM_SESSION}?reference={reference}");
         let (status, body) = fixture.get(&path, api_key(LOCAL)).await?;
         assert_eq!(status, StatusCode::OK);
-        let error = body["error"].as_str().expect("session reference diagnostic");
+        let error = body["error"]
+            .as_str()
+            .expect("session reference diagnostic");
         assert!(error.starts_with(message), "{error}");
         assert!(body.get("session_id").is_none());
     }

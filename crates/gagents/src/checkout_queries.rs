@@ -25,7 +25,8 @@ use crate::{checkout_gate::Principal, deletion::Kind};
 pub(crate) const WORKTREES: &str = "/api/source-control/worktrees";
 pub(crate) const WORKTREE_STATS: &str = "/api/source-control/worktrees/stats";
 pub(crate) const OPERATOR_WORKTREES: &str = "/api/source-control/worktrees/operator";
-pub(crate) const OPERATOR_CLAIM_SESSION: &str = "/api/source-control/worktrees/operator/claim-session";
+pub(crate) const OPERATOR_CLAIM_SESSION: &str =
+    "/api/source-control/worktrees/operator/claim-session";
 pub(crate) const CLONES: &str = "/api/source-control/clones";
 
 #[derive(Clone, Copy)]
