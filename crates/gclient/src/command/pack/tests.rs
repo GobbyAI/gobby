@@ -41,6 +41,10 @@ async fn goldens_replay() -> anyhow::Result<()> {
 }
 
 #[cfg(unix)]
+#[path = "tests/client_fixture.rs"]
+mod client_fixture;
+
+#[cfg(unix)]
 mod lifecycle {
     use std::fs;
     use std::net::Ipv4Addr;
