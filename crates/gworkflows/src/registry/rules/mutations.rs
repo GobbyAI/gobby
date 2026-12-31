@@ -409,7 +409,9 @@ pub(in crate::registry) async fn global_proxy_hook_state(
 ) -> Result<Option<bool>, Failure> {
     pool.transaction(None, async |txn| {
         let rows = rule_store::list_live(txn, None, None, None).await?;
-        let mut selected = rows.iter().filter(|row| declares_global_proxy_hook(row, handler));
+        let mut selected = rows
+            .iter()
+            .filter(|row| declares_global_proxy_hook(row, handler));
         Ok(selected
             .next()
             .map(|first| first.enabled || selected.any(|row| row.enabled)))
