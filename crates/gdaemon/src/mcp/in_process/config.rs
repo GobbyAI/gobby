@@ -1,5 +1,5 @@
-//! `gobby-config:patch_config_values`, served by the daemon. An operator credential patches as
-//! the user; every other verified caller patches only as the installed
+//! `gobby-config`, served by the daemon: the public schema and the masked values for any
+//! admitted caller, and `patch_config_values`. An operator credential patches as the user; every other verified caller patches only as the installed
 //! `config_patch_authorization` rules decide for its session, through the policy the HTTP
 //! route asks. The patch itself is the HTTP route's (`ConfigPatcher`).
 
@@ -41,6 +41,19 @@ struct ConfigPatch {
 }
 
 impl ConfigPatch {
+    /// The values for any admitted caller. Python's tool raises where the route answers an
+    /// error, so a failure is an execution error with the message.
+    async fn values(&self) -> Result<Value, ToolError> {
+        let answer = match self.patcher.get() {
+            Some(patcher) => patcher.values().await,
+            None => Err("Configuration runtime is not ready".into()),
+        };
+        answer.map_err(|message| ToolError::Failed {
+            code: "EXECUTION_ERROR".into(),
+            message,
+        })
+    }
+
     async fn call(&self, ctx: ToolContext, arguments: Value) -> Result<Value, ToolError> {
         let Some(patcher) = self.patcher.get() else {
             return Ok(json!({"error": {
@@ -86,10 +99,29 @@ struct ConfigTools(Arc<ConfigPatch>);
 impl ToolFamily for ConfigTools {
     fn server(&self) -> ToolServer {
         let patch = Arc::clone(&self.0);
+        let values = Arc::clone(&self.0);
+        let no_arguments = json!({"type": "object", "properties": {}, "required": []});
         ToolServer::new(
             SERVER,
             "Public daemon configuration schema, values, and revisioned patching",
             vec![
+                ToolDefinition::from_input_schema(
+                    "get_config_schema",
+                    "Get the public daemon configuration schema.",
+                    no_arguments.clone(),
+                    |_, _| async { Ok(gobby_core::config::public_config_schema()) },
+                )
+                .read_only(true),
+                ToolDefinition::from_input_schema(
+                    "get_config_values",
+                    "Get desired and active public daemon configuration values.",
+                    no_arguments,
+                    move |_, _| {
+                        let values = Arc::clone(&values);
+                        async move { values.values().await }
+                    },
+                )
+                .read_only(true),
                 ToolDefinition::from_input_schema(
                     PATCH,
                     "Patch public daemon configuration values at an expected revision.",
