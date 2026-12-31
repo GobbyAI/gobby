@@ -541,6 +541,9 @@ mod oneshot_contract;
 #[path = "oneshot_datastores.rs"]
 mod oneshot_datastores;
 
+#[path = "oneshot_memory_restore.rs"]
+mod oneshot_memory_restore;
+
 #[path = "oneshot_handoff_guard.rs"]
 mod oneshot_handoff_guard;
 
