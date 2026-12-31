@@ -39,6 +39,7 @@ const HELD_BACK: &[(&str, &str)] = &[
     ("tool-result-cleanup", "tool-result-cleanup"),
     ("agent-monitor", "terminal-run-sessions"),
     ("agent-monitor", "dispatch-mutex-refresh"),
+    ("agent-monitor", "parked-non-task-resume"),
     ("agent-monitor", "reconcile-pending-terminations"),
     ("agent-monitor", "initialization-timeout"),
     #[cfg(unix)]
@@ -566,6 +567,55 @@ fn the_dispatch_lease_renewal_is_dormant_and_keeps_its_place() {
     let bound = registry.groups().remove(0);
     assert_eq!(step_names(&bound), step_names(&unbound));
     assert_eq!(bound.native_error_rule(STEP), Some((true, "monitor-pass")));
+}
+
+/// The parked run resume is registered once, held back, and refuses to exist without the spawn
+/// slot. Bound, it keeps the error rule of the step it replaces.
+#[test]
+fn the_parked_run_resume_is_dormant_and_keeps_its_place() {
+    const GROUP: &str = "agent-monitor";
+    const STEP: &str = "parked-non-task-resume";
+    let entries: Vec<_> = NATIVE_STEPS
+        .iter()
+        .filter(|entry| entry.group == GROUP && entry.step == STEP)
+        .collect();
+    let [entry] = entries.as_slice() else {
+        panic!(
+            "expected one parked run resume registration, found {}",
+            entries.len()
+        );
+    };
+    let family = family_with_serve_pool();
+    let context = NativeContext {
+        database_url: "",
+        home: Path::new("/unused"),
+        fence: None,
+        family: Some(&family),
+        native_families: None,
+        clock: None,
+    };
+    let cut = entry.cut.as_ref().expect("the resume has a cut");
+    assert_eq!(entry.family, Some("agents"));
+    assert!(entry.spec.is_none(), "it overlays the agent-monitor group");
+    assert!(entry.cadence.is_none(), "the group owns the cadence");
+    assert!(
+        !(cut.active)(cut.id, &context),
+        "the resume remains dormant"
+    );
+    assert!(
+        (entry.construct)(&context).is_err(),
+        "the spawn slot is required"
+    );
+
+    let registry = Registry::new(vec![group(GROUP)]);
+    registry
+        .bind_native(STEP, Arc::new(Idle))
+        .expect("the group has the step");
+    let bound = registry.groups().remove(0);
+    assert_eq!(
+        bound.native_error_rule(STEP),
+        Some((false, "resume-callback"))
+    );
 }
 
 #[test]

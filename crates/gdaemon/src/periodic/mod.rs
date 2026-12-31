@@ -14,6 +14,7 @@ pub mod driver;
 mod native_tasks;
 pub mod natives;
 pub(crate) mod owners;
+mod parked_resume;
 pub(crate) mod readiness;
 pub mod registry;
 pub(crate) mod run_endings;

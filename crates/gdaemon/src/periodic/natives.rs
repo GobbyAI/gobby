@@ -34,6 +34,7 @@ use crate::hook_inbox_drain::periodic as hook_inbox;
 use crate::periodic::agent_monitor;
 use crate::periodic::claim_sweep::{self, CLAIM_SWEEP_CUT, CLAIM_SWEEP_GROUP, CLAIM_SWEEP_STEP};
 use crate::periodic::dispatch_mutex_refresh;
+use crate::periodic::parked_resume;
 use crate::periodic::run_endings;
 use crate::periodic::run_lease::RunLease;
 use crate::periodic::run_recovery;
@@ -379,6 +380,7 @@ pub static NATIVE_STEPS: &[NativeEntry] = &[
     )
     .cut(unhealthy_agents::CUT, unhealthy_agents::cut_active),
     dispatch_mutex_refresh::ENTRY,
+    parked_resume::ENTRY,
     run_endings::RECONCILE,
     run_endings::INITIALIZATION_TIMEOUT,
     NativeEntry::existing(
