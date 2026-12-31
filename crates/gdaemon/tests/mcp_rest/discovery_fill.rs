@@ -55,7 +55,10 @@ async fn write_points(
 async fn read_points(
     State(store): State<Arc<Store>>,
     AxumJson(body): AxumJson<Value>,
-) -> AxumJson<Value> {
+) -> axum::response::Response {
+    if store.down.load(Ordering::Relaxed) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let points = store.points.lock().expect("stored points");
     let found: Vec<Value> = body["ids"]
         .as_array()
@@ -64,7 +67,7 @@ async fn read_points(
         .filter_map(|id| points.get(id.as_str().expect("a point ID")))
         .map(|point| json!({"id": point["id"], "vector": point["vector"]}))
         .collect();
-    AxumJson(json!({"status": "ok", "result": found}))
+    AxumJson(json!({"status": "ok", "result": found})).into_response()
 }
 
 async fn search_points(
