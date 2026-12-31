@@ -39,14 +39,20 @@ async fn web_chat_wake_cleans_up_the_prepared_provider_after_target_replacement(
         assert_eq!(live.session_id, original.session_id);
         live.session_id = replacement.into();
     }
-    assert_eq!(rig.runtime.conversation(ID).unwrap().session_id, replacement);
+    assert_eq!(
+        rig.runtime.conversation(ID).unwrap().session_id,
+        replacement
+    );
     rig.fake.resume_start.notify_one();
 
     tokio::time::timeout(WAIT, rig.fake.stopped.notified())
         .await
         .expect("the original provider was stopped");
     assert!(rig.hosts.callbacks(&original).is_none());
-    assert_eq!(rig.runtime.conversation(ID).unwrap().session_id, replacement);
+    assert_eq!(
+        rig.runtime.conversation(ID).unwrap().session_id,
+        replacement
+    );
 }
 
 #[tokio::test]
