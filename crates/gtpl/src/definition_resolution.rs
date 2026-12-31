@@ -90,9 +90,6 @@ pub async fn current_session_definition_choices(
 /// The retired key is refused before the body is validated, and a body without a name takes the
 /// row's.
 fn definition(row: StoredRow) -> Result<Definition, DefinitionReadError> {
-    if !row.body_is_object {
-        return Ok(Definition::Invalid);
-    }
     let mut body = row.body;
     if body.contains_key("terminal_backend") {
         return Err(DefinitionReadError::RetiredTerminalBackend);

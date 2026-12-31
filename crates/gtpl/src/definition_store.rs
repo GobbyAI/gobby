@@ -92,7 +92,6 @@ impl From<tokio_postgres::Error> for ReadFailed {
 
 /// One stored definition row, as `AgentDefinitionRow` holds it.
 pub(crate) struct StoredRow {
-    pub(crate) body_is_object: bool,
     pub id: String,
     pub project_id: Option<String>,
     pub name: String,
@@ -115,9 +114,7 @@ impl StoredRow {
     /// reads as an empty one, and a child row adds its step workflow.
     fn from_row(row: &Row) -> Result<Self, ReadFailed> {
         let raw: Option<String> = row.try_get("definition_json")?;
-        let document = raw.as_deref().and_then(object);
-        let body_is_object = document.is_some();
-        let mut body = stored_parent(document.unwrap_or_default());
+        let mut body = stored_parent(raw.as_deref().and_then(object).unwrap_or_default());
         let step_workflow_id: Option<String> = row.try_get("step_workflow_id")?;
         if step_workflow_id.is_some() {
             let variables: Option<String> = row.try_get("child_variables_json")?;
@@ -150,7 +147,6 @@ impl StoredRow {
         };
         let source: Option<String> = row.try_get("source")?;
         Ok(Self {
-            body_is_object,
             id: row.try_get("id")?,
             project_id: row.try_get("project_id")?,
             name: row.try_get("name")?,
