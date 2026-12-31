@@ -1,8 +1,8 @@
 //! Python CLI parity at the native operator entry point and isolated HTTP boundary.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::config_verb::{OperatorProgram, assert_exit, text};
+use crate::config_verb::{assert_exit, text, OperatorProgram};
 use crate::mock_daemon::MockDaemon;
 
 const TOKEN: &str = "webhook-fixture-operator";
