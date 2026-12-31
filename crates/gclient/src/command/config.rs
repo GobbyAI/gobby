@@ -12,7 +12,7 @@ use super::operator::{
 use super::operator_dispatch::OperatorContext;
 use super::CommandError;
 
-const VALUES: &[&str] = &["api", "config", "values"];
+pub(super) const VALUES: &[&str] = &["api", "config", "values"];
 const USAGE: &str = concat!(
     "Usage: gobby config get KEY [--json]\n",
     "       gobby config set KEY [--json] [--] VALUE\n",
@@ -203,7 +203,7 @@ fn unknown_patch(reason: &str) -> CommandError {
     ))
 }
 
-fn is_commit_receipt(result: &Value) -> bool {
+pub(super) fn is_commit_receipt(result: &Value) -> bool {
     let is_string_array = |value: &Value| {
         value
             .as_array()
@@ -264,7 +264,7 @@ fn append_keys<'a>(text: &mut String, label: &str, keys: impl Iterator<Item = &'
     }
 }
 
-fn revision_conflict(reply: &OperatorReply) -> bool {
+pub(super) fn revision_conflict(reply: &OperatorReply) -> bool {
     reply.status == StatusCode::CONFLICT && error_code(reply) == Some("revision_conflict")
 }
 

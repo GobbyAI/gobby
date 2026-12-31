@@ -51,6 +51,8 @@ pub struct UninitializedRun {
     pub started_at: SystemTime,
     /// The child session the caller's process inspection looks for.
     pub child_session: Uuid,
+    /// The provider the caller's process inspection looks for.
+    pub provider: String,
 }
 
 /// Returns `machine_id`'s active runs started `init_timeout` or more ago whose child
@@ -134,6 +136,7 @@ async fn select(
                 ),
                 started_at: row.get(6),
                 child_session: row.get(7),
+                provider,
             };
             (run, row.get(8))
         })
@@ -195,6 +198,38 @@ pub async fn fail_uninitialized_run(
         )
         .await?;
         Ok(true)
+    })
+    .await
+}
+
+/// Stores the fail intent of `run`, selected by [`uninitialized_runs`], when its exit is a
+/// process without a terminal, and returns whether it did. It signals nothing and ends
+/// nothing: the unhealthy-run sweep stops the process and then ends the run.
+///
+/// Under the locks of [`fail_uninitialized_run`] the run must still be selected the same way.
+/// An intent it already holds stays as it is.
+pub async fn record_uninitialized_process(
+    pool: &Pool,
+    machine_id: Uuid,
+    init_timeout: Duration,
+    run: &UninitializedRun,
+) -> Result<bool, RunReadError> {
+    if !matches!(run.exit, InitExit::Process { terminal: None, .. }) {
+        return Ok(false);
+    }
+    pool.fenced_transaction(None, async |tx| {
+        match requalify(tx, machine_id, init_timeout, run).await? {
+            Some(locked) if !locked.intent_pending => {}
+            _ => return Ok(false),
+        }
+        let intent = TerminationIntent {
+            run_id: run.id,
+            action: TerminalAction::Fail,
+            reason: Some(&run.error),
+            result_prefix: None,
+        };
+        let outcome = store_intent(tx, &intent).await?;
+        Ok(matches!(outcome, IntentOutcome::Recorded(_)))
     })
     .await
 }

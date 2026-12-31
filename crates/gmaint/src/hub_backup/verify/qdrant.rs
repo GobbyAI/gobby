@@ -4,11 +4,11 @@ use gobby_core::child::{CancelSignal, ProviderEnvironment};
 use reqwest::{Client, StatusCode, header::HeaderValue, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep_until};
 use uuid::Uuid;
 
 use super::{
-    StagedArtifacts, VerifyContext, check_cancel,
+    ProofFailure, ProofStage, StagedArtifacts, VerifyContext, check_cancel,
     containers::{
         CONTROL_LIMIT, Container, DISPOSABLE, RUN_ID, absent, complete_id, run, settled,
         verify_image,
@@ -52,10 +52,9 @@ pub(super) async fn verify(
         };
         let result = restore(context, artifacts.get(snapshot)?, name, count, digest).await;
         if let Err(error) = result {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("Qdrant restore verification failed for collection {name}: {error}"),
-            ));
+            let message =
+                format!("Qdrant restore verification failed for collection {name}: {error}");
+            return Err(ProofFailure::with_context(error, message));
         }
         counts.insert(name.clone(), json!(count));
         digests.insert(name.clone(), json!(digest));
@@ -81,7 +80,9 @@ async fn restore(
         (KEY.into(), key.clone().into()),
         (TELEMETRY.into(), "true".into()),
     ]);
-    let network = Network::start(context).await?;
+    let network = Network::start(context)
+        .await
+        .map_err(|error| ProofFailure::at(ProofStage::Start, error))?;
     if let Err(error) = check_cancel(context.cancel) {
         return settled(Err(error), network.remove().await);
     }
@@ -100,26 +101,41 @@ async fn restore(
             TELEMETRY,
             "--user",
             "0",
+            "--entrypoint",
+            "/qdrant/qdrant",
         ],
         &["--snapshot", &snapshot],
         env,
     )
     .await;
     let (container, started) = launch.map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "{error}; scratch network {} may remain because container absence is unconfirmed",
-                network.name,
-            ),
+        let message = format!(
+            "{error}; scratch network {} may remain because container absence is unconfirmed",
+            network.name,
+        );
+        ProofFailure::at(
+            ProofStage::Start,
+            ProofFailure::with_context(error, message),
         )
     })?;
     let result = async {
-        started?;
-        let settings = container.network_settings().await?;
-        let port = checked_port(&settings, &network)?;
-        let endpoint = Endpoint::new(port, &key, context.cancel)?;
-        endpoint.ready().await?;
+        started.map_err(|error| ProofFailure::at(ProofStage::Start, error))?;
+        let port = verified_port(&container, &network, CONTROL_LIMIT).await?;
+        let endpoint = Endpoint::new(port, &key, context.cancel)
+            .map_err(|error| ProofFailure::at(ProofStage::Readiness, error))?;
+        endpoint
+            .ready(async |limit| {
+                let current = verified_port(&container, &network, limit).await?;
+                if current != port {
+                    return Err(ProofFailure::at(
+                        ProofStage::Binding,
+                        invalid("scratch Qdrant binding changed during readiness"),
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|error| ProofFailure::at(ProofStage::Readiness, error))?;
         endpoint.compare(name, count, digest).await
     }
     .await;
@@ -134,6 +150,18 @@ async fn restore(
         )),
     };
     settled(result, cleanup)
+}
+
+async fn verified_port(
+    container: &Container<'_>,
+    network: &Network<'_>,
+    limit: Duration,
+) -> io::Result<u16> {
+    let settings = container
+        .network_settings(limit)
+        .await
+        .map_err(|error| ProofFailure::at(ProofStage::Binding, error))?;
+    checked_port(&settings, network).map_err(|error| ProofFailure::at(ProofStage::Binding, error))
 }
 
 fn checked_port(settings: &Value, network: &Network<'_>) -> io::Result<u16> {
@@ -364,23 +392,44 @@ impl<'a> Endpoint<'a> {
         })
     }
 
-    async fn ready(&self) -> io::Result<()> {
+    async fn ready(
+        &self,
+        mut check_binding: impl AsyncFnMut(Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(120);
-        while Instant::now() < deadline {
+        loop {
             check_cancel(self.cancel)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             let response = self
                 .client
                 .get(format!("{}/readyz", self.base))
                 .header("api-key", &self.key)
+                .timeout(remaining.min(HTTP_LIMIT))
                 .send()
                 .await;
             match response {
                 Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE => {}
-                Err(error) if error.is_connect() => {}
-                _ => return Err(io::Error::other("scratch Qdrant readiness request failed")),
+                Ok(response) => {
+                    return Err(ProofFailure::http(
+                        ProofStage::Readiness,
+                        response.status(),
+                        "scratch Qdrant readiness request failed",
+                    ));
+                }
+                Err(error) if error.is_connect() || error.is_timeout() || error.is_request() => {}
+                Err(_) => return Err(io::Error::other("scratch Qdrant readiness request failed")),
             }
-            sleep(Duration::from_millis(250)).await;
+            sleep_until(deadline.min(Instant::now() + Duration::from_millis(250))).await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            check_cancel(self.cancel)?;
+            check_binding(remaining.min(HTTP_LIMIT)).await?;
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -396,31 +445,37 @@ impl<'a> Endpoint<'a> {
     }
 
     async fn compare(&self, name: &str, count: u64, expected_digest: &str) -> io::Result<()> {
-        let actual = self.count(name).await?;
+        let count_error = |error| ProofFailure::at(ProofStage::Count, error);
+        let scroll_error = |error| ProofFailure::at(ProofStage::Scroll, error);
+        let actual = self.count(name).await.map_err(count_error)?;
         if actual != count {
-            return Err(invalid(format!("expected {count} points, got {actual}")));
+            return Err(count_error(invalid(format!(
+                "expected {count} points, got {actual}"
+            ))));
         }
         let mut hashes = Vec::new();
         let mut offset = Value::Null;
         let mut previous = None;
         loop {
-            let page = self.post(name, "scroll", json!({"limit": PAGE_SIZE, "offset": offset, "with_payload": true, "with_vector": true})).await?;
+            let page = self.post(name, "scroll", json!({"limit": PAGE_SIZE, "offset": offset, "with_payload": true, "with_vector": true})).await.map_err(scroll_error)?;
             let page: Page = serde_json::from_value(page)
-                .map_err(|_| invalid("invalid scratch Qdrant scroll page"))?;
-            let next = Offset::parse(&page.next_page_offset)?;
+                .map_err(|_| scroll_error(invalid("invalid scratch Qdrant scroll page")))?;
+            let next = Offset::parse(&page.next_page_offset).map_err(scroll_error)?;
             if page.points.len() > PAGE_SIZE
                 || page.points.len() as u64 > count - hashes.len() as u64
                 || next.is_some() && (page.points.is_empty() || next <= previous)
             {
-                return Err(invalid(
+                return Err(scroll_error(invalid(
                     "scratch Qdrant scroll exceeded its bounds or did not advance",
-                ));
+                )));
             }
-            hashes
-                .try_reserve(page.points.len())
-                .map_err(|_| io::Error::other("could not reserve scratch Qdrant point hashes"))?;
+            hashes.try_reserve(page.points.len()).map_err(|_| {
+                scroll_error(io::Error::other(
+                    "could not reserve scratch Qdrant point hashes",
+                ))
+            })?;
             for point in &page.points {
-                hashes.push(qdrant_point_digest(point)?);
+                hashes.push(qdrant_point_digest(point).map_err(scroll_error)?);
             }
             offset = page.next_page_offset;
             previous = next;
@@ -428,12 +483,15 @@ impl<'a> Endpoint<'a> {
                 break;
             }
         }
-        if hashes.len() as u64 != count || self.count(name).await? != count {
-            return Err(invalid("scratch Qdrant count changed during verification"));
+        if hashes.len() as u64 != count || self.count(name).await.map_err(count_error)? != count {
+            return Err(count_error(invalid(
+                "scratch Qdrant count changed during verification",
+            )));
         }
         if aggregate_digest(&mut hashes) != expected_digest {
-            return Err(invalid(
-                "source content digest differs from scratch Qdrant inventory",
+            return Err(ProofFailure::at(
+                ProofStage::Digest,
+                invalid("source content digest differs from scratch Qdrant inventory"),
             ));
         }
         Ok(())
@@ -487,5 +545,33 @@ impl<'a> Endpoint<'a> {
             .as_object_mut()
             .and_then(|envelope| envelope.remove("result"))
             .ok_or_else(|| invalid("missing scratch Qdrant response result"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::net::TcpListener;
+
+    #[tokio::test(start_paused = true)]
+    async fn readiness_stops_at_the_deadline_without_a_response() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let cancel = CancelSignal::new();
+        let endpoint = Endpoint::new(listener.local_addr()?.port(), "fixture-key", &cancel)?;
+        let started = Instant::now();
+        let ready = endpoint.ready(async |_| Ok(()));
+        tokio::pin!(ready);
+        let (_silent_peer, _) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            result = &mut ready => panic!("readiness finished before connecting: {result:?}"),
+        };
+        let error = tokio::time::timeout(Duration::from_secs(121), ready)
+            .await
+            .expect("one request cannot extend the readiness deadline")
+            .expect_err("a silent peer cannot become ready");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() >= Duration::from_secs(120));
+        Ok(())
     }
 }

@@ -65,6 +65,10 @@ pub struct WorkspaceRecord {
     #[cfg(unix)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal_witness: Option<gobby_core::checkout_admission::removal::Witness>,
+    /// Retained stale registration and branch policy for a pending missing-worktree removal.
+    #[cfg(unix)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_removal: Option<gobby_core::checkout_admission::removal::StaleRemovalIntent>,
 }
 
 impl WorkspaceRecord {

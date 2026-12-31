@@ -309,6 +309,8 @@ fn with_provider_variables() -> Result<Files> {
 
 #[tokio::test]
 async fn an_endpoint_chat_gets_the_endpoints_credential_and_no_other() -> Result<()> {
+    let base = BASE.parse::<http::Uri>()?;
+    let host = base.host().context("endpoint fixture host")?;
     for (key, token) in [(Some(KEY), KEY), (None, NO_ENDPOINT_KEY)] {
         let mut files = with_provider_variables()?;
         let _endpoints = Endpoints::serve(&mut files.port, key, false);
@@ -328,11 +330,15 @@ async fn an_endpoint_chat_gets_the_endpoints_credential_and_no_other() -> Result
                 "GOBBY_SOURCE",
                 "HOME",
                 "MCP_TIMEOUT",
+                "NO_PROXY",
                 "PATH",
+                "no_proxy",
             ]
         );
         assert_eq!(env["ANTHROPIC_BASE_URL"], BASE);
         assert_eq!(env["ANTHROPIC_AUTH_TOKEN"], token);
+        assert_eq!(env["NO_PROXY"], host);
+        assert_eq!(env["no_proxy"], host);
         assert!(!env.values().any(|value| value.contains("daemon-")));
 
         let model = process.model.context("a model")?;
@@ -448,6 +454,85 @@ async fn configured_endpoint_is_checked_again_for_each_process() -> Result<()> {
 }
 
 #[tokio::test]
+async fn checked_http_endpoints_bypass_the_proxy_at_the_numeric_host() -> Result<()> {
+    const HTTP: &str = "http://localhost:9123/v1";
+    const PROXY: &str = "http://forwarder.fixture.test";
+    let cases = [
+        (
+            Some(HTTP),
+            [Some("localhost,internal.test"), Some("other.test")],
+            [
+                Some("localhost,internal.test,127.0.0.1"),
+                Some("other.test,127.0.0.1"),
+            ],
+        ),
+        (
+            Some(HTTP),
+            [Some("localhost"), None],
+            [Some("localhost,127.0.0.1"), Some("localhost,127.0.0.1")],
+        ),
+        (
+            Some(HTTP),
+            [None, Some("localhost")],
+            [Some("localhost,127.0.0.1"), Some("localhost,127.0.0.1")],
+        ),
+        (
+            Some(HTTP),
+            [None, None],
+            [Some("127.0.0.1"), Some("127.0.0.1")],
+        ),
+        (
+            Some("http://[::1]:9123/v1"),
+            [None, None],
+            [Some("::1"), Some("::1")],
+        ),
+        (Some(HTTP), [None, Some("*")], [Some("*"), Some("*")]),
+        (
+            Some("https://127.0.0.1:9123/v1"),
+            [Some("localhost"), None],
+            [Some("localhost"), None],
+        ),
+        (None, [None, Some("localhost")], [None, Some("localhost")]),
+    ];
+    let mut files = Files::new()?;
+    files.ambient("HTTP_PROXY", PROXY);
+    let endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    for (base, exclusions, expected) in cases {
+        let names = ["NO_PROXY", "no_proxy"];
+        for (name, value) in names.into_iter().zip(exclusions) {
+            match value {
+                Some(value) => files.ambient(name, value),
+                None => {
+                    files.port.ambient.remove(name);
+                }
+            }
+        }
+        let launch = match base {
+            Some(base) => {
+                endpoints.configure(base, Some(KEY));
+                files.launch_on("endpoint:fixture")
+            }
+            None => files.launch(),
+        };
+        let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+        let env = child(&process);
+        if base == Some(HTTP) {
+            assert_eq!(
+                env.get("ANTHROPIC_BASE_URL").map(String::as_str),
+                Some(BASE)
+            );
+        }
+        assert_eq!(env.get("HTTP_PROXY").map(String::as_str), Some(PROXY));
+        assert_eq!(
+            names.map(|name| env.get(name).map(String::as_str)),
+            expected,
+            "{base:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_disabled_policy_names_no_settings_file() -> Result<()> {
     let files = Files::new()?;
     let headless = files.at("other-gobby-home/settings/headless.json");
@@ -474,7 +559,7 @@ async fn marked_daemon_secrets_never_reach_the_child() -> Result<()> {
         "XAI_API_KEY",
         "FACTORY_API_KEY",
         "GEMINI_API_KEY",
-        "HTTPS_PROXY",
+        "CLAUDE_CODE_UNLISTED_SECRET",
         "UNLISTED",
     ] {
         files.ambient(name, MARK);
@@ -502,6 +587,65 @@ async fn marked_daemon_secrets_never_reach_the_child() -> Result<()> {
     assert_eq!(env["ANTHROPIC_API_KEY"], "for-claude");
     assert_eq!(env["CLAUDE_CODE_OAUTH_TOKEN"], "sign-in");
     assert_eq!(env["MCP_TIMEOUT"], "120000");
+    Ok(())
+}
+
+#[tokio::test]
+async fn plain_and_endpoint_chats_keep_only_named_proxy_and_certificate_inputs() -> Result<()> {
+    const PASSPHRASE: &str = "synthetic-client-passphrase";
+    let inputs = [
+        ("HTTP_PROXY", "http://upper-http.fixture.test"),
+        ("HTTPS_PROXY", "http://upper-https.fixture.test"),
+        ("ALL_PROXY", "http://upper-all.fixture.test"),
+        ("NO_PROXY", "upper-bypass.fixture.test"),
+        ("http_proxy", "http://lower-http.fixture.test"),
+        ("https_proxy", "http://lower-https.fixture.test"),
+        ("all_proxy", "http://lower-all.fixture.test"),
+        ("no_proxy", "lower-bypass.fixture.test"),
+        ("NODE_EXTRA_CA_CERTS", "/fixture/node-ca.pem"),
+        ("SSL_CERT_FILE", "/fixture/ca.pem"),
+        ("SSL_CERT_DIR", "/fixture/certificates"),
+        ("CLAUDE_CODE_CLIENT_CERT", "/fixture/client.pem"),
+        ("CLAUDE_CODE_CLIENT_KEY", "/fixture/client-key.pem"),
+        ("CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", PASSPHRASE),
+    ];
+    let mut files = Files::new()?;
+    for (name, value) in inputs {
+        files.ambient(name, value);
+    }
+    files.ambient("CLAUDE_CODE_UNLISTED_SECRET", "unlisted-fixture");
+    let _endpoints = Endpoints::serve(&mut files.port, Some(KEY), false);
+    let base = BASE.parse::<http::Uri>()?;
+    let host = base.host().context("endpoint fixture host")?;
+    for (launch, checked_http) in [
+        (files.launch(), false),
+        (files.launch_on("endpoint:fixture"), true),
+    ] {
+        let process = files.start(&launch).await.map_err(anyhow::Error::msg)?;
+        let env = child(&process);
+        for (name, value) in inputs {
+            if checked_http && matches!(name, "NO_PROXY" | "no_proxy") {
+                assert_eq!(env[name], format!("{value},{host}"), "{name}");
+            } else {
+                assert!(
+                    env.get(name).is_some_and(|actual| actual == value),
+                    "{name}"
+                );
+            }
+        }
+        assert!(!env.contains_key("CLAUDE_CODE_UNLISTED_SECRET"));
+        let arguments = format!(
+            "{:?} {} {:?}",
+            process.cli_path, process.mcp_servers, process.settings
+        );
+        assert!(!arguments.contains(PASSPHRASE));
+    }
+
+    let mut files = Files::new()?;
+    files.ambient("SSL_CERT_FILE", "");
+    let env = child(&files.started().await?);
+    assert!(!env.contains_key("SSL_CERT_FILE"));
+    assert!(!env.contains_key("SSL_CERT_DIR"));
     Ok(())
 }
 

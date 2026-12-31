@@ -96,5 +96,7 @@ def test_normalize_transcript_records_collapses_consecutive_droid_todo_snapshots
     normalized = normalize_transcript_records(records, "droid")
 
     assert normalized == first_snapshot + [separator] + non_consecutive_repeat + different_snapshot
-    assert [record.index for record in normalized] == [0, 1, 4, 5, 6, 7, 8]
+    messages = [record for record in normalized if isinstance(record, ParsedMessage)]
+    assert messages == normalized
+    assert [message.index for message in messages] == [0, 1, 4, 5, 6, 7, 8]
     assert normalize_transcript_records(records, "codex") == records

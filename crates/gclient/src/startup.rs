@@ -17,7 +17,7 @@ const HEALTH_PATH: &str = "/api/health";
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 const USAGE: &str = "Usage: gclient [--project PROJECT] [--node NODE] [--workspace WORKSPACE] \
      [--daemon-url URL] [--token-file PATH] [--frame-delivery auto|direct|proxy] \
-     [--no-mouse] [--version]\nCommand mode: gclient help";
+     [--no-mouse] [--version]\nCommand mode: gclient help\nReset pane wakes: gclient wakes reset [--json]";
 const FRAME_DELIVERY_USAGE: &str = "--frame-delivery requires auto, direct, or proxy";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -677,9 +677,11 @@ fn arm_session<B: ModeBackend>(
 }
 
 pub fn run() -> anyhow::Result<()> {
-    if std::env::args_os()
+    let mut invocation = std::env::args_os();
+    if invocation
         .next()
         .is_some_and(|program| crate::command::operator_dispatch::is_operator_program(&program))
+        || invocation.next().is_some_and(|verb| verb == "wakes")
     {
         let arguments: Vec<String> = std::env::args().skip(1).collect();
         std::process::exit(crate::command::operator_dispatch::dispatch(&arguments));

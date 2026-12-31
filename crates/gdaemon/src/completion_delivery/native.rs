@@ -18,6 +18,7 @@ use tokio::time::{Instant, sleep_until, timeout_at};
 use uuid::Uuid;
 
 use super::{OP_DEADLINE, RETRY, halted, run_of};
+use crate::wake_host::barrier_ids;
 
 const FAMILY: &str = "agents";
 const UNAVAILABLE: &str = "Native agent completion recovery is missing its runtime bindings";
@@ -140,17 +141,13 @@ impl NativeRecoveryStep for Recover {
         input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
-            let held = input
-                .outcome
-                .into_iter()
-                .flat_map(|outcome| &outcome.queued_session_ids)
-                .filter_map(|id| id.parse().ok())
-                .collect::<Vec<Uuid>>();
+            // The wake host holds the queued sessions. One that cannot be read cannot be held,
+            // so nobody is woken.
+            if let Some(outcome) = input.outcome {
+                barrier_ids(&outcome.queued_session_ids)?;
+            }
             let fence = self.delivery.capture();
-            let first = fence
-                .clone()
-                .scope(self.delivery.recover_except(&held))
-                .await;
+            let first = fence.clone().scope(self.delivery.recover()).await;
             let class = match first {
                 Ok(DeliveryResult::Settled) => return Ok(StepOutput::Done),
                 Err(error) if lost_authority(&error) => {
@@ -170,7 +167,6 @@ impl NativeRecoveryStep for Recover {
                 .send(Replay {
                     delivery: Arc::clone(&self.delivery),
                     fence,
-                    held,
                     due: Instant::now() + RETRY,
                 })
                 .map_err(|_| HookError::Ordinary {
@@ -184,7 +180,6 @@ impl NativeRecoveryStep for Recover {
 pub(super) struct Replay {
     delivery: Arc<NativeDelivery>,
     fence: FenceCapture,
-    held: Vec<Uuid>,
     due: Instant,
 }
 
@@ -207,7 +202,7 @@ pub(super) async fn retry(
                 let result = tokio::select! {
                     biased;
                     () = halted(&mut halt) => return,
-                    result = job.fence.clone().scope(job.delivery.recover_except(&job.held)) => result,
+                    result = job.fence.clone().scope(job.delivery.recover()) => result,
                 };
                 match result {
                     Ok(DeliveryResult::Settled) => pending = None,
@@ -287,7 +282,7 @@ impl NativeDelivery {
                 match self.settle_run(run, Some(handoff), deadline).await {
                     Err(error) if lost_authority(&error) => Err(error),
                     settled => {
-                        let wakes = self.dispatch_wakes(Some(run), &[], deadline).await?;
+                        let wakes = self.dispatch_wakes(Some(run), deadline).await?;
                         settled.map(|()| wakes)
                     }
                 }
@@ -295,21 +290,12 @@ impl NativeDelivery {
             .await
     }
 
-    #[cfg(test)]
     pub(super) async fn recover(&self) -> Result<DeliveryResult, TransactionError> {
-        self.recover_except(&[]).await
-    }
-
-    pub(super) async fn recover_except(
-        &self,
-        held: &[Uuid],
-    ) -> Result<DeliveryResult, TransactionError> {
-        self.recover_before(held, Instant::now() + RETRY).await
+        self.recover_before(Instant::now() + RETRY).await
     }
 
     pub(super) async fn recover_before(
         &self,
-        held: &[Uuid],
         deadline: Instant,
     ) -> Result<DeliveryResult, TransactionError> {
         timeout_at(
@@ -346,7 +332,7 @@ impl NativeDelivery {
                         failed = Err(error);
                     }
                 }
-                let wakes = self.dispatch_wakes(None, held, deadline).await?;
+                let wakes = self.dispatch_wakes(None, deadline).await?;
                 failed?;
                 Ok(wakes)
             }),
@@ -466,7 +452,6 @@ impl NativeDelivery {
     async fn dispatch_wakes(
         &self,
         run: Option<Uuid>,
-        held: &[Uuid],
         deadline: Instant,
     ) -> Result<DeliveryResult, TransactionError> {
         self.check_binding()?;
@@ -480,13 +465,12 @@ impl NativeDelivery {
                          JOIN agent_runs run ON run.id::text = m.metadata_json->>'completion_id'
                          WHERE s.machine_id = $1 AND {TERMINAL_RUN}
                            AND ($2::uuid IS NULL OR run.id = $2)
-                           AND NOT (s.id = ANY($3))
                            AND m.message_type = 'completion_notification' AND m.delivered_at IS NULL
                            AND m.from_session = m.to_session
                            AND m.metadata_json->'wake_requested' = 'true'::jsonb
                          ORDER BY m.sent_at, m.id"
                     ),
-                    &[&self.machine, &run, &held],
+                    &[&self.machine, &run],
                 )
                 .await
             })

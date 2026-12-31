@@ -23,7 +23,9 @@ use {
         stage_component_candidate, ComponentStageRequest,
     },
     gobby_core::installed_set::promotion::stamps::{workspace_bin_dir, WorkspaceMetadata},
-    gobby_core::installed_set::promotion::swap::{swap_staged_component, ComponentSwapRequest},
+    gobby_core::installed_set::promotion::swap::{
+        client_alias_matches_source, swap_staged_component, ComponentSwapRequest,
+    },
     gobby_core::installed_set::{self, native_bin_name, validate_identity, Identity, SET_MEMBERS},
     gobby_core::pid_file::{probe_daemon_lock, ProbeState},
     std::ffi::OsString,
@@ -85,7 +87,7 @@ const HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(31 * 60);
 
 /// What a cutover asks of this process and of the daemon that is running now.
 #[cfg(unix)]
-trait Host {
+pub(super) trait Host {
     /// A database variable of this process. Kept out of the context, whose `Debug` would print it.
     fn variable(&self, name: &str) -> Option<OsString>;
     /// Why this caller may not activate a daemon.
@@ -194,14 +196,11 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
     };
     #[cfg(unix)]
     {
-        let host = LiveHost {
-            // Start proves its working directory as the daemon's checkout.
-            context: OperatorContext {
-                cwd: options.root(context),
-                ..context.clone()
-            },
-            runtime: tokio::runtime::Handle::current(),
-        };
+        // Start proves its working directory as the daemon's checkout.
+        let host = LiveHost::new(OperatorContext {
+            cwd: options.root(context),
+            ..context.clone()
+        });
         let context = context.clone();
         tokio::task::spawn_blocking(move || report(cutover(&options, &context, &host)))
             .await
@@ -412,6 +411,8 @@ impl Target<'_> {
         if self.bin_dir.join(native_bin_name(name)).is_file()
             && fs::read_to_string(stamp)
                 .is_ok_and(|recorded| recorded.trim() == receipt.artifact_sha256)
+            && (name != "gclient"
+                || client_alias_matches_source(self.bin_dir, &receipt.artifact_sha256))
         {
             return Ok(false);
         }
@@ -475,6 +476,50 @@ fn ask_candidate(
         .map_err(|error| format!("could not run the candidate gdaemon: {error}"))?
         .block_on(start::oneshot(daemon, context, bootstrap, arguments, limit))
         .map(drop)
+}
+
+#[cfg(unix)]
+pub(super) fn prove_start(
+    daemon: &Path,
+    context: &OperatorContext,
+    bootstrap: &HubDatabaseBootstrap,
+    checkout: &Path,
+    staged: bool,
+    candidate_identity: Option<&str>,
+) -> Result<(), String> {
+    let mut proof = vec![
+        "start-proof".into(),
+        "--checkout".into(),
+        checkout.as_os_str().to_owned(),
+    ];
+    if staged {
+        proof.extend([OsString::from("--candidate"), daemon.as_os_str().to_owned()]);
+        if let Some(identity) = candidate_identity {
+            proof.extend([
+                OsString::from("--expected-identity"),
+                OsString::from(identity),
+            ]);
+        }
+    }
+    ask_candidate(daemon, context, bootstrap, proof, PROOF_TIMEOUT)
+}
+
+#[cfg(unix)]
+pub(super) fn guard_handoffs(
+    daemon: &Path,
+    context: &OperatorContext,
+    bootstrap: &HubDatabaseBootstrap,
+    wait: bool,
+) -> Result<(), String> {
+    let mut guard = vec!["handoff-guard".into()];
+    let (limit, remedy) = if wait {
+        guard.push("--wait".into());
+        (HANDOFF_WAIT_TIMEOUT, "")
+    } else {
+        (PROOF_TIMEOUT, "; re-run with --wait")
+    };
+    ask_candidate(daemon, context, bootstrap, guard, limit)
+        .map_err(|error| format!("{error}{remedy}"))
 }
 
 #[cfg(unix)]
@@ -574,28 +619,10 @@ fn cutover(
         .find_map(|(name, identity)| (name == "gdaemon").then_some(identity))
         .ok_or_else(|| refuse("the candidate gdaemon has no schema identity".into()))?;
     let daemon = tools.artifact("gdaemon");
-    let proof = vec![
-        "start-proof".into(),
-        "--checkout".into(),
-        root.into(),
-        "--candidate".into(),
-        daemon.clone().into(),
-        "--expected-identity".into(),
-        serde_json::to_string(&pin)
-            .map_err(|error| refuse(error.to_string()))?
-            .into(),
-    ];
-    ask_candidate(&daemon, context, &bootstrap, proof, PROOF_TIMEOUT).map_err(refuse)?;
+    let pin = serde_json::to_string(&pin).map_err(|error| refuse(error.to_string()))?;
+    prove_start(&daemon, context, &bootstrap, root, true, Some(&pin)).map_err(refuse)?;
     host.protected_runs(options.wait).map_err(refuse)?;
-    let mut guard: Vec<OsString> = vec!["handoff-guard".into()];
-    let (limit, remedy) = if options.wait {
-        guard.push("--wait".into());
-        (HANDOFF_WAIT_TIMEOUT, "")
-    } else {
-        (PROOF_TIMEOUT, "; re-run with --wait")
-    };
-    ask_candidate(&daemon, context, &bootstrap, guard, limit)
-        .map_err(|error| refuse(format!("{error}{remedy}")))?;
+    guard_handoffs(&daemon, context, &bootstrap, options.wait).map_err(refuse)?;
     // Again after the build, which spends the disk space that a generation needs.
     retained().map_err(refuse)?;
     catalog::check(&tools, &identity, host).map_err(refuse)?;
@@ -663,9 +690,19 @@ fn cutover(
 
 /// This process and the installed daemon. Lives on a blocking thread of `runtime`.
 #[cfg(unix)]
-struct LiveHost {
+pub(super) struct LiveHost {
     context: OperatorContext,
     runtime: tokio::runtime::Handle,
+}
+
+#[cfg(unix)]
+impl LiveHost {
+    pub(super) fn new(context: OperatorContext) -> Self {
+        Self {
+            context,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
 }
 
 #[cfg(unix)]

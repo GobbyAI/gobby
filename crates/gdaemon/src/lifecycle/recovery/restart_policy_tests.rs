@@ -210,6 +210,96 @@ async fn an_unsafe_or_failed_restart_step_leaves_it_unarmed() {
     }
 }
 
+/// The first and second queued child of the hold tests.
+const CHILDREN: [Uuid; 2] = [Uuid::from_u128(1), Uuid::from_u128(2)];
+
+/// Which of `CHILDREN` the host holds.
+fn held(host: &NativeAttentionHost) -> [bool; 2] {
+    CHILDREN.map(|child| host.turn_end_idle_held(child))
+}
+
+/// A classification that leaves the run of each session in `children` queued.
+fn queued(settled: bool, children: &[Uuid]) -> Answer {
+    Answer::Result(json!({
+        "settled": settled,
+        "session_recovery_safe": settled,
+        "excluded_session_ids": [],
+        "queued_run_ids": children,
+        "queued_session_ids": children,
+    }))
+}
+
+/// D-R3-24, D-R3-27: each complete barrier holds its queued children, whatever the restart
+/// step did. An incomplete one changes nothing, so an earlier hold outlasts it.
+#[tokio::test]
+async fn a_complete_barrier_holds_its_queued_children() {
+    let (fx, host) = policy_fixture(Gives::Ordinary);
+    run_round(&fx, first_round(), queued(false, &CHILDREN), false).await;
+    assert_eq!(held(&host), [false, false], "incomplete");
+    run_round(&fx, respawn_round(2), queued(true, &CHILDREN[..1]), true).await;
+    assert_eq!(held(&host), [true, false], "complete");
+    run_round(&fx, respawn_round(3), queued(false, &CHILDREN[1..]), false).await;
+    assert_eq!(held(&host), [true, false], "incomplete after a hold");
+    run_round(&fx, respawn_round(4), queued(true, &CHILDREN[1..]), true).await;
+    assert_eq!(held(&host), [false, true], "replaced");
+    run_round(&fx, respawn_round(5), clean(), true).await;
+    assert_eq!(held(&host), [false, false], "nothing queued");
+}
+
+/// A native classification that leaves the first child's run queued.
+struct QueuedChild {
+    settled: bool,
+}
+
+impl NativeRecoveryStep for QueuedChild {
+    fn run<'a>(
+        &'a self,
+        _ctx: &'a FamilyContext,
+        _input: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async move {
+            Ok(StepOutput::Outcome(BarrierOutcome {
+                settled: self.settled,
+                session_recovery_safe: self.settled,
+                queued_run_ids: vec![CHILDREN[0].to_string()],
+                queued_session_ids: vec![CHILDREN[0].to_string()],
+                ..clean_outcome()
+            }))
+        })
+    }
+}
+
+fn every_start(slot: RecoverySlot, step: Arc<dyn NativeRecoveryStep>) -> Registration {
+    (slot, StepTiming::EveryStart, step)
+}
+
+/// D-R3-24: the native round without a worker sets the hold by the same rule.
+#[tokio::test]
+async fn a_native_round_holds_its_queued_children() {
+    for settled in [false, true] {
+        let (fx, host) = policy_driver(
+            RECOVERY_ORDER,
+            vec![
+                every_start(
+                    RecoverySlot::HookInboxDrain,
+                    probe(RecoverySlot::HookInboxDrain, Gives::Drain),
+                ),
+                every_start(
+                    RecoverySlot::HookBarrierClassification,
+                    Arc::new(QueuedChild { settled }),
+                ),
+            ],
+        );
+        let round = fx
+            .driver
+            .run_native_round(&FakeRow::default(), 1, None, || true)
+            .await
+            .expect("the native round executes");
+        assert!(round.is_some(), "the native round finishes");
+        assert_eq!(held(&host), [settled, false], "settled: {settled}");
+    }
+}
+
 /// The policy's state after round `round` began and nothing armed it.
 fn unarmed(round: u64) -> PolicySnapshot {
     PolicySnapshot { round, armed: None }

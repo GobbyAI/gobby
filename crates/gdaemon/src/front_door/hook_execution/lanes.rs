@@ -115,6 +115,8 @@ pub use tool::LaneToolServices;
 pub use tool_attribution::LaneShellLedger;
 #[cfg(test)]
 pub(crate) use turns::composer_without_worker;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use turns::linked_submit;
 pub use worktree::WorktreeLane;
 
 /// The handles serve hands every lane, inserted once by the hook door's install and cloned
@@ -838,8 +840,11 @@ mod terminal_repair_tests {
     struct Untouched;
 
     impl AutomaticTerminalRepair for Untouched {
-        fn repair<'a>(&'a self, _: &'a SessionRow) -> BoxFut<'a, Result<(), DomainError>> {
-            Box::pin(async { Ok(()) })
+        fn repair<'a>(
+            &'a self,
+            _: &'a SessionRow,
+        ) -> BoxFut<'a, Result<Option<String>, DomainError>> {
+            Box::pin(async { Ok(None) })
         }
     }
 

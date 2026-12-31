@@ -134,6 +134,82 @@ fn expansion_output_replays_the_recorded_cases() -> Result<()> {
     })
 }
 
+#[test]
+fn rewiring_legacy_output_preserves_declared_paths_with_two_checkouts() -> Result<()> {
+    database(async |client, pool| {
+        let sandbox = Temp::new()?;
+        let checkout = sandbox.0.join("repo");
+        let worktree = sandbox.0.join("worktree");
+        let sibling = sandbox.0.join("sibling");
+        fs::create_dir(&checkout)?;
+        fs::create_dir(&worktree)?;
+        fs::create_dir(&sibling)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sibling, checkout.join("linked"))?;
+        let outside = sibling.join("fixture.txt");
+        let paths = [
+            "src/valid.rs",
+            "../sibling/fixture.txt",
+            #[cfg(unix)]
+            "linked/fixture.txt",
+            outside.to_str().context("synthetic absolute declaration")?,
+        ];
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let (name, recording, sql) = WIRED;
+        let project = seed_case(&client, name, sql).await?;
+        let root = checkout.to_str().context("fixture checkout path")?;
+        let registered = client
+            .execute(
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 SELECT machine_id, $1::text::uuid, $2 FROM sessions WHERE id = $3::text::uuid",
+                &[&project, &root, &CALLER],
+            )
+            .await?;
+        assert_eq!(registered, 1);
+        let path = worktree.to_str().context("fixture worktree path")?;
+        let registered = client
+            .execute(
+                "INSERT INTO worktrees (id, project_id, machine_id, worktree_path)
+                 SELECT gen_random_uuid(), $1::text::uuid, machine_id, $2
+                 FROM sessions WHERE id = $3::text::uuid",
+                &[&project, &path, &CALLER],
+            )
+            .await?;
+        assert_eq!(registered, 1);
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let run = args["run_id"].as_str().context("run id")?;
+        client
+            .execute(
+                "UPDATE expansion_runs
+                 SET compiled_spec_json = jsonb_set(compiled_spec_json, '{tasks,0,affected_files}', $2)
+                 WHERE id = $1::text::uuid",
+                &[&run, &json!(paths)],
+            )
+            .await?;
+        let wired = registry
+            .call(OPS, WIRE, session_context(CALLER, project), args)
+            .await?;
+        assert_eq!(wired["wired"], 1);
+        let mut stored = rows(&client, "task_affected_files")
+            .await?
+            .into_iter()
+            .filter(|row| row["annotation_source"] == "expansion")
+            .map(|row| {
+                row["file_path"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("stored expansion path")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut expected = paths.map(str::to_owned);
+        stored.sort();
+        expected.sort();
+        assert_eq!(stored, expected);
+        Ok(())
+    })
+}
+
 /// `_affected_files.py:346-349,356-365`: a run that cannot be wired, and tasks that are skipped.
 #[test]
 fn wiring_reports_an_unusable_run_and_skipped_tasks() -> Result<()> {
@@ -222,6 +298,141 @@ fn expansion_output_tools_refuse_superseded_and_revoked_leases() -> Result<()> {
                 assert_eq!(output_rows(&client).await?, before, "{tool}");
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn admitted_session_can_read_another_projects_run_by_id() -> Result<()> {
+    database(async |client, pool| {
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let (name, recording, sql) = CASES[4];
+        let project = seed_case(&client, name, sql).await?;
+        assert_ne!(project, PROJECT);
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let admitted = session_context(CALLER, PROJECT);
+        for tool in [
+            "get_expansion_run",
+            "check_expansion_qa_result",
+            "validate_expansion_run",
+        ] {
+            let other_project = registry
+                .call(OPS, tool, admitted.clone(), args.clone())
+                .await?;
+            let target_project = registry
+                .call(OPS, tool, operator_context(Some(project)), args.clone())
+                .await?;
+            assert!(target_project.get("error").is_none(), "{tool}");
+            assert_eq!(other_project, target_project, "{tool}");
+        }
+        Ok(())
+    })
+}
+
+fn run_write_scope(
+    tool: &str,
+    (name, recording, sql): (&str, &str, &str),
+    assert_refused: impl FnOnce(bool),
+) -> Result<()> {
+    database(async move |client, pool| {
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let project = seed_case(&client, name, sql).await?;
+        assert_ne!(project, PROJECT);
+        let run_id: String = client
+            .query_one(
+                "SELECT id::text FROM expansion_runs WHERE project_id = $1::text::uuid",
+                &[&project],
+            )
+            .await?
+            .get(0);
+        let missing_id = Uuid::new_v4().to_string();
+        let mut args = parsed(recording)["invocation"]["arguments"].clone();
+        let unadmitted = ToolContext {
+            project_id: Some(project.to_owned()),
+            ..session_context(CALLER, PROJECT)
+        };
+        let before = output_rows(&client).await?;
+        args["run_id"] = json!(missing_id);
+        let missing = registry
+            .call(OPS, tool, unadmitted.clone(), args.clone())
+            .await;
+        assert_eq!(output_rows(&client).await?, before, "{tool}: {missing:?}");
+
+        args["run_id"] = json!(run_id);
+        let foreign = registry.call(OPS, tool, unadmitted, args).await;
+        assert_eq!(output_rows(&client).await?, before, "{tool}: {foreign:?}");
+        assert_eq!(
+            format!("{foreign:?}").replace(&run_id, "<run>"),
+            format!("{missing:?}").replace(&missing_id, "<run>"),
+            "{tool} discloses whether the run exists to an unadmitted dispatch"
+        );
+        assert_refused(foreign.is_err() || foreign.is_ok_and(|value| value.get("error").is_some()));
+        Ok(())
+    })
+}
+
+#[test]
+fn save_run_qa_requires_verified_dispatch_scope() -> Result<()> {
+    run_write_scope("save_expansion_qa_result", CASES[8], |refused| {
+        assert!(refused, "unadmitted dispatch must not save QA results");
+    })
+}
+
+#[test]
+fn wire_run_files_requires_verified_dispatch_scope() -> Result<()> {
+    run_write_scope(WIRE, WIRED, |refused| {
+        assert!(refused, "unadmitted dispatch must not wire files");
+    })
+}
+
+#[test]
+fn reset_run_output_requires_verified_dispatch_scope() -> Result<()> {
+    run_write_scope(RESET, RESET_RUN, |refused| {
+        assert!(refused, "unadmitted dispatch must not reset output");
+    })
+}
+
+#[test]
+fn admitted_session_can_write_another_projects_run_by_id() -> Result<()> {
+    database(async |client, pool| {
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let admitted = session_context(CALLER, PROJECT);
+
+        let (name, recording, sql) = CASES[8];
+        assert_ne!(seed_case(&client, name, sql).await?, PROJECT);
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let run_id = args["run_id"].as_str().context("recorded QA run ID")?;
+        let (previous, _) = stored_qa(&client, run_id).await?.context("seeded QA run")?;
+        assert_ne!(previous.as_ref(), Some(&args["qa_result"]));
+        let answer = registry
+            .call(
+                OPS,
+                "save_expansion_qa_result",
+                admitted.clone(),
+                args.clone(),
+            )
+            .await?;
+        assert_eq!(answer["run"]["run_id"], run_id);
+        let (saved, _) = stored_qa(&client, run_id).await?.context("saved QA run")?;
+        assert_eq!(saved.as_ref(), Some(&args["qa_result"]));
+
+        let (name, recording, sql) = WIRED;
+        assert_ne!(seed_case(&client, name, sql).await?, PROJECT);
+        let case = parsed(recording);
+        let args = case["invocation"]["arguments"].clone();
+        let before = rows(&client, "task_affected_files").await?;
+        let answer = registry.call(OPS, WIRE, admitted, args).await?;
+        assert_eq!(answer["wired"], case["response"]["result"]["wired"]);
+        let after = rows(&client, "task_affected_files").await?;
+        let added: Vec<&Value> = after.iter().filter(|row| !before.contains(row)).collect();
+        let expected = case["db_delta"][0]["recorded"]["added"]
+            .as_array()
+            .context("recorded file ownership")?;
+        assert_eq!(added, expected.iter().collect::<Vec<_>>());
+        assert_eq!(after.len(), before.len() + added.len());
         Ok(())
     })
 }

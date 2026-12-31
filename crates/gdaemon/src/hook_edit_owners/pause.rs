@@ -12,6 +12,8 @@ use tokio::sync::oneshot;
 /// Where a settlement parks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
+    /// A file mutation, before reading Git history for attribution.
+    HistoryRead,
     /// A shell settlement, after its scan of the checkout and before its transaction.
     Scanned,
     /// After a settlement whose claim budget ran out has rolled back, before its rerun.

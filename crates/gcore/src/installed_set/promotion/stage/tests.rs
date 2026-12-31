@@ -550,3 +550,203 @@ mod sweep {
         assert!(!missing.exists());
     }
 }
+
+#[cfg(windows)]
+mod windows_sweep {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_LIST_DIRECTORY, FILE_TRAVERSE};
+
+    use super::super::{StagingDirectory, sweep_stale_stages};
+    use crate::files_home::windows::nt;
+    use crate::windows_security::test_fixtures::{
+        assert_owner_only, dir_with_dacl, foreign_owned_dir, held_handle, junction,
+        with_group_default_owner,
+    };
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef";
+    const SWEEP_AGE: Duration = Duration::from_secs(60 * 60);
+
+    /// The owner is set explicitly: an elevated process may create for Administrators.
+    fn stage(bin_dir: &Path, name: &str) -> PathBuf {
+        let directory = bin_dir.join(name);
+        dir_with_dacl("owned stage", &directory, "D:P(A;;FA;;;OW)");
+        fs::write(directory.join("payload"), b"staged").unwrap();
+        directory
+    }
+
+    fn after_grace() -> SystemTime {
+        SystemTime::now() + SWEEP_AGE + Duration::from_secs(60)
+    }
+
+    #[test]
+    fn removes_only_stages_this_user_owns_older_than_the_sweep_age() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        let swept = [
+            stage(&bin_dir, &format!(".ghook.exe-staging-{HEX}")),
+            stage(&bin_dir, &format!(".gclient.exe-staging-{HEX}")),
+            stage(&bin_dir, &format!(".gobby-restore-{HEX}")),
+        ];
+        let foreign = bin_dir.join(format!(".gcode.exe-staging-{HEX}"));
+        foreign_owned_dir("foreign stage", &foreign);
+        fs::write(foreign.join("payload"), b"foreign").unwrap();
+        let kept = [
+            foreign,
+            // Not exactly 32 lowercase hex digits after the prefix.
+            stage(&bin_dir, ".gdaemon.exe-staging-0123"),
+            stage(
+                &bin_dir,
+                &format!(".gdaemon.exe-staging-{}", HEX.to_uppercase()),
+            ),
+            // Receipt backups and generations are never exec stages.
+            stage(&bin_dir, &format!(".release-receipt-backup-{HEX}")),
+            stage(&bin_dir, &format!(".unknown-staging-{HEX}")),
+            stage(&bin_dir, "generations"),
+        ];
+        let target = stage(root.path(), "outside");
+        let linked = bin_dir.join(format!(".gterm.exe-staging-{HEX}"));
+        junction("linked stage", &linked, &target);
+        let file = bin_dir.join(format!(".gmcp.exe-staging-{HEX}"));
+        fs::write(&file, b"file").unwrap();
+
+        assert_eq!(sweep_stale_stages(&bin_dir, SystemTime::now()).unwrap(), 0);
+        assert!(swept.iter().all(|directory| directory.exists()));
+
+        assert_eq!(
+            sweep_stale_stages(&bin_dir, after_grace()).unwrap(),
+            swept.len()
+        );
+        assert!(swept.iter().all(|directory| !directory.exists()));
+        assert!(
+            kept.iter()
+                .all(|directory| directory.join("payload").exists())
+        );
+        assert!(fs::symlink_metadata(&linked).is_ok());
+        assert_eq!(fs::read(target.join("payload")).unwrap(), b"staged");
+        assert_eq!(fs::read(&file).unwrap(), b"file");
+    }
+
+    #[test]
+    fn removal_of_a_deeply_nested_stage_needs_no_deep_stack() {
+        const LEVELS: usize = 4_000;
+        let root = tempfile::tempdir().unwrap();
+        let deep = stage(root.path(), "deep");
+        let access = FILE_LIST_DIRECTORY | FILE_TRAVERSE;
+        let name = nt::entry_name("d".as_ref()).unwrap();
+        // Built below held handles, because the full path is too long for the path functions.
+        let mut level = held_handle("deep stage", &deep, access);
+        for _ in 0..LEVELS {
+            level = nt::create_private_folder_at(&level, &name, access).unwrap();
+        }
+        drop(level);
+
+        let held = held_handle("deep stage", &deep, DELETE);
+        // Fewer than 70 bytes of stack for each level.
+        std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || nt::delete_tree(&held))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+
+        assert!(!deep.exists());
+    }
+
+    #[test]
+    fn removal_follows_the_checked_stage_and_never_its_name_or_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = stage(root.path(), "outside");
+        let checked = stage(root.path(), "checked");
+        fs::create_dir_all(checked.join("nested").join("deeper")).unwrap();
+        fs::write(checked.join("nested").join("payload"), b"nested").unwrap();
+        junction(
+            "nested link",
+            &checked.join("nested").join("link"),
+            &outside,
+        );
+
+        let held = held_handle("checked stage", &checked, DELETE);
+        let moved = root.path().join("moved");
+        fs::rename(&checked, &moved).unwrap();
+        let replacement = stage(root.path(), "checked");
+        nt::delete_tree(&held).unwrap();
+        drop(held);
+
+        assert!(!moved.exists());
+        assert_eq!(fs::read(replacement.join("payload")).unwrap(), b"staged");
+        assert_eq!(fs::read(outside.join("payload")).unwrap(), b"staged");
+    }
+
+    #[test]
+    fn a_staging_directory_is_owner_only_and_the_sweep_removes_it() {
+        let root = tempfile::tempdir().unwrap();
+        // The parent grants an inheritable entry that a new directory must not take.
+        let bin_dir = root.path().join("bin");
+        dir_with_dacl(
+            "shared bin directory",
+            &bin_dir,
+            "D:P(A;OICI;FA;;;OW)(A;OICI;FR;;;WD)",
+        );
+        let dropped = StagingDirectory::create(&bin_dir, "ghook.exe-staging").unwrap();
+        let path = dropped.path().to_owned();
+        assert_owner_only(&path);
+        fs::write(path.join("payload"), b"staged").unwrap();
+        drop(dropped);
+        assert!(!path.exists());
+
+        let mut kept = with_group_default_owner("staging default owner", || {
+            StagingDirectory::create(&bin_dir, "ghook.exe-staging").unwrap()
+        });
+        assert_owner_only(kept.path());
+        kept.keep_for_exec_scan();
+        let path = kept.path().to_owned();
+        drop(kept);
+        assert_eq!(sweep_stale_stages(&bin_dir, after_grace()).unwrap(), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_stage_that_others_may_read_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join(format!(".ghook.exe-staging-{HEX}"));
+        dir_with_dacl("shared stage", &shared, "D:P(A;;FA;;;OW)(A;;FR;;;WD)");
+
+        assert_eq!(sweep_stale_stages(root.path(), after_grace()).unwrap(), 0);
+        assert!(shared.exists());
+    }
+
+    #[test]
+    fn a_stage_whose_owner_cannot_be_read_is_kept_and_the_sweep_goes_on() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        fs::create_dir(&bin_dir).unwrap();
+        // DELETE and SYNCHRONIZE only, so READ_CONTROL is refused and cleanup still works.
+        let unreadable = bin_dir.join(format!(".gcode.exe-staging-{HEX}"));
+        dir_with_dacl("unreadable stage", &unreadable, "D:P(A;;0x110000;;;OW)");
+        let swept = stage(&bin_dir, &format!(".ghook.exe-staging-{HEX}"));
+
+        assert_eq!(sweep_stale_stages(&bin_dir, after_grace()).unwrap(), 1);
+        assert!(!swept.exists());
+        fs::remove_dir(&unreadable).unwrap();
+    }
+
+    #[test]
+    fn a_linked_bin_dir_is_refused_and_a_missing_one_sweeps_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let bin_dir = root.path().join("bin");
+        assert_eq!(sweep_stale_stages(&bin_dir, after_grace()).unwrap(), 0);
+        assert!(!bin_dir.exists());
+
+        let target = root.path().join("outside");
+        fs::create_dir(&target).unwrap();
+        let kept = stage(&target, &format!(".ghook.exe-staging-{HEX}"));
+        junction("linked bin directory", &bin_dir, &target);
+        assert!(sweep_stale_stages(&bin_dir, after_grace()).is_err());
+        assert!(kept.join("payload").exists());
+    }
+}

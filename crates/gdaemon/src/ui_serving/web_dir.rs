@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use gobby_core::vite_process::Environment;
 
-pub(super) fn package_from_env(environment: &Environment) -> Option<PathBuf> {
+pub(crate) fn package_from_env(environment: &Environment) -> Option<PathBuf> {
     super::string_env(environment, "GOBBY_PACKAGE_WEB_DIR")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())

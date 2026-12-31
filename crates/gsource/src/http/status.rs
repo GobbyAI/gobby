@@ -10,11 +10,15 @@ use serde_json::{Value, json};
 
 use super::branches::tracking_count;
 
-const STATUS_ARGS: &[&str] = &[
+/// Git arguments for the branch summary shared by local and node status.
+pub const BRANCH_STATUS_ARGS: &[&str] = &[
     "for-each-ref",
     "--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(upstream:track)",
     "refs/heads/",
 ];
+
+/// Maximum time budget for retrieving branch status.
+pub const BRANCH_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Return local Git metadata and counts supplied by trusted project state.
 pub async fn get_local_status(
@@ -33,8 +37,8 @@ async fn status_with_git(
 ) -> (StatusCode, Value) {
     let stdout = if let Some(checkout) = checkout.map(Path::to_path_buf) {
         let result = tokio::task::spawn_blocking(move || {
-            let args: Vec<_> = STATUS_ARGS.iter().map(OsString::from).collect();
-            git(&checkout, &args, Duration::from_secs(10))
+            let args: Vec<_> = BRANCH_STATUS_ARGS.iter().map(OsString::from).collect();
+            git(&checkout, &args, BRANCH_STATUS_TIMEOUT)
         })
         .await;
         match result {
@@ -79,15 +83,17 @@ async fn status_with_git(
     )
 }
 
+/// The checkout fields returned by the branch summary.
 #[derive(Default)]
-struct BranchStatus<'a> {
-    current: Option<&'a str>,
-    branch_count: usize,
-    ahead: Option<i64>,
-    behind: Option<i64>,
+pub struct BranchStatus<'a> {
+    pub current: Option<&'a str>,
+    pub branch_count: u64,
+    pub ahead: Option<i64>,
+    pub behind: Option<i64>,
 }
 
-fn parse_branch_status(stdout: &str) -> BranchStatus<'_> {
+/// Parse the branch status fields shared by local and node checkout reads.
+pub fn parse_branch_status(stdout: &str) -> BranchStatus<'_> {
     let mut status = BranchStatus::default();
     // Match Python's splitlines, which treats Unicode line separators as boundaries too.
     let lines = stdout.split([

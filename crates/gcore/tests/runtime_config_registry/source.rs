@@ -242,6 +242,12 @@ fn validate_entry(entry: &Json) -> Result<()> {
     let export = entry.at("machineExport").flag();
     let secrecy = entry.at("secrecy").text();
     ensure!(
+        entry
+            .get("rustOnly")
+            .is_none_or(|mark| *mark == Json::Bool(true)),
+        "{name}: rustOnly must be true. {REGENERATE}"
+    );
+    ensure!(
         visibility != "restricted" || !export,
         "{name}: restricted entry is machine-exported. {REGENERATE}"
     );

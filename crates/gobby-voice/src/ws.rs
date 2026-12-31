@@ -1,6 +1,8 @@
 //! The dormant Voice WebSocket port.
 
-use std::sync::Arc;
+use std::any::Any;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -8,8 +10,8 @@ use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use gobby_core::admission::Caller;
 use gobby_core::family::ConfigEpoch;
 use gobby_core::family::websocket::{
-    WsClaim, WsClaimPort, WsConnection, WsDisconnectReason, WsFamilyPorts, WsFrame, WsHandlerError,
-    WsLifecyclePort, WsSchedule,
+    WsClaim, WsClaimPort, WsConnection, WsConnectionId, WsDisconnectReason, WsFamilyPorts, WsFrame,
+    WsHandlerError, WsLifecyclePort, WsSchedule,
 };
 use gobby_core::route_family::BoxFut;
 use serde_json::{Map, Value, json};
@@ -66,14 +68,63 @@ pub enum VoiceDestination<'a> {
 pub struct VoiceTarget {
     /// Canonical conversation ID, used in responses to the requesting connection.
     pub conversation_id: String,
+    /// The resolved project that owns the room or observed session.
+    pub project_id: String,
     /// The conversation's resolved speech scope, independent of explicit CLI input routing.
     pub session_id: String,
     /// Attached session read from verified connection metadata by the owner.
     pub attached_session_id: Option<String>,
 }
 
+/// A routing target and an optional live admission supplied by its owner.
+pub struct VoiceAudioTarget {
+    target: VoiceTarget,
+    owner: Option<Box<dyn Any + Send + Sync>>,
+    defer_speech: bool,
+}
+
+impl VoiceAudioTarget {
+    pub fn new(target: VoiceTarget) -> Self {
+        Self {
+            target,
+            owner: None,
+            defer_speech: false,
+        }
+    }
+
+    pub fn with_owner<T: Any + Send + Sync>(
+        target: VoiceTarget,
+        owner: T,
+        defer_speech: bool,
+    ) -> Self {
+        Self {
+            target,
+            owner: Some(Box::new(owner)),
+            defer_speech,
+        }
+    }
+
+    /// The owner must admit the transcript before pending speech preferences take effect.
+    pub fn defers_speech(&self) -> bool {
+        self.defer_speech
+    }
+
+    pub fn target(&self) -> &VoiceTarget {
+        &self.target
+    }
+
+    pub fn owner<T: Any>(&self) -> Option<&T> {
+        self.owner.as_ref()?.downcast_ref()
+    }
+}
+
 /// The connection owner and the Voice operations available in this composition.
 pub trait VoiceWsHost: Send + Sync {
+    /// Whether this caller may control daemon-wide speech model preparation.
+    fn permits_model_controls(&self, _connection: &WsConnection) -> bool {
+        true
+    }
+
     /// Resolve the conversation and speech scope using verified connection ownership.
     /// The CLI target is handled separately, after transcription.
     fn resolve<'a>(
@@ -81,6 +132,19 @@ pub trait VoiceWsHost: Send + Sync {
         connection: &'a WsConnection,
         conversation_id: Option<&'a str>,
     ) -> BoxFut<'a, Option<VoiceTarget>>;
+
+    /// Capture any owner admission that must survive the transcription await.
+    fn resolve_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        conversation_id: Option<&'a str>,
+    ) -> BoxFut<'a, Option<VoiceAudioTarget>> {
+        Box::pin(async move {
+            self.resolve(connection, conversation_id)
+                .await
+                .map(VoiceAudioTarget::new)
+        })
+    }
 
     /// Read current Voice status for the requested intent without warming up.
     /// Return only public status fields and sanitized reasons.
@@ -109,6 +173,29 @@ pub trait VoiceWsHost: Send + Sync {
         text: &'a str,
     ) -> BoxFut<'a, Result<(), WsHandlerError>>;
 
+    /// Hand the capture back to its owner. `false` acknowledges a reported refusal.
+    fn submit_audio<'a>(
+        &'a self,
+        connection: &'a WsConnection,
+        admission: &'a VoiceAudioTarget,
+        destination: VoiceDestination<'a>,
+        request_id: &'a str,
+        text: &'a str,
+        _enable_speech: bool,
+    ) -> BoxFut<'a, Result<bool, WsHandlerError>> {
+        Box::pin(async move {
+            self.submit_transcript(
+                connection,
+                admission.target(),
+                destination,
+                request_id,
+                text,
+            )
+            .await
+            .map(|()| true)
+        })
+    }
+
     /// Check for idle Voice resources after an owner event releases speech state.
     fn unload_if_idle(&self);
 
@@ -116,7 +203,7 @@ pub trait VoiceWsHost: Send + Sync {
     /// `_broadcast_tts_status` does. A connection that refuses the frame is skipped.
     fn broadcast_to_conversation<'a>(
         &'a self,
-        conversation_id: &'a str,
+        target: &'a VoiceTarget,
         frame: Value,
     ) -> BoxFut<'a, ()>;
 }
@@ -131,6 +218,8 @@ pub struct VoiceWs {
     attached: Arc<AttachedSpeech>,
     service: Option<VoiceService>,
     config: Option<watch::Receiver<ConfigEpoch>>,
+    /// An authenticated client can opt into speech before its first chat exists.
+    pending_speech: Mutex<HashSet<WsConnectionId>>,
 }
 
 impl VoiceWs {
@@ -154,6 +243,7 @@ impl VoiceWs {
             attached,
             service,
             config: None,
+            pending_speech: Mutex::new(HashSet::new()),
         }
     }
 
@@ -171,8 +261,15 @@ impl VoiceWs {
 
     /// Release all reply scopes during family deactivation.
     pub fn drain(&self) {
+        self.pending_speech().clear();
         self.attached.drain();
         self.host.unload_if_idle();
+    }
+
+    fn pending_speech(&self) -> MutexGuard<'_, HashSet<WsConnectionId>> {
+        self.pending_speech
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Tell the whole conversation that speech stopped, after cancelling it.
@@ -182,9 +279,7 @@ impl VoiceWs {
             "conversation_id": target.conversation_id,
             "status": "idle",
         });
-        self.host
-            .broadcast_to_conversation(&target.conversation_id, frame)
-            .await;
+        self.host.broadcast_to_conversation(target, frame).await;
     }
 
     async fn handle_admitted(
@@ -193,19 +288,36 @@ impl VoiceWs {
         message_type: &str,
         frame: &Value,
     ) -> Result<(), WsHandlerError> {
-        let target = self
-            .host
-            .resolve(
-                connection,
-                frame.get("conversation_id").and_then(Value::as_str),
-            )
-            .await
-            .ok_or(WsHandlerError)?;
+        let requested = frame.get("conversation_id").and_then(Value::as_str);
+        if message_type == "voice_audio" {
+            let admission = self
+                .host
+                .resolve_audio(connection, requested)
+                .await
+                .ok_or(WsHandlerError)?;
+            let enable = !admission.defers_speech() && self.pending_speech().remove(&connection.id);
+            if enable {
+                self.attached
+                    .set_speech(connection.id, &admission.target().session_id, true)
+                    .await;
+            }
+            return self.audio(connection, &admission, frame).await;
+        }
+        let resolve_target = match message_type {
+            "voice_status_request" => false,
+            "voice_prepare" => frame.get("tts_enabled").and_then(Value::as_bool) == Some(true),
+            _ => true,
+        };
+        let target = if resolve_target {
+            self.host.resolve(connection, requested).await
+        } else {
+            None
+        };
         let (status, want_stt, want_tts) = match message_type {
-            "voice_audio" => return self.audio(connection, &target, frame).await,
             "tts_stop" => {
+                let target = target.as_ref().ok_or(WsHandlerError)?;
                 self.attached.stop(&target.session_id).await;
-                self.speech_idle(&target).await;
+                self.speech_idle(target).await;
                 return Ok(());
             }
             "voice_status_request" => (
@@ -216,15 +328,23 @@ impl VoiceWs {
             "voice_prepare" => {
                 let want_stt = frame.get("stt_enabled").and_then(Value::as_bool);
                 let want_tts = frame.get("tts_enabled").and_then(Value::as_bool);
+                // Model preparation is daemon-wide. Only an admitted target
+                // can subscribe this connection to that session's speech.
                 if want_tts == Some(true) {
-                    self.attached
-                        .set_speech(connection.id, &target.session_id, true)
-                        .await;
+                    if let Some(target) = &target {
+                        self.pending_speech().remove(&connection.id);
+                        self.attached
+                            .set_speech(connection.id, &target.session_id, true)
+                            .await;
+                    } else {
+                        self.pending_speech().insert(connection.id);
+                    }
                 }
                 self.host.prepare(want_stt, want_tts);
                 ("preparing", want_stt, want_tts)
             }
             "tts_pin" => {
+                target.as_ref().ok_or(WsHandlerError)?;
                 let pinned = frame
                     .get("pinned")
                     .and_then(Value::as_bool)
@@ -233,13 +353,23 @@ impl VoiceWs {
                 return Ok(());
             }
             "voice_mode_toggle" => {
+                if target.is_none() && requested.is_some_and(|id| !id.is_empty()) {
+                    return Err(WsHandlerError);
+                }
                 let enabled = frame
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.attached
-                    .set_speech(connection.id, &target.session_id, enabled)
-                    .await;
+                self.pending_speech().remove(&connection.id);
+                if let Some(target) = &target {
+                    self.attached
+                        .set_speech(connection.id, &target.session_id, enabled)
+                        .await;
+                } else if enabled {
+                    self.pending_speech().insert(connection.id);
+                } else {
+                    self.attached.disconnect(connection.id).await;
+                }
                 if enabled {
                     self.host.prepare(Some(false), Some(true));
                 } else {
@@ -247,7 +377,7 @@ impl VoiceWs {
                     // listening, so only it hears idle (named difference).
                     let idle = json!({
                         "type": "tts_status",
-                        "conversation_id": target.conversation_id,
+                        "conversation_id": target.as_ref().map(|target| target.conversation_id.as_str()).or(requested).unwrap_or_default(),
                         "status": "idle",
                     });
                     send(connection, idle).await?;
@@ -261,9 +391,17 @@ impl VoiceWs {
             }
             _ => return Err(WsHandlerError),
         };
-        let mut response = self.host.status(want_stt, want_tts);
+        let mut response = self.status(want_stt, want_tts).await?;
         response.insert("type".into(), json!("voice_status"));
-        response.insert("conversation_id".into(), json!(target.conversation_id));
+        let conversation = match message_type {
+            "voice_status_request" | "voice_prepare" => requested.unwrap_or_default(),
+            _ => target
+                .as_ref()
+                .map(|target| target.conversation_id.as_str())
+                .or(requested)
+                .unwrap_or_default(),
+        };
+        response.insert("conversation_id".into(), json!(conversation));
         response.insert("status".into(), json!(status));
         if message_type == "voice_status_request" {
             response.insert("request_id".into(), frame["request_id"].clone());
@@ -271,14 +409,28 @@ impl VoiceWs {
         send(connection, Value::Object(response)).await
     }
 
+    async fn status(
+        &self,
+        want_stt: Option<bool>,
+        want_tts: Option<bool>,
+    ) -> Result<Map<String, Value>, WsHandlerError> {
+        let host = Arc::clone(&self.host);
+        tokio::task::spawn_blocking(move || host.status(want_stt, want_tts))
+            .await
+            .map_err(|_| WsHandlerError)
+    }
+
     async fn audio(
         &self,
         connection: &WsConnection,
-        target: &VoiceTarget,
+        admission: &VoiceAudioTarget,
         frame: &Value,
     ) -> Result<(), WsHandlerError> {
-        self.attached.stop(&target.session_id).await;
-        self.speech_idle(target).await;
+        let target = admission.target();
+        if !admission.defers_speech() {
+            self.attached.stop(&target.session_id).await;
+            self.speech_idle(target).await;
+        }
         let request_id = frame
             .get("request_id")
             .and_then(Value::as_str)
@@ -295,7 +447,7 @@ impl VoiceWs {
             .await;
         };
         let Some(service) = self.service.as_ref() else {
-            let snapshot = self.host.status(Some(true), Some(false));
+            let snapshot = self.status(Some(true), Some(false)).await?;
             let reason = unavailable_reason(
                 snapshot.get("enabled").and_then(Value::as_bool),
                 snapshot.get("stt_enabled").and_then(Value::as_bool),
@@ -343,7 +495,11 @@ impl VoiceWs {
             )
             .await;
         };
-        let Some(bytes) = decode_audio(input, self.host.max_message_bytes()) else {
+        let max_message = connection
+            .sender
+            .inbound_message_limit()
+            .unwrap_or_else(|| self.host.max_message_bytes());
+        let Some(bytes) = decode_audio(input, max_message) else {
             return send(
                 connection,
                 audio_status(target, request_id, "error", Some(RECORDING_INVALID)),
@@ -432,23 +588,33 @@ impl VoiceWs {
             }),
         )
         .await?;
-        if self
+        let destination = destination(target, frame);
+        let enable_speech = admission.defers_speech()
+            && matches!(destination, VoiceDestination::Conversation { .. })
+            && self.pending_speech().contains(&connection.id);
+        match self
             .host
-            .submit_transcript(
+            .submit_audio(
                 connection,
-                target,
-                destination(target, frame),
+                admission,
+                destination,
                 request_id,
                 &text,
+                enable_speech,
             )
             .await
-            .is_err()
         {
-            return send(
-                connection,
-                audio_status(target, request_id, "error", Some(STT_FAILED)),
-            )
-            .await;
+            Ok(true) if enable_speech => {
+                self.pending_speech().remove(&connection.id);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return send(
+                    connection,
+                    audio_status(target, request_id, "error", Some(STT_FAILED)),
+                )
+                .await;
+            }
         }
         Ok(())
     }
@@ -471,6 +637,8 @@ impl WsClaimPort for VoiceWs {
                     .iter()
                     .any(|claim| claim.message_type == message_type)
                 || !frame.is_object()
+                || (!matches!(message_type, "voice_audio" | "tts_stop" | "tts_pin")
+                    && !self.host.permits_model_controls(connection))
             {
                 return Err(WsHandlerError);
             }
@@ -486,6 +654,7 @@ impl WsLifecyclePort for VoiceWs {
         _reason: WsDisconnectReason,
     ) -> BoxFut<'a, Result<(), WsHandlerError>> {
         Box::pin(async move {
+            self.pending_speech().remove(&connection.id);
             // Only this connection's listener leaves; a session that lost its last
             // listener has its speech retired first.
             if !matches!(connection.caller, Caller::BrowserConfined(_))

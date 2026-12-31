@@ -72,9 +72,7 @@ pub fn open_exclusive_binary(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         let (parent, name) = target(path)?.parent().map_err(path_error)?;
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Ok(fs::openat(parent, name, flags, Mode::RUSR | Mode::WUSR)?.into())
+        create_private_file(&parent, &name)
     }
     #[cfg(not(unix))]
     {
@@ -85,10 +83,25 @@ pub fn open_exclusive_binary(path: &Path) -> io::Result<File> {
 
 /// Makes the new file `path` in the backup, and its directory when that is missing.
 pub(super) fn create_artifact(root: &Path, path: &str) -> io::Result<File> {
-    let path = root.join(path);
     #[cfg(unix)]
-    open_backup_parent(parent_and_name(&path)?.0, true)?;
-    open_exclusive_binary(&path)
+    {
+        let (parent, stage_name) = parent_and_name(root)?;
+        let parent = open_backup_parent(parent, false)?;
+        let stage = fs::openat(parent, stage_name, DIR_FLAGS, Mode::empty())?;
+        private_staging(&stage)?;
+        let (directories, name) = parent_and_name(Path::new(path))?;
+        let directory = walk_directories(stage, directories, true, true)?;
+        trusted_directory(&directory, true)?;
+        create_private_file(&directory, name)
+    }
+    #[cfg(not(unix))]
+    open_exclusive_binary(&root.join(path))
+}
+
+#[cfg(unix)]
+fn create_private_file(parent: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<File> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    Ok(fs::openat(parent, name, flags, Mode::RUSR | Mode::WUSR)?.into())
 }
 
 pub fn file_digest(path: &Path) -> io::Result<(String, u64)> {
@@ -174,9 +187,25 @@ fn safe_artifact_path(path: &Path) -> bool {
 fn open_backup_parent(path: &Path, create: bool) -> io::Result<OwnedFd> {
     let path = std::path::absolute(path)?;
     let relative = path.strip_prefix("/").map_err(io::Error::other)?;
-    let mut current = fs::open("/", DIR_FLAGS, Mode::empty())?;
+    walk_directories(
+        fs::open("/", DIR_FLAGS, Mode::empty())?,
+        relative,
+        create,
+        false,
+    )
+}
+
+#[cfg(unix)]
+fn walk_directories(
+    mut current: OwnedFd,
+    relative: &Path,
+    create: bool,
+    check_permissions: bool,
+) -> io::Result<OwnedFd> {
     for component in relative.components() {
-        trusted_directory(&current, false)?;
+        if check_permissions {
+            trusted_directory(&current, false)?;
+        }
         let Component::Normal(name) = component else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -196,17 +225,16 @@ fn open_backup_parent(path: &Path, create: bool) -> io::Result<OwnedFd> {
             Err(error) => return Err(error.into()),
         };
     }
-    trusted_directory(&current, true)?;
     Ok(current)
 }
 
 #[cfg(unix)]
-fn trusted_directory(directory: &OwnedFd, direct_parent: bool) -> io::Result<fs::Stat> {
+fn trusted_directory(directory: &OwnedFd, private: bool) -> io::Result<()> {
     let stat = fs::fstat(directory)?;
     let owned = stat.st_uid == rustix::process::geteuid().as_raw();
     let shared_write = stat.st_mode & 0o022 != 0;
     // A trusted sticky ancestor (such as /tmp) protects entries owned by us or root.
-    let trusted = if direct_parent {
+    let trusted = if private {
         owned && !shared_write
     } else {
         (owned || stat.st_uid == 0) && (!shared_write || stat.st_mode & 0o1000 != 0)
@@ -217,10 +245,10 @@ fn trusted_directory(directory: &OwnedFd, direct_parent: bool) -> io::Result<fs:
             "untrusted backup parent",
         ));
     }
-    Ok(stat)
+    Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(unix)]
 fn private_staging(directory: &OwnedFd) -> io::Result<fs::Stat> {
     let stat = fs::fstat(directory)?;
     if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o7777 != 0o700 {
@@ -245,20 +273,52 @@ pub fn create_staging_directory(final_root: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(unix)]
+/// Inspect the destination without opening a backup claim or creating directories.
+pub fn backup_output_free_bytes(output: &Path) -> io::Result<u64> {
+    let output = std::path::absolute(output)?;
+    let (parent, name) = parent_and_name(&output)?;
+    if parent.components().any(|part| part == Component::ParentDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "backup output contains a parent traversal",
+        ));
+    }
+    for ancestor in parent.ancestors() {
+        let fd = match open_backup_parent(ancestor, false) {
+            Ok(fd) => fd,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if ancestor == parent {
+            require_absent(&fd, name)?;
+        }
+        let space = fs::fstatvfs(&fd)?;
+        return Ok(space.f_bavail.saturating_mul(space.f_frsize));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no existing backup output ancestor",
+    ))
+}
+
+#[cfg(unix)]
+fn require_absent(parent: &OwnedFd, name: &std::ffi::OsStr) -> io::Result<()> {
+    match fs::statat(parent, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "backup output exists",
+        )),
+    }
+}
+
+#[cfg(unix)]
 fn create_staging(final_root: &Path) -> io::Result<(PathBuf, OwnedFd, OwnedFd)> {
     let final_root = std::path::absolute(final_root)?;
     let (parent, name) = parent_and_name(&final_root)?;
     let fd = open_backup_parent(parent, true)?;
-    match fs::statat(&fd, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Err(Errno::NOENT) => {}
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "backup output exists",
-            ));
-        }
-    }
+    require_absent(&fd, name)?;
     let mut staging = std::ffi::OsString::from(".");
     staging.push(name);
     staging.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
@@ -281,6 +341,7 @@ pub(super) struct StagingBackup {
     path: PathBuf,
     parent: OwnedFd,
     directory: OwnedFd,
+    cleanup: bool,
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -291,7 +352,42 @@ impl StagingBackup {
             path,
             parent,
             directory,
+            cleanup: true,
         })
+    }
+
+    pub(super) fn retain(&mut self) {
+        self.cleanup = false;
+    }
+
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
+        let (parent, name) = parent_and_name(&path)?;
+        let parent = open_backup_parent(parent, false)?;
+        let directory = fs::openat(&parent, name, DIR_FLAGS, Mode::empty())?;
+        private_staging(&directory)?;
+        Ok(Self {
+            path,
+            parent,
+            directory,
+            cleanup: false,
+        })
+    }
+
+    pub(super) fn check_path(&self) -> io::Result<()> {
+        let (parent, name) = parent_and_name(&self.path)?;
+        let current = open_backup_parent(parent, false)?;
+        let held_parent = fs::fstat(&self.parent)?;
+        let named_parent = fs::fstat(&current)?;
+        let held = private_staging(&self.directory)?;
+        let named = fs::statat(current, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
+        if !same_object(&held_parent, &named_parent) || !same_object(&held, &named) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup staging changed during capture or publication",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -302,7 +398,8 @@ impl StagingBackup {
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 impl Drop for StagingBackup {
     fn drop(&mut self) {
-        if let Some(name) = self.path.file_name()
+        if self.cleanup
+            && let Some(name) = self.path.file_name()
             && let Err(error) = remove_held_directory(&self.parent, name, &self.directory)
             && error.kind() != io::ErrorKind::NotFound
         {
@@ -394,7 +491,7 @@ impl RetainedBackup {
         let final_root = std::path::absolute(final_root)?;
         let (parent, name) = parent_and_name(&final_root)?;
         let current = open_backup_parent(parent, false)?;
-        let parent_stat = trusted_directory(&self.parent, true)?;
+        let parent_stat = fs::fstat(&self.parent)?;
         let current_stat = fs::fstat(&current)?;
         let directory = private_staging(&self.directory)?;
         let named = fs::statat(&current, name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
@@ -427,47 +524,43 @@ pub(super) fn publish_with_parent_sync(
     final_root: &Path,
     sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
 ) -> Result<(), PublishError> {
-    let retained = rename_staged_backup(staging, final_root)?;
-    sync_parent(&retained.parent)
-        .map_err(|source| PublishError::PublishedParentSyncFailed { source, retained })
+    StagingBackup::open(staging)?.publish(final_root, sync_parent)
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn rename_staged_backup(staging: &Path, final_root: &Path) -> io::Result<RetainedBackup> {
-    let staging = std::path::absolute(staging)?;
-    let final_root = std::path::absolute(final_root)?;
-    let (parent, name) = parent_and_name(&final_root)?;
-    let (staging_parent, staging_name) = parent_and_name(&staging)?;
-    if staging_parent != parent || staging_name == name {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "backup staging must be a distinct sibling",
-        ));
+impl StagingBackup {
+    pub(super) fn publish(
+        &self,
+        final_root: &Path,
+        sync_parent: impl FnOnce(&OwnedFd) -> io::Result<()>,
+    ) -> Result<(), PublishError> {
+        let final_root = std::path::absolute(final_root)?;
+        let (parent, name) = parent_and_name(&final_root)?;
+        let (staging_parent, staging_name) = parent_and_name(&self.path)?;
+        if staging_parent != parent || staging_name == name {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backup staging must be a distinct sibling",
+            )
+            .into());
+        }
+        let retained = RetainedBackup {
+            parent: self.parent.try_clone()?,
+            directory: self.directory.try_clone()?,
+        };
+        fsync_tree(&self.directory)?;
+        self.check_path()?;
+        fs::renameat_with(
+            &self.parent,
+            staging_name,
+            &self.parent,
+            name,
+            fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)?;
+        sync_parent(&self.parent)
+            .map_err(|source| PublishError::PublishedParentSyncFailed { source, retained })
     }
-    let parent = open_backup_parent(parent, false)?;
-    let staged = fs::openat(&parent, staging_name, DIR_FLAGS, Mode::empty())?;
-    private_staging(&staged)?;
-    fsync_tree(&staged)?;
-    let held = private_staging(&staged)?;
-    trusted_directory(&parent, true)?;
-    let named = fs::statat(&parent, staging_name, fs::AtFlags::SYMLINK_NOFOLLOW)?;
-    if !same_object(&held, &named) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "backup staging changed before publication",
-        ));
-    }
-    fs::renameat_with(
-        &parent,
-        staging_name,
-        &parent,
-        name,
-        fs::RenameFlags::NOREPLACE,
-    )?;
-    Ok(RetainedBackup {
-        parent,
-        directory: staged,
-    })
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]

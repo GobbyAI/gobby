@@ -1,6 +1,6 @@
 """Hook timeout and additionalContext budget configuration."""
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StrictInt, field_validator
 
 # Mirrors ``POST_TIMEOUT`` in ``crates/ghook/src/transport.rs``. This is the only
 # hook deadline the daemon does not own: once it passes, ghook stops waiting and
@@ -59,7 +59,32 @@ def _require_context_limit_floor(value: int) -> int:
 
 
 class HookTimeoutConfig(BaseModel):
-    """Timeouts, additionalContext budgets and read limits for hook execution."""
+    """Hook execution limits and quarantine retention settings."""
+
+    quarantine_interval_seconds: int = Field(
+        default=3600,
+        ge=5,
+        le=31_536_000,
+        description="Seconds between node-local hook quarantine retention passes.",
+    )
+    quarantine_retention_seconds: int = Field(
+        default=86_400,
+        ge=1,
+        le=31_536_000,
+        description="Age in seconds before node-local quarantined hook files can be pruned.",
+    )
+    quarantine_scan_limit: int = Field(
+        default=100_000,
+        ge=1,
+        le=100_000,
+        description="Maximum entries examined per node-local hook quarantine retention pass.",
+    )
+    quarantine_sidecar_bytes: int = Field(
+        default=65_536,
+        ge=128,
+        le=1_048_576,
+        description="Maximum sidecar bytes read for each node-local hook quarantine record.",
+    )
 
     adapter_timeout: float = Field(
         default=26.0,
@@ -74,6 +99,12 @@ class HookTimeoutConfig(BaseModel):
         default=120,
         gt=0,
         description="Provider hook timeout in seconds emitted by supported installers.",
+    )
+    codex_thread_action_timeout_ms: int = Field(
+        default=5_000,
+        ge=500,
+        le=30_000,
+        description="Maximum duration in milliseconds for one Codex thread wake or stop action.",
     )
     hold_answer_margin_seconds: float = Field(
         default=30.0,
@@ -243,6 +274,22 @@ class HookTimeoutConfig(BaseModel):
             "hangs, a further proof starts none and the stored pane stays as it is. A change "
             "needs a daemon restart. Python does not read it."
         ),
+    )
+
+    hook_inbox_barrier_budget_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description="Seconds the native hook inbox barrier waits without progress.",
+    )
+    hook_inbox_barrier_hard_limit_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        description="Maximum seconds the native hook inbox barrier waits even with progress.",
+    )
+    hook_inbox_barrier_poll_ms: StrictInt = Field(
+        default=50,
+        ge=1,
+        description="Milliseconds between native hook inbox barrier polls.",
     )
 
     @field_validator("additional_context_limit")

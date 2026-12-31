@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use gobby_core::grant::deployment_token;
+use gobby_daemon::node_setup::config::{SERVICE_COMMAND_TIMEOUT_KEY, service_command_timeout};
 use gobby_runtime::config_write::{ConfigWrite, commit};
 use gobby_runtime::secrets::SecretStore;
 use gobby_runtime::validation::candidate::{ConfigPatch, SecretUpdate};
@@ -296,6 +297,36 @@ fn active_config_publishes_boot_live_change_and_restart_adoption() -> Result<()>
     );
     assert_eq!(state["active_values"][RESTART], 3);
     assert_eq!(state["pending_restart_keys"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn active_config_publishes_node_service_timeout_override() -> Result<()> {
+    let run = ready_database().context("active configuration test requires the isolated hub")?;
+    let fixture = ConfigFixture::new(&run)?;
+    let mut db = client(run.url())?;
+    let initial = fixture.write(0, &[("test_mode", "true")], Vec::new())?;
+
+    let mut daemon = boot(&fixture.root, "active-config-node-service-timeout");
+    fixture.ready(&mut daemon)?;
+    let changed = fixture.write(initial, &[(SERVICE_COMMAND_TIMEOUT_KEY, "4")], Vec::new())?;
+    assert_eq!(changed, initial + 1);
+
+    let state = fixture.wait_for_revision(&mut db, changed, Duration::from_secs(10))?;
+    let active_values = state["active_values"]
+        .as_object()
+        .context("active values")?;
+    assert_eq!(
+        service_command_timeout(Some(active_values))?,
+        Duration::from_secs(4)
+    );
+
+    let auth = fixture.authorization()?;
+    let (status, effective) = get_with_headers(fixture.root.ports.http, EFFECTIVE, &auth)
+        .context("effective service timeout response")?;
+    assert_eq!(status, 200);
+    assert_eq!(effective["revision"], changed);
+    assert_eq!(effective["config"][SERVICE_COMMAND_TIMEOUT_KEY], "4");
     Ok(())
 }
 

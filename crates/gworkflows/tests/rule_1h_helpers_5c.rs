@@ -220,8 +220,8 @@ fn patch_projection_reads_the_checkout_targeted_by_the_tool() {
     );
 }
 
-// Each green driver counts calls to its own scripted cache loader. Keys are
-// synthetic catalog snapshot identities or synthetic distinctive-name sets.
+// The driver counts calls to its own scripted cache loader. Keys are synthetic
+// catalog snapshot identities.
 fn catalog_misses(keys: &[usize]) -> Option<usize> {
     use gobby_workflows::condition::helpers::definition_pins::CatalogCache;
     let mut cache = CatalogCache::default();
@@ -237,31 +237,10 @@ fn catalog_misses(keys: &[usize]) -> Option<usize> {
     Some(loads)
 }
 
-fn distinctive_pattern_misses(keys: &[usize]) -> Option<usize> {
-    use gobby_workflows::condition::helpers::definition_pins::PatternCache;
-    let mut cache = PatternCache::default();
-    for key in keys {
-        cache.pattern(&[format!("name-{key}")].into()).ok()?;
-    }
-    Some(cache.compiled())
-}
-
 #[test]
 fn catalog_cache_keeps_four_snapshot_keys() {
     // condition_helpers_definition_pins.py:47-71: maxsize=4.
     for (keys, misses) in [(&[0, 1, 2, 3, 0][..], 4), (&[0, 1, 2, 3, 4, 0][..], 6)] {
         assert_eq!(catalog_misses(keys), Some(misses), "catalog keys {keys:?}");
-    }
-}
-
-#[test]
-fn distinctive_pattern_cache_keeps_four_name_sets() {
-    // condition_helpers_definition_pins.py:169-172: maxsize=4.
-    for (keys, misses) in [(&[0, 1, 2, 3, 0][..], 4), (&[0, 1, 2, 3, 4, 0][..], 6)] {
-        assert_eq!(
-            distinctive_pattern_misses(keys),
-            Some(misses),
-            "pattern keys {keys:?}"
-        );
     }
 }

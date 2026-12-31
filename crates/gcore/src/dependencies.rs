@@ -18,6 +18,8 @@ mod impeccable;
 mod node_tools;
 mod ocr;
 
+pub use ocr::status as ocr_dependency_status;
+
 const REQUIRED_ORDER: &[&str] = &["git", "node", "srt", "ocr", "impeccable", "docker_compose"];
 
 /// Inputs for collection from one installation. `srt` is supplied by the daemon's verifier.

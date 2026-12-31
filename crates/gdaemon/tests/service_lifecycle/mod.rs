@@ -22,6 +22,7 @@ use super::full_daemon::python_seed;
 mod auth;
 mod census;
 mod cron_gate;
+mod cron_output;
 mod listener;
 mod native_drain;
 mod native_endpoint_health;
@@ -73,9 +74,15 @@ def route_row(data):
         routes["hooks"] = sys.argv[2]
     if sys.argv[3]:
         routes["terminal_ws"] = "proxy"
+    if sys.argv[4]:
+        routes["cron"] = "native"
 
 
-update_bootstrap_yaml(Path(sys.argv[1]) / "bootstrap.yaml", route_row)
+home = Path(sys.argv[1])
+if sys.argv[4]:
+    # Native cron opens the output root only when the daemon home is private.
+    home.chmod(0o700)
+update_bootstrap_yaml(home / "bootstrap.yaml", route_row)
 "#;
 
 /// Always `Some`: a missing hub panics.
@@ -97,6 +104,7 @@ struct Case {
     seed_commands: Vec<Vec<&'static str>>,
     /// Omit the hooks override to exercise the daemon's default backend.
     hooks_backend: Option<RouteBackend>,
+    cron_native: bool,
     /// Seeds a run that every barrier drain leaves unresolved and whose fence cannot be recorded,
     /// so the native classification fails until the run is restored.
     spoil_fence: bool,
@@ -225,6 +233,7 @@ fn seed(case: Case) -> impl FnOnce(&SeedContext<'_>) -> Result<String, String> {
             } else {
                 ""
             })
+            .arg(if case.cron_native { "native" } else { "" })
             .current_dir(context.repo_root)
             .env("GOBBY_HOME", context.home)
             .env("GOBBY_TEST_PROTECT", "1")
