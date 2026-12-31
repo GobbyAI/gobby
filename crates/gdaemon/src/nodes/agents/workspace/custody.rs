@@ -1,23 +1,70 @@
-use std::os::fd::OwnedFd;
-use std::path::Path;
+//! Local custody of a managed workspace directory starts when its descriptor is opened.
+//! A record without a witness cannot reveal a replacement that predates that open.
 
-use anyhow::Result;
+use std::fs::File;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
 use gobby_core::checkout_paths::Target;
 
-use super::WorkspaceRecord;
+use super::{WorkspaceRecord, owned_workspace_path};
 
-pub struct HeldWorkspace(OwnedFd);
+/// The directory selected by a local workspace record, held until use.
+pub struct HeldWorkspace {
+    path: PathBuf,
+    directory: File,
+}
 
 impl HeldWorkspace {
-    pub fn open(_project_id: &str, workspace: &WorkspaceRecord, _home: &Path) -> Result<Self> {
-        Target::hold_root(&workspace.path)
-            .map(Self)
-            .map_err(|error| anyhow::anyhow!("hold workspace directory: {error:?}"))
+    pub fn open(project_id: &str, workspace: &WorkspaceRecord, home: &Path) -> Result<Self> {
+        ensure!(
+            workspace.path.is_absolute(),
+            "workspace path must be absolute"
+        );
+        let (mode, path) = owned_workspace_path(project_id, &workspace.path, home)?;
+        ensure!(
+            mode == workspace.mode,
+            "workspace path does not match its mode"
+        );
+        let directory = open_directory(&path)?;
+        if workspace.created
+            && let Some(witness) = &workspace.removal_witness
+        {
+            ensure!(
+                witness.names_held_checkout(&path, &directory),
+                "workspace directory does not match its creation witness"
+            );
+        }
+        let held = Self { path, directory };
+        held.check_name()?;
+        Ok(held)
     }
 
+    /// Return the original descriptor after confirming its canonical name at use.
     pub fn confirm(self) -> Result<OwnedFd> {
-        Ok(self.0)
+        self.check_name()?;
+        Ok(self.directory.into())
     }
+
+    fn check_name(&self) -> Result<()> {
+        let held = self.directory.metadata().context("stat held workspace")?;
+        let named = open_directory(&self.path)?
+            .metadata()
+            .context("stat workspace name")?;
+        ensure!(
+            (held.dev(), held.ino()) == (named.dev(), named.ino()),
+            "workspace path no longer names the held directory"
+        );
+        Ok(())
+    }
+}
+
+fn open_directory(path: &Path) -> Result<File> {
+    Target::hold_root(path)
+        .map(File::from)
+        .map_err(|error| anyhow::anyhow!("hold workspace directory: {error:?}"))
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Repository witness for a destructive effect, independent of the database lease.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
@@ -153,10 +154,22 @@ impl Witness {
     }
 
     pub fn names_checkout(&self, path: &Path) -> bool {
+        self.names_observed_checkout(path, || CheckoutIdentity::at_path(path))
+    }
+
+    /// Match the checkout identities against an already-held root directory.
+    pub fn names_held_checkout(&self, path: &Path, root: &File) -> bool {
+        self.names_observed_checkout(path, || CheckoutIdentity::observe(path, root))
+    }
+
+    fn names_observed_checkout(
+        &self,
+        path: &Path,
+        observe: impl FnOnce() -> Result<CheckoutIdentity, Unavailable>,
+    ) -> bool {
         parent_identity(path).is_ok_and(|parent| parent == self.parent)
             && self.checkout.as_ref().is_some_and(|checkout| {
-                CheckoutIdentity::at_path(path)
-                    .is_ok_and(|identity| identity.directory_ids() == checkout.ids)
+                observe().is_ok_and(|identity| identity.directory_ids() == checkout.ids)
             })
     }
 
