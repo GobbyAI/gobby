@@ -144,6 +144,9 @@ mod operator_dispatch;
 #[path = "worktrees_verbs.rs"]
 mod worktrees_verbs;
 
+#[path = "workspaces_verbs.rs"]
+mod workspaces_verbs;
+
 #[path = "outage_direct_input.rs"]
 mod outage_direct_input;
 
