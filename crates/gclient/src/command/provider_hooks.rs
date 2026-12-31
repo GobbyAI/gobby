@@ -1,4 +1,4 @@
-//! Offline install and removal of named provider hook components.
+//! Dormant entry point for named installer components.
 
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
@@ -12,6 +12,7 @@ use super::operator::OperatorOutput;
 use super::operator_dispatch::{not_ported, OperatorContext};
 
 mod files;
+mod ocr;
 mod toml_config;
 
 const INSTALL_INPUT_ERROR: &str =
@@ -107,6 +108,7 @@ impl Operation {
 
 struct Request {
     providers: Vec<Provider>,
+    ocr_count: usize,
     project: PathBuf,
     yes: bool,
     requires_unported_work: bool,
@@ -119,6 +121,7 @@ fn parse(
 ) -> Result<Request, OperatorOutput> {
     let mut request = Request {
         providers: Vec::new(),
+        ocr_count: 0,
         project: cwd.to_owned(),
         yes: false,
         requires_unported_work: false,
@@ -159,6 +162,7 @@ fn parse(
             ("--path", Some(path)) => {
                 request.project = cwd.join(path);
             }
+            ("ocr", None) if operation == Operation::Install => request.ocr_count += 1,
             ("git-hooks" | "rtk" | "impeccable", None) if operation == Operation::Uninstall => {
                 request.requires_unported_work = true;
             }
@@ -184,10 +188,11 @@ fn parse(
                 return Err(operation.usage("--embedding-provider requires --embedding-url."));
             }
         }
-        if request.providers.is_empty() && !no_interactive && !io::stdin().is_terminal() {
+        let no_components = request.providers.is_empty() && request.ocr_count == 0;
+        if no_components && !no_interactive && !io::stdin().is_terminal() {
             return Err(failure(INSTALL_INPUT_ERROR));
         }
-        if request.providers.is_empty() || embedding_provider.is_some() || embedding_url.is_some() {
+        if no_components || embedding_provider.is_some() || embedding_url.is_some() {
             return Err(not_ported(operation.name()));
         }
     } else if request.providers.is_empty() {
@@ -202,6 +207,16 @@ pub(super) async fn install(arguments: &[String], context: &OperatorContext) -> 
         Ok(request) => request,
         Err(output) => return output,
     };
+    if request.ocr_count != 0 {
+        // Mixed requests stay dormant until installer component composition is available.
+        if !request.providers.is_empty() {
+            return not_ported(operation.name());
+        }
+        if let Err(output) = require_installed(&context.gobby_home) {
+            return output;
+        }
+        return ocr::install(context, request.ocr_count).await;
+    }
     let settings = match load_settings(&context.gobby_home).await {
         Ok(settings) => settings,
         Err(output) => return output,
@@ -280,24 +295,26 @@ fn confirm_removal() -> bool {
     }
 }
 
-async fn load_settings(home: &Path) -> Result<ProviderHookSettings, OperatorOutput> {
-    let bin = home.join("bin");
-    let installed = bin.join(native_bin_name("gdaemon")).exists();
+fn require_installed(home: &Path) -> Result<(), OperatorOutput> {
+    let installed = home.join("bin").join(native_bin_name("gdaemon")).exists();
     let bootstrap = home.join("bootstrap.yaml");
     let operation = Operation::Install;
     match File::open(&bootstrap) {
-        Ok(_) if installed => {}
-        Ok(_) => return Err(operation.usage("Gobby is not installed; run `gobby install` first.")),
+        Ok(_) if installed => Ok(()),
+        Ok(_) => Err(operation.usage("Gobby is not installed; run `gobby install` first.")),
         Err(error) if error.kind() == io::ErrorKind::NotFound && !installed => {
-            return Err(operation.usage("Gobby is not installed; run `gobby install` first."));
+            Err(operation.usage("Gobby is not installed; run `gobby install` first."))
         }
-        Err(_) => {
-            return Err(operation.usage(&format!(
-                "This process cannot read {}. Run from an unsandboxed host shell; if the file is truly gone, run `gobby install` to restore it.",
-                bootstrap.display()
-            )));
-        }
+        Err(_) => Err(operation.usage(&format!(
+            "This process cannot read {}. Run from an unsandboxed host shell; if the file is truly gone, run `gobby install` to restore it.",
+            bootstrap.display()
+        ))),
     }
+}
+
+async fn load_settings(home: &Path) -> Result<ProviderHookSettings, OperatorOutput> {
+    require_installed(home)?;
+    let bin = home.join("bin");
     let daemon = Gdaemon::find(&bin, None).map_err(OperatorOutput::from_error)?;
     let reply = daemon
         .read(["provider-hook-settings"], &[])
