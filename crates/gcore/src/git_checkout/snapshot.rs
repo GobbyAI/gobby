@@ -60,6 +60,10 @@ impl HeldCheckoutGit {
         Ok(held)
     }
 
+    pub(super) fn identity(&self) -> &CheckoutIdentity {
+        &self.identity
+    }
+
     /// Open the checkout's own index for a bounded read by the caller. An absent index is normal.
     pub fn open_index(&self) -> io::Result<Option<File>> {
         self.confirm()?;
