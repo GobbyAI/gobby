@@ -10,6 +10,7 @@
 //! alternates, and the seam returns counts, booleans and names only, never object content.
 
 mod changes;
+mod checkpoint;
 mod snapshot;
 
 use std::borrow::Cow;
@@ -26,6 +27,7 @@ use crate::files_home::Identity;
 use crate::git_child::{run_git_in_held_directory, run_git_in_held_directory_capped};
 
 pub use changes::ChangedPath;
+pub use checkpoint::{CheckpointCommit, CheckpointTree, CheckpointView};
 pub use snapshot::HeldCheckoutGit;
 
 /// The status family's deadline, as Python's worktree status gives each command.

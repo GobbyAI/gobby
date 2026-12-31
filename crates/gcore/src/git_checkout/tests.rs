@@ -1,9 +1,61 @@
-use super::{AheadBehind, Checkout, HeldCheckoutGit, Unavailable};
+use super::{AheadBehind, Checkout, CheckpointView, HeldCheckoutGit, Unavailable};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[tokio::test]
+async fn checkpoint_view_keeps_the_index_and_new_objects_private() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let original_index = git(root, &["ls-files", "--stage", "-z"])?;
+    let original_head = git(root, &["rev-parse", "HEAD"])?;
+    fs::write(root.join("tracked.txt"), "checkpoint contents\n")?;
+    fs::write(root.join("untracked.txt"), "leave untracked\n")?;
+    let before = git(root, &["status", "--porcelain=v1", "-z"])?;
+
+    let mut view = CheckpointView::open(&held)
+        .await
+        .map_err(|_| anyhow::anyhow!("open the private checkpoint view"))?;
+    assert_eq!(view.status().await?, before);
+    let parent = view.head().await?;
+    assert_eq!(parent.as_str().as_bytes(), original_head.trim_ascii_end());
+    let old_tree = view.write_tree().await?;
+    view.stage_tracked().await?;
+    assert_eq!(view.status().await?, b"M  tracked.txt\0?? untracked.txt\0");
+    let new_tree = view.write_tree().await?;
+    assert_ne!(new_tree, old_tree);
+    let checkpoint = view
+        .commit_tree(&new_tree, &parent, "local checkpoint")
+        .await?;
+    assert_ne!(checkpoint, parent);
+
+    assert_eq!(git(root, &["ls-files", "--stage", "-z"])?, original_index);
+    assert_eq!(git(root, &["rev-parse", "HEAD"])?, original_head);
+    assert_eq!(git(root, &["status", "--porcelain=v1", "-z"])?, before);
+    assert!(git(root, &["cat-file", "-e", new_tree.as_str()]).is_err());
+    assert!(git(root, &["cat-file", "-e", checkpoint.as_str()]).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_view_refuses_a_replaced_checkout_marker() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let root = &fixture.worktree;
+    let held = HeldCheckoutGit::open(root, File::open(root)?)?;
+    let view = CheckpointView::open(&held)
+        .await
+        .map_err(|_| anyhow::anyhow!("open the private view before replacing the marker"))?;
+    let marker = root.join(".git");
+    let bytes = fs::read(&marker)?;
+    fs::rename(&marker, root.join("old-marker"))?;
+    fs::write(marker, bytes)?;
+
+    assert!(view.status().await.is_err());
+    Ok(())
+}
 
 /// A source checkout on `main` with one commit and `origin/main`, and a linked worktree on
 /// `feature` made from it.
