@@ -367,6 +367,7 @@ impl ExternalBackend {
     ) -> anyhow::Result<ToolChanges> {
         self.refresh_selected(project, server, budget, oauth_operator, None)
             .await
+            .map(|(changes, _)| changes)
     }
 
     /// Discover tools for a row already selected by the evaluation's project scope.
@@ -381,6 +382,20 @@ impl ExternalBackend {
         let budget = self.inventory_fixture_budget.unwrap_or(budget);
         self.refresh_selected(project, &row.name, budget, false, Some(&expected))
             .await
+            .map(|(changes, _)| changes)
+    }
+
+    pub(super) async fn refresh_inventory_as(
+        &self,
+        project: Uuid,
+        row: &ServerRow,
+        budget: Duration,
+        oauth_operator: bool,
+    ) -> anyhow::Result<Vec<CachedTool>> {
+        let expected = ServerIdentity::from(row);
+        self.refresh_selected(project, &row.name, budget, oauth_operator, Some(&expected))
+            .await
+            .map(|(_, tools)| tools)
     }
 
     async fn refresh_selected(
@@ -390,7 +405,7 @@ impl ExternalBackend {
         budget: Duration,
         oauth_operator: bool,
         expected: Option<&ServerIdentity>,
-    ) -> anyhow::Result<ToolChanges> {
+    ) -> anyhow::Result<(ToolChanges, Vec<CachedTool>)> {
         let deadline = Instant::now()
             .checked_add(budget)
             .context("invalid inventory budget")?;
@@ -413,7 +428,7 @@ impl ExternalBackend {
         let mut result = self.request(&request, &row, &fence, deadline).await?;
         redact(&mut result, &resolved.redactions);
         let inventory = inventory(result)?;
-        fence
+        let changes = fence
             .clone()
             .scope(
                 self.db
@@ -430,7 +445,8 @@ impl ExternalBackend {
                         Ok(changes)
                     }),
             )
-            .await
+            .await?;
+        Ok((changes, inventory))
     }
 
     pub async fn shutdown(&self) {
@@ -717,13 +733,21 @@ fn inventory(result: Value) -> anyhow::Result<Vec<CachedTool>> {
                 .get("name")
                 .and_then(Value::as_str)
                 .context("external MCP tool has no name")?;
+            let description = tool
+                .get("description")
+                .and_then(Value::as_str)
+                .map(|text| gobby_core::invisible_unicode::strip_invisible_unicode(text).0);
+            let input_schema = tool
+                .get("inputSchema")
+                .map(|schema| {
+                    gobby_workflows::templates::clean_untrusted_value(schema, false, false, true)
+                        .map(|(clean, _)| clean)
+                })
+                .transpose()?;
             Ok(CachedTool {
                 name: name.into(),
-                description: tool
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                input_schema: tool.get("inputSchema").cloned(),
+                description,
+                input_schema,
             })
         })
         .collect()

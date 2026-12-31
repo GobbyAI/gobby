@@ -221,8 +221,7 @@ fn an_unknown_command_gets_clicks_suggestion() {
 fn a_listed_command_without_a_native_verb_says_so() {
     let gobby = Gobby::new();
     for (arguments, subject) in [
-        (&["agents", "--help"][..], "agents"),
-        (&["pipelines", "list"], "pipelines"),
+        (&["pipelines", "list"][..], "pipelines"),
         (&["--config", "real.yaml", "status", "--help"], "--config"),
         (&["--config", "real.yaml", "lease", "--help"], "--config"),
         (&["--config", "real.yaml", "agents"], "--config"),

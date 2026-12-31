@@ -12,12 +12,13 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 /// Each operator verb, and the second words that another module than the group's own answers.
-const OPERATOR_VERBS: [&[&str]; 33] = [
+const OPERATOR_VERBS: [&[&str]; 34] = [
     &["comms"],
     &["config"],
     &["cron"],
     &["cutover"],
     &["datastores"],
+    &["files"],
     &["health"],
     &["hooks"],
     &["hub-backup"],
@@ -78,6 +79,55 @@ impl Program {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn files_help_and_usage_match_python_without_running_gdaemon() {
+    let gobby = Program::named("gobby");
+    install(&gobby.home.path().join("bin"), "must not run");
+    for recording in [
+        include_str!("../../../tests/contracts/v3/cli_v5b_files_help.json"),
+        include_str!("../../../tests/contracts/v3/cli_v5b_files_unknown_subcommand.json"),
+        include_str!("../../../tests/contracts/v3/cli_v5b_files_migrate_unknown_option.json"),
+    ] {
+        let record: serde_json::Value = serde_json::from_str(recording).expect("recorded CLI");
+        let argv = record["invocation"]["argv"]
+            .as_array()
+            .expect("recorded arguments");
+        let argv: Vec<_> = argv
+            .iter()
+            .map(|arg| arg.as_str().expect("argument"))
+            .collect();
+        let output = gobby.run(&argv);
+        let expected = &record["response"];
+        assert_eq!(
+            output.status.code().map(i64::from),
+            expected["exit"].as_i64(),
+            "{argv:?}"
+        );
+        assert_eq!(
+            text(&output.stdout),
+            expected["stdout"].as_str().expect("stdout"),
+            "{argv:?}"
+        );
+        assert_eq!(
+            text(&output.stderr),
+            expected["stderr"].as_str().expect("stderr"),
+            "{argv:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn files_migrate_delegates_to_the_local_one_shot() {
+    let gobby = Program::named("gobby");
+    install(&gobby.home.path().join("bin"), "dispatched");
+    let output = gobby.run(&["files", "migrate"]);
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(text(&output.stdout), "dispatched files-migrate \n");
+    assert!(output.stderr.is_empty());
 }
 
 #[test]

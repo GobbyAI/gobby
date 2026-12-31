@@ -12,8 +12,9 @@ use anyhow::{Context, Result};
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request};
 use gobby_agents::CheckoutsFamily;
+use gobby_agents::effects::MachineEffects;
 use gobby_core::admission::{Admission, Caller};
-use gobby_core::family::{ConfigEpoch, ContextParts, FamilyContext, config_channel};
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::route_family::RouteFamily;
@@ -21,6 +22,13 @@ use gobby_test_support::database::RunDatabase;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
+
+#[cfg(unix)]
+#[path = "ag4_checkouts_sync/merge_clone.rs"]
+mod merge_clone;
+#[cfg(unix)]
+#[path = "ag4_checkouts_sync/merge_clone_lock.rs"]
+mod merge_clone_lock;
 
 pub(crate) const PROJECT: Uuid = uuid::uuid!("b4481904-7270-4b2d-af72-4b5ce8bf119a");
 pub(crate) const MACHINE: Uuid = uuid::uuid!("87a74ce1-9d33-469a-b5dc-22b0a940e11f");
@@ -349,6 +357,11 @@ impl Fixture {
 
 fn context(pool: &Arc<Pool>, home: PathBuf) -> FamilyContext {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+    let effects: Arc<dyn MachineEffects> = Arc::new(
+        gobby_daemon::agent_effects::AgentEffects::new(home.clone(), None, Arc::clone(pool)),
+    );
+    let mut extensions = Extensions::new();
+    extensions.insert(effects);
     FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
@@ -360,7 +373,7 @@ fn context(pool: &Arc<Pool>, home: PathBuf) -> FamilyContext {
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Default::default(),
+        extensions,
     })
 }
 

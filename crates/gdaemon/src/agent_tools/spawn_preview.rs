@@ -11,7 +11,7 @@ use gobby_agents::spawn_eligibility::{
 use gobby_agents::spawn_launch_model::LaunchFallback;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
-use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode, builtin_default};
 use gobby_templates::{Definition, DefinitionReadError, resolve_definition};
 use serde_json::{Number, Value, json};
 use uuid::Uuid;
@@ -140,7 +140,12 @@ async fn preview(
         &pool,
         &ctx,
         parent.as_ref(),
-        argument(&args, "project_path"),
+        // Python strips the path first, so one of only whitespace names no path.
+        argument(&args, "project_path")
+            .map(|path| {
+                path.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+            })
+            .filter(|path| !path.is_empty()),
     )
     .await
     .map_err(read_error)?;
@@ -156,11 +161,7 @@ async fn preview(
     let definition = match definition {
         Definition::Found(found) => Some(found.body),
         Definition::Missing | Definition::Invalid if name == "default" => {
-            AgentDefinitionBody::validate(
-                json!({"name": name, "workflows": {}}),
-                InputMode::IgnoreExtras,
-            )
-            .ok()
+            AgentDefinitionBody::validate(builtin_default(), InputMode::IgnoreExtras).ok()
         }
         Definition::Missing | Definition::Invalid => None,
     };

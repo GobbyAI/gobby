@@ -1,8 +1,10 @@
 //! The lease-scoped host for native agent spawn.
 
 mod admission;
+mod answer;
 mod authority;
 mod checkout;
+mod codex_prompt;
 mod dispatch;
 #[cfg(unix)]
 mod isolation;
@@ -17,6 +19,7 @@ mod retirement;
 mod safety;
 mod settle;
 
+pub use launch_prompt::{NoPromptRoute, PromptRoute};
 pub use relaunch::Relaunch;
 
 use std::collections::BTreeMap;
@@ -45,11 +48,13 @@ use uuid::Uuid;
 
 use crate::hub_launch::composition::{AdmittedLaunch, LaunchOutcome, LaunchReceipt};
 use crate::node_commands::{SpawnMode, SpawnPayload};
-use crate::nodes::agents::commands::PREPARE_TIMEOUT;
+use crate::nodes::agents::launch::LaunchFailure;
+use crate::nodes::agents::{codex_prompt::typed_prompt, commands::PREPARE_TIMEOUT};
 use crate::wake_host::{LaunchPromptDelivery, NativeAttentionHost, PROMPT_WINDOW};
 
 use self::admission::{Attempt, Reservation};
-use self::request::{SpawnArgs, refusal, routed_refusal};
+use self::answer::RemoteAnswer;
+use self::request::{SpawnArgs, refusal, refusal_on, routed_refusal};
 
 const OWN_CREDENTIALS: &str = "An agent definition cannot use the daemon's own credentials";
 
@@ -76,8 +81,8 @@ pub trait SpawnIo: Send + Sync {
         &'a self,
         _: &'a SpawnPayload,
         cwd: &'a str,
-    ) -> BoxFut<'a, Option<LaunchPlan>> {
-        Box::pin(async move { Some(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
+    ) -> BoxFut<'a, Result<LaunchPlan, LaunchFailure>> {
+        Box::pin(async move { Ok(LaunchPlan::new(Vec::new(), BTreeMap::new(), cwd.to_owned())) })
     }
 
     fn build_root<'a>(&'a self, root: &'a str) -> BoxFut<'a, Option<String>> {
@@ -108,6 +113,16 @@ pub trait SpawnIo: Send + Sync {
 
     /// The global secret `name`. `None` when it is missing or unreadable.
     fn secret<'a>(&'a self, _name: &'a str) -> BoxFut<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    /// How the daemon types into a terminal here.
+    fn prompt_route(&self) -> Result<PromptRoute, NoPromptRoute> {
+        Err(NoPromptRoute::Unpublished)
+    }
+
+    /// The text a terminal here shows. `None` when it cannot be read.
+    fn pane_text(&self, _run: Uuid, _terminal: Uuid) -> BoxFut<'_, Option<String>> {
         Box::pin(async { None })
     }
 }
@@ -268,7 +283,7 @@ impl SpawnHost {
         self
     }
 
-    pub(crate) fn with_occupancy(mut self, occupancy: Option<Arc<SpawnOccupancy>>) -> Self {
+    pub fn with_occupancy(mut self, occupancy: Option<Arc<SpawnOccupancy>>) -> Self {
         self.occupancy = occupancy;
         self
     }
@@ -328,7 +343,7 @@ impl SpawnHost {
     async fn spawn_scoped(
         self: &Arc<Self>,
         ctx: &ToolContext,
-        args: SpawnArgs,
+        mut args: SpawnArgs,
     ) -> Result<Value, SpawnError> {
         if !self.authorized().await {
             return Err(SpawnError::Unavailable);
@@ -342,6 +357,7 @@ impl SpawnHost {
             Ok(selection) => selection,
             Err(refusal) => return Ok(refusal),
         };
+        selection.inherit_task(&mut args, self.machine);
         if let Some(refusal) = self.remote_prompt_refusal(&selection, &args) {
             return Ok(refusal);
         }
@@ -379,7 +395,10 @@ impl SpawnHost {
                 .local_endpoint(selection.machine, &selection.provider, model);
             selection.endpoint = match prepared.await {
                 Ok(endpoint) => endpoint,
-                Err(error) => return Ok(refusal(error)),
+                Err(error) => {
+                    let remote = selection.machine != self.machine;
+                    return Ok(refusal_on(remote, "invalid_model", error));
+                }
             };
         }
         // A selected endpoint brings its own key, and a node gets none from the definition.
@@ -499,11 +518,11 @@ impl SpawnHost {
                     || current
                         .resume
                         .as_ref()
-                        .map(|resume| resume.target.session_id)
+                        .map(|resume| (resume.target.session_id, resume.target.agent_run_id))
                         != selection
                             .resume
                             .as_ref()
-                            .map(|resume| resume.target.session_id)
+                            .map(|resume| (resume.target.session_id, resume.target.agent_run_id))
                 {
                     return Ok(Err(refusal(
                         "Spawn authority or checkout changed during admission",
@@ -572,24 +591,12 @@ impl SpawnHost {
                 "claim": args.claim,
             })
         } else {
-            let reasoning = selection.reasoning(&args);
-            json!({
-                "success": true, "status": "starting", "run_id": id.run_id,
-                "child_session_id": id.child_session_id, "claim": args.claim,
-                "external_write_grant": grant,
-                "worktree_id": selection.checkout.worktree, "clone_id": selection.checkout.clone,
-                "branch_name": selection.checkout.branch, "checkout_mode": selection.checkout.mode_name(),
-                "reasoning": {
-                    "requested_effort": reasoning.requested_effort,
-                    "effective_effort": reasoning.effective_effort,
-                    "required": reasoning.reasoning_required,
-                    "status": reasoning.status.as_str(),
-                    "message": reasoning.message,
-                },
-            })
+            let (run, child) = (id.run_id, id.child_session_id);
+            answer::starting(&selection, &args, run, child, grant.as_ref())
         };
         let mut payload = dispatch::payload(&attempt, &selection, &args, sandbox);
         payload.credential_authority_roots = credential_roots;
+        payload.external_write_roots = dispatch::grant_roots(grant.as_ref());
         if !remote {
             dispatch::use_own_endpoint(&mut payload, &selection.body, own_key);
         }
@@ -615,6 +622,7 @@ impl SpawnHost {
         payload.prompt_transport = Some(crate::node_commands::PromptTransport::PrivateV1);
         let run = id.run_id;
         let terminal = id.terminal_id;
+        let placement = attempt.placement;
         let wait_for_prompt = !remote && launch_prompt_source(&payload).is_some();
         let (response, receipt) = tokio::sync::oneshot::channel();
         {
@@ -635,9 +643,14 @@ impl SpawnHost {
                 }
             }));
         }
-        if remote || wait_for_prompt {
+        if remote || wait_for_prompt || placement.is_some() {
             match receipt.await {
                 Ok(RemoteAnswer::Accepted) => {}
+                Ok(RemoteAnswer::Started(reply)) => {
+                    if let Some(placement) = placement {
+                        return Ok(answer::placed(&self.pool, placement, &reply, &answer).await);
+                    }
+                }
                 Ok(RemoteAnswer::PromptFailed(reason)) => {
                     return Ok(json!({
                         "success": false,
@@ -647,10 +660,16 @@ impl SpawnHost {
                         "terminal_id": terminal,
                     }));
                 }
+                Ok(RemoteAnswer::Refused(reason)) if placement.is_some() => {
+                    let error = reason.as_deref().unwrap_or(answer::NOT_STARTED);
+                    return Ok(answer::placed_failure(&self.pool, run, error, &answer).await);
+                }
                 Ok(RemoteAnswer::Refused(reason)) => {
                     let reason =
                         reason.unwrap_or_else(|| "Launch node did not admit the attempt".into());
-                    return Ok(routed_refusal("spawn_not_dispatched", reason));
+                    let mut answer = routed_refusal("spawn_not_dispatched", reason);
+                    answer["run_id"] = json!(run);
+                    return Ok(answer);
                 }
                 Ok(RemoteAnswer::InDoubt) | Err(_) => {
                     return Ok(json!({
@@ -727,6 +746,7 @@ impl SpawnHost {
         response: tokio::sync::oneshot::Sender<RemoteAnswer>,
     ) {
         let clean_isolation = args.cleanup_isolation_on_failure;
+        let typed = typed_prompt(&payload);
         let mut launch = if let Some(source) = launch_prompt_source(&payload) {
             let registered = self.launch_attention.as_ref().and_then(|host| {
                 host.register_launch_prompt(
@@ -746,7 +766,17 @@ impl SpawnHost {
         } else {
             None
         };
-        match dispatch::run(self, &attempt, payload, budget, launch.as_mut()).await {
+        let outcome = match dispatch::run(self, &attempt, payload, budget, launch.as_mut()).await {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                let run = attempt.identity.run_id;
+                let error = answer::failed_preparation(run, &failure, &args.prompt);
+                self.fail(&attempt, &error, clean_isolation).await;
+                let _ = response.send(RemoteAnswer::Refused(Some(error)));
+                return;
+            }
+        };
+        match outcome {
             LaunchOutcome::HubReply(reply) if reply.success => {
                 let id = &attempt.identity;
                 let receipt_terminal = reply.terminal_id.as_deref().and_then(|id| id.parse().ok());
@@ -818,10 +848,12 @@ impl SpawnHost {
                                 return;
                             }
                         }
-                        let _ = response.send(RemoteAnswer::Accepted);
                     }
-                    self.health_check(&attempt, &args.prompt, clean_isolation)
-                        .await;
+                    let _ = response.send(RemoteAnswer::Started(reply));
+                    tokio::join!(
+                        self.health_check(&attempt, &args.prompt, clean_isolation),
+                        self.type_codex_prompt(id, typed.as_deref(), clean_isolation),
+                    );
                 } else {
                     tracing::warn!(run_id = %id.run_id, stage = "settle_start", "Agent start was not committed");
                     let stopping = if let Some(terminal) = receipt_terminal {
@@ -857,13 +889,14 @@ impl SpawnHost {
                 self.fail(&attempt, &reason, clean_isolation).await;
                 let _ = response.send(RemoteAnswer::Refused(Some(reason)));
             }
-            LaunchOutcome::HubReply(_) | LaunchOutcome::NotDispatched => {
-                self.fail(
-                    &attempt,
-                    "Agent launch failed before startup",
-                    clean_isolation,
-                )
-                .await;
+            LaunchOutcome::HubReply(reply) => {
+                let error = answer::refused_launch(reply.error.as_deref(), &args.prompt);
+                self.fail(&attempt, &error, clean_isolation).await;
+                let _ = response.send(RemoteAnswer::Refused(Some(error)));
+            }
+            LaunchOutcome::NotDispatched => {
+                self.fail(&attempt, answer::NOT_STARTED, clean_isolation)
+                    .await;
                 let _ = response.send(RemoteAnswer::Refused(None));
             }
         }
@@ -958,12 +991,4 @@ impl SpawnHost {
         }
         false
     }
-}
-
-enum RemoteAnswer {
-    Accepted,
-    /// With the reason that the node gave, if it gave one.
-    Refused(Option<String>),
-    InDoubt,
-    PromptFailed(&'static str),
 }

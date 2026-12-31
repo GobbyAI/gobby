@@ -19,8 +19,12 @@ pub(crate) fn recent_events(raw: &Value, home: &Path) -> Vec<Value> {
     if let Some((_, file)) = log {
         return read_events(file.get()).unwrap_or_default();
     }
-    raw["recent_violations"]
-        .as_array()
+    stored_events(raw.get("recent_violations"))
+}
+
+pub(super) fn stored_events(events: Option<&Value>) -> Vec<Value> {
+    events
+        .and_then(Value::as_array)
         .map_or_else(Vec::new, |events| {
             events[events.len().saturating_sub(EVENT_LIMIT)..]
                 .iter()
@@ -30,7 +34,7 @@ pub(crate) fn recent_events(raw: &Value, home: &Path) -> Vec<Value> {
         })
 }
 
-fn read_events(mut file: &std::fs::File) -> std::io::Result<Vec<Value>> {
+pub(super) fn read_events(mut file: &std::fs::File) -> std::io::Result<Vec<Value>> {
     let end = file.seek(SeekFrom::End(0))?;
     let start = end.saturating_sub(TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;

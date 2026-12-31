@@ -2,10 +2,10 @@
 
 use gobby_core::postgres_pool::{RowError, Transaction, TransactionError};
 use gobby_sessions::model::isoformat;
-use gobby_sessions::step_instances::{StoredStepPolicy, stored_step_policy};
+use gobby_sessions::step_instances::{StoredStepPolicy, step_policy, stored_step_policy};
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference_with};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::denial_count::CountedRun;
@@ -129,6 +129,30 @@ pub(super) fn workflow(
     }
     workflow.variables.extend(stored.variables.clone());
     Ok(workflow)
+}
+
+/// Reads the operator's step inspection projection, including a disabled instance's snapshot.
+pub async fn inspect_step_instance(
+    txn: &Transaction<'_>,
+    session_id: Uuid,
+) -> Result<Value, TransactionError> {
+    let missing = || json!({"session_id": session_id, "has_instance": false});
+    let Some(stored) = step_policy(txn, session_id, true).await? else {
+        return Ok(missing());
+    };
+    let Ok(workflow) = workflow(&stored, session_id) else {
+        return Ok(missing());
+    };
+    let steps: Vec<_> = workflow.steps.into_iter().map(|step| step.name).collect();
+    Ok(json!({
+        "session_id": session_id,
+        "has_instance": true,
+        "agent_name": stored.agent_name,
+        "current_step": stored.current_step,
+        "steps": steps,
+        "exit_condition": workflow.exit_condition,
+        "variables": workflow.variables,
+    }))
 }
 
 /// The task of the newest queued, pending or running agent run that names the session as its
