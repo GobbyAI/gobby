@@ -535,6 +535,7 @@ fn thread_release_allows_new_proof_without_clearing_new_holder() -> Result<()> {
         CodexConnectionGeneration, CodexThreadSeatSnapshot, CodexThreadState, CodexWorkerEvidence,
         release_not_loaded,
     };
+    use crate::codex_thread_hosts::{ThreadHost, ThreadHosts};
 
     with_fixture(async |fixture| {
         let old = Uuid::from_u128(52);
@@ -543,6 +544,10 @@ fn thread_release_allows_new_proof_without_clearing_new_holder() -> Result<()> {
         let tui = Seat {
             pid: 202,
             create_time: 1_800_000_001.0,
+        };
+        let worker = Seat {
+            pid: 201,
+            create_time: 1_800_000_000.0,
         };
         let old_row = fixture
             .session(
@@ -579,14 +584,37 @@ fn thread_release_allows_new_proof_without_clearing_new_holder() -> Result<()> {
             tui,
             thread_id: old.to_string(),
             worker: CodexWorkerEvidence::Live {
-                process: Seat {
-                    pid: 201,
-                    create_time: 1_800_000_000.0,
-                },
+                process: worker,
                 generation: CodexConnectionGeneration(Uuid::from_u128(55)),
             },
             state: CodexThreadState::NotLoaded,
         };
+        let machine = MACHINE.to_string();
+        let hosts = ThreadHosts::new(&fixture.monitor.pool, &machine);
+        let replacement_worker = ThreadHost {
+            pid: i32::try_from(worker.pid)?,
+            create_time: worker.create_time + 2.0,
+        };
+        assert!(
+            hosts
+                .register(&captured.thread_id, replacement_worker, None)
+                .await?
+        );
+        assert!(
+            !release_not_loaded(&fixture.monitor, &captured, Ok(tui.create_time)).await?,
+            "a current pane and session cannot be released using a replaced worker's evidence"
+        );
+        fixture
+            .monitor
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE codex_thread_hosts SET host_create_time = $3
+                 WHERE machine_id = $1 AND external_id = $2",
+                &[&machine, &captured.thread_id, &worker.create_time],
+            )
+            .await?;
         let stale_pane = CodexThreadSeatSnapshot {
             terminal_updated_at: captured.terminal_updated_at - chrono::TimeDelta::seconds(1),
             ..captured.clone()
