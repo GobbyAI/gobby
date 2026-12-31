@@ -11,7 +11,8 @@ use tokio_tungstenite::{
 };
 
 use crate::common::gw2_harness::{
-    GatewayHarness, NATIVE_EXTERNAL_FIXTURE, RECORDING_SERVER, RECORDING_TOOL, SEED_PROJECT_ID,
+    GatewayHarness, LEG_FREE_EXTERNAL_FIXTURE, NATIVE_EXTERNAL_FIXTURE, RECORDING_SERVER,
+    RECORDING_TOOL, SEED_PROJECT_ID,
 };
 use crate::mcp_gw2_agent::{CALL_PATH, NOTHING, assert_completed, counts, events, mark, post};
 
@@ -76,7 +77,7 @@ fn native_external_mcp_keeps_python_chat_on_the_bridged_socket() {
 
 #[test]
 fn a_served_leg_free_socket_calls_the_native_external_backend() {
-    let harness = external_harness(&[NATIVE_EXTERNAL_FIXTURE]);
+    let harness = external_harness(&[LEG_FREE_EXTERNAL_FIXTURE]);
     assert_eq!(
         harness.execute(
             "INSERT INTO mcp_servers (id, name, project_id, transport, command, args) \

@@ -101,8 +101,11 @@ pub(super) fn raise_nofile_limit(
 pub(super) enum ServeFixture {
     #[cfg(unix)]
     PublishTemplates(TemplateFixture),
-    /// The harness's pool policy: it serves from a binary without a child watchdog.
-    NativeExternalMcp(crate::mcp_client::PoolConfig),
+    /// Pool policy for the isolated harness and optional leg-free socket coverage.
+    NativeExternalMcp {
+        config: crate::mcp_client::PoolConfig,
+        leg_free_ws: bool,
+    },
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
     MemoryRecords,
     #[cfg(all(unix, feature = "memory-recovery-fixture"))]
@@ -455,11 +458,11 @@ where
         // Before the registry, whose management tools take the gateway's backend as they are built.
         if runner == RunnerMode::Rust
             && mount == GatewayMount::Native
-            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp(_))))
+            && (NATIVE_EXTERNAL_MCP || matches!(&fixture, Some(ServeFixture::NativeExternalMcp { .. })))
         {
             let policy = policy.as_ref().context("native external MCP requires a gateway policy")?;
             let config = match &fixture {
-                Some(ServeFixture::NativeExternalMcp(config)) => config.clone(),
+                Some(ServeFixture::NativeExternalMcp { config, .. }) => config.clone(),
                 _ => crate::mcp_client::PoolConfig::default(),
             };
             extensions.insert(mcp::external::ExternalBackend::new(
@@ -557,6 +560,10 @@ where
             &pool,
         );
         supervisor = wired;
+        let leg_free_ws = matches!(
+            &fixture,
+            Some(ServeFixture::NativeExternalMcp { leg_free_ws: true, .. })
+        );
         let template_fixture = match fixture {
             #[cfg(unix)]
             Some(ServeFixture::PublishTemplates(template_fixture)) => Some(template_fixture),
@@ -819,7 +826,7 @@ where
         )
         .with_admission(admission.clone());
         let native_ws = match started.as_ref() {
-            Ok(started) if mcp::runtime::external_owner(&started.ctx) => {
+            Ok(started) if leg_free_ws && mcp::runtime::external_owner(&started.ctx) => {
                 native_ws.with_leg_free(crate::websocket::transport::Settings::from_epoch(
                     &started.ctx.config_epoch(),
                 )?)
