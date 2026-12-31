@@ -771,58 +771,77 @@ async fn task_dep_add_replays_unknown_blocker_without_writing() {
 }
 
 #[tokio::test]
-async fn task_dep_add_reports_self_dependency_and_cycle() {
+async fn task_dep_add_checks_self_dependency_before_dependency_type() {
+    let daemon = MockDaemon::start("operator").await;
+    let (_, _, response) = resolved_dependency_end("#6", DEP_TARGET);
+    daemon.enqueue("POST", TOOL_PATH, 200, response.clone());
+    daemon.enqueue("POST", TOOL_PATH, 200, response);
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+
+    let output = tasks::run(
+        &[
+            "dep".into(),
+            "add".into(),
+            "#6".into(),
+            "#6".into(),
+            "--type".into(),
+            "unknown".into(),
+        ],
+        cwd.path(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(output.exit, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "Error: Task cannot depend on itself\n");
+    assert_eq!(daemon.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn task_dep_add_reports_cycle() {
     let cycle = format!("Adding dependency {DEP_TARGET} blocks {BLOCKER} would create a cycle");
-    for (blocker_ref, blocker, response, exit, diagnostic) in [
-        (
-            "#6",
-            DEP_TARGET,
-            json!({"success": false, "error": "Task cannot depend on itself"}),
-            0,
-            "Error: Task cannot depend on itself\n",
-        ),
-        (
-            "#3",
-            BLOCKER,
-            json!({
-                "success": false,
-                "error": cycle,
-                "error_code": "EXECUTION_ERROR",
-                "server_name": "gobby-tasks",
-                "tool_name": "add_dependency",
-                "fallback_suggestions": [],
-            }),
-            1,
-            cycle.as_str(),
-        ),
+    let daemon = MockDaemon::start("operator").await;
+    for (_, _, response) in [
+        resolved_dependency_end("#6", DEP_TARGET),
+        resolved_dependency_end("#3", BLOCKER),
     ] {
-        let daemon = MockDaemon::start("operator").await;
-        for (_, _, response) in [
-            resolved_dependency_end("#6", DEP_TARGET),
-            resolved_dependency_end(blocker_ref, blocker),
-        ] {
-            daemon.enqueue("POST", TOOL_PATH, 200, response);
-        }
-        daemon.enqueue("POST", DEP_ADD, 200, response);
-        let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
-        let cwd = project_dir();
-        let output = tasks::run(
-            &["dep".into(), "add".into(), "#6".into(), blocker_ref.into()],
-            cwd.path(),
-            &client,
-        )
-        .await;
-        assert_eq!(output.exit, exit, "{}", output.stderr);
-        assert!(output.stdout.is_empty(), "{}", output.stdout);
-        assert!(output.stderr.contains(diagnostic), "{}", output.stderr);
-        let requests = daemon.requests();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[2].target, DEP_ADD);
-        assert_eq!(
-            requests[2].body.as_ref(),
-            Some(&json!({"task_id": DEP_TARGET, "depends_on": blocker, "dep_type": "blocks"}))
-        );
+        daemon.enqueue("POST", TOOL_PATH, 200, response);
     }
+    daemon.enqueue(
+        "POST",
+        DEP_ADD,
+        200,
+        json!({
+            "success": false,
+            "error": cycle,
+            "error_code": "EXECUTION_ERROR",
+            "server_name": "gobby-tasks",
+            "tool_name": "add_dependency",
+            "fallback_suggestions": [],
+        }),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+
+    let output = tasks::run(
+        &["dep".into(), "add".into(), "#6".into(), "#3".into()],
+        cwd.path(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(output.exit, 1, "{}", output.stderr);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+    assert!(output.stderr.contains(&cycle), "{}", output.stderr);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].target, DEP_ADD);
+    assert_eq!(
+        requests[2].body.as_ref(),
+        Some(&json!({"task_id": DEP_TARGET, "depends_on": BLOCKER, "dep_type": "blocks"}))
+    );
 }
 
 #[tokio::test]
