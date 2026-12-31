@@ -236,6 +236,10 @@ def test_stale_embedded_catalog_refuses_cutover_before_promotion(
     shutil.copyfile(repo / "Cargo.lock", fixture / "Cargo.lock")
     for name in ("gcore", "gtest-support"):
         shutil.copytree(repo / "crates" / name, fixture / "crates" / name)
+    # gcore embeds this lock file from the Python package.
+    lock = Path("src/gobby/install/impeccable-package-lock.json")
+    (fixture / lock).parent.mkdir(parents=True)
+    shutil.copyfile(repo / lock, fixture / lock)
     core = fixture / "crates/gcore"
     manifest_path = core / "assets/schema/catalog.manifest.json"
     manifest = json.loads(manifest_path.read_text())
