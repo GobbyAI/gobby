@@ -430,8 +430,7 @@ async fn surface_memories_never_fails_its_caller() {
         .await,
         Some(empty("handoff"))
     );
-    // Only a session bearer surfaces: an API key naming the same session and project is the
-    // empty index, with no search.
+    // An explicit inner session target scopes API-key search to that session's project.
     let api_key = gobby_core::mcp::ToolContext {
         session_id: Some(SESSION.into()),
         project_id: Some(PROJECT.into()),
@@ -440,8 +439,14 @@ async fn surface_memories_never_fails_its_caller() {
         }),
         ..gobby_core::mcp::ToolContext::default()
     };
-    assert_eq!(
-        surface(&family, &api_key, SIX_WORDS, "task", SESSION).await,
-        Some(empty("task"))
-    );
+    let index = surface(&family, &api_key, SIX_WORDS, "task", SESSION)
+        .await
+        .expect("an index for the named session");
+    assert_eq!(index["success"], true);
+    assert_eq!(index["trigger"], "task");
+    assert_eq!(index["count"], 1);
+    assert_eq!(index["reshow_after_injections"], 5);
+    let memories = index["memories"].as_array().expect("a memory list");
+    assert_eq!(memories.len(), 1);
+    assert_eq!(memories[0]["id"], LIGHTHOUSE);
 }
