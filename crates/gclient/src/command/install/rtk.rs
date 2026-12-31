@@ -1,13 +1,21 @@
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Context};
-use gobby_core::files_home::{FilesHomeError, held_folder::HeldFolder};
+use gobby_core::deployment::resolve_user_path;
+use gobby_core::durable_file::{FileLock, try_exclusive_lock};
+use gobby_core::files_home::{
+    Admitted, Durability, FilesHomeError,
+    held_folder::{HeldEditError, HeldFolder},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
+const MANAGED_LOCK: &str = ".rtk-gobby-install.lock";
 const MANAGED_SIDECAR: &str = ".rtk-gobby-install.json";
 const MANAGED_BIN_DIR: &str = ".gobby/bin";
 const MANAGED_BINARY: &str = if cfg!(windows) { "rtk.exe" } else { "rtk" };
@@ -122,8 +130,8 @@ pub(crate) fn reconcile_rtk(
             && open_folder(&root, MANAGED_BIN_DIR)
                 .ok()
                 .flatten()
-                .and_then(|bin| managed_binary_matches(home, &bin).ok().flatten())
-                == Some(true)
+                .and_then(|bin| admit_managed_install(home, &bin).ok().flatten())
+                .is_some_and(|install| install.binary.is_some())
     });
     Ok(RtkStatus {
         binary,
@@ -148,7 +156,7 @@ pub(crate) fn uninstall_rtk(
     Ok(RtkRemoval {
         rule_disabled,
         rule_warning,
-        cleanup: remove_managed_binary(home, &root)?,
+        cleanup: remove_managed_binary(home, &root),
     })
 }
 
@@ -185,21 +193,47 @@ fn open_folder(root: &HeldFolder, relative: &str) -> anyhow::Result<Option<HeldF
     }
 }
 
-fn read_artifact(folder: &HeldFolder, name: &OsStr) -> anyhow::Result<Option<Vec<u8>>> {
-    let file = match folder.open_owned(name) {
-        Ok(file) => file,
+struct Artifact {
+    admitted: Admitted<File>,
+    bytes: Vec<u8>,
+}
+
+fn admit_file(folder: &HeldFolder, name: &OsStr) -> anyhow::Result<Option<Admitted<File>>> {
+    match folder.open_owned_admitted(name) {
+        Ok(file) => Ok(Some(file)),
         Err(error) => {
             optional_file_error(error)?;
-            return Ok(None);
+            Ok(None)
         }
-    };
+    }
+}
+
+fn read_artifact(folder: &HeldFolder, name: &OsStr) -> anyhow::Result<Option<Artifact>> {
+    admit_file(folder, name)?
+        .map(|admitted| {
+            let bytes = artifact_bytes(admitted.get())?;
+            Ok(Artifact { admitted, bytes })
+        })
+        .transpose()
+}
+
+fn artifact_bytes(file: &File) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_ARTIFACT_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_ARTIFACT_BYTES,
-        "RTK artifact exceeds the inspection limit"
-    );
-    Ok(Some(bytes))
+    if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "RTK artifact exceeds the inspection limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn revalidate_parent(home: &Path, parent: &str, folder: &HeldFolder) -> anyhow::Result<()> {
+    let root = HeldFolder::hold(home).context("reopen RTK user home")?;
+    let current = open_folder(&root, parent)?.context("RTK parent no longer exists")?;
+    ensure!(folder.same_directory(&current)?, "RTK parent directory changed");
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -208,66 +242,178 @@ struct ManagedRtk {
     sha256: String,
 }
 
-/// None means no ownership record, false means a recorded binary is already absent.
-fn managed_binary_matches(home: &Path, bin: &HeldFolder) -> anyhow::Result<Option<bool>> {
-    let Some(raw) = read_artifact(bin, OsStr::new(MANAGED_SIDECAR))? else {
+struct ManagedInstall {
+    sidecar: Artifact,
+    record: ManagedRtk,
+    binary: Option<Admitted<File>>,
+}
+
+fn binary_digest(mut file: &File) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn admit_managed_install(home: &Path, bin: &HeldFolder) -> anyhow::Result<Option<ManagedInstall>> {
+    let Some(sidecar) = read_artifact(bin, OsStr::new(MANAGED_SIDECAR))? else {
         return Ok(None);
     };
     let record: ManagedRtk =
-        serde_json::from_slice(&raw).context("invalid Gobby RTK ownership metadata")?;
+        serde_json::from_slice(&sidecar.bytes).context("invalid Gobby RTK ownership metadata")?;
     let expected = home.join(MANAGED_BIN_DIR).join(MANAGED_BINARY);
     ensure!(
         record.path == expected,
         "managed RTK ownership path does not match {}",
         expected.display()
     );
-    let mut file = match bin.open_owned(OsStr::new(MANAGED_BINARY)) {
-        Ok(file) => file,
-        Err(error) => {
-            optional_file_error(error)?;
-            return Ok(Some(false));
-        }
-    };
-    let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash)?;
-    ensure!(
-        record.sha256 == format!("{:x}", hash.finalize()),
-        "managed RTK binary was modified and was preserved"
-    );
-    Ok(Some(true))
+    let binary = admit_file(bin, OsStr::new(MANAGED_BINARY))?;
+    if let Some(binary) = &binary {
+        ensure!(
+            record.sha256 == binary_digest(binary.get())?,
+            "managed RTK binary was modified and was preserved"
+        );
+    }
+    Ok(Some(ManagedInstall { sidecar, record, binary }))
 }
 
-fn remove_managed_binary(home: &Path, root: &HeldFolder) -> anyhow::Result<RtkCleanup> {
+fn lock_managed_install(bin: &HeldFolder) -> anyhow::Result<FileLock> {
+    let name = OsStr::new(MANAGED_LOCK);
+    let file = match bin.create(name) {
+        Ok(file) => file,
+        Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
+            bin.open_owned_admitted(name)?.get().try_clone()?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(try_exclusive_lock(&file)?, "another RTK installation operation is active");
+    Ok(FileLock::from_locked(file))
+}
+
+fn remove_managed_binary(home: &Path, root: &HeldFolder) -> RtkCleanup {
     let mut cleanup = RtkCleanup::default();
     let path = home.join(MANAGED_BIN_DIR);
-    let bin = match open_folder(root, MANAGED_BIN_DIR) {
-        Ok(Some(bin)) => bin,
-        Ok(None) => return Ok(cleanup),
-        Err(error) => {
-            cleanup
-                .conflicts
-                .push(format!("{}: {error:#}", path.display()));
-            return Ok(cleanup);
+    let remove = (|| -> anyhow::Result<()> {
+        let Some(bin) = open_folder(root, MANAGED_BIN_DIR)? else {
+            return Ok(());
+        };
+        if admit_file(&bin, OsStr::new(MANAGED_SIDECAR))?.is_none() {
+            return Ok(());
         }
-    };
-    let exists = match managed_binary_matches(home, &bin) {
-        Ok(Some(exists)) => exists,
-        Ok(None) => return Ok(cleanup),
-        Err(error) => {
-            cleanup
-                .conflicts
-                .push(format!("{}: {error:#}", path.display()));
-            return Ok(cleanup);
+        let _lock = lock_managed_install(&bin)?;
+        if let Some(install) = admit_managed_install(home, &bin)? {
+            retire_managed_install(home, &bin, install, &mut cleanup)?;
         }
-    };
-    if exists {
-        bin.remove(OsStr::new(MANAGED_BINARY))?;
-        cleanup.removed.push(path.join(MANAGED_BINARY));
+        Ok(())
+    })();
+    if let Err(error) = remove {
+        cleanup.conflicts.push(format!("{}: {error:#}", path.display()));
     }
-    bin.remove(OsStr::new(MANAGED_SIDECAR))?;
-    cleanup.removed.push(path.join(MANAGED_SIDECAR));
+    cleanup
+}
+
+fn retire_managed_install(
+    home: &Path,
+    bin: &HeldFolder,
+    install: ManagedInstall,
+    cleanup: &mut RtkCleanup,
+) -> anyhow::Result<()> {
+    let stage_name = format!(".gobby-rtk-{}.retired", Uuid::new_v4().simple());
+    let stage_name = OsStr::new(&stage_name);
+    let stage = bin.create_edit_stage(stage_name)?;
+    let path = home.join(MANAGED_BIN_DIR);
+    let recovery = path.join(stage_name);
+    let binary_name = OsStr::new(MANAGED_BINARY);
+    let sidecar_name = OsStr::new(MANAGED_SIDECAR);
+    let mut binary_captured = false;
+    let capture = (|| -> anyhow::Result<()> {
+        stage.sync()?;
+        bin.sync()?;
+        revalidate_parent(home, MANAGED_BIN_DIR, bin)?;
+        if let Some(binary) = &install.binary {
+            match bin.edit_owned_file(binary_name, binary, (&stage, binary_name), None, |file| {
+                Ok(binary_digest(file)? == install.record.sha256)
+            }) {
+                Ok(Durability::Complete) => binary_captured = true,
+                Ok(Durability::Uncertain) => {
+                    binary_captured = true;
+                    bail!("managed RTK binary retirement durability is uncertain");
+                }
+                Err(error) => return Err(managed_capture_error(error, &recovery, binary_name, cleanup)),
+            }
+        }
+        revalidate_parent(home, MANAGED_BIN_DIR, bin)?;
+        ensure!(admit_file(bin, binary_name)?.is_none(), "managed RTK binary name became occupied");
+        match bin.edit_owned_file(
+            sidecar_name,
+            &install.sidecar.admitted,
+            (&stage, sidecar_name),
+            None,
+            |file| Ok(artifact_bytes(file)? == install.sidecar.bytes),
+        ) {
+            Ok(Durability::Complete) => Ok(()),
+            Ok(Durability::Uncertain) => {
+                cleanup.backups.push(recovery.join(sidecar_name));
+                bail!("managed RTK ownership record retirement durability is uncertain");
+            }
+            Err(error) => Err(managed_capture_error(error, &recovery, sidecar_name, cleanup)),
+        }
+    })();
+    if let Err(error) = capture {
+        if binary_captured {
+            match stage.rename_new_into(binary_name, bin, binary_name) {
+                Ok(()) => {
+                    let bin_sync = bin.sync();
+                    if let Err(sync) = bin_sync.and(stage.sync()) {
+                        cleanup.conflicts.push(format!("restored RTK binary durability is uncertain: {sync}"));
+                    }
+                }
+                Err(restore) => {
+                    let backup = recovery.join(binary_name);
+                    cleanup.conflicts.push(format!("recover the RTK binary at {}: {restore}", backup.display()));
+                    cleanup.backups.push(backup);
+                }
+            }
+        }
+        let _ = bin.remove_private_folder(stage_name, &stage);
+        return Err(error);
+    }
+
+    drop(install);
+    for name in [binary_name, sidecar_name] {
+        if name == binary_name && !binary_captured {
+            continue;
+        }
+        cleanup.removed.push(path.join(name));
+        if let Err(error) = stage.remove(name) {
+            let backup = recovery.join(name);
+            cleanup.conflicts.push(format!("could not dispose of {}: {error}", backup.display()));
+            cleanup.backups.push(backup);
+        }
+    }
+    stage.sync()?;
+    bin.remove_private_folder(stage_name, &stage)?;
     bin.sync()?;
-    Ok(cleanup)
+    Ok(())
+}
+
+fn managed_capture_error(
+    error: HeldEditError,
+    recovery: &Path,
+    name: &OsStr,
+    cleanup: &mut RtkCleanup,
+) -> anyhow::Error {
+    match error {
+        HeldEditError::Parked { .. } => {
+            let backup = recovery.join(name);
+            let message = format!("recover the captured RTK file at {}", backup.display());
+            cleanup.backups.push(backup);
+            anyhow::Error::from(error).context(message)
+        }
+        HeldEditError::Restored { durability: Durability::Uncertain, .. } => {
+            anyhow::Error::from(error).context("restored RTK file durability is uncertain")
+        }
+        _ => error.into(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -315,7 +461,7 @@ fn reconcile_artifact(
         let Some(folder) = folder else {
             return Ok(None);
         };
-        Ok(read_artifact(&folder, OsStr::new(name))?.map(|bytes| (folder, bytes)))
+        Ok(read_artifact(&folder, OsStr::new(name))?.map(|artifact| (folder, artifact)))
     }) {
         Ok(Some(artifact)) => artifact,
         Ok(None) => return Ok(()),
@@ -326,7 +472,7 @@ fn reconcile_artifact(
             return Ok(());
         }
     };
-    let edit = match artifact_edit(home, &original, kind) {
+    let edit = match artifact_edit(home, &original.bytes, kind) {
         Ok((edit, ambiguous)) => {
             if ambiguous {
                 result.conflicts.push(format!(
@@ -351,46 +497,80 @@ fn reconcile_artifact(
         ));
         return Ok(());
     }
-    let backup = backup_artifact(&folder, name, &original)?;
-    let name = OsStr::new(name);
-    if read_artifact(&folder, name)?.as_deref() != Some(original.as_slice()) {
-        bail!(
-            "RTK artifact changed before reconciliation: {}",
-            path.display()
-        );
-    }
-    match edit {
-        Edit::Replace(bytes) => folder.replace_file(name, &bytes)?,
-        Edit::Remove => folder.remove(name)?,
-    }
-    folder.sync()?;
-    result.backups.push(home.join(parent).join(backup));
-    result.removed.push(path);
-    Ok(())
+    apply_artifact_edit(home, relative, &folder, &original, edit, result)
+        .with_context(|| format!("edit RTK artifact {}", path.display()))
 }
 
-fn backup_artifact(folder: &HeldFolder, name: &str, bytes: &[u8]) -> anyhow::Result<String> {
-    let base = format!("{name}.gobby-rtk.bak");
-    for index in 0..128 {
-        let candidate = if index == 0 {
-            base.clone()
-        } else {
-            format!("{base}.{index}")
-        };
-        let candidate_name = OsStr::new(&candidate);
-        let mut backup = match folder.create(candidate_name) {
-            Ok(file) => file,
-            Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::AlreadyExists => {
-                continue
-            }
-            Err(error) => return Err(error.into()),
-        };
-        backup.write_all(bytes)?;
-        backup.sync_all()?;
+fn apply_artifact_edit(
+    home: &Path,
+    relative: &str,
+    folder: &HeldFolder,
+    original: &Artifact,
+    edit: Edit,
+    result: &mut RtkCleanup,
+) -> anyhow::Result<()> {
+    let (parent, name) = relative
+        .rsplit_once('/')
+        .context("RTK artifact has no parent")?;
+    let stage_name = format!(".gobby-rtk-{}.bak", Uuid::new_v4().simple());
+    let stage_name = OsStr::new(&stage_name);
+    let stage = folder.create_edit_stage(stage_name)?;
+    let capture = OsStr::new("original");
+    let staged = OsStr::new("replacement");
+    let backup = home.join(parent).join(stage_name).join(capture);
+    let replacement = match &edit {
+        Edit::Replace(_) => Some((&stage, staged)),
+        Edit::Remove => None,
+    };
+    let prepared = (|| -> anyhow::Result<()> {
+        if let Edit::Replace(bytes) = edit {
+            let mut file = stage.create(staged)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        stage.sync()?;
         folder.sync()?;
-        return Ok(candidate);
+        revalidate_parent(home, parent, folder)
+    })();
+    if let Err(error) = prepared {
+        if replacement.is_some() {
+            let _ = stage.remove(staged);
+        }
+        let _ = folder.remove_private_folder(stage_name, &stage);
+        return Err(error);
     }
-    Err(anyhow!("could not reserve an RTK backup name for {name}"))
+
+    match folder.edit_owned_file(
+        OsStr::new(name),
+        &original.admitted,
+        (&stage, capture),
+        replacement,
+        |file| Ok(artifact_bytes(file)? == original.bytes),
+    ) {
+        Ok(durability) => {
+            ensure!(
+                durability == Durability::Complete,
+                "RTK edit durability is uncertain; recovery is at {}",
+                backup.display()
+            );
+            result.backups.push(backup);
+            result.removed.push(home.join(relative));
+            Ok(())
+        }
+        Err(error @ HeldEditError::Parked { .. }) => {
+            Err(error).with_context(|| format!("recover the captured RTK artifact at {}", backup.display()))
+        }
+        Err(error) => {
+            if replacement.is_some() {
+                let _ = stage.remove(staged);
+            }
+            let _ = folder.remove_private_folder(stage_name, &stage);
+            if matches!(error, HeldEditError::Restored { durability: Durability::Uncertain, .. }) {
+                return Err(error).context("restored RTK artifact durability is uncertain");
+            }
+            Err(error.into())
+        }
+    }
 }
 
 fn artifact_edit(
@@ -502,9 +682,10 @@ fn is_direct_hook(home: &Path, command: &str) -> bool {
     let candidate = candidate
         .strip_prefix("~/")
         .map_or_else(|| PathBuf::from(candidate), |relative| home.join(relative));
+    let candidate = resolve_user_path(&candidate);
     LEGACY_SCRIPTS
         .iter()
-        .any(|relative| candidate == home.join(relative))
+        .any(|relative| candidate == resolve_user_path(&home.join(relative)))
 }
 
 fn edit_instructions(source: &str) -> anyhow::Result<Option<String>> {
