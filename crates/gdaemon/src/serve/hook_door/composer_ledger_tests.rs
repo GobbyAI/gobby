@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Context, Result};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::mcp::{ToolContext, ToolRegistry};
@@ -263,6 +265,35 @@ fn registered_hook_turns_settle_only_the_owned_bound_composer() -> Result<()> {
                     .is_some(),
                 mode == RouteBackend::Native,
                 "only the native terminal owner registers handoff delivery"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// FAIL at RED for the native owner: its linker has no ledger. While the worker owns the ledger,
+/// a native one settles nothing, even when it is present.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_the_native_owners_linker_settles_submits() -> Result<()> {
+    use crate::codex_window_code::{WindowLinker, install::install};
+
+    with_bound_terminal(|pool, _| async move {
+        for mode in [RouteBackend::Proxy, RouteBackend::Native] {
+            let fixture = Fixture::new(Arc::clone(&pool)).await?;
+            let ledger = Arc::clone(&fixture.wake.ledger);
+            let mut extensions = Extensions::new();
+            extensions.insert(RouteLatch::new(mode, WsRoutes::Registered)?);
+            extensions.insert(crate::wake_host::NativeComposerLedger(ledger));
+            extensions.insert(fixture.handles);
+            install(&mut extensions);
+            let linker = extensions
+                .get::<Arc<WindowLinker>>()
+                .context("the window linker")?;
+            assert_eq!(
+                linker.settles_submits(),
+                mode == RouteBackend::Native,
+                "{mode:?}"
             );
         }
         Ok(())

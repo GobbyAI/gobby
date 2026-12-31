@@ -176,15 +176,27 @@ async fn add(
     if let Err(error) = fields(&mut row, body) {
         return Ok(Reply::invalid(error).into());
     }
-    if let Some(template) = template {
+    let template_health = if let Some(template) = template {
         let Some(id) = template_id(transaction, project, template).await? else {
             return Ok(Reply::failure("MCP server template not found").into());
         };
         row.template_id = Some(id);
-        if let Err(reply) = expand(transaction, &mut row, body).await {
-            return Ok(reply.into());
+        let names = match expand(transaction, &mut row, body).await {
+            Ok(names) => names,
+            Err(reply) => return Ok(reply.into()),
+        };
+        if names.is_empty() {
+            lifecycle::ServerHealth::default()
+        } else {
+            lifecycle::ListToolsOutcome::MissingSecrets {
+                names,
+                global: project == GLOBAL,
+            }
+            .into()
         }
-    }
+    } else {
+        lifecycle::ServerHealth::default()
+    };
     if !valid(&row) {
         return Ok(Reply::invalid("Invalid MCP server transport or connection settings").into());
     }
@@ -206,8 +218,12 @@ async fn add(
     let reply = Reply::ok(json!({
         "success": true, "message": format!("Server {} added successfully", row.name),
         "connected": false, "name": row.name, "id": row.id, "scope": scope_label(project),
-        "template": template, "missing_secrets": [], "needs_configuration": false, "configure": []
+        "template": template, "missing_secrets": template_health.missing_secrets,
+        "needs_configuration": template_health.needs_configuration, "configure": template_health.configure
     }));
+    if template_health.needs_configuration {
+        return Ok(reply.into());
+    }
     Ok(with_effect(reply, None, Some(&row)))
 }
 
@@ -392,7 +408,7 @@ async fn expand(
     transaction: &Transaction<'_>,
     row: &mut ServerRow,
     body: &Map<String, Value>,
-) -> Result<(), Reply> {
+) -> Result<Vec<String>, Reply> {
     let supplied = body.get("values").filter(|value| !value.is_null());
     let values = match supplied {
         Some(values) => serde_json::from_value::<BTreeMap<String, String>>(values.clone())

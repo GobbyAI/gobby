@@ -194,6 +194,34 @@ fn r5_a_parked_run_and_a_run_whose_successor_holds_its_session_are_untouched() {
     });
 }
 
+/// The reap of a parked run releases no claim itself, also when its session had expired before.
+#[test]
+fn a_parked_run_whose_reap_started_loses_its_claim() {
+    fixture(async |world| {
+        let reaped = world
+            .run(
+                1,
+                Seed {
+                    status: "cancelled",
+                    terminal_reason: Some("daemon_stop"),
+                    ..ended()
+                },
+            )
+            .await;
+        execute(
+            world.pool,
+            &format!(
+                "UPDATE agent_runs SET resume_metadata_json = jsonb_build_object(
+                     'daemon_stop_orphan_reap_started_at', '2026-12-01T00:00:00+00:00')
+                 WHERE id = '{reaped}'"
+            ),
+        )
+        .await;
+        world.once().await;
+        world.assert_recovered(reaped, "reaped run").await;
+    });
+}
+
 #[test]
 fn r6_a_child_session_bound_to_another_run_is_untouched() {
     fixture(async |world| {

@@ -11,7 +11,7 @@ use crate::document::{
 };
 use crate::semantic_lint::collect_target_inventory;
 use crate::semantic_lint::ordering::Plan;
-use crate::structure_errors::structural_errors;
+use crate::structure_errors::{error_line, structural_errors};
 use crate::validation::{PlanStructure, PlanStructureError, validate_implementation_structure};
 
 static CATEGORY: LazyLock<Regex> =
@@ -42,14 +42,50 @@ pub enum ContractManifest {
     Synthesized(Vec<u8>),
 }
 
+/// Why a contract plan has no usable manifest.
+#[derive(Debug)]
+pub struct ManifestRefusal {
+    /// Quotes untrusted plan text.
+    pub message: String,
+    /// The known lines of the plan file, in order.
+    pub lines: Vec<usize>,
+}
+
+impl ManifestRefusal {
+    fn structural(plan_path: &Path, errors: &[PlanStructureError<'_>]) -> Self {
+        let mut lines: Vec<_> = errors.iter().filter_map(error_line).collect();
+        lines.sort_unstable();
+        lines.dedup();
+        Self {
+            message: structural_errors(plan_path, errors).join("\n"),
+            lines,
+        }
+    }
+}
+
+impl From<String> for ManifestRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            lines: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for ManifestRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
 /// Prepares the candidate manifest without changing the source file.
 pub fn prepare_contract_manifest(
     plan_path: &Path,
     plan_bytes: &[u8],
     plan_id_override: Option<&str>,
-) -> Result<ContractManifest, String> {
+) -> Result<ContractManifest, ManifestRefusal> {
     let source = decode_plan(plan_bytes).map_err(|error| {
-        structural_errors(plan_path, &[PlanStructureError::Decode(error)]).join("\n")
+        ManifestRefusal::structural(plan_path, &[PlanStructureError::Decode(error)])
     })?;
     let outline = collect_section_outline(&source.lines, PlanKind::Implementation);
     let (fenced, _) = compute_fence_mask(&source.lines);
@@ -77,12 +113,12 @@ pub fn prepare_contract_manifest(
     }
 
     let structure = validate_implementation_structure(plan_path, plan_bytes, plan_id_override)
-        .map_err(|errors| structural_errors(plan_path, &errors).join("\n"))?;
+        .map_err(|errors| ManifestRefusal::structural(plan_path, &errors))?;
     if structure.has_manifest_entries {
         return Ok(ContractManifest::Existing);
     }
     if manifest_marker {
-        return Err(format!("{}: missing manifest entries", plan_path.display()));
+        return Err(format!("{}: missing manifest entries", plan_path.display()).into());
     }
     let entries = derive_manifest_entries(&structure, &Map::new())?;
     let yaml = serde_yaml::to_string(&entries)
@@ -94,6 +130,7 @@ pub fn prepare_contract_manifest(
         yaml.trim_end()
     )
     .into_bytes();
+    // These errors name lines of the candidate, so the refusal carries none.
     validate_implementation_structure(plan_path, &bytes, plan_id_override)
         .map_err(|errors| structural_errors(plan_path, &errors).join("\n"))?;
     Ok(ContractManifest::Synthesized(bytes))

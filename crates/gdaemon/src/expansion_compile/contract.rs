@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::checkout::{CheckoutId, CheckoutLookup, CheckoutPin};
 use super::inputs::{Agents, ParentTask};
+use super::run_log::RunLog;
 
 pub(crate) const PLAN_CHECKOUT_OPTION: &str = "plan_checkout";
 
@@ -136,6 +137,13 @@ pub(super) struct Source {
     pub roots: Option<LandingRoots>,
 }
 
+impl Source {
+    /// The plan's path inside the verified checkout.
+    pub(super) fn plan_file(&self) -> PathBuf {
+        self.root.join(PlanFolder::stored_path(&self.path))
+    }
+}
+
 pub(super) async fn read_source(
     pool: &Pool,
     machine: Uuid,
@@ -237,6 +245,8 @@ pub(super) struct ContractJob<'a> {
     pub parent: &'a ParentTask,
     pub skills: &'a [String],
     pub agents: &'a Agents,
+    /// Logs a validated plan before it is compiled.
+    pub detected: Option<RunLog>,
 }
 
 pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
@@ -250,8 +260,9 @@ pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
         parent,
         skills,
         agents,
+        detected,
     } = job;
-    let path = source.root.join(PlanFolder::stored_path(&source.path));
+    let path = source.plan_file();
     let fallback = parent.seq.map(|seq| seq.to_string());
     let override_id = source
         .record
@@ -288,7 +299,7 @@ pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
                 anyhow::bail!("plan exemptions unavailable: {}", error.reason())
             }
         };
-        let index = HubSymbolIndex::from_pool(pool, runtime, machine);
+        let index = HubSymbolIndex::from_pool(pool, runtime.clone(), machine);
         let validation = ready.validate(
             Some(&context),
             Some(&index),
@@ -303,6 +314,9 @@ pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
             "contract plan failed validation: {}",
             validation.errors().join("; ")
         );
+        if let Some(log) = detected {
+            runtime.block_on(log.detected(&path));
+        }
         compile_contract_structure(
             ContractCompileInput {
                 markdown: std::str::from_utf8(&candidate)?,

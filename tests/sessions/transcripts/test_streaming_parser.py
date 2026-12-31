@@ -210,7 +210,9 @@ def test_event_offsets_echoed(name: str) -> None:
     for ev in events:
         assert ev.byte_offset == by_line[ev.raw_line_no].byte_offset
         assert ev.records, "emitted events should carry records"
-        assert ev.records[0].index == ev.parsed_index
+        first = ev.records[0]
+        assert isinstance(first, ParsedMessage)
+        assert first.index == ev.parsed_index
 
 
 @pytest.mark.unit

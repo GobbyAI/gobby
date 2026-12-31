@@ -110,13 +110,13 @@ impl ChatSpeech for FakeSpeech {
 
     fn final_reply<'a>(
         &'a self,
-        session_id: &'a str,
+        target: &'a TurnIdentity,
         reply_id: &'a str,
         text: &'a str,
     ) -> BoxFut<'a, ()> {
         Box::pin(async move {
             self.0.push(Entry::Reply(
-                session_id.to_owned(),
+                target.session_id.to_owned(),
                 reply_id.to_owned(),
                 text.to_owned(),
             ));

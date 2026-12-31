@@ -1,4 +1,5 @@
 use super::*;
+use crate::voice_admission::VoiceChatAdmission;
 use crate::ws_config::ChatMode;
 use gobby_core::admission::Caller;
 use tokio::sync::Mutex;
@@ -8,7 +9,7 @@ pub(crate) struct PendingTurn {
     pub(super) target: TurnIdentity,
     token: Arc<()>,
     cancellation: watch::Sender<Option<Cancellation>>,
-    finished: watch::Receiver<Option<Result<(), String>>>,
+    pub(super) finished: watch::Receiver<Option<Result<(), String>>>,
     host: Arc<dyn TurnHost>,
 }
 
@@ -25,17 +26,23 @@ pub(super) struct Prepared {
 pub(crate) struct TurnDelivery {
     pub(super) sender: Arc<dyn WsSender>,
     pub(super) connection: Option<WsConnection>,
+    pub(super) hidden_wake: Option<wake::WebChatWakeAdmission>,
+    pub(super) voice_admission: Option<VoiceChatAdmission>,
+    pub(super) voice_speech: Option<bool>,
 }
 
 impl TurnDelivery {
     pub(crate) fn new(sender: Arc<dyn WsSender>, connection: Option<&WsConnection>) -> Self {
         Self {
             sender,
+            hidden_wake: None,
             connection: connection.map(|socket| WsConnection {
                 id: socket.id,
                 caller: socket.caller.clone(),
                 sender: socket.sender.clone(),
             }),
+            voice_admission: None,
+            voice_speech: None,
         }
     }
 
@@ -43,6 +50,32 @@ impl TurnDelivery {
         self.connection
             .as_ref()
             .map_or(TurnOwner::Caller, |socket| TurnOwner::Connection(socket.id))
+    }
+
+    pub(super) fn wake_fence(&self) -> Option<gobby_core::postgres_pool::FenceCapture> {
+        self.hidden_wake
+            .as_ref()
+            .and_then(|wake| wake.fence.clone())
+    }
+
+    pub(super) fn wake_is_current(&self, state: &ChatState, target: &TurnIdentity) -> bool {
+        self.hidden_wake
+            .as_ref()
+            .is_none_or(|wake| wake.is_current() && state.wake_target_is_current(target))
+    }
+
+    fn reserve_voice_admission(&self, state: &mut ChatState) -> bool {
+        let Some(admission) = &self.voice_admission else {
+            return true;
+        };
+        let Some(socket) = &self.connection else {
+            return false;
+        };
+        if !state.voice_admission_matches(socket, admission) {
+            return false;
+        }
+        state.forget_voice_admission(socket.id);
+        true
     }
 }
 
@@ -98,7 +131,7 @@ impl ChatRuntime {
         caller: &Caller,
         effort: Option<&str>,
         lock: Arc<Mutex<()>>,
-    ) -> oneshot::Receiver<Result<(), WsHandlerError>> {
+    ) -> (bool, oneshot::Receiver<Result<(), WsHandlerError>>) {
         let owner = delivery.owner();
         let (mut ended, receiver) = oneshot::channel();
         let target = &request.target;
@@ -113,13 +146,15 @@ impl ChatRuntime {
         };
         if self.intake_is_closed() {
             let _ = ended.send(refuse_closed().await);
-            return receiver;
+            return (false, receiver);
         }
-        if let Err(message) = self.supersede_running(host.as_ref(), target, owner).await {
+        if delivery.hidden_wake.is_none()
+            && let Err(message) = self.supersede_running(host.as_ref(), target, owner).await
+        {
             let result =
                 preparation_error(delivery.sender.as_ref(), &request, owner, &message).await;
             let _ = ended.send(result);
-            return receiver;
+            return (false, receiver);
         }
         let launched = self.is_launch(target);
         let host = host.clone();
@@ -132,7 +167,11 @@ impl ChatRuntime {
         let intake = {
             let mut state = self.state();
             if *state.intake_closed.borrow() {
-                None
+                Err(INTAKE_CLOSED)
+            } else if !delivery.wake_is_current(&state, target)
+                || !delivery.reserve_voice_admission(&mut state)
+            {
+                Err("Chat target is unavailable")
             } else {
                 state.pending_turns.insert(
                     target.conversation_id.clone(),
@@ -145,17 +184,41 @@ impl ChatRuntime {
                         host: host.clone(),
                     },
                 );
-                Some(state.intake_closed.subscribe())
+                Ok(state.intake_closed.subscribe())
             }
         };
-        let Some(mut intake) = intake else {
-            let _ = ended.send(refuse_closed().await);
-            return receiver;
+        let mut intake = match intake {
+            Ok(intake) => intake,
+            Err(message) => {
+                let result = if message == INTAKE_CLOSED {
+                    refuse_closed().await
+                } else {
+                    error(delivery.sender.as_ref(), &request.request_id, message).await
+                };
+                let _ = ended.send(result);
+                return (false, receiver);
+            }
         };
-        tokio::spawn(async move {
+        let voice_speech = delivery.voice_speech.and_then(|enabled| {
+            Some((
+                Arc::clone(self.speech.as_ref()?),
+                delivery.connection.as_ref()?.id,
+                enabled,
+            ))
+        });
+        tokio::spawn(wake::in_scope(delivery.wake_fence(), async move {
             let target = request.target.clone();
+            if let Some((speech, connection, enabled)) = voice_speech
+                && interrupted.borrow().is_none()
+                && !*intake.borrow()
+            {
+                speech
+                    .set_speech(connection, &target.session_id, enabled)
+                    .await;
+            }
             let selection = host.preparation_selection(&target);
             let abandoned = owner == TurnOwner::Caller;
+            let mut preparation_began = false;
             let mut host_started = false;
             let id = &target.conversation_id;
             let mut mode_unsettled = false;
@@ -213,6 +276,13 @@ impl ChatRuntime {
                     }
                     saved_mode = mode;
                 }
+                if delivery.hidden_wake.is_some()
+                    && !reopen()
+                        .is_some_and(|runtime| delivery.wake_is_current(&runtime.state(), &target))
+                {
+                    break;
+                }
+                preparation_began = true;
                 let prepared = tokio::select! {
                     biased;
                     _ = intake.changed() => None,
@@ -244,6 +314,7 @@ impl ChatRuntime {
                     || (abandoned && ended.is_closed())
                     || !runtime.is_pending_generation(&target, &token)
                     || !runtime.pending_target_matches(id, Some(&target))
+                    || !delivery.wake_is_current(&runtime.state(), &target)
                 {
                     break;
                 }
@@ -251,7 +322,11 @@ impl ChatRuntime {
                     mode_unsettled = true;
                     break;
                 }
-                let pending = runtime.pending_configuration(id);
+                let pending = delivery
+                    .hidden_wake
+                    .is_none()
+                    .then(|| runtime.pending_configuration(id))
+                    .flatten();
                 let live_config = runtime.live_configuration(id);
                 if prepared.is_ok()
                     && (pending != request.pending || live_config != request.live_config)
@@ -276,6 +351,19 @@ impl ChatRuntime {
                 let mut launch_end = Some(ended);
                 let outcome = match prepared {
                     Ok(mut prepared) => {
+                        if let Some(wake) = &delivery.hidden_wake {
+                            let pending = tokio::select! {
+                                biased;
+                                _ = intake.changed() => false,
+                                _ = interrupted.changed() => false,
+                                pending = wake.has_pending() => pending,
+                            };
+                            if !pending || !delivery.wake_is_current(&runtime.state(), &target) {
+                                ended =
+                                    launch_end.expect("unpublished turn retains completion sender");
+                                break;
+                            }
+                        }
                         prepared.saved_mode = saved_mode;
                         tokio::select! {
                             biased;
@@ -312,7 +400,8 @@ impl ChatRuntime {
             }
             let configuration_changed = mode_unsettled
                 || reopen().is_some_and(|runtime| {
-                    runtime.pending_configuration(id) != request.pending
+                    (delivery.hidden_wake.is_none()
+                        && runtime.pending_configuration(id) != request.pending)
                         || runtime.live_configuration(id) != request.live_config
                 });
             // The shutdown owner stops an existing live provider after SessionEnd.
@@ -325,7 +414,11 @@ impl ChatRuntime {
             });
             let cleanup = match cleanup_failure {
                 Some(message) => Err(message),
-                None if shutting_down_live => Ok(()),
+                None if shutting_down_live
+                    || (delivery.hidden_wake.is_some() && !preparation_began) =>
+                {
+                    Ok(())
+                }
                 None => {
                     host.cancel_preparation(
                         &target,
@@ -366,8 +459,8 @@ impl ChatRuntime {
                 runtime.remove_pending_generation(&target, &token);
             }
             completion.send_replace(Some(cleanup));
-        });
-        receiver
+        }));
+        (true, receiver)
     }
 
     fn is_pending_generation(&self, target: &TurnIdentity, token: &Arc<()>) -> bool {
