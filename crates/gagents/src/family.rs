@@ -32,7 +32,10 @@ const CLAIMS: &[RouteClaim] = &[
     read_claim(checkout_queries::WORKTREES, PeerRule::Any),
     read_claim(checkout_queries::WORKTREE_STATS, PeerRule::Any),
     read_claim(checkout_queries::OPERATOR_WORKTREES, PeerRule::LoopbackOnly),
-    read_claim(checkout_queries::OPERATOR_CLAIM_SESSION, PeerRule::LoopbackOnly),
+    read_claim(
+        checkout_queries::OPERATOR_CLAIM_SESSION,
+        PeerRule::LoopbackOnly,
+    ),
     read_claim(checkout_queries::CLONES, PeerRule::Any),
     RouteClaim {
         method: Some(Method::POST),
