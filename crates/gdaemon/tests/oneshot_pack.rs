@@ -523,7 +523,8 @@ fn unpack_refreshes_git_hooks_only_after_restore() -> anyhow::Result<()> {
     let hooks = cwd.join(".git/hooks");
     fs::create_dir_all(&hooks)?;
     let stale = hooks.join("pre-push");
-    let stale_bytes = b"#!/bin/sh\n\n# >>> GOBBY HOOK START >>>\n# stale fixture\n# <<< GOBBY HOOK END <<<\n";
+    let stale_bytes =
+        b"#!/bin/sh\n\n# >>> GOBBY HOOK START >>>\n# stale fixture\n# <<< GOBBY HOOK END <<<\n";
     fs::write(&stale, stale_bytes)?;
     let user = hooks.join("post-merge");
     let user_bytes = b"#!/bin/sh\nprintf 'my own hook\\n'\n";
@@ -568,6 +569,9 @@ fn unpack_reports_git_hook_failure_after_a_successful_restore() -> anyhow::Resul
     assert!(output.status.success(), "{stderr}");
     assert_eq!(fs::read(project)?, b"{}");
     assert_eq!(fs::read(private)?, b"outside hook");
-    assert!(stderr.contains("Warning: Could not open the Git hooks directory"), "{stderr}");
+    assert!(
+        stderr.contains("Warning: Could not open the Git hooks directory"),
+        "{stderr}"
+    );
     Ok(())
 }
