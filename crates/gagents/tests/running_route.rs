@@ -727,7 +727,7 @@ async fn cli_steps_select_active_sessions_and_distinguish_a_missing_instance() -
         OPERATOR_STEPS.to_owned(),
         format!("{OPERATOR_STEPS}?project_id={PROJECT}"),
     ] {
-        let (status, body) = fixture.get(&path).await?;
+        let (status, body) = fixture.get_as(&path, inspection_api_key()).await?;
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
         assert_eq!(body, json!({"session_id": PARENT, "has_instance": false}));
     }
@@ -819,6 +819,14 @@ async fn cli_steps_and_check_refuse_nonoperators_before_parsing_the_query() -> T
 }
 
 const INSPECTOR: &str = "synthetic-operator-inspector";
+
+fn inspection_api_key() -> Admission {
+    Admission::Admitted(Caller::ApiKey {
+        user_id: OWNER.to_string(),
+        machine_id: MACHINE_A.to_string(),
+        key_id: "fixture-key".into(),
+    })
+}
 
 async fn seed_inspection_definitions(fixture: &Fixture) -> TestResult {
     let db = fixture.pool.get().await?;
@@ -912,7 +920,7 @@ async fn cli_check_reads_definitions_in_scope_without_launching_them() -> TestRe
     seed_inspection_definitions(&fixture).await?;
     let global_path = format!("{OPERATOR_CHECK}?name={INSPECTOR}");
     let project_path = format!("{global_path}&project_id={PROJECT}");
-    let (status, body) = fixture.get(&global_path).await?;
+    let (status, body) = fixture.get_as(&global_path, inspection_api_key()).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["valid"], true, "{body}");
     assert_eq!(body["step_trace"][0]["name"], "global-step");
