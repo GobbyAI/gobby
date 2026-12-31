@@ -36,6 +36,7 @@ const RUNNER_TEST: &str = "mcp_gw2_harness::lists_tools_from_a_seeded_stdio_serv
 /// The echo fixture stdio server every harness seeds unless told not to.
 pub const FIXTURE_NAME: &str = "fixture-echo";
 pub const NATIVE_EXTERNAL_FIXTURE: &str = "native-external-fixture";
+pub const LEG_FREE_EXTERNAL_FIXTURE: &str = "leg-free-external-fixture";
 const GLOBAL_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000002";
 /// The project and machine the seed's operator key and runtime rows use.
 pub const SEED_PROJECT_ID: &str = "00000000-0000-0000-0000-000000000e2e";
@@ -1826,17 +1827,26 @@ fn run_rust_daemon() -> ! {
         GatewayMount::Proxy
     };
     let selection = std::env::var(NATIVE_TOOLS_VARIABLE).unwrap_or_default();
+    let leg_free_ws = selection
+        .split(',')
+        .any(|key| key == LEG_FREE_EXTERNAL_FIXTURE);
     let native_tools: Vec<ToolKey> = selection
         .split(',')
-        .filter(|key| !key.is_empty() && *key != NATIVE_EXTERNAL_FIXTURE)
+        .filter(|key| {
+            !matches!(
+                *key,
+                "" | NATIVE_EXTERNAL_FIXTURE | LEG_FREE_EXTERNAL_FIXTURE
+            )
+        })
         .map(|key| {
             let (server, tool) = key.split_once(':').expect("a server:tool key");
             ToolKey::new(server, tool)
         })
         .collect();
-    if selection
-        .split(',')
-        .any(|key| key == NATIVE_EXTERNAL_FIXTURE)
+    if leg_free_ws
+        || selection
+            .split(',')
+            .any(|key| key == NATIVE_EXTERNAL_FIXTURE)
     {
         assert_eq!(mount, GatewayMount::Native);
         // This binary hosts no child watchdog, and a launch refuses a server log behind a link,
@@ -1852,6 +1862,7 @@ fn run_rust_daemon() -> ! {
             StartForm::Worker,
             &native_tools,
             config,
+            leg_free_ws,
             |_| FixtureProbes,
         )
         .expect("serve the isolated Rust runner with native external MCP");

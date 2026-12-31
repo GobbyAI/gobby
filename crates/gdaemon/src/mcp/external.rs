@@ -28,7 +28,7 @@ use crate::mcp_client::{
 use super::authority::{AuthorityClass, DispatchedPair};
 use super::cancel::{Registry, Scope};
 use super::compat_client::REQUEST_MAX_BYTES;
-use super::completion::{self, Finish};
+use super::completion::{self, Finish, ReplyPreparation};
 use super::dispatch::{CallContext, CanonicalCall, PreDispatch};
 use super::intercept::{self, NativeTools, Target};
 use super::oauth::{stored_bearer, stored_bearer_in};
@@ -38,6 +38,7 @@ use super::registry::lifecycle::lock_matching_connection;
 use super::registry::spec::{ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer};
 use super::registry::write::{CachedTool, ToolChanges, replace_tools};
 use super::registry::{self, ServerRow};
+use super::rest::break_glass::ExternalRestScope;
 use super::rest_shapes;
 use super::session::{SessionTable, Ticket};
 
@@ -87,6 +88,7 @@ pub(super) struct Attempt {
     fence: FenceCapture,
     deadline: Instant,
     server: ServerIdentity,
+    break_glass: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -217,18 +219,29 @@ impl ExternalBackend {
         context: &CallContext,
         call: &CanonicalCall,
         timeout: Option<f64>,
+        break_glass: Option<&ExternalRestScope>,
     ) -> Result<Attempt, Failure> {
         let project = context
             .project_id
             .as_deref()
             .and_then(|id| id.parse().ok())
             .ok_or(REFUSED)?;
-        let authority = context.effect_authority.as_ref().ok_or(REFUSED)?;
-        if let ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } =
-            authority.tool_caller()
-            && Uuid::parse_str(&project_id).ok() != Some(project)
-        {
-            return Err(REFUSED);
+        if let Some(scope) = break_glass {
+            if scope.project() != project
+                || !context.session_id.is_empty()
+                || context.effect_authority.is_some()
+                || context.authorized_scope.get().is_some()
+            {
+                return Err(REFUSED);
+            }
+        } else {
+            let authority = context.effect_authority.as_ref().ok_or(REFUSED)?;
+            if let ToolCaller::Session { project_id, .. } | ToolCaller::Agent { project_id, .. } =
+                authority.tool_caller()
+                && Uuid::parse_str(&project_id).ok() != Some(project)
+            {
+                return Err(REFUSED);
+            }
         }
         let budget = timeout
             .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
@@ -243,6 +256,7 @@ impl ExternalBackend {
             fence,
             deadline,
             server: ServerIdentity::from(&row),
+            break_glass: break_glass.is_some(),
         })
     }
 
@@ -254,20 +268,26 @@ impl ExternalBackend {
         attempt: Attempt,
         cancel: ExternalCancel,
     ) -> Result<Value, Failure> {
-        let scope = context.authorized_scope.get().ok_or(REFUSED)?;
-        if context.effect_authority.as_ref() != Some(scope.authority())
-            || scope.dispatch_project_id().and_then(|id| id.parse().ok()) != Some(attempt.project)
-        {
-            return Err(REFUSED);
-        }
+        let allow_stored_oauth = if attempt.break_glass {
+            // Preparation may read a stored bearer. It never starts an OAuth flow.
+            true
+        } else {
+            let scope = context.authorized_scope.get().ok_or(REFUSED)?;
+            if context.effect_authority.as_ref() != Some(scope.authority())
+                || scope.dispatch_project_id().and_then(|id| id.parse().ok())
+                    != Some(attempt.project)
+            {
+                return Err(REFUSED);
+            }
+            matches!(
+                scope.authority().class(),
+                AuthorityClass::ApiKey | AuthorityClass::Browser
+            )
+        };
         let expected = original
             .server
             .eq_ignore_ascii_case(&call.server)
             .then_some(&attempt.server);
-        let oauth_operator = matches!(
-            scope.authority().class(),
-            AuthorityClass::ApiKey | AuthorityClass::Browser
-        );
         let (row, resolved) = timeout_at(
             attempt.deadline,
             self.prepare(
@@ -275,7 +295,7 @@ impl ExternalBackend {
                 &call.server,
                 expected,
                 &attempt.fence,
-                oauth_operator,
+                allow_stored_oauth,
             ),
         )
         .await
@@ -764,6 +784,7 @@ pub(super) struct GatewayCall {
     pub(super) intent: Option<String>,
     pub(super) timeout: Option<f64>,
     pub(super) discovery: Option<Arc<gobby_core::family::FamilyContext>>,
+    pub(super) break_glass: Option<ExternalRestScope>,
 }
 
 pub(super) async fn dispatch(
@@ -774,6 +795,15 @@ pub(super) async fn dispatch(
     call_id: Option<&str>,
     session: Option<(Arc<SessionTable>, Ticket)>,
 ) -> RestAnswer {
+    if leg.break_glass.is_some()
+        && (!matches!(leg.served, Served::RestCall | Served::RestPerTool)
+            || leg.enforce
+            || scope.is_some()
+            || call_id.is_some()
+            || session.is_some())
+    {
+        return RestAnswer::plain(REFUSED.reply(&leg.canonical));
+    }
     let Some(external) = tools.external_for(&leg.canonical.server).cloned() else {
         return RestAnswer::plain(REFUSED.reply(&leg.canonical));
     };
@@ -822,7 +852,10 @@ async fn dispatch_bound(
         }
         result
     };
-    let attempt = match external.begin(context, original, leg.timeout).await {
+    let attempt = match external
+        .begin(context, original, leg.timeout, leg.break_glass.as_ref())
+        .await
+    {
         Ok(attempt) => attempt,
         Err(failure) => return RestAnswer::plain(refusal(failure, original)),
     };
@@ -916,26 +949,47 @@ async fn dispatch_bound(
     if full {
         result_defaults::fill(&mut value);
     }
-    let result = completion::finish(
-        &**tools.post_dispatch(),
-        Finish {
-            served: leg.served,
-            context,
-            caller: &leg.caller,
-            fin: &call,
-            dispatched_pair: DispatchedPair {
-                session_id: scope.and_then(|scope| scope.session_id()),
-                project_id: scope.and_then(|scope| scope.dispatch_project_id()),
+    let result = if leg.break_glass.is_some() {
+        if let Some(budget) = &context.request_budget {
+            budget.result_known();
+        }
+        ReplyPreparation::prepare(
+            &external.db,
+            ReplyPreparation {
+                context,
+                call: &call,
+                project_id: context.project_id.as_deref(),
+                session_id: None,
+                offload: leg.offload,
+                intent: leg.intent.as_deref(),
+                result: &value,
+                form: ResultForm::CallToolResult,
             },
-            enforce: leg.enforce,
-            offload: leg.offload,
-            cli_internal: leg.cli_internal,
-            intent: leg.intent.as_deref(),
-            form: ResultForm::CallToolResult,
-        },
-        value,
-    )
-    .await;
+        )
+        .await
+        .unwrap_or(value)
+    } else {
+        completion::finish(
+            &**tools.post_dispatch(),
+            Finish {
+                served: leg.served,
+                context,
+                caller: &leg.caller,
+                fin: &call,
+                dispatched_pair: DispatchedPair {
+                    session_id: scope.and_then(|scope| scope.session_id()),
+                    project_id: scope.and_then(|scope| scope.dispatch_project_id()),
+                },
+                enforce: leg.enforce,
+                offload: leg.offload,
+                cli_internal: leg.cli_internal,
+                intent: leg.intent.as_deref(),
+                form: ResultForm::CallToolResult,
+            },
+            value,
+        )
+        .await
+    };
     let form = if result.get("content").is_some_and(Value::is_array)
         && result.get("error_code").is_none()
     {

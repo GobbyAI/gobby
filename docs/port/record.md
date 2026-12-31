@@ -12182,6 +12182,8 @@ The native refusals for a task claimed by another session and for a spawn alread
 
 ### #27521 Native external MCP servers in serve (dormant)
 
+- **#26038 named difference.** While the native external backend owns calls, a break-glass REST body the native reader cannot represent receives a native 400 even when it names an internal tool. Python returns its own JSON error and can serve out-of-range numbers where tool arguments are stringified.
+
 - Serve builds one `ExternalBackend` before the tool registry, so the gateway and the MCP management tools share it. This needs the Rust runner, the Native gateway mount and `NATIVE_EXTERNAL_MCP` (`crates/gdaemon/src/serve/start.rs`), which is false.
 - The isolated harness enters through `run_form_with_native_external_mcp` with its own `PoolConfig`. The daemon always uses the default one: its own executable hosts the child watchdog, and no setting selects another.
 - **Before `NATIVE_EXTERNAL_MCP` is on:** tests on a served daemon show that a management tool reaches the shared backend, and that a published configuration change reaches a tool call. The two `mcp_gw2_native` rows cover neither.
