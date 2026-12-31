@@ -34,6 +34,8 @@ mod queued_calls;
 mod run_successor;
 #[path = "hooks_policy/runtime_state.rs"]
 mod runtime_state;
+#[path = "hooks_policy/spawn_readers.rs"]
+mod spawn_readers;
 #[path = "hooks_policy/step_helper_reads.rs"]
 mod step_helper_reads;
 #[path = "hooks_policy/terminal_denial_recheck.rs"]
