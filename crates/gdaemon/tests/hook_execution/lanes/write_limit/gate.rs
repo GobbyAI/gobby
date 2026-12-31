@@ -19,8 +19,9 @@ use crate::hooks_ingress::{
 };
 
 use super::super::super::{
-    DENY_REASON, DROID_SESSION, NODE_PROJECT, Receipts, bound, carrying, claims, claude_render,
-    deny, hub_tool_call, no_receipt, prepared, staging, two_pages, uuid, with_receipts,
+    DENY_REASON, DROID_SESSION, Logs, NODE_PROJECT, Receipts, bound, carrying, claims,
+    claude_render, deny, hub_tool_call, no_receipt, prepared, staging, two_pages, uuid,
+    with_receipts,
 };
 use super::super::compaction::door::installed_pass;
 use super::super::hold_open::Scripted;
@@ -230,26 +231,61 @@ fn a_denial_stands_while_its_context_queue_is_held() -> Result<()> {
         let hub = Hub::new(Some(HUB))?;
         hub.session(session, EXTERNAL, HUB, source, PROJECT)?;
         let receipts = Receipts::new(prepared);
+        let recorder = Recorder::new(deny);
         let door = binding(
             &hub,
             Parts {
                 config: config(),
-                ..with_receipts(&Recorder::new(deny), &receipts)
+                ..with_receipts(&recorder, &receipts)
             },
         );
         let held = Held::on(&hub, VARIABLES)?;
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        let started = Instant::now();
+        // Give the rule pass time to run before checking what happens to its denial.
         let delivery =
-            bound(source, hook_type, session, &hub.project_dir).deadline(Instant::now() + LIMIT);
-        let answer = block_on(async { Ok(answered(&door, &delivery).await) })?;
+            bound(source, hook_type, session, &hub.project_dir).deadline(started + UNLIMITED);
+        let answer = tracing::subscriber::with_default(subscriber, || {
+            block_on(async { Ok(answered(&door, &delivery).await) })
+        })?;
+        let elapsed = started.elapsed();
         held.release()?;
-        assert!(!runs(answer.as_ref()), "the {source} tool ran: {answer:?}");
+        let reached = recorder.seen().is_some();
+        let diagnostic = || {
+            format!(
+                "{source} after {elapsed:?}, recorder reached: {reached}, warnings: {:?}",
+                logs.lines()
+            )
+        };
+        assert!(
+            reached,
+            "the rule pass was skipped: {}, answer: {answer:?}",
+            diagnostic()
+        );
+        assert!(
+            !runs(answer.as_ref()),
+            "the tool ran: {}, answer: {answer:?}",
+            diagnostic()
+        );
         let Some(Ok(outcome)) = &answer else {
-            anyhow::bail!("the {source} denial was lost: {answer:?}");
+            anyhow::bail!("denial was lost: {}, answer: {answer:?}", diagnostic());
         };
         let text = json!(outcome.response).to_string();
-        assert!(text.contains(DENY_REASON), "{source}: {text}");
-        assert!(!text.contains(RECEIPT), "{source}: {text}");
-        assert_eq!(receipts.seen(), [], "{source}: a receipt was stored");
+        assert!(text.contains(DENY_REASON), "{}: {text}", diagnostic());
+        assert!(!text.contains(RECEIPT), "{}: {text}", diagnostic());
+        assert_eq!(
+            receipts.seen(),
+            [],
+            "a receipt was stored: {}",
+            diagnostic()
+        );
     }
     Ok(())
 }
