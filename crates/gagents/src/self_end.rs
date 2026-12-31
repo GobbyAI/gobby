@@ -628,7 +628,7 @@ async fn finish(
                     execution.terminal.as_ref(),
                     intent,
                     state,
-                    Some(&admitted),
+                    &admitted,
                     Some(&bound),
                 )
                 .await

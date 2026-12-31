@@ -209,7 +209,7 @@ pub async fn retry_termination(
         terminal,
         &request.intent,
         state,
-        Some(&admitted),
+        &admitted,
         incarnation.as_ref(),
     )
     .await

@@ -255,7 +255,7 @@ impl Shared {
                     terminal.as_ref(),
                     intent,
                     state,
-                    Some(&admitted),
+                    &admitted,
                     Some(&bound),
                 )
                 .await;
