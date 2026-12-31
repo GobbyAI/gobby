@@ -262,7 +262,9 @@ impl NativeRecovery<'_> {
                     Action::Complete => None,
                     Action::Fail(failure) => Some(failure),
                 };
-                match finish_idle_run(self.execution, self.run, failure).await {
+                match finish_idle_run(self.execution, self.run, failure, None, &mut still_eligible)
+                    .await
+                {
                     Ok(Ok(ended)) if ended.ended_here => Applied::Acknowledged,
                     _ => Applied::Refused,
                 }
@@ -328,7 +330,7 @@ impl Observation<'_> {
     }
 }
 
-fn allows_composer(composer: &ComposerActivity, remote: bool) -> bool {
+pub fn allows_composer(composer: &ComposerActivity, remote: bool) -> bool {
     composer.blocked_reason.is_none()
         && composer.open_turn_fingerprint.is_none()
         && match composer.state {

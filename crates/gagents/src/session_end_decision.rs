@@ -149,8 +149,8 @@ fn saturate(count: i64) -> i32 {
     i32::try_from(count).unwrap_or(i32::MAX)
 }
 
-/// `closed_task_completion_result` (`run_completion.py:221-234`).
-fn closed_task_result(result: &str, task: &ClosedTask<'_>) -> String {
+/// The line a closed task adds to its completed run's result.
+pub fn closed_task_details(task: &ClosedTask<'_>) -> String {
     let reference = task.seq_num.map_or_else(
         || {
             let end = task
@@ -166,10 +166,15 @@ fn closed_task_result(result: &str, task: &ClosedTask<'_>) -> String {
         .closed_commit_sha
         .filter(|sha| !sha.is_empty())
         .unwrap_or("<none>");
-    let suffix = format!(
+    format!(
         "Task completion: task={reference}; closed_at={}; commit_sha={sha}",
         isoformat(task.closed_at)
-    );
+    )
+}
+
+/// `closed_task_completion_result` (`run_completion.py:221-234`).
+fn closed_task_result(result: &str, task: &ClosedTask<'_>) -> String {
+    let suffix = closed_task_details(task);
     let base = result.trim_end_matches(is_python_space);
     if base.ends_with(&suffix) {
         base.to_owned()

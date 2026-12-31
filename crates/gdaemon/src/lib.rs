@@ -4,6 +4,8 @@
 
 pub mod admin_lifecycle;
 pub mod agent_effects;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod agent_mutation_http;
 #[cfg(unix)]
 pub mod agent_prompt_sweep;
 pub mod agent_spawn;
@@ -11,8 +13,11 @@ pub(crate) mod agent_spawn_facts;
 pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
-pub mod feedback_reviewer;
+pub use agent_tools::checkpoint::CheckpointWrite;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use agent_tools::unregister::UnregisterServices;
 pub mod feedback_tools;
+pub mod review_launch;
 pub use agent_tools::coordination_wait;
 #[cfg(unix)]
 pub mod agy_activation;
@@ -25,6 +30,8 @@ pub mod ai_transport;
 #[path = "ai_transport/tests.rs"]
 mod ai_transport_tests;
 pub mod auth_family;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod blocked_run_host;
 mod casefold;
 #[cfg(unix)]
 pub mod chat_hosts;
@@ -32,6 +39,7 @@ pub mod chat_launch;
 pub mod checkout_cargo_link;
 pub mod checkout_create_effects;
 pub mod closure_evaluator;
+mod codex_thread_actions;
 pub mod codex_thread_credential;
 pub mod codex_thread_hosts;
 pub mod codex_thread_seat;
@@ -88,6 +96,7 @@ pub mod mcp_client;
 pub mod native_pools;
 pub mod native_seat_repair;
 pub mod node_commands;
+pub mod node_setup;
 pub mod nodes;
 pub mod oneshot;
 pub mod pane_detection;
@@ -128,6 +137,7 @@ pub mod ui_serving;
 pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
 pub mod voice_speech;
+pub mod voice_ws_host;
 pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;

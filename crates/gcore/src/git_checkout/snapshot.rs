@@ -18,6 +18,8 @@ use crate::files_home::sys::{
     DIRECTORY_FLAGS, c_name, fstat, identity, kind, list_directory, open_at, stat_at,
 };
 
+mod registered_config;
+
 const FILE_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
 /// `HEAD`, a loose ref, `gitdir` or `commondir`.
@@ -28,6 +30,114 @@ const INDEX_CAP: u64 = 256 * 1024 * 1024;
 const REF_COUNT_CAP: usize = 100_000;
 const REF_DEPTH_CAP: usize = 32;
 const GITLINK: u32 = 0o160000;
+
+/// Held Git metadata for a checkout whose root the caller has already authorized.
+#[derive(Debug)]
+pub struct HeldCheckoutGit {
+    root: File,
+    identity: CheckoutIdentity,
+    metadata: Metadata,
+}
+
+impl HeldCheckoutGit {
+    /// Match the authorized root descriptor to its path and hold its own and common metadata.
+    /// The caller establishes that the checkout and any linked repository are in its scope.
+    pub fn open(root_path: &Path, root: File) -> io::Result<Self> {
+        if !crate::held_directory::still_names(root_path, &root) {
+            return Err(refused());
+        }
+        let (marker, metadata) = metadata_for(root_path, &root, GitFilePolicy::Registered)?;
+        let identity = metadata.observation(root_path, &root, &marker)?;
+        if kind(&marker) == libc::S_IFDIR && identity.marker != identity.own {
+            return Err(refused());
+        }
+        let held = Self {
+            root,
+            identity,
+            metadata,
+        };
+        held.confirm()?;
+        Ok(held)
+    }
+
+    /// Open the checkout's own index for a bounded read by the caller. An absent index is normal.
+    pub fn open_index(&self) -> io::Result<Option<File>> {
+        self.confirm()?;
+        let file = match open_regular(&self.metadata.own, c"index") {
+            Ok((file, _)) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        self.confirm()?;
+        Ok(file)
+    }
+
+    /// Copy the held index into a fresh path in the caller's private directory.
+    /// Return `false` for an absent index without creating a destination.
+    pub fn copy_index(&self, destination: &Path) -> io::Result<bool> {
+        let Some(source) = self.open_index()? else {
+            return Ok(false);
+        };
+        let metadata = source.metadata()?;
+        if metadata.len() > INDEX_CAP {
+            return Err(refused());
+        }
+        let modified = metadata.modified()?;
+        let directory = destination.parent().ok_or_else(refused)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        let copied = io::copy(&mut (&source).take(INDEX_CAP + 1), temporary.as_file_mut())?;
+        if copied > INDEX_CAP
+            || copied != metadata.len()
+            || source.metadata()?.modified()? != modified
+        {
+            return Err(refused());
+        }
+        temporary
+            .as_file()
+            .set_times(FileTimes::new().set_modified(modified))?;
+        temporary
+            .persist_noclobber(destination)
+            .map_err(io::Error::from)?;
+        Ok(true)
+    }
+
+    fn confirm(&self) -> io::Result<()> {
+        let root_path = self.identity.root_path();
+        let marker = stat_at(self.root.as_raw_fd(), c".git")?;
+        if !crate::held_directory::still_names(root_path, &self.root)
+            || identity(&marker) != self.identity.marker
+        {
+            return Err(refused());
+        }
+        self.metadata.recheck(&self.root, &marker)?;
+        let common_path = &self.metadata.common_path;
+        let own_path = self.metadata.linked.as_ref().unwrap_or(common_path);
+        match (
+            &self.metadata.linked,
+            optional(&self.metadata.own, c"commondir", LINE_CAP)?,
+        ) {
+            (Some(git_dir), Some(pointer))
+                if git_dir.join(path_from(line(&pointer)?)) == *common_path => {}
+            (None, None) => {}
+            _ => return Err(refused()),
+        }
+        if path_identity(own_path)? != self.identity.own
+            || path_identity(common_path)? != self.identity.common
+            || marker_identity(&self.root)? != self.identity.marker
+            || !crate::held_directory::still_names(root_path, &self.root)
+        {
+            return Err(refused());
+        }
+        if let Some(expected) = &self.metadata.gitfile {
+            let root_fd: OwnedFd = self.root.try_clone()?.into();
+            let (pointer, status) = read_file(&root_fd, c".git", LINE_CAP)?;
+            if &pointer != expected || identity(&status) != self.identity.marker {
+                return Err(refused());
+            }
+        }
+        Ok(())
+    }
+}
 
 fn refused() -> io::Error {
     io::Error::from(ErrorKind::InvalidData)
@@ -84,18 +194,10 @@ pub(super) fn take(
         return Err(refused());
     }
 
-    let config = read_capped(&metadata.common, c"config", CONFIG_CAP)?;
-    if strict_history {
-        reject_executable_config(&config)?;
-        if let Some(config) = optional(&metadata.own, c"config.worktree", CONFIG_CAP)? {
-            reject_executable_config(&config)?;
-        }
-    }
-    let config = Carried::parse(&config)?;
-    let hex = config.hex_len();
     let snapshot = tempfile::Builder::new().prefix("gobby-git-").tempdir()?;
     let directory = snapshot.path();
-    fs::write(directory.join("config"), config.render())?;
+    let config = write_snapshot_config(&metadata, &directory.join("config"), strict_history)?;
+    let hex = config.hex_len();
     let head = read_capped(&metadata.own, c"HEAD", LINE_CAP)?;
     let current_branch = current_branch(&head, hex)?;
     fs::write(directory.join("HEAD"), &head)?;
@@ -109,6 +211,7 @@ pub(super) fn take(
         check_lines(&shallow, |line| is_hex(line, hex))?;
         fs::write(directory.join("shallow"), shallow)?;
     }
+    copy_common_exclude(&metadata.common, directory)?;
     let holds_gitlink = copy_index(&metadata.own, &directory.join("index"), hex / 2)?;
     link_objects(&objects, &directory.join("objects"))?;
 
@@ -136,10 +239,24 @@ pub(super) fn take(
 }
 
 fn checkout_metadata(root_path: &Path, root: &File) -> io::Result<(libc::stat, Metadata)> {
+    metadata_for(root_path, root, GitFilePolicy::LinkedOnly)
+}
+
+#[derive(Clone, Copy)]
+enum GitFilePolicy {
+    LinkedOnly,
+    Registered,
+}
+
+fn metadata_for(
+    root_path: &Path,
+    root: &File,
+    policy: GitFilePolicy,
+) -> io::Result<(libc::stat, Metadata)> {
     let marker = stat_at(root.as_raw_fd(), c".git")?;
     let metadata = match kind(&marker) {
         libc::S_IFDIR => main_metadata(root, root_path)?,
-        libc::S_IFREG => linked_metadata(root, &marker)?,
+        libc::S_IFREG => gitfile_metadata(root_path, root, &marker, policy)?,
         _ => return Err(refused()),
     };
     Ok((marker, metadata))
@@ -172,11 +289,13 @@ pub(super) fn path_identity(path: &Path) -> io::Result<Identity> {
 
 /// A checkout's own metadata directory (`HEAD`, the index) and its common directory (config,
 /// refs, objects). They are one directory for a main checkout.
+#[derive(Debug)]
 struct Metadata {
     own: OwnedFd,
     common: OwnedFd,
     common_path: PathBuf,
     linked: Option<PathBuf>,
+    gitfile: Option<Vec<u8>>,
 }
 
 impl Metadata {
@@ -198,10 +317,17 @@ impl Metadata {
 
     /// A linked worktree's registration still holds; a main checkout needs nothing more.
     fn recheck(&self, root: &File, marker: &libc::stat) -> io::Result<()> {
-        match &self.linked {
-            Some(git_dir) => check_linked(root, marker, git_dir, &self.own, &self.common),
-            None => Ok(()),
+        if let Some(git_dir) = &self.linked {
+            check_linked(
+                root,
+                marker,
+                git_dir,
+                &self.own,
+                &self.common,
+                self.gitfile.is_some(),
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -219,33 +345,53 @@ fn main_metadata(root: &File, root_path: &Path) -> io::Result<Metadata> {
         own,
         common_path,
         linked: None,
+        gitfile: None,
     })
 }
 
-fn linked_metadata(root: &File, marker: &libc::stat) -> io::Result<Metadata> {
+fn gitfile_metadata(
+    root_path: &Path,
+    root: &File,
+    marker: &libc::stat,
+    policy: GitFilePolicy,
+) -> io::Result<Metadata> {
     let root_fd: OwnedFd = root.try_clone()?.into();
-    let pointer = read_capped(&root_fd, c".git", LINE_CAP)?;
+    let (pointer, opened_marker) = read_file(&root_fd, c".git", LINE_CAP)?;
+    if identity(&opened_marker) != identity(marker) {
+        return Err(refused());
+    }
     let git_dir = path_from(
         line(&pointer)?
             .strip_prefix(b"gitdir: ")
             .ok_or_else(refused)?,
     );
-    if !git_dir.is_absolute() {
+    if !git_dir.is_absolute() && matches!(policy, GitFilePolicy::LinkedOnly) {
         return Err(refused());
     }
+    let git_dir = root_path.join(git_dir);
     let own = open_path(&git_dir)?;
-    let common_path = git_dir.join(path_from(line(&read_capped(
-        &own,
-        c"commondir",
-        LINE_CAP,
-    )?)?));
+    let Some(common_pointer) = optional(&own, c"commondir", LINE_CAP)? else {
+        if matches!(policy, GitFilePolicy::LinkedOnly) {
+            return Err(refused());
+        }
+        return Ok(Metadata {
+            common: own.try_clone()?,
+            own,
+            common_path: git_dir,
+            linked: None,
+            gitfile: Some(pointer),
+        });
+    };
+    let common_path = git_dir.join(path_from(line(&common_pointer)?));
     let common = open_path(&common_path)?;
-    check_linked(root, marker, &git_dir, &own, &common)?;
+    let registered = matches!(policy, GitFilePolicy::Registered);
+    check_linked(root, marker, &git_dir, &own, &common, registered)?;
     Ok(Metadata {
         own,
         common,
         common_path,
         linked: Some(git_dir),
+        gitfile: registered.then_some(pointer),
     })
 }
 
@@ -257,8 +403,14 @@ fn check_linked(
     git_dir: &Path,
     own: &OwnedFd,
     common: &OwnedFd,
+    registered: bool,
 ) -> io::Result<()> {
     let backlink = path_from(line(&read_capped(own, c"gitdir", LINE_CAP)?)?);
+    let backlink = if registered {
+        git_dir.join(backlink)
+    } else {
+        backlink
+    };
     let parent = fs::metadata(backlink.parent().ok_or_else(refused)?)?;
     let root_metadata = root.metadata()?;
     if backlink.file_name() != Some(OsStr::new(".git"))
@@ -305,6 +457,20 @@ fn has_grafts(common: &OwnedFd) -> io::Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn copy_common_exclude(common: &OwnedFd, snapshot: &Path) -> io::Result<()> {
+    let info = match open_at(common.as_raw_fd(), c"info", DIRECTORY_FLAGS, 0) {
+        Ok(info) => info,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if let Some(exclude) = optional(&info, c"exclude", LIST_CAP)? {
+        let destination = snapshot.join("info");
+        fs::create_dir(&destination)?;
+        fs::write(destination.join("exclude"), exclude)?;
+    }
+    Ok(())
 }
 
 fn reject_executable_config(bytes: &[u8]) -> io::Result<()> {
@@ -358,17 +524,22 @@ fn read_capped(directory: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Vec<u8>
 }
 
 fn read_file(directory: &OwnedFd, name: &CStr, cap: u64) -> io::Result<(Vec<u8>, libc::stat)> {
+    let (file, status) = open_regular(directory, name)?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(refused());
+    }
+    Ok((bytes, status))
+}
+
+fn open_regular(directory: &OwnedFd, name: &CStr) -> io::Result<(File, libc::stat)> {
     let fd = open_at(directory.as_raw_fd(), name, FILE_FLAGS, 0)?;
     let status = fstat(fd.as_fd())?;
     if kind(&status) != libc::S_IFREG {
         return Err(refused());
     }
-    let mut bytes = Vec::new();
-    File::from(fd).take(cap + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Err(refused());
-    }
-    Ok((bytes, status))
+    Ok((File::from(fd), status))
 }
 
 fn optional(directory: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Option<Vec<u8>>> {
@@ -543,8 +714,26 @@ fn holds_gitlink(index: &[u8], oid_len: usize) -> Option<bool> {
     Some(false)
 }
 
-/// The repository settings the snapshot carries. Every other key in the checkout's config is
-/// ignored, and Git never reads that file.
+fn write_snapshot_config(
+    metadata: &Metadata,
+    destination: &Path,
+    strict_history: bool,
+) -> io::Result<Carried> {
+    let common = read_capped(&metadata.common, c"config", CONFIG_CAP)?;
+    if strict_history {
+        reject_executable_config(&common)?;
+    }
+    if strict_history
+        && let Some(worktree) = optional(&metadata.own, c"config.worktree", CONFIG_CAP)?
+    {
+        reject_executable_config(&worktree)?;
+    }
+    let config = Carried::parse(&common)?;
+    config.write(destination)?;
+    Ok(config)
+}
+
+/// Repository settings the daemon writes into the private snapshot.
 struct Carried {
     version: u32,
     sha256: bool,
@@ -597,9 +786,7 @@ impl Carried {
             } else if key == "repositoryformatversion" {
                 carried.version = value.and_then(|v| v.parse().ok()).ok_or_else(refused)?;
             } else if let Some(&name) = CARRIED_BOOLEANS.iter().find(|name| **name == key) {
-                let flag = boolean(value).ok_or_else(refused)?;
-                carried.booleans.retain(|(kept, _)| *kept != name);
-                carried.booleans.push((name, flag));
+                carried.set_boolean(name, boolean(value).ok_or_else(refused)?);
             }
         }
         if carried.version > 1 {
@@ -615,6 +802,16 @@ impl Carried {
             }
         }
         Ok(carried)
+    }
+
+    fn set_boolean(&mut self, name: &'static str, flag: bool) {
+        self.booleans.retain(|(kept, _)| *kept != name);
+        self.booleans.push((name, flag));
+    }
+
+    fn write(&self, destination: &Path) -> io::Result<()> {
+        let file = File::create_new(destination)?;
+        io::Write::write_all(&mut &file, self.render().as_bytes())
     }
 
     /// Hex digits in one object ID.

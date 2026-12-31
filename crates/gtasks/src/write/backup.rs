@@ -1,8 +1,8 @@
 //! Task JSONL backup and restore (`sync/tasks.py:344-815`, `sync/jsonl_io.py:15-80`).
 //!
 //! The public tools write and read only the authorized project's default hub path
-//! (`<home>/backups/<project-uuid>/tasks.jsonl`). The explicit path is for the non-public
-//! command-line core, whose delivery stays with Python.
+//! (`<home>/backups/<project-uuid>/tasks.jsonl`). The local command can supply an explicit
+//! destination and can include every project.
 
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -61,10 +61,20 @@ pub async fn backup(
     file: BackupFile<'_>,
 ) -> Result<u64, WriteError> {
     let target = file.path(home, project_id);
+    backup_to_path(pool, Some(project_id), &target).await
+}
+
+/// Write a local operator backup. An absent project includes tasks from every project.
+pub async fn backup_to_path(
+    pool: &Pool,
+    project_id: Option<Uuid>,
+    target: &Path,
+) -> Result<u64, WriteError> {
     let client = pool.get().await.map_err(failed)?;
     let content = backup_content(&client, project_id).await?;
     let count = content.len() as u64;
     let bytes = content.concat().into_bytes();
+    let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         let _lock = exclusive_file_lock(&target)?;
         durable_replace(&target, &bytes, 0o600)
@@ -76,9 +86,13 @@ pub async fn backup(
 }
 
 /// One JSONL line per task, sorted by id.
-async fn backup_content(client: &Client, project_id: Uuid) -> Result<Vec<String>, WriteError> {
+async fn backup_content(
+    client: &Client,
+    project_id: Option<Uuid>,
+) -> Result<Vec<String>, WriteError> {
     let sql = format!(
-        "SELECT t.*, ({}) AS projected_state FROM tasks t WHERE t.project_id = $1",
+        "SELECT t.*, ({}) AS projected_state FROM tasks t
+         WHERE $1::uuid IS NULL OR t.project_id = $1",
         projected_state()
     );
     let rows = client.query(&sql, &[&project_id]).await.map_err(failed)?;
@@ -86,7 +100,7 @@ async fn backup_content(client: &Client, project_id: Uuid) -> Result<Vec<String>
     for row in client
         .query(
             "SELECT d.task_id::text, d.depends_on::text FROM task_dependencies d
-             JOIN tasks t ON t.id = d.task_id WHERE t.project_id = $1",
+             JOIN tasks t ON t.id = d.task_id WHERE $1::uuid IS NULL OR t.project_id = $1",
             &[&project_id],
         )
         .await

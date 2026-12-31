@@ -275,6 +275,16 @@ impl OneShot {
         self.status
     }
 
+    pub(in crate::child) fn terminate_and_wait(mut self) -> Option<ExitStatus> {
+        if self.status.is_none() {
+            // SAFETY: this is the positive PID of our child, which is still unreaped.
+            // Its cleanup may need to finish work in its own subprocesses.
+            unsafe { libc::kill(self.group, libc::SIGTERM) };
+            self.status = self.child.wait().ok();
+        }
+        self.status
+    }
+
     /// The leader is reaped and nothing of its group or its tracked descendants remains.
     pub(in crate::child) fn tree_gone(&self) -> bool {
         self.status.is_some()

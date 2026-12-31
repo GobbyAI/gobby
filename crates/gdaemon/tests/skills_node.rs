@@ -161,11 +161,10 @@ async fn selected_node_only_and_cancel_preserves_existing_frames() -> Result<()>
             .context("selected checkout")?,
     };
     let agents = Arc::new(NodeAgents::open(&home)?);
-    agents
-        .registered
-        .lock()
-        .await
-        .extend([selected.clone(), other.clone()]);
+    agents.registered.lock().await.extend([
+        (selected.clone(), project_id),
+        (other.clone(), other_project),
+    ]);
     let launch = Arc::new(LaunchContext {
         installation: SrtInstallation {
             root: PathBuf::new(),

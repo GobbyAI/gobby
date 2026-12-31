@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-__all__ = ["DaemonOwnedSandboxConfig"]
+__all__ = ["AgentSandboxConfig", "DaemonOwnedSandboxConfig"]
 
 
 class DaemonOwnedSandboxConfig(BaseModel):
@@ -61,4 +61,21 @@ class DaemonOwnedSandboxConfig(BaseModel):
     allow_unix_sockets: list[str] = Field(
         default_factory=list,
         description="Exact Unix socket paths allowed by the SRT backend.",
+    )
+
+
+class AgentSandboxConfig(DaemonOwnedSandboxConfig):
+    """Sandbox defaults and startup cleanup limits for managed agents."""
+
+    startup_reap_artifact_bytes: int = Field(
+        default=16_777_216,
+        ge=1,
+        le=67_108_864,
+        description="Total bytes copied from sandbox diagnostics during node startup cleanup.",
+    )
+    startup_reap_entry_limit: int = Field(
+        default=25_000,
+        ge=1,
+        le=100_000,
+        description="Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup.",
     )

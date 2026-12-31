@@ -3,6 +3,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gobby_core::admission::NodeCheckoutBinding;
 
 use super::RegisteredCheckout;
@@ -383,8 +384,44 @@ fn wire_budget_counts_the_complete_encoded_reply() -> Result<()> {
         Ok(encoded.clone())
     );
     assert_eq!(
-        encode_reply(result, request_id.into(), encoded.len() - 1),
+        encode_reply(result, request_id.into(), 1),
         Err("invalid_payload")
     );
+    Ok(())
+}
+
+#[test]
+fn wire_budget_trims_content_without_losing_ordered_file_entries() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let first = fixture.root.join("first\"file");
+    let second = fixture.root.join("second\\file");
+    let first_bytes = [255; 256];
+    let second_bytes = [42; 256];
+    fs::write(&first, first_bytes)?;
+    fs::write(&second, second_bytes)?;
+    let result = fixture
+        .read(&fixture.root, &[&first, &second], Some(256))
+        .expect("read both files");
+    let request_id = "request\"id";
+    let full = encode_reply(result.clone(), request_id.into(), 4096).expect("full reply");
+    let cap = full.len() - 32;
+    let encoded = encode_reply(result, request_id.into(), cap)
+        .expect("reply retains both file entries under the encoded frame cap");
+
+    assert!(encoded.len() <= cap);
+    let frame: serde_json::Value = serde_json::from_slice(&encoded)?;
+    assert_eq!(frame["request_id"], request_id);
+    let files = frame["result"]["files"].as_array().expect("file entries");
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0]["path"], first.to_str().expect("fixture path"));
+    assert_eq!(files[1]["path"], second.to_str().expect("fixture path"));
+    assert_eq!(files[0]["truncated"], false);
+    assert_eq!(files[1]["truncated"], true);
+    let first_data = STANDARD.decode(files[0]["data"].as_str().expect("complete first file"))?;
+    assert_eq!(first_data, first_bytes);
+    let second_data = STANDARD.decode(files[1]["data"].as_str().expect("partial second file"))?;
+    assert!(!second_data.is_empty());
+    assert!(second_data.len() < second_bytes.len());
+    assert!(second_bytes.starts_with(&second_data));
     Ok(())
 }

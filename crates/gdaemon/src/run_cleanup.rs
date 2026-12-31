@@ -10,12 +10,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use gobby_agents::attention::{AttentionStore, AttentionTransition};
+use gobby_agents::node_cancel::Reach;
+use gobby_agents::run_process::Processes;
 use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff};
+use gobby_agents::runs::relaunch::RelaunchError;
+use gobby_agents::termination_execution::{Execution, KillMode, Stopped, kill_run};
+use gobby_agents::termination_requests::AdmittedKill;
 use gobby_agents::unhealthy::SweepPass;
 use gobby_core::family::Extensions;
 use gobby_core::postgres_pool::{FenceCapture, Pool};
+use gobby_core::recovery_step::RecoveryRegistry;
+use gobby_sessions::mutate::StatusSink;
 use uuid::Uuid;
 
 use crate::front_door::hook_execution::lanes::LaneHandles;
@@ -27,6 +35,9 @@ use crate::nodes::agents::sandbox::runner_reap::{
     RunnerWaits, discover_runners, reap_orphaned_runner_trees,
 };
 
+mod parked;
+pub(crate) mod startup;
+
 /// The daemon's cleanup of the runs a sweep pass ended. The daemon inserts one as a family
 /// extension.
 pub(crate) struct RunCleanup {
@@ -35,6 +46,8 @@ pub(crate) struct RunCleanup {
     delivery: Arc<dyn CompletionDelivery>,
     home: PathBuf,
     sandbox: SandboxReaper,
+    /// This daemon's start. What is younger belongs to it and is no leftover.
+    boot: SystemTime,
     orphans_reaped: AtomicBool,
 }
 
@@ -52,6 +65,7 @@ impl RunCleanup {
         attention: Arc<AttentionStore>,
         delivery: Arc<dyn CompletionDelivery>,
         home: PathBuf,
+        boot: SystemTime,
     ) -> Self {
         let environment: BTreeMap<String, String> = std::env::vars().collect();
         Self {
@@ -60,41 +74,52 @@ impl RunCleanup {
             delivery,
             sandbox: SandboxReaper::new(home.clone(), &environment),
             home,
+            boot,
             orphans_reaped: AtomicBool::new(false),
         }
     }
 
-    /// Cleans up after every run `pass` ended, in Python's order: the hand-off, the attention
-    /// entry, then the releases. A run in `pass.completed` was handed off and released by the
-    /// owner that settled it, and a parked run resumes with what it holds, so both lose only
-    /// their attention entry.
+    /// The delivery that ended runs are handed to.
+    pub(crate) fn delivery(&self) -> &dyn CompletionDelivery {
+        self.delivery.as_ref()
+    }
+
+    /// Cleans up after every run `pass` ended. A run in `pass.completed` was handed off and
+    /// released by the owner that settled it, so it loses only its attention entry.
     pub(crate) async fn clean(&self, pass: &SweepPass) {
         for &run_id in &pass.ended {
-            let ended = if pass.completed.contains(&run_id) {
-                None
+            if pass.completed.contains(&run_id) {
+                self.clear_attention(run_id).await;
             } else {
-                match self.ended_run(run_id).await {
-                    Ok(run) => run.filter(|run| !run.parked),
-                    Err(_) => {
-                        tracing::warn!(%run_id, "an ended run could not be read for its cleanup");
-                        None
-                    }
-                }
-            };
-            if let Some(run) = &ended {
-                self.hand_off(run_id, &run.status).await;
+                self.clean_run(run_id, true).await;
             }
-            self.clear_attention(run_id).await;
-            if let Some((session_id, scope)) = ended.and_then(|run| run.session) {
-                let releases = OwnerSessionEndReleases::for_run(
-                    &self.pool,
-                    scope,
-                    run_id,
-                    session_id,
-                    &self.sandbox,
-                );
-                release_in_order(&releases, &terminated_releases(run_id, session_id)).await;
+        }
+    }
+
+    /// Cleans up after one ended run, in Python's order: the hand-off, the attention entry,
+    /// then the releases. Without `hand_off` whoever ended the run has handed it off already.
+    /// A parked run resumes with what it holds, so it loses only its attention entry.
+    pub(crate) async fn clean_run(&self, run_id: Uuid, hand_off: bool) {
+        let ended = match self.ended_run(run_id).await {
+            Ok(run) => run.filter(|run| !run.parked),
+            Err(_) => {
+                tracing::warn!(%run_id, "an ended run could not be read for its cleanup");
+                None
             }
+        };
+        if let Some(run) = ended.as_ref().filter(|_| hand_off) {
+            self.hand_off(run_id, &run.status).await;
+        }
+        self.clear_attention(run_id).await;
+        if let Some((session_id, scope)) = ended.and_then(|run| run.session) {
+            let releases = OwnerSessionEndReleases::for_run(
+                &self.pool,
+                scope,
+                run_id,
+                session_id,
+                &self.sandbox,
+            );
+            release_in_order(&releases, &terminated_releases(run_id, session_id)).await;
         }
     }
 
@@ -111,7 +136,8 @@ impl RunCleanup {
     }
 
     /// Discovers the runners before it reads the active runs, so a run that starts in between
-    /// keeps its runner. A failed read, or a lost lease, reaps nothing.
+    /// keeps its runner. A runner younger than this daemon is its own and stays. A failed read,
+    /// or a lost lease, reaps nothing.
     ///
     /// The transaction of that read holds the deployment fence until the reap has ended, so a
     /// successor cannot take over between them. Its own task owns it: a cancelled caller ends
@@ -119,7 +145,9 @@ impl RunCleanup {
     /// less than one wait of the successor's gate for the fence.
     async fn reap_orphans_once(&self, machine_id: Uuid) -> anyhow::Result<()> {
         let home = self.home.clone();
-        let runners = tokio::task::spawn_blocking(move || discover_runners(&home)).await?;
+        let runners = tokio::task::spawn_blocking(move || discover_runners(&home))
+            .await?
+            .started_before(self.boot);
         let pool = Arc::clone(&self.pool);
         tokio::spawn(FenceCapture::carry(async move {
             pool.fenced_transaction(None, async |tx| {
@@ -217,8 +245,28 @@ impl RunCleanup {
 }
 
 /// Inserts the [`RunCleanup`] over the installed [`LaneHandles`] and serve's completion
-/// delivery. Without either nothing is inserted, and the sweep's step refuses to build.
-pub(crate) fn install(extensions: &mut Extensions) {
+/// delivery, and registers its startup step for `machine_id`. Without either nothing is
+/// inserted, and the sweep's step refuses to build.
+///
+/// Serve calls this before any listener is bound, so no chat or agent of this daemon is older
+/// than the boot time taken here.
+pub(crate) fn install(extensions: &mut Extensions, machine_id: Uuid) {
+    install_since(extensions, SystemTime::now());
+    let (Some(cleanup), Some(registry)) = (
+        extensions.get::<RunCleanup>(),
+        extensions.get::<RecoveryRegistry>(),
+    ) else {
+        return;
+    };
+    let reaping = Arc::new(startup::SandboxReaping::new(cleanup, machine_id));
+    if let Err(error) = startup::register(&registry, reaping) {
+        tracing::warn!(?error, "the sandbox reaping step was refused");
+    }
+}
+
+/// [`install`]'s insertion for a daemon that started at `boot`. The time is taken in the
+/// running image, because a re-exec keeps the process's own start time.
+pub(crate) fn install_since(extensions: &mut Extensions, boot: SystemTime) {
     let Some(handles) = extensions.get::<LaneHandles>() else {
         tracing::warn!("the ended runs' cleanup stays unbound: no lane handles");
         return;
@@ -232,6 +280,7 @@ pub(crate) fn install(extensions: &mut Extensions) {
         Arc::clone(&handles.attention),
         Arc::clone(&*delivery),
         handles.home.clone(),
+        boot,
     );
     extensions.insert(cleanup);
 }

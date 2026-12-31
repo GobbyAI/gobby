@@ -12,7 +12,10 @@ use serde_json::Value;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use uuid::Uuid;
 
-use super::{daemon_probe::LocalOperatorListener, CommandError};
+use super::{
+    daemon_probe::{LocalListenerError, LocalOperatorListener},
+    CommandError,
+};
 
 pub mod probe;
 #[path = "projects.rs"]
@@ -146,7 +149,27 @@ impl OperatorClient {
         base_url: &str,
         gobby_home: &Path,
     ) -> Result<Self, CommandError> {
-        let mut base_url = Self::parse_daemon_url(base_url)?;
+        Self::with_local_listener(Self::parse_daemon_url(base_url)?, gobby_home)
+    }
+
+    pub(super) fn for_operator_context(
+        base_url: &str,
+        gobby_home: &Path,
+    ) -> Result<Self, CommandError> {
+        let base_url = Self::parse_daemon_url(base_url)?;
+        if LocalOperatorListener::local_listener_ip(&base_url).is_some() {
+            return Self::with_local_listener(base_url, gobby_home);
+        }
+        if base_url.scheme() != "https" {
+            return Err(CommandError::connection(
+                "Remote Gobby daemon URLs must use HTTPS",
+            ));
+        }
+        let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();
+        Self::with_credential(base_url, token.as_deref().map(str::trim), None)
+    }
+
+    fn with_local_listener(mut base_url: Url, gobby_home: &Path) -> Result<Self, CommandError> {
         let address = LocalOperatorListener::loopback_address(&mut base_url)?;
         let local_listener = LocalOperatorListener {
             address,
@@ -270,6 +293,7 @@ impl OperatorClient {
         terminals: bool,
         restart: bool,
     ) -> Result<OperatorReply, CommandError> {
+        self.verify_local_listener().await?;
         let mut query = vec![
             ("force", if force { "true" } else { "false" }),
             ("terminals", if terminals { "true" } else { "false" }),
@@ -348,6 +372,42 @@ impl OperatorClient {
         Self::read_reply(response).await
     }
 
+    /// Read gateway error details within the same body limit as other HTTP errors.
+    pub(super) async fn request_bounded(
+        &self,
+        method: Method,
+        path: &[&str],
+        body: Option<&Value>,
+        deadline: Duration,
+    ) -> Result<OperatorReply, CommandError> {
+        let response = self.send(method, path, &[], None, body, deadline).await?;
+        let status = response.status();
+        let http_error = status.as_u16() >= 400;
+        let limit = if http_error {
+            MAX_ERROR_BODY
+        } else {
+            usize::MAX
+        };
+        let bytes = Self::read_body_up_to(response, limit)
+            .await?
+            .ok_or_else(|| {
+                CommandError::connection("daemon response exceeds the error body limit")
+            })?;
+        let mut body = serde_json::from_slice(&bytes).ok();
+        let mut text = String::from_utf8_lossy(&bytes).into_owned();
+        if let Some(token) = self
+            .authorization
+            .as_ref()
+            .filter(|_| http_error)
+            .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+        {
+            body = body.map(|value| redact_response_json(value, token));
+            text = text.replace(token, "[REDACTED]");
+        }
+        Ok(OperatorReply { status, body, text })
+    }
+
     /// Send one request and hand back a successful response unread, so its body can stream.
     /// Any other status is read like `request`.
     pub(crate) async fn fetch(
@@ -373,26 +433,18 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<Response, CommandError> {
-        self.exchange(method, path, query, project, body, deadline)
-            .await?
+        self.verify_local_listener().await?;
+        self.request_builder(method, path, query, project, body, deadline)?
+            .send()
+            .await
             .map_err(|error| unanswered(&error))
     }
 
-    /// The outer error is a request that cannot be made, the inner one a transport failure.
-    async fn exchange(
-        &self,
-        method: Method,
-        path: &[&str],
-        query: &[(&str, &str)],
-        project: Option<&str>,
-        body: Option<&Value>,
-        deadline: Duration,
-    ) -> Result<reqwest::Result<Response>, CommandError> {
+    async fn verify_local_listener(&self) -> Result<(), LocalListenerError> {
         if let Some(listener) = &self.local_listener {
             listener.verify().await?;
         }
-        let request = self.request_builder(method, path, query, project, body, deadline)?;
-        Ok(request.send().await)
+        Ok(())
     }
 
     fn request_builder(
@@ -439,31 +491,36 @@ impl OperatorClient {
 
     /// The body, or nothing when it is longer than `success_limit` for a success and
     /// [`MAX_ERROR_BODY`] for another status.
-    async fn read_body(
-        mut response: Response,
-        success_limit: usize,
-    ) -> Result<Vec<u8>, CommandError> {
+    async fn read_body(response: Response, success_limit: usize) -> Result<Vec<u8>, CommandError> {
         let limit = if response.status().is_success() {
             success_limit
         } else {
             MAX_ERROR_BODY
         };
+        Ok(Self::read_body_up_to(response, limit)
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn read_body_up_to(
+        mut response: Response,
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, CommandError> {
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| CommandError::connection("could not read daemon response"))?
         {
-            if bytes.len() + chunk.len() > limit {
-                bytes.clear();
-                break;
+            if chunk.len() > limit - bytes.len() {
+                return Ok(None);
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
-    async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
+    pub(super) async fn read_reply(response: Response) -> Result<OperatorReply, CommandError> {
         let status = response.status();
         let bytes = if is_gateway_failure(status) {
             Vec::new()
@@ -516,6 +573,30 @@ impl OperatorClient {
                     .map_err(|_| CommandError::usage("invalid local project ID"))
             })
             .transpose()
+    }
+}
+
+fn redact_response_json(value: Value, token: &str) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace(token, "[REDACTED]")),
+        Value::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| redact_response_json(item, token))
+                .collect(),
+        ),
+        Value::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, item)| {
+                    (
+                        key.replace(token, "[REDACTED]"),
+                        redact_response_json(item, token),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
     }
 }
 
@@ -579,6 +660,61 @@ impl OperatorOutput {
             stderr: format!("{}\n", error.message),
             ..Self::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::{HeaderValue, OperatorClient};
+    use crate::mock_daemon::MockDaemon;
+
+    #[test]
+    fn default_operator_client_requires_https_for_remote_destinations() {
+        let home = tempfile::tempdir().expect("temporary home");
+        std::fs::write(
+            home.path().join("bootstrap.yaml"),
+            "api_key: fixture-token\n",
+        )
+        .expect("fake bootstrap token");
+
+        let secure = OperatorClient::for_operator_context("https://192.0.2.10:8765", home.path())
+            .expect("accept a remote HTTPS daemon URL");
+        assert!(secure.has_credential());
+
+        let result = OperatorClient::for_operator_context("http://192.0.2.10:8765", home.path());
+        assert!(result.is_err_and(|error| error.message.contains("HTTPS")));
+    }
+
+    #[tokio::test]
+    async fn checked_shutdown_refuses_an_unclaimed_listener() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let daemon = MockDaemon::start("fixture-token").await;
+        std::fs::write(
+            home.path().join("bootstrap.yaml"),
+            "api_key: fixture-token\n",
+        )
+        .expect("fake bootstrap token");
+        let client = OperatorClient::for_operator_context(daemon.url(), home.path())
+            .expect("valid local daemon URL");
+        daemon.enqueue(
+            "POST",
+            "/api/admin/shutdown/checked?force=false&terminals=false",
+            200,
+            serde_json::json!({"status": "shutting_down"}),
+        );
+
+        let result = client
+            .checked_shutdown(
+                HeaderValue::from_static("fixture-identity"),
+                false,
+                false,
+                false,
+            )
+            .await;
+        assert!(result.is_err_and(|error| error
+            .message
+            .contains("Cannot verify the local Gobby daemon listener")));
+        assert_eq!(daemon.http_request_count(), 0);
     }
 }
 

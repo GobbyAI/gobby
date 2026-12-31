@@ -2,11 +2,13 @@
 
 use crate::{
     admission::agent_http_admission_class,
-    checkout_cleanup, checkout_create,
+    agent_mutation_routes, checkout_cleanup, checkout_create,
     checkout_gate::Principal,
     checkout_queries, checkout_sync,
     deletion::{self, Kind as CheckoutKind, Options, Outcome},
     effects::LocalRemovalSurface,
+    operator_cleanup_preview::cleanup_preview,
+    operator_run_reads,
     recovery::RecoveryBatch,
     run_list_route::list_runs,
     running_route::list_running,
@@ -17,6 +19,7 @@ use axum::{
     http::{Method, Request, Response, StatusCode, request::Parts},
 };
 use gobby_core::{
+    admission::{Caller, Refusal},
     family::{
         FamilyContext,
         lifecycle::{Activation, HookError, StopFailure, StopMode},
@@ -158,6 +161,12 @@ impl Drop for CheckoutsFamily {
 
 const RUN_LIST: &str = "/api/agents/runs";
 const RUNNING_LIST: &str = "/api/agents/running";
+const OPERATOR_RUNS: &str = "/api/agents/operator/runs";
+const OPERATOR_RUN_DETAIL: &str = "/api/agents/operator/run-detail";
+const OPERATOR_RUN_STATS: &str = "/api/agents/operator/run-stats";
+const OPERATOR_STEPS: &str = "/api/agents/operator/steps";
+const OPERATOR_CHECK: &str = "/api/agents/operator/check";
+const CLEANUP_PREVIEW: &str = "/api/agents/operator/cleanup-preview";
 const SPAWN: &str = "/api/agents/spawn";
 const SPAWN_BATCH: &str = "/api/agents/spawn/batch";
 const SPAWN_PREVIEW: &str = "/api/agents/spawn/prompt-preview";
@@ -213,14 +222,24 @@ const AGENT_CLAIMS: &[RouteClaim] = &[
         peer: PeerRule::Any,
         kind: Kind::Any,
     },
+    crate::run_detail_route::DETAIL,
+    crate::run_detail_route::NAME,
     spawn_claim(SPAWN),
     spawn_claim(SPAWN_BATCH),
     spawn_claim(SPAWN_PREVIEW),
+    agent_mutation_routes::CLAIM,
+    agent_mutation_routes::CLEANUP_CLAIM,
+    read_claim(OPERATOR_RUNS),
+    read_claim(OPERATOR_RUN_DETAIL),
+    read_claim(OPERATOR_RUN_STATS),
+    read_claim(OPERATOR_STEPS),
+    read_claim(OPERATOR_CHECK),
+    read_claim(CLEANUP_PREVIEW),
 ];
 
-/// The agents family, declared and not registered.
+/// The agents family, registered and left with Python by default.
 ///
-/// Its run-list and spawn claims serve only once the family is registered and native.
+/// Its run-list and spawn claims serve only under a Native route.
 pub struct AgentsFamily {
     context: Mutex<Option<FamilyContext>>,
 }
@@ -273,8 +292,22 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
-            if let Err(refusal) = agent_http_admission_class(&parts) {
-                return Err(refusal.into_response());
+            let caller =
+                agent_http_admission_class(&parts).map_err(|refusal| refusal.into_response())?;
+            let path = parts.uri.path();
+            if matches!(
+                path,
+                OPERATOR_RUNS
+                    | OPERATOR_RUN_DETAIL
+                    | OPERATOR_RUN_STATS
+                    | OPERATOR_STEPS
+                    | OPERATOR_CHECK
+                    | CLEANUP_PREVIEW
+            ) && !matches!(caller, Caller::ApiKey { .. } | Caller::BreakGlass)
+            {
+                return Err(
+                    Refusal::new(StatusCode::FORBIDDEN, Some("operator_required")).into_response(),
+                );
             }
             let ctx = self
                 .context
@@ -296,17 +329,37 @@ impl<S: Clone + Send + Sync + 'static> RouteFamily<S> for AgentsFamily {
                 };
                 return Err((handler.0)(&ctx, route, Request::from_parts(parts, body)).await);
             }
+            if let Some(run_id) = agent_mutation_routes::run_ref(parts.uri.path()) {
+                return Err(agent_mutation_routes::serve(&ctx, caller, run_id).await);
+            }
+            if parts.uri.path() == agent_mutation_routes::CLEANUP_PATH {
+                return Err(
+                    agent_mutation_routes::cleanup(&ctx, Request::from_parts(parts, body)).await,
+                );
+            }
             let Some(pool) = ctx.serve_pool() else {
                 return Err(response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"detail": "hub unavailable"}),
                 ));
             };
-            if parts.uri.path() == RUNNING_LIST {
-                Err(list_running(&pool, ctx.home()).await)
-            } else {
-                Err(list_runs(&pool, ctx.home(), parts.uri.query()).await)
+            if let Some(route) = crate::run_detail_route::RunRoute::from_path(path) {
+                return Err(route.serve(&pool, ctx.home()).await);
             }
+            Err(match path {
+                RUNNING_LIST => list_running(&pool, ctx.home()).await,
+                OPERATOR_RUNS => {
+                    operator_run_reads::list(&pool, ctx.home(), parts.uri.query()).await
+                }
+                OPERATOR_RUN_DETAIL => {
+                    operator_run_reads::detail(&pool, ctx.home(), parts.uri.query()).await
+                }
+                OPERATOR_RUN_STATS => operator_run_reads::stats(&pool, parts.uri.query()).await,
+                OPERATOR_STEPS => operator_run_reads::steps(&pool, parts.uri.query()).await,
+                OPERATOR_CHECK => operator_run_reads::check(&pool, parts.uri.query()).await,
+                CLEANUP_PREVIEW => cleanup_preview(&pool, parts.uri.query()).await,
+                _ => list_runs(&pool, ctx.home(), parts.uri.query()).await,
+            })
         })
     }
 }

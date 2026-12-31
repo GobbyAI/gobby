@@ -2146,6 +2146,7 @@ struct FakeTerminal {
     hook: Option<(&'static str, Hook)>,
     /// The deadline each stop was given.
     deadlines: Mutex<Vec<Duration>>,
+    stop_gate: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
 }
 
 fn host_failure() -> EffectFailure {
@@ -2179,6 +2180,7 @@ impl FakeTerminal {
             calls: Mutex::new(Vec::new()),
             hook: None,
             deadlines: Mutex::new(Vec::new()),
+            stop_gate: None,
         }
     }
 
@@ -2319,6 +2321,10 @@ impl RunTerminal for FakeTerminal {
             self.begin("stop");
             if other {
                 return Ok(Held::OtherAttempt);
+            }
+            if let Some((entered, release)) = &self.stop_gate {
+                entered.notify_one();
+                release.notified().await;
             }
             match self.stop {
                 StopReply::Kills => {
@@ -3150,6 +3156,156 @@ fn retry(
             retry_termination(&pool, terminal, &recorder, ignore_transitions(), &request).await;
         (outcome, recorder.finish())
     })
+}
+
+/// Starts a new pending attempt on the run's terminal, as `bump_attempt_generation` in
+/// `src/gobby/storage/terminal_settlement.py` does for a same-row retry.
+fn retried_attempt() -> String {
+    format!(
+        "UPDATE terminals SET state = 'pending', attempt_generation = attempt_generation + 1,
+             locator = NULL, locator_key = NULL, host_epoch = NULL
+         WHERE id = '{}'",
+        terminal_for(RUN)
+    )
+}
+
+/// Lands [`retried_attempt`] once a stored intent has named its attempt, after the terminal was
+/// read under the lock.
+fn retry_the_attempt_after_the_intent(fixture: &Fixture) {
+    connect_readwrite_without_grant(fixture.database.url())
+        .expect("retry connection")
+        .batch_execute(&format!(
+            "CREATE FUNCTION retry_attempt() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN {}; RETURN NULL; END $$;
+             CREATE TRIGGER retry_attempt AFTER UPDATE ON agent_runs FOR EACH ROW
+               WHEN (OLD.resume_metadata_json -> 'terminal_intent_attempt' IS NULL
+                     AND NEW.resume_metadata_json -> 'terminal_intent_attempt' IS NOT NULL)
+               EXECUTE FUNCTION retry_attempt();",
+            retried_attempt()
+        ))
+        .expect("retry the attempt after the intent");
+}
+
+/// The intent a retry stores itself, for a run whose session ended, is for the attempt that
+/// retry admitted.
+#[test]
+fn a_retry_of_a_cut_short_retry_leaves_a_replacement() {
+    let fixture = Fixture::new();
+    fixture.seed_run(RUN, "running", None);
+    fixture.seed_terminal(RUN, "live");
+    fixture.change_binding(&format!(
+        "UPDATE sessions SET status = 'expired' WHERE id = '{}'",
+        session_for(RUN)
+    ));
+    let selected = candidates(&fixture, 10);
+    assert_eq!(selected[0].action, None);
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let (outcome, _) = retry(&fixture, &stuck, &selected[0], [0, 0], false);
+    assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Fail);
+    fixture.teardown();
+}
+
+/// An intent names its attempt beside whatever metadata an older release stored, read as
+/// `normalize_resume_metadata` in `src/gobby/agents/resume_metadata.py` reads it.
+#[test]
+fn an_intent_beside_old_metadata_leaves_a_replacement() {
+    let fixture = Fixture::new();
+    let kept = json!({"provider_cli_mode": "synthetic"});
+    let cases = [
+        (json!(kept.to_string()), kept.clone()),
+        (kept.clone(), kept),
+        (json!("synthetic"), json!({})),
+        (json!(["synthetic"]), json!({})),
+        (json!(7), json!({})),
+        (json!(null), json!({})),
+    ];
+    let stuck = FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    };
+    let (mut named, mut wanted) = (Vec::new(), Vec::new());
+    for (id, (metadata, expected)) in (751..).zip(cases) {
+        let run_id = Uuid::from_u128(id);
+        fixture.seed_run(run_id, "running", None);
+        fixture.seed_terminal(run_id, "live");
+        fixture.change_binding(&format!(
+            "UPDATE agent_runs SET resume_metadata_json = '{metadata}' WHERE id = '{run_id}'"
+        ));
+        let outcome = terminate(
+            &fixture,
+            &stuck,
+            &termination(run_id, TerminalAction::Cancel),
+        );
+        assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+        // A stop outside admission names no attempt; the first retry does.
+        let candidate = candidates(&fixture, 10)
+            .into_iter()
+            .find(|candidate| candidate.run_id == run_id)
+            .expect("the run awaits its retry");
+        let (outcome, _) = retry(&fixture, &stuck, &candidate, [0, 0], false);
+        assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+        let mut stored = stored_run(&fixture, run_id)["resume_metadata_json"].take();
+        let marker = stored
+            .as_object_mut()
+            .and_then(|stored| stored.remove("terminal_intent_attempt"));
+        named.push((metadata.clone(), marker.is_some(), stored));
+        wanted.push((metadata, true, expected));
+        fixture.change_binding(&format!(
+            "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+            terminal_for(run_id)
+        ));
+    }
+    let mut retried = Vec::new();
+    for candidate in candidates(&fixture, 10) {
+        let terminal = FakeTerminal::live();
+        let (outcome, _) = retry(&fixture, &terminal, &candidate, [0, 0], false);
+        let run = stored_run(&fixture, candidate.run_id);
+        retried.push((
+            matches!(outcome, Ok(None)),
+            terminal.calls().is_empty(),
+            run["status"].clone(),
+            run["pending_terminal_action"].clone(),
+        ));
+    }
+    fixture.teardown();
+    assert_eq!(named, wanted);
+    assert_eq!(
+        retried,
+        vec![(true, true, json!("running"), Value::Null); named.len()]
+    );
+}
+
+/// Replaces the terminal attempt [`RUN`] was on when its intent was stored, then retries.
+#[track_caller]
+fn assert_a_retry_leaves_a_replacement(fixture: &Fixture, stored: TerminalAction) {
+    fixture.change_binding(&format!(
+        "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
+        terminal_for(RUN)
+    ));
+    assert_a_retry_withdraws(fixture, stored);
+}
+
+/// Retries [`RUN`], whose attempt was replaced since its intent was stored. The intent must be
+/// withdrawn, and the replacement neither asked nor ended.
+#[track_caller]
+fn assert_a_retry_withdraws(fixture: &Fixture, stored: TerminalAction) {
+    let selected = candidates(fixture, 10);
+    assert_eq!(
+        selected.iter().map(|run| run.action).collect::<Vec<_>>(),
+        [Some(stored)]
+    );
+    let terminal = FakeTerminal::live();
+    let (outcome, deliveries) = retry(fixture, &terminal, &selected[0], [0, 0], false);
+    let run = stored_run(fixture, RUN);
+    assert_done(&outcome, &None);
+    assert!(terminal.calls().is_empty(), "{:?}", terminal.calls());
+    assert!(deliveries.is_empty(), "{deliveries:?}");
+    assert_eq!(run["status"], json!("running"));
+    assert_eq!(run["pending_terminal_action"], Value::Null);
 }
 
 fn existing_delivery(run_id: Uuid, status: &str, verb: &str) -> Delivery {

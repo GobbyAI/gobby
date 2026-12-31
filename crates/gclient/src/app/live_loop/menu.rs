@@ -177,6 +177,16 @@ pub enum MenuAction {
     DestroyOrphans,
     /// Destroy this orphaned terminal row without the dialog.
     DestroyTerminal(String),
+    LoadPaneWakePolicy {
+        pane: PaneId,
+        request: Option<uuid::Uuid>,
+    },
+    SetPaneNoWakes {
+        pane: PaneId,
+        terminal: uuid::Uuid,
+        no_wakes: bool,
+    },
+    ResetPaneWakes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

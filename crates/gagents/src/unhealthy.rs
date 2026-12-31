@@ -55,7 +55,8 @@ use crate::capture::{
 };
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, TerminationIntent, status_from_stored, store_intent,
+    Admitted, CaptureState, IntentOutcome, TerminationIntent, bind_intent, status_from_stored,
+    store_intent, withdraw_replaced_intent,
 };
 
 pub mod process;
@@ -491,7 +492,8 @@ impl Candidate {
 }
 
 /// This machine's active runs, or the one that is `only`. Recovery owns a run it marked, and
-/// the closing of a task ends its run unless the run is interactive.
+/// the closing of a task ends its run unless the run is interactive. A run whose terminal row
+/// names another run, no run or another machine is left out, before the host is asked.
 async fn select(
     tx: &Transaction<'_>,
     machine_id: Uuid,
@@ -521,6 +523,7 @@ async fn select(
              WHERE ar.status IN ('pending', 'running')
                AND ar.machine_id = $1
                AND ($2::uuid IS NULL OR ar.id = $2)
+               AND (t.id IS NULL OR (t.agent_run_id = ar.id AND t.machine_id = ar.machine_id))
                AND (ar.resume_metadata_json -> 'reconciliation_pending')
                    IS DISTINCT FROM 'true'::jsonb
                AND COALESCE(ar.resume_metadata_json ->> 'daemon_stop_resume_phase', '')
@@ -625,7 +628,8 @@ struct Admission {
 /// Lock the run, its terminal and its child session, in the order every ending takes them, and
 /// check it again. `own` is stored as the run's intent; without it the stored intent is read,
 /// since a writer can replace the action and keep the request time. `None` when the run is no
-/// longer the one selected.
+/// longer the one selected, when its terminal is not proven to be its own on this machine, or
+/// when its stored intent was for a replaced attempt, which withdraws the intent.
 async fn admit(
     tx: &Transaction<'_>,
     machine_id: Uuid,
@@ -657,8 +661,12 @@ async fn admit(
     let incarnation = current.incarnation();
     let counters = current.counters;
     let Some((action, reason)) = own else {
+        // An intent for a replaced attempt ends nothing.
+        if withdraw_replaced_intent(tx, run.id).await? {
+            return Ok(None);
+        }
         let selected = run.intent.as_ref().map(|intent| intent.requested_at);
-        return Ok(current
+        let admission = current
             .intent
             .filter(|intent| Some(intent.requested_at) == selected)
             .and_then(|intent| {
@@ -670,7 +678,12 @@ async fn admit(
                     incarnation,
                     counters,
                 })
-            }));
+            });
+        if admission.is_some() {
+            // What the intent did not name yet is now this attempt's, for every later pass.
+            bind_intent(tx, run.id).await?;
+        }
+        return Ok(admission);
     };
     if current.intent != run.intent {
         return Ok(None);
@@ -684,13 +697,7 @@ async fn admit(
     let IntentOutcome::Recorded(state) = store_intent(tx, &intent).await? else {
         return Ok(None);
     };
-    let requested_at = tx
-        .query_one(
-            "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-            &[&run.id],
-        )
-        .await?
-        .get(0);
+    let requested_at = bind_intent(tx, run.id).await?;
     Ok(Some(Admission {
         action: *action,
         reason: Some(reason.clone()),
@@ -701,7 +708,7 @@ async fn admit(
     }))
 }
 
-async fn is_active(pool: &Pool, run_id: Uuid) -> Result<bool, RunReadError> {
+pub(crate) async fn is_active(pool: &Pool, run_id: Uuid) -> Result<bool, RunReadError> {
     pool.read_snapshot(async |tx| {
         let row = tx
             .query_opt("SELECT status FROM agent_runs WHERE id = $1", &[&run_id])
@@ -724,13 +731,15 @@ async fn last_lines(terminal: &dyn RunTerminal, bound: &TerminalIncarnation) -> 
     lines[lines.len().saturating_sub(SNAPSHOT_LINES)..].join("\n")
 }
 
-const fn failure_kind(failure: &StopFailure) -> &'static str {
+/// The kind of a failed stop, which a log may show where the failure itself may not.
+pub const fn failure_kind(failure: &StopFailure) -> &'static str {
     match failure {
         StopFailure::NotFound => "the run is gone",
         StopFailure::NotActive { .. } => "the run already ended",
         StopFailure::Storage(_) => "the run could not be read or changed",
         StopFailure::CaptureConflict => "the run changed before its stop",
         StopFailure::NotDispatched => "the run stayed locked, so no stop was sent",
+        StopFailure::WatchdogIneligible => "the run ceased to be eligible for recovery",
         StopFailure::Presence(_) => "the host did not say whether the terminal is there",
         StopFailure::Stop(_) => "the terminal did not stop",
         StopFailure::StopUncertain => "the outcome of the stop is unknown",

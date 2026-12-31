@@ -90,7 +90,7 @@ def test_code_index_config_maintenance_defaults() -> None:
 )
 def test_code_index_config_rejects_invalid_nightly_schedule(kwargs: dict[str, str]) -> None:
     with pytest.raises(ValidationError):
-        CodeIndexConfig(**kwargs)
+        CodeIndexConfig.model_validate(kwargs)
 
 
 def test_code_index_config_rejects_retired_nightly_full_reindex_keys() -> None:

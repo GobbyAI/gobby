@@ -1,9 +1,13 @@
 //! Provider argv, environment and sandbox composition.
 
 use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 
-use crate::child::LookupMode;
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+
+use crate::child::{LookupMode, OwnedChild};
 
 use super::{AcpCallbacks, AcpLaunchOptions, ChildEnvironment, ClientError, SandboxRequest};
 
@@ -22,6 +26,31 @@ const SANDBOX_DAEMON_PORT: u16 = 60887;
 const SANDBOX_WEBSOCKET_PORT: u16 = 60888;
 
 pub(crate) use crate::child::env::{env_get, env_key_eq, remove_key, set_key};
+
+pub(super) enum ProtocolChild {
+    Direct(Child),
+    Supervised(Box<OwnedChild>),
+}
+
+impl ProtocolChild {
+    pub(super) fn take_pipes(
+        &mut self,
+    ) -> (Option<ChildStdin>, Option<ChildStdout>, Option<ChildStderr>) {
+        match self {
+            Self::Direct(child) => (child.stdin.take(), child.stdout.take(), child.stderr.take()),
+            Self::Supervised(child) => {
+                (child.take_stdin(), child.take_stdout(), child.take_stderr())
+            }
+        }
+    }
+
+    pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
+        match self {
+            Self::Direct(child) => child.wait().await,
+            Self::Supervised(child) => child.wait().await.map_err(io::Error::other),
+        }
+    }
+}
 
 /// Base minus the daemon token and pane identity, then overrides, then required
 /// entries, then the forced child markers.
@@ -241,6 +270,29 @@ pub(crate) fn launch_supervised(
     env: &ChildEnvironment,
     cwd: &Path,
 ) -> impl Future<Output = Result<crate::child::OwnedChild, ClientError>> + Send + use<> {
+    let launched = launch_supervised_reporting(command, argv, env, cwd);
+    let empty = argv.is_empty();
+    async move {
+        if empty {
+            return Err(ClientError::Launch("empty provider argv".into()));
+        }
+        launched.await.map_err(|failure| match failure.error {
+            crate::child::ChildError::AdmissionRefused => {
+                ClientError::Refused("ACP supervisor channel was opened by another process".into())
+            }
+            error => ClientError::Launch(format!("failed to start the ACP provider: {error}")),
+        })
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn launch_supervised_reporting(
+    command: &super::SupervisorCommand,
+    argv: &[OsString],
+    env: &ChildEnvironment,
+    cwd: &Path,
+) -> impl Future<Output = Result<crate::child::OwnedChild, crate::child::SpawnFailure>> + Send + use<>
+{
     use crate::child::{
         ChildError, ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, StdioSpec, StopLadder, Watchdog,
     };
@@ -264,16 +316,9 @@ pub(crate) fn launch_supervised(
     };
     async move {
         let Some(spec) = spec else {
-            return Err(ClientError::Launch("empty provider argv".into()));
+            return Err(ChildError::InvalidSpec.into());
         };
-        OwnedChild::spawn(spec, loss)
-            .await
-            .map_err(|error| match error {
-                ChildError::AdmissionRefused => ClientError::Refused(
-                    "ACP supervisor channel was opened by another process".into(),
-                ),
-                error => ClientError::Launch(format!("failed to start the ACP provider: {error}")),
-            })
+        OwnedChild::spawn_reporting(spec, loss).await
     }
 }
 

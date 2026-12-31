@@ -1,6 +1,7 @@
 //! Hub-side code-index entry points. A hub read answers from the database for the
 //! verified principal and never opens a path on the hub's own disk.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use crate::commands::status::current::collect;
 use crate::config::{Context, ProjectIndexScope, parent_code_index_exists};
 use crate::db;
 use crate::index::checkout_fence;
+use crate::index::indexer::overlay::remote;
 use crate::index::indexer::primary::{self, RunScope};
 use crate::index_lock::{self, IndexLockPolicy, IndexLockResult};
 use crate::node::{
@@ -49,9 +51,72 @@ pub struct HubScope {
     pub machine_id: String,
     pub project_id: String,
     pub overlay_project_id: Option<String>,
+    /// Canonical roots bound by the caller's verified overlay grant. Index operations require
+    /// this binding even when the overlay has no checkout registration of its own.
+    pub overlay_index_roots: Option<OverlayIndexRoots>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OverlayIndexRoots {
+    pub overlay: PathBuf,
+    pub parent: PathBuf,
+    /// The configured wire request limit, supplied by the server admitting the request.
+    pub max_request_bytes: NonZeroUsize,
+}
+
+#[derive(Debug)]
+struct OverlayScopeMismatch;
+
+impl std::fmt::Display for OverlayScopeMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("overlay index scope mismatch")
+    }
+}
+
+impl std::error::Error for OverlayScopeMismatch {}
+
 impl HubScope {
+    fn verify_overlay_index_scope(&self, ctx: &Context) -> anyhow::Result<&OverlayIndexRoots> {
+        let ProjectIndexScope::Overlay {
+            overlay_root,
+            parent_root,
+            ..
+        } = &ctx.index_scope
+        else {
+            return Err(OverlayScopeMismatch.into());
+        };
+        let roots = self
+            .overlay_index_roots
+            .as_ref()
+            .ok_or(OverlayScopeMismatch)?;
+        if roots.overlay.as_os_str() != overlay_root.as_os_str()
+            || roots.parent.as_os_str() != parent_root.as_os_str()
+            || !roots.overlay.is_absolute()
+            || !roots.parent.is_absolute()
+            || roots.overlay == roots.parent
+            || gobby_core::project::code_index_id_for_canonical_root(&roots.overlay)
+                != ctx.project_id
+        {
+            return Err(OverlayScopeMismatch.into());
+        }
+        Ok(roots)
+    }
+
+    fn overlay_parent_registration(
+        &self,
+        roots: &OverlayIndexRoots,
+    ) -> anyhow::Result<db::OverlayParentRegistration> {
+        Ok(db::OverlayParentRegistration {
+            machine_id: db::id_param(&self.machine_id)?,
+            project_id: db::id_param(&self.project_id)?,
+            root: roots
+                .parent
+                .to_str()
+                .ok_or(OverlayScopeMismatch)?
+                .to_owned(),
+        })
+    }
+
     /// Builds the read context for a node request, after the overlay claims check.
     pub fn context(&self, scope: &NodeScope) -> Result<Context, RouteError> {
         // A local overlay context carries the overlay's own id; the parent sits in the scope.
@@ -130,6 +195,25 @@ pub fn plan_index(
     request: IndexPlanRequest,
 ) -> Result<IndexPlanResponse, RouteError> {
     let ctx = scope.context(&request.scope)?;
+    if request.scope.parent_root.is_some() {
+        let roots = scope
+            .verify_overlay_index_scope(&ctx)
+            .map_err(|error| overlay_index_error("read_failed", error))?;
+        let mut conn = db::connect_readonly(&ctx.database_url)
+            .map_err(|error| overlay_index_error("database_unavailable", error))?;
+        scope
+            .overlay_parent_registration(roots)
+            .and_then(|parent| parent.require(&mut conn))
+            .map_err(|error| overlay_index_error("read_failed", error))?;
+        return remote::plan_overlay(
+            &mut conn,
+            &ctx,
+            request.full,
+            &request.files,
+            roots.max_request_bytes,
+        )
+        .map_err(|error| overlay_index_error("read_failed", error));
+    }
     let mut conn = connect(&ctx)?;
     let plan = primary::plan_primary(
         &mut conn,
@@ -156,16 +240,43 @@ pub fn apply_index(
     scope: &HubScope,
     request: IndexApplyRequest,
 ) -> Result<IndexApplyResponse, RouteError> {
-    let ctx = scope.context(&request.scope)?;
+    let mut ctx = scope.context(&request.scope)?;
+    let overlay = request.scope.parent_root.is_some();
+    let error_for = |code, error| {
+        if overlay {
+            overlay_index_error(code, error)
+        } else {
+            route_error(code, error)
+        }
+    };
+    let overlay_roots = overlay
+        .then(|| scope.verify_overlay_index_scope(&ctx))
+        .transpose()
+        .map_err(|error| error_for("write_failed", error))?;
     let mut conn = db::connect_readwrite(&ctx.database_url)
-        .map_err(|error| route_error("database_unavailable", error))?;
-    let machine_id =
-        db::id_param(&ctx.machine_id).map_err(|error| route_error("write_failed", error))?;
-    let project_id =
-        db::id_param(&ctx.project_id).map_err(|error| route_error("write_failed", error))?;
-    let root_path = ctx.project_root.to_string_lossy().to_string();
-    checkout_fence::require_registered_checkout(&mut conn, &machine_id, &project_id, &root_path)
+        .map_err(|error| error_for("database_unavailable", error))?;
+    if let Some(roots) = overlay_roots {
+        let parent = scope
+            .overlay_parent_registration(roots)
+            .map_err(|error| error_for("write_failed", error))?;
+        parent
+            .require(&mut conn)
+            .map_err(|error| error_for("write_failed", error))?;
+        ctx.index_lease = Some(db::IndexLease::for_overlay_parent(parent));
+    } else {
+        let machine_id =
+            db::id_param(&ctx.machine_id).map_err(|error| route_error("write_failed", error))?;
+        let project_id =
+            db::id_param(&ctx.project_id).map_err(|error| route_error("write_failed", error))?;
+        let root_path = ctx.project_root.to_string_lossy().to_string();
+        checkout_fence::require_registered_checkout(
+            &mut conn,
+            &machine_id,
+            &project_id,
+            &root_path,
+        )
         .map_err(fence_error)?;
+    }
     let run = RunScope::from_path_filter(request.path_filter.as_deref());
     let locked = index_lock::with_project_lock(
         &ctx,
@@ -174,6 +285,9 @@ pub fn apply_index(
             poll: APPLY_LOCK_POLL,
         },
         || {
+            if let Some(roots) = overlay_roots {
+                return remote::apply_overlay(&mut conn, &ctx, &request, roots.max_request_bytes);
+            }
             primary::apply_primary(
                 &mut conn,
                 &ctx,
@@ -185,7 +299,7 @@ pub fn apply_index(
             )
         },
     )
-    .map_err(|error| route_error("write_failed", error))?;
+    .map_err(|error| error_for("write_failed", error))?;
     match locked {
         IndexLockResult::Acquired(applied) => Ok(IndexApplyResponse {
             reparse: applied.reparse,
@@ -195,7 +309,11 @@ pub fn apply_index(
         IndexLockResult::Busy(holder) => Err(RouteError {
             code: "index_busy".to_string(),
             error: "index busy".to_string(),
-            message: holder.unwrap_or_else(|| "project index is locked by another run".to_string()),
+            message: if overlay {
+                "project index is locked by another run".to_string()
+            } else {
+                holder.unwrap_or_else(|| "project index is locked by another run".to_string())
+            },
         }),
     }
 }
@@ -222,5 +340,28 @@ fn route_error(code: &str, error: anyhow::Error) -> RouteError {
         code: code.to_string(),
         error: code.replace('_', " "),
         message: format!("{error:#}"),
+    }
+}
+
+fn overlay_index_error(code: &str, error: anyhow::Error) -> RouteError {
+    if error.is::<OverlayScopeMismatch>() || error.is::<db::OverlayParentUnregistered>() {
+        return RouteError {
+            code: "claims_mismatch".to_string(),
+            error: "claims mismatch".to_string(),
+            message: "the requested overlay does not match the verified index scope".to_string(),
+        };
+    }
+    if error.is::<remote::InvalidBatch>() {
+        return RouteError {
+            code: "invalid_index_batch".to_string(),
+            error: "invalid index batch".to_string(),
+            message: "the overlay index batch does not match its scope or file manifest"
+                .to_string(),
+        };
+    }
+    RouteError {
+        code: code.to_string(),
+        error: code.replace('_', " "),
+        message: "the overlay index operation could not complete".to_string(),
     }
 }

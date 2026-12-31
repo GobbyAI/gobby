@@ -30,6 +30,7 @@ mod tests;
 pub struct RestoreStage {
     directory: StagingDirectory,
     members: Vec<RetainedMember>,
+    pub(super) metadata: super::RestoreMetadata,
 }
 
 impl RestoreStage {
@@ -100,7 +101,11 @@ pub(super) fn stage_checked_restore(
     // one runs, the stage outlives this value for the deferred exec scan; the sweep removes it.
     directory.keep_for_exec_scan();
     probe_versions(directory.path(), generation_id, &members, probe)?;
-    Ok(RestoreStage { directory, members })
+    Ok(RestoreStage {
+        directory,
+        members,
+        metadata: super::RestoreMetadata::default(),
+    })
 }
 
 #[cfg(unix)]

@@ -368,7 +368,7 @@ impl Repository {
                     self.read_file(name).await?
                 };
                 if !data.lines().all(admitted_attributes) {
-                    return Err(Error::ExecutionUnavailable);
+                    return Err(Error::RefusedSetting("attributes".into()));
                 }
             }
             names.push(name);
@@ -405,7 +405,7 @@ impl Repository {
                     },
                 )
             {
-                return Err(Error::ExecutionUnavailable);
+                return Err(Error::RefusedSetting("attributes".into()));
             }
         }
         Ok(())

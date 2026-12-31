@@ -4,14 +4,41 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::json::Json;
+use crate::json::{COMPACT, Json, dumps};
 
 type Members = [(String, Json)];
 
+/// An `npm` run that the web UI needs.
+#[derive(Debug)]
+pub struct InstallPlan {
+    /// Python's text, which names the first three differences.
+    pub reason: String,
+    /// `ci` or `install`.
+    pub verb: &'static str,
+}
+
+/// The dependencies' install plan for the command line, or `None` when `node_modules` matches.
+pub fn install_plan(web_dir: &Path) -> Option<InstallPlan> {
+    let (reason, verb) = plan_with(web_dir, |differences| {
+        let sample = &differences[..differences.len().min(3)];
+        format!("{}: {}", differences.len(), sample.join("; "))
+    })?;
+    Some(InstallPlan { reason, verb })
+}
+
 /// Why the dependencies must be installed and the `npm` command that does it, or `None` when
-/// `node_modules` matches.
+/// `node_modules` matches. The reason goes to the log, so it names no package.
 pub(super) fn plan(web_dir: &Path) -> Option<(String, &'static str)> {
-    let reason = mismatch(web_dir)?;
+    plan_with(web_dir, |differences| {
+        format!("{} differences", differences.len())
+    })
+}
+
+fn plan_with(
+    web_dir: &Path,
+    describe: impl Fn(&[String]) -> String,
+) -> Option<(String, &'static str)> {
+    let reason = mismatch(web_dir, describe)?;
     let verb = if web_dir.join("package-lock.json").is_file() {
         "ci"
     } else {
@@ -21,7 +48,7 @@ pub(super) fn plan(web_dir: &Path) -> Option<(String, &'static str)> {
 }
 
 /// `_lock_mismatch`.
-fn mismatch(web_dir: &Path) -> Option<String> {
+fn mismatch(web_dir: &Path, describe: impl Fn(&[String]) -> String) -> Option<String> {
     let node_modules = web_dir.join("node_modules");
     if !node_modules.is_dir() {
         return Some("node_modules is missing".to_owned());
@@ -41,11 +68,12 @@ fn mismatch(web_dir: &Path) -> Option<String> {
                 .to_owned(),
         );
     };
-    if differences == 0 {
+    if differences.is_empty() {
         return None;
     }
     Some(format!(
-        "node_modules is out of sync with package-lock.json ({differences} differences)"
+        "node_modules is out of sync with package-lock.json ({})",
+        describe(&differences)
     ))
 }
 
@@ -63,20 +91,23 @@ fn read_packages(path: &Path) -> Option<Vec<(String, Json)>> {
 /// `_lock_differences`: the paths where the installed tree disagrees with the lock file, or
 /// `None` when an entry that must be read is not an object. The root entry, which has an
 /// empty path, does not count, nor does an optional package that is not installed.
-fn differences(locked: &Members, installed: &Members) -> Option<usize> {
+fn differences(locked: &Members, installed: &Members) -> Option<Vec<String>> {
     let locked_by_path: HashMap<&str, &Json> = by_path(locked);
     let installed_by_path: HashMap<&str, &Json> = by_path(installed);
-    let mut count = 0;
+    let mut found = Vec::new();
+    let mut unlocked = Vec::new();
     for (path, entry) in installed.iter().filter(|(path, _)| !path.is_empty()) {
         let Some(locked) = locked_by_path.get(path.as_str()) else {
-            count += 1;
+            unlocked.push(format!("{path} installed but not locked"));
             continue;
         };
-        let (found, wanted) = (member(entry, "version")?, member(locked, "version")?);
-        if found != wanted {
-            count += 1;
+        let (version, wanted) = (member(entry, "version")?, member(locked, "version")?);
+        if version != wanted {
+            let (version, wanted) = (shown(version), shown(wanted));
+            found.push(format!("{path} installed {version}, locked {wanted}"));
         }
     }
+    found.append(&mut unlocked);
     for (path, entry) in locked.iter().filter(|(path, _)| !path.is_empty()) {
         if installed_by_path.contains_key(path.as_str()) {
             continue;
@@ -86,10 +117,19 @@ fn differences(locked: &Members, installed: &Members) -> Option<usize> {
             optional |= is_truthy(member(entry, flag)?);
         }
         if !optional {
-            count += 1;
+            found.push(format!("{path} locked but not installed"));
         }
     }
-    Some(count)
+    Some(found)
+}
+
+/// A version as Python prints it. npm writes only strings; any other JSON is shown as JSON.
+fn shown(version: &Json) -> String {
+    match version {
+        Json::Null => "None".to_owned(),
+        Json::Str(text) => text.clone(),
+        other => dumps(other, COMPACT).unwrap_or_default(),
+    }
 }
 
 fn by_path(packages: &Members) -> HashMap<&str, &Json> {

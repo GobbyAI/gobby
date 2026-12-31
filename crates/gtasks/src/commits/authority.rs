@@ -458,24 +458,7 @@ pub(crate) async fn authorize_auto_link(
     } else {
         caller_claim(client, &task, session, manager, AUTO_LINK).await?
     };
-    let mut accepted_refs: BTreeSet<String> = [reference.to_owned(), task.id.clone()].into();
-    if let Some(seq) = task.seq {
-        accepted_refs.insert(format!("#{seq}"));
-        accepted_refs.insert(seq.to_string());
-    }
-    Ok(AuthorizedAutoLink {
-        // Python resolves `#N` in the task's project, and keeps the tags that carry the
-        // caller's project name.
-        project_id: task.project,
-        project_name: project_name(client, project).await?,
-        task: Some(AuthorizedTask {
-            id: task.id,
-            display_ref: task.display_ref,
-            accepted_refs,
-        }),
-        cwd: task.checkout,
-        claim_actor,
-    })
+    task_commit::named_auto_link(client, reference, project, task, claim_actor).await
 }
 
 /// A task a caller named, with the validated checkout of the task's own project.

@@ -3,6 +3,28 @@
 use super::*;
 
 impl LiveDaemon {
+    pub(crate) async fn pane_wake_policy(
+        &self,
+        terminal_id: &str,
+    ) -> Result<Option<bool>, DaemonError> {
+        self.inner.rest.pane_wake_policy(terminal_id).await
+    }
+
+    pub(crate) async fn set_pane_wake_policy(
+        &self,
+        terminal_id: &str,
+        no_wakes: bool,
+    ) -> Result<bool, DaemonError> {
+        self.inner
+            .rest
+            .set_pane_wake_policy(terminal_id, no_wakes)
+            .await
+    }
+
+    pub(crate) async fn reset_pane_wakes(&self) -> Result<u64, DaemonError> {
+        self.inner.rest.reset_pane_wakes().await
+    }
+
     pub async fn config_version(&self) -> Result<Option<String>, DaemonError> {
         self.inner.rest.config_version().await
     }
@@ -191,16 +213,24 @@ impl Daemon for LiveDaemon {
         self.inner.rest.roster().await
     }
 
-    async fn projects(&self) -> Result<Vec<ProjectRow>, DaemonError> {
-        self.inner.rest.projects().await
+    async fn projects(&self, machine: Option<&str>) -> Result<Vec<ProjectRow>, DaemonError> {
+        self.inner.rest.projects(machine).await
     }
 
-    async fn source_status(&self, project: &str) -> Result<SourceStatus, DaemonError> {
-        self.inner.rest.source_status(project).await
+    async fn source_status(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<SourceStatus, DaemonError> {
+        self.inner.rest.source_status(project, machine).await
     }
 
-    async fn worktrees(&self, project: &str) -> Result<Vec<WorktreeRow>, DaemonError> {
-        self.inner.rest.worktrees(project).await
+    async fn worktrees(
+        &self,
+        project: &str,
+        machine: Option<&str>,
+    ) -> Result<Vec<WorktreeRow>, DaemonError> {
+        self.inner.rest.worktrees(project, machine).await
     }
 
     async fn init_project(&self, path: &str) -> Result<ProjectRow, DaemonError> {

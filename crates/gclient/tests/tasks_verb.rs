@@ -112,6 +112,140 @@ async fn list_replays_invalid_state_without_request() {
 }
 
 #[tokio::test]
+async fn tasks_backup_requires_a_value_after_output() {
+    let cwd = tempfile::tempdir().expect("isolated working directory");
+    let daemon = MockDaemon::start("operator").await;
+    let context = crate::command::operator_dispatch::OperatorContext {
+        cwd: cwd.path().to_owned(),
+        gobby_home: cwd.path().join(".gobby"),
+        bin_dir: cwd.path().join("bin"),
+        search_path: None,
+        session: None,
+        daemon_url: Some(daemon.url().to_owned()),
+        cargo_target_dir: None,
+    };
+    let arguments = [
+        "tasks".to_owned(),
+        "backup".to_owned(),
+        "--output".to_owned(),
+    ];
+
+    let output = crate::command::operator_dispatch::run(&arguments, &context).await;
+
+    assert_eq!(output.exit, 2);
+    assert_eq!(output.stdout, "");
+    assert!(output
+        .stderr
+        .ends_with("Error: Option '--output' requires an argument.\n"));
+    assert!(daemon.requests().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn tasks_backup_dispatches_defaults_and_explicit_paths_offline() {
+    use crate::command::operator_dispatch::{run, OperatorContext};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = project_dir();
+    let cwd = project.path().join("nested");
+    let gobby_home = project.path().join("gobby home");
+    let bin_dir = gobby_home.join("bin");
+    fs::create_dir(&cwd).expect("nested caller directory");
+    fs::create_dir_all(&bin_dir).expect("isolated bin directory");
+    let gdaemon = bin_dir.join("gdaemon");
+    fs::write(
+        &gdaemon,
+        concat!(
+            "#!/bin/sh\n",
+            "[ \"$1\" = tasks-backup ] && [ \"$2\" = --output ] || exit 8\n",
+            "printf '%s\\n' \"$4\" \"$5\" > \"$3\" || exit 9\n",
+            "printf '7\\n'\n",
+        ),
+    )
+    .expect("write the count-only fixture");
+    fs::set_permissions(&gdaemon, fs::Permissions::from_mode(0o755))
+        .expect("make the fixture executable");
+    let default = gobby_home.join("backups").join(PROJECT).join("tasks.jsonl");
+    fs::create_dir_all(default.parent().expect("default parent")).expect("backup directory");
+    let context = OperatorContext {
+        cwd,
+        gobby_home,
+        bin_dir,
+        search_path: None,
+        session: None,
+        daemon_url: Some("invalid local listener URL".into()),
+        cargo_target_dir: None,
+    };
+
+    let defaults = run(&["tasks".into(), "backup".into()], &context).await;
+    assert_eq!(defaults.exit, 0, "{}", defaults.stderr);
+    assert_eq!(defaults.stdout, "Backed up 7 tasks\n");
+    assert_eq!(
+        fs::read_to_string(default).expect("default output"),
+        format!("--project-id\n{PROJECT}\n")
+    );
+
+    let explicit = run(
+        &[
+            "tasks".into(),
+            "backup".into(),
+            "--output".into(),
+            "explicit output.jsonl".into(),
+            "-q".into(),
+        ],
+        &context,
+    )
+    .await;
+    assert_eq!(explicit.exit, 0, "{}", explicit.stderr);
+    assert!(explicit.stdout.is_empty());
+    let path = context.cwd.join("explicit output.jsonl");
+    assert_eq!(
+        fs::read_to_string(path).expect("caller-relative output"),
+        format!("--project-id\n{PROJECT}\n")
+    );
+
+    let marker = project.path().join(".gobby/project.json");
+    fs::write(&marker, [0xff]).expect("undecodable project marker");
+    let blocked = context.cwd.join("blocked.jsonl");
+    let invalid = run(
+        &[
+            "tasks".into(),
+            "backup".into(),
+            "--output".into(),
+            "blocked.jsonl".into(),
+        ],
+        &context,
+    )
+    .await;
+    assert_eq!(invalid.exit, 1);
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(
+        invalid.stderr,
+        "Error: .gobby/project.json is not valid UTF-8\n"
+    );
+    assert!(!blocked.exists(), "invalid scope must not invoke the child");
+
+    fs::remove_file(marker).expect("remove the isolated project marker");
+    let all = run(
+        &[
+            "tasks".into(),
+            "backup".into(),
+            "--output".into(),
+            "all.jsonl".into(),
+        ],
+        &context,
+    )
+    .await;
+    assert_eq!(all.exit, 0, "{}", all.stderr);
+    assert_eq!(all.stdout, "Backed up 7 tasks\n");
+    assert_eq!(
+        fs::read_to_string(context.cwd.join("all.jsonl")).expect("projectless output"),
+        "\n\n"
+    );
+}
+
+#[tokio::test]
 async fn list_keeps_filtered_ancestors_out_of_the_task_count() {
     let daemon = MockDaemon::start("operator").await;
     let rows = recorded_list_rows();
@@ -622,8 +756,11 @@ fn operator_error_escapes_daemon_code_and_message() {
 
 const DEP_TREE: &str = "/api/mcp/gobby-tasks/tools/get_dependency_tree";
 const DEP_CYCLES: &str = "/api/mcp/gobby-tasks/tools/check_dependency_cycles";
+const DEP_ADD: &str = "/api/mcp/gobby-tasks/tools/add_dependency";
+const DEP_REMOVE: &str = "/api/mcp/gobby-tasks/tools/remove_dependency";
 const BLOCKER: &str = "c2000000-0000-4000-8000-000000000001";
 const CHILD: &str = "c2000000-0000-4000-8000-000000000002";
+const DEP_TARGET: &str = "c2000000-0000-4000-8000-000000000006";
 const NO_COMMITS: &str = "c2000000-0000-4000-8000-000000000003";
 const ONE_COMMIT: &str = "c2000000-0000-4000-8000-000000000004";
 const MISSING: &str = "c2000000-0000-4000-8000-0000000000ff";
@@ -633,21 +770,30 @@ async fn replay_task_relation(
     name: &str,
     calls: &[(&str, Value, Value)],
     substitutions: &[(&str, &str)],
-) {
+) -> usize {
+    let cwd = project_dir();
+    replay_task_relation_in(name, calls, substitutions, cwd.path()).await
+}
+
+async fn replay_task_relation_in(
+    name: &str,
+    calls: &[(&str, Value, Value)],
+    substitutions: &[(&str, &str)],
+    cwd: &std::path::Path,
+) -> usize {
     let golden = CliGolden::load(name).expect("recorded Tasks CLI case");
     let daemon = MockDaemon::start("operator").await;
     for (tool, _, response) in calls {
         daemon.enqueue("POST", tool, 200, response.clone());
     }
     let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
-    let cwd = project_dir();
     let (group, arguments) = golden
         .invocation
         .argv
         .split_first()
         .expect("group and args");
     assert_eq!(group, "tasks");
-    let output = tasks::run(arguments, cwd.path(), &client).await;
+    let output = tasks::run(arguments, cwd, &client).await;
     let replace = |mut text: String| {
         for &(value, token) in substitutions {
             text = text.replace(value, token);
@@ -660,24 +806,30 @@ async fn replay_task_relation(
         &replace(output.stderr),
     );
     let requests = daemon.requests();
-    assert_eq!(requests.len(), calls.len(), "{name}: request count");
     for (request, (tool, arguments, _)) in requests.iter().zip(calls) {
         assert_eq!(request.method, "POST");
         assert_eq!(request.target, *tool);
         assert_eq!(request.authorization.as_deref(), Some("Bearer operator"));
         assert_eq!(request.body.as_ref(), Some(arguments));
     }
+    requests.len()
 }
 
 #[tokio::test]
 async fn task_dep_group_replays_help_and_unknown_command_without_requests() {
-    replay_task_relation("cli_v2_tasks_dep_help", &[], &[]).await;
-    replay_task_relation("cli_v2_tasks_dep_unknown_subcommand", &[], &[]).await;
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_dep_help", &[], &[]).await,
+        0
+    );
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_dep_unknown_subcommand", &[], &[]).await,
+        0
+    );
 }
 
 #[tokio::test]
 async fn task_dep_tree_replays_blocked_child() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_dep_tree_blocked_child",
         &[
             (
@@ -694,11 +846,12 @@ async fn task_dep_tree_replays_blocked_child() {
         &[],
     )
     .await;
+    assert_eq!(requests, 2);
 }
 
 #[tokio::test]
 async fn task_dep_tree_replays_missing_reference_without_reading_tree() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_dep_tree_unknown_task",
         &[(
             TOOL_PATH,
@@ -708,11 +861,177 @@ async fn task_dep_tree_replays_missing_reference_without_reading_tree() {
         &[],
     )
     .await;
+    assert_eq!(requests, 1);
+}
+
+fn resolved_dependency_end(reference: &str, id: &str) -> (&'static str, Value, Value) {
+    (
+        TOOL_PATH,
+        json!({"task_id": reference, "brief": true}),
+        json!({"success": true, "result": {"id": id, "title": "Synthetic task"}}),
+    )
+}
+
+#[tokio::test]
+async fn task_dep_add_replays_blocks() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_add_blocks",
+        &[
+            resolved_dependency_end("#6", DEP_TARGET),
+            resolved_dependency_end("#3", BLOCKER),
+            (
+                DEP_ADD,
+                json!({"task_id": DEP_TARGET, "depends_on": BLOCKER, "dep_type": "blocks"}),
+                json!({"success": true, "result": {
+                    "added": true, "task_id": DEP_TARGET, "depends_on": BLOCKER, "dep_type": "blocks"
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 3);
+}
+
+#[tokio::test]
+async fn task_dep_add_replays_unknown_blocker_without_writing() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_add_unknown_blocker",
+        &[
+            resolved_dependency_end("#6", DEP_TARGET),
+            (
+                TOOL_PATH,
+                json!({"task_id": "#99", "brief": true}),
+                json!({"success": false, "result": {
+                    "found": false, "error": "Task #99 not found in project"
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 2);
+}
+
+#[tokio::test]
+async fn task_dep_add_checks_self_dependency_before_dependency_type() {
+    let daemon = MockDaemon::start("operator").await;
+    let (_, _, response) = resolved_dependency_end("#6", DEP_TARGET);
+    daemon.enqueue("POST", TOOL_PATH, 200, response.clone());
+    daemon.enqueue("POST", TOOL_PATH, 200, response);
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+
+    let output = tasks::run(
+        &[
+            "dep".into(),
+            "add".into(),
+            "#6".into(),
+            "#6".into(),
+            "--type".into(),
+            "unknown".into(),
+        ],
+        cwd.path(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(output.exit, 0);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "Error: Task cannot depend on itself\n");
+    assert_eq!(daemon.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn task_dep_add_reports_cycle() {
+    let cycle = format!("Adding dependency {DEP_TARGET} blocks {BLOCKER} would create a cycle");
+    let daemon = MockDaemon::start("operator").await;
+    for (_, _, response) in [
+        resolved_dependency_end("#6", DEP_TARGET),
+        resolved_dependency_end("#3", BLOCKER),
+    ] {
+        daemon.enqueue("POST", TOOL_PATH, 200, response);
+    }
+    daemon.enqueue(
+        "POST",
+        DEP_ADD,
+        200,
+        json!({
+            "success": false,
+            "error": cycle,
+            "error_code": "EXECUTION_ERROR",
+            "server_name": "gobby-tasks",
+            "tool_name": "add_dependency",
+            "fallback_suggestions": [],
+        }),
+    );
+    let client = OperatorClient::new(daemon.url(), Some("operator")).expect("operator client");
+    let cwd = project_dir();
+
+    let output = tasks::run(
+        &["dep".into(), "add".into(), "#6".into(), "#3".into()],
+        cwd.path(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(output.exit, 1, "{}", output.stderr);
+    assert!(output.stdout.is_empty(), "{}", output.stdout);
+    assert!(output.stderr.contains(&cycle), "{}", output.stderr);
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].target, DEP_ADD);
+    assert_eq!(
+        requests[2].body.as_ref(),
+        Some(&json!({"task_id": DEP_TARGET, "depends_on": BLOCKER, "dep_type": "blocks"}))
+    );
+}
+
+#[tokio::test]
+async fn task_dep_remove_replays_linked_edge() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_remove_linked",
+        &[
+            resolved_dependency_end("#2", CHILD),
+            resolved_dependency_end("#3", BLOCKER),
+            (
+                DEP_REMOVE,
+                json!({"task_id": CHILD, "depends_on": BLOCKER}),
+                json!({"success": true, "result": {
+                    "removed": true, "task_id": CHILD, "depends_on": BLOCKER
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 3);
+}
+
+#[tokio::test]
+async fn task_dep_remove_replays_absent_edge_as_success() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_dep_remove_not_linked",
+        &[
+            resolved_dependency_end("#6", DEP_TARGET),
+            resolved_dependency_end("#3", BLOCKER),
+            (
+                DEP_REMOVE,
+                json!({"task_id": DEP_TARGET, "depends_on": BLOCKER}),
+                json!({"success": true, "result": {
+                    "removed": true, "task_id": DEP_TARGET, "depends_on": BLOCKER
+                }}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 3);
 }
 
 #[tokio::test]
 async fn task_dep_cycles_replays_no_cycles() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_dep_cycles_none",
         &[(
             DEP_CYCLES,
@@ -722,11 +1041,15 @@ async fn task_dep_cycles_replays_no_cycles() {
         &[],
     )
     .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn task_dep_cycles_replays_extra_argument_without_request() {
-    replay_task_relation("cli_v2_tasks_dep_cycles_extra_argument", &[], &[]).await;
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_dep_cycles_extra_argument", &[], &[]).await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -751,8 +1074,14 @@ async fn task_dep_cycles_prints_short_ids_to_stderr() {
 
 #[tokio::test]
 async fn task_commit_group_replays_help_and_unknown_command_without_requests() {
-    replay_task_relation("cli_v2_tasks_commit_help", &[], &[]).await;
-    replay_task_relation("cli_v2_tasks_commit_unknown_subcommand", &[], &[]).await;
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_help", &[], &[]).await,
+        0
+    );
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_unknown_subcommand", &[], &[]).await,
+        0
+    );
 }
 
 #[tokio::test]
@@ -761,7 +1090,7 @@ async fn task_commit_list_replays_linked_and_unlinked_tasks() {
         ("list_linked", ONE_COMMIT, json!([COMMIT_SHA])),
         ("list_none_linked", NO_COMMITS, json!([])),
     ] {
-        replay_task_relation(
+        let requests = replay_task_relation(
             &format!("cli_v2_tasks_commit_{case}"),
             &[(
                 TOOL_PATH,
@@ -771,12 +1100,13 @@ async fn task_commit_list_replays_linked_and_unlinked_tasks() {
             &[(task, "@uuid:1@"), (COMMIT_SHA, "@sha:1@")],
         )
         .await;
+        assert_eq!(requests, 1);
     }
 }
 
 #[tokio::test]
 async fn task_commit_list_replays_missing_reference() {
-    replay_task_relation(
+    let requests = replay_task_relation(
         "cli_v2_tasks_commit_list_unknown_task",
         &[(
             TOOL_PATH,
@@ -786,6 +1116,150 @@ async fn task_commit_list_replays_missing_reference() {
         &[(MISSING, "@uuid:1@")],
     )
     .await;
+    assert_eq!(requests, 1);
+}
+
+const COMMIT_LINK: &str = "/api/operator/tasks/commit/link";
+const COMMIT_AUTO: &str = "/api/operator/tasks/commit/auto";
+const COMMIT_UNLINK: &str = "/api/operator/tasks/commit/unlink";
+const RECORDED_COMMIT: &str = "26ef6873dd35f86efbc5cd66a5849f88ba4f2d73";
+
+#[tokio::test]
+async fn task_commit_auto_replays_project_scan_without_mentions() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_auto_no_mentions",
+        &[(
+            COMMIT_AUTO,
+            json!({}),
+            json!({"linked_tasks": {}, "total_linked": 0, "skipped": 0, "skipped_refs": {}}),
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_auto_replays_unknown_option_without_request() {
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_auto_unknown_option", &[], &[]).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn task_commit_link_replays_linked_commit() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_link_head",
+        &[(
+            COMMIT_LINK,
+            json!({"task_id": NO_COMMITS, "commit_sha": RECORDED_COMMIT}),
+            json!({"task_id": NO_COMMITS, "commits": ["26ef687"], "declared_candidate": null}),
+        )],
+        &[(NO_COMMITS, "@uuid:1@")],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_link_replays_unresolved_commit() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_link_unresolved_sha",
+        &[(
+            COMMIT_LINK,
+            json!({"task_id": NO_COMMITS, "commit_sha": "deadbeef"}),
+            json!({"error": "Invalid or unresolved commit SHA: deadbeef"}),
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_unlink_replays_linked_commit() {
+    let requests = replay_task_relation(
+        "cli_v2_tasks_commit_unlink_linked",
+        &[(
+            COMMIT_UNLINK,
+            json!({"task_id": ONE_COMMIT, "commit_sha": RECORDED_COMMIT, "reason": "Moved"}),
+            json!({"task_id": ONE_COMMIT, "commits": [], "unlinked": RECORDED_COMMIT}),
+        )],
+        &[(ONE_COMMIT, "@uuid:1@"), (RECORDED_COMMIT, "@sha:1@")],
+    )
+    .await;
+    assert_eq!(requests, 1);
+}
+
+#[tokio::test]
+async fn task_commit_unlink_replays_missing_reason_without_request() {
+    assert_eq!(
+        replay_task_relation("cli_v2_tasks_commit_unlink_missing_reason", &[], &[]).await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn task_commit_auto_replays_from_a_linked_worktree_subdirectory() {
+    let fixture = tempfile::tempdir().expect("isolated worktree fixture");
+    let root = fixture.path().canonicalize().expect("fixture root");
+    let checkout = root.join("linked");
+    let main = root.join("main");
+    std::fs::create_dir(&main).expect("main checkout directory");
+    for arguments in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "fixture",
+            "--allow-empty",
+        ],
+        vec![
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            checkout.to_str().expect("UTF-8 checkout"),
+            "HEAD",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&main)
+            .args(arguments)
+            .output()
+            .expect("run fixture Git");
+        assert!(output.status.success(), "{output:?}");
+    }
+    let marker = checkout.join(".gobby");
+    std::fs::create_dir(&marker).expect("linked-worktree marker directory");
+    std::fs::write(
+        marker.join("project.json"),
+        json!({"id": PROJECT}).to_string(),
+    )
+    .expect("linked-worktree project marker");
+    let nested = checkout.join("nested");
+    std::fs::create_dir(&nested).expect("linked-worktree subdirectory");
+    let requests = replay_task_relation_in(
+        "cli_v2_tasks_commit_auto_no_mentions",
+        &[(
+            COMMIT_AUTO,
+            json!({"project_path": checkout}),
+            json!({"linked_tasks": {}, "total_linked": 0, "skipped": 0, "skipped_refs": {}}),
+        )],
+        &[],
+        &nested,
+    )
+    .await;
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
