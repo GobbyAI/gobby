@@ -10,15 +10,20 @@ use gobby_core::admission::Confinement;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
 use gobby_core::mcp::{ToolDefinition, ToolFamily, ToolServer};
 use gobby_core::project::GLOBAL_PROJECT_ID;
+use gobby_core::route_family::RouteFamily;
 use gobby_daemon::front_door::FrontDoorState;
 use gobby_daemon::front_door::auth::AuthState;
 use gobby_daemon::front_door::health::BackendState;
 use gobby_daemon::front_door::routes::FAMILIES;
 use gobby_daemon::mcp::external::ToolVectors;
+use gobby_daemon::mcp::routing::{Backend, ToolKey};
+use gobby_daemon::mcp::surface::{GatewayMount, GatewaySurface, McpTransport};
+use gobby_daemon::startup::StartForm;
 use gobby_runtime::secrets::SecretStore;
 use tower_service::Service as _;
 
 use super::*;
+use crate::mcp_runtime::{ContextHandles, no_node_name};
 
 const STATUS: &str = "/api/mcp/status";
 const REFRESH: &str = "/api/mcp/refresh";
@@ -27,6 +32,260 @@ const CONNECTED: &str =
     include_str!("../../../../tests/contracts/v3/mux_status_after_first_connect.json");
 const REFRESHED: &str = include_str!("../../../../tests/contracts/v3/mux_refresh_stdio.json");
 const INTERNAL: &str = "gobby-synthetic";
+const TOOLS: &str = "/api/mcp/tools";
+const SCHEMA: &str = "/api/mcp/tools/schema";
+
+async fn inventory_state(world: &World) -> Result<FrontDoorState> {
+    let auth = Arc::new(AuthState::new(
+        "unserved-inventory-fixture".into(),
+        None,
+        Default::default(),
+    )?);
+    let mut state = FrontDoorState::new("127.0.0.1:0".parse()?, BackendState::Down, auth);
+    state.client = gobby_daemon::front_door::proxy::client_for(StartForm::NoWorker);
+    let table = BackendTable::new(
+        [(ToolKey::new(INTERNAL, "synthetic_tool"), Backend::Native)],
+        Some(world.policy.clone()),
+    )?;
+    let registry = ToolRegistry::new(vec![Box::new(Internal)])?;
+    let mut extensions = Extensions::new();
+    extensions.insert(McpTransport::Native);
+    extensions.insert_shared(world.backend.clone());
+    extensions.insert(
+        NativeTools::new(registry, table, Arc::new(Unused)).with_external(world.backend.clone()),
+    );
+    let mut handles = ContextHandles::new(None, ConfigEpoch::unpublished());
+    handles.serve_pool = Some(world.db.clone());
+    state.context = Arc::new(
+        handles
+            .install(extensions, GatewayMount::Native, no_node_name())
+            .await,
+    );
+    Ok(state)
+}
+
+async fn inventory_request(
+    state: &FrontDoorState,
+    caller: Caller,
+    path: &str,
+    spoofed_project: Option<Uuid>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value)> {
+    let mut builder = Request::builder().uri(path);
+    if let Some(project) = spoofed_project {
+        builder = builder.header("x-gobby-project-id", project.to_string());
+    }
+    let mut request = match body {
+        Some(body) => builder
+            .method(Method::POST)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body)?))?,
+        None => builder.method(Method::GET).body(Body::empty())?,
+    };
+    request.extensions_mut().insert(Admission::Admitted(caller));
+    request.extensions_mut().insert(VerifiedCredential::Bearer {
+        authorization: HeaderValue::from_static("fixture-only"),
+        bound: HeaderMap::new(),
+    });
+    let response = match GatewaySurface
+        .serve_claim(state, "127.0.0.1:4000".parse()?, request)
+        .await
+    {
+        Err(response) => response,
+        Ok(_) => anyhow::bail!("inventory request fell through the native gateway"),
+    };
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+#[tokio::test]
+async fn native_rest_inventory_is_passive_and_filters_before_cold_discovery() -> Result<()> {
+    let world = World::new().await?;
+    let local = Uuid::from_u128(920);
+    let foreign = Uuid::from_u128(921);
+    world.place(local, PROJECT, "local-inventory").await?;
+    world.place(foreign, FOREIGN, "foreign-inventory").await?;
+    world.offer(&[tool("cached_tool", "Discovered")])?;
+    let state = inventory_state(&world).await?;
+
+    let (status, body) = inventory_request(&state, agent(PROJECT), TOOLS, None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["success"], true);
+    assert_eq!(body["tools"][INTERNAL][0]["name"], "synthetic_tool");
+    assert_eq!(body["tools"]["local-inventory"], json!([]));
+    assert!(body["tools"].get("foreign-inventory").is_none());
+    assert!(!world.launched());
+
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        "/api/mcp/tools?server_filter=foreign-inventory",
+        Some(FOREIGN),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"success": true, "tools": {}}));
+    assert!(!world.launched());
+    assert!(world.tool_ids(foreign).await?.is_empty());
+
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        "/api/mcp/tools?server_filter=local-inventory",
+        Some(FOREIGN),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"success": true, "tools": {"local-inventory": [
+            {"name": "cached_tool", "brief": "Discovered"}
+        ]}})
+    );
+    assert!(world.launched());
+    assert_eq!(world.tool_ids(local).await?.len(), 1);
+    assert!(world.tool_ids(foreign).await?.is_empty());
+    world.backend.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_rest_schema_and_server_list_share_the_cached_inventory() -> Result<()> {
+    let world = World::new().await?;
+    let id = Uuid::from_u128(922);
+    world.place(id, PROJECT, "inventory-cache").await?;
+    world.offer(&[tool("first_tool", "First inventory")])?;
+    let state = inventory_state(&world).await?;
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        SCHEMA,
+        None,
+        Some(json!({"server_name": "inventory-cache", "tool_name": "first_tool"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"success": true, "server": "inventory-cache", "name": "first_tool",
+        "description": "First inventory", "inputSchema": {"type": "object"}})
+    );
+    let cached = world.tool_ids(id).await?;
+    assert_eq!(cached.len(), 1);
+
+    world.offer(&[tool("second_tool", "Must stay undiscovered")])?;
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        "/api/mcp/inventory-cache/tools",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"success": true, "tool_count": 1, "tools": [
+            tool("first_tool", "First inventory")
+        ]})
+    );
+
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        SCHEMA,
+        None,
+        Some(json!({"server_id": id, "tool_name": "second_tool"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"success": false, "error":
+        "Failed to get schema for second_tool on inventory-cache: Tool second_tool not found on server inventory-cache"})
+    );
+    assert_eq!(world.tool_ids(id).await?, cached);
+    world.backend.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_rest_inventory_refuses_unknown_disabled_and_confined_cold_requests() -> Result<()> {
+    let world = World::new().await?;
+    let disabled = Uuid::from_u128(923);
+    world.place(disabled, PROJECT, "disabled-inventory").await?;
+    world
+        .place(Uuid::from_u128(924), PROJECT, "cold-inventory")
+        .await?;
+    world
+        .db
+        .get()
+        .await?
+        .execute(
+            "UPDATE mcp_servers SET enabled = false WHERE id = $1",
+            &[&disabled],
+        )
+        .await?;
+    let state = inventory_state(&world).await?;
+
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        "/api/mcp/unknown-inventory/tools",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        json!({"detail": {"success": false,
+        "error": "Unknown MCP server: 'unknown-inventory'"}})
+    );
+
+    let (status, body) = inventory_request(
+        &state,
+        agent(PROJECT),
+        "/api/mcp/tools?server_filter=disabled-inventory",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"success": true, "tools": {"disabled-inventory": []}})
+    );
+
+    let (status, body) = inventory_request(
+        &state,
+        confined(PROJECT),
+        "/api/mcp/tools?server_filter=cold-inventory",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"success": true, "tools": {"cold-inventory": []}})
+    );
+    let (status, _) = inventory_request(
+        &state,
+        confined(PROJECT),
+        SCHEMA,
+        None,
+        Some(json!({"server_name": "cold-inventory", "tool_name": "any"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!world.launched());
+    world.backend.shutdown().await;
+    Ok(())
+}
 
 /// Records each requested vector and refuses while `refuse` is set.
 #[derive(Default)]
