@@ -58,6 +58,8 @@ mod v1b_ui;
 #[path = "v1b_init.rs"]
 mod v1b_init;
 
+mod v1b_install_managed_binaries;
+
 #[path = "v1b_sync.rs"]
 mod v1b_sync;
 
