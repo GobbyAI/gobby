@@ -129,6 +129,112 @@ fn version_probe(_: &Path) -> Option<String> {
     Some(VERSION.into())
 }
 
+#[cfg(unix)]
+#[test]
+fn workspace_release_rechecks_every_member_before_replacing_any() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use super::super::release::{ReleaseIdentity, check_binary_release, write_release_identity};
+
+    for changed_member in [None, Some("ghook"), Some("gcode")] {
+        let install = Install::new();
+        let stages = install.stage_set();
+        let receipts: [ReleaseIdentity; 3] = std::array::from_fn(|index| {
+            let name = SET_MEMBERS[index];
+            let installed = install.bin.join(native_bin_name(name));
+            fs::remove_file(&installed).unwrap();
+            let receipt = check_binary_release(
+                name,
+                &install.root.path().join(native_bin_name(name)),
+                &install.bin,
+                true,
+                Some("workspace:original"),
+                version_probe,
+                |_, _| false,
+            )
+            .unwrap();
+            fs::write(&installed, format!("#!/bin/sh\necho '{name} {VERSION}'\n")).unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o700)).unwrap();
+            write_release_identity(&install.bin, name, &receipt).unwrap();
+            check_binary_release(
+                name,
+                &install.root.path().join(native_bin_name(name)),
+                &install.bin,
+                true,
+                Some("workspace:original"),
+                version_probe,
+                |_, _| false,
+            )
+            .expect("preflight accepts the installed same-version receipt")
+        });
+        let members: Vec<_> = stages
+            .iter()
+            .zip(&receipts)
+            .map(|(staged, receipt)| SwapMember {
+                staged,
+                receipt: Some(receipt),
+                source_commit: None,
+            })
+            .collect();
+        if let Some(name) = changed_member {
+            let index = SET_MEMBERS
+                .iter()
+                .position(|member| *member == name)
+                .unwrap();
+            let original = &receipts[index];
+            let changed = ReleaseIdentity {
+                artifact_sha256: original.artifact_sha256.clone(),
+                source_identity: "workspace:changed-after-admission".into(),
+                version: original.version.clone(),
+            };
+            write_release_identity(&install.bin, name, &changed).unwrap();
+        }
+        let snapshot = || {
+            SET_MEMBERS
+                .into_iter()
+                .flat_map(|name| {
+                    [
+                        native_bin_name(name),
+                        format!(".{name}-release-identity.json"),
+                    ]
+                })
+                .chain([
+                    IDENTITY_STAMP_NAME.to_owned(),
+                    RUNTIME_STAMP_NAME.to_owned(),
+                ])
+                .map(|name| {
+                    let path = install.bin.join(name);
+                    (fs::metadata(&path).unwrap().ino(), fs::read(path).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot();
+        let report =
+            promote_staged_workspace(install.request(&members, None), |_| Ok(()), || Ok(()));
+
+        if let Some(name) = changed_member {
+            assert!(
+                matches!(report.failure, Some(SwapFailure::Swap { member, ref cause })
+                    if member == name && cause.to_string().contains("changed or unverified source under installed version")),
+                "expected a changed-source refusal for {name}, got {report:?}"
+            );
+            assert!(report.promoted.is_empty());
+            assert_eq!(snapshot(), before, "refused set must preserve every file");
+        } else {
+            assert!(
+                report.failure.is_none(),
+                "same-source promotion: {report:?}"
+            );
+            assert_eq!(report.promoted, SET_MEMBERS);
+            for (index, name) in SET_MEMBERS.into_iter().enumerate() {
+                let installed = install.bin.join(native_bin_name(name));
+                assert_ne!(fs::metadata(&installed).unwrap().ino(), before[2 * index].0);
+                assert_eq!(fs::read(installed).unwrap(), b"signed");
+            }
+        }
+    }
+}
+
 #[test]
 fn full_set_serializes_stamps_in_order_and_runs_hook_last() {
     let install = Install::new();

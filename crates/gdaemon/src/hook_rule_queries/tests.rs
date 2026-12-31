@@ -106,7 +106,7 @@ fn verdict(answer: Option<Result<Value, HelperError>>) -> Result<bool, HelperErr
 #[tokio::test]
 async fn step_helper_reads_answer_in_the_checks_transaction_and_project() -> Result<()> {
     let (_database, pool) = step_reads_database().await?;
-    let (sessions, tasks) = step_helper_reads();
+    let (sessions, tasks) = step_helper_reads(None);
     let held = pool.get().await?;
     let home = HOME_SESSION.to_string();
     let away = AWAY_SESSION.to_string();
@@ -321,7 +321,7 @@ fn defined(name: &str, enabled: bool, capabilities: &[&str]) -> DefinitionRecord
 async fn step_helper_reads_answer_agent_definitions_in_the_checks_project() -> Result<()> {
     let (_database, pool) = step_reads_database().await?;
     seed_definitions(&pool).await?;
-    let (sessions, _) = step_helper_reads();
+    let (sessions, _) = step_helper_reads(None);
     let _held = pool.get().await?;
     let home = HOME_SESSION.to_string();
     let away = AWAY_SESSION.to_string();

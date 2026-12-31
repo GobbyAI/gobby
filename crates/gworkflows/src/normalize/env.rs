@@ -3,6 +3,8 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
+use super::words::rtk_git;
+
 pub(crate) const UNRESOLVED_DIRECTORY: &str = "$GOBBY_UNRESOLVED_DIRECTORY";
 pub(crate) const UNRESOLVED_WRAPPER: &str = "$GOBBY_UNRESOLVED_WRAPPER";
 
@@ -99,6 +101,9 @@ pub(crate) fn utility_command(parts: &[String]) -> Vec<String> {
     let Some(first) = parts.first() else {
         return Vec::new();
     };
+    if let Some(git) = rtk_git(parts) {
+        return git.to_vec();
+    }
     let name = basename(first);
     if !matches!(name, "nohup" | "timeout" | "nice" | "time" | "stdbuf") {
         return parts.to_vec();

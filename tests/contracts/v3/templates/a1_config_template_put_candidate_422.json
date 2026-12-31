@@ -18,5 +18,22 @@
   },
   "seed": [],
   "db_delta": [],
-  "mask": []
+  "mask": [],
+  "waiver": "a1-config.template-put.validation-detail",
+  "native_response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": "validation_error",
+        "message": "Complete configuration candidate is invalid: code_index.enabled: Input should be a valid boolean",
+        "path": [
+          "content"
+        ],
+        "retryable": false
+      }
+    }
+  }
 }

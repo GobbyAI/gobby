@@ -3,8 +3,8 @@
 //! Dormant: serve builds it once, and no lane dispatches through it until activation.
 
 use std::any::Any;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, PoisonError};
 
 use chrono::{DateTime, Utc};
 use gobby_agents::attention::AttentionState;
@@ -31,7 +31,9 @@ mod record;
 mod recovery_steps;
 pub(crate) mod replay;
 mod response;
+pub(crate) mod settle;
 mod state;
+pub(crate) use state::LIVE_SPAWNED_TERMINAL;
 mod subscription;
 mod terminal;
 mod web_chat;
@@ -40,11 +42,14 @@ pub use production::{
     LedgerProbe, SeatForeground, SlotRoute, TranscriptTurn, focus_observer, load_ledger,
 };
 pub use reconcile::{Armed, PolicySnapshot, RestartPolicy};
-pub(crate) use recovery_steps::{install_restart_reconciliation, restart_reconciliation_cut};
+pub(crate) use recovery_steps::{
+    barrier_ids, install_restart_reconciliation, restart_reconciliation_cut,
+};
 pub(crate) use subscription::{ComposerFeed, NativeComposerLedger};
 use terminal::PaneIdentity;
+pub(crate) use terminal::retire_wake_submission_in;
 pub use terminal::{PaneForeground, ResolvedRoute, TerminalHandles, TerminalRoute, TurnProbe};
-pub use web_chat::NativeWebChatWake;
+pub use web_chat::{FencedWebChatWake, NativeWebChatWake};
 
 const TARGET: &str = "gobby.wake";
 
@@ -61,19 +66,29 @@ pub struct NativeAttentionHost {
     terminal: Option<TerminalHandles>,
     restart: RestartPolicy,
     restart_run_cursor: Mutex<Option<(FenceCapture, RunCursor)>>,
+    /// The sessions whose agent run the last complete barrier left unresolved.
+    turn_end_held: std::sync::Mutex<HashSet<String>>,
     /// Carries the status effects of a reconcile that idles a session.
     sink: StatusSink,
     /// The sessions whose wake a focused pane withheld, by terminal.
     /// Each withheld session keeps the identity of the pane it was withheld from.
     focus_holds: Mutex<HashMap<Uuid, HashMap<Uuid, PaneIdentity>>>,
     launch_receipts: terminal::launch::LaunchReceipts,
+    /// Settles the terminals of dead hosts, bound only while this daemon owns a terminal host.
+    orphans: std::sync::Mutex<Option<OrphanSweep>>,
 }
+
+pub(crate) type OrphanSweep = Arc<dyn Fn() -> BoxFut<'static, anyhow::Result<()>> + Send + Sync>;
 
 pub(crate) use terminal::launch::{
     Delivery as LaunchPromptDelivery, LaunchProof, LaunchRegistration, PROMPT_WINDOW,
 };
 
 impl NativeAttentionHost {
+    pub(crate) fn terminal_handles(&self) -> Option<&TerminalHandles> {
+        self.terminal.as_ref()
+    }
+
     /// `sink` carries the status effects of a reconcile that idles a session.
     pub fn new(
         pool: Arc<Pool>,
@@ -87,15 +102,51 @@ impl NativeAttentionHost {
             terminal,
             restart: RestartPolicy::default(),
             restart_run_cursor: Mutex::default(),
+            turn_end_held: std::sync::Mutex::default(),
             sink,
             focus_holds: Mutex::default(),
             launch_receipts: terminal::launch::LaunchReceipts::default(),
+            orphans: std::sync::Mutex::default(),
+        }
+    }
+
+    pub(crate) fn bind_orphan_sweep(&self, sweep: Option<OrphanSweep>) {
+        *self.orphans.lock().unwrap_or_else(PoisonError::into_inner) = sweep;
+    }
+
+    /// Settles the terminals of dead hosts. Does nothing without an owned terminal host.
+    pub(crate) async fn settle_orphans(&self) -> anyhow::Result<()> {
+        let sweep = self
+            .orphans
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        match sweep {
+            Some(sweep) => sweep().await,
+            None => Ok(()),
         }
     }
 
     /// Recovery arms this after a safe restart step and disarms it when a round begins.
     pub fn restart_policy(&self) -> &RestartPolicy {
         &self.restart
+    }
+
+    /// Replaces the sessions whose agent run is unresolved. Recovery sets them after each
+    /// complete barrier.
+    pub(crate) fn hold_turn_end_idle(&self, sessions: HashSet<String>) {
+        *self
+            .turn_end_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = sessions;
+    }
+
+    /// Whether the idle-prompt reconcile must leave `session` active.
+    pub(crate) fn turn_end_idle_held(&self, session: Uuid) -> bool {
+        self.turn_end_held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session.to_string())
     }
 
     /// A viewer stopped focusing `terminal`: re-dispatches each wake that focus withheld

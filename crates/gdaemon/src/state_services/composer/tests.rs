@@ -3,12 +3,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gobby_core::bootstrap::RouteBackend;
-use gobby_core::family::Extensions;
+use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+use gobby_sessions::transcript_service::TranscriptHost;
 use gobby_terminals::composer_ledger::{ComposerLedger, ComposerRead, HostEvent, HostResume};
 use gobby_terminals::control::PROTOCOL_VERSION;
 use gobby_terminals::native_write::NativeWrite;
 use gobby_terminals::repository::{Backend, Ownership, State, Terminal};
-use gobby_terminals::write::{Delivery, Kind, Runtime, Stage, Step};
+use gobby_terminals::write::{Delivery, Kind, Origin, Runtime, Stage, Step};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::state_services::tests::terminal_process_with;
+use crate::terminal_tools::tests::{TARGET, TERMINAL, with_bound_terminal};
 
 const EPOCH: &str = "fixture-epoch";
 const BOUND: Duration = Duration::from_secs(5);
@@ -35,6 +37,111 @@ fn options(home: &Path) -> HostOptions {
         health_interval: Duration::from_secs(1),
         ..HostOptions::default()
     }
+}
+
+#[test]
+fn composer_owner_settles_a_claude_local_command_without_a_follow_up_hook() -> Result<()> {
+    with_bound_terminal(|pool, _| async move {
+        let home = tempfile::tempdir()?;
+        let terminal = crate::terminal_tools::terminal_for_session(
+            &pool, TARGET, None, "terminal", None, false,
+        )
+        .await?
+        .context("bound terminal")?;
+        let epoch = terminal.host_epoch.context("bound host epoch")?;
+        std::fs::write(
+            home.path().join("machine_id"),
+            terminal.machine_id.to_string(),
+        )?;
+        let claude = home.path().join(".claude/projects/fixture");
+        std::fs::create_dir_all(&claude)?;
+        let transcript = claude.join("terminal-recipient.jsonl");
+        let submitted_at = chrono::Utc::now();
+        let row_at = submitted_at + chrono::Duration::milliseconds(20);
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "sessionId": "terminal-recipient",
+                    "timestamp": row_at.to_rfc3339(),
+                    "message": {"role": "user", "content": "<command-name>/help</command-name>"}
+                })
+            ),
+        )?;
+        let transcript = transcript.to_str().context("fixture transcript path")?;
+        pool.get().await?.execute(
+            "UPDATE sessions SET source = 'claude', transcript_path = $1 WHERE id = $2::text::uuid",
+            &[&transcript, &TARGET],
+        ).await?;
+        let mut extensions = Extensions::new();
+        let slot = NativeComposerLedger::default();
+        let ledger = Arc::clone(&slot.0);
+        extensions.insert(slot);
+        extensions.insert(
+            TranscriptHost::new(Arc::clone(&pool), home.path().to_owned())
+                .with_user_home(home.path().to_owned()),
+        );
+        let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
+        let ctx = FamilyContext::new(ContextParts {
+            publisher: FamilyContext::unconfigured().publisher(),
+            backend: None,
+            lease: None,
+            budget: None,
+            serve_pool: Some(pool),
+            config,
+            home: home.path().to_owned(),
+            degraded: Default::default(),
+            config_publisher,
+            startup: None,
+            extensions,
+        });
+        let owner = ComposerOwner::start(&ctx, home.path(), &options(home.path())).await?;
+        {
+            let mut ledger = ledger.lock().await;
+            ledger.record_spawn(TERMINAL, &epoch);
+            ledger.resume_host(HostResume {
+                epoch: &epoch,
+                seq: 0,
+                since: Some(0),
+                gap: false,
+                composer_floor: Some(0),
+                composer_gap: None,
+            });
+            let _ = ledger.observe_write(
+                TERMINAL,
+                Origin::Operator,
+                &Step {
+                    kind: Kind::Key,
+                    payload: "enter".into(),
+                    submit: true,
+                },
+                true,
+                submitted_at.timestamp_millis() as f64 / 1000.0,
+            );
+            assert_eq!(ledger.has_pending_submit(TERMINAL), Some(true));
+        }
+
+        let mut observations = tokio::time::interval(Duration::from_millis(25));
+        observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let settled = tokio::time::timeout(BOUND, async {
+            loop {
+                observations.tick().await;
+                let pending = ledger.lock().await.has_pending_submit(TERMINAL);
+                if pending != Some(true) {
+                    break pending;
+                }
+            }
+        })
+        .await;
+        owner.stop().await;
+        assert_eq!(
+            settled.context("composer saver did not settle the local command")?,
+            Some(false)
+        );
+        Ok(())
+    })
 }
 
 #[tokio::test]
@@ -118,8 +225,11 @@ async fn composer_owner_refuses_until_a_retiring_generation_releases() -> Result
     checkpoint.save(&home.path().join("runtime/composer_ledger.json"))?;
     retired.close();
 
+    let mut observations = tokio::time::interval(Duration::from_millis(25));
+    observations.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::time::timeout(BOUND, async {
         loop {
+            observations.tick().await;
             {
                 let ledger = slot.0.lock().await;
                 if ledger.host_cursor() == Some((EPOCH, 41))
@@ -129,7 +239,6 @@ async fn composer_owner_refuses_until_a_retiring_generation_releases() -> Result
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await

@@ -25,6 +25,7 @@ mod yaml;
 pub use agent_identity::{
     AgentDefinitionIdentity, AgentDefinitionPin, AgentRegistryRevision, AgentRuleSelectorData,
 };
+pub use auto_export::in_source_tree;
 pub use definition_resolution::{
     Definition, DefinitionReadError, ResolvedDefinition, current_session_definition_choices,
     resolve_definition,

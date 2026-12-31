@@ -80,7 +80,7 @@ fn push_pg_regex_path_filter(
         .filter_map(|path| match glob_to_pg_regex(path) {
             Some(regex) => Some(regex),
             None => {
-                log::warn!("omitting invalid post-query count path glob `{path}`");
+                tracing::warn!("omitting invalid post-query count path glob");
                 None
             }
         })
@@ -222,7 +222,9 @@ pub fn count_text_visible(
 
     let bm25_query = sanitize_pg_search_query(query);
     if bm25_query.is_empty() {
-        log::warn!("visible BM25 symbol count skipped because query contains no pg_search terms");
+        tracing::warn!(
+            "visible BM25 symbol count skipped because query contains no pg_search terms"
+        );
         return Ok(0);
     }
 
@@ -243,7 +245,9 @@ pub fn count_content_visible(
 
     let bm25_query = sanitize_pg_search_query(query);
     if bm25_query.is_empty() {
-        log::warn!("visible BM25 content count skipped because query contains no pg_search terms");
+        tracing::warn!(
+            "visible BM25 content count skipped because query contains no pg_search terms"
+        );
         return Ok(0);
     }
 

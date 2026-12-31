@@ -4,10 +4,14 @@
 //! single integration test binary. A module that needs a feature carries its `cfg`
 //! here, where its former `required-features` gated a separate binary.
 
+#![recursion_limit = "256"]
+
 // Shared helpers load once here; every test module reaches them through `super`.
 #[path = "common/mod.rs"]
 mod common;
 
+#[cfg(unix)]
+mod acknowledged_stale_sweep;
 #[cfg(unix)]
 mod admin_lifecycle;
 #[cfg(unix)]
@@ -16,6 +20,7 @@ mod agent_workspace_maintenance;
 mod agent_workspaces;
 mod agent_workspaces_routed;
 mod chat_launch;
+mod dispatch_mutex_refresh;
 mod fixture_database;
 mod hook_session_end_termination;
 
@@ -355,6 +360,8 @@ mod mcp_gateway;
 mod mem2_dispatch_gateway;
 mod memory_cutover;
 mod memory_dream;
+#[cfg(unix)]
+mod memory_native;
 
 #[cfg(unix)]
 mod config_patch_authorization;
@@ -409,7 +416,10 @@ mod mcp_proxy_compat;
 mod mcp_registry_hook;
 #[path = "mcp_registry_management.rs"]
 mod mcp_registry_management;
+mod mcp_spawn_capabilities;
 mod mcp_spawn_preview;
+#[path = "mcp_tool_results.rs"]
+mod mcp_tool_results;
 
 #[path = "mcp_resolve.rs"]
 mod mcp_resolve;
@@ -497,6 +507,10 @@ mod node_terminate_verdict;
 #[path = "node_workspace_bind.rs"]
 mod node_workspace_bind;
 
+#[cfg(unix)]
+#[path = "node_stale_workspace_resume.rs"]
+mod node_stale_workspace_resume;
+
 #[path = "nodes.rs"]
 mod nodes;
 
@@ -522,6 +536,9 @@ mod obs_status;
 #[path = "oneshot_admission.rs"]
 mod oneshot_admission;
 
+#[path = "oneshot_content_sync.rs"]
+mod oneshot_content_sync;
+
 #[path = "oneshot_contract.rs"]
 mod oneshot_contract;
 
@@ -534,6 +551,9 @@ mod oneshot_handoff_guard;
 #[path = "oneshot_hub_backup.rs"]
 mod oneshot_hub_backup;
 
+#[path = "oneshot_auth_credentials.rs"]
+mod oneshot_auth_credentials;
+
 #[path = "oneshot_pack.rs"]
 mod oneshot_pack;
 
@@ -543,11 +563,24 @@ mod oneshot_postgres_admin;
 #[path = "oneshot_postgres_backup.rs"]
 mod oneshot_postgres_backup;
 
+#[path = "oneshot_project_init.rs"]
+mod oneshot_project_init;
+
+#[path = "oneshot_provider_hook_settings.rs"]
+mod oneshot_provider_hook_settings;
+
 #[path = "oneshot_start_proof.rs"]
 mod oneshot_start_proof;
 
 #[path = "oneshot_status_read.rs"]
 mod oneshot_status_read;
+
+mod oneshot_secrets;
+#[path = "oneshot_token_ledger.rs"]
+mod oneshot_token_ledger;
+
+#[path = "oneshot_ui.rs"]
+mod oneshot_ui;
 
 #[path = "pane_detection_corpus.rs"]
 mod pane_detection_corpus;

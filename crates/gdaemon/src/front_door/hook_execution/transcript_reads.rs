@@ -46,10 +46,11 @@ impl HookExecution {
         proven_session(rows, hub, agent, external_id, SessionSource::Claude)
             .await
             .ok_or_else(refused_read)?;
-        let root = self
+        let roots = self
             .context
             .extension::<ClaudeProjectsRoot>()
-            .and_then(|root| root.0.clone())
+            .map(|roots| roots.0.clone())
+            .filter(|roots| !roots.is_empty())
             .ok_or_else(refused_read)?;
         let permits = self
             .context
@@ -60,7 +61,13 @@ impl HookExecution {
         let permit = permits.acquire_owned().await.map_err(|_| refused_read())?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            read_saved_result(&root, &path, limit)
+            for root in roots {
+                match read_saved_result(&root, &path, limit) {
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => continue,
+                    result => return result,
+                }
+            }
+            Err(refused_read())
         })
         .await
         .map_err(|_| refused_read())?
@@ -131,7 +138,9 @@ impl HookExecution {
         if !root.is_absolute() {
             return None;
         }
-        let row = bound_session(rows, header, hub, &external_id, source).await?;
+        let row = bound_session(rows, header, hub, &external_id, source)
+            .await
+            .ok()??;
         let path = PathBuf::from(row.transcript_path?);
         let parts: Vec<&str> = path
             .strip_prefix(&root)

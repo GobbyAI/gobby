@@ -579,6 +579,20 @@ def _normalize_response(
         masked = http_corpus.apply_masks({"response": response}, mask)["response"]
         return [_canonical_frame(frame) for frame in masked]
     response = http_corpus.redact_secrets(json_form(raw), keep)
+    expected = case.get("response")
+    if (
+        corpus_v3.case_kind(case) == "mcp"
+        and isinstance(expected, Mapping)
+        and expected.get("success") is True
+        and isinstance(response, Mapping)
+        and response.get("success") is False
+    ):
+        # Compare the failed envelope before applying rules for a successful result.
+        rules = {
+            pointer: spec
+            for pointer, spec in rules.items()
+            if pointer != "/response/result" and not pointer.startswith("/response/result/")
+        }
     if corpus_v3.case_kind(case) == "http" and platform_http.unredacted_session_cookie(response):
         raise RecorderError(
             f"{case.get('name')}: the session cookie value is not redacted; its route needs "
@@ -623,6 +637,8 @@ def _run_case(
     registry: SecretRegistry | None = None,
     after_pass_observation: Mapping[str, Any] | None = None,
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    on_principals: Callable[[Mapping[str, recorder_v3_seeds.Principal]], None] | None = None,
 ) -> tuple[Observation, Window]:
     """Run one case end to end and return its raw-but-normalized observation and its window.
 
@@ -657,7 +673,7 @@ def _run_case(
                 port += BACKEND_PORT_OFFSET
             origin = f"http://127.0.0.1:{port}"
             return clients.enter_context(
-                closing(pilot_send.run_pool(current, origin, run_registry))
+                closing(pilot_send.run_pool(current, origin, run_registry, transport=transport))
             )
 
         pool = open_pool(daemon)
@@ -687,6 +703,8 @@ def _run_case(
             prepared = prepare_case(
                 run, daemon, case, client=binding.client, registry=run_registry, operator=operator
             )
+        if on_principals is not None:
+            on_principals(prepared.seeded.principals)
         context = prepared.context
         captured: dict[str, str] = {}
 
@@ -1126,8 +1144,10 @@ def observe_template(
     role_issuers: Mapping[str, Sequence[str]] | None = None,
     after_pass_observation: Mapping[str, Any] | None = None,
     response_secret_fields: Sequence[Mapping[str, Any]] | None = None,
+    transport: httpx.BaseTransport | None = None,
+    on_principals: Callable[[Mapping[str, recorder_v3_seeds.Principal]], None] | None = None,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
-    """Run one template or committed case; return the case as recorded and its derived tags."""
+    """Return the recorded case and tags, with any custom transport beneath send policy."""
     case = copy.deepcopy(dict(template))
     with ExitStack() as roles:
         if role_issuers is not None:
@@ -1144,6 +1164,8 @@ def observe_template(
             registry=registry,
             after_pass_observation=after_pass_observation,
             response_secret_fields=response_secret_fields,
+            transport=transport,
+            on_principals=on_principals,
         )
     refuse_pending_captures(str(case.get("name", "")), observation.side_effects)
     if "waiver" in case and str(case["waiver"]).endswith(".native-extension"):

@@ -2,18 +2,24 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::json::{CANONICAL, Json};
-use gobby_core::postgres_pool::{Pool, RowError, TransactionError};
+use gobby_core::mcp::LauncherScope;
+use gobby_core::postgres_pool::{FenceCapture, Pool, RowError, Transaction, TransactionError};
 use gobby_runtime::{json as python_json, pystr};
 use serde_json::Value;
+use tokio::time::Instant;
 use tokio_postgres::Row;
 use tokio_postgres::types::{FromSql, ToSql};
 use uuid::Uuid;
 
+use crate::runs::LaunchLink;
+
 mod history;
+pub(crate) mod launch_scope;
 mod recovery;
 mod search;
 mod steps;
@@ -326,51 +332,115 @@ pub async fn pipeline_execution_definition_json(
 pub struct ExecutionStore {
     pool: Arc<Pool>,
     project_id: Option<Uuid>,
+    machine_id: Option<Uuid>,
 }
 
 impl ExecutionStore {
     pub fn new(pool: Arc<Pool>, project_id: Option<Uuid>) -> Self {
-        Self { pool, project_id }
+        Self {
+            pool,
+            project_id,
+            machine_id: None,
+        }
+    }
+
+    pub(crate) fn for_project(&self, project_id: Option<Uuid>) -> Self {
+        Self {
+            pool: Arc::clone(&self.pool),
+            project_id,
+            machine_id: self.machine_id,
+        }
+    }
+
+    pub(crate) fn on_machine(mut self, machine_id: Uuid) -> Self {
+        self.machine_id = Some(machine_id);
+        self
+    }
+
+    pub(crate) fn check_run_lease(&self) -> Result<(), DomainError> {
+        check_ambient_lease(&self.pool)
     }
 
     pub async fn create_execution(
         &self,
         input: CreateExecution,
     ) -> Result<PipelineExecution, DomainError> {
+        self.insert_execution(input, None, None).await
+    }
+
+    pub(crate) async fn launch_execution(
+        &self,
+        input: CreateExecution,
+        launcher: &LauncherScope,
+        link: Option<LaunchLink>,
+    ) -> Result<PipelineExecution, DomainError> {
+        self.insert_execution(input, Some(launcher), link).await
+    }
+
+    async fn insert_execution(
+        &self,
+        input: CreateExecution,
+        launcher: Option<&LauncherScope>,
+        link: Option<LaunchLink>,
+    ) -> Result<PipelineExecution, DomainError> {
         let project_id = input
             .project_id
             .or(self.project_id)
             .ok_or_else(|| validation("project_id is required"))?;
-        let status = ExecutionStatus::Pending.as_str();
-        let row = self
-            .pool
-            .transaction(None, async |txn| {
-                let row = txn
-                    .query_one(
-                        "INSERT INTO pipeline_executions (
+        let scheduled = link.is_some();
+        let status = if scheduled {
+            ExecutionStatus::Running
+        } else {
+            ExecutionStatus::Pending
+        }
+        .as_str();
+        let insert = async |txn: &Transaction<'_>| {
+            self.check_run_lease().map_err(TxnError)?;
+            let scope = match (self.machine_id, launcher) {
+                (Some(machine), Some(launcher)) => Some(
+                    launch_scope::for_insert(txn, &input, project_id, machine, launcher).await?,
+                ),
+                _ => None,
+            };
+            self.check_run_lease().map_err(TxnError)?;
+            let row = txn
+                .query_one(
+                    "INSERT INTO pipeline_executions (
                             id, pipeline_name, project_id, status, inputs_json,
                             session_id, parent_execution_id, continuation_prompt,
-                            definition_json
+                            definition_json, launch_scope
                          )
                          VALUES (gen_random_uuid(), $1, $2, $3, $4::text::jsonb,
-                                 $5, $6, $7, $8::text::jsonb)
+                                 $5, $6, $7, $8::text::jsonb, $9)
                          RETURNING *",
-                        &[
-                            &input.pipeline_name,
-                            &project_id,
-                            &status,
-                            &input.inputs_json,
-                            &input.session_id,
-                            &input.parent_execution_id,
-                            &input.continuation_prompt,
-                            &input.definition_json,
-                        ],
-                    )
-                    .await?;
-                Ok::<_, TxnError>(row)
-            })
-            .await
-            .map_err(|error: TxnError| error.0)?;
+                    &[
+                        &input.pipeline_name,
+                        &project_id,
+                        &status,
+                        &input.inputs_json,
+                        &input.session_id,
+                        &input.parent_execution_id,
+                        &input.continuation_prompt,
+                        &input.definition_json,
+                        &scope,
+                    ],
+                )
+                .await?;
+            if let Some(link) = link {
+                self.check_run_lease().map_err(TxnError)?;
+                link(txn, column(&row, "id").map_err(TxnError)?)
+                    .await
+                    .map_err(TxnError)?;
+            }
+            Ok::<_, TxnError>(row)
+        };
+        let row = if scheduled {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            Box::pin(self.pool.fenced_transaction_bounded(deadline, None, insert)).await
+        } else {
+            self.pool.transaction(None, insert).await
+        }
+        .map_err(|error: TxnError| error.0)?;
         PipelineExecution::from_row(&row)
     }
 
@@ -525,21 +595,63 @@ impl ExecutionStore {
         &self,
         execution_id: Uuid,
     ) -> Result<Option<PipelineExecution>, DomainError> {
+        Ok(self
+            .claim_failed_with_launcher(execution_id)
+            .await?
+            .map(|(run, _)| run))
+    }
+
+    pub(crate) async fn claim_failed_with_launcher(
+        &self,
+        execution_id: Uuid,
+    ) -> Result<Option<(PipelineExecution, Option<LauncherScope>)>, DomainError> {
         let running = ExecutionStatus::Running.as_str();
         let failed = ExecutionStatus::Failed.as_str();
-        let row = self
-            .write_opt(
-                "UPDATE pipeline_executions
+        self.pool
+            .transaction(None, async |tx| {
+                self.check_run_lease().map_err(TxnError)?;
+                let launcher = if let Some(machine) = self.machine_id {
+                    let Some(row) = tx
+                        .query_opt(
+                            "SELECT project_id FROM pipeline_executions
+                     WHERE id = $1 AND status = $2 AND ($3::uuid IS NULL OR project_id = $3)
+                     FOR UPDATE",
+                            &[&execution_id, &failed, &self.project_id],
+                        )
+                        .await?
+                    else {
+                        return Ok(None);
+                    };
+                    let project = column(&row, "project_id").map_err(TxnError)?;
+                    Some(
+                        launch_scope::read_verified(tx, execution_id, project, machine, true)
+                            .await?
+                            .launcher(),
+                    )
+                } else {
+                    None
+                };
+                self.check_run_lease().map_err(TxnError)?;
+                let row = tx
+                    .query_opt(
+                        "UPDATE pipeline_executions
                  SET status = $1, completed_at = NULL, failure_error = NULL,
                      updated_at = statement_timestamp()
                  WHERE id = $2
                    AND status = $3
                    AND ($4::uuid IS NULL OR project_id = $4)
                  RETURNING *",
-                &[&running, &execution_id, &failed, &self.project_id],
-            )
-            .await?;
-        row.as_ref().map(PipelineExecution::from_row).transpose()
+                        &[&running, &execution_id, &failed, &self.project_id],
+                    )
+                    .await?;
+                row.as_ref()
+                    .map(PipelineExecution::from_row)
+                    .transpose()
+                    .map(|run| run.map(|run| (run, launcher)))
+                    .map_err(TxnError)
+            })
+            .await
+            .map_err(|error: TxnError| error.0)
     }
 
     pub async fn update_execution_session(
@@ -778,6 +890,7 @@ impl ExecutionStore {
     ) -> Result<Option<Row>, DomainError> {
         self.pool
             .transaction(None, async |txn| {
+                self.check_run_lease().map_err(TxnError)?;
                 Ok::<_, TxnError>(txn.query_opt(statement, params).await?)
             })
             .await
@@ -791,11 +904,35 @@ impl ExecutionStore {
     ) -> Result<u64, DomainError> {
         self.pool
             .transaction(None, async |txn| {
+                self.check_run_lease().map_err(TxnError)?;
                 Ok::<_, TxnError>(txn.execute(statement, params).await?)
             })
             .await
             .map_err(|error: TxnError| error.0)
     }
+}
+
+pub(crate) fn check_lease(pool: &Pool, capture: &FenceCapture) -> Result<(), DomainError> {
+    // This is a local admission check. A revoke after it may race the admitted operation.
+    // The transaction's database fence still rejects a superseded epoch.
+    if !capture.refused()
+        && capture.is_current()
+        && (!capture.is_armed_for(pool) || capture.is_current_for(pool))
+    {
+        return Ok(());
+    }
+    capture.note_refused();
+    Err(DomainError::new(
+        DomainErrorClass::Unavailable,
+        "Pipeline runtime lease is no longer active",
+    ))
+}
+
+fn check_ambient_lease(pool: &Pool) -> Result<(), DomainError> {
+    if let Some(capture) = FenceCapture::current_for(pool) {
+        check_lease(pool, &capture)?;
+    }
+    Ok(())
 }
 
 struct TxnError(DomainError);

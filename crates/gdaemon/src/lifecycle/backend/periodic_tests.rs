@@ -21,6 +21,8 @@ mod memory_background;
 mod node_remote_reconcile;
 #[path = "periodic_tests/skills_retention.rs"]
 mod skills_retention;
+#[path = "periodic_tests/tool_result_cleanup.rs"]
+mod tool_result_cleanup;
 #[path = "periodic_tests/unhealthy_runs.rs"]
 mod unhealthy_runs;
 #[path = "periodic_tests/workflow_audit_retention.rs"]
@@ -3838,8 +3840,8 @@ fn chat_sweep_cut_selects_native_only_on_the_admitted_hub() -> anyhow::Result<()
     )
     .cut("unadmitted-cut-fixture", cut.active);
     let home = tempfile::tempdir()?;
-    let family = chat_sweep_family(home.path());
-    let context = chat_sweep_context(home.path(), &family);
+    let (family, fence, _binding) = chat_sweep_family(home.path())?;
+    let context = chat_sweep_context(home.path(), &family, &fence);
     let native_chat = BTreeSet::from(["chat"]);
     for (label, candidate, families, hub, native) in [
         ("admitted hub", entry, &native_chat, true, true),
@@ -3879,11 +3881,28 @@ fn chat_sweep_cut_selects_native_only_on_the_admitted_hub() -> anyhow::Result<()
     Ok(())
 }
 
-fn chat_sweep_family(home: &Path) -> FamilyContext {
-    use gobby_core::family::{ConfigEpoch, ContextParts, config_channel};
+const CHAT_SWEEP_DATABASE_URL: &str = "postgresql://gobby_daemon_runtime@127.0.0.1:9/gobby";
 
+fn chat_sweep_family(
+    home: &Path,
+) -> anyhow::Result<(
+    FamilyContext,
+    gobby_core::write_fence::WriteFence,
+    crate::native_pools::ActiveLeasePoolBinding,
+)> {
+    use crate::native_pools::{ActiveLeasePool, build_serve};
+    use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, config_channel};
+    use gobby_core::write_fence::WriteFence;
+
+    // The temporary family home has no files home, so the sweep never opens this pool.
+    let fence = WriteFence::new("chat-sweep-fixture", 1);
+    let active = Arc::new(build_serve(CHAT_SWEEP_DATABASE_URL)?.with_fence(fence.clone()));
+    let slot = Arc::new(ActiveLeasePool::default());
+    let binding = slot.bind(active);
+    let mut extensions = Extensions::new();
+    extensions.insert_shared(slot);
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
-    FamilyContext::new(ContextParts {
+    let family = FamilyContext::new(ContextParts {
         publisher: FamilyContext::unconfigured().publisher(),
         backend: None,
         lease: None,
@@ -3894,16 +3913,20 @@ fn chat_sweep_family(home: &Path) -> FamilyContext {
         degraded: Default::default(),
         config_publisher,
         startup: None,
-        extensions: Default::default(),
-    })
+        extensions,
+    });
+    Ok((family, fence, binding))
 }
 
-fn chat_sweep_context<'a>(home: &'a Path, family: &'a FamilyContext) -> NativeContext<'a> {
+fn chat_sweep_context<'a>(
+    home: &'a Path,
+    family: &'a FamilyContext,
+    fence: &'a gobby_core::write_fence::WriteFence,
+) -> NativeContext<'a> {
     NativeContext {
-        // This lazy pool is never opened: the temporary family home has no files home.
-        database_url: "postgresql://gobby_daemon_runtime@127.0.0.1:9/gobby",
+        database_url: CHAT_SWEEP_DATABASE_URL,
         home,
-        fence: None,
+        fence: Some(fence),
         family: Some(family),
         native_families: None,
         clock: None,
@@ -3950,7 +3973,7 @@ async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Re
     let (row, entry) = chat_sweep_inventory();
     assert_eq!(row.cadence.first_run, Duration::ZERO);
     let home = tempfile::tempdir()?;
-    let family = chat_sweep_family(home.path());
+    let (family, fence, _binding) = chat_sweep_family(home.path())?;
     let epoch = |revision, minutes| ConfigEpoch {
         revision,
         active_values: Arc::new(serde_json::Map::from_iter([(
@@ -3977,7 +4000,7 @@ async fn chat_sweep_driver_runs_at_the_captured_delay_and_drains() -> anyhow::Re
         }
     };
     let registry = Arc::new(Registry::new(vec![row]).with_attempt_capture(capture));
-    let context = chat_sweep_context(home.path(), &family);
+    let context = chat_sweep_context(home.path(), &family, &fence);
     super::bind_natives(
         &registry,
         std::slice::from_ref(entry),

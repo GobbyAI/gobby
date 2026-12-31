@@ -38,7 +38,12 @@ fn parent(invoke: Value) -> Value {
 }
 
 fn request(definition: Value) -> ExecuteRequest {
-    ExecuteRequest::new(definition, object(json!({})), PROJECT)
+    ExecuteRequest::new(
+        definition,
+        object(json!({})),
+        PROJECT,
+        gobby_core::mcp::LauncherScope::unbound(),
+    )
 }
 
 /// `(pipeline_name, status, outputs_json)` of every execution row, oldest first.
@@ -84,7 +89,7 @@ fn nested_pipeline_runs_child_and_surfaces_outputs() {
     assert_eq!(inner.pipeline_name, "synthetic-child");
     assert_eq!(inner.status, ExecutionStatus::Completed);
     assert_eq!(inner.session_id, Some(CALLER));
-    assert_eq!(inner.parent_execution_id, None);
+    assert_eq!(inner.parent_execution_id, Some(outer.id));
     assert_eq!(
         inner.inputs_json,
         Some(json!({"who": "parent", "session_id": CALLER.to_string()}))

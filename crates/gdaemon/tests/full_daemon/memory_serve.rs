@@ -13,6 +13,11 @@ use crate::common::gw2_harness::{
 use crate::mcp_gw2_agent::{CALL_PATH, assert_blocked, post};
 use crate::mcp_gw2_harness::create_rule;
 
+#[path = "memory_serve/maintenance_tools.rs"]
+mod maintenance_tools;
+#[path = "memory_serve/read_tools.rs"]
+mod read_tools;
+
 const STATS: &str = "memory_stats";
 const RECORDS: &str = "gobby-memory";
 const REVIEW: &str = "gobby-review-learning";
@@ -64,7 +69,7 @@ fn native_mem2_writes_obey_gateway_policy_before_dispatch() {
 }
 
 #[test]
-fn memory_maintenance_missing_project_matches_worker() {
+fn memory_maintenance_missing_project_matches_python() {
     let missing = uuid::Uuid::new_v4();
     let paths = [
         "/api/memories/embeddings/reindex",
@@ -118,12 +123,8 @@ fn memory_maintenance_missing_project_matches_worker() {
             "{path}: Worker {worker_status} {worker_body} Python={} | Native selection {native_status} {native_body} Python={}",
             worker_relayed[index], native_relayed[index],
         ));
-        if worker_status != native_status
-            || !worker_expected
-            || worker_body != native_body
-            || !worker_relayed[index]
-            || native_relayed[index]
-        {
+        let native_expected = worker_status == native_status && worker_body == native_body;
+        if !worker_expected || !native_expected || !worker_relayed[index] || native_relayed[index] {
             differences.push(*path);
         }
     }
@@ -132,6 +133,44 @@ fn memory_maintenance_missing_project_matches_worker() {
         "differing routes: {differences:?}\n{}",
         observations.join("\n"),
     );
+    // No vector store address is configured. Python's store object refuses and reports it;
+    // native has no store and names none. With a store, gobby-memory's
+    // `absent_project_clears_nothing_and_a_deleted_one_is_refused` compares Python's recording.
+    let vectors = |body: &Value| ["vectors_cleared", "vectors_error"].map(|k| body.get(k).cloned());
+    let [cleared, error] = vectors(&worker[2].1);
+    assert_eq!(cleared, Some(json!(false)));
+    assert!(error.is_some_and(|error| error.is_string()));
+    assert_eq!(vectors(&native[2].1), [None, None]);
+}
+
+#[test]
+fn crossref_rebuild_with_absent_project_preserves_global_memories() {
+    const REBUILD: &str = "/api/memories/crossrefs/rebuild";
+    let missing = uuid::Uuid::new_v4();
+    let global = uuid::Uuid::new_v4().to_string();
+    for native in [false, true] {
+        let daemon = memory_serve(native, &[]);
+        seed_backup_memory(&daemon, &global, SEED_PROJECT_ID, true);
+        let (status, memory) = daemon.get(&format!("/api/memories/{global}"));
+        assert_eq!(
+            (status, &memory["id"], &memory["is_global"]),
+            (200, &json!(global), &json!(true))
+        );
+        let (status, body) = daemon.request(
+            "POST",
+            &format!("{REBUILD}?project_id={missing}"),
+            operator(&daemon),
+            json!({}),
+        );
+        let relayed = daemon.backend_log().iter().any(|event| {
+            event["event"] == "request" && event["method"] == "POST" && event["path"] == REBUILD
+        });
+        daemon.teardown();
+        assert_eq!(
+            (status, &body["memories_processed"], relayed),
+            (200, &json!(1), !native)
+        );
+    }
 }
 
 fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Value {
@@ -154,9 +193,7 @@ fn missing_project_fields(path: &str, body: &Value, missing: uuid::Uuid) -> Valu
         }),
         "/api/memories/invalidate" => json!({
             "crossrefs_cleared": body["crossrefs_cleared"].as_u64(),
-            "vectors_cleared": body["vectors_cleared"].as_bool(),
             "rebuild_started": body["rebuild_status"] == "started",
-            "has_vector_error": !body["vectors_error"].is_null(),
         }),
         _ => unreachable!("unexpected missing-project fixture route"),
     }
@@ -181,6 +218,64 @@ fn memory_serve_seeded(
     tools: &[&str],
     seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
 ) -> GatewayHarness {
+    let daemon = start_memory_serve(native, tools, seed);
+    if native {
+        wait_for_memory_admission(&daemon);
+    }
+    daemon
+}
+
+/// On a fresh hub native Memory answers 503 until the daemon's next configuration poll reads
+/// the active row that the Python worker wrote at its own start.
+fn wait_for_memory_admission(daemon: &GatewayHarness) {
+    let begun = Instant::now();
+    loop {
+        let (status, body) =
+            daemon.request("GET", "/api/memories/stats", operator(daemon), json!({}));
+        if status != 503 || body["code"] != "memory_unavailable" {
+            assert_eq!(status, 200, "Memory admission: {body}");
+            eprintln!("Memory admitted after {} ms", begun.elapsed().as_millis());
+            return;
+        }
+        assert!(
+            begun.elapsed() < Duration::from_secs(30),
+            "Memory stayed unavailable for 30 s: {body}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Starts the daemon as on a hub that has run before. On a fresh hub the Dream reconcile
+/// refuses at revision 0 and the dream routes answer 503 until the next worker start. That
+/// product fault has its own row and fix (an open condition of #26026); no row here covers it.
+fn seed_applied_config(context: &SeedContext<'_>) -> Result<(), String> {
+    let token = gobby_core::grant::deployment_token(context.home);
+    let state = json!({
+        "desired_values": {},
+        "active_values": {},
+        "desired_overrides": {},
+        "pending_restart_keys": [],
+        "failed_live_keys": {},
+        "desired_bindings": {},
+        "active_bindings": {},
+    });
+    postgres::Client::connect(context.database_url, postgres::NoTls)
+        .and_then(|mut database| {
+            database.execute(
+                "INSERT INTO config_active_state (deployment_token, revision, state)
+                 VALUES ($1, 1, $2::text::jsonb)",
+                &[&token, &state.to_string()],
+            )
+        })
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+fn start_memory_serve(
+    native: bool,
+    tools: &[&str],
+    seed: impl FnOnce(&SeedContext<'_>) -> Result<(), String> + 'static,
+) -> GatewayHarness {
     GatewayHarness::start_with_native_tools(
         HarnessOptions {
             configure: Some(Box::new(move |context| {
@@ -201,26 +296,17 @@ fn memory_serve_seeded(
 fn memory_recovery_has_one_owner_for_each_serve_selection() {
     let mut differences = Vec::new();
     let mut observations = Vec::new();
-    for (label, native_http, tools, expected_owner) in [
-        ("Proxy", false, &[][..], "Python worker"),
-        ("HTTP only", true, &[][..], "Rust daemon"),
-        (
-            "MCP only",
-            false,
-            &["gobby-memory:memory_stats"][..],
-            "Rust daemon",
-        ),
-        (
-            "both Native",
-            true,
-            &["gobby-memory:memory_stats"][..],
-            "Rust daemon",
-        ),
+    for (label, native_http, tools) in [
+        ("Proxy", false, &[][..]),
+        ("HTTP only", true, &[][..]),
+        ("MCP only", false, &["gobby-memory:memory_stats"][..]),
+        ("both Native", true, &["gobby-memory:memory_stats"][..]),
     ] {
         let orphan = uuid::Uuid::new_v4().to_string();
         let seed_orphan = orphan.clone();
         let (observed, witness) = mpsc::channel();
-        let daemon = memory_serve_seeded(native_http, tools, move |context| {
+        let daemon = start_memory_serve(native_http, tools, move |context| {
+            seed_applied_config(context)?;
             let (connection, locker) = lock_recovery_fixture(context.database_url, &seed_orphan)
                 .map_err(|error| error.to_string())?;
             thread::spawn(move || {
@@ -249,9 +335,14 @@ fn memory_recovery_has_one_owner_for_each_serve_selection() {
         observations.push(format!(
             "{label}: first observed claimants {owners:?}, final statuses {statuses:?}, Python recovery calls {python_calls}",
         ));
+        let (expected_owner, expected_python_calls) = if native_http {
+            ("Rust daemon", 0)
+        } else {
+            ("Python worker", 1)
+        };
         if owners != [expected_owner]
             || statuses != ["interrupted"]
-            || python_calls != usize::from(expected_owner == "Python worker")
+            || python_calls != expected_python_calls
         {
             differences.push(label);
         }
@@ -269,11 +360,7 @@ fn lock_recovery_fixture(
     orphan: &str,
 ) -> Result<(postgres::Client, i32), postgres::Error> {
     let mut connection = postgres::Client::connect(database_url, postgres::NoTls)?;
-    connection.execute(
-        "INSERT INTO memory_dream_runs (id, project_id, status)
-         VALUES ($1::text::uuid, $2::text::uuid, 'running')",
-        &[&orphan, &SEED_PROJECT_ID],
-    )?;
+    seed_running_dream(&mut connection, orphan)?;
     connection.batch_execute("BEGIN")?;
     let locker = connection
         .query_one(
@@ -282,6 +369,18 @@ fn lock_recovery_fixture(
         )?
         .get(0);
     Ok((connection, locker))
+}
+
+fn seed_running_dream(
+    connection: &mut postgres::Client,
+    run_id: &str,
+) -> Result<(), postgres::Error> {
+    connection.execute(
+        "INSERT INTO memory_dream_runs (id, project_id, status)
+         VALUES ($1::text::uuid, $2::text::uuid, 'running')",
+        &[&run_id, &SEED_PROJECT_ID],
+    )?;
+    Ok(())
 }
 
 fn observe_recovery_owner(
@@ -324,14 +423,16 @@ fn operator(daemon: &GatewayHarness) -> Value {
 }
 
 fn tool(daemon: &GatewayHarness, server: &str, name: &str, arguments: Value) -> (u16, Value) {
+    let mut headers = operator(daemon);
+    headers["x-gobby-caller-project-id"] = json!(SEED_PROJECT_ID);
+    headers["x-gobby-project-id"] = json!(SEED_PROJECT_ID);
     daemon.request(
         "POST",
         CALL_PATH,
-        operator(daemon),
+        headers,
         json!({
             "server_name": server,
             "tool_name": name,
-            "project_id": SEED_PROJECT_ID,
             "arguments": arguments,
         }),
     )
@@ -392,8 +493,8 @@ fn worker_serve_connects_native_memory_crossrefs() {
 }
 
 #[test]
-fn worker_serve_connects_native_memory_dream_tools() {
-    let daemon = memory_serve(true, &["gobby-memory:memory_dream_status"]);
+fn worker_serve_refuses_selected_native_dream_tools_until_bound() {
+    let daemon = memory_serve(false, &["gobby-memory:memory_dream_status"]);
     let run_id = seed_dream_run(&daemon);
     let (status, dream) = tool(
         &daemon,
@@ -402,18 +503,64 @@ fn worker_serve_connects_native_memory_dream_tools() {
         json!({"run_id": run_id}),
     );
     assert_eq!(status, 200, "{dream}");
-    assert_eq!(dream["result"]["run"]["id"], run_id, "{dream}");
+    assert_eq!(
+        dream,
+        json!({"success": false, "error": "memory dream coordinator is unavailable"})
+    );
     assert!(!ran_in_python(&daemon, RECORDS, "memory_dream_status"));
     daemon.teardown();
 }
 
 #[test]
 fn worker_serve_connects_native_memory_dream_routes() {
-    let daemon = memory_serve(true, &[]);
+    let daemon = memory_serve_seeded(true, &[], seed_applied_config);
     let run_id = seed_dream_run(&daemon);
     let (status, body) = daemon.get(&format!("/memory/dream/{run_id}"));
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["run"]["id"], run_id, "{body}");
+    daemon.teardown();
+}
+
+#[test]
+fn first_worker_start_admits_native_memory_and_dream() {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let orphan = run_id.clone();
+    let daemon = start_memory_serve(true, &[], move |context| {
+        let mut connection = postgres::Client::connect(context.database_url, postgres::NoTls)
+            .map_err(|error| error.to_string())?;
+        let token = gobby_core::grant::deployment_token(context.home);
+        let active: bool = connection
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM config_active_state WHERE deployment_token = $1)",
+                &[&token],
+            )
+            .map_err(|error| error.to_string())?
+            .get(0);
+        if active {
+            return Err("expected the Worker deployment to have no published active config".into());
+        }
+        seed_running_dream(&mut connection, &orphan).map_err(|error| error.to_string())
+    });
+
+    let (stats_status, stats) = daemon.get("/api/memories/stats");
+    let (dream_status, dream) = daemon.get(&format!("/memory/dream/{run_id}"));
+    let status: String = daemon.query(
+        "SELECT status FROM memory_dream_runs WHERE id = $1::text::uuid",
+        &[&run_id],
+    )[0]
+    .get(0);
+    assert_eq!(
+        (
+            stats_status,
+            dream_status,
+            dream["run"]["id"].as_str(),
+            status.as_str()
+        ),
+        (200, 200, Some(run_id.as_str()), "interrupted"),
+        "first Worker: stats HTTP {stats_status} code={}, Dream HTTP {dream_status} code={}, orphan={status}",
+        stats["code"],
+        dream["code"],
+    );
     daemon.teardown();
 }
 
@@ -433,6 +580,30 @@ fn compiled_proxy_memory_tool_still_reaches_the_worker() {
     let (status, stats) = tool(&daemon, RECORDS, STATS, json!({}));
     assert_eq!(status, 200, "{stats}");
     assert!(ran_in_python(&daemon, RECORDS, STATS));
+
+    let owner = daemon.agent_session(SEED_PROJECT_ID);
+    let headers = owner.headers();
+    let memory_id = uuid::Uuid::new_v4().to_string();
+    for (name, arguments) in [
+        (
+            "get_memory",
+            json!({"memory_id": memory_id, "session_id": owner.session_id}),
+        ),
+        ("get_related_memories", json!({"memory_id": memory_id})),
+        ("search_knowledge_graph", json!({"query": "fixture entity"})),
+    ] {
+        let (status, result) = post(
+            &daemon,
+            CALL_PATH,
+            &headers,
+            &json!({"server_name": RECORDS, "tool_name": name, "arguments": arguments}),
+        );
+        assert_eq!(status, 200, "{name}: {result}");
+        assert!(
+            ran_in_python(&daemon, RECORDS, name),
+            "{name} did not reach the worker: {result}"
+        );
+    }
     daemon.teardown();
 }
 
@@ -603,8 +774,7 @@ fn native_memory_backup_first_call_after_restart_honors_disabled_setting() {
 
 type BackupOutcome = (u16, Option<bool>, Option<bool>, bool, bool);
 
-const DISABLED_BACKUP_OUTCOMES: [BackupOutcome; 2] =
-    [(200, Some(true), Some(false), true, false); 2];
+const DISABLED_BACKUP_OUTCOMES: [BackupOutcome; 2] = [(200, Some(false), None, true, false); 2];
 
 fn disabled_backup_outcomes(restart: bool) -> [BackupOutcome; 2] {
     let mut daemon = memory_backup_configurable_serve();
@@ -645,7 +815,7 @@ fn disabled_backup_outcomes(restart: bool) -> [BackupOutcome; 2] {
             status,
             body["success"].as_bool(),
             body["result"]["success"].as_bool(),
-            body["result"]["error"].as_str() == Some("Memory backup manager not available"),
+            body["error"].as_str() == Some("Memory backup manager not available"),
             ran_in_python(&daemon, RECORDS, name),
         )
     });
@@ -831,7 +1001,7 @@ fn native_memory_restore_refuses_foreign_owners_and_ids_atomically() {
         let ids = [valid, rejected];
         let before = memory_snapshot(&daemon, &ids);
         let (status, body) = tool(&daemon, RECORDS, "restore_memories", json!({}));
-        let reason = body["result"]["error"]
+        let reason = body["error"]
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -848,7 +1018,7 @@ fn native_memory_restore_refuses_foreign_owners_and_ids_atomically() {
     for (label, status, wrapper_success, success, project_reason, unchanged) in outcomes {
         assert_eq!(
             (status, wrapper_success, success, project_reason, unchanged),
-            (200, Some(true), Some(false), true, true),
+            (200, Some(false), None, true, true),
             "{label}"
         );
     }
@@ -930,7 +1100,7 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
             status,
             body["success"].as_bool(),
             body["result"]["success"].as_bool(),
-            body["result"]["error"]
+            body["error"]
                 .as_str()
                 .is_some_and(|reason| reason.to_ascii_lowercase().contains("project")),
             memory_snapshot(&daemon, &ids) == before,
@@ -938,27 +1108,30 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
     }
 
     let mut outcomes = Vec::new();
-    for (label, existing, input_global) in [
-        ("new global row", None, true),
-        ("widen a local row", Some(false), true),
-        ("replace an existing global row", Some(true), false),
+    for (label, existing, input_global, stale) in [
+        ("new global row", None, true, false),
+        ("widen a local row", Some(false), true, false),
+        ("replace an existing global row", Some(true), false, false),
+        ("stale update to a global row", Some(true), false, true),
     ] {
         let valid = uuid::Uuid::new_v4().to_string();
         let rejected = uuid::Uuid::new_v4().to_string();
         if let Some(global) = existing {
             seed_backup_memory(&daemon, &rejected, SEED_PROJECT_ID, global);
         }
+        let mut record = backup_record(&rejected, SEED_PROJECT_ID, input_global);
+        if stale {
+            record["created_at"] = json!("2024-01-01T00:00:00Z");
+            record["updated_at"] = record["created_at"].clone();
+        }
         write_restore_source(
             &source,
-            &[
-                backup_record(&valid, SEED_PROJECT_ID, false),
-                backup_record(&rejected, SEED_PROJECT_ID, input_global),
-            ],
+            &[backup_record(&valid, SEED_PROJECT_ID, false), record],
         );
         let ids = [valid, rejected];
         let before = memory_snapshot(&daemon, &ids);
         let (status, body) = restore();
-        let reason = body["result"]["error"]
+        let reason = body["error"]
             .as_str()
             .unwrap_or_default()
             .to_ascii_lowercase();
@@ -976,14 +1149,14 @@ fn native_memory_restore_refuses_agent_foreign_and_global_writes_atomically() {
     {
         assert_eq!(
             (status, wrapper_success, success, project_reason, unchanged),
-            (200, Some(true), Some(false), true, true),
+            (200, Some(false), None, true, true),
             "foreign ID with an existing row: {existing}"
         );
     }
     for (label, status, wrapper_success, success, operator_reason, unchanged) in outcomes {
         assert_eq!(
             (status, wrapper_success, success, operator_reason, unchanged),
-            (200, Some(true), Some(false), true, true),
+            (200, Some(false), None, true, true),
             "{label}"
         );
     }
@@ -1057,13 +1230,12 @@ fn native_memory_maintenance_gate_owns_serve_requests() {
     daemon.teardown();
 
     assert!(
-        refusals
-            .iter()
-            .all(|(path, status, refused)| *status == 401 && *refused && !relayed("POST", path))
-            && read_status == 200
+        refusals.iter().all(|(path, status, refused)| {
+            *status == 401 && *refused && !relayed("POST", path)
+        }) && read_status == 200
             && idle
             && !get_relayed,
-        "expected six native route_not_permitted refusals and an idle job read\n{}\nGET {REBUILD_STATUS}: {read_status}, idle={idle}, relayed={get_relayed}",
+        "expected native maintenance refusals and a native idle job read\n{}\nGET {REBUILD_STATUS}: {read_status}, idle={idle}, relayed={get_relayed}",
         post_rows.join("\n"),
     );
 }

@@ -1,12 +1,65 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gobby_core::domain_error::DomainErrorClass;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolServer};
+use gobby_core::route_family::BoxFut;
 use gobby_memory::{MemoryFamily, mcp::descriptors::descriptors};
+use gobby_pipelines::executor::MemoryStepAudit;
 use serde_json::Value;
 
-use super::dispatch_memory_write;
+use super::{BoundDispatch, Lease, PolicyError, memory_write_policy};
 use crate::mcp::dispatch::CanonicalCall;
+
+pub(crate) fn attach_step_audit(
+    bound: &BoundDispatch,
+    audit: MemoryStepAudit,
+) -> Result<(), PolicyError> {
+    bound
+        .receipt
+        .memory_audit
+        .set(audit)
+        .map_err(|_| PolicyError::Refused)
+}
+
+/// Execute a native Memory write using the classification of this exact live call.
+pub async fn dispatch_memory_write(
+    memory: &MemoryFamily,
+    context: &ToolContext,
+    call: &CanonicalCall,
+) -> Result<Option<Value>, PolicyError> {
+    if call.server != MemoryWriteFamily::SERVER {
+        return Err(PolicyError::Refused);
+    }
+    let policy = memory_write_policy(context, call)?;
+    // The live receipt was checked against this exact call before looking at the audit.
+    let receipt = context
+        .dispatch_authority
+        .as_ref()
+        .and_then(|authority| authority.receipt::<Lease>())
+        .and_then(|lease| lease.0.upgrade())
+        .ok_or(PolicyError::Refused)?;
+    let arguments = Value::Object(call.arguments.clone());
+    let Some(audit) = receipt.memory_audit.get() else {
+        return Ok(memory
+            .write_tool_with_policy(&call.tool, context, arguments, policy)
+            .await);
+    };
+    let opened = OnceLock::new();
+    let opened_target = &opened;
+    let before_write = move |target| -> BoxFut<'_, bool> {
+        Box::pin(async move {
+            audit.open(&call.server, &call.tool, target).await.is_ok()
+                && opened_target.set(target).is_ok()
+        })
+    };
+    let reply = memory
+        .write_tool_before_effect(&call.tool, context, arguments, policy, Some(&before_write))
+        .await;
+    if let (Some(target), Some(reply)) = (opened.get(), &reply) {
+        audit.settle(reply, *target).await;
+    }
+    Ok(reply)
+}
 
 /// The Memory write tools for explicit registration by their owning activation.
 pub struct MemoryWriteFamily {
@@ -142,6 +195,21 @@ async fn call(
         return write(memory, tool, context, arguments).await;
     }
     let reply = match tool {
+        "get_related_memories" => {
+            return memory.dispatch_related_memories(context, arguments).await;
+        }
+        "search_knowledge_graph" => {
+            return memory.dispatch_mem2_read(tool, context, arguments).await;
+        }
+        "densify_knowledge_graph_cooccurrence"
+        | "rebuild_crossrefs"
+        | "rebuild_knowledge_graph"
+        | "recluster_knowledge_graph_entities"
+        | "reindex_embeddings" => {
+            return memory
+                .dispatch_mem2_maintenance(tool, context, arguments)
+                .await;
+        }
         // These take the whole verified context, not only the caller's project.
         "get_memory"
         | "review_task_memories"
@@ -153,9 +221,6 @@ async fn call(
                 .read_tool_fixture(tool, context.project_id.as_deref(), arguments)
                 .await
         }
-        // The graph and index tools are not connected here yet, whether or not records are
-        // bound: their handlers need a family context. They stay on Proxy at activation until
-        // they are connected.
         _ => None,
     };
     reply.ok_or_else(inactive)

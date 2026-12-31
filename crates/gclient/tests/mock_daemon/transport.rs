@@ -26,6 +26,7 @@ pub struct RequestRecord {
     pub method: String,
     pub target: String,
     pub authorization: Option<String>,
+    pub project_id: Option<String>,
     pub body: Option<Value>,
 }
 
@@ -69,8 +70,10 @@ impl std::fmt::Debug for WsHold {
 #[derive(Debug)]
 struct MockState {
     token: String,
+    anonymous_health: bool,
     responses: VecDeque<QueuedResponse>,
     requests: Vec<RequestRecord>,
+    rejected_http_requests: usize,
     request_recorded: Arc<Notify>,
     spawn_refusal: Option<String>,
     spawn_events_before_reply: VecDeque<Vec<Value>>,
@@ -130,6 +133,11 @@ impl MockDaemon {
         Self::start_at(token, "127.0.0.1:0").await
     }
 
+    #[cfg(unix)]
+    pub fn allow_anonymous_health(&self) {
+        self.state.lock().expect("mock state").anonymous_health = true;
+    }
+
     /// `start` on a chosen address: the daemon coming back on the port a
     /// client already holds the URL of.
     pub async fn start_at(token: &str, address: &str) -> Self {
@@ -137,8 +145,10 @@ impl MockDaemon {
         let address = listener.local_addr().expect("mock address");
         let state = Arc::new(Mutex::new(MockState {
             token: token.to_string(),
+            anonymous_health: false,
             responses: VecDeque::new(),
             requests: Vec::new(),
+            rejected_http_requests: 0,
             request_recorded: Arc::new(Notify::new()),
             spawn_refusal: None,
             spawn_events_before_reply: VecDeque::new(),
@@ -399,6 +409,16 @@ impl MockDaemon {
 
     pub fn requests(&self) -> Vec<RequestRecord> {
         self.state.lock().expect("mock state").requests.clone()
+    }
+
+    pub fn http_request_count(&self) -> usize {
+        let state = self.state.lock().expect("mock state");
+        state.rejected_http_requests
+            + state
+                .requests
+                .iter()
+                .filter(|row| row.method != "WS")
+                .count()
     }
 
     /// Count the websocket requests of `kind` that name a terminal, in place,
@@ -774,6 +794,7 @@ async fn serve_connection(
     let method = request_parts.next().unwrap_or_default().to_string();
     let target = request_parts.next().unwrap_or_default().to_string();
     let mut authorization = None;
+    let mut project_id = None;
     let mut websocket_key = None;
     let mut content_length = 0;
     for line in lines {
@@ -782,6 +803,7 @@ async fn serve_connection(
         };
         match name.trim().to_ascii_lowercase().as_str() {
             "authorization" => authorization = Some(value.trim().to_string()),
+            "x-gobby-project-id" => project_id = Some(value.trim().to_string()),
             "sec-websocket-key" => websocket_key = Some(value.trim().to_string()),
             "content-length" => content_length = value.trim().parse().unwrap_or(0),
             _ => {}
@@ -807,8 +829,17 @@ async fn serve_connection(
     } else {
         serde_json::from_slice(&bytes[body_start..body_start + content_length]).ok()
     };
-    let expected = format!("Bearer {}", state.lock().expect("mock state").token);
-    if authorization.as_deref() != Some(expected.as_str()) {
+    let authorized = {
+        let state = state.lock().expect("mock state");
+        let expected = format!("Bearer {}", state.token);
+        authorization.as_deref() == Some(expected.as_str())
+            || (state.anonymous_health
+                && method == "GET"
+                && target == "/api/health"
+                && authorization.is_none())
+    };
+    if !authorized {
+        state.lock().expect("mock state").rejected_http_requests += 1;
         write_response(&mut stream, 401, json!({"detail": "unauthorized"}), None).await?;
         return Ok(());
     }
@@ -818,6 +849,7 @@ async fn serve_connection(
             method: method.clone(),
             target: target.clone(),
             authorization,
+            project_id,
             body,
         });
         state.request_recorded.notify_waiters();
@@ -952,6 +984,7 @@ async fn serve_websocket(
                         method: "WS".into(),
                         target: "/ws".into(),
                         authorization: authorization.clone(),
+                        project_id: None,
                         body: Some(value.clone()),
                     });
                     state.request_recorded.notify_waiters();

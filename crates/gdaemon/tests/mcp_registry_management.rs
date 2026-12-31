@@ -16,6 +16,7 @@ use axum::http::{Method, Request, StatusCode};
 use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
+use gobby_core::family::{FramePublisher, PublishRefused};
 use gobby_core::mcp::{ToolCaller, ToolContext};
 use gobby_core::postgres_pool::{Pool, PoolSettings};
 use gobby_core::project::GLOBAL_PROJECT_ID;
@@ -219,12 +220,24 @@ impl Write for Logs {
     }
 }
 
+#[derive(Default)]
+struct RegistryFrames(Mutex<Vec<Value>>);
+
+impl FramePublisher for RegistryFrames {
+    fn publish_frames(&self, filter: &Value, frames: Vec<String>) -> Result<(), PublishRefused> {
+        assert_eq!(frames, [filter.to_string()]);
+        self.0.lock().unwrap().push(filter.clone());
+        Ok(())
+    }
+}
+
 struct World {
     state: FrontDoorState,
     router: Router,
     pool: Arc<Pool>,
     lease_owner: tokio_postgres::Client,
     events: Arc<Mutex<Vec<Event>>>,
+    frames: Arc<RegistryFrames>,
     lifecycle: LifecyclePort,
     _database: RunDatabase,
     home: tempfile::TempDir,
@@ -289,9 +302,10 @@ impl World {
         let mut extensions = Extensions::new();
         extensions.insert(Arc::clone(&lifecycle));
         let home = tempfile::tempdir()?;
+        let frames = Arc::new(RegistryFrames::default());
         let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
         state.context = Arc::new(FamilyContext::new(ContextParts {
-            publisher: state.context.publisher(),
+            publisher: frames.clone(),
             backend: None,
             lease: None,
             budget: None,
@@ -310,6 +324,7 @@ impl World {
             pool,
             lease_owner,
             events,
+            frames,
             lifecycle,
             _database: database,
             home,
@@ -489,6 +504,29 @@ async fn recorded_management_mutations_match_answers_and_persist_scoped_rows() -
         disconnects, 3,
         "change, disable, and remove invalidate the old connection"
     );
+    let frames = world.frames.0.lock().unwrap();
+    let observed = frames
+        .iter()
+        .map(|frame| {
+            assert_eq!(frame["type"], "mcp_event");
+            assert!(
+                frame["timestamp"]
+                    .as_str()
+                    .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok())
+            );
+            (frame["event"].as_str(), frame["server_name"].as_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        observed,
+        [
+            (Some("server_added"), Some("mux-http-added")),
+            (Some("server_updated"), Some("mux-stdio")),
+            (Some("server_updated"), Some("mux-stdio")),
+            (Some("server_imported"), Some("bulk")),
+            (Some("server_removed"), Some("mux-stdio")),
+        ]
+    );
     Ok(())
 }
 
@@ -629,6 +667,157 @@ async fn raw_secret_values_are_refused_without_mutating_a_row() -> Result<()> {
     let retained = world.global("mux-stdio").await?.context("retained row")?;
     assert!(retained.description.is_none());
     assert!(world.events.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn reserved_names_and_daemon_credentials_are_refused_on_save() -> Result<()> {
+    let world = World::open().await?;
+    let hidden = format!("${{GOBBY_FIXTURE:-{SYNTHETIC_SECRET}}}");
+    let before = world.global("mux-stdio").await?.context("seeded row")?;
+    for (field, setting) in [
+        (
+            "GOBBY_FIXTURE",
+            json!({"env": {"GOBBY_FIXTURE": "$secret:fixture"}}),
+        ),
+        (
+            "gobby_fixture",
+            json!({"env": {"gobby_fixture": "$secret:fixture"}}),
+        ),
+        ("args", json!({"args": ["${DATABASE_URL}"]})),
+        ("args", json!({"args": ["--token", hidden]})),
+    ] {
+        let mut add = read_fixture(ADD_HTTP)?;
+        add["request"]["body"] = json!({
+            "name": "reserved-fixture", "transport": "stdio",
+            "command": "inert-registry-fixture", "scope": "global",
+        });
+        let mut update = read_fixture(UPDATE)?;
+        for fixture in [&mut add, &mut update] {
+            for (key, value) in setting.as_object().context("settings")? {
+                fixture["request"]["body"][key] = value.clone();
+            }
+            // `send` also proves that neither the answer nor the log holds the default's text.
+            let (status, body) = world.send(fixture, Caller::BreakGlass).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+            let error = body["detail"]["error"].as_str().context("error text")?;
+            assert!(error.contains(field) && error.contains("GOBBY_"), "{error}");
+        }
+    }
+    assert!(world.global("reserved-fixture").await?.is_none());
+    let after = world.global("mux-stdio").await?.context("seeded row")?;
+    assert_eq!((after.args, after.env), (before.args, before.env));
+    assert!(world.events.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_server_saved_earlier_with_a_reserved_name_can_be_disabled_and_removed() -> Result<()> {
+    let world = World::open().await?;
+    world
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE mcp_servers SET env = $1 WHERE id = $2",
+            &[&json!({"GOBBY_FIXTURE": "$secret:fixture"}), &SEED_ID],
+        )
+        .await?;
+    let (status, _) = world
+        .send(&read_fixture(UPDATE)?, Caller::BreakGlass)
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "saving it again is refused"
+    );
+
+    let (status, body) = world
+        .send(&read_fixture(PATCH)?, Caller::BreakGlass)
+        .await?;
+    assert_eq!((status, &body["enabled"]), (StatusCode::OK, &json!(false)));
+    let kept = world.global("mux-stdio").await?.context("kept row")?;
+    assert!(!kept.enabled);
+
+    let (status, body) = world
+        .send(&read_fixture(REMOVE)?, Caller::BreakGlass)
+        .await?;
+    assert_eq!((status, &body["success"]), (StatusCode::OK, &json!(true)));
+    assert!(world.global("mux-stdio").await?.is_none());
+    Ok(())
+}
+
+/// A stored column may hold its value as one JSON text, which the start parses.
+#[tokio::test]
+async fn settings_stored_as_json_text_are_checked_like_the_start_reads_them() -> Result<()> {
+    let world = World::open().await?;
+    // In the escaped texts, only the parsed value shows the name.
+    for (field, env, args) in [
+        (
+            "GOBBY_FIXTURE",
+            json!(r#"{"GOBBY_FIXTURE": "$secret:fixture"}"#),
+            json!(null),
+        ),
+        (
+            "MINE",
+            json!(r#"{"MINE": "${DATABASE\u005fURL}"}"#),
+            json!(null),
+        ),
+        ("args", json!(null), json!(r#"["${DATABASE_URL}"]"#)),
+        ("args", json!(null), json!(r#"["${DATABASE\u005fURL}"]"#)),
+    ] {
+        world
+            .pool
+            .get()
+            .await?
+            .execute(
+                "UPDATE mcp_servers SET env = $1, args = $2 WHERE id = $3 OR project_id = $4",
+                &[&env, &args, &SEED_ID, &SOURCE],
+            )
+            .await?;
+        let seeded = world.global("mux-stdio").await?.context("seeded row")?;
+        assert_eq!((seeded.env, seeded.args), (Some(env), Some(args)));
+        let (status, body) = world
+            .send(&read_fixture(UPDATE)?, Caller::BreakGlass)
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}");
+        let error = body["detail"]["error"].as_str().context("error text")?;
+        assert!(error.contains(field) && error.contains("GOBBY_"), "{error}");
+
+        let (status, body) = world
+            .send(&read_fixture(IMPORT)?, Caller::BreakGlass)
+            .await?;
+        assert_eq!((status, &body["success"]), (StatusCode::OK, &json!(false)));
+        assert_eq!(
+            body["failed"],
+            json!([{
+                "name": "mux-stdio-source",
+                "error": "Invalid stored MCP server configuration",
+            }])
+        );
+        assert!(world.global("mux-stdio-source").await?.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_import_leaves_out_a_server_with_a_reserved_name() -> Result<()> {
+    let world = World::open().await?;
+    world
+        .pool
+        .get()
+        .await?
+        .execute(
+            "UPDATE mcp_servers SET env = $1 WHERE project_id = $2",
+            &[&json!({"GOBBY_FIXTURE": "$secret:fixture"}), &SOURCE],
+        )
+        .await?;
+    let (status, body) = world
+        .send(&read_fixture(IMPORT)?, Caller::BreakGlass)
+        .await?;
+    assert_eq!((status, &body["success"]), (StatusCode::OK, &json!(false)));
+    assert_eq!(body["failed"][0]["name"], "mux-stdio-source");
+    assert!(world.global("mux-stdio-source").await?.is_none());
     Ok(())
 }
 

@@ -1,7 +1,6 @@
 //! External MCP dispatch and lifecycle owned by the gateway.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -14,9 +13,10 @@ use gobby_core::family::ConfigEpoch;
 use gobby_core::mcp::ToolCaller;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::project::GLOBAL_PROJECT_ID;
+use gobby_core::route_family::BoxFut;
 use gobby_core::tool_results::envelope::ResultForm;
 use gobby_runtime::secrets::SecretStore;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
@@ -31,25 +31,39 @@ use super::compat_client::REQUEST_MAX_BYTES;
 use super::completion::{self, Finish};
 use super::dispatch::{CallContext, CanonicalCall, PreDispatch};
 use super::intercept::{self, NativeTools, Target};
-use super::oauth::{OAuthTarget, stored_bearer, stored_bearer_in};
+use super::oauth::{stored_bearer, stored_bearer_in};
 use super::preflight::Served;
 use super::proxy_backend::{RestAnswer, RestForm, legacy_tool_result};
 use super::registry::lifecycle::lock_matching_connection;
 use super::registry::spec::{ResolvedSpec, SpecError, build_spec_in, build_spec_with_bearer};
-use super::registry::write::{CachedTool, replace_tools};
+use super::registry::write::{CachedTool, ToolChanges, replace_tools};
 use super::registry::{self, ServerRow};
 use super::rest_shapes;
 use super::session::{SessionTable, Ticket};
 
+mod connections;
+mod failure;
 mod lifecycle;
 mod repair;
+mod result_defaults;
 
+pub(in crate::mcp) use connections::failure_text;
+use failure::{CANCELLED, FENCED, PREPARE_TIMEOUT, TIMEOUT, oauth_target, transport_failure};
+pub(in crate::mcp) use failure::{Failure, REFUSED};
 pub(crate) use lifecycle::RegistryEffectContext;
+pub(in crate::mcp) use lifecycle::refresh_budget;
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_OPEN: u8 = 0;
 const CALL_CANCELLED: u8 = 1;
 const CALL_ANSWERED: u8 = 2;
+
+/// Writes the search vector of one stored external tool, behind the daemon-wide write permit.
+pub trait ToolVectors: Send + Sync {
+    /// Succeeds only once the vector is stored. Run it to its end: dropping it frees the
+    /// permit while its write may still go on.
+    fn write(&self, project: Uuid, tool: Uuid) -> BoxFut<'_, anyhow::Result<()>>;
+}
 
 /// Optional external backend supplied to the native gateway.
 pub struct ExternalBackend {
@@ -58,9 +72,14 @@ pub struct ExternalBackend {
     clients: Arc<ClientPool>,
     journal: EmbeddingGenerationState,
     policy: Arc<dyn PreDispatch>,
-    config: Option<tokio::sync::watch::Receiver<ConfigEpoch>>,
+    config: OnceLock<tokio::sync::watch::Receiver<ConfigEpoch>>,
     description_model: OnceLock<Arc<TextGenerationService>>,
     seen: Mutex<HashMap<(Uuid, String), Uuid>>,
+    /// Servers whose last preparation lacked a secret or an authorization.
+    unconfigured: Mutex<HashMap<Uuid, Vec<String>>>,
+    empty_inventory: Mutex<HashMap<Uuid, String>>,
+    #[cfg(feature = "mcp-fixture")]
+    inventory_fixture_budget: Option<Duration>,
 }
 
 pub(super) struct Attempt {
@@ -129,75 +148,6 @@ impl ExternalCancel {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct Failure {
-    code: &'static str,
-    message: &'static str,
-    auth_command: Option<String>,
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.message)
-    }
-}
-
-impl std::error::Error for Failure {}
-
-impl From<TransactionError> for Failure {
-    fn from(_: TransactionError) -> Self {
-        FENCED
-    }
-}
-
-const REFUSED: Failure = Failure::new(
-    "SERVER_UNAVAILABLE",
-    "External MCP server is unavailable in this project",
-);
-const FENCED: Failure = Failure::new(
-    "BACKEND_UNAVAILABLE",
-    "External MCP dispatch authority is unavailable",
-);
-const TIMEOUT: Failure = Failure::new(
-    "TIMEOUT",
-    "External MCP call timed out. If submitted, its outcome is unknown",
-);
-const PREPARE_TIMEOUT: Failure =
-    Failure::new("TIMEOUT", "External MCP call timed out before submission");
-const CANCELLED: Failure = Failure::new("CANCELLED", "External MCP call was cancelled");
-
-impl Failure {
-    const fn new(code: &'static str, message: &'static str) -> Self {
-        Self {
-            code,
-            message,
-            auth_command: None,
-        }
-    }
-
-    fn authorization_required(row: &ServerRow) -> Self {
-        Self {
-            auth_command: Some(oauth_command(row)),
-            ..Self::new("AUTHORIZATION_REQUIRED", "MCP server needs authorization")
-        }
-    }
-
-    pub(super) fn reply(self, call: &CanonicalCall) -> Value {
-        let message = match self.auth_command {
-            Some(command) => format!("{}; run {command}", self.message),
-            None => self.message.to_owned(),
-        };
-        json!({
-            "success": false,
-            "error": message,
-            "error_code": self.code,
-            "server_name": call.server,
-            "tool_name": call.tool,
-            "fallback_suggestions": [],
-        })
-    }
-}
-
 impl ExternalBackend {
     pub fn new(
         db: Arc<Pool>,
@@ -211,21 +161,31 @@ impl ExternalBackend {
             db,
             clients: Arc::new(ClientPool::new(config)),
             policy,
-            config: None,
+            config: OnceLock::new(),
             description_model: OnceLock::new(),
             seen: Mutex::default(),
+            unconfigured: Mutex::default(),
+            empty_inventory: Mutex::default(),
+            #[cfg(feature = "mcp-fixture")]
+            inventory_fixture_budget: None,
         }
     }
 
-    /// Supplies the configuration stream for native tool and background callers.
-    pub fn with_config(mut self, config: tokio::sync::watch::Receiver<ConfigEpoch>) -> Self {
-        self.config = Some(config);
+    /// Gives fixture discovery a budget independent of the caller deadline.
+    #[cfg(feature = "mcp-fixture")]
+    pub fn with_inventory_fixture_budget(mut self, budget: Duration) -> Self {
+        self.inventory_fixture_budget = Some(budget);
         self
+    }
+
+    /// Supplies the configuration stream for native tool and background callers.
+    pub fn bind_config(&self, config: tokio::sync::watch::Receiver<ConfigEpoch>) {
+        let _ = self.config.set(config);
     }
 
     pub(crate) fn config_epoch(&self) -> ConfigEpoch {
         self.config
-            .as_ref()
+            .get()
             .map(|config| config.borrow().clone())
             .unwrap_or_else(ConfigEpoch::unpublished)
     }
@@ -350,18 +310,96 @@ impl ExternalBackend {
         Ok(result)
     }
 
+    pub(super) async fn read_resource(
+        &self,
+        project: Uuid,
+        server: &str,
+        uri: String,
+        oauth_operator: bool,
+    ) -> Result<Value, Failure> {
+        let started = Instant::now();
+        let seconds = timeout_at(started + TOOL_TIMEOUT, super::rest::tool_timeout(&self.db))
+            .await
+            .unwrap_or(TOOL_TIMEOUT.as_secs_f64());
+        let budget = Duration::from_secs_f64(seconds.min(f64::from(u32::MAX)));
+        let deadline = started + budget;
+        let fence = self.capture();
+        let (row, resolved) = timeout_at(
+            deadline,
+            self.prepare(project, server, None, &fence, oauth_operator),
+        )
+        .await
+        .map_err(|_| PREPARE_TIMEOUT)??;
+        let request = McpRequest {
+            call_id: Uuid::new_v4().to_string(),
+            op: McpOp::ReadResource,
+            server: resolved.spec,
+            tool: None,
+            arguments: None,
+            uri: Some(uri),
+            timeout_ms: remaining_ms(deadline),
+        };
+        self.remember(project, server, row.id);
+        let mut result = timeout_at(deadline, self.request(&request, &row, &fence, deadline))
+            .await
+            .map_err(|_| TIMEOUT)??;
+        redact(&mut result, &resolved.redactions);
+        result_defaults::fill_resource(&mut result);
+        Ok(result)
+    }
+
     pub async fn refresh(
         &self,
         project: Uuid,
         server: &str,
         budget: Duration,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<ToolChanges> {
+        self.refresh_as(project, server, budget, false).await
+    }
+
+    /// `oauth_operator` admits servers that need the operator's stored authorization.
+    pub(super) async fn refresh_as(
+        &self,
+        project: Uuid,
+        server: &str,
+        budget: Duration,
+        oauth_operator: bool,
+    ) -> anyhow::Result<ToolChanges> {
+        self.refresh_selected(project, server, budget, oauth_operator, None)
+            .await
+    }
+
+    /// Discover tools for a row already selected by the evaluation's project scope.
+    pub(super) async fn refresh_inventory(
+        &self,
+        project: Uuid,
+        row: &ServerRow,
+        budget: Duration,
+    ) -> anyhow::Result<ToolChanges> {
+        let expected = ServerIdentity::from(row);
+        #[cfg(feature = "mcp-fixture")]
+        let budget = self.inventory_fixture_budget.unwrap_or(budget);
+        self.refresh_selected(project, &row.name, budget, false, Some(&expected))
+            .await
+    }
+
+    async fn refresh_selected(
+        &self,
+        project: Uuid,
+        server: &str,
+        budget: Duration,
+        oauth_operator: bool,
+        expected: Option<&ServerIdentity>,
+    ) -> anyhow::Result<ToolChanges> {
         let deadline = Instant::now()
             .checked_add(budget)
             .context("invalid inventory budget")?;
         let fence = self.capture();
-        let (row, resolved) =
-            timeout_at(deadline, self.prepare(project, server, None, &fence, false)).await??;
+        let (row, resolved) = timeout_at(
+            deadline,
+            self.prepare(project, server, expected, &fence, oauth_operator),
+        )
+        .await??;
         let request = McpRequest {
             call_id: Uuid::new_v4().to_string(),
             op: McpOp::ListTools,
@@ -387,9 +425,9 @@ impl ExternalBackend {
                             bail!("external MCP server changed during discovery");
                         }
                         fence.with_current_binding(&self.db, || ())?;
-                        let count = replace_tools(tx, &self.journal, row.id, &inventory).await?;
+                        let changes = replace_tools(tx, &self.journal, row.id, &inventory).await?;
                         fence.with_current_binding(&self.db, || ())?;
-                        Ok(count)
+                        Ok(changes)
                     }),
             )
             .await
@@ -401,6 +439,29 @@ impl ExternalBackend {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.unconfigured
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.empty_inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(super) fn empty_inventory_current(&self, server: Uuid, revision: &str) -> bool {
+        self.empty_inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&server)
+            .is_some_and(|cached| cached == revision)
+    }
+
+    pub(super) fn remember_empty_inventory(&self, server: Uuid, revision: String) {
+        self.empty_inventory
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(server, revision);
     }
 
     pub(crate) fn capture(&self) -> FenceCapture {
@@ -450,7 +511,7 @@ impl ExternalBackend {
                     .remove(&key);
                 Err(REFUSED)
             }
-            None => Err(REFUSED),
+            None => Err(Failure::not_found(project)),
         }
     }
 
@@ -475,8 +536,24 @@ impl ExternalBackend {
             return Err(REFUSED);
         }
         self.check_current(&row, fence, None).await?;
-        let bearer = self.bearer(&row, oauth_operator).await?;
-        let spec = match build_spec_with_bearer(&self.db, &self.secrets, &row, bearer).await {
+        let bearer = self
+            .bearer(&row, oauth_operator)
+            .await
+            .inspect_err(|failure| {
+                self.note_configuration(row.id, failure.auth_command.as_ref().map(|_| &[][..]));
+            })?;
+        let spec = build_spec_with_bearer(&self.db, &self.secrets, &row, bearer).await;
+        self.note_configuration(
+            row.id,
+            match &spec {
+                Err(SpecError::NeedsConfiguration { missing, .. }) => Some(missing),
+                Err(
+                    SpecError::ReservedSecretValue { .. } | SpecError::AuthorizationRequired { .. },
+                ) => Some(&[]),
+                _ => None,
+            },
+        );
+        let spec = match spec {
             Ok(spec) => spec,
             Err(error) => {
                 self.clients.disconnect(Some(&row.id.to_string())).await;
@@ -485,6 +562,7 @@ impl ExternalBackend {
                         "NEEDS_CONFIGURATION",
                         "External MCP server has a missing secret",
                     ),
+                    SpecError::ReservedSecretValue { .. } => Failure::reserved_secret_value(&error),
                     SpecError::AuthorizationRequired { .. } => {
                         Failure::authorization_required(&row)
                     }
@@ -598,47 +676,6 @@ fn remaining_ms(deadline: Instant) -> u64 {
     .unwrap_or(u64::MAX)
 }
 
-fn transport_failure(code: McpErrorCode) -> Failure {
-    let (code, message) = match code {
-        McpErrorCode::Timeout => return TIMEOUT,
-        McpErrorCode::Cancelled => return CANCELLED,
-        McpErrorCode::TransportClosed => (
-            "DISPATCH_UNKNOWN",
-            "External MCP transport closed. The tool outcome is unknown",
-        ),
-        McpErrorCode::Unauthorized => (
-            "AUTHORIZATION_REQUIRED",
-            "External MCP server refused authentication",
-        ),
-        McpErrorCode::InvalidRequest => ("INVALID_ARGUMENTS", "Invalid external MCP request"),
-        McpErrorCode::ServerError => ("SERVER_ERROR", "External MCP server returned an error"),
-        McpErrorCode::ResultTooLarge => (
-            "RESULT_TOO_LARGE",
-            "External MCP tool result exceeded the reply limit",
-        ),
-        McpErrorCode::ConnectFailed | McpErrorCode::CircuitOpen => (
-            "BACKEND_UNAVAILABLE",
-            "External MCP server could not be reached",
-        ),
-    };
-    Failure::new(code, message)
-}
-
-fn oauth_command(row: &ServerRow) -> String {
-    let name = crate::nodes::agents::repair::shell_quote(&row.name);
-    let scope = if row.project_id.to_string() == GLOBAL_PROJECT_ID {
-        " --global"
-    } else {
-        ""
-    };
-    format!("gobby mcp-proxy auth {name}{scope}")
-}
-
-fn oauth_target(row: &ServerRow) -> Result<OAuthTarget, Failure> {
-    OAuthTarget::from_config(row.project_id, row.id, row.url.as_deref().ok_or(REFUSED)?)
-        .map_err(|_| REFUSED)
-}
-
 fn redact(value: &mut Value, secrets: &[String]) {
     match value {
         Value::String(text) => redact_text(text, secrets),
@@ -702,6 +739,7 @@ pub(super) struct GatewayCall {
     pub(super) cli_internal: bool,
     pub(super) intent: Option<String>,
     pub(super) timeout: Option<f64>,
+    pub(super) discovery: Option<Arc<gobby_core::family::FamilyContext>>,
 }
 
 pub(super) async fn dispatch(
@@ -746,9 +784,23 @@ async fn dispatch_bound(
 ) -> RestAnswer {
     let context = &leg.context;
     let original = &leg.canonical;
+    // As in Python, only the socket's answers carry no suggestion.
+    let socket = leg.served == Served::Socket;
+    let refusal = |failure: Failure, call: &CanonicalCall| {
+        let missing = failure.not_found_in.is_some();
+        let mut result = failure.reply(call);
+        if missing
+            && !socket
+            && let Some(target) = tools.table().aliases().target(&call.server)
+            && let Some(error) = result["error"].as_str()
+        {
+            result["error"] = format!("{error}. Did you mean '{target}'?").into();
+        }
+        result
+    };
     let attempt = match external.begin(context, original, leg.timeout).await {
         Ok(attempt) => attempt,
-        Err(failure) => return RestAnswer::plain(failure.reply(original)),
+        Err(failure) => return RestAnswer::plain(refusal(failure, original)),
     };
     let call = if leg.enforce {
         let policy = &**external.policy();
@@ -791,14 +843,55 @@ async fn dispatch_bound(
             result: rest_shapes::request_too_large(&call.server, &call.tool, argument_bytes),
         };
     }
+    let deadline = attempt.deadline;
     let value = match external
         .invoke(context, original, &call, attempt, cancel)
         .await
     {
         Ok(value) => value,
-        Err(failure) => return RestAnswer::plain(failure.reply(&call)),
+        Err(failure) => {
+            let connect_failed = failure.connect_failed;
+            let mut result = refusal(failure, &call);
+            if connect_failed
+                && !socket
+                && let Some(scope) = context.authorized_scope.get()
+                && let Some(suggestions) = super::tool_discovery::remote_suggestions(
+                    leg.discovery.as_deref(),
+                    scope,
+                    &call,
+                    deadline,
+                )
+                .await
+            {
+                result["fallback_suggestions"] = suggestions;
+            }
+            return RestAnswer::plain(result);
+        }
     };
     let scope = context.authorized_scope.get();
+    // Python writes unset fields as null on REST and the socket, and leaves them out elsewhere.
+    let full = matches!(
+        leg.served,
+        Served::RestCall | Served::RestPerTool | Served::Socket
+    );
+    let mut value = if full {
+        value
+    } else {
+        legacy_tool_result(value)
+    };
+    if let Some(scope) = scope.filter(|_| !socket) {
+        super::tool_discovery::enrich_remote_failure(
+            leg.discovery.as_deref(),
+            scope,
+            &call,
+            deadline,
+            &mut value,
+        )
+        .await;
+    }
+    if full {
+        result_defaults::fill(&mut value);
+    }
     let result = completion::finish(
         &**tools.post_dispatch(),
         Finish {
@@ -816,7 +909,7 @@ async fn dispatch_bound(
             intent: leg.intent.as_deref(),
             form: ResultForm::CallToolResult,
         },
-        legacy_tool_result(value),
+        value,
     )
     .await;
     let form = if result.get("content").is_some_and(Value::is_array)

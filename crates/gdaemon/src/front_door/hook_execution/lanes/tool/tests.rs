@@ -3,6 +3,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -18,13 +19,14 @@ use gobby_test_support::database::{RunDatabase, start_migrated_run_database};
 use gobby_test_support::hub_guard::{GuardMode, check_test_hub, database_url_for_tests};
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::event::{
-    HookDecision, HookEventType, SessionSource, TurnDisposition, WaitKind, WaitResolution,
+    HookDecision, HookEventType, HookResponse, SessionSource, TurnDisposition, WaitKind,
+    WaitResolution,
 };
 use gobby_workflows::seams::memory::ScriptedCheckout;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use super::super::super::failures::failed_pass;
+use super::super::super::failures;
 #[cfg(unix)]
 use super::super::tool_attribution::LaneShellLedger;
 use super::super::{TurnComposer, composer_without_worker};
@@ -192,6 +194,17 @@ fn tool_event(kind: HookEventType, data: Value) -> HookEvent {
         metadata: Map::new(),
         lifecycle: Default::default(),
     }
+}
+
+/// The door's answer to `error` with time left in the delivery.
+async fn failed_pass(
+    pool: &Pool,
+    event: &HookEvent,
+    session: Option<Uuid>,
+    error: DriverError,
+) -> anyhow::Result<HookResponse> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    Ok(failures::failed_pass(pool, event, session, deadline, error).await?)
 }
 
 #[test]
@@ -382,7 +395,7 @@ fn task_binding_start_on_another_execution_machine_is_a_handler_error() -> anyho
             .task_binding(owner(), &before, true)
             .await
         {
-            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+            Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable { message })) => {
                 assert_eq!(message, SNAPSHOT_UNAVAILABLE);
             }
             other => anyhow::bail!("expected the snapshot handler error, got {other:?}"),
@@ -420,7 +433,9 @@ fn task_binding_start_refuses_a_session_that_no_longer_matches_its_admission() -
                 .task_binding(owner(), &before, true)
                 .await
             {
-                Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+                Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable {
+                    message,
+                })) => {
                     assert_eq!(message, SNAPSHOT_UNAVAILABLE, "{change}");
                 }
                 other => anyhow::bail!("{change}: expected the handler error, got {other:?}"),
@@ -479,7 +494,13 @@ fn store_failure_warns_once(kind: HookEventType, start: bool) -> anyhow::Result<
         drop(guard);
 
         match answer {
-            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) => {
+            // Only a call whose binding could not start is refused.
+            Err(BeforeToolOwnershipError::Handler(HandlerError::SeamUnavailable { message }))
+                if start =>
+            {
+                assert_eq!(message, STORE_UNAVAILABLE);
+            }
+            Err(BeforeToolOwnershipError::Handler(HandlerError::Handler { message })) if !start => {
                 assert_eq!(message, STORE_UNAVAILABLE);
             }
             other => anyhow::bail!("expected the store handler error, got {other:?}"),
@@ -516,11 +537,15 @@ fn store_failure_warns_once(kind: HookEventType, start: bool) -> anyhow::Result<
 #[test]
 fn task_binding_start_store_failure_warns_once_without_the_error() -> anyhow::Result<()> {
     store_failure_warns_once(HookEventType::BeforeTool, true)
+        .context("starting a task binding with a broken store")?;
+    Ok(())
 }
 
 #[test]
 fn task_binding_completion_store_failure_warns_once_without_the_error() -> anyhow::Result<()> {
     store_failure_warns_once(HookEventType::AfterTool, false)
+        .context("completing a task binding with a broken store")?;
+    Ok(())
 }
 
 /// Types an absent receipt owner; a call through it would be a shell write nobody owns.
@@ -531,6 +556,7 @@ impl ShellWriteLedger for NoLedger {
         &self,
         _: &Transaction<'_>,
         _: ShellCheckout<'_>,
+        _: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
         anyhow::bail!("no ledger is bound")
     }
@@ -777,6 +803,11 @@ async fn receipt_answers(
     let data = json!({"tool_name": "Bash", "tool_input": {"command": "true"}});
     let before = tool_event(HookEventType::BeforeTool, data.clone());
     let after = tool_event(HookEventType::AfterTool, data);
+    let mut background = after.clone();
+    background.data.insert(
+        "tool_response".to_owned(),
+        json!("Command running in background with ID: job. Output is being written to: /tmp/job-receipt-fixture.log."),
+    );
     let session = SESSION.to_string();
     let turns = RecordedTurns::default();
     with_tools(pool, &turns, binding, Some("call"), async |tools| {
@@ -788,7 +819,10 @@ async fn receipt_answers(
                     .await
                     .map(|()| None),
             ),
-            ("job_tree", tools.receipt_job_tree(&after, &session).await),
+            (
+                "job_tree",
+                tools.receipt_job_tree(&background, &session).await,
+            ),
             (
                 "record",
                 tools
@@ -884,6 +918,8 @@ fn a_tool_wait_opens_through_the_turn_composer() -> anyhow::Result<()> {
         BeforeToolTurn::EnterWait(WaitKind::Approval),
         TurnStep::Enter(WaitKind::Approval, "wait".into()),
     )
+    .context("opening a tool wait through the turn composer")?;
+    Ok(())
 }
 
 async fn session_status(pool: &Pool) -> anyhow::Result<String> {
@@ -939,6 +975,8 @@ fn a_tool_start_resumes_through_the_turn_composer() -> anyhow::Result<()> {
         BeforeToolTurn::Start,
         TurnStep::Resume(Some(ResumedTool::Start)),
     )
+    .context("resuming a tool start through the turn composer")?;
+    Ok(())
 }
 
 #[test]
@@ -947,6 +985,8 @@ fn a_tool_finish_resumes_through_the_turn_composer() -> anyhow::Result<()> {
         BeforeToolTurn::Finish,
         TurnStep::Resume(Some(ResumedTool::Finish)),
     )
+    .context("resuming a tool finish through the turn composer")?;
+    Ok(())
 }
 
 #[test]
@@ -1296,31 +1336,36 @@ fn shell_wait_respects_cutoff(phase: ShellWait) -> anyhow::Result<()> {
 #[cfg(unix)]
 #[test]
 fn after_tool_shell_checkout_lock_uses_delivery_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Checkout)
+    shell_wait_respects_cutoff(ShellWait::Checkout).context("waiting for the checkout lock")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn shell_registration_read_respects_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Registration)
+    shell_wait_respects_cutoff(ShellWait::Registration).context("reading shell registration")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn shell_background_defer_respects_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Defer)
+    shell_wait_respects_cutoff(ShellWait::Defer).context("deferring a background shell call")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn shell_adoption_respects_cutoff_after_settlement() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Adoption)
+    shell_wait_respects_cutoff(ShellWait::Adoption).context("adopting settled shell writes")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn after_tool_bash_binding_respects_shell_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Binding)
+    shell_wait_respects_cutoff(ShellWait::Binding).context("completing a Bash task binding")?;
+    Ok(())
 }
 
 #[cfg(unix)]

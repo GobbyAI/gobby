@@ -113,6 +113,19 @@ class MessageTrackingConfig(BaseModel):
         return v
 
 
+class WakeReplayDelayConfig(BaseModel):
+    """Backoff for unread wake requests withheld by the native dispatcher."""
+
+    min_seconds: int = Field(default=15, ge=1, le=2**32 - 1)
+    max_seconds: int = Field(default=240, ge=1, le=2**32 - 1)
+
+    @model_validator(mode="after")
+    def validate_delay_order(self) -> "WakeReplayDelayConfig":
+        if self.min_seconds > self.max_seconds:
+            raise ValueError("min_seconds must be less than or equal to max_seconds")
+        return self
+
+
 class SessionLifecycleConfig(BaseModel):
     """Configuration for session lifecycle management.
 
@@ -134,6 +147,11 @@ class SessionLifecycleConfig(BaseModel):
         default=60,
         description="How often to check for stale sessions (minutes)",
     )
+    liveness_poll_interval_seconds: int = Field(
+        default=30,
+        gt=0,
+        description="Seconds between native terminal session liveness checks",
+    )
     transcript_processing_interval_minutes: int = Field(
         default=5,
         description="How often to process pending transcripts (minutes)",
@@ -141,6 +159,10 @@ class SessionLifecycleConfig(BaseModel):
     transcript_processing_batch_size: int = Field(
         default=10,
         description="Maximum sessions to process per batch",
+    )
+    wake_replay_delay: WakeReplayDelayConfig = Field(
+        default_factory=WakeReplayDelayConfig,
+        description="Backoff range for native wake replay",
     )
     workflow_audit_retention_days: int = Field(
         default=7,

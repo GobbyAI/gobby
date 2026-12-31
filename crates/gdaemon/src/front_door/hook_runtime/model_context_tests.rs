@@ -2,6 +2,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use axum::http::{HeaderMap, HeaderValue, Request};
+use gobby_core::admission::{Admission, AgentClaims, Caller};
 use gobby_core::family::{
     ConfigEpoch, ContextParts, DegradedServices, Extensions, FamilyContext, config_channel,
 };
@@ -27,6 +29,8 @@ use super::gateway::GatewayPolicy;
 use super::policy::{PendingToolContexts, UnboundActivation};
 use crate::front_door::hook_execution::lanes::{LaneHandles, fixture_handles};
 use crate::front_door::hook_execution::{HookExecution, RulePass};
+use crate::front_door::internal_call::VerifiedCredential;
+use crate::mcp::authority::EffectAuthority;
 use crate::mcp::dispatch::{
     CallContext, CanonicalCall, InstalledScope, PolicyOutcome, PreDispatch,
 };
@@ -93,6 +97,7 @@ const HUB: Uuid = Uuid::from_u128(7101);
 const SESSION: Uuid = Uuid::from_u128(7102);
 const PROJECT: Uuid = Uuid::from_u128(7104);
 const OTHER_PROJECT: Uuid = Uuid::from_u128(7105);
+const OTHER_SESSION: Uuid = Uuid::from_u128(7106);
 const EXTERNAL: &str = "fixture-model-context-session";
 
 /// The stored session row, in its own project.
@@ -110,7 +115,7 @@ fn row_binding() -> SessionBinding {
 /// The stored row as the door's rule driver binds it. The delivery has no verified agent, and the
 /// binding's contract is that the verified agent, if any, is the row's own (gworkflows
 /// engine/driver.rs:41-42, rule_driver.rs:94-99, GREEN 5012), so the hook's binding matches.
-/// Only the door's driver sets it; the gateway's binding stays `row_binding`.
+/// The gateway gets the same matching binding when its caller speaks for the stored row.
 fn hook_binding() -> SessionBinding {
     SessionBinding {
         agent_matches: true,
@@ -120,7 +125,11 @@ fn hook_binding() -> SessionBinding {
 
 /// Run one pre-tool-use delivery and one gateway call for the stored session within `project`,
 /// with `extra` added to the delivery's payload, and return the hook pass and the gateway pass.
-fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
+fn recorded_passes(
+    project: Uuid,
+    extra: Value,
+    verified: Option<(Uuid, Option<Uuid>)>,
+) -> Result<Option<[Pass; 2]>> {
     let url = database_url_for_tests()?;
     let guard = check_test_hub(Some(&url), &|name| std::env::var(name).ok(), None)?;
     let identity = schema_identity();
@@ -145,7 +154,8 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
          INSERT INTO projects (id, name)
          VALUES ('{PROJECT}', 'fixture'), ('{OTHER_PROJECT}', 'fixture-other');
          INSERT INTO sessions (id, external_id, machine_id, source, project_id)
-         VALUES ('{session}', '{external}', '{hub}', 'claude', '{PROJECT}');"
+         VALUES ('{session}', '{external}', '{hub}', 'claude', '{PROJECT}'),
+                ('{OTHER_SESSION}', 'fixture-other-session', '{hub}', 'claude', '{PROJECT}');"
     ))?;
 
     let pool = Arc::new(Pool::build(
@@ -194,6 +204,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
         scope: Arc::new(InstalledScope::fixture(Arc::clone(&pool))),
         pool,
         hub,
+        host: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -235,7 +246,31 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
         }))
         .map_err(|error| anyhow!("native hook delivery failed: {error:?}"))?;
 
-    let caller = CallContext::new(session.to_string(), Some(project.to_string()));
+    let mut caller = CallContext::new(session.to_string(), Some(project.to_string()));
+    if let Some((verified_session, claimed_run)) = verified {
+        let mut parts = Request::new(()).into_parts().0;
+        parts
+            .extensions
+            .insert(Admission::Admitted(Caller::Agent(AgentClaims {
+                kind: "session".into(),
+                session_id: verified_session.to_string(),
+                project_id: PROJECT.to_string(),
+                machine_id: hub.to_string(),
+                agent_run_id: claimed_run.map(|run| run.to_string()),
+                managed_execution_id: None,
+                iat: 0,
+                exp: 0,
+            })));
+        parts.extensions.insert(VerifiedCredential::Bearer {
+            authorization: HeaderValue::from_static("Bearer fixture-session"),
+            bound: HeaderMap::new(),
+        });
+        caller.effect_authority = Some(
+            runtime
+                .block_on(EffectAuthority::from_verified(&parts, &gateway.pool))
+                .map_err(|error| anyhow!("fixture caller authority: {error:?}"))?,
+        );
+    }
     let call = CanonicalCall {
         server: "fixture-server".into(),
         tool: "fixture-tool".into(),
@@ -258,7 +293,7 @@ fn recorded_passes(project: Uuid, extra: Value) -> Result<Option<[Pass; 2]>> {
 
 #[test]
 fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
-    let Some(passes) = recorded_passes(PROJECT, json!({}))? else {
+    let Some(passes) = recorded_passes(PROJECT, json!({}), None)? else {
         return Ok(());
     };
     assert_eq!(
@@ -274,7 +309,7 @@ fn model_context_capability_reaches_the_shared_driver() -> Result<()> {
 // The delivery resolves to another project; the binding keeps the session row's own.
 #[test]
 fn hook_pass_carries_the_verified_session_binding() -> Result<()> {
-    let Some([hook, _]) = recorded_passes(OTHER_PROJECT, json!({}))? else {
+    let Some([hook, _]) = recorded_passes(OTHER_PROJECT, json!({}), None)? else {
         return Ok(());
     };
     assert_eq!(hook.binding, Some(hook_binding()));
@@ -283,7 +318,38 @@ fn hook_pass_carries_the_verified_session_binding() -> Result<()> {
 
 #[test]
 fn gateway_pass_carries_the_callers_session_binding() -> Result<()> {
-    let Some([_, gateway]) = recorded_passes(OTHER_PROJECT, json!({}))? else {
+    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), Some((SESSION, None)))? else {
+        return Ok(());
+    };
+    assert_eq!(gateway.binding, Some(hook_binding()));
+    Ok(())
+}
+
+#[test]
+fn gateway_pass_does_not_match_an_unverified_caller() -> Result<()> {
+    let Some([_, gateway]) = recorded_passes(OTHER_PROJECT, json!({}), None)? else {
+        return Ok(());
+    };
+    assert_eq!(gateway.binding, Some(row_binding()));
+    Ok(())
+}
+
+#[test]
+fn gateway_pass_does_not_match_another_verified_session() -> Result<()> {
+    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), Some((OTHER_SESSION, None)))?
+    else {
+        return Ok(());
+    };
+    assert_eq!(gateway.binding, Some(row_binding()));
+    Ok(())
+}
+
+/// The stored row names no run, so a caller that claims one is not its agent, as at the
+/// hook door.
+#[test]
+fn gateway_pass_does_not_match_a_run_the_row_does_not_name() -> Result<()> {
+    let claimed = Some((SESSION, Some(Uuid::from_u128(7107))));
+    let Some([_, gateway]) = recorded_passes(PROJECT, json!({}), claimed)? else {
         return Ok(());
     };
     assert_eq!(gateway.binding, Some(row_binding()));
@@ -304,7 +370,7 @@ fn a_payload_cannot_supply_the_session_binding() -> Result<()> {
         "session_binding": forged,
         "metadata": {"_native_hook_type": "Stop", "session_binding": forged},
     });
-    let Some([hook, _]) = recorded_passes(PROJECT, extra)? else {
+    let Some([hook, _]) = recorded_passes(PROJECT, extra, None)? else {
         return Ok(());
     };
     // Built from the stored row alone: no forged field reaches the binding.

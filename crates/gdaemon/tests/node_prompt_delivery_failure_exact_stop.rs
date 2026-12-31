@@ -14,7 +14,7 @@ use gobby_daemon::nodes::prompt_delivery_failure::{
 
 use super::*;
 
-const EFFECT_BOUND: Duration = Duration::from_secs(20);
+pub(super) const EFFECT_BOUND: Duration = Duration::from_secs(20);
 const COMMIT_GATE: i64 = 2_603_301;
 
 #[derive(Clone, Copy)]
@@ -93,7 +93,7 @@ fn observe_revoke_for_epoch(
     })
 }
 
-fn expect_exact_frame(frame: Option<CommandFrame>) -> StopExactCommand {
+pub(super) fn expect_exact_frame(frame: Option<CommandFrame>) -> StopExactCommand {
     expect_exact_frame_for_epoch(frame, Some(EPOCH))
 }
 
@@ -110,7 +110,7 @@ fn expect_exact_frame_for_epoch(
     frame
 }
 
-fn stop_reply(request_id: String, epoch: &str) -> ReplyFrame {
+pub(super) fn stop_reply(request_id: String, epoch: &str) -> ReplyFrame {
     ReplyFrame::Ok(OkReply {
         frame_type: ReplyTag,
         v: CONTRACT_VERSION,

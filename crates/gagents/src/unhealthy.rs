@@ -88,6 +88,14 @@ pub trait UnhealthyPorts: Send + Sync {
         run_id: Uuid,
         unsettled: bool,
     ) -> BoxFut<'_, Result<DeadTerminal, RunReadError>>;
+
+    /// Capture the current registration for retirement after this sweep settles the run.
+    fn prepare_session_retirement(
+        &self,
+        _session_id: Uuid,
+    ) -> Option<Box<dyn FnOnce() + Send + '_>> {
+        None
+    }
 }
 
 /// What one pass works with.
@@ -110,6 +118,9 @@ pub struct Sweep<'a> {
 pub struct SweepPass {
     /// Runs that this pass ended or completed.
     pub ended: Vec<Uuid>,
+    /// The runs of `ended` that the session-end completion or another owner settled. That
+    /// owner also hands them off and releases what they held.
+    pub completed: Vec<Uuid>,
     /// Runs left alone because the host did not say whether their terminal is there.
     pub unanswered: Vec<Uuid>,
     /// Runs whose check or stop failed, which the next pass tries again, each with the kind of
@@ -132,6 +143,7 @@ pub struct UnhealthySweep {
 /// What the sweep did with one run.
 enum Checked {
     Ended,
+    Completed,
     Left,
     Unanswered,
 }
@@ -161,6 +173,10 @@ impl UnhealthySweep {
         for run in &runs {
             match self.check(sweep, run).await {
                 Ok(Checked::Ended) => pass.ended.push(run.id),
+                Ok(Checked::Completed) => {
+                    pass.ended.push(run.id);
+                    pass.completed.push(run.id);
+                }
                 Ok(Checked::Left) => {}
                 Ok(Checked::Unanswered) => pass.unanswered.push(run.id),
                 Err(failure) => pass.failed.push((run.id, failure_kind(&failure))),
@@ -272,7 +288,7 @@ impl UnhealthySweep {
                     self.unsettled.insert(run.id);
                     Checked::Left
                 } else {
-                    Checked::Ended
+                    Checked::Completed
                 }))
             }
         }
@@ -364,6 +380,10 @@ impl UnhealthySweep {
             sandbox_violations: None,
             held_terminals: &held,
         };
+        let retire = run
+            .attempt
+            .child
+            .and_then(|session_id| sweep.ports.prepare_session_retirement(session_id));
         let (ended, _) = end_bound_run(
             sweep.pool,
             sweep.sessions.clone(),
@@ -378,6 +398,9 @@ impl UnhealthySweep {
         )
         .await?;
         Ok(if ended.ended_here {
+            if let Some(retire) = retire {
+                retire();
+            }
             Checked::Ended
         } else {
             Checked::Left
@@ -701,13 +724,15 @@ async fn last_lines(terminal: &dyn RunTerminal, bound: &TerminalIncarnation) -> 
     lines[lines.len().saturating_sub(SNAPSHOT_LINES)..].join("\n")
 }
 
-const fn failure_kind(failure: &StopFailure) -> &'static str {
+/// The kind of a failed stop, which a log may show where the failure itself may not.
+pub const fn failure_kind(failure: &StopFailure) -> &'static str {
     match failure {
         StopFailure::NotFound => "the run is gone",
         StopFailure::NotActive { .. } => "the run already ended",
         StopFailure::Storage(_) => "the run could not be read or changed",
         StopFailure::CaptureConflict => "the run changed before its stop",
         StopFailure::NotDispatched => "the run stayed locked, so no stop was sent",
+        StopFailure::WatchdogIneligible => "the run ceased to be eligible for recovery",
         StopFailure::Presence(_) => "the host did not say whether the terminal is there",
         StopFailure::Stop(_) => "the terminal did not stop",
         StopFailure::StopUncertain => "the outcome of the stop is unknown",

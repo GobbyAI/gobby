@@ -112,6 +112,8 @@ async fn telegram_store_references_resolve_at_native_connect() -> Result<()> {
         operator: Some(OperatorIoInputs {
             stt_engine: None,
             chat_backend: None,
+            telegram_reply_speech: None,
+            publisher: None,
             transcript_roots: Vec::new(),
             telegram_adapter: Some(Arc::new(|writer| {
                 TelegramAdapter::with_api_root(UNSERVED_API_ROOT, writer)

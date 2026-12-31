@@ -1,4 +1,4 @@
-//! The no-worker form end to end. Each test boots the `no_worker_serve_fixture` example in a child
+//! The no-worker form end to end. Tests boot the real serve entry in a child
 //! built by the shared isolation builder, on its own run database on the isolated test hub, and
 //! checks the built command's isolation before the child starts. Every wait is bounded, and every
 //! child is stopped when its test ends.
@@ -43,6 +43,22 @@ use uuid::Uuid;
 #[path = "startup_no_worker/memory_coordination.rs"]
 mod memory_coordination;
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "memory-recovery-fixture"
+))]
+#[path = "startup_no_worker/composer_owners.rs"]
+mod composer_owners;
+
+#[path = "startup_no_worker/active_config.rs"]
+mod active_config;
+
+#[path = "startup_no_worker/memory_reads.rs"]
+mod memory_reads;
+
+#[path = "startup_no_worker/operator_memory.rs"]
+mod operator_memory;
+
 use super::common::fixture_isolation::{
     ALLOWLIST, FixtureRoot, MACHINE_ID, assert_fixture_isolation, fixture_command,
 };
@@ -58,6 +74,8 @@ const SECRET_VECTOR: &str = include_str!("../../gruntime/tests/fixtures/secret_s
 const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
 /// How long a boot may take to bind or to exit.
 const BOOT_WAIT: Duration = Duration::from_secs(20);
+/// How long a boot that applies the whole schema may take to accept connections.
+const SCHEMA_BOOT_WAIT: Duration = Duration::from_secs(75);
 /// How long a failing boot may take to exit.
 const EXIT_WAIT: Duration = Duration::from_secs(10);
 
@@ -528,10 +546,10 @@ fn assert_admitted_without_a_worker(
     );
 
     std::thread::sleep(Duration::from_secs(2));
-    let tasks = get(port, "/api/tasks");
+    let unclaimed = get(port, "/api/unclaimed-probe");
     assert!(
         !root.path().join("backend-started").exists(),
-        "no backend child was spawned; /api/tasks answered {tasks:?}"
+        "no backend child was spawned; /api/unclaimed-probe answered {unclaimed:?}"
     );
     assert_eq!(
         count(run, "SELECT count(*) FROM deployment_runtime")?,
@@ -539,7 +557,7 @@ fn assert_admitted_without_a_worker(
         "the lease's row is held"
     );
     assert_eq!(
-        tasks,
+        unclaimed,
         Some((404, not_found())),
         "a row no family claims answers Python's 404"
     );
@@ -672,7 +690,7 @@ fn first_boot_on_empty_hub_applies_finds_personal_and_refuses_no_user() -> Resul
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
 
-    let seen = wait_accept(&mut boot, root.ports.http);
+    let seen = watch(&mut boot, root.ports.http, SCHEMA_BOOT_WAIT, true);
 
     assert_eq!(
         current_version(&run).ok(),
@@ -1102,12 +1120,11 @@ fn no_worker_start_recovers_memory_before_admitting_records() -> Result<()> {
 
 #[test]
 fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
-    const RECONCILE: &str = "/api/memories/reconcile?dry_run=true";
-    const WRITES: [&str; 6] = [
-        RECONCILE,
+    const INVALIDATE: &str = "/api/memories/invalidate";
+    const MAINTENANCE_WRITES: [&str; 5] = [
+        "/api/memories/reconcile?dry_run=true",
         "/api/memories/embeddings/reindex",
         "/api/memories/crossrefs/rebuild",
-        "/api/memories/invalidate",
         "/api/memories/graph/rebuild",
         "/api/memories/graph/clear",
     ];
@@ -1161,12 +1178,12 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
         };
         let mut differences = Vec::new();
         if native {
-            let refused = request_with_headers(port, "POST", "/api/memories/reconcile", "");
+            let refused = request_with_headers(port, "POST", INVALIDATE, "");
             if !matches!(&refused, Some((401, body)) if body["code"] != "memory_unavailable") {
                 let diagnosis = refused
                     .as_ref()
                     .map(|(status, body)| (*status, body["code"] == "memory_unavailable"));
-                differences.push(format!("unauthenticated POST /api/memories/reconcile before readiness (status, memory_unavailable): {diagnosis:?}"));
+                differences.push(format!("unauthenticated POST {INVALIDATE} before readiness (status, memory_unavailable): {diagnosis:?}"));
             }
             let agent = memory_maintenance_agent(&mut database, project, &signing_key)?;
             let snapshot = |database: &mut postgres::Client| -> Result<String> {
@@ -1178,7 +1195,7 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                     .get(0))
             };
             let initial = snapshot(&mut database)?;
-            for path in WRITES {
+            for path in std::iter::once(INVALIDATE).chain(MAINTENANCE_WRITES) {
                 let operator_reply = request_with_headers(port, "POST", path, &headers);
                 let operator_shape = operator_reply
                     .as_ref()
@@ -1203,11 +1220,15 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
                 }
             }
         }
+        // Native recovery settles the Dream run before the projection repair that admits
+        // records, so the locked row keeps the records route closed.
         let (status, body) = records()?;
         if native {
-            let shape = memory_unavailable_flags(&body, &root);
-            if status != 503 || shape != [true, false, false, false] {
-                differences.push(format!("Native records before readiness: {status} (memory_unavailable, backend, loopback, home): {shape:?}"));
+            if status != 503 || body["code"] != "memory_unavailable" {
+                differences.push(format!(
+                    "Native records with a locked Dream orphan: {status}, memory_unavailable={}",
+                    body["code"] == "memory_unavailable"
+                ));
             }
         } else if status != 503 || body["backend"]["state"] != "down" {
             let backend_down = body["backend"]["state"] == "down";
@@ -1236,12 +1257,12 @@ fn no_worker_memory_selection_uses_the_real_serve_composition() -> Result<()> {
             ));
         }
         if native {
-            let served = request_with_headers(port, "POST", RECONCILE, &headers);
-            let shape = served.as_ref().map(|(status, body)| {
-                (*status, body["dry_run"] == true, body["storage_count"] == 1)
-            });
-            if shape != Some((200, true, true)) {
-                differences.push(format!("operator POST {RECONCILE} after recovery (status, dry_run, seeded row counted): {shape:?}"));
+            let served = request_with_headers(port, "POST", INVALIDATE, &headers);
+            let shape = served
+                .as_ref()
+                .map(|(status, body)| (*status, body["crossrefs_cleared"].as_u64()));
+            if shape != Some((200, Some(0))) {
+                differences.push(format!("operator POST {INVALIDATE} after recovery (status, cross-references cleared): {shape:?}"));
             }
         }
         assert!(!root.path().join("backend-started").exists());
@@ -1439,28 +1460,7 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
         });
         assert!(wait_accept(&mut served, root.ports.http).accepted);
         let published = label == "published";
-        // A corrupt row prevents routed logging from activating. A successful read of
-        // an absent row activates it even though the epoch remains unpublished.
-        let recovery_log = if label == "unreadable" {
-            served.stderr.clone()
-        } else {
-            root.path().join("logs/daemon.log")
-        };
-        wait_for_row_matching(&mut served, root.ports.http, BOOT_WAIT, |row| {
-            if published {
-                return row["restart_recovery_pending"] == false;
-            }
-            // Pending alone also describes a round that has not reached the step yet.
-            row["done"] == true
-                && row["restart_recovery_pending"] == true
-                && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
-                    log.contains(
-                        "recovery step memory_dream_reconcile failed: native recovery step failed",
-                    )
-                })
-        })
-        .map_err(anyhow::Error::msg)
-        .with_context(|| format!("waiting for {label} dream recovery result"))?;
+        wait_for_dream_recovery(&mut served, &root, label, published)?;
         assert!(!root.path().join("backend-started").exists());
         let after = snapshot(&mut database)?;
         if published {
@@ -1473,6 +1473,39 @@ fn no_worker_dream_recovery_preserves_orphans_without_usable_config() -> Result<
             assert!(after.2 == before.2, "{label} recovery changed its memory");
         }
     }
+    Ok(())
+}
+
+/// Waits until the Dream reconcile succeeded, or failed because no configuration is usable.
+/// A failed reconcile leaves recovery pending.
+fn wait_for_dream_recovery(
+    served: &mut Boot,
+    root: &FixtureRoot,
+    label: &str,
+    usable: bool,
+) -> Result<()> {
+    // A corrupt row prevents routed logging from activating. A successful read of
+    // an absent row activates it even though the epoch remains unpublished.
+    let recovery_log = if label == "unreadable" {
+        served.stderr.clone()
+    } else {
+        root.path().join("logs/daemon.log")
+    };
+    wait_for_row_matching(served, root.ports.http, BOOT_WAIT, |row| {
+        if usable {
+            return row["restart_recovery_pending"] == false;
+        }
+        // Pending alone also describes a round that has not reached the step yet.
+        row["done"] == true
+            && row["restart_recovery_pending"] == true
+            && std::fs::read_to_string(&recovery_log).is_ok_and(|log| {
+                log.contains(
+                    "recovery step memory_dream_reconcile failed: native recovery step failed",
+                )
+            })
+    })
+    .map_err(anyhow::Error::msg)
+    .with_context(|| format!("waiting for {label} dream recovery result"))?;
     Ok(())
 }
 
@@ -1520,10 +1553,7 @@ fn check_no_worker_memory_config(
         wait_accept(&mut served, port).accepted,
         "fixture did not accept HTTP"
     );
-    wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
-        row["restart_recovery_pending"] == false
-    })
-    .map_err(anyhow::Error::msg)?;
+    wait_for_dream_recovery(&mut served, &root, label, usable)?;
     let credential = std::fs::read_to_string(root.path().join("break_glass"))?;
     let operator = format!("X-Gobby-Break-Glass: {}\r\n", credential.trim());
     let operator_json = format!("{operator}Content-Type: application/json\r\n");
@@ -1636,7 +1666,7 @@ fn memory_fixture_root(url: &str, native: bool) -> Result<FixtureRoot> {
 }
 
 #[test]
-fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
+fn no_worker_memory_retention_stays_withheld_without_core_services() -> Result<()> {
     let Some(run) = ready_database() else {
         anyhow::bail!("memory retention test requires the isolated hub");
     };
@@ -1647,7 +1677,6 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
         "INSERT INTO projects (id, name) VALUES ($1, 'native retention composition')",
         &[&project],
     )?;
-    let mut window = BOOT_WAIT;
     for native in [true, false] {
         let expired = Uuid::new_v4();
         database.execute(
@@ -1656,37 +1685,34 @@ fn no_worker_memory_retention_stays_dormant_under_proxy() -> Result<()> {
             &[&expired, &project],
         )?;
         let root = memory_fixture_root(run.url(), native)?;
-        let started = Instant::now();
+        let path = root.bootstrap_path();
+        let mut bootstrap: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        bootstrap["front_door"]["routes"]["health"] = "native".into();
+        std::fs::write(path, serde_json::to_vec(&bootstrap)?)?;
+        persist_fixture_epoch(&mut database, &root, &memory_fixture_epoch())?;
         let mut served = boot(&root, "memory-retention-composition");
         let port = root.ports.http;
-        let mut purged = || {
-            database
-                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])
-                .expect("read the isolated retention fixture")
-                .is_none()
-        };
-        let mut recovered = false;
-        let result = wait_for_row_matching(
-            &mut served,
-            port,
-            window.saturating_sub(started.elapsed()),
-            |row| {
-                recovered |= row["restart_recovery_pending"] == false;
-                recovered && purged()
-            },
+        let mut reason = Value::Null;
+        let result = wait_for_row_matching(&mut served, port, BOOT_WAIT, |row| {
+            if row["restart_recovery_pending"] != false {
+                return false;
+            }
+            let Some((200, health)) = get(port, "/api/health") else {
+                return false;
+            };
+            reason = health["gdaemon"]["periodic"]["withheld"]["session-expire"].clone();
+            reason == "withheld:CoreServices"
+        });
+        assert!(
+            result.is_ok(),
+            "Native {native}: session-expire withholding {reason}, startup {result:?}"
         );
-        if native {
-            assert!(
-                result.is_ok(),
-                "Native did not purge the due row: {result:?}"
-            );
-            let boot_to_purge = started.elapsed();
-            window = (boot_to_purge * 2).max(boot_to_purge + Duration::from_secs(2));
-        } else {
-            assert!(served.exited().is_none(), "{}", served.stderr());
-            assert!(recovered, "Proxy startup did not recover: {result:?}");
-            assert!(result.is_err() && !purged(), "Proxy purged the due row");
-        }
+        assert!(
+            database
+                .query_opt("SELECT id FROM memories WHERE id = $1", &[&expired])?
+                .is_some(),
+            "Native {native}: workerless startup purged the due row"
+        );
     }
     Ok(())
 }
@@ -1701,7 +1727,7 @@ fn pending_migration_boot_applies_verifies_and_admits() -> Result<()> {
     let root = FixtureRoot::new(run.url());
     let mut boot = boot(&root, "boot");
 
-    let seen = wait_accept(&mut boot, root.ports.http);
+    let seen = watch(&mut boot, root.ports.http, SCHEMA_BOOT_WAIT, true);
 
     assert_eq!(
         current_version(&run).ok(),
@@ -2273,7 +2299,7 @@ fn admitted_no_worker_boot_forwards_nothing_to_the_backend_target() -> Result<()
     let authorization = format!("Authorization: Bearer {key}\r\n");
 
     assert_eq!(
-        send_get(root.ports.http, "/api/tasks", &authorization),
+        send_get(root.ports.http, "/api/unclaimed-probe", &authorization),
         Some((404, not_found())),
         "an authenticated unclaimed row answers Python's 404 without dialing\nfixture stderr:\n{}",
         boot.stderr()
@@ -2323,7 +2349,7 @@ mod in_process {
     use super::not_found;
 
     /// A path no family's prefix covers.
-    const UNCLAIMED: &str = "/api/tasks";
+    const UNCLAIMED: &str = "/api/unclaimed-probe";
     /// A path under the native health family's prefix that its router does not route.
     const UNDER_PREFIX: &str = "/api/health/unrouted-probe";
     /// A WebSocket upgrade path no family claims.

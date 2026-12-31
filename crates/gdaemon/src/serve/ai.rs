@@ -1,5 +1,6 @@
 //! The shared AI state slot for a daemon that owns a serve pool.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -216,6 +217,28 @@ pub(super) fn install(
     Arc::new(install_generation(extensions, pool, home))
 }
 
+pub(super) fn install_for_routes(
+    extensions: &mut Extensions,
+    pool: &Arc<Pool>,
+    home: &Path,
+    machine_id: Option<&str>,
+    routes: &BTreeMap<String, RouteBackend>,
+) -> anyhow::Result<Arc<dyn ConfigEpochSource>> {
+    if ["ai", "ai-embedding-switch"]
+        .into_iter()
+        .any(|name| routes.get(name) == Some(&RouteBackend::Native))
+    {
+        install_native(extensions, pool, home, machine_id)
+    } else {
+        Ok(install(extensions, pool, home))
+    }
+}
+
+pub(super) struct NativeSwitchHost {
+    pub(super) host: Arc<dyn AiHost>,
+    pub(super) secrets: Arc<SecretStore>,
+}
+
 pub(super) fn install_native(
     extensions: &mut Extensions,
     pool: &Arc<Pool>,
@@ -228,6 +251,10 @@ pub(super) fn install_native(
         config.clone(),
         secrets.clone(),
     )?);
+    extensions.insert(NativeSwitchHost {
+        host: host.clone(),
+        secrets: secrets.clone(),
+    });
     let local_store = machine_id.map(|id| LocalStore {
         pool: Arc::clone(pool),
         machine_id: id.to_owned(),

@@ -338,6 +338,6 @@ fn unavailable() -> Box<Response> {
 }
 
 fn failed() -> Box<Response> {
-    log::error!("code-index prune worker could not complete");
+    tracing::error!("code-index prune worker could not complete");
     detail(StatusCode::INTERNAL_SERVER_ERROR, "Code index prune failed")
 }

@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use gobby_core::database_concurrency::PostgresCapacity;
-use gobby_core::database_concurrency::pool_budget::{DEFAULT_POOL_SHARE, StoredKeys};
+use gobby_core::database_concurrency::pool_budget::StoredKeys;
 use gobby_core::postgres_pool::{Pool, PoolSettings, RECYCLE_TIMEOUT_KEY, default_recycle_timeout};
 use gobby_daemon::native_pools::{
-    PoolOutcome, apply_recycle_timeout, build_serve, build_set, outcome_for, read_budget_inputs,
-    resolve_outcome,
+    PoolOutcome, apply_recycle_timeout, build_serve, build_set, control_pool_caps, outcome_for,
+    read_budget_inputs, resolve_outcome,
 };
 use gobby_test_support::hub_guard::TEST_HUB_PORTS;
 use tokio_postgres::NoTls;
@@ -59,7 +59,7 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
         .await?;
     let separator = if url.contains('?') { '&' } else { '?' };
     let pool_url = format!("{url}{separator}options=-csearch_path%3D{schema}");
-    let pool = build_serve(&pool_url)?;
+    let pool = Arc::new(build_serve(&pool_url)?);
 
     let outcome = async {
         let expected = hub_capacity(&admin).await?;
@@ -71,6 +71,7 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
             ("database_concurrency.pool_max_size", "72"),
             ("database_concurrency.coverage_max_concurrency", "\"auto\""),
             ("database_concurrency.executor_max_workers", "16"),
+            ("database_concurrency.native_pool_max_size", "\"auto\""),
         ] {
             admin
                 .execute(
@@ -87,6 +88,7 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
                 executor_max_workers: Some("16".into()),
                 coverage_max_concurrency: Some("\"auto\"".into()),
                 native_pool_share: None,
+                native_pool_max_size: Some("\"auto\"".into()),
             }
         );
 
@@ -135,8 +137,9 @@ async fn reads_capacity_and_keys_from_the_hub() -> Result<()> {
         let PoolOutcome::Ready(budget) = &startup else {
             anyhow::bail!("the raised share must resolve: {startup:?}");
         };
-        let owner = build_set(&pool_url, true, None, budget.share)?;
-        let follower = build_set(&pool_url, false, None, budget.share)?;
+        let caps = control_pool_caps(Some(budget));
+        let owner = build_set(&pool_url, true, None, caps, Some(&pool))?;
+        let follower = build_set(&pool_url, false, None, caps, Some(&pool))?;
         let lease_sizes = (
             owner.active.status().max_size,
             owner
@@ -231,7 +234,7 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
             && std::env::var("GOBBY_TEST_PROTECT").as_deref() == Ok("1"),
         "the pool share test requires the protected isolated test hub"
     );
-    let set = build_set(&url, true, None, DEFAULT_POOL_SHARE)?;
+    let set = build_set(&url, true, None, control_pool_caps(None), None)?;
     let writes = set
         .terminal_writes
         .context("an owner builds the terminal writes pool")?;
@@ -239,7 +242,11 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
         .terminal_authority
         .context("an owner builds the terminal authority pool")?;
     let pools = [
-        ("serve", build_serve(&url)?, Duration::from_secs(5)),
+        (
+            "serve",
+            Arc::new(build_serve(&url)?),
+            Duration::from_secs(5),
+        ),
         ("active", set.active, Duration::from_secs(2)),
         ("terminal writes", writes, Duration::from_secs(2)),
         ("terminal authority", authority, Duration::from_secs(2)),
@@ -247,7 +254,7 @@ async fn concurrent_checkouts_fit_the_share() -> Result<()> {
     let hold = Duration::from_millis(200);
 
     for (name, pool, deadline) in pools {
-        let waits = three_holders(Arc::new(pool), hold).await?;
+        let waits = three_holders(pool, hold).await?;
 
         assert_eq!(waits.len(), 3, "{name}: every holder checked out");
         let slowest = waits.iter().max().copied().unwrap_or_default();

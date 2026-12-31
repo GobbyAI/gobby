@@ -116,18 +116,43 @@ enum Selection {
     Tool(i64),
 }
 
+impl Selection {
+    fn candidates(self) -> (&'static str, i64) {
+        match self {
+            Self::Capped => (
+                "SELECT id FROM memories WHERE deleted_at IS NULL
+                   AND ($1::uuid IS NULL OR project_id = $1 OR is_global IS TRUE)
+                 ORDER BY created_at DESC, id LIMIT $2",
+                LIMIT,
+            ),
+            Self::Http => (
+                "SELECT id, is_global, updated_at FROM memories WHERE deleted_at IS NULL
+                   AND ($1::uuid IS NULL OR project_id = $1)
+                 ORDER BY is_global, updated_at DESC, id LIMIT $2",
+                LIMIT,
+            ),
+            // Python lists active memories in `is_global, updated_at DESC` order
+            // (memories_query.py:87); `id` settles its unordered ties. A project
+            // reads only its own memories and slices `[:limit]`, so a negative
+            // limit drops that many from the end; all projects read `LIMIT`, so
+            // a negative limit reads none (rebuild.py:225-228, memories_query.py:71).
+            Self::Tool(limit) => (
+                "SELECT id FROM (
+                   SELECT id, row_number() OVER (ORDER BY is_global, updated_at DESC, id) AS n,
+                          count(*) OVER () AS total
+                   FROM memories WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)
+                 ) ranked
+                 WHERE n <= CASE WHEN $1::uuid IS NULL OR $2::bigint >= 0 THEN $2::bigint ELSE total + $2::bigint END",
+                limit,
+            ),
+        }
+    }
+}
+
 impl GraphRun {
     pub(super) fn for_http(mut self) -> Self {
         self.selection = Selection::Http;
         self
-    }
-
-    /// Python's tool rebuild takes its `limit` argument (tools/memory.py:643-646).
-    pub(super) fn with_limit(self, limit: i64) -> Self {
-        Self {
-            selection: Selection::Tool(limit),
-            ..self
-        }
     }
 }
 
@@ -173,21 +198,27 @@ impl Maintenance {
         Ok(processed)
     }
 
-    pub(super) async fn has_graph_memories(&self, project: Option<Uuid>) -> Result<bool> {
+    /// Whether a rebuild of `project` selects any memory. Only `globals` counts the global
+    /// memories of other projects.
+    pub(super) async fn has_graph_memories(
+        &self,
+        project: Option<Uuid>,
+        globals: bool,
+    ) -> Result<bool> {
         let db = self.store.pool().get().await?;
         let row = db
             .query_one(
                 "SELECT EXISTS (SELECT 1 FROM memories WHERE deleted_at IS NULL
-            AND ($1::uuid IS NULL OR project_id = $1 OR is_global IS TRUE))",
-                &[&project],
+            AND ($1::uuid IS NULL OR project_id = $1 OR ($2 AND is_global IS TRUE)))",
+                &[&project, &globals],
             )
             .await?;
         Ok(row.try_get(0)?)
     }
 
-    pub(super) async fn densify_fixture(self: &Arc<Self>, arguments: &Value) -> Value {
+    pub(super) async fn densify_tool(self: &Arc<Self>, arguments: &Value) -> Value {
         let Some(graph) = self.store.settings().graph_store() else {
-            return json!({"success": false, "error": "KnowledgeGraphService not initialized"});
+            return json!({"success": false, "error": "Knowledge graph service not available"});
         };
         let project = match arguments["project_id"].as_str() {
             Some(project) => match self.project(project).await {
@@ -216,7 +247,10 @@ impl Maintenance {
         match result {
             Ok(result) => json!({"success": true, "result": result}),
             Err(error) => {
-                log::warn!("Knowledge graph densification failed: {error}");
+                tracing::warn!(
+                    error_class = crate::mcp::surface::class(&error),
+                    "Knowledge graph densification failed"
+                );
                 json!({"success": false, "error": "Knowledge graph densify failed"})
             }
         }
@@ -329,6 +363,53 @@ impl Maintenance {
         reservation: Option<&Reservation>,
     ) -> Result<Value> {
         let guard = Arc::new(Arc::clone(&self.graph_exclusion).lock_owned().await);
+        self.run_graph_locked(run, project, reservation, guard)
+            .await
+    }
+
+    pub(super) async fn run_graph_tool(
+        self: &Arc<Self>,
+        project: Option<Uuid>,
+        limit: Option<i64>,
+    ) -> std::result::Result<Option<Value>, PromptError> {
+        let epoch = self.context.config_epoch();
+        let Some(config) = SearchSettings::from_epoch(epoch.clone()).graph_store() else {
+            return Ok(None);
+        };
+        let selection = limit.map_or(Selection::Capped, Selection::Tool);
+        let guard = Arc::new(Arc::clone(&self.graph_exclusion).lock_owned().await);
+        // An empty selection needs neither an extractor nor pending graph writes.
+        if !self.has_graph_selection(project, selection).await? {
+            return Ok(Some(empty_run(None)));
+        }
+        let config = config.resolve(&self.context).await?;
+        let mut run = self.prepare_graph_run(config, epoch.active_values).await?;
+        run.selection = selection;
+        let report = self.run_graph_locked(run, project, None, guard).await?;
+        Ok(Some(report))
+    }
+
+    async fn has_graph_selection(
+        &self,
+        project: Option<Uuid>,
+        selection: Selection,
+    ) -> Result<bool> {
+        let (candidates, limit) = selection.candidates();
+        let statement = format!("SELECT EXISTS ({candidates})");
+        let db = self.store.pool().get().await?;
+        let row = db
+            .query_one(statement.as_str(), &[&project, &limit])
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
+    async fn run_graph_locked(
+        self: &Arc<Self>,
+        run: GraphRun,
+        project: Option<Uuid>,
+        reservation: Option<&Reservation>,
+        guard: Arc<OwnedMutexGuard<()>>,
+    ) -> Result<Value> {
         let memories = self
             .pending_rebuild(project, run.selection, Arc::clone(&guard))
             .await?;
@@ -370,34 +451,7 @@ impl Maintenance {
         selection: Selection,
         guard: Arc<OwnedMutexGuard<()>>,
     ) -> Result<Vec<Memory>> {
-        let (candidates, limit) = match selection {
-            Selection::Capped => (
-                "SELECT id FROM memories WHERE deleted_at IS NULL
-                   AND ($1::uuid IS NULL OR project_id = $1 OR is_global IS TRUE)
-                 ORDER BY created_at DESC, id LIMIT $2",
-                LIMIT,
-            ),
-            Selection::Http => (
-                "SELECT id, is_global, updated_at FROM memories WHERE deleted_at IS NULL
-                   AND ($1::uuid IS NULL OR project_id = $1)
-                 ORDER BY is_global, updated_at DESC, id LIMIT $2",
-                LIMIT,
-            ),
-            // Python lists active memories in `is_global, updated_at DESC` order
-            // (memories_query.py:87); `id` settles its unordered ties. A project
-            // reads only its own memories and slices `[:limit]`, so a negative
-            // limit drops that many from the end; all projects read `LIMIT`, so
-            // a negative limit reads none (rebuild.py:225-228, memories_query.py:71).
-            Selection::Tool(limit) => (
-                "SELECT id FROM (
-                   SELECT id, row_number() OVER (ORDER BY is_global, updated_at DESC, id) AS n,
-                          count(*) OVER () AS total
-                   FROM memories WHERE deleted_at IS NULL AND ($1::uuid IS NULL OR project_id = $1)
-                 ) ranked
-                 WHERE n <= CASE WHEN $1::uuid IS NULL OR $2::bigint >= 0 THEN $2::bigint ELSE total + $2::bigint END",
-                limit,
-            ),
-        };
+        let (candidates, limit) = selection.candidates();
         let update = "UPDATE memories m SET graph_processed = false, graph_status = 'pending', graph_attempts = 0
                       FROM candidates WHERE m.id = candidates.id AND m.deleted_at IS NULL";
         let returning = "RETURNING m.id, m.project_id, coalesce(m.is_global, false), m.content, m.updated_at::text";
@@ -548,7 +602,7 @@ impl Maintenance {
             if let Some(qdrant) = qdrant {
                 let links = find_links(&qdrant, &collection, threshold, &update.vectors);
                 if write_links(client, update.scope, &links).is_err() {
-                    log::warn!("Could not write graph code links");
+                    tracing::warn!("Could not write graph code links");
                 }
             }
             Ok(Outcome {
@@ -625,11 +679,17 @@ impl GraphRun {
             .iter()
             .map(|entity| entity.key.clone())
             .collect::<Vec<_>>();
-        let existing = writer::graph_operation(self.config.clone(), move |client| {
+        let existing = match writer::graph_operation(self.config.clone(), move |client| {
             writer::existing_relations(client, scope, &keys)
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(existing) => existing,
+            Err(error) => {
+                errors.push(format!("relation_cleanup:{error}"));
+                Vec::new()
+            }
+        };
         let mut outdated = Vec::new();
         if !existing.is_empty() {
             let names: HashMap<_, _> = entities
@@ -677,6 +737,15 @@ impl GraphRun {
             errors,
         )
     }
+}
+
+/// The report of a rebuild that selects no memory, as `run_graph` writes it.
+pub(super) fn empty_run(reservation: Option<&Reservation>) -> Value {
+    let progress = Progress::new(0);
+    if let Some(reservation) = reservation {
+        reservation.progress(&progress.snapshot());
+    }
+    progress.finish()
 }
 
 pub(super) fn serving_generation(store: &MemoryStore) -> Result<Option<Arc<ServingGeneration>>> {
@@ -788,7 +857,10 @@ async fn settle(
         Err(
             error @ StoreError::Transaction(gobby_core::postgres_pool::TransactionError::Server(_)),
         ) if !outcome.status.completed() && !session.client().is_closed() => {
-            log::warn!("Failed to persist graph retry state: {error}");
+            tracing::warn!(
+                error_class = crate::mcp::surface::class(&error),
+                "Failed to persist graph retry state: database operation failed"
+            );
             outcome
                 .errors
                 .push("Failed to persist graph retry state: database operation failed".to_owned());
@@ -857,7 +929,7 @@ impl Progress {
                 "status": outcome.status.key(), "errors": outcome.errors}));
         }
         if self.done.is_multiple_of(50) || self.done == self.total {
-            log::info!("KG extraction progress: {}/{}", self.done, self.total);
+            tracing::info!(target: "gobby.memory", "KG extraction progress: {}/{}", self.done, self.total);
         }
     }
 

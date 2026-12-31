@@ -93,12 +93,6 @@ pub(crate) const NOTHING: Counts = Counts {
     handled: 0,
 };
 
-pub(crate) const SIX_CALLER_CONTEXTS: Counts = Counts {
-    asked: 6,
-    contexts: 6,
-    ..NOTHING
-};
-
 impl Counts {
     pub(crate) fn with_policy_passes(mut self, passes: usize) -> Self {
         self.ops = passes;
@@ -224,7 +218,7 @@ pub(crate) fn post(
 }
 
 /// `agent`'s call of the recording tool with `payload` under `call_id`.
-fn call(
+pub(crate) fn call(
     harness: &GatewayHarness,
     agent: &AgentSession,
     call_id: &str,
@@ -249,7 +243,7 @@ pub(crate) fn cancel(
 }
 
 /// Asserts that a call answered the recording tool's own result for `payload`.
-fn assert_completed(answered: &(u16, Value), payload: &str) {
+pub(crate) fn assert_completed(answered: &(u16, Value), payload: &str) {
     let (status, answer) = answered;
     assert_eq!(*status, 200, "the call answered {answer}");
     assert_eq!(

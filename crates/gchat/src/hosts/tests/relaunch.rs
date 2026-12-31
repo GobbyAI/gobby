@@ -105,7 +105,11 @@ impl HostPorts for Relaunch {
                 *self.cleared_external_id.lock().unwrap() = None;
                 return Err("activation reply lost".into());
             }
-            self.fake.activate(target, cleared_external_id).await
+            let activated = self.fake.activate(target, cleared_external_id).await?;
+            if activated {
+                *self.cleared_external_id.lock().unwrap() = None;
+            }
+            Ok(activated)
         })
     }
 
@@ -133,8 +137,12 @@ impl HostPorts for Relaunch {
         self.fake.global_rules()
     }
 
-    fn set_context_route(&self, target: &TurnIdentity, model: &str) {
-        self.fake.set_context_route(target, model);
+    fn set_context_route<'a>(
+        &'a self,
+        target: &'a TurnIdentity,
+        model: &'a str,
+    ) -> BoxFut<'a, Result<(), String>> {
+        self.fake.set_context_route(target, model)
     }
 
     fn plan_timed_out<'a>(&'a self, target: &'a TurnIdentity) -> BoxFut<'a, Result<(), String>> {
@@ -291,7 +299,7 @@ async fn active_cleared_chat_activates_with_the_prepared_id_before_streaming() {
     assert!(
         rig.fake
             .calls()
-            .ends_with(&["activate".into(), "stream first".into()])
+            .ends_with(&["activate".into(), "read".into(), "stream first".into()])
     );
 }
 
@@ -319,11 +327,7 @@ async fn refused_cleared_activation_stops_and_discards_the_provider_without_stre
     let cleared_id = "stored-provider-id";
     *provider.cleared_external_id.lock().unwrap() = Some(cleared_id.into());
     provider.refuse_activation.store(true, Ordering::SeqCst);
-    let started = rig.hosts.prepare(&request).await.unwrap();
-
-    let refused = stream_prepared(&rig, &request, &started).await;
-
-    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert!(rig.hosts.prepare(&request).await.is_err());
     assert_eq!(
         provider.activated_external_ids.lock().unwrap().as_slice(),
         &[Some(cleared_id.to_owned())]
@@ -340,11 +344,7 @@ async fn lost_activation_reply_discards_provider_and_next_turn_starts_fresh() {
     let cleared_id = "stored-provider-id";
     *provider.cleared_external_id.lock().unwrap() = Some(cleared_id.into());
     provider.lose_activation_reply.store(true, Ordering::SeqCst);
-    let started = rig.hosts.prepare(&request).await.unwrap();
-
-    let refused = stream_prepared(&rig, &request, &started).await;
-
-    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert!(rig.hosts.prepare(&request).await.is_err());
     assert_eq!(provider.calls_to("stream first"), 0);
     assert_eq!(provider.calls_to("stop"), 1);
     assert!(rig.hosts.session(&request.target).is_none());
@@ -365,11 +365,7 @@ async fn refused_uncleared_activation_stops_and_discards_the_provider_without_st
     let request = request("agy");
     rig.fake.ended.store(true, Ordering::SeqCst);
     provider.refuse_activation.store(true, Ordering::SeqCst);
-    let started = rig.hosts.prepare(&request).await.unwrap();
-
-    let refused = stream_prepared(&rig, &request, &started).await;
-
-    assert!(matches!(refused, Err(TurnStreamError::Internal)));
+    assert!(rig.hosts.prepare(&request).await.is_err());
     assert_eq!(
         provider.activated_external_ids.lock().unwrap().as_slice(),
         &[None]
@@ -490,13 +486,17 @@ async fn unchanged_row_can_activate_and_stream_without_relaunching() {
     let (provider, rig) = rig();
     let request = request("agy");
     rig.fake.ended.store(true, Ordering::SeqCst);
-    let started = rig.hosts.prepare(&request).await.unwrap();
     let before = rig.fake.calls().len();
+    let started = rig.hosts.prepare(&request).await.unwrap();
 
     let streamed = stream_prepared(&rig, &request, &started).await;
 
     assert!(streamed.is_ok());
-    assert!(rig.fake.calls()[before..].ends_with(&["activate".into(), "stream first".into()]));
+    assert!(rig.fake.calls()[before..].ends_with(&[
+        "activate".into(),
+        "read".into(),
+        "stream first".into()
+    ]));
     assert_eq!(provider.launch_count(), 1);
     assert_eq!(provider.calls_to("stop"), 0);
 }

@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_codeindex::jobs::trigger::EditTrigger;
@@ -39,6 +39,8 @@ use super::tool::{CALL, Claimed, TASK, bash, denied, edit, git};
 const SKILL: &str = "synthetic-lantern";
 /// The router's qualifier: a name behind it is resolved through the capability catalog.
 const QUALIFIER: &str = "gobby:";
+/// A qualified name nothing installs: its answer lists the skills the session may use.
+pub(super) const UNKNOWN_SKILL: &str = "gobby:unlisted-lantern";
 const OTHER_TASK: &str = "2b3c4d5e-6f70-4812-9a3b-4c5d6e7f8091";
 /// The verified run a node's row-14 hooks come from.
 const NODE_RUN: &str = "3c4d5e6f-7081-4923-8a4b-5c6d7e8f9012";
@@ -473,7 +475,7 @@ fn codex_call(claimed: &Claimed, tool: &str, input: Value) -> Value {
 }
 
 /// The session's Git operation entry for `CALL`, if any.
-fn git_operation(claimed: &Claimed) -> Result<Option<Value>> {
+pub(super) fn git_operation(claimed: &Claimed) -> Result<Option<Value>> {
     Ok(claimed.variables()?["git_operation_ownership"]
         .as_object()
         .and_then(|entries| entries.values().find(|entry| entry["call_id"] == CALL))
@@ -562,6 +564,85 @@ fn a_git_operation_begins_and_finishes_through_the_door() -> Result<()> {
         "{finished:?}"
     );
     Ok(())
+}
+
+/// A merge that stops at a conflict is recorded with the conflicted file, which is what lets the
+/// session edit it, for plain Git and for Git run through rtk (operator decision, #27661).
+#[test]
+fn a_conflicted_merge_is_recorded_with_its_file() -> Result<()> {
+    for (command, kind, hook) in [
+        (
+            "git merge feature",
+            "PostToolUseFailure",
+            "post-tool-use-failure",
+        ),
+        (
+            "rtk git merge feature",
+            "PostToolUseFailure",
+            "post-tool-use-failure",
+        ),
+        (
+            "rtk git merge feature; echo done",
+            "PostToolUse",
+            "post-tool-use",
+        ),
+        (
+            "rtk --skip-env -v git merge feature; echo done",
+            "PostToolUse",
+            "post-tool-use",
+        ),
+    ] {
+        let claimed = Claimed::new("claude")?;
+        let root = Path::new(&claimed.root);
+        let commit = |content: &str| -> Result<()> {
+            std::fs::write(root.join("shared.txt"), content)?;
+            git(root, &["add", "shared.txt"])?;
+            git(root, &["commit", "--quiet", "-m", "fixture"])
+        };
+        commit("start\n")?;
+        git(root, &["checkout", "--quiet", "-b", "feature"])?;
+        commit("theirs\n")?;
+        git(root, &["checkout", "--quiet", "-"])?;
+        commit("ours\n")?;
+
+        let input = bash(command);
+        let pre = claimed.claude("PreToolUse", "Bash", input.clone(), Some(CALL));
+        let response = claimed.answer_with(allow, "pre-tool-use", pre)?;
+        assert!(!denied(&response), "{command}: {response:?}");
+        assert!(
+            git(root, &["merge", "feature"]).is_err(),
+            "the merge conflicts"
+        );
+
+        let post = claimed.claude(kind, "Bash", input, Some(CALL));
+        claimed.answer_with(allow, hook, post)?;
+        let recorded = git_operation(&claimed)?.with_context(|| format!("{command}: no record"))?;
+        assert_ne!(recorded["pending"], json!(true), "{command}: {recorded}");
+        assert!(
+            recorded["hashes"]["shared.txt"].is_string(),
+            "{command}: {recorded}"
+        );
+    }
+    Ok(())
+}
+
+/// Another task the session claims holds `name` live.
+pub(super) fn other_task_edits(claimed: &Claimed, name: &str) -> Result<()> {
+    connect_readwrite_without_grant(claimed.hub.database.url())?.execute(
+        "INSERT INTO tasks (id, project_id, seq_num, title, claimed_by_session_id)
+         VALUES ($1::text::uuid, $2::text::uuid, 2, 'Other', $3::text::uuid)",
+        &[&OTHER_TASK, &PROJECT, &SESSION],
+    )?;
+    claimed.hub.variables(
+        SESSION,
+        &json!({
+            "claimed_tasks": {TASK: "#1", OTHER_TASK: "#2"},
+            "task_selection_history": [
+                {"epoch": "1970-01-01T00:01:40.000000", "task_id": TASK},
+            ],
+            "task_live_edit_starts": {OTHER_TASK: {claimed.root.as_str(): {name: 100.0}}},
+        }),
+    )
 }
 
 /// Row 13. The before-tool handler's own refusal: an edit of a path another claimed task holds
@@ -865,24 +946,60 @@ fn a_node_edit_is_logged_as_not_attributed() -> Result<()> {
     Ok(())
 }
 
-/// Row 15. While installed skills cannot be read, a Skill call goes through as a native call
-/// with no context (skill_interceptor.py's warning path), and the next tool call still records
-/// its tool start. The capability catalog itself is the bundled one, which no row can break at
-/// the door, so the row breaks the skill read behind the same fallback.
+/// The door refuses the session's call of `skill`; the text of that refusal, empty when the door
+/// is unavailable.
+fn refused_skill_call(claimed: &Claimed, skill: &str) -> Result<String> {
+    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": skill}), Some(CALL));
+    let delivery = Delivery::claude("pre-tool-use", EpochScope::Local, call).header(SESSION);
+    match run(
+        &binding(&claimed.hub, Parts::with(&Recorder::new(allow))),
+        &delivery,
+    )? {
+        Ok(outcome) => {
+            assert!(denied(&outcome.response), "{:?}", outcome.response);
+            Ok(text(&outcome.response))
+        }
+        Err(AdapterExecutionError::Unavailable { .. }) => Ok(String::new()),
+        Err(error) => panic!("the client could let the call run: {error:?}"),
+    }
+}
+
+/// `SKILL` is installed, and the session names a definition, which may exclude it.
+pub(super) fn may_exclude_the_skill(claimed: &Claimed) -> Result<()> {
+    skill(&claimed.hub, None)?;
+    connect_readwrite_without_grant(claimed.hub.database.url())?.batch_execute(&format!(
+        "UPDATE session_variables SET variables = variables || '{{\"_agent_type\": \"fixture\"}}'
+         WHERE session_id = '{SESSION}'"
+    ))?;
+    Ok(())
+}
+
+/// An unknown skill's answer lists the skills the session may use. While the excluded ones cannot
+/// be read, the call is refused without that list.
 #[test]
-fn an_unreadable_skill_catalog_lets_the_skill_call_through() -> Result<()> {
+fn unreadable_skill_exclusions_refuse_the_skill_call() -> Result<()> {
+    let claimed = Claimed::new("claude")?;
+    may_exclude_the_skill(&claimed)?;
+    let listed = refused_skill_call(&claimed, UNKNOWN_SKILL)?;
+    ensure!(listed.contains(SKILL), "guard: no skill list: {listed}");
+    connect_readwrite_without_grant(claimed.hub.database.url())?
+        .batch_execute("ALTER TABLE agent_definitions RENAME TO agent_definitions_unreadable")?;
+    let refused = refused_skill_call(&claimed, UNKNOWN_SKILL)?;
+    assert!(
+        !refused.contains(SKILL),
+        "the exclusions were not read: {refused}"
+    );
+    Ok(())
+}
+
+/// Row 15. While installed skills cannot be read, a Skill call is refused, unlike in
+/// skill_interceptor.py, and the next tool call still records its tool start.
+#[test]
+fn an_unreadable_skill_catalog_refuses_the_skill_call() -> Result<()> {
     let claimed = Claimed::new("claude")?;
     connect_readwrite_without_grant(claimed.hub.database.url())?
         .batch_execute("ALTER TABLE skills RENAME TO skills_unreadable")?;
-    let call = claimed.claude("PreToolUse", "Skill", json!({"skill": SKILL}), Some(CALL));
-
-    let response = claimed.answer_with(allow, "pre-tool-use", call)?;
-
-    assert!(!denied(&response), "{response:?}");
-    assert!(
-        !text(&response).contains("additionalContext"),
-        "{response:?}"
-    );
+    refused_skill_call(&claimed, SKILL)?;
     let read = claimed.claude(
         "PreToolUse",
         "Read",

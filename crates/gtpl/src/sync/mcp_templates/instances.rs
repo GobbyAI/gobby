@@ -4,6 +4,7 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 use gobby_core::postgres_pool::{FenceCapture, Pool, Savepoint, Transaction, TransactionError};
+use gobby_runtime::reserved_names::mcp_refusal;
 use gobby_runtime::secret_write::{self, SecretWriteError};
 use gobby_runtime::secrets::SecretStore;
 use serde_json::Value;
@@ -43,11 +44,12 @@ pub(super) async fn expand_installed(
     let template = Template::parse(&definition)?;
     let references =
         existing_references(transaction, &template, values, &project_id.to_string()).await?;
-    let (config, values) = template.expand(values, &references)?;
+    let (config, values, missing_secrets) = template.expand(values, &references)?;
     Ok(McpTemplateExpansion {
         config,
         description: template.description,
         values,
+        missing_secrets,
     })
 }
 
@@ -226,7 +228,7 @@ async fn adopt_one(
     }
     let references =
         existing_references(transaction, &template, &values, GLOBAL_PROJECT_ID).await?;
-    let Ok((config, resolved)) = template.expand(&values, &references) else {
+    let Ok((config, resolved, _)) = template.expand(&values, &references) else {
         return Ok(Some("expand"));
     };
     if let Some(field) = instance.runtime_diff(&config) {
@@ -379,7 +381,7 @@ async fn refresh_one(
     };
     let values = template_values(instance.values.as_deref())?;
     let references = existing_references(transaction, &template, &values, scope).await?;
-    let (config, _) = template.expand(&values, &references)?;
+    let (config, _, _) = template.expand(&values, &references)?;
     if mode == RefreshMode::NativeRegistry && config.transport == "websocket" {
         return Err(
             "WebSocket MCP servers are unavailable in the native registry"
@@ -389,6 +391,13 @@ async fn refresh_one(
     }
     if !instance.needs_update(&config) {
         return Ok(true);
+    }
+    let named = config
+        .env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()));
+    if let Some(refusal) = mcp_refusal(config.args.iter().map(String::as_str), named) {
+        return Err(refusal.into());
     }
 
     let env = protected(

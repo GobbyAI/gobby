@@ -619,6 +619,10 @@ _RESTART_PATHS = frozenset(
         "mcp_allowed_hosts",
         "test_mode",
         "memory.backend",
+        "hooks.hook_inbox_barrier_budget_seconds",
+        "hooks.hook_inbox_barrier_hard_limit_seconds",
+        "hooks.hook_inbox_barrier_poll_ms",
+        "logging.allow_audit_drain_margin_seconds",
     }
 )
 _RESTART_PREFIXES = (
@@ -634,9 +638,17 @@ _RESTART_PREFIXES = (
 _RESTART_NESTED_PATHS = frozenset(
     {
         "websocket.enabled",
+        "websocket.broadcast_queue_max_bytes",
         "ui.enabled",
         "ui.mode",
         "ui.web_dir",
+        "agent_sandbox.startup_reap_artifact_bytes",
+        "agent_sandbox.startup_reap_entry_limit",
+        "hooks.quarantine_interval_seconds",
+        "hooks.quarantine_retention_seconds",
+        "hooks.quarantine_scan_limit",
+        "hooks.quarantine_sidecar_bytes",
+        "node_reports.reconcile_initial_delay_seconds",
         "terminal_host.composer_ledger_save_interval_seconds",
         "terminal_host.wake_dispatch_timeout_ms",
         # Read once, when the periodic refresh task starts.
@@ -671,10 +683,17 @@ _MACHINE_EXPORT_KEYS = frozenset(
         AI_EMBEDDING_MODEL_KEY,
         AI_EMBEDDING_DIM_KEY,
         AI_EMBEDDING_QUERY_PREFIX_KEY,
+        "agent_sandbox.startup_reap_artifact_bytes",
+        "agent_sandbox.startup_reap_entry_limit",
         "databases.falkordb.host",
         "databases.falkordb.port",
         "databases.qdrant.url",
+        "hooks.quarantine_interval_seconds",
+        "hooks.quarantine_retention_seconds",
+        "hooks.quarantine_scan_limit",
+        "hooks.quarantine_sidecar_bytes",
         "indexing.respect_gitignore",
+        "code_index.grep_statement_timeout_ms",
         "runtime_handshake_timeout_seconds",
     }
 )
@@ -795,6 +814,12 @@ def _supplemental_key_specs() -> tuple[ConfigKeySpec, ...]:
             Annotated[int, Field(ge=1)],
             8192,
             description="Maximum UTF-8 bytes in the native MCP description prompts combined.",
+        ),
+        ConfigKeySpec(
+            "node_checkouts.marker_max_bytes",
+            Annotated[int, Field(ge=1, le=8 * 1024 * 1024, strict=True)],
+            1_048_576,
+            description="Maximum project marker bytes read when admitting a node checkout.",
         ),
         ConfigKeySpec(
             "python_worker.queue_capacity",

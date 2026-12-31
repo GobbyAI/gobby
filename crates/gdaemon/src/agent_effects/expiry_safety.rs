@@ -7,6 +7,45 @@ use gobby_agents::effects::{LocalRemoveOutcome, LocalWorkspaceRemove};
 
 pub(super) struct MergeProof(pub(super) Option<BranchProof>);
 
+pub(super) enum MergeRefusal {
+    Unproven,
+    #[cfg(unix)]
+    LandingUnavailable,
+    #[cfg(unix)]
+    DirtyWorktree,
+    #[cfg(unix)]
+    BranchNotMerged,
+}
+
+impl MergeRefusal {
+    pub(super) fn outcome(self) -> LocalRemoveOutcome {
+        match self {
+            Self::Unproven => super::refused(
+                "Cannot prove that all checkout work is saved and merged",
+                "checkout_expiry_unproven",
+            ),
+            #[cfg(unix)]
+            Self::LandingUnavailable => {
+                super::refused("Landing branch unavailable", "merge_target_unresolvable")
+            }
+            #[cfg(unix)]
+            Self::DirtyWorktree => super::dirty(gobby_agents::effects::WorkspaceMode::Worktree),
+            #[cfg(unix)]
+            Self::BranchNotMerged => super::refused(
+                "Worktree branch is not merged",
+                "branch_not_merged_into_target",
+            ),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<gobby_core::git_checkout::Unavailable> for MergeRefusal {
+    fn from(_: gobby_core::git_checkout::Unavailable) -> Self {
+        Self::Unproven
+    }
+}
+
 pub(super) struct BranchProof {
     source_ref: String,
     source_oid: String,
@@ -176,7 +215,10 @@ pub(super) fn recorded_branch_absent(_request: &LocalWorkspaceRemove, _deadline:
 }
 
 #[cfg(unix)]
-pub(super) fn merge_proof(request: &LocalWorkspaceRemove, deadline: Instant) -> Option<MergeProof> {
+pub(super) fn merge_proof(
+    request: &LocalWorkspaceRemove,
+    deadline: Instant,
+) -> Result<MergeProof, MergeRefusal> {
     use gobby_agents::effects::WorkspaceMode;
     use gobby_core::git_checkout::{Checkout, Unavailable};
 
@@ -187,57 +229,84 @@ pub(super) fn merge_proof(request: &LocalWorkspaceRemove, deadline: Instant) -> 
             .symlink_metadata()
             .is_ok_and(|entry| entry.is_dir() && !entry.is_symlink())
     {
-        return None;
+        return Err(MergeRefusal::Unproven);
     }
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return None;
+    let worktree = request.mode == WorkspaceMode::Worktree;
+    let landing_unavailable = || {
+        if worktree {
+            MergeRefusal::LandingUnavailable
+        } else {
+            MergeRefusal::Unproven
+        }
     };
-    runtime
-        .block_on(async {
-            tokio::time::timeout_at(deadline.into(), async {
-                let source = Checkout::open_for_expiry(&request.source_root).await?;
-                let checkout = Checkout::open_for_expiry(&request.path).await?;
-                let target = if request.mode == WorkspaceMode::Worktree {
-                    request.merged_into.as_deref()
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| MergeRefusal::Unproven)?;
+    runtime.block_on(async {
+        tokio::time::timeout_at(deadline.into(), async {
+            let source = Checkout::open_for_expiry(&request.source_root).await?;
+            let checkout = Checkout::open_for_expiry(&request.path).await?;
+            // The current branch is empty when the clone's HEAD is detached.
+            if !worktree
+                && request
+                    .branch_name
+                    .as_deref()
+                    .is_none_or(|branch| branch.is_empty() || branch != checkout.current_branch())
+            {
+                return Err(MergeRefusal::Unproven);
+            }
+            let target = if worktree {
+                request.merged_into.as_deref()
+            } else {
+                request.base_branch.as_deref()
+            }
+            .ok_or_else(landing_unavailable)?;
+            let target_oid = source
+                .local_branch_commit(target)
+                .await
+                .map_err(|_| landing_unavailable())?;
+            if checkout.has_unsaved_files().await? {
+                return Err(if worktree {
+                    MergeRefusal::DirtyWorktree
                 } else {
-                    request.base_branch.as_deref()
+                    MergeRefusal::Unproven
+                });
+            }
+            if !checkout.is_ancestor("HEAD", &target_oid).await? {
+                return Err(if worktree {
+                    MergeRefusal::BranchNotMerged
+                } else {
+                    MergeRefusal::Unproven
+                });
+            }
+            if !worktree {
+                return if checkout.has_unsaved_clone_refs(&target_oid).await? {
+                    Err(MergeRefusal::Unproven)
+                } else {
+                    Ok(MergeProof(None))
                 };
-                let target_oid = source
-                    .local_branch_commit(target.ok_or(Unavailable)?)
-                    .await?;
-                if checkout.has_unsaved_files().await?
-                    || !checkout.is_ancestor("HEAD", &target_oid).await?
-                {
-                    return Ok(None);
-                }
-                if request.mode == WorkspaceMode::Clone {
-                    return Ok((!checkout.has_unsaved_clone_refs(&target_oid).await?)
-                        .then_some(MergeProof(None)));
-                }
-                let branch = request.branch_name.as_deref().ok_or(Unavailable)?;
-                let source_ref = format!("refs/heads/{branch}");
-                let source_oid = source.local_branch_commit(&source_ref).await?;
-                let target = target.ok_or(Unavailable)?;
-                let target_ref = format!(
-                    "refs/heads/{}",
-                    target.strip_prefix("refs/heads/").unwrap_or(target)
-                );
-                if source_ref == target_ref || !source.is_ancestor(&source_oid, &target_oid).await?
-                {
-                    return Ok(None);
-                }
-                Ok(Some(MergeProof(Some(BranchProof {
-                    source_ref,
-                    source_oid,
-                    target_ref,
-                    target_oid,
-                }))))
-            })
-            .await
-            .unwrap_or(Err(Unavailable))
+            }
+            let branch = request.branch_name.as_deref().ok_or(Unavailable)?;
+            let source_ref = format!("refs/heads/{branch}");
+            let source_oid = source.local_branch_commit(&source_ref).await?;
+            let target_ref = format!(
+                "refs/heads/{}",
+                target.strip_prefix("refs/heads/").unwrap_or(target)
+            );
+            if source_ref == target_ref {
+                return Err(MergeRefusal::Unproven);
+            }
+            if !source.is_ancestor(&source_oid, &target_oid).await? {
+                return Err(MergeRefusal::BranchNotMerged);
+            }
+            Ok(MergeProof(Some(BranchProof {
+                source_ref,
+                source_oid,
+                target_ref,
+                target_oid,
+            })))
         })
-        .ok()
-        .flatten()
+        .await
+        .unwrap_or(Err(MergeRefusal::Unproven))
+    })
 }
 
 #[cfg(unix)]
@@ -284,8 +353,8 @@ pub(super) fn cwd_unoccupied(_path: &Path, _deadline: Instant) -> bool {
 pub(super) fn merge_proof(
     _request: &LocalWorkspaceRemove,
     _deadline: Instant,
-) -> Option<MergeProof> {
-    None
+) -> Result<MergeProof, MergeRefusal> {
+    Err(MergeRefusal::Unproven)
 }
 
 #[cfg(all(test, unix))]

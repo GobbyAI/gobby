@@ -6,10 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, bail, ensure};
-use gobby_core::git_child::GitExit;
+use anyhow::{Context, ensure};
 use gobby_core::hook_ledger::EpochScope;
-use gobby_core::postgres_pool::{BoundedScope, Pool, Transaction, TransactionError};
+use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{SessionVariableMutation, SessionVariableTransfer, mutate_in};
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_sessions::variables::full_layered_variables;
@@ -23,13 +22,17 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::hook_fact_reads::HookFactReads;
-use crate::hook_handlers::shell_receipts::{CheckoutTries, lock_checkout, overlaps};
+use crate::hook_handlers::shell_receipts::{CheckoutRetry, CheckoutTries, lock_checkout, overlaps};
+use claim::{CLAIM_BUDGET, ClaimLimit, claim_is_current, hold_claim_with_limit};
+use diagnostic::{CreditReason, CreditRejection};
 use ledger::{CALLS, EDIT_KEYS};
 
-pub(crate) use claim::ClaimSpent;
+pub(crate) use claim::{ClaimSpent, structured_claim_wait};
 pub(crate) use ledger::{checkout_task, edit_call_key};
 
 mod claim;
+mod diagnostic;
+mod history;
 mod ledger;
 #[cfg(test)]
 pub(crate) mod pause;
@@ -105,10 +108,6 @@ pub(crate) mod claim_retry_probe {
 
 const SEQUENCER_REFUSAL: &str = "Sequencer recovery outside the seat's own checkout is blocked.";
 const GIT_BUDGET: Duration = Duration::from_secs(3);
-/// How long one recording keeps trying to hold its claimed task rows, and the pause between tries.
-/// With less than one pause left the budget is spent.
-const CLAIM_BUDGET: Duration = Duration::from_millis(250);
-const CLAIM_RETRY: Duration = Duration::from_millis(25);
 
 /// The identity and checkout epoch fixed by ingress admission.
 #[derive(Clone, Copy)]
@@ -157,6 +156,14 @@ pub struct HookEditOwner<'a, B> {
     pool: Arc<Pool>,
     open_node: Arc<dyn Fn() -> B + Send + Sync>,
     notify_index: Option<IndexNotification<'a>>,
+    structured_cutoff: Option<Instant>,
+    structured_claim_wait: Duration,
+}
+
+struct EditSnapshot {
+    started: Option<f64>,
+    task: Option<String>,
+    digests: Map<String, Value>,
 }
 
 pub(crate) use ledger::is_named_edit;
@@ -171,7 +178,15 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             pool,
             open_node: Arc::new(open_node),
             notify_index,
+            structured_cutoff: None,
+            structured_claim_wait: CLAIM_BUDGET,
         }
+    }
+
+    pub(crate) fn with_structured_limits(mut self, cutoff: Instant, claim_wait: Duration) -> Self {
+        self.structured_cutoff = Some(cutoff);
+        self.structured_claim_wait = claim_wait;
+        self
     }
 
     pub async fn reserve_edit_path(
@@ -219,10 +234,10 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
             return Ok(());
         }
         let id = ledger::execution_id(event).filter(|_| !tool.eq_ignore_ascii_case("Bash"));
-        let paths = self.targets(&reads, scope, event, true).await;
+        let (paths, _) = self.targets(&reads, scope, event, true).await;
         let legacy_targets =
             if id.is_some() && !canonical && ledger::canonical_paths(event).is_some() {
-                Some(self.targets(&reads, scope, event, false).await)
+                Some(self.targets(&reads, scope, event, false).await.0)
             } else {
                 None
             };
@@ -250,7 +265,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 }
                 let Some(id) = id else { return Ok(None) };
                 if !roots.is_empty() {
-                    let overlaps = mark_other_calls(tx, scope, &peers, &roots, now).await?;
+                    let overlaps = mark_other_calls(tx, &peers, &roots, now).await?;
                     mutate_in(tx, scope.session, &[CALLS], false, |variables| {
                         ledger::register_calls(variables, id, &roots, &overlaps, now);
                         ((), true)
@@ -304,7 +319,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 let mut roots = release_roots(tx, scope, id).await?;
                 roots.retain(|root| locked.contains(root));
                 if !roots.is_empty() {
-                    mark_other_calls(tx, scope, &peers, &roots, now).await?;
+                    mark_other_calls(tx, &peers, &roots, now).await?;
                     mutate_in(tx, scope.session, &[CALLS], false, |variables| {
                         ((), ledger::remove_calls(variables, id, &roots))
                     })
@@ -324,42 +339,88 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         event: &HookEvent,
         is_canonical_edit: bool,
     ) -> anyhow::Result<()> {
-        if event.metadata.get("is_failure") == Some(&json!(true))
-            || event.data.get("_verification_pending") == Some(&json!(true))
+        let (completion_status, reason, outcome) =
+            if event.metadata.get("is_failure") == Some(&json!(true)) {
+                ("failed", CreditReason::NotCompleted, Ok(()))
+            } else if event.data.get("_verification_pending") == Some(&json!(true)) {
+                ("pending", CreditReason::NotCompleted, Ok(()))
+            } else {
+                let (reason, outcome) = self
+                    .credit_file_mutation(scope, event, is_canonical_edit)
+                    .await;
+                ("completed", reason, outcome)
+            };
+        diagnostic::emit(scope.session, event, completion_status, reason);
+        outcome
+    }
+
+    async fn credit_file_mutation(
+        &self,
+        mut scope: HookEditScope,
+        event: &HookEvent,
+        is_canonical_edit: bool,
+    ) -> (CreditReason, anyhow::Result<()>) {
+        let variables = match self
+            .pool
+            .read_snapshot(async |tx| credit_variables(tx, scope, event).await)
+            .await
         {
-            return Ok(());
-        }
-        self.pool
-            .read_snapshot(async |tx| admitted_workspace(tx, scope, event, false).await)
-            .await?;
+            Ok(variables) => variables,
+            Err(error) => return (CreditReason::ProofUnavailable, Err(error)),
+        };
         let reads = self.reads(scope);
-        let targets = self.targets(&reads, scope, event, is_canonical_edit).await;
+        let (targets, unavailable) = self.targets(&reads, scope, event, is_canonical_edit).await;
         if targets.is_empty() {
             if event.data.get("canonical_structured_mutation") == Some(&json!(true))
                 && ledger::edit_paths(event, is_canonical_edit).is_empty()
             {
                 tracing::warn!(session_id = %scope.session, "successful structured mutation had no attributable paths");
             }
-            return Ok(());
+            return (CreditReason::no_credit(unavailable), Ok(()));
         }
         let structured = !is_shell_tool(ledger::tool_name(event));
+        if structured && let Some(cutoff) = self.structured_cutoff {
+            scope.deadline = scope.deadline.min(cutoff);
+        }
+        let reads = self.reads(scope);
         let edited_at = ledger::epoch(event.timestamp);
+        let claim_wait = if structured {
+            self.structured_claim_wait
+        } else {
+            CLAIM_BUDGET
+        };
         let lock = SessionVariableMutation {
             session_id: scope.session,
         };
-        // Each root's content as the first attempt read it. A rerun records only paths that
-        // still read the same, so it never credits bytes written after the first attempt.
-        let first = Mutex::new(BTreeMap::<String, Map<String, Value>>::new());
-        // `rerun` is the first attempt's reads, after its claim budget ran out: the edit is
-        // then recorded unclaimed, with no task row read and the session's flag left as it is.
-        let attempt = async |rerun: Option<&BTreeMap<String, Map<String, Value>>>| {
-            self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<()> {
-                admitted_workspace(tx, scope, event, true).await?;
+        // The retry can credit only the tool-start claim and content admitted on the first try.
+        // A shell retry records matching content unclaimed without reading a task row.
+        let first = Mutex::new(BTreeMap::<String, EditSnapshot>::new());
+        let attempt = async |rerun: Option<&BTreeMap<String, EditSnapshot>>| {
+            let refreshed;
+            let history = if structured || rerun.is_none() {
+                let variables = if rerun.is_some() {
+                    refreshed = self
+                        .pool
+                        .read_snapshot(async |tx| credit_variables(tx, scope, event).await)
+                        .await
+                        .map_err(CreditRejection::Proof)?;
+                    &refreshed
+                } else {
+                    &variables
+                };
+                history::snapshot(&reads, &targets, variables, event, structured, edited_at).await
+            } else {
+                BTreeMap::new()
+            };
+            self.pool.transaction_until(scope.deadline.into(), Some(&lock), async |tx| -> anyhow::Result<CreditReason> {
+                admitted_workspace(tx, scope, event, true).await.map_err(CreditRejection::Proof)?;
                 let variables = full_layered_variables(tx, scope.session).await?;
-                let started = ledger::tool_start(&variables, event).filter(|_| rerun.is_none());
+                let started = ledger::tool_start(&variables, event)
+                    .filter(|_| structured || rerun.is_none());
                 if started.is_none() && rerun.is_none() {
                     tracing::warn!(session_id = %scope.session, "edit has no proven tool-start task binding");
                 }
+                let mut unavailable = unavailable;
                 let mut observed = Vec::new();
                 for (root, named) in &targets {
                     let mut paths = named.clone();
@@ -367,37 +428,61 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         let overlap = ledger::overlap_paths(&variables, root).collect::<HashSet<_>>();
                         paths.retain(|path| !overlap.contains(path.as_str()));
                     }
-                    let task = match started.and_then(|time| ledger::checkout_task(&variables, root, time)) {
+                    let selected = started.and_then(|time| ledger::checkout_task(&variables, root, time));
+                    let task = match selected {
                         Some(task) if claim_is_current(tx, scope.session, scope.project, task).await? => Some(task),
                         _ => None,
                     };
-                    let mut eligible = Vec::new();
-                    if let Some(task) = task {
-                        for path in &paths {
-                            if ledger::already_attributed(&variables, task, root, path)
-                                || !committed_after(&reads, root, path, edited_at).await
-                            {
-                                eligible.push(path.clone());
-                            }
-                        }
-                    }
                     // Read the content while the same session-variable lock used for persistence is held.
                     let requested = paths.iter().cloned().collect();
                     let mut digests = reads.file_fingerprints(root, &requested).await.into_iter().filter_map(|(path, digest)| {
                         match digest {
                             Read::Available(digest) => Some((path, json!(digest))),
                             Read::Missing => Some((path, Value::Null)),
-                            _ => None,
+                            _ => {
+                                unavailable = true;
+                                None
+                            }
                         }
                     }).collect::<Map<_, _>>();
+                    let mut eligible = Vec::new();
+                    if let Some(task) = task {
+                        let snapshot = history.get(root).filter(|snapshot| {
+                            snapshot.started == started && snapshot.task.as_deref() == Some(task)
+                        });
+                        eligible.extend(paths.iter().filter(|path| {
+                            ledger::already_attributed(&variables, task, root, path)
+                                || snapshot.is_some_and(|snapshot| {
+                                    snapshot.digests.get(*path).is_some_and(|before| digests.get(*path) == Some(before))
+                                })
+                        }).cloned());
+                    }
                     match rerun {
                         None => {
-                            first.lock().unwrap_or_else(PoisonError::into_inner).insert(root.clone(), digests.clone());
+                            first.lock().unwrap_or_else(PoisonError::into_inner).insert(root.clone(), EditSnapshot {
+                                started,
+                                task: task.map(str::to_owned),
+                                digests: digests.clone(),
+                            });
                         }
                         Some(reads) => {
-                            let before = reads.get(root);
-                            paths.retain(|path| before.and_then(|before| before.get(path)).is_some_and(|read| digests.get(path) == Some(read)));
+                            let Some(before) = reads.get(root) else { continue };
+                            paths.retain(|path| before.digests.get(path).is_some_and(|read| digests.get(path) == Some(read)));
+                            if paths.is_empty() {
+                                continue;
+                            }
                             digests.retain(|path, _| paths.contains(path));
+                            eligible.retain(|path| paths.contains(path));
+                            if structured && (before.started != started || before.task.as_deref() != selected) {
+                                // A changed binding cannot replace an original, still-live claim.
+                                let original_current = match before.task.as_deref() {
+                                    Some(original) => claim_is_current(tx, scope.session, scope.project, original).await?,
+                                    None => false,
+                                };
+                                if task.is_some() || original_current {
+                                    return Err(ClaimSpent.into());
+                                }
+                            }
                         }
                     }
                     observed.push((root, named, task, paths, eligible, digests));
@@ -406,14 +491,21 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 // deadlock with a task move, which can hold the table and then wait for that row.
                 tx.execute("LOCK TABLE session_variables IN ROW EXCLUSIVE MODE", &[]).await?;
                 // Hold the claims only now, so that no writer of a task waits for the reads above.
-                let until = scope.deadline.min(Instant::now() + CLAIM_BUDGET);
-                // Under the hook's own deadline the budget is not what ran out.
-                let owned = until < scope.deadline;
+                let now = Instant::now();
+                let until = now.checked_add(claim_wait)
+                    .map_or(scope.deadline, |cap| cap.min(scope.deadline));
+                let limit = if structured {
+                    ClaimLimit::Structured
+                } else if until < scope.deadline {
+                    ClaimLimit::ClaimBudget
+                } else {
+                    ClaimLimit::DirectDelivery
+                };
                 let edits = tx.bounded_scope(until.into(), async |claims| -> anyhow::Result<_> {
                     let mut edits = Vec::new();
                     for (root, named, task, paths, eligible, digests) in observed {
                         let task = match task {
-                            Some(task) if hold_claim(claims, scope.session, scope.project, task, until, owned).await? => Some(task),
+                            Some(task) if hold_claim_with_limit(claims, scope.session, scope.project, task, until, limit).await? => Some(task),
                             _ => None,
                         };
                         let paths = if task.is_some() { eligible } else { paths };
@@ -422,13 +514,14 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                         {
                             let reason = conflict.message_in(tx, &scope.session.to_string(), root)
                                 .await.unwrap_or_else(|_| conflict.to_string());
-                            bail!("{reason}");
+                            return Err(CreditRejection::Refused(reason).into());
                         }
                         edits.push((root, named, task, paths, digests));
                     }
                     Ok(edits)
                 }).await?;
                 let now = ledger::epoch(OffsetDateTime::now_utc());
+                let credited = edits.iter().any(|(_, _, _, paths, _)| !paths.is_empty());
                 mutate_in(tx, scope.session, EDIT_KEYS, false, |variables| {
                     let original = variables.clone();
                     for (root, named, task, paths, digests) in &edits {
@@ -445,23 +538,47 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                     }
                     ((), *variables != original)
                 }).await?;
-                if rerun.is_some() {
-                    return Ok(());
+                if rerun.is_none() || (structured && edits.iter().any(|(_, _, task, paths, _)| task.is_some() && !paths.is_empty())) {
+                    mark_had_edits(tx, scope.session, scope.project).await?;
                 }
-                mark_had_edits(tx, scope.session, scope.project).await
+                Ok(if credited { CreditReason::Credited } else { CreditReason::no_credit(unavailable) })
             }).await
         };
-        match attempt(None).await {
+        let outcome = match attempt(None).await {
             // The first attempt rolled back, so it held and wrote nothing.
-            Err(error) if error.is::<ClaimSpent>() => {
+            Err(error)
+                if error.is::<ClaimSpent>() && (!structured || Instant::now() < scope.deadline) =>
+            {
                 #[cfg(test)]
                 pause::at(pause::Point::Rerun).await;
                 let first =
                     std::mem::take(&mut *first.lock().unwrap_or_else(PoisonError::into_inner));
-                attempt(Some(&first)).await?;
+                attempt(Some(&first)).await
             }
-            outcome => outcome?,
-        }
+            outcome => outcome,
+        };
+        let reason = match outcome {
+            Ok(reason) => reason,
+            Err(error) => {
+                let (reason, error) = match error.downcast::<CreditRejection>() {
+                    Ok(CreditRejection::Proof(error)) => (CreditReason::ProofUnavailable, error),
+                    Ok(CreditRejection::Refused(reason)) => {
+                        (CreditReason::Conflict, anyhow::anyhow!(reason))
+                    }
+                    Err(error) => (CreditReason::PersistenceFailed, error),
+                };
+                let error = if structured
+                    && matches!(
+                        error.downcast_ref::<TransactionError>(),
+                        Some(TransactionError::DeadlinePassed)
+                    ) {
+                    ClaimSpent.into()
+                } else {
+                    error
+                };
+                return (reason, Err(error));
+            }
+        };
         // The paths came from this checkout epoch. Publish only after the locked
         // admission check and ledger transaction have both succeeded.
         if matches!(scope.epoch, EpochScope::Local)
@@ -476,7 +593,7 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
                 }
             }
         }
-        Ok(())
+        (reason, Ok(()))
     }
 
     fn reads(&self, scope: HookEditScope) -> HookFactReads<B> {
@@ -534,29 +651,46 @@ impl<'a, B: NodeCheckoutBackend + Send + 'static> HookEditOwner<'a, B> {
         scope: HookEditScope,
         event: &HookEvent,
         canonical: bool,
-    ) -> Vec<(String, Vec<String>)> {
+    ) -> (Vec<(String, Vec<String>)>, bool) {
         let cwd = self.effective_cwd(scope, event).await;
+        let project = scope.project.to_string();
+        let mut unavailable = false;
         let mut targets: Vec<(String, Vec<String>)> = Vec::new();
         for raw in ledger::edit_paths(event, canonical) {
-            if let Some((root, path)) =
-                resolve_target(reads, scope, raw, cwd.as_deref().and_then(Path::to_str)).await
+            match reads
+                .resolve_edit_target(raw, cwd.as_deref().and_then(Path::to_str), &project)
+                .await
             {
-                if let Some((_, paths)) = targets.iter_mut().find(|(checkout, _)| *checkout == root)
-                {
-                    if !paths.contains(&path) {
-                        paths.push(path);
+                Ok(Some((root, path))) => {
+                    if let Some((_, paths)) =
+                        targets.iter_mut().find(|(checkout, _)| *checkout == root)
+                    {
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    } else {
+                        targets.push((root, vec![path]));
                     }
-                } else {
-                    targets.push((root, vec![path]));
                 }
+                Ok(None) => {}
+                Err(_) => unavailable = true,
             }
         }
-        targets
+        (targets, unavailable)
     }
 }
 
 fn sequencer_refusal() -> EditReservationError {
     EditReservationError::Refused(SEQUENCER_REFUSAL.into())
+}
+
+async fn credit_variables(
+    tx: &Transaction<'_>,
+    scope: HookEditScope,
+    event: &HookEvent,
+) -> anyhow::Result<Map<String, Value>> {
+    admitted_workspace(tx, scope, event, false).await?;
+    Ok(full_layered_variables(tx, scope.session).await?)
 }
 
 async fn admitted_workspace(
@@ -621,17 +755,44 @@ async fn lock_calls(
     for root in roots {
         lock_checkout(tx, calls, root).await?;
     }
+    let peers = overlapping_peers(tx, calls, scope.session, roots, now).await?;
+    let sessions: Vec<_> = peers.iter().copied().chain([scope.session]).collect();
+    tx.acquire_lock(&SessionVariableTransfer::new(sessions.iter().copied()))
+        .await?;
+    // Marker admission and edit calls take the same session rows in ID order.
+    let locked: BTreeSet<Uuid> = tx
+        .query(
+            "SELECT id FROM sessions WHERE id = ANY($1) AND project_id = $2 AND machine_id = $3
+             ORDER BY id FOR NO KEY UPDATE",
+            &[&sessions, &scope.project, &scope.machine],
+        )
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<Result<_, _>>()?;
+    ensure!(
+        locked.contains(&scope.session),
+        "edit session does not match admission"
+    );
+    if locked.len() != sessions.len()
+        || overlapping_peers(tx, calls, scope.session, roots, now).await? != peers
+    {
+        return Err(CheckoutRetry::PeersChanged.into());
+    }
+    Ok(peers)
+}
+
+async fn overlapping_peers(
+    tx: &Transaction<'_>,
+    calls: HookMutationScope,
+    actor: Uuid,
+    roots: &BTreeSet<String>,
+    now: f64,
+) -> anyhow::Result<BTreeSet<Uuid>> {
     let mut peers = BTreeSet::new();
     for root in roots {
-        peers.extend(
-            overlaps(tx, calls, scope.session, root, now)
-                .await?
-                .into_keys(),
-        );
+        peers.extend(overlaps(tx, calls, actor, root, now).await?.into_keys());
     }
-    let sessions = peers.iter().copied().chain([scope.session]);
-    tx.acquire_lock(&SessionVariableTransfer::new(sessions))
-        .await?;
     Ok(peers)
 }
 
@@ -647,25 +808,18 @@ async fn release_roots(
 
 async fn mark_other_calls(
     tx: &Transaction<'_>,
-    scope: HookEditScope,
     peers: &BTreeSet<Uuid>,
     roots: &BTreeSet<String>,
     now: f64,
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut overlaps = BTreeSet::new();
     for &session in peers {
-        let scoped = tx.query_opt(
-            "SELECT id FROM sessions WHERE id = $1 AND project_id = $2 AND machine_id = $3 FOR NO KEY UPDATE",
-            &[&session, &scope.project, &scope.machine],
-        ).await?.is_some();
-        if scoped {
-            overlaps.extend(
-                mutate_in(tx, session, &[CALLS], false, |variables| {
-                    ledger::mark_overlaps(variables, roots, now)
-                })
-                .await?,
-            );
-        }
+        overlaps.extend(
+            mutate_in(tx, session, &[CALLS], false, |variables| {
+                ledger::mark_overlaps(variables, roots, now)
+            })
+            .await?,
+        );
     }
     Ok(overlaps)
 }
@@ -786,130 +940,6 @@ async fn mark_had_edits(tx: &Transaction<'_>, session: Uuid, project: Uuid) -> a
     )
     .await?;
     Ok(())
-}
-
-const CLAIM: &str = "SELECT id FROM tasks WHERE id = $1 AND project_id = $2
-     AND claimed_by_session_id = $3 AND closed_at IS NULL";
-
-/// An unlocked read: the claim can end at any time after it.
-async fn claim_is_current(
-    tx: &Transaction<'_>,
-    session: Uuid,
-    project: Uuid,
-    task: &str,
-) -> anyhow::Result<bool> {
-    let Ok(task) = Uuid::parse_str(task) else {
-        return Ok(false);
-    };
-    Ok(tx
-        .query_opt(CLAIM, &[&task, &project, &session])
-        .await?
-        .is_some())
-}
-
-#[derive(Clone, Copy)]
-enum ClaimLimit {
-    ClaimBudget,
-    DirectDelivery,
-    ShellDelivery,
-}
-
-async fn hold_claim(
-    claims: &BoundedScope<'_, '_>,
-    session: Uuid,
-    project: Uuid,
-    task: &str,
-    until: Instant,
-    owned: bool,
-) -> anyhow::Result<bool> {
-    let limit = if owned {
-        ClaimLimit::ClaimBudget
-    } else {
-        ClaimLimit::DirectDelivery
-    };
-    hold_claim_with_limit(claims, session, project, task, until, limit).await
-}
-
-/// Whether `session` claims `task`, its row then locked until `tx` ends. False when the claim is
-/// gone, or when `until` is spent between tries, for example while another writer holds the row.
-/// A try that `until` ends fails, so `tx` rolls back: with [`ClaimSpent`] when `owned` says
-/// `until` is the claim budget and the budget is what ended it, else with the try's own error.
-///
-/// The row lock is never waited for: a claim release locks the task row before the
-/// session-variable lock that the caller holds, so a wait could deadlock. Each try must see
-/// what has committed since the last, so `tx` must be READ COMMITTED. At a stricter level the
-/// claim is refused or the transaction fails.
-async fn hold_claim_with_limit(
-    claims: &BoundedScope<'_, '_>,
-    session: Uuid,
-    project: Uuid,
-    task: &str,
-    until: Instant,
-    limit: ClaimLimit,
-) -> anyhow::Result<bool> {
-    let Ok(id) = Uuid::parse_str(task) else {
-        return Ok(false);
-    };
-    let hold = format!("{CLAIM} FOR SHARE SKIP LOCKED");
-    #[cfg(not(test))]
-    let spent = || until.saturating_duration_since(Instant::now()) < CLAIM_RETRY;
-    #[cfg(test)]
-    let spent = || until.saturating_duration_since(claim_retry_probe::now()) < CLAIM_RETRY;
-    let fails = |error| claim::claim_error(error, matches!(limit, ClaimLimit::ClaimBudget));
-    while !spent() {
-        if claims
-            .query_opt(&hold, &[&id, &project, &session])
-            .await
-            .map_err(fails)?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        if spent() {
-            break;
-        }
-        if claims
-            .query_opt(CLAIM, &[&id, &project, &session])
-            .await
-            .map_err(fails)?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        #[cfg(test)]
-        claim_retry_probe::selected();
-        if spent() {
-            break;
-        }
-        tokio::time::sleep(CLAIM_RETRY).await;
-    }
-    #[cfg(test)]
-    claim_retry_probe::last_window();
-    if matches!(limit, ClaimLimit::ShellDelivery) {
-        // The selected task may still be claimed. An exhausted delivery cannot downgrade it.
-        return Err(TransactionError::DeadlinePassed.into());
-    }
-    tracing::warn!(session_id = %session, task_id = %id, "no time left to hold the claimed task row; recording the edit as unclaimed");
-    Ok(false)
-}
-
-async fn committed_after(reads: &dyn FactReads, root: &str, path: &str, event_time: f64) -> bool {
-    let args = [
-        "--literal-pathspecs",
-        "log",
-        "-1",
-        "--format=%ct",
-        "--",
-        path,
-    ];
-    let Ok(result) = reads.git(root, &args, GIT_BUDGET).await else {
-        return false;
-    };
-    result.status == GitExit::Code(0)
-        && std::str::from_utf8(&result.stdout)
-            .ok()
-            .and_then(|timestamp| timestamp.trim().parse::<f64>().ok())
-            .is_some_and(|timestamp| timestamp > event_time)
 }
 
 #[cfg(test)]

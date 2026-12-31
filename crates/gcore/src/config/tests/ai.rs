@@ -207,7 +207,8 @@ fn ai_binding_resolution_error_logs_config_key() {
         .filter(|warning| warning.contains(ai_keys::TEXT_GENERATE_API_BASE))
         .collect::<Vec<_>>();
     assert_eq!(matching.len(), 1, "{warnings:?}");
-    assert!(matching[0].contains("resolver failed"));
+    assert!(matching[0].contains("failed to resolve config key"));
+    assert!(!matching[0].contains("resolver failed"));
     assert!(!matching[0].contains(raw_value));
 }
 
@@ -233,7 +234,8 @@ fn config_override_resolution_error_logs_config_key() {
         .filter(|warning| warning.contains("databases.qdrant.api_key"))
         .collect::<Vec<_>>();
     assert_eq!(matching.len(), 1, "{warnings:?}");
-    assert!(matching[0].contains("resolver failed"));
+    assert!(matching[0].contains("failed to resolve config key"));
+    assert!(!matching[0].contains("resolver failed"));
     assert!(!matching[0].contains(raw_value));
 }
 

@@ -8,13 +8,15 @@ use gobby_core::recovery_step::{RecoverySlot, StepOutput};
 
 use super::{
     BARRIER_DEGRADED, Carry, MISSING_NATIVE_OWNER, OrderState, WRONG_OUTPUT, arm_restart_policy,
-    delivers_wakes,
+    delivers_wakes, hold_queued_sessions,
 };
 use crate::lifecycle::ownership::OwnerSelection;
 use crate::lifecycle::recovery::driver::{
     HorizonRule, NoWorkerRecoveryOutcome, RecoveryDriver, RecoveryRow, Round,
 };
 use crate::wake_host::NativeAttentionHost;
+
+const DREAM_RECONCILE_CAUSE: &str = "memory_dream_reconcile";
 
 impl RecoveryDriver {
     /// Runs the native slots for a generation allocated by the supervisor.
@@ -27,6 +29,16 @@ impl RecoveryDriver {
     ) -> Result<Option<NoWorkerRecoveryOutcome>, StartFailure> {
         if !lease_and_stop_current() {
             return Ok(None);
+        }
+        let previous = self.progress.current();
+        let retrying_dream_only = self.native_recovery_ready.load(Ordering::SeqCst)
+            && previous.complete
+            && previous.failed == [RecoverySlot::MemoryDreamReconcile];
+        if retrying_dream_only {
+            // Keep the generation whose required slots already admitted general work.
+            return self
+                .retry_native_dream(lease_epoch, lease_and_stop_current)
+                .await;
         }
         let first = self.round().n == 0 && !self.lifetime_released.load(Ordering::SeqCst);
         let round = Round {
@@ -51,6 +63,7 @@ impl RecoveryDriver {
         self.progress.begin_attempt(generation);
         self.current_horizon.store(horizon, Ordering::SeqCst);
         *self.round.lock().unwrap_or_else(PoisonError::into_inner) = round;
+        self.native_recovery_ready.store(false, Ordering::SeqCst);
         row.pending();
 
         let current = || lease_and_stop_current() && self.progress.current().spawn == generation;
@@ -63,6 +76,7 @@ impl RecoveryDriver {
             carry: None,
         };
         let mut retryable = false;
+        let mut dream_degraded = false;
         let mut remembered = Vec::new();
         let wake_host = self.ctx.extension::<NativeAttentionHost>();
         if let Some(host) = &wake_host {
@@ -128,6 +142,11 @@ impl RecoveryDriver {
                     Ok(_) => {
                         if hook_barrier_slot(slot) {
                             retryable = true;
+                        } else if slot == RecoverySlot::MemoryDreamReconcile {
+                            dream_degraded = true;
+                            self.ctx
+                                .degraded()
+                                .mark_cause(registration.family, DREAM_RECONCILE_CAUSE);
                         } else {
                             self.ctx.degraded().mark(registration.family);
                         }
@@ -145,6 +164,7 @@ impl RecoveryDriver {
                     let carry = Carry::returned(outcome);
                     let complete = carry.complete;
                     order.carry = Some(carry);
+                    hold_queued_sessions(wake_host.as_deref(), order.carry.as_ref());
                     if !complete {
                         retryable = true;
                         self.fail(
@@ -160,7 +180,13 @@ impl RecoveryDriver {
                     self.fail(&mut order, slot, WRONG_OUTPUT);
                     continue;
                 }
-                (_, StepOutput::Done) => {}
+                (_, StepOutput::Done) => {
+                    if slot == RecoverySlot::MemoryDreamReconcile {
+                        self.ctx
+                            .degraded()
+                            .clear_cause(registration.family, DREAM_RECONCILE_CAUSE);
+                    }
+                }
                 _ => {
                     self.fail(&mut order, slot, WRONG_OUTPUT);
                     continue;
@@ -179,16 +205,21 @@ impl RecoveryDriver {
         } else if order.drain.is_some() || order.failed.iter().copied().any(hook_barrier_slot) {
             self.ctx.degraded().mark(BARRIER_DEGRADED);
         }
-        if order.failed.is_empty() {
+        let retry_dream_only =
+            dream_degraded && order.failed == [RecoverySlot::MemoryDreamReconcile];
+        if order.failed.is_empty() || retry_dream_only {
             if !self.complete_native_recovery(&current).await? {
                 return Ok(None);
             }
+            self.native_recovery_ready.store(true, Ordering::SeqCst);
             row.ready();
         }
         self.progress.complete(generation);
         let mut reached = self.progress.current();
-        // Progress serves admission within this lease. The outcome names work this round ran.
-        reached.succeeded.retain(|slot| !remembered.contains(slot));
+        // Initial partial admission needs every satisfied prerequisite, including prior attempts.
+        if !retry_dream_only {
+            reached.succeeded.retain(|slot| !remembered.contains(slot));
+        }
         Ok(
             (reached.spawn == generation && reached.complete && lease_and_stop_current())
                 .then_some(NoWorkerRecoveryOutcome {
@@ -196,8 +227,63 @@ impl RecoveryDriver {
                     lease_epoch,
                     succeeded: reached.succeeded,
                     failed: reached.failed,
-                    retryable,
+                    retryable: retryable || retry_dream_only,
                 }),
+        )
+    }
+
+    async fn retry_native_dream(
+        &self,
+        lease_epoch: Option<i64>,
+        lease_and_stop_current: impl Fn() -> bool,
+    ) -> Result<Option<NoWorkerRecoveryOutcome>, StartFailure> {
+        let slot = RecoverySlot::MemoryDreamReconcile;
+        let Some(registration) = self.registration_for(slot) else {
+            return Ok(None);
+        };
+        let round = self.round();
+        let order = OrderState {
+            n: round.n,
+            kind: round.kind,
+            horizon: self.current_horizon.load(Ordering::SeqCst),
+            failed: Vec::new(),
+            drain: None,
+            carry: None,
+        };
+        let result = registration.step.run(&self.ctx, order.input()).await;
+        if !lease_and_stop_current() || self.progress.current().spawn != round.n {
+            return Ok(None);
+        }
+        let retryable = match result {
+            Ok(StepOutput::Done) => {
+                self.ctx
+                    .degraded()
+                    .clear_cause(registration.family, DREAM_RECONCILE_CAUSE);
+                self.remember(slot);
+                self.progress.succeed(round.n, slot);
+                false
+            }
+            Ok(_) => {
+                let mut order = order;
+                self.fail(&mut order, slot, WRONG_OUTPUT);
+                false
+            }
+            Err(error) => {
+                error.into_ordinary(registration.family)?;
+                true
+            }
+        };
+        let reached = self.progress.current();
+        Ok(
+            (reached.spawn == round.n && reached.complete && lease_and_stop_current()).then_some(
+                NoWorkerRecoveryOutcome {
+                    generation: round.n,
+                    lease_epoch,
+                    succeeded: reached.succeeded,
+                    failed: reached.failed,
+                    retryable,
+                },
+            ),
         )
     }
 

@@ -81,6 +81,7 @@ fn socket(runtime: Arc<ConnectionRuntime>, lifecycle: Vec<Arc<dyn WsLifecyclePor
             key_id: "fixture-key".into(),
         },
         lifecycle,
+        64 * 1024,
     )
     .expect("running runtime accepts the socket");
     Socket {
@@ -663,6 +664,7 @@ mod leg_free {
         },
         worker_handshake::RunnerMode,
     };
+    use crate::pipeline_host::events::PipelineEventHost;
     #[cfg(unix)]
     use crate::state_services::{
         end_services,
@@ -672,7 +674,9 @@ mod leg_free {
     use crate::websocket::registry::WsRegistry;
     use crate::websocket::transport::{NativeWs, Op, SHUTDOWN, Settings, Site};
     use futures_util::{SinkExt, StreamExt};
+    use gobby_core::admission::{AgentClaims, Confinement};
     use gobby_core::family::websocket::WsFamilyPorts;
+    use gobby_pipelines::executor::PipelineEvents;
     use gobby_terminals::write_api::TokenSlot;
     use tokio::io::{AsyncReadExt, DuplexStream, duplex};
     use tokio::net::TcpListener;
@@ -682,6 +686,7 @@ mod leg_free {
     use tokio::time::Instant;
     use tokio_tungstenite::WebSocketStream;
     use tokio_tungstenite::tungstenite::protocol::{Role, frame::coding::CloseCode};
+    use uuid::Uuid;
 
     const TOKEN: &str = "fixture-worker-token";
     const GENERATION: &str = "fixture-generation";
@@ -721,7 +726,25 @@ mod leg_free {
         )
     }
 
+    fn api_key() -> Caller {
+        Caller::ApiKey {
+            user_id: "fixture-user".into(),
+            machine_id: "fixture-machine".into(),
+            key_id: "fixture-key".into(),
+        }
+    }
+
     fn drive(native: &NativeWs, io: DuplexStream, ports: WsFamilyPorts) -> JoinHandle<()> {
+        drive_as(native, io, ports, api_key(), EntryMode::Browser)
+    }
+
+    fn drive_as(
+        native: &NativeWs,
+        io: DuplexStream,
+        ports: WsFamilyPorts,
+        caller: Caller,
+        entry: EntryMode,
+    ) -> JoinHandle<()> {
         let native = native.clone();
         tokio::spawn(async move {
             native
@@ -729,16 +752,244 @@ mod leg_free {
                     io,
                     settings(),
                     Arc::new(WsRegistry::new([("test-owner", ports)])),
-                    Caller::ApiKey {
-                        user_id: "fixture-user".into(),
-                        machine_id: "fixture-machine".into(),
-                        key_id: "fixture-key".into(),
-                    },
-                    EntryMode::Browser,
+                    caller,
+                    entry,
                     None,
                 )
                 .await;
         })
+    }
+
+    /// Python selects by subscription only, so every caller it lets in hears the whole event.
+    #[tokio::test]
+    async fn leg_free_socket_of_every_caller_hears_message_events() {
+        let agent = Caller::Agent(AgentClaims {
+            kind: "session".into(),
+            session_id: "fixture-session".into(),
+            project_id: "fixture-project".into(),
+            machine_id: "fixture-machine".into(),
+            agent_run_id: None,
+            managed_execution_id: None,
+            iat: 0,
+            exp: i64::MAX,
+        });
+        let login = Caller::Browser {
+            user_id: "fixture-user".into(),
+        };
+        let confined = Caller::BrowserConfined(Confinement {
+            user_id: "fixture-user".into(),
+            project_id: "fixture-project".into(),
+            session_id: None,
+            run_id: None,
+            expires_at: i64::MAX,
+        });
+        let event = json!({
+            "type": "communications_event",
+            "event": "comms.message_received",
+            "message": {"content": "synthetic text"},
+        });
+        for (name, caller) in [
+            ("api key", api_key()),
+            ("login", login),
+            ("agent", agent),
+            ("confined browser", confined),
+        ] {
+            let broker = BroadcastBroker::default();
+            let native = NativeWs::new(
+                broker.clone(),
+                "fixture-secret".into(),
+                None,
+                ([127, 0, 0, 1], 1).into(),
+            );
+            let is_confined = matches!(caller, Caller::BrowserConfined(_));
+            let (mut client, io) = pair().await;
+            let _socket = drive_as(
+                &native,
+                io,
+                WsFamilyPorts::default(),
+                caller,
+                EntryMode::Browser,
+            );
+            welcome(&mut client).await;
+            if is_confined {
+                // A confined socket hears only what the server subscribes it to.
+                broker.add_subscriptions(
+                    ConnectionId::new(1),
+                    vec!["communications_event:type=communications_event".into()],
+                );
+            }
+            let batch = Batch::new(vec![event.to_string()]).expect("bounded batch");
+            broker.publish(&event, &batch);
+            assert_eq!(read_json(&mut client).await, event, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn leg_free_message_events_need_a_subscription() {
+        let broker = BroadcastBroker::default();
+        let native = NativeWs::new(
+            broker.clone(),
+            "fixture-secret".into(),
+            None,
+            ([127, 0, 0, 1], 1).into(),
+        );
+        let (mut client, io) = pair().await;
+        let _socket = drive_as(
+            &native,
+            io,
+            WsFamilyPorts::default(),
+            api_key(),
+            EntryMode::Direct,
+        );
+        welcome(&mut client).await;
+        let changed = json!({"type": "communications_event"});
+        let batch = Batch::new(vec![changed.to_string()]).expect("bounded batch");
+        broker.publish(&changed, &batch);
+        send(
+            &mut client,
+            Message::text(r#"{"type":"subscribe","events":["communications_event"]}"#),
+        )
+        .await;
+        assert_eq!(
+            read_json(&mut client).await,
+            json!({"type": "subscribe_success", "events": ["communications_event"]})
+        );
+        broker.publish(&changed, &batch);
+        assert_eq!(read_json(&mut client).await, changed);
+    }
+
+    async fn pipeline_socket(
+        native: &NativeWs,
+        caller: Caller,
+        entry: EntryMode,
+    ) -> (Client, JoinHandle<()>) {
+        let (mut client, io) = pair().await;
+        let socket = drive_as(native, io, WsFamilyPorts::default(), caller, entry);
+        welcome(&mut client).await;
+        (client, socket)
+    }
+
+    async fn emit_pipeline_frame(host: &PipelineEventHost, expected: &Value) {
+        let mut payload = expected.as_object().expect("pipeline frame object").clone();
+        for key in ["type", "event", "execution_id", "timestamp"] {
+            payload.remove(key);
+        }
+        host.emit(
+            expected["event"].as_str().expect("pipeline event name"),
+            Uuid::parse_str(expected["execution_id"].as_str().expect("execution id"))
+                .expect("valid execution UUID"),
+            payload,
+        )
+        .await
+        .expect("publish pipeline frame");
+    }
+
+    async fn read_pipeline_frame(client: &mut Client) -> Value {
+        let mut frame = read_json(client).await;
+        let timestamp =
+            chrono::DateTime::parse_from_rfc3339(frame["timestamp"].as_str().expect("timestamp"))
+                .expect("timestamp is RFC 3339");
+        assert_eq!(timestamp.offset().local_minus_utc(), 0);
+        frame["timestamp"] = json!("UTC");
+        frame
+    }
+
+    #[tokio::test]
+    async fn ordinary_pipeline_subscribers_receive_python_frames_across_projects() {
+        let broker = BroadcastBroker::default();
+        let native = NativeWs::new(
+            broker.clone(),
+            TOKEN.into(),
+            None,
+            ([127, 0, 0, 1], 1).into(),
+        );
+        let (mut browser, _browser) = pipeline_socket(
+            &native,
+            Caller::Browser {
+                user_id: "fixture-user".into(),
+            },
+            EntryMode::Browser,
+        )
+        .await;
+        let (mut key_client, _key_socket) =
+            pipeline_socket(&native, api_key(), EntryMode::Direct).await;
+        let host = PipelineEventHost::new(broker);
+        let corpus: Value = serde_json::from_str(include_str!(
+            "../../../../tests/contracts/pipeline_execution/webhooks.json"
+        ))
+        .expect("recorded Python pipeline frames");
+        let frames = corpus["events"].as_array().expect("recorded events");
+
+        // Before subscription both verified connections stay quiet and responsive.
+        emit_pipeline_frame(&host, &frames[0]).await;
+        pong(&mut browser).await;
+        pong(&mut key_client).await;
+        for (client, subscription) in [(&mut browser, "pipeline_event"), (&mut key_client, "*")] {
+            let request = json!({"type": "subscribe", "events": [subscription]});
+            send(client, Message::text(request.to_string())).await;
+            assert_eq!(
+                read_json(client).await,
+                json!({"type": "subscribe_success", "events": [subscription]})
+            );
+        }
+        for frame in frames {
+            emit_pipeline_frame(&host, frame).await;
+            assert_eq!(&read_pipeline_frame(&mut browser).await, frame);
+            assert_eq!(&read_pipeline_frame(&mut key_client).await, frame);
+        }
+        for (execution_id, project) in [(2, "fixture-project"), (3, "another-project")] {
+            let frame = json!({
+                "type": "pipeline_event", "event": "pipeline_started",
+                "execution_id": Uuid::from_u128(execution_id), "timestamp": "UTC",
+                "project_id": project,
+            });
+            emit_pipeline_frame(&host, &frame).await;
+            assert_eq!(read_pipeline_frame(&mut browser).await, frame);
+            assert_eq!(read_pipeline_frame(&mut key_client).await, frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn confined_pipeline_subscribers_require_a_matching_field() {
+        let broker = BroadcastBroker::default();
+        let native = NativeWs::new(
+            broker.clone(),
+            TOKEN.into(),
+            None,
+            ([127, 0, 0, 1], 1).into(),
+        );
+        let (mut browser, _browser) = pipeline_socket(
+            &native,
+            Caller::BrowserConfined(Confinement {
+                user_id: "fixture-user".into(),
+                project_id: "fixture-project".into(),
+                session_id: None,
+                run_id: None,
+                expires_at: i64::MAX,
+            }),
+            EntryMode::Browser,
+        )
+        .await;
+        let host = PipelineEventHost::new(broker.clone());
+        let execution_id = Uuid::from_u128(1);
+        let frame = json!({
+            "type": "pipeline_event", "event": "pipeline_started",
+            "execution_id": execution_id, "timestamp": "UTC",
+        });
+        let connection = ConnectionId::new(1);
+        broker.add_subscriptions(connection, vec!["pipeline_event".into(), "*".into()]);
+        emit_pipeline_frame(&host, &frame).await;
+        pong(&mut browser).await;
+
+        broker.add_subscriptions(
+            connection,
+            vec![format!("pipeline_event:execution_id={execution_id}")],
+        );
+        let mut other = frame.clone();
+        other["execution_id"] = json!(Uuid::from_u128(2));
+        emit_pipeline_frame(&host, &other).await;
+        emit_pipeline_frame(&host, &frame).await;
+        assert_eq!(read_pipeline_frame(&mut browser).await, frame);
     }
 
     async fn read(client: &mut Client) -> Message {

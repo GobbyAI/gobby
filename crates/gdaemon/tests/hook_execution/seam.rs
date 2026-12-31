@@ -355,6 +355,7 @@ fn the_lanes_module_exports_only_the_declared_surface() -> Result<()> {
             "session_start",
             "session_start_response",
             "stop",
+            "test_speech",
             "tool",
             "tool_attribution",
             "turns",
@@ -380,18 +381,24 @@ fn one_production_site_builds_the_daemon_wide_hook_owners() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut sources = Vec::new();
     production_sources(&root, &mut sources)?;
-    for owner in [
-        ["LiveWakeDispatcher", "::default()"],
-        ["RecoveryJobs", "::new()"],
-        ["SessionCoordinator", "::default()"],
-        ["AttentionStore", "::"],
-        ["NativeAttentionHost", "::new("],
+    for (owner, constructors) in [
+        ("LiveWakeDispatcher", ["::default()"].as_slice()),
+        ("RecoveryJobs", ["::new()"].as_slice()),
+        ("SessionCoordinator", ["::default()"].as_slice()),
+        (
+            "AttentionStore",
+            ["::new(", "::with_frame_publisher("].as_slice(),
+        ),
+        ("NativeAttentionHost", ["::new("].as_slice()),
     ] {
-        let call = owner.concat();
+        let calls: Vec<String> = constructors
+            .iter()
+            .map(|constructor| format!("{owner}{constructor}"))
+            .collect();
         let sites: Vec<(String, usize)> = sources
             .iter()
             .filter_map(|(path, text)| {
-                let count = text.matches(&call).count();
+                let count: usize = calls.iter().map(|call| text.matches(call).count()).sum();
                 let relative = path.strip_prefix(&root).ok()?.display().to_string();
                 (count > 0).then_some((relative, count))
             })
@@ -399,7 +406,7 @@ fn one_production_site_builds_the_daemon_wide_hook_owners() -> Result<()> {
         assert_eq!(
             sites,
             [("serve/hook_door.rs".to_owned(), 1)],
-            "{call} has one production site"
+            "{owner} has one production construction site"
         );
     }
     // LaneOverrides is a test seam: nothing under src/ implements it, and the door's one
@@ -473,6 +480,7 @@ fn only_the_door_and_its_lanes_name_the_built_lanes() -> Result<()> {
         ("/lanes/composition.rs", 0),
         ("/lanes/composition/chain.rs", 0),
         ("/lanes/composition/native.rs", 0),
+        ("/lanes/composition/native/session_end/durable.rs", 0),
         ("/lanes/prompt/effects.rs", 0),
         ("/lanes/rule_driver.rs", 0),
         ("/lanes/tool_attribution/delivery.rs", 0),
@@ -489,8 +497,9 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
     assert_eq!(
         install,
         concat!(
-            "pub(super)asyncfninstall(ctx:&FamilyContext,parts:&mutContextParts){",
-            "install_with_processor(ctx,parts,NATIVE_PROCESSOR_CUT).await;}"
+            "pub(super)asyncfninstall(ctx:&FamilyContext,parts:&mutContextParts,native_chat:bool)",
+            "->std::io::Result<()>{",
+            "install_with_processor(ctx,parts,NATIVE_PROCESSOR_CUT,NATIVE_CUT,native_chat).await}"
         )
     );
     let install = squeezed(body(&door, "async fn install_with_processor(")?);
@@ -500,9 +509,11 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
         "lane_handles(ctx,parts,&inputs)",
         "hook_extensions_with_backend(inputs,&mutparts.extensions,backend).await",
         "bind_drain_consumers(ctx,parts,door,",
+        "lifecycle_feeds(ctx,parts,door)",
+        "crate::chat_hosts::runtime::publish(ctx,parts)?",
         "lethold_open_interactions=interactions(ctx,parts).await;",
         "parts.extensions.insert(LaneHandles{drain:lane_drain,hold_open_interactions,..handles})",
-        "lifecycle_feeds(ctx,parts,door)",
+        "publish_waits(&mutserved,parts,hub,waits)",
         "publish_door(served,parts,native).await",
     ] {
         let at = install
@@ -540,7 +551,7 @@ fn the_hook_door_installs_the_lane_handles_in_order() -> Result<()> {
 
     let shutdown = body(&door, "pub(super) async fn shutdown(")?;
     let drained = shutdown
-        .find("door.shutdown_audit(AUDIT_DRAIN_BOUND).await")
+        .find("door.shutdown_audit(bound).await")
         .context("shutdown drains the audit")?;
     let stopped = shutdown
         .find("stop_recovery(drain).await")

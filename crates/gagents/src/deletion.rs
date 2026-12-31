@@ -395,7 +395,14 @@ async fn remove_with_services(
     }
     #[cfg(unix)]
     let witness = if selected.machine == local && !recovery {
-        let Some(witness) = local::witness(kind, &selected, &options).await else {
+        let Some(witness) = local::witness(
+            kind,
+            &selected,
+            &options,
+            matches!(removal, Removal::Direct(_)),
+        )
+        .await
+        else {
             return Ok(Outcome::Refused(refusal("checkout_unresolved")));
         };
         Some(witness)
@@ -514,8 +521,7 @@ async fn remove_with_services(
                 }
                 let remote = machine != local;
                 if (remote || expiry)
-                    && matches!(kind, Kind::Worktree)
-                    && crate::remote_stop::workspace_held_in(tx, id, machine)
+                    && crate::remote_stop::checkout_blocked_in(tx, machine, &path)
                         .await
                         .map_err(|_| unavailable("remote workspace hold unavailable"))?
                 {

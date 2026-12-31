@@ -141,6 +141,43 @@ async fn seeded() -> (RunDatabase, MemoryFamily) {
     (db, family)
 }
 
+#[tokio::test]
+async fn related_memories_uses_the_verified_project_for_confined_callers() {
+    let (_db, family) = seeded().await;
+    let operator = ToolContext {
+        caller: Some(ToolCaller::ApiKey {
+            user_id: USER.into(),
+        }),
+        ..ToolContext::default()
+    };
+    let reply = family
+        .dispatch_related_memories(&operator, json!({"memory_id": FOREIGN}))
+        .await
+        .expect("unbound operator can read the foreign record");
+    assert_eq!(reply["memory_id"], FOREIGN);
+    let reply = family
+        .dispatch_related_memories(&operator, json!({"memory_id": MEMORY}))
+        .await
+        .expect("unbound operator can read the local fixture record");
+    assert_eq!(reply["memory_id"], MEMORY);
+
+    for mut caller in [session_caller(), agent_caller()] {
+        for project in [None, Some("invalid"), Some(ELSEWHERE), Some(PROJECT)] {
+            caller.project_id = project.map(str::to_owned);
+            let reply = family
+                .dispatch_related_memories(&caller, json!({"memory_id": MEMORY}))
+                .await
+                .unwrap_or_else(|error| panic!("dispatch project {project:?}: {error:?}"));
+            assert_eq!(reply["memory_id"], MEMORY, "dispatch project {project:?}");
+            let unavailable = family
+                .dispatch_related_memories(&caller, json!({"memory_id": FOREIGN}))
+                .await
+                .expect("a lookup outside the verified project answers as missing");
+            assert_eq!(unavailable, refused(&format!("Memory {FOREIGN} not found")));
+        }
+    }
+}
+
 async fn fetch(
     family: &MemoryFamily,
     caller: &ToolContext,

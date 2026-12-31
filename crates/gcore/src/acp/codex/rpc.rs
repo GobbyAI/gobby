@@ -70,6 +70,7 @@ struct RunQueue {
 
 /// State shared by the client, its runs, the stdout reader and request handlers.
 pub(super) struct Shared {
+    passive: bool,
     pub(super) writer: Outbound,
     link: Mutex<Link>,
     /// Frame writes, request handlers and abandoned-turn interrupts; `None` once stopped.
@@ -92,6 +93,7 @@ impl Shared {
         credentials: Vec<String>,
     ) -> Self {
         Self {
+            passive: false,
             writer,
             link: Mutex::new(Link {
                 state: CodexConnectionState::Connecting,
@@ -114,6 +116,16 @@ impl Shared {
             context: Mutex::new(NotificationContext::default()),
             credentials,
         }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn passive(mut self) -> Self {
+        self.passive = true;
+        self
+    }
+
+    pub(super) fn is_passive(&self) -> bool {
+        self.passive
     }
 
     /// Mask the child's credentials in a complete diagnostic.
@@ -162,16 +174,9 @@ impl Shared {
             polled
         })
         .await;
-        if let Err(error) = result {
-            let message = self.callback_failure(&notification.method, &error.0);
-            log::warn!("{message}");
+        if result.is_err() {
+            tracing::warn!("Codex notification handler failed");
         }
-    }
-
-    pub(super) fn callback_failure(&self, method: &str, error: &str) -> String {
-        self.redact(&format!(
-            "Codex notification handler failed for {method}: {error}"
-        ))
     }
 
     pub(super) fn state(&self) -> CodexConnectionState {
@@ -307,6 +312,7 @@ impl Shared {
         let method = message.get("method").map(py_str);
         let id = message.remove("id");
         match (method, id) {
+            (Some(_), Some(_)) if self.passive => {}
             // The app-server numbers its requests independently of ours.
             (Some(method), Some(id)) => {
                 self.pending_answers.send_modify(|count| *count += 1);
@@ -449,9 +455,9 @@ impl Reading {
     pub(super) fn frame(&self, frame: &[u8], deliveries: &mpsc::UnboundedSender<Delivery>) {
         match serde_json::from_slice(frame) {
             Ok(Value::Object(message)) => self.0.dispatch(message, deliveries),
-            _ => log::warn!(
-                "Skipping invalid Codex app-server frame ({} bytes)",
-                frame.len()
+            _ => tracing::warn!(
+                bytes = frame.len(),
+                "Skipping invalid Codex app-server frame"
             ),
         }
     }
@@ -493,7 +499,7 @@ pub(super) async fn read(
             Ok(0) => return,
             Ok(_) => {}
             Err(error) => {
-                log::warn!("Codex app-server stdout failed: {error}");
+                tracing::warn!(error_kind = ?error.kind(), "Codex app-server stdout failed");
                 return;
             }
         }

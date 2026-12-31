@@ -386,10 +386,37 @@ impl<'a> HookPreparationOwner<'a> {
             .filter(|row| row.machine_id == self.hub_machine && row.project_id == project_id)
             .ok_or(DispatchError::CallerScopeRefused)?;
         if let Some(repair) = repair
-            && row.source == SessionSource::Codex.as_str()
             && row.session_type == "terminal"
         {
-            repair.repair(&row).await.map_err(storage_unavailable)?;
+            let claude_prompt =
+                row.source == SessionSource::Claude.as_str() && event == HookEventType::BeforeAgent;
+            let should_repair = if claude_prompt {
+                self.pool
+                    .read_snapshot(async |tx| -> Result<_, TransactionError> {
+                        Ok(tx
+                            .query_opt(
+                                "SELECT 1 FROM terminals
+                                 WHERE session_id = $1 AND machine_id = $2
+                                   AND state IN ('pending', 'live') LIMIT 1",
+                                &[&id, &self.hub_machine],
+                            )
+                            .await?
+                            .is_none())
+                    })
+                    .await
+                    .map_err(storage_unavailable)?
+            } else {
+                row.source == SessionSource::Codex.as_str()
+            };
+            if should_repair {
+                let refusal = repair.repair(&row).await.map_err(storage_unavailable)?;
+                // Codex repairs on every hook; the prompt alone keeps this to a line a turn.
+                if event == HookEventType::BeforeAgent
+                    && let Some(reason) = refusal
+                {
+                    tracing::info!(target: "gobby.hooks", session = %id, reason, "seat repair refused");
+                }
+            }
         }
         if let Some(pane) = pane {
             let revived = self.revived.load(Ordering::Relaxed);

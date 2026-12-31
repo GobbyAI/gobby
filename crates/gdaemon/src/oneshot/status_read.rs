@@ -1,6 +1,6 @@
 //! Read the hub and local installation state for operator commands.
 
-mod datastores;
+pub(crate) mod datastores;
 mod git_hooks;
 
 use std::collections::BTreeMap;

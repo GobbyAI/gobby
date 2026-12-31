@@ -66,7 +66,15 @@ export const SandboxManager = {
     for (const line of JSON.parse(process.env.GOBBY_TEST_VIOLATIONS ?? '[]')) {
       store.addViolation({ line })
     }
-    return { argv: ['/bin/sh', '-c', command], env: {} }
+    return {
+      argv: ['/bin/sh', '-c', command],
+      env: {
+        HTTPS_PROXY: 'http://127.0.0.1:1234',
+        https_proxy: 'http://127.0.0.1:1234',
+        NO_PROXY: 'localhost',
+        no_proxy: 'localhost',
+      },
+    }
   },
   reset: async () => {},
 }
@@ -93,6 +101,51 @@ def stub_runner(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return runner
+
+
+def test_runner_proxy_environment_takes_precedence_over_the_callers(stub_runner: Path) -> None:
+    root = stub_runner.parent
+    settings = root / "settings.json"
+    settings.write_text("{}", encoding="utf-8")
+    violations = root / "violations.jsonl"
+    violations.write_text("", encoding="utf-8")
+    node = shutil.which("node")
+    assert node is not None
+
+    result = subprocess.run(
+        [
+            node,
+            str(stub_runner),
+            "--settings",
+            str(settings),
+            "--violations",
+            str(violations),
+            "--",
+            "/bin/sh",
+            "-c",
+            'test "$HTTPS_PROXY" = http://127.0.0.1:1234'
+            ' && test "$https_proxy" = http://127.0.0.1:1234'
+            ' && test "$NO_PROXY" = localhost'
+            ' && test "$no_proxy" = localhost'
+            ' && test "$SSL_CERT_FILE" = /fixture/custom-ca.pem',
+        ],
+        env={
+            "HOME": str(root),
+            "PATH": "/usr/bin:/bin",
+            "HTTPS_PROXY": "http://ambient-proxy.fixture.test",
+            "https_proxy": "http://ambient-proxy.fixture.test",
+            "NO_PROXY": "ambient-bypass.fixture.test",
+            "no_proxy": "ambient-bypass.fixture.test",
+            "SSL_CERT_FILE": "/fixture/custom-ca.pem",
+        },
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_runner_records_violations_after_the_ring_wraps(stub_runner: Path) -> None:

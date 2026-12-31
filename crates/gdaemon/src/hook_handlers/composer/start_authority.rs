@@ -77,6 +77,16 @@ impl<'a> NativeStartAuthority<'a> {
         }
     }
 
+    pub(crate) fn with_held_seat(mut self, seat: Seat) -> Result<Self, HandlerError> {
+        if !is_running(seat) {
+            return Err(HandlerError::Ingress {
+                reason: "Held compact start no longer has its verified caller".into(),
+            });
+        }
+        self.seat = Some(seat);
+        Ok(self)
+    }
+
     /// Only the fresh verified local CLI route can supply terminal process authority. A proven
     /// TUI of a shared host's thread supplies its process identity alone, and no pane.
     pub async fn prove_local_cli(

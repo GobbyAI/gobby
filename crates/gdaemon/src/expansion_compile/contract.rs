@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::checkout::{CheckoutId, CheckoutLookup, CheckoutPin};
 use super::inputs::{Agents, ParentTask};
+use super::run_log::RunLog;
 
 pub(crate) const PLAN_CHECKOUT_OPTION: &str = "plan_checkout";
 
@@ -39,7 +40,7 @@ async fn primary_root(tx: &Transaction<'_>, machine: Uuid, project: Uuid) -> Res
         .map_err(|error| anyhow::anyhow!("{}", error.message(&project_id, &machine_id)))
 }
 
-async fn resolve_root(
+pub(super) async fn resolve_root(
     pool: &Pool,
     machine: Uuid,
     project: Uuid,
@@ -91,12 +92,14 @@ pub(super) async fn preflight_plan(
     project: Uuid,
     session: Uuid,
     requested: &str,
+    max_plan_bytes: u64,
 ) -> Result<AdmittedPlan> {
     let requested = PathBuf::from(requested);
     let (root, _, checkout) =
         resolve_root(pool, machine, project, Some(session), requested.clone()).await?;
     tokio::task::spawn_blocking(move || {
-        let folder = PlanFolder::open(root.clone(), &project.to_string())?;
+        let folder =
+            PlanFolder::open_with_limit(root.clone(), &project.to_string(), max_plan_bytes)?;
         let checkout = CheckoutPin::capture(checkout, &folder, &root)?;
         let path = folder.relative(&requested)?;
         folder.check_readable(&path)?;
@@ -112,12 +115,20 @@ pub(super) async fn preflight_plan(
     .await?
 }
 
-pub(super) async fn open_folder(root: PathBuf, project: Uuid) -> Result<PlanFolder> {
-    Ok(tokio::task::spawn_blocking(move || PlanFolder::open(root, &project.to_string())).await??)
+pub(super) async fn open_folder(
+    root: PathBuf,
+    project: Uuid,
+    max_plan_bytes: u64,
+) -> Result<PlanFolder> {
+    Ok(tokio::task::spawn_blocking(move || {
+        PlanFolder::open_with_limit(root, &project.to_string(), max_plan_bytes)
+    })
+    .await??)
 }
 
 pub(super) struct Source {
     pub root: PathBuf,
+    pub max_plan_bytes: u64,
     pub machine: Uuid,
     pub checkout: CheckoutPin,
     pub path: PathBuf,
@@ -126,11 +137,19 @@ pub(super) struct Source {
     pub roots: Option<LandingRoots>,
 }
 
+impl Source {
+    /// The plan's path inside the verified checkout.
+    pub(super) fn plan_file(&self) -> PathBuf {
+        self.root.join(PlanFolder::stored_path(&self.path))
+    }
+}
+
 pub(super) async fn read_source(
     pool: &Pool,
     machine: Uuid,
     run: &ExpansionRun,
     parent: &ParentTask,
+    max_plan_bytes: u64,
 ) -> Result<Source> {
     let project = run.project_id;
     let plan_file = PathBuf::from(run.plan_file.as_deref().context("run has no plan file")?);
@@ -171,13 +190,17 @@ pub(super) async fn read_source(
         })
         .await?;
     tokio::task::spawn_blocking(move || {
-        let folder = PlanFolder::open(root.clone(), &project.to_string()).map_err(|error| {
-            if admitted.is_some() && matches!(&error, FileError::Io(_) | FileError::WrongProject) {
-                anyhow::Error::new(error).context(AdmittedCheckoutUnavailable)
-            } else {
-                error.into()
-            }
-        })?;
+        let folder =
+            PlanFolder::open_with_limit(root.clone(), &project.to_string(), max_plan_bytes)
+                .map_err(|error| {
+                    if admitted.is_some()
+                        && matches!(&error, FileError::Io(_) | FileError::WrongProject)
+                    {
+                        anyhow::Error::new(error).context(AdmittedCheckoutUnavailable)
+                    } else {
+                        error.into()
+                    }
+                })?;
         let checkout = match admitted {
             Some(pin) => {
                 pin.verify(&folder, &root)
@@ -200,6 +223,7 @@ pub(super) async fn read_source(
         });
         Ok(Source {
             root,
+            max_plan_bytes,
             machine,
             checkout,
             path,
@@ -221,6 +245,8 @@ pub(super) struct ContractJob<'a> {
     pub parent: &'a ParentTask,
     pub skills: &'a [String],
     pub agents: &'a Agents,
+    /// Logs a validated plan before it is compiled.
+    pub detected: Option<RunLog>,
 }
 
 pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
@@ -234,8 +260,9 @@ pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
         parent,
         skills,
         agents,
+        detected,
     } = job;
-    let path = source.root.join(PlanFolder::stored_path(&source.path));
+    let path = source.plan_file();
     let fallback = parent.seq.map(|seq| seq.to_string());
     let override_id = source
         .record
@@ -272,7 +299,7 @@ pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
                 anyhow::bail!("plan exemptions unavailable: {}", error.reason())
             }
         };
-        let index = HubSymbolIndex::from_pool(pool, runtime, machine);
+        let index = HubSymbolIndex::from_pool(pool, runtime.clone(), machine);
         let validation = ready.validate(
             Some(&context),
             Some(&index),
@@ -287,6 +314,9 @@ pub(super) async fn compile_contract(job: ContractJob<'_>) -> Result<Value> {
             "contract plan failed validation: {}",
             validation.errors().join("; ")
         );
+        if let Some(log) = detected {
+            runtime.block_on(log.detected(&path));
+        }
         compile_contract_structure(
             ContractCompileInput {
                 markdown: std::str::from_utf8(&candidate)?,

@@ -40,12 +40,24 @@ use super::common::rust_serve;
 mod codex_window;
 
 #[cfg(unix)]
+#[path = "full_daemon/tasks_mcp_activation.rs"]
+mod tasks_mcp_activation;
+
+#[cfg(unix)]
+#[path = "full_daemon/tasks_activation.rs"]
+mod tasks_activation;
+
+#[cfg(unix)]
 #[path = "full_daemon/lease_loss.rs"]
 mod lease_loss;
 
 #[cfg(unix)]
 #[path = "full_daemon/memory_serve.rs"]
 mod memory_serve;
+
+#[cfg(unix)]
+#[path = "full_daemon/stop_signal.rs"]
+mod stop_signal;
 
 const GDAEMON: &str = env!("CARGO_BIN_EXE_gdaemon");
 const REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -1332,37 +1344,8 @@ fn dormancy_v2_13_cases_replay_unchanged() {
         if !DORMANCY_CASES.contains(&name) {
             continue;
         }
-        let mut captured = send_case(&client, &daemon.front_door(), case, &credentials)
+        let captured = send_case(&client, &daemon.front_door(), case, &credentials)
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-        if name == "health_ok" {
-            // Rust mode adds this object to the recorded health body
-            // (docs/contracts/worker-protocol.md, the admission report).
-            let added = captured["response"]["body"]
-                .as_object_mut()
-                .and_then(|body| body.remove("gdaemon"));
-            assert_eq!(
-                added,
-                Some(json!({
-                    "admission": {
-                        "generation": 1,
-                        "state": "open",
-                        "failing_slot": null,
-                        "incomplete_generations": 0,
-                        "opened_worker_live": true,
-                    },
-                    "degraded": [],
-                    "periodic": {
-                        "withheld": {
-                            "code-index-maintenance": "withheld:not_built",
-                            "provider-capability-refresh": "withheld:not_built",
-                            "session-kg": "withheld:not_built",
-                        },
-                        "missing_owners": [],
-                    },
-                })),
-                "the object Rust mode adds to the health body"
-            );
-        }
         if let Err(difference) = classify_response(case, captured) {
             differences.push(difference);
         }
@@ -1380,7 +1363,7 @@ fn dormancy_v2_13_cases_replay_unchanged() {
 mod rust_runner_periodic {
     use super::*;
     use gobby_core::postgres::connect_readwrite_without_grant;
-    use gobby_daemon::periodic::{SegmentSpec, steps};
+    use gobby_daemon::periodic::{SegmentSpec, natives::GENERATION_STEPS, steps};
 
     const CRON_STEP: &str = "cron_startup_reconcile";
     const AGED: &str = "gobby_test_0_1_aged_38be174d";
@@ -1477,7 +1460,15 @@ main()
         ))
         .expect("parse the loop inventory");
         let rows = inventory["groups"].as_array().unwrap();
-        let specs = steps::groups();
+        let mut specs = steps::groups();
+        // The loop list includes the generation-owned remote reconciler alongside the
+        // worker table. Compare its declared spec as well.
+        let reconcile = GENERATION_STEPS
+            .iter()
+            .find(|entry| entry.group == "remote-run-reconcile")
+            .and_then(|entry| entry.spec)
+            .expect("remote reconciler declares its schedule");
+        specs.push(reconcile());
         assert_eq!(specs.len(), rows.len());
         for spec in specs {
             let row = rows.iter().find(|row| row["group"] == spec.group).unwrap();

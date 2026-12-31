@@ -286,6 +286,73 @@ fn mutations_match_python() -> Result<()> {
     check_mutations(corpus()?.mutations)
 }
 
+fn validate_hook_timing_save(values: &str) -> Result<Result<Accepted, CandidateError>> {
+    Ok(validate_candidate(
+        &ConfigPatch {
+            values: pairs(values)?,
+            unset: Default::default(),
+            secrets: Vec::new(),
+        },
+        &StoredConfig {
+            overrides: Vec::new(),
+            bindings: BTreeMap::new(),
+        },
+        BTreeMap::new(),
+        false,
+    ))
+}
+
+#[test]
+fn save_rejects_a_negative_audit_drain_margin() -> Result<()> {
+    let answer = validate_hook_timing_save(r#"{"logging.allow_audit_drain_margin_seconds":-1}"#)?;
+    assert!(
+        matches!(&answer, Err(CandidateError::Invalid { key: Some(key), message })
+            if key == "logging.allow_audit_drain_margin_seconds"
+                && message.contains("greater than or equal to 0")),
+        "unexpected validation: {answer:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn save_accepts_ordered_hook_inbox_durations_and_zero_audit_margin() -> Result<()> {
+    let values = r#"{
+        "hooks.hook_inbox_barrier_poll_ms":80,
+        "hooks.hook_inbox_barrier_budget_seconds":0.08,
+        "hooks.hook_inbox_barrier_hard_limit_seconds":0.08,
+        "logging.allow_audit_shutdown_timeout_seconds":8.0,
+        "logging.allow_audit_drain_margin_seconds":0
+    }"#;
+    assert!(validate_hook_timing_save(values)?.is_ok());
+    Ok(())
+}
+
+#[test]
+fn save_rejects_a_hook_inbox_poll_longer_than_the_progress_budget() -> Result<()> {
+    let values = r#"{"hooks.hook_inbox_barrier_poll_ms":6000}"#;
+    let answer = validate_hook_timing_save(values)?;
+    assert!(
+        matches!(&answer, Err(CandidateError::Invalid { message, .. })
+            if message.contains("hook_inbox_barrier_poll_ms")
+                && message.contains("hook_inbox_barrier_budget_seconds")),
+        "unexpected validation: {answer:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn save_rejects_a_hook_inbox_progress_budget_longer_than_the_hard_limit() -> Result<()> {
+    let values = r#"{"hooks.hook_inbox_barrier_hard_limit_seconds":4.0}"#;
+    let answer = validate_hook_timing_save(values)?;
+    assert!(
+        matches!(&answer, Err(CandidateError::Invalid { message, .. })
+            if message.contains("hook_inbox_barrier_budget_seconds")
+                && message.contains("hook_inbox_barrier_hard_limit_seconds")),
+        "unexpected validation: {answer:?}"
+    );
+    Ok(())
+}
+
 /// The corpus names the folder and the home by placeholder; its docstring gives the layout.
 #[cfg(unix)]
 #[test]

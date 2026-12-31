@@ -4,12 +4,16 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
+use gobby_agents::messaging::acknowledge_in;
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher};
 use gobby_agents::messaging::wake::{LiveWake, WakeMethod};
 use gobby_core::domain_error::DomainError;
-use gobby_core::family::FamilyContext;
+use gobby_core::family::lifecycle::{HookError, SpawnKind};
+use gobby_core::family::{ConfigEpoch, FamilyContext, config_channel};
 use gobby_core::postgres_pool::FenceCapture;
-use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
+use gobby_core::recovery_step::{
+    BarrierOutcome, NativeRecoveryStep, RecoveryRegistry, RecoverySlot, StepInput, StepTiming,
+};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_sessions::events::{StatusEffects, StatusTransition};
@@ -110,6 +114,121 @@ fn recorder(hub: &Hub) -> (WakeReplay, Arc<Mutex<Vec<Uuid>>>) {
     )
 }
 
+fn web_chat_recheck_config() -> Arc<gobby_core::family::ConfigEpochPublisher> {
+    config_channel(ConfigEpoch {
+        revision: 1,
+        active_values: Arc::new(serde_json::Map::from_iter([(
+            "session_lifecycle.wake_replay_delay.min_seconds".to_owned(),
+            Value::from(1),
+        )])),
+    })
+    .0
+}
+
+#[tokio::test]
+async fn web_chat_recheck_delivers_after_the_session_becomes_live() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(40);
+    hub.session(session, "idle", 0, "web_chat", None).await?;
+    let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let live = Arc::clone(&live);
+        move |recipient| {
+            let attempted = attempted.clone();
+            let live = Arc::clone(&live);
+            Box::pin(async move {
+                assert_eq!(recipient, session);
+                let connected = live.load(Ordering::SeqCst);
+                attempted.send(connected).map_err(DomainError::internal)?;
+                if connected {
+                    Ok(LiveWake::Delivered(WakeMethod::WebChat))
+                } else {
+                    Ok(LiveWake::Failed(
+                        Some(WakeMethod::WebChat),
+                        "no_live_web_chat_session",
+                    ))
+                }
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
+        .with_web_chat_recheck(web_chat_recheck_config());
+    replay.open(fence.clone()).await?;
+    let row = notice(&hub, session).await?;
+
+    let first = replay.dispatch(std::slice::from_ref(&row)).await?;
+    assert!(!first[0].delivered);
+    assert_eq!(attempts.try_recv(), Ok(false));
+    let unread: bool = hub
+        .pool
+        .get()
+        .await?
+        .query_one(
+            "SELECT delivered_at IS NULL FROM inter_session_messages WHERE id = $1",
+            &[&row.id],
+        )
+        .await?
+        .try_get(0)?;
+    assert!(unread);
+
+    live.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), attempts.recv()).await?,
+        Some(true)
+    );
+    let acknowledged = fence
+        .scope(hub.pool.transaction(None, async |tx| {
+            acknowledge_in(tx, session, &[row.id]).await
+        }))
+        .await?;
+    assert_eq!(acknowledged, [row.id]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2300), attempts.recv())
+            .await
+            .is_err(),
+        "a provider-acknowledged wake must retire the timed retry"
+    );
+    replay.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_chat_recheck_requeues_an_accepted_but_unacknowledged_wake() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(40);
+    hub.session(session, "idle", 0, "web_chat", None).await?;
+    let (attempted, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+    let pool = Arc::clone(&hub.pool);
+    let dispatch: Arc<Dispatch> = Arc::new(move |recipient| {
+        let pool = Arc::clone(&pool);
+        let attempted = attempted.clone();
+        Box::pin(async move {
+            assert_eq!(recipient, session);
+            // A queued wake writes the ordinary dispatch stamp even if the turn
+            // retires before its provider acknowledges the mailbox context.
+            record_wake(&pool, recipient, Utc::now()).await;
+            attempted.send(()).map_err(DomainError::internal)?;
+            Ok(LiveWake::Delivered(WakeMethod::WebChat))
+        })
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
+        .with_web_chat_recheck(web_chat_recheck_config());
+    replay.open(fence).await?;
+    let row = notice(&hub, session).await?;
+
+    let first = replay.dispatch(std::slice::from_ref(&row)).await?;
+    assert!(first[0].delivered);
+    assert_eq!(attempts.try_recv(), Ok(()));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), attempts.recv()).await?,
+        Some(()),
+        "queue acceptance must leave an unacknowledged wake eligible for retry"
+    );
+    replay.close().await?;
+    Ok(())
+}
+
 async fn notice(hub: &Hub, session: Uuid) -> Result<Message> {
     let sent_at = Utc::now();
     Ok(Message {
@@ -123,6 +242,47 @@ async fn notice(hub: &Hub, session: Uuid) -> Result<Message> {
         sent_at,
         delivered_at: None,
     })
+}
+
+#[tokio::test]
+async fn web_chat_recheck_stops_after_shutdown_or_fence_revocation() -> Result<()> {
+    for revoke in [false, true] {
+        let (hub, fence) = fixture().await?;
+        let session = id(41);
+        hub.session(session, "idle", 0, "web_chat", None).await?;
+        notice(&hub, session).await?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dispatch: Arc<Dispatch> = Arc::new({
+            let calls = Arc::clone(&calls);
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(LiveWake::Failed(
+                        Some(WakeMethod::WebChat),
+                        "no_live_web_chat_session",
+                    ))
+                })
+            }
+        });
+        let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch)
+            .with_web_chat_recheck(web_chat_recheck_config());
+        replay.open(fence).await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let stamp = hub.stored_variables(session).await?;
+
+        if revoke {
+            hub.pool.revoke_fence();
+        } else {
+            replay.close().await?;
+        }
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hub.stored_variables(session).await?, stamp);
+        if revoke {
+            replay.close().await?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -144,6 +304,39 @@ async fn native_startup_is_registered_for_agents_with_python_fallback() -> Resul
     assert_eq!(entries[0].family, "agents");
     assert_eq!(entries[0].slot, slot);
     assert_eq!(entries[0].timing, StepTiming::EveryStart);
+    Ok(())
+}
+
+/// A queued session that cannot be read cannot be held, so the step wakes nobody.
+#[tokio::test]
+async fn startup_wakes_nobody_after_an_unreadable_queued_session() -> Result<()> {
+    let (hub, _) = fixture().await?;
+    let (replay, sends) = recorder(&hub);
+    let turn_end = Utc::now();
+    hub.session(id(1), "idle", 0, "terminal", None).await?;
+    set_status(&hub, id(1), "idle", turn_end).await?;
+    message(&hub, id(1), turn_end - TimeDelta::minutes(1)).await?;
+    let barrier = BarrierOutcome {
+        settled: true,
+        session_recovery_safe: true,
+        queued_session_ids: vec!["not-a-session".to_owned()],
+        ..BarrierOutcome::fail_closed()
+    };
+    let result = replay
+        .run(
+            &FamilyContext::unconfigured(),
+            StepInput {
+                spawn: SpawnKind::FirstStart,
+                restart_horizon_ms: 0,
+                drain: None,
+                outcome: Some(&barrier),
+                barrier: None,
+                barrier_complete: Some(true),
+            },
+        )
+        .await;
+    assert!(matches!(result, Err(HookError::Ordinary { .. })));
+    assert!(sends.lock().unwrap().is_empty());
     Ok(())
 }
 
@@ -294,6 +487,62 @@ async fn startup_retries_deferral_and_notices_committed_after_an_earlier_wake() 
 }
 
 #[tokio::test]
+async fn active_wake_refreshes_and_retries_without_a_status_transition() -> Result<()> {
+    let (hub, fence) = fixture().await?;
+    let session = id(25);
+    hub.session(session, "active", 0, "terminal", None).await?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (delivered, mut deliveries) = tokio::sync::mpsc::unbounded_channel();
+    let dispatch: Arc<Dispatch> = Arc::new({
+        let events = Arc::clone(&events);
+        move |recipient| {
+            let events = Arc::clone(&events);
+            let delivered = delivered.clone();
+            Box::pin(async move {
+                assert_eq!(recipient, session);
+                let mut events = events.lock().unwrap();
+                let caught_up = events.last() == Some(&"refresh");
+                events.push("decision");
+                if caught_up {
+                    delivered.send(()).map_err(DomainError::internal)?;
+                    return Ok(LiveWake::Delivered(WakeMethod::Terminal));
+                }
+                Ok(LiveWake::Deferred(
+                    Some(WakeMethod::NextCallContext),
+                    "session_active",
+                ))
+            })
+        }
+    });
+    let replay = WakeReplay::new(Arc::clone(&hub.pool), LOCAL, dispatch).with_transcript_refresh(
+        {
+            let events = Arc::clone(&events);
+            move |recipient| {
+                let events = Arc::clone(&events);
+                Box::pin(async move {
+                    assert_eq!(recipient, session);
+                    events.lock().unwrap().push("refresh");
+                    Ok(())
+                })
+            }
+        },
+        config_channel(ConfigEpoch::unpublished()).0,
+    );
+    replay.open(fence).await?;
+    let outcomes = replay.dispatch(&[notice(&hub, session).await?]).await?;
+    assert!(!outcomes[0].delivered, "active turns defer the first wake");
+    let retried = tokio::time::timeout(Duration::from_secs(2), deliveries.recv()).await;
+    replay.close().await?;
+    assert_eq!(
+        retried.ok().flatten(),
+        Some(()),
+        "the deferred wake must retry after refresh"
+    );
+    assert_eq!(*events.lock().unwrap(), ["decision", "refresh", "decision"]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_notice_offered_after_the_startup_scan_is_replayed_once() -> Result<()> {
     let (hub, fence) = fixture().await?;
     let session = id(25);
@@ -301,7 +550,7 @@ async fn a_notice_offered_after_the_startup_scan_is_replayed_once() -> Result<()
     let (replay, sends) = recorder(&hub);
     let snapshot = fence
         .clone()
-        .scope(admission::recipients(&hub.pool, LOCAL))
+        .scope(admission::recipients(&hub.pool, LOCAL, false))
         .await?;
     assert!(snapshot.is_empty());
     let notice = notice(&hub, session).await?;

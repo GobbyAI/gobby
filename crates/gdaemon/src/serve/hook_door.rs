@@ -16,7 +16,7 @@ use gobby_chat::lifecycle::LifecyclePort;
 use gobby_core::bootstrap::RouteBackend;
 use gobby_core::domain_error::DomainError;
 use gobby_core::family::{ContextParts, Extensions, FamilyContext};
-use gobby_core::recovery_step::RecoveryRegistry;
+use gobby_core::recovery_step::{RecoveryRegistry, RecoverySlot, StepTiming};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::sessions::coordinator::SessionCoordinator;
 use gobby_sessions::activity_pulse::ActivityPulse;
@@ -29,6 +29,7 @@ use gobby_voice::attached::AttachedSpeech;
 use tokio::runtime::Handle;
 
 use crate::admin_lifecycle::ports::AdminLifecyclePorts;
+use crate::agent_tools::coordination_wait::{DeliveryWorker, NATIVE_CUT, WaitsOwner};
 use crate::front_door::hook_execution::lanes::{DoorLifecycle, Interactions, LaneHandles};
 use crate::front_door::hook_execution::registered_processor;
 use crate::front_door::hook_runtime::gateway_slot;
@@ -36,10 +37,12 @@ use crate::front_door::hook_runtime::hook_extensions::{
     HookDoor, HookExtensionInputs, hook_extensions_with_backend,
 };
 use crate::front_door::hook_runtime::observer_host::ObserverHost;
+use crate::front_door::sessions::TranscriptProcessorSlot;
 use crate::hold_open_interactions::ConversationLookup;
 use crate::hold_open_interactions::startup::{self, StartedInteractions, WebChatStart};
 use crate::hook_handlers::composer::provider_recovery::RecoveryJobs;
-use crate::hook_inbox_drain::{BARRIER_HARD_LIMIT, HubInboxDrain};
+use crate::hook_handoff_delivery::ProductionHandoff;
+use crate::hook_inbox_drain::HubInboxDrain;
 use crate::lifecycle::ownership::{ProcessorOwner, pending_interaction_cut};
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::dispatch::PreDispatch;
@@ -60,10 +63,8 @@ mod composer_ledger_tests;
 const TARGET: &str = "gobby.hooks";
 // The worker still has direct ingest callers. The cut is exercised only in isolated fixtures.
 const NATIVE_PROCESSOR_CUT: bool = false;
-
-/// The most shutdown waits for the allow audit to drain. The audit stops sooner at its own
-/// configured deadline (2 s unless set; allow_audit.rs:27).
-const AUDIT_DRAIN_BOUND: Duration = Duration::from_secs(5);
+// Preserve the bounded shutdown of held interactions independently of the allow audit.
+const HOLD_DRAIN_BOUND: Duration = Duration::from_secs(5);
 
 /// The composed door and the hub inbox drain its recovery step bound, kept by serve for the
 /// daemon's lifetime.
@@ -72,8 +73,10 @@ pub(super) struct ServedDoor {
     door: Option<HookDoor>,
     drain: Option<Arc<HubInboxDrain>>,
     processor: Option<Arc<Processor>>,
+    handoff_owner: Option<Arc<crate::hook_handoff_delivery::Owner>>,
     replay: Option<Arc<WakeReplay>>,
     holds: Option<Arc<WebChatStart>>,
+    waits: Option<DeliveryWorker>,
     /// Rebuilt by the drop for its one spawned shutdown.
     dropped: bool,
 }
@@ -88,7 +91,12 @@ impl Drop for ServedDoor {
         }
         let door = self.door.take();
         let replay = self.replay.take();
-        if door.is_none() && replay.is_none() && self.processor.is_none() {
+        if door.is_none()
+            && replay.is_none()
+            && self.processor.is_none()
+            && self.handoff_owner.is_none()
+            && self.waits.is_none()
+        {
             return;
         }
         let drain = self.drain.take();
@@ -97,8 +105,10 @@ impl Drop for ServedDoor {
                 door,
                 drain,
                 processor: self.processor.take(),
+                handoff_owner: self.handoff_owner.take(),
                 replay,
                 holds: self.holds.take(),
+                waits: self.waits.take(),
                 dropped: true,
             })));
         }
@@ -112,11 +122,21 @@ struct HookDoorHandoff(Mutex<Option<ServedDoor>>);
 /// Composes the hook door into `parts`, read through `ctx`, the context built from them.
 /// Without the hub pool, a UUID machine id, the user's home, the transcript host or the native
 /// tools slot the door stays unbound. A requested processor also refuses worker startup.
-pub(super) async fn install(ctx: &FamilyContext, parts: &mut ContextParts) {
-    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT).await;
+pub(super) async fn install(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    native_chat: bool,
+) -> std::io::Result<()> {
+    install_with_processor(ctx, parts, NATIVE_PROCESSOR_CUT, NATIVE_CUT, native_chat).await
 }
 
-async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, requested: bool) {
+async fn install_with_processor(
+    ctx: &FamilyContext,
+    parts: &mut ContextParts,
+    requested: bool,
+    waits: bool,
+    native_chat: bool,
+) -> std::io::Result<()> {
     let backend = if parts
         .extensions
         .get::<gateway_slot::GatewaySlot>()
@@ -133,8 +153,19 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
                 "native processor requires complete hook door inputs",
             ));
         }
-        return;
+        if waits {
+            parts.extensions.insert(WaitsOwner::Unavailable(
+                "coordination waits require complete hook door inputs",
+            ));
+        }
+        if native_chat {
+            return Err(std::io::Error::other(
+                "native chat needs the hook lifecycle port",
+            ));
+        }
+        return Ok(());
     };
+    let hub = inputs.hub;
     let mut handles = lane_handles(ctx, parts, &inputs);
     let mut composer_feed = None;
     let mut replay = None;
@@ -162,8 +193,16 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
         lane_drain = drain;
     });
     served.replay = replay;
+    if let Some(door) = &served.door {
+        lifecycle_feeds(ctx, parts, door);
+    }
+    if native_chat {
+        crate::chat_hosts::runtime::publish(ctx, parts)?;
+    }
     let hold_open_interactions = interactions(ctx, parts).await;
     served.holds = parts.extensions.get::<WebChatStart>();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let has_lane_handles = handles.is_some();
     if let Some(handles) = handles {
         parts
             .extensions
@@ -174,15 +213,54 @@ async fn install_with_processor(ctx: &FamilyContext, parts: &mut ContextParts, r
             ..handles
         });
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            crate::unhealthy_ports::install(&mut parts.extensions);
-            crate::codex_window_code::install::install(&mut parts.extensions);
-        }
+        crate::codex_window_code::install::install(&mut parts.extensions);
     }
-    if let Some(door) = &served.door {
-        lifecycle_feeds(ctx, parts, door);
-    }
+    publish_waits(&mut served, parts, hub, waits);
     publish_door(served, parts, native).await;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if has_lane_handles {
+        crate::unhealthy_ports::install(&mut parts.extensions);
+        crate::run_cleanup::install(&mut parts.extensions);
+    }
+    Ok(())
+}
+
+/// Starts the generation's coordination wait delivery before publishing its owner.
+fn publish_waits(
+    served: &mut ServedDoor,
+    parts: &mut ContextParts,
+    hub: uuid::Uuid,
+    requested: bool,
+) {
+    if !requested {
+        return;
+    }
+    let owner = match start_waits(parts, hub) {
+        Ok(worker) => {
+            served.waits = Some(worker);
+            WaitsOwner::Native
+        }
+        Err(reason) => WaitsOwner::Unavailable(reason),
+    };
+    parts.extensions.insert(owner);
+}
+
+fn start_waits(parts: &ContextParts, hub: uuid::Uuid) -> Result<DeliveryWorker, &'static str> {
+    let pool = parts
+        .serve_pool
+        .as_ref()
+        .ok_or("coordination waits require a serve pool")?;
+    if !pool.capture_fence().is_armed_for(pool) {
+        return Err("coordination waits require an armed serve pool");
+    }
+    let dispatcher = parts
+        .extensions
+        .get::<Arc<dyn WakeDispatcher>>()
+        .ok_or("coordination waits require a wake dispatcher")?;
+    DeliveryWorker::start(Arc::clone(pool), hub, Arc::clone(&*dispatcher)).map_err(|error| {
+        tracing::error!(target: TARGET, ?error, "coordination wait delivery did not start");
+        "coordination wait delivery did not start"
+    })
 }
 
 async fn publish_door(mut served: ServedDoor, parts: &mut ContextParts, native: bool) {
@@ -233,11 +311,16 @@ fn bind_wake_replay(
                 .await
         })
     });
-    let replay = Arc::new(WakeReplay::new(
-        Arc::clone(&inputs.pool),
-        inputs.hub,
-        dispatch,
-    ));
+    let replay = WakeReplay::new(Arc::clone(&inputs.pool), inputs.hub, dispatch);
+    let replay = if let Some(processor) = parts.extensions.get::<TranscriptProcessorSlot>() {
+        replay.with_transcript_refresh(
+            move |session| processor.refresh_for_wake(session),
+            ctx.config_publisher(),
+        )
+    } else {
+        replay
+    };
+    let replay = Arc::new(replay);
     if let Err(error) = replay.register(&registry) {
         tracing::warn!(target: TARGET, ?error, "native wake replay registration refused");
         return None;
@@ -274,7 +357,7 @@ fn bind_drain_consumers(
                 }
                 let pool = parts
                     .extensions
-                    .get::<crate::hook_inbox_drain::HookRecoveryPool>()
+                    .get::<crate::native_pools::ActiveLeasePool>()
                     .unwrap_or_default();
                 if let Err(error) = HubInboxDrain::register_classification(&registry, pool) {
                     tracing::warn!(target: TARGET, ?error, "native hook barrier classification registration refused");
@@ -288,8 +371,10 @@ fn bind_drain_consumers(
         door: Some(door),
         drain,
         processor: None,
+        handoff_owner: None,
         replay: None,
         holds: None,
+        waits: None,
         dropped: false,
     }
 }
@@ -437,7 +522,8 @@ fn terminal_handles(
         };
     #[cfg(unix)]
     if let Some(gate) = ctx.extension::<crate::terminal_tools::target_gate::NativeTargetGate>()
-        && !gate.attach_ledger(Arc::clone(&ledger))
+        && (!gate.attach_ledger(Arc::clone(&ledger))
+            || !gate.attach_attention(Arc::clone(&handles.attention)))
     {
         tracing::error!(target: TARGET, "Composer ledger already attached");
         return None;
@@ -497,7 +583,8 @@ fn lifecycle_feeds(ctx: &FamilyContext, parts: &mut ContextParts, door: &HookDoo
     let (Some(pool), Some(hub)) = (ctx.serve_pool(), hub) else {
         return;
     };
-    crate::completion_delivery::native::install(ctx, &parts.extensions, Arc::clone(&pool), hub);
+    crate::completion_delivery::native::install(ctx, &mut parts.extensions, Arc::clone(&pool), hub);
+    crate::expansion_runtime::install(ctx, &mut parts.extensions, Arc::clone(&pool), hub);
     crate::wake_host::install_restart_reconciliation(&parts.extensions);
     let port: Arc<dyn LifecyclePort> =
         Arc::new(DoorLifecycle::new(door.lifecycle_execution(), pool, hub));
@@ -523,6 +610,14 @@ async fn interactions_with(
     }
     let start = web_chat_start(ctx, parts);
     if let Some(start) = &start {
+        if let Some(slot) = parts
+            .extensions
+            .get::<crate::hold_open_interactions::answers::StartSlot>()
+            && slot.set(Arc::clone(start)).is_err()
+        {
+            tracing::warn!(target: TARGET, "web-chat start is already bound");
+            return None;
+        }
         parts.extensions.insert_shared(Arc::clone(start));
     }
     Some(Arc::new(StartedInteractions(start)))
@@ -580,13 +675,18 @@ pub(super) fn bind(ctx: &FamilyContext) -> Option<ServedDoor> {
     Some(served)
 }
 
-/// Once the doors have closed: ends the held interactions within the allow audit's own limit,
-/// drains that audit, then stops the hub's recovery. Logs
-/// counts only.
+/// Once the doors have closed: stops the coordination wait delivery while its wakes still
+/// work, ends the held interactions within the allow audit's own limit, drains that audit,
+/// then stops the hub's recovery. Logs counts only.
 pub(super) async fn shutdown(served: Option<ServedDoor>) {
     let Some(mut served) = served else {
         return;
     };
+    if let Some(waits) = served.waits.take()
+        && let Err(error) = waits.shutdown().await
+    {
+        tracing::error!(target: TARGET, %error, "coordination wait delivery did not stop");
+    }
     if let Some(replay) = served.replay.take()
         && let Err(error) = replay.close().await
     {
@@ -594,25 +694,32 @@ pub(super) async fn shutdown(served: Option<ServedDoor>) {
     }
     let drain = served.drain.take();
     if let Some(holds) = served.holds.take() {
-        let bound = served.door.as_ref().map_or(AUDIT_DRAIN_BOUND, |door| {
-            door.audit_timeout().min(AUDIT_DRAIN_BOUND)
+        let bound = served.door.as_ref().map_or(HOLD_DRAIN_BOUND, |door| {
+            door.audit_timeout().min(HOLD_DRAIN_BOUND)
         });
         holds.stop(bound).await;
     }
     if let Some(door) = served.door.take() {
-        let counts = door.shutdown_audit(AUDIT_DRAIN_BOUND).await;
-        tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
+        if let Some(bound) = door.audit_bound {
+            #[cfg(test)]
+            let _ = tests::OBSERVED_AUDIT_BOUND.try_with(|seen| seen.set(Some(bound)));
+            let counts = door.shutdown_audit(bound).await;
+            tracing::info!(target: TARGET, ?counts, "hook door allow audit drained");
+        }
         stop_recovery(drain).await;
     }
     if let Some(processor) = served.processor.take() {
         processor.stop().await;
+    }
+    if let Some(owner) = served.handoff_owner.take() {
+        owner.stop().await;
     }
 }
 
 /// Stops the hub inbox drain after the allow audit. Unbound: nothing to stop.
 async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
     if let Some(drain) = drain
-        && let Err(error) = drain.stop(BARRIER_HARD_LIMIT).await
+        && let Err(error) = drain.stop_for_shutdown().await
     {
         tracing::error!(target: TARGET, ?error, "hook inbox drain did not stop");
     }
@@ -622,7 +729,13 @@ async fn stop_recovery(drain: Option<Arc<HubInboxDrain>>) {
 mod tests;
 
 #[cfg(all(test, unix))]
+mod processor_registration_tests;
+
+#[cfg(all(test, unix))]
 mod processor_tests;
+
+#[cfg(all(test, unix))]
+mod waits_tests;
 
 fn processor_requested(parts: &ContextParts, backend: RouteBackend, requested: bool) -> bool {
     requested
@@ -649,8 +762,38 @@ async fn install_processor(
         return Err("native processor requires an armed hook door");
     }
     let processor = registered_processor(&mut parts.extensions, pool)?;
-    processor.start().await;
+    #[cfg(all(test, unix))]
+    let gate = parts
+        .extensions
+        .get::<processor_registration_tests::SnapshotGate>();
+    processor
+        .start_registered(pool, async {
+            #[cfg(all(test, unix))]
+            if let Some(gate) = gate {
+                gate.hold().await;
+            }
+        })
+        .await
+        .map_err(|_| "native processor registration snapshot unavailable")?;
     served.processor = Some(Arc::clone(&processor));
+    served.handoff_owner = parts.extensions.get();
+    // The last step that can fail: a refusal shuts the processor down before anything binds it.
+    if let Some(handoff) = parts.extensions.get::<ProductionHandoff>() {
+        parts
+            .extensions
+            .get::<RecoveryRegistry>()
+            .ok_or("native handoff recovery requires the recovery registry")?
+            .register(
+                "hooks",
+                RecoverySlot::DeadHandoffResume,
+                StepTiming::EveryStart,
+                handoff,
+            )
+            .map_err(|_| "native handoff recovery registration refused")?;
+    }
+    if let Some(slot) = parts.extensions.get::<TranscriptProcessorSlot>() {
+        slot.bind(&processor);
+    }
     parts.extensions.insert(ProcessorOwner::Native(processor));
     Ok(())
 }

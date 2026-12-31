@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gobby_core::files_home::{held_folder::HeldFolder, FilesHomeError};
 use serde_json::Value;
@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::operator::OperatorOutput;
 use super::operator_dispatch::OperatorContext;
 
+const SERVICES_DIRECTORY: &str = "services";
 const COMPOSE: &[u8] = include_bytes!("../../assets/install/docker-compose.services.yml");
 const POSTGRES: &[(&str, &[u8])] = &[
     (
@@ -72,7 +73,7 @@ pub(super) async fn install(
         .into_iter()
         .map(OsString::from)
         .collect();
-    arguments.push(context.gobby_home.join("services").into_os_string());
+    arguments.push(managed_services_assets(&context.gobby_home).into_os_string());
     if let Some(port) = port {
         arguments.extend(["--port".into(), port.to_string().into()]);
     }
@@ -111,6 +112,10 @@ pub(super) async fn status(
     }
 }
 
+pub(super) fn managed_services_assets(home: &Path) -> PathBuf {
+    home.join(SERVICES_DIRECTORY)
+}
+
 fn write_assets(path: &Path) -> Result<(), FilesHomeError> {
     let home = match HeldFolder::hold(path) {
         Err(FilesHomeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -120,7 +125,7 @@ fn write_assets(path: &Path) -> Result<(), FilesHomeError> {
         }
         result => result?,
     };
-    let services = folder(&home, OsStr::new("services"))?;
+    let services = folder(&home, OsStr::new(SERVICES_DIRECTORY))?;
     let postgres = folder(&services, OsStr::new("postgres-pgsearch"))?;
     let initdb = folder(&postgres, OsStr::new("initdb.d"))?;
     for (name, content) in POSTGRES {

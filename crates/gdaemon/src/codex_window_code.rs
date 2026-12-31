@@ -13,6 +13,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gobby_core::route_family::BoxFut;
 use gobby_ingress::adapter_execution::{AnswerNotice, LiveNotice};
 use gobby_ingress::sessions::seat_search::Seat;
@@ -41,7 +42,8 @@ const HOOK_MEMORY: Duration = Duration::from_secs(600);
 pub struct WindowLimits {
     /// How long a code may bind after it was made.
     pub lifetime: Duration,
-    /// How long the panes are searched after the answer went out.
+    /// How long the panes are searched after the answer went out. Codex shows the line only once
+    /// every hook of the prompt has ended. A code found after its lifetime binds nothing.
     pub search: Duration,
     /// Failed proofs in a row after which a thread gets no code until it starts again.
     pub failed_proofs: u32,
@@ -54,7 +56,7 @@ impl Default for WindowLimits {
     fn default() -> Self {
         Self {
             lifetime: Duration::from_secs(10),
-            search: Duration::from_secs(2),
+            search: Duration::from_secs(8),
             failed_proofs: 3,
             panes_at_once: 4,
             screen_lines: 400,
@@ -103,6 +105,8 @@ pub struct CodeOwner {
     pub session: Uuid,
     /// The shared host the thread runs on.
     pub host_pid: u32,
+    /// When the CLI raised the prompt that the code answers.
+    pub submitted_at: DateTime<Utc>,
 }
 
 /// One code, as it was printed.
@@ -243,6 +247,14 @@ pub enum LinkOutcome {
     Refused(LinkRefusal),
 }
 
+/// Settles the submit of the prompt that a code answered. The pane was unknown at the submit, so
+/// the composer ledger could not record it then.
+pub trait LinkedSubmit: Send + Sync {
+    /// `owner`'s prompt was entered in `terminal`, which its code has just linked. Nothing changes
+    /// once the session holds another terminal.
+    fn settle<'a>(&'a self, owner: &'a CodeOwner, terminal: Uuid) -> BoxFut<'a, ()>;
+}
+
 /// Prints codes and binds the panes that show them.
 pub struct WindowLinker {
     pub codes: WindowCodes,
@@ -250,6 +262,8 @@ pub struct WindowLinker {
     host: Arc<dyn RunHost>,
     windows: Arc<dyn HostWindows>,
     turn: Arc<dyn TurnProbe>,
+    /// Present only for the daemon that owns the native composer ledger.
+    submit: Option<Arc<dyn LinkedSubmit>>,
 }
 
 impl WindowLinker {
@@ -265,7 +279,22 @@ impl WindowLinker {
             host,
             windows,
             turn,
+            submit: None,
         }
+    }
+
+    /// Settles the linked prompt through `submit`.
+    pub fn with_linked_submit(self, submit: Arc<dyn LinkedSubmit>) -> Self {
+        Self {
+            submit: Some(submit),
+            ..self
+        }
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "memory-recovery-fixture"))]
+    pub fn settles_submits(&self) -> bool {
+        self.submit.is_some()
     }
 
     /// The line for the answer of `owner`'s prompt. The search starts once that answer is sent.
@@ -289,14 +318,28 @@ impl WindowLinker {
         match self.prove(code, limits).await {
             Ok(terminal) => {
                 self.codes.count(&code.owner.thread, |_| 0);
-                tracing::info!(%session, %terminal, "A printed code linked a Codex thread to its pane");
+                tracing::info!(
+                    target: "gobby.daemon",
+                    %session,
+                    %terminal,
+                    "A printed code linked a Codex thread to its pane"
+                );
+                // `prove` has committed the link, which the settlement reads and locks.
+                if let Some(submit) = &self.submit {
+                    submit.settle(&code.owner, terminal).await;
+                }
                 LinkOutcome::Bound(terminal)
             }
             Err(refusal) => {
                 if refusal != LinkRefusal::Bind(Refusal::HolderBusy) {
                     self.codes.count(&code.owner.thread, |failed| failed + 1);
                 }
-                tracing::info!(%session, ?refusal, "A printed code linked no pane");
+                tracing::info!(
+                    target: "gobby.daemon",
+                    %session,
+                    ?refusal,
+                    "A printed code linked no pane"
+                );
                 LinkOutcome::Refused(refusal)
             }
         }

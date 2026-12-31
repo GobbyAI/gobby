@@ -84,6 +84,16 @@ impl Carry {
     }
 }
 
+/// Holds the sessions of the runs a complete barrier left queued, before any slot that wakes
+/// (D-R3-24). An incomplete barrier leaves the earlier hold in place.
+fn hold_queued_sessions(host: Option<&NativeAttentionHost>, carry: Option<&Carry>) {
+    if let (Some(host), Some(carry)) = (host, carry)
+        && carry.complete
+    {
+        host.hold_turn_end_idle(carry.outcome.queued_session_ids.iter().cloned().collect());
+    }
+}
+
 /// Arms the wake host's restart policy after the restart step of round `order.n` succeeded,
 /// with the horizon and exclusions that step was sent, when its barrier was complete and its
 /// outcome safe. Any other slot or outcome leaves the policy as the round's start left it.
@@ -434,6 +444,7 @@ impl RecoveryDriver {
                 RecoverySlot::HookBarrierClassification => {
                     self.classification_slot(entry, channel, session, &mut order)
                         .await?;
+                    hold_queued_sessions(wake_host.as_deref(), order.carry.as_ref());
                 }
                 RecoverySlot::CronScheduler => {
                     self.cron_slot(entry, channel, session, &mut order).await?;

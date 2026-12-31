@@ -41,12 +41,12 @@ pub fn stop(request: &StopRequest<'_>) -> bool {
 /// [`stop`], which reaches the server through `processes`.
 pub fn stop_with(request: &StopRequest<'_>, processes: &dyn Processes) -> bool {
     if is_test_protected(request.environment) {
-        log::warn!("stop_ui_server called during test - skipping");
+        tracing::warn!("stop_ui_server called during test - skipping");
         return true;
     }
     stop_recorded(request, processes).unwrap_or_else(|error| {
         if !request.quiet {
-            log::debug!("Error stopping UI server: {error}");
+            tracing::debug!(target: "gobby.lifecycle.vite_process", error_kind = ?error.kind(), "Error stopping UI server");
         }
         false
     })
@@ -62,7 +62,7 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
     let record = match std::fs::read(pid_file::path(home)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if !quiet {
-                log::debug!("UI server not running (no PID file)");
+                tracing::debug!(target: "gobby.lifecycle.vite_process", "UI server not running (no PID file)");
             }
             return Ok(true);
         }
@@ -71,9 +71,9 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
     };
     let record = match record {
         Ok(record) => record,
-        Err(reason) => {
+        Err(_) => {
             if !quiet {
-                log::debug!("Error reading UI PID file: {reason}");
+                tracing::debug!(target: "gobby.lifecycle.vite_process", "Error reading UI PID file");
             }
             return processes.remove_pid_file(home).map(|()| true);
         }
@@ -84,7 +84,7 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
     let server = Found::new(processes, pid);
     if !processes.is_alive(pid) {
         if !quiet {
-            log::debug!("UI server not running (stale PID file with PID {pid})");
+            tracing::debug!(target: "gobby.lifecycle.vite_process", "UI server not running (stale PID file with PID {pid})");
         }
         return processes.remove_pid_file(home).map(|()| true);
     }
@@ -93,13 +93,15 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
     // (`src/gobby/cli/utils_ui.py:58-59`).
     if server.started.is_none() || !record.start_matches(server.started) {
         if !quiet {
-            log::warn!("Refusing to stop PID {pid} from ui.pid: process start time does not match");
+            tracing::warn!(
+                "Refusing to stop PID {pid} from ui.pid: process start time does not match"
+            );
         }
         return Ok(false);
     }
     if !is_ui_server(processes, pid, web_dir) {
         if !quiet {
-            log::warn!(
+            tracing::warn!(
                 "Refusing to stop PID {pid} from ui.pid: process identity does not match Gobby UI"
             );
         }
@@ -123,7 +125,7 @@ fn stop_recorded(request: &StopRequest<'_>, processes: &dyn Processes) -> io::Re
         result => result?,
     }
     if !quiet {
-        log::info!("Stopping UI server (PID {pid})");
+        tracing::info!(target: "gobby.lifecycle.vite_process", "Stopping UI server (PID {pid})");
     }
     for _ in 0..POLLS {
         processes.sleep(POLL);

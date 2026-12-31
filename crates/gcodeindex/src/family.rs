@@ -305,7 +305,7 @@ fn json_response<T: Serialize + ?Sized>(status: StatusCode, body: &T) -> Respons
 }
 
 fn graph_failure(operation: &str) -> Box<Response> {
-    log::error!("code_index: {operation} failed");
+    tracing::error!("code_index: {operation} failed");
     detail(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Code graph request failed",

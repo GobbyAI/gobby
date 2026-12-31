@@ -13,6 +13,8 @@ use crate::lifecycle::worker_ops::{OpError, WorkerOps};
 
 pub(crate) mod composition;
 pub(crate) mod owners;
+#[cfg(unix)]
+pub(crate) mod pane_refs;
 mod read_service;
 
 #[cfg_attr(

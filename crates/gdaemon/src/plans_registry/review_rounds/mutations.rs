@@ -14,7 +14,7 @@ use gobby_plans::validation::validate_implementation_structure;
 use serde_json::{Value, json};
 
 use super::access::{Caller, ReviewFile, block, file_error, invalid_path, require_project};
-use super::{Verb, row_id};
+use super::{ReviewRequest, Verb, row_id};
 
 fn fail(code: &'static str, message: &'static str) -> EvidenceError {
     EvidenceError::refusal(code, message)
@@ -118,17 +118,18 @@ pub(super) async fn derive_handoff(
 pub(super) async fn apply_handoff(
     pool: &Arc<Pool>,
     tx: &Transaction<'_>,
-    context: &ToolContext,
+    request: &ReviewRequest<'_>,
     caller: &Caller,
     args: &Value,
     guard: &mut Option<Arc<PlanFolder>>,
 ) -> Result<Value, EvidenceError> {
+    let context = request.context;
     let stored = {
         let file = handoff_file(tx, context, caller, args).await?;
         PlanFolder::stored_path(&file.relative)
     };
     store::lock_plan(tx, caller.project, &stored.to_string_lossy()).await?;
-    let caller = Caller::admit_for_publication(tx, context).await?;
+    let caller = Caller::admit_for_publication(tx, request).await?;
     let file = handoff_file(tx, context, &caller, args).await?;
     if PlanFolder::stored_path(&file.relative) != stored {
         return Err(invalid_path());
@@ -221,21 +222,27 @@ fn check_seat(
 
 async fn admitted_apply(
     tx: &Transaction<'_>,
-    context: &ToolContext,
+    request: &ReviewRequest<'_>,
     args: &Value,
 ) -> Result<(ReviewEvidence, ReviewFile), EvidenceError> {
-    let caller = Caller::admit(tx, context).await?;
+    let caller = Caller::admit(tx, request).await?;
     let id = row_id(args)?;
     let record = store::evidence(tx, caller.project, id, false).await?;
     store::lock_plan(tx, caller.project, &record.plan_path).await?;
-    let caller = Caller::admit_for_publication(tx, context).await?;
+    let caller = Caller::admit_for_publication(tx, request).await?;
     let record = store::evidence(tx, caller.project, id, true).await?;
     if !record.live() {
         return Err(fail("evidence_replay", "evidence row is no longer live"));
     }
     check_seat(&record, &caller, true)?;
-    let file =
-        ReviewFile::for_evidence(tx, context, &caller, &record, args["plan_path"].as_str()).await?;
+    let file = ReviewFile::for_evidence(
+        tx,
+        request.context,
+        &caller,
+        &record,
+        args["plan_path"].as_str(),
+    )
+    .await?;
     Ok((record, file))
 }
 
@@ -300,12 +307,12 @@ enum Preparation {
 
 async fn prepare_intent(
     tx: &Transaction<'_>,
-    context: &ToolContext,
+    request: &ReviewRequest<'_>,
     args: &Value,
     digest: &str,
     payload: &Value,
 ) -> Result<Preparation, EvidenceError> {
-    let (record, file) = admitted_apply(tx, context, args).await?;
+    let (record, file) = admitted_apply(tx, request, args).await?;
     if let Some(result) = match_intent(&record, digest, payload)? {
         return Ok(Preparation::Applied(result));
     }
@@ -358,7 +365,7 @@ async fn prepare_intent(
 
 pub(super) async fn apply_review_manifest(
     pool: &Arc<Pool>,
-    context: &ToolContext,
+    request: &ReviewRequest<'_>,
     args: &Value,
 ) -> Result<Value, EvidenceError> {
     let fence = pool.effective_capture();
@@ -367,7 +374,7 @@ pub(super) async fn apply_review_manifest(
     let preparation = fence
         .clone()
         .scope(pool.fenced_transaction(None, async |tx| {
-            prepare_intent(tx, context, args, &digest, payload).await
+            prepare_intent(tx, request, args, &digest, payload).await
         }))
         .await?;
     match preparation {
@@ -378,7 +385,7 @@ pub(super) async fn apply_review_manifest(
     }
 
     fence.clone().scope(pool.fenced_transaction(None, async |tx| {
-        let (record, file) = admitted_apply(tx, context, args).await?;
+        let (record, file) = admitted_apply(tx, request, args).await?;
         if let Some(result) = match_intent(&record, &digest, payload)? {
             return Ok(json!({"ok": true, "result": result}));
         }
@@ -463,13 +470,14 @@ pub(super) fn render_changelog(
 pub(super) async fn write_review(
     pool: &Arc<Pool>,
     tx: &Transaction<'_>,
-    context: &ToolContext,
+    request: &ReviewRequest<'_>,
     record: &ReviewEvidence,
     verb: Verb,
     args: &Value,
     guard: &mut Option<Arc<PlanFolder>>,
 ) -> Result<Value, EvidenceError> {
-    let caller = Caller::admit_for_publication(tx, context).await?;
+    let context = request.context;
+    let caller = Caller::admit_for_publication(tx, request).await?;
     check_seat(record, &caller, false)?;
     let file = ReviewFile::for_evidence(tx, context, &caller, record, None).await?;
     *guard = Some(Arc::clone(&file.folder));

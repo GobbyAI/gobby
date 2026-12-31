@@ -148,6 +148,31 @@ pub async fn mark_exited_in(
         == 1)
 }
 
+/// Record the prepared process of the launch attempt `attempt` while its row is pending.
+/// Returns `true` if the terminal row changed.
+pub(crate) async fn record_process_in(
+    tx: &Transaction<'_>,
+    attempt: &Terminal,
+    process: &Value,
+) -> Result<bool, RepositoryError> {
+    Ok(tx
+        .execute(
+            "UPDATE terminals SET process=$2::text::jsonb, updated_at=now()
+             WHERE id=$1::text::uuid AND state='pending' AND backend='native'
+             AND attempt_generation=$3 AND attempt_started_at=$4::text::timestamptz
+             AND spawn_key IS NOT DISTINCT FROM $5",
+            &[
+                &attempt.id.to_string(),
+                &process.to_string(),
+                &attempt.attempt_generation,
+                &attempt.attempt_started_at.to_rfc3339(),
+                &attempt.spawn_key,
+            ],
+        )
+        .await?
+        == 1)
+}
+
 /// Promote a pending terminal to live with its native identity in the caller's transaction,
 /// as `promote_to_live` does in `src/gobby/storage/terminal_settlement.py`. The locator holds
 /// only `host_terminal_id`. Returns `true` if the terminal row changed.
@@ -173,6 +198,17 @@ pub async fn promote_live_in(
         )
         .await?
         == 1)
+}
+
+/// Locks an agent run. Run writers lock the run before its terminal, so whoever settles a
+/// terminal together with its run takes this lock first.
+pub(crate) async fn lock_run(tx: &Transaction<'_>, run: Uuid) -> Result<(), RepositoryError> {
+    tx.query_opt(
+        "SELECT 1 FROM agent_runs WHERE id=$1::text::uuid FOR UPDATE",
+        &[&run.to_string()],
+    )
+    .await?;
+    Ok(())
 }
 
 pub async fn get_for_update(

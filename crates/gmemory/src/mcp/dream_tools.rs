@@ -103,7 +103,7 @@ pub(crate) async fn dispatch(
         DreamTool::Status => {
             let RunArgs { run_id } = parse(arguments)?;
             match service.status(run_id).await {
-                Ok(Some(run)) => Ok(status_payload(run)),
+                Ok(Some(run)) => Ok(status_payload(run, false)),
                 Ok(None) => Ok(missing_run(run_id)),
                 Err(_) => Err(failed("Could not read memory dream run")),
             }

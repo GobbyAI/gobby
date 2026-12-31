@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::time::{timeout, Instant};
 
-use super::{unanswered, OperatorClient};
+use super::{unanswered, LocalListenerError, OperatorClient};
 use crate::command::CommandError;
 
 /// A longer body of a success is dropped. A daemon's account of itself is far shorter.
@@ -42,12 +42,18 @@ impl OperatorClient {
     /// Sends one GET, whose connection and answer together take at most `deadline`.
     pub async fn probe(&self, path: &[&str], deadline: Duration) -> Probe {
         let started = Instant::now();
-        let response = match self
-            .exchange(Method::GET, path, &[], None, None, deadline)
-            .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
+        match self.verify_local_listener().await {
+            Ok(()) => {}
+            Err(LocalListenerError::Refused) => return Probe::Refused,
+            Err(error) => return Probe::Unanswered(error.into()),
+        }
+        let request = match self.request_builder(Method::GET, path, &[], None, None, deadline) {
+            Ok(request) => request,
+            Err(error) => return Probe::Unanswered(error),
+        };
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
                 let left = deadline.saturating_sub(started.elapsed());
                 let absent =
                     refused(&error) && timeout(left, self.is_absent()).await.unwrap_or(false);
@@ -57,7 +63,6 @@ impl OperatorClient {
                     Probe::Unanswered(unanswered(&error))
                 };
             }
-            Err(error) => return Probe::Unanswered(error),
         };
         let status = response.status();
         match Self::read_body(response, MAX_BODY).await {

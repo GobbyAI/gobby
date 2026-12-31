@@ -107,6 +107,7 @@ impl Checkouts {
             pool.capture_fence(),
             read_run(pool, RUN).await?,
             None,
+            gobby_core::config::plan_file_limit::effective(None),
         )
         .await
     }
@@ -130,7 +131,14 @@ impl Checkouts {
         drop(client);
         let run = read_run(pool, RUN).await?;
         let parent = parent_task(pool, PROJECT, TASK).await?;
-        let source = read_source(pool, MACHINE, &run, &parent).await?;
+        let source = read_source(
+            pool,
+            MACHINE,
+            &run,
+            &parent,
+            gobby_core::config::plan_file_limit::effective(None),
+        )
+        .await?;
         Ok((run, source))
     }
 
@@ -374,6 +382,43 @@ async fn bound_worktree_on_another_machine_cannot_recover() -> Result<()> {
     drop(client);
     checkouts.assert_refused().await?;
     assert_eq!(fs::read_to_string(checkouts.fixture.plan_path())?, ORIGINAL);
+    Ok(())
+}
+
+/// The model path and a plan with its own manifest store the compiled spec directly.
+#[tokio::test]
+async fn direct_store_logs_the_completed_compile_once() -> Result<()> {
+    let checkouts = Checkouts::new().await?;
+    let fixture = &checkouts.fixture;
+    let pool = &fixture.pool;
+    let (run, _) = checkouts.unprepared_source().await?;
+    let (_sender, cancelled) = watch::channel(false);
+    let checks = CompileChecks {
+        spec: fixture.prepared.compiled_spec.clone(),
+        validation: fixture.prepared.compile_validation.clone(),
+        qa: fixture.prepared.expansion_qa.clone(),
+    };
+    for _ in 0..2 {
+        let stored = store_compile(
+            pool,
+            &run,
+            pool.capture_fence(),
+            &cancelled,
+            None,
+            &checks,
+            None,
+        )
+        .await?;
+        assert_eq!(stored.status, ExpansionStatus::Compiled);
+        assert_eq!(
+            fixture.logs().await?,
+            [json!([
+                "info",
+                "Expansion compile completed",
+                {"task_count": 1, "phase_count": 1},
+            ])]
+        );
+    }
     Ok(())
 }
 

@@ -134,6 +134,12 @@ pub async fn replay(
     expected_sha256: &str,
     cancel: &CancelSignal,
 ) -> Result<(), String> {
+    apply(runner, target, prepare(globals, expected_sha256)?, cancel).await
+}
+
+pub(super) struct PreparedGlobals(std::fs::File);
+
+pub(super) fn prepare(globals: &Path, expected_sha256: &str) -> Result<PreparedGlobals, String> {
     let mut script = Vec::new();
     open_regular_binary(globals)
         .and_then(|mut file| file.read_to_end(&mut script))
@@ -149,13 +155,22 @@ pub async fn replay(
     let script = replayable(&without_passwords(&script)?);
 
     // Without a name, and the passwords are gone already.
-    let input = tempfile::tempfile()
+    tempfile::tempfile()
         .and_then(|mut file| {
             file.write_all(script.as_bytes())?;
             file.rewind()?;
             Ok(file)
         })
-        .map_err(|error| format!("PostgreSQL globals cannot be prepared: {error}"))?;
+        .map(PreparedGlobals)
+        .map_err(|error| format!("PostgreSQL globals cannot be prepared: {error}"))
+}
+
+pub(super) async fn apply(
+    runner: &PostgresBackup,
+    target: &Target,
+    prepared: PreparedGlobals,
+    cancel: &CancelSignal,
+) -> Result<(), String> {
     let (user, _) = account(target)?;
     let args = [
         "exec",
@@ -171,7 +186,16 @@ pub async fn replay(
     ];
     let limit = runner.dump_limit()?;
     runner
-        .exec(&runner.docker()?, &args, limit, cancel, Some(input), None)
+        .exec(
+            &runner.docker()?,
+            &args,
+            limit,
+            cancel,
+            Some(prepared.0),
+            None,
+        )
         .await
-        .map_err(|failure| failure.shown("Docker psql globals restore"))
+        .map_err(|failure| {
+            failure.shown_for_database("Docker psql globals restore", &target.database_url)
+        })
 }

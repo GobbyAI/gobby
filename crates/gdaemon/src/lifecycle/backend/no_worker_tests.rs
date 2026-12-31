@@ -1,8 +1,14 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use gobby_core::recovery_step::{Reached, RecoverySlot};
+use gobby_core::family::FamilyContext;
+use gobby_core::family::lifecycle::HookError;
+use gobby_core::recovery_step::{
+    NativeRecoveryStep, Reached, RecoveryProgress, RecoveryRegistry, RecoverySlot, StepInput,
+    StepOutput, StepTiming,
+};
+use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use tokio::sync::{Notify, watch};
 use tokio::task::yield_now;
@@ -14,6 +20,8 @@ use super::{
 };
 use crate::lease::LeaseState;
 use crate::lifecycle::backend::{BackendSupervisor, SupervisorExit};
+use crate::lifecycle::recovery::driver::RecoveryDriver;
+use crate::lifecycle::recovery::{SlotOwner, SlotSpec};
 use crate::lifecycle::worker_handshake::RunnerMode;
 use crate::periodic::{
     GroupOrigin, GroupSpec, NativeFuture, NativeOutcome, NativeStep, NativeStop, Registry,
@@ -105,6 +113,46 @@ async fn advance_and_settle(duration: Duration) {
     for _ in 0..8 {
         yield_now().await;
     }
+}
+
+fn trace_refusal(rig: &Rig, epoch: i64) -> String {
+    // Keep callsite interest correct when another test reaches the warning on a parallel thread.
+    let _rebuild_all = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let file = tempfile::NamedTempFile::new().expect("isolated warning log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(
+            file.reopen().expect("fixture log writer"),
+        ))
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(!rig.attach(GENERATION, Some(epoch), &[], false));
+    });
+    std::fs::read_to_string(file.path()).expect("captured refusal")
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_attachment_warns_when_the_fence_epoch_does_not_match() {
+    let rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
+    rig.start().await;
+    let log = trace_refusal(&rig, EPOCH - 1);
+    advance_and_settle(2 * BOUND).await;
+    assert_eq!(rig.probe.runs(), 0);
+    rig.end().await;
+    assert!(log.contains("no-worker native recovery attachment refused"));
+    assert!(log.contains("reason=\"fence epoch does not match\""));
+    assert!(log.contains(&format!("generation={GENERATION}")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_attachment_warns_when_the_periodic_driver_is_missing() {
+    let rig = Rig::new(RunnerMode::Rust, vec![group(NATIVE_GROUP, vec![])]);
+    let log = trace_refusal(&rig, EPOCH);
+    advance_and_settle(2 * BOUND).await;
+    assert_eq!(rig.probe.runs(), 0);
+    assert!(log.contains("no-worker native recovery attachment refused"));
+    assert!(log.contains("reason=\"periodic driver missing\""));
+    assert!(log.contains(&format!("generation={GENERATION}")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -389,6 +437,124 @@ async fn only_the_final_outcome_admits_eligible_groups() {
         assert!(!statuses.group(withheld).unwrap().enabled, "{withheld}");
     }
     rig.end().await;
+}
+
+struct DreamReadiness {
+    configured: AtomicBool,
+    calls: AtomicUsize,
+}
+
+impl NativeRecoveryStep for DreamReadiness {
+    fn run<'a>(
+        &'a self,
+        _: &'a FamilyContext,
+        _: StepInput<'a>,
+    ) -> BoxFut<'a, Result<StepOutput, HookError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.configured.load(Ordering::SeqCst) {
+                return Err(HookError::Ordinary {
+                    message: "Dream fixture config unavailable".into(),
+                });
+            }
+            Ok(StepOutput::Done)
+        })
+    }
+}
+
+#[tokio::test]
+async fn periodic_work_runs_before_optional_dream_recovery_retries() -> anyhow::Result<()> {
+    use crate::startup::gate::tests::hub::hub_case;
+    use RecoverySlot::MemoryDreamReconcile;
+    use gobby_core::bootstrap::RunMode;
+
+    const ORDER: &[SlotSpec] = &[SlotSpec {
+        slot: MemoryDreamReconcile,
+        python_op: None,
+        owner: SlotOwner::R3,
+        census: &[],
+        hub_only: false,
+        node_only: false,
+    }];
+
+    hub_case(async |hub| {
+        let mut lease = hub.lease()?;
+        anyhow::ensure!(lease.try_acquire().await?, "fixture must hold the lease");
+        let fence = lease.write_fence().expect("held lease fence");
+        tokio::time::pause();
+
+        for stop_before_retry in [false, true] {
+            let mut rig = Rig::new(RunnerMode::Rust, vec![group("general", vec![])]);
+            let step = Arc::new(DreamReadiness {
+                configured: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+            });
+            let registry = RecoveryRegistry::default();
+            registry
+                .register(
+                    "fixture-memory",
+                    MemoryDreamReconcile,
+                    StepTiming::EveryStart,
+                    step.clone(),
+                )
+                .expect("register the fixture Dream recovery step");
+            let progress = RecoveryProgress::new();
+            rig.supervisor.fence = Some(fence.clone());
+            rig.supervisor.loss = Some(lease.loss());
+            rig.supervisor = rig.supervisor.with_recovery(Arc::new(RecoveryDriver::new(
+                ORDER,
+                registry.freeze(),
+                Vec::new(),
+                FamilyContext::unconfigured(),
+                progress.clone(),
+                RunMode::Standalone,
+                0,
+            )));
+            rig.start().await;
+
+            let (stop, stopped) = watch::channel(false);
+            let observe = async {
+                assert!(
+                    wait_until(BOUND / 2, || rig.probe.runs() == 1).await,
+                    "periodic work must run before the first Dream retry"
+                );
+                let first = progress.current();
+                assert!(first.complete);
+                assert_eq!(first.failed, [MemoryDreamReconcile]);
+                assert!(!first.succeeded.contains(&MemoryDreamReconcile));
+                assert_eq!(step.calls.load(Ordering::SeqCst), 1);
+                if stop_before_retry {
+                    stop.send_replace(true);
+                }
+                step.configured.store(true, Ordering::SeqCst);
+                first.spawn
+            };
+            let (outcome, generation) = tokio::join!(
+                timeout(2 * BOUND, rig.supervisor.recover_without_worker(stopped)),
+                observe,
+            );
+            let outcome = outcome
+                .expect("bounded recovery")
+                .expect("ordinary failure");
+            if stop_before_retry {
+                assert!(outcome.is_none());
+                assert_eq!(step.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(progress.current().failed, [MemoryDreamReconcile]);
+            } else {
+                let outcome = outcome.expect("Dream reconciled");
+                assert_eq!(outcome.generation(), generation);
+                assert!(outcome.succeeded().contains(&MemoryDreamReconcile));
+                assert!(outcome.failed().is_empty());
+                assert_eq!(step.calls.load(Ordering::SeqCst), 2);
+            }
+            assert_eq!(rig.probe.runs(), 1);
+            rig.end().await;
+        }
+        tokio::time::resume();
+        lease.release().await?;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]

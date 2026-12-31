@@ -48,6 +48,27 @@ const ROLLBACK_CLEANUP: Duration = Duration::from_secs(1);
 /// relation lock, so pipelined ahead of a prepare it bounds that Parse's own lock wait. A spent
 /// deadline refuses.
 fn bounds_until(deadline: Instant, settings: &[&str]) -> Result<String, TransactionError> {
+    set_each(deadline, settings, |setting, millis| {
+        format!("SET LOCAL {setting} = '{millis}ms'")
+    })
+}
+
+/// [`bounds_until`] that leaves a setting the caller made tighter: the server compares each with
+/// the time left, and 0, which is no limit, is never the tighter one.
+fn bounds_unless_tighter(deadline: Instant, settings: &[&str]) -> Result<String, TransactionError> {
+    set_each(deadline, settings, |setting, millis| {
+        format!(
+            "SELECT set_config('{setting}', '{millis}ms', true)
+             WHERE current_setting('{setting}')::interval NOT BETWEEN '1ms' AND '{millis}ms'"
+        )
+    })
+}
+
+fn set_each(
+    deadline: Instant,
+    settings: &[&str],
+    set: impl Fn(&str, u128) -> String,
+) -> Result<String, TransactionError> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return Err(TransactionError::DeadlinePassed);
@@ -55,7 +76,7 @@ fn bounds_until(deadline: Instant, settings: &[&str]) -> Result<String, Transact
     let millis = left.as_millis().max(1);
     let sets: Vec<String> = settings
         .iter()
-        .map(|setting| format!("SET LOCAL {setting} = '{millis}ms'"))
+        .map(|setting| set(setting, millis))
         .collect();
     Ok(sets.join("; "))
 }
@@ -118,6 +139,19 @@ pub enum TransactionError {
 }
 
 impl TransactionError {
+    /// A lock, statement or `COMMIT` took longer than it may, on the client or the server. After
+    /// [`Self::IndeterminateCommitTimeout`] the write may have been stored all the same.
+    pub fn timed_out(&self) -> bool {
+        match self {
+            Self::DeadlinePassed | Self::IndeterminateCommitTimeout => true,
+            Self::Server(error) => matches!(
+                error.code(),
+                Some(&SqlState::LOCK_NOT_AVAILABLE | &SqlState::QUERY_CANCELED)
+            ),
+            _ => false,
+        }
+    }
+
     /// Classify a transaction failure without formatting database or pool error payloads.
     pub fn log_class(&self) -> &'static str {
         match self {
@@ -151,8 +185,12 @@ pub struct Transaction<'c> {
     callbacks: Mutex<Vec<Callback>>,
     /// Set inside [`Pool::transaction_until`]'s closure: each statement, lock and the `COMMIT`
     /// first refuse once it is spent, and each statement is sent with the time left as its
-    /// `lock_timeout` and `statement_timeout`.
+    /// `lock_timeout` and `statement_timeout`. A [`FenceCapture`]'s limit sets it too.
+    ///
+    /// [`FenceCapture`]: super::FenceCapture
     statement_deadline: Option<Instant>,
+    /// The deadline is a capture's limit, so a tighter timeout of the caller's stays in force.
+    limited: bool,
 }
 
 /// A nested SQL scope inside a checked pool transaction.
@@ -160,6 +198,8 @@ pub struct Savepoint<'c> {
     inner: deadpool_postgres::Transaction<'c>,
     failed: AtomicBool,
     fatal: AtomicBool,
+    /// The end of the limit its transaction runs under, if any.
+    limit: Option<Instant>,
 }
 
 impl Savepoint<'_> {
@@ -169,7 +209,8 @@ impl Savepoint<'_> {
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, TransactionError> {
-        self.record(self.inner.query(statement, params).await)
+        let prepared = self.prepare(statement).await?;
+        self.record(self.inner.query(&prepared, params).await)
     }
 
     /// Query for at most one row inside the savepoint.
@@ -178,7 +219,8 @@ impl Savepoint<'_> {
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, TransactionError> {
-        self.record(self.inner.query_opt(statement, params).await)
+        let prepared = self.prepare(statement).await?;
+        self.record(self.inner.query_opt(&prepared, params).await)
     }
 
     /// Execute a statement inside the savepoint.
@@ -187,7 +229,24 @@ impl Savepoint<'_> {
         statement: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, TransactionError> {
-        self.record(self.inner.execute(statement, params).await)
+        let prepared = self.prepare(statement).await?;
+        self.record(self.inner.execute(&prepared, params).await)
+    }
+
+    /// `statement` prepared, with the time left set ahead of its Parse and again ahead of its run.
+    async fn prepare(&self, statement: &str) -> Result<Statement, TransactionError> {
+        self.set_limit().await?;
+        let prepared = self.record(self.inner.prepare(statement).await)?;
+        self.set_limit().await?;
+        Ok(prepared)
+    }
+
+    async fn set_limit(&self) -> Result<(), TransactionError> {
+        let Some(limit) = self.limit else {
+            return Ok(());
+        };
+        let bounds = bounds_unless_tighter(limit, STATEMENT_BOUNDS)?;
+        self.record(self.inner.batch_execute(&bounds).await)
     }
 
     fn record<T>(&self, result: Result<T, tokio_postgres::Error>) -> Result<T, TransactionError> {
@@ -233,6 +292,7 @@ impl Transaction<'_> {
                 inner: self.inner.savepoint(SAVEPOINT_NAME).await?,
                 failed: AtomicBool::default(),
                 fatal: AtomicBool::default(),
+                limit: self.statement_deadline.filter(|_| self.limited),
             };
             let outcome = body(&child).await;
             let failed = child.failed.into_inner();
@@ -334,14 +394,22 @@ impl Transaction<'_> {
         statement: &str,
         run: impl AsyncFnOnce(&Statement) -> Result<T, tokio_postgres::Error>,
     ) -> Result<T, TransactionError> {
-        let bounds = bounds_until(deadline, STATEMENT_BOUNDS)?;
+        let bounds = self.bounds(deadline, STATEMENT_BOUNDS)?;
         let prepared = self.prepare_bounded(&bounds, statement).await?;
-        let bounds = bounds_until(deadline, STATEMENT_BOUNDS)?;
+        let bounds = self.bounds(deadline, STATEMENT_BOUNDS)?;
         let (bounded, outcome) = tokio::join!(self.inner.batch_execute(&bounds), run(&prepared));
         let bounded = self.record(bounded);
         let outcome = self.record(outcome);
         bounded?;
         outcome
+    }
+
+    fn bounds(&self, deadline: Instant, settings: &[&str]) -> Result<String, TransactionError> {
+        if self.limited {
+            bounds_unless_tighter(deadline, settings)
+        } else {
+            bounds_until(deadline, settings)
+        }
     }
 
     /// `statement` prepared with `bounds` pipelined ahead of it, so the server bounds the Parse
@@ -397,7 +465,7 @@ impl Transaction<'_> {
                 self.record(self.inner.prepare_cached(&prelude.epoch).await)?,
             ),
             Some(deadline) => {
-                let bound = bounds_until(deadline, LOCK_BOUND)?;
+                let bound = self.bounds(deadline, LOCK_BOUND)?;
                 let (bounded, lock, epoch) = tokio::join!(
                     self.inner.batch_execute(&bound),
                     self.inner.prepare_cached(&prelude.lock),
@@ -410,7 +478,7 @@ impl Transaction<'_> {
                 (lock?, epoch?)
             }
         };
-        let bound = deadline.map(|deadline| bounds_until(deadline, LOCK_BOUND));
+        let bound = deadline.map(|deadline| self.bounds(deadline, LOCK_BOUND));
         let bound = bound.transpose()?;
         let key: [&(dyn ToSql + Sync); 1] = [&fence.key()];
         let token: [&(dyn ToSql + Sync); 1] = [&fence.token()];
@@ -442,9 +510,9 @@ impl Transaction<'_> {
     /// its `lock_timeout` leads the prepare, then is measured again and pipelined right ahead
     /// of the lock.
     async fn lock_key_until(&self, key: &str, deadline: Instant) -> Result<(), TransactionError> {
-        let bound = bounds_until(deadline, LOCK_BOUND)?;
+        let bound = self.bounds(deadline, LOCK_BOUND)?;
         let lock = self.prepare_bounded(&bound, ADVISORY_LOCK).await?;
-        let bound = bounds_until(deadline, LOCK_BOUND)?;
+        let bound = self.bounds(deadline, LOCK_BOUND)?;
         let params: [&(dyn ToSql + Sync); 1] = [&key];
         let (bounded, locked) = tokio::join!(
             self.inner.batch_execute(&bound),
@@ -639,7 +707,9 @@ impl Pool {
         E: From<TransactionError>,
     {
         self.transaction_inner(None, Some(deadline), None, lock, false, async |txn| {
-            txn.statement_deadline = Some(deadline);
+            // The limit in force may end it earlier.
+            let limit = txn.statement_deadline.unwrap_or(deadline);
+            txn.statement_deadline = Some(limit.min(deadline));
             f(&*txn).await
         })
         .await
@@ -708,14 +778,9 @@ impl Pool {
             self.note_refused();
             return Err(TransactionError::from(StaleAuthority::revoked()).into());
         }
-        // Armed from its checkout, as every guarded transaction is.
-        let mut checkout = Checkout {
-            object: None,
-            armed: true,
-        };
-        let object = checkout
-            .object
-            .insert(self.get().await.map_err(TransactionError::from)?);
+        let mut object = self.get().await.map_err(TransactionError::from)?;
+        // From its checkout, as every guarded transaction is armed.
+        object.unsettled = true;
         let transaction = Transaction {
             inner: object
                 .build_transaction()
@@ -728,6 +793,7 @@ impl Pool {
             locks: Mutex::default(),
             callbacks: Mutex::default(),
             statement_deadline: None,
+            limited: false,
         };
         // Establish the database snapshot before lending it to the callback.
         let outcome = match transaction.query_one("SELECT 1", &[]).await {
@@ -741,7 +807,11 @@ impl Pool {
         } else {
             outcome
         };
-        let Transaction { inner, .. } = transaction;
+        let inner = {
+            // What else it holds ends here, so its connection can be marked settled below.
+            let ended = transaction;
+            ended.inner
+        };
 
         let value = match outcome {
             Ok(value) => value,
@@ -749,7 +819,7 @@ impl Pool {
                 #[cfg(test)]
                 self.pause_at_rollback_gate().await;
                 if inner.rollback().await.is_ok() {
-                    checkout.armed = false;
+                    object.unsettled = false;
                 }
                 return Err(error);
             }
@@ -760,12 +830,12 @@ impl Pool {
                 .and_then(DbError::parsed_severity)
                 .map(|severity| severity.to_string());
             if is_definite_commit_rejection(error.code(), severity.as_deref()) {
-                checkout.armed = false;
+                object.unsettled = false;
                 return Err(TransactionError::Server(error).into());
             }
             return Err(TransactionError::IndeterminateCommit(error).into());
         }
-        checkout.armed = false;
+        object.unsettled = false;
         Ok(value)
     }
 
@@ -816,9 +886,12 @@ impl Pool {
     {
         // Bound before the checkout wait: work admitted under one binding keeps it.
         let fence = self.bound_fence(fence_required)?;
+        let (turn, deadline) = self.turn(deadline)?;
         // The checkout drops at the end of this block, after everything that
         // borrows it, so the callbacks run with the connection back in the pool.
         let (value, callbacks) = {
+            let turn = turn;
+            let limit = turn.deadline();
             // A callback can return a finalization permit. On an ambiguous COMMIT,
             // discard the checkout before releasing that permit.
             let mut value = None;
@@ -829,10 +902,10 @@ impl Pool {
                 armed: true,
             };
             let checked_out = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, self.get())
+                Some(deadline) => tokio::time::timeout_at(deadline, self.checkout())
                     .await
                     .map_err(|_| TransactionError::DeadlinePassed)?,
-                None => self.get().await,
+                None => self.checkout().await,
             };
             let object = checkout
                 .object
@@ -840,6 +913,7 @@ impl Pool {
             let terms = Terms {
                 local,
                 deadline,
+                limit,
                 finalization,
                 fence,
                 lock,

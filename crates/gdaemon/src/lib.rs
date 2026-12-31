@@ -12,10 +12,12 @@ pub mod agent_spawn_http;
 pub mod agent_spawn_preview;
 mod agent_tools;
 pub mod feedback_tools;
+pub mod review_launch;
 pub use agent_tools::coordination_wait;
 #[cfg(unix)]
 pub mod agy_activation;
 pub use agent_tools::install_assignment_notifier;
+mod active_config;
 pub mod agent_workspace_maintenance;
 pub mod agent_workspaces;
 pub mod ai_transport;
@@ -86,6 +88,7 @@ pub mod mcp_client;
 pub mod native_pools;
 pub mod native_seat_repair;
 pub mod node_commands;
+pub mod node_setup;
 pub mod nodes;
 pub mod oneshot;
 pub mod pane_detection;
@@ -96,8 +99,11 @@ mod plans_registry;
 pub mod provider_project_hooks;
 mod retention;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod run_cleanup;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod run_terminal;
 pub mod serve;
+mod session_liveness;
 #[cfg(unix)]
 pub mod session_terminals;
 pub mod sessions_jobs;
@@ -123,6 +129,7 @@ pub mod ui_serving;
 pub(crate) mod unhealthy_ports;
 pub mod voice_audio;
 pub mod voice_speech;
+pub mod voice_ws_host;
 pub mod wake_host;
 pub mod web_chat_health;
 pub mod websocket;

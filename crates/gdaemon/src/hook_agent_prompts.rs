@@ -148,23 +148,8 @@ impl HubAgentPrompts {
         Ok(skills)
     }
 
-    /// Python `resolve_bundled_max_content_size`: a stored positive integer, otherwise the
-    /// default.
     async fn ceiling(&self) -> Result<usize, HandlerError> {
-        let client = self.pool.get().await.map_err(failed)?;
-        let row = client
-            .query_opt(
-                "SELECT value FROM config_store WHERE key = $1",
-                &[&CEILING_KEY],
-            )
-            .await
-            .map_err(failed)?;
-        Ok(row
-            .and_then(|row| serde_json::from_str::<Value>(row.get(0)).ok())
-            .and_then(|value| value.as_u64())
-            .and_then(|value| usize::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(DEFAULT_CEILING))
+        bundled_max_content_size(&self.pool).await.map_err(failed)
     }
 
     /// The enabled stored prompt for the admitted project, if one exists.
@@ -218,9 +203,27 @@ impl AgentPrompts for HubAgentPrompts {
 
 fn interception_error(error: SkillInterceptionError) -> HandlerError {
     match error {
-        SkillInterceptionError::Handler(error) => error,
+        SkillInterceptionError::Unreadable(error) | SkillInterceptionError::Handler(error) => error,
         SkillInterceptionError::Unavailable => failed("Gobby skill metadata is unavailable"),
     }
+}
+
+/// Python `resolve_bundled_max_content_size`: a stored positive integer, otherwise the default.
+pub(crate) async fn bundled_max_content_size(pool: &Pool) -> anyhow::Result<usize> {
+    let row = pool
+        .get()
+        .await?
+        .query_opt(
+            "SELECT value FROM config_store WHERE key = $1",
+            &[&CEILING_KEY],
+        )
+        .await?;
+    Ok(row
+        .and_then(|row| serde_json::from_str::<Value>(row.get(0)).ok())
+        .and_then(|value| value.as_u64())
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_CEILING))
 }
 
 fn failed(error: impl std::fmt::Display) -> HandlerError {

@@ -345,6 +345,13 @@ pub fn validate_model(reference: &str, value: &Json) -> Result<Json, ModelError>
     model(reference, value, messages::detail)
 }
 
+pub(crate) fn validate_model_preview(reference: &str, value: &Json) -> Result<Json, ModelError> {
+    let name = reference.rsplit('.').next().unwrap_or(reference);
+    model(reference, value, |errors| {
+        messages::preview_detail(name, errors)
+    })
+}
+
 /// [`validate_model`] whose refusal joins the error messages alone with `"; "`, as
 /// `"; ".join(error["msg"] for error in exc.errors())` does.
 pub fn validate_model_messages(reference: &str, value: &Json) -> Result<Json, ModelError> {
@@ -360,7 +367,7 @@ pub fn validate_model_messages(reference: &str, value: &Json) -> Result<Json, Mo
 fn model(
     reference: &str,
     value: &Json,
-    detail: fn(&[messages::LineError]) -> String,
+    detail: impl FnOnce(&[messages::LineError]) -> String,
 ) -> Result<Json, ModelError> {
     let candidate = &carrier().candidate;
     let root = candidate

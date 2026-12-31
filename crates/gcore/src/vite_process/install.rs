@@ -4,17 +4,41 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::json::{Json, PYTHON, dumps};
-
-/// How many differences a reason names (`src/gobby/cli/utils_ui.py:203`).
-const SAMPLE: usize = 3;
+use crate::json::{COMPACT, Json, dumps};
 
 type Members = [(String, Json)];
 
+/// An `npm` run that the web UI needs.
+#[derive(Debug)]
+pub struct InstallPlan {
+    /// Python's text, which names the first three differences.
+    pub reason: String,
+    /// `ci` or `install`.
+    pub verb: &'static str,
+}
+
+/// The dependencies' install plan for the command line, or `None` when `node_modules` matches.
+pub fn install_plan(web_dir: &Path) -> Option<InstallPlan> {
+    let (reason, verb) = plan_with(web_dir, |differences| {
+        let sample = &differences[..differences.len().min(3)];
+        format!("{}: {}", differences.len(), sample.join("; "))
+    })?;
+    Some(InstallPlan { reason, verb })
+}
+
 /// Why the dependencies must be installed and the `npm` command that does it, or `None` when
-/// `node_modules` matches.
+/// `node_modules` matches. The reason goes to the log, so it names no package.
 pub(super) fn plan(web_dir: &Path) -> Option<(String, &'static str)> {
-    let reason = mismatch(web_dir)?;
+    plan_with(web_dir, |differences| {
+        format!("{} differences", differences.len())
+    })
+}
+
+fn plan_with(
+    web_dir: &Path,
+    describe: impl Fn(&[String]) -> String,
+) -> Option<(String, &'static str)> {
+    let reason = mismatch(web_dir, describe)?;
     let verb = if web_dir.join("package-lock.json").is_file() {
         "ci"
     } else {
@@ -24,7 +48,7 @@ pub(super) fn plan(web_dir: &Path) -> Option<(String, &'static str)> {
 }
 
 /// `_lock_mismatch`.
-fn mismatch(web_dir: &Path) -> Option<String> {
+fn mismatch(web_dir: &Path, describe: impl Fn(&[String]) -> String) -> Option<String> {
     let node_modules = web_dir.join("node_modules");
     if !node_modules.is_dir() {
         return Some("node_modules is missing".to_owned());
@@ -47,10 +71,9 @@ fn mismatch(web_dir: &Path) -> Option<String> {
     if differences.is_empty() {
         return None;
     }
-    let count = differences.len();
-    let sample = differences[..count.min(SAMPLE)].join("; ");
     Some(format!(
-        "node_modules is out of sync with package-lock.json ({count}: {sample})"
+        "node_modules is out of sync with package-lock.json ({})",
+        describe(&differences)
     ))
 }
 
@@ -71,23 +94,20 @@ fn read_packages(path: &Path) -> Option<Vec<(String, Json)>> {
 fn differences(locked: &Members, installed: &Members) -> Option<Vec<String>> {
     let locked_by_path: HashMap<&str, &Json> = by_path(locked);
     let installed_by_path: HashMap<&str, &Json> = by_path(installed);
-    let mut versions = Vec::new();
-    let mut not_locked = Vec::new();
+    let mut found = Vec::new();
+    let mut unlocked = Vec::new();
     for (path, entry) in installed.iter().filter(|(path, _)| !path.is_empty()) {
         let Some(locked) = locked_by_path.get(path.as_str()) else {
-            not_locked.push(format!("{path} installed but not locked"));
+            unlocked.push(format!("{path} installed but not locked"));
             continue;
         };
-        let (found, wanted) = (member(entry, "version")?, member(locked, "version")?);
-        if found != wanted {
-            versions.push(format!(
-                "{path} installed {}, locked {}",
-                shown(found),
-                shown(wanted)
-            ));
+        let (version, wanted) = (member(entry, "version")?, member(locked, "version")?);
+        if version != wanted {
+            let (version, wanted) = (shown(version), shown(wanted));
+            found.push(format!("{path} installed {version}, locked {wanted}"));
         }
     }
-    let mut not_installed = Vec::new();
+    found.append(&mut unlocked);
     for (path, entry) in locked.iter().filter(|(path, _)| !path.is_empty()) {
         if installed_by_path.contains_key(path.as_str()) {
             continue;
@@ -97,10 +117,19 @@ fn differences(locked: &Members, installed: &Members) -> Option<Vec<String>> {
             optional |= is_truthy(member(entry, flag)?);
         }
         if !optional {
-            not_installed.push(format!("{path} locked but not installed"));
+            found.push(format!("{path} locked but not installed"));
         }
     }
-    Some([versions, not_locked, not_installed].concat())
+    Some(found)
+}
+
+/// A version as Python prints it. npm writes only strings; any other JSON is shown as JSON.
+fn shown(version: &Json) -> String {
+    match version {
+        Json::Null => "None".to_owned(),
+        Json::Str(text) => text.clone(),
+        other => dumps(other, COMPACT).unwrap_or_default(),
+    }
 }
 
 fn by_path(packages: &Members) -> HashMap<&str, &Json> {
@@ -117,15 +146,6 @@ fn member<'a>(entry: &'a Json, name: &str) -> Option<&'a Json> {
     };
     let found = members.iter().find(|(member, _)| member == name);
     Some(found.map_or(&Json::Null, |(_, value)| value))
-}
-
-/// A version as Python's `f"{version}"` shows it. npm writes text or leaves it out.
-fn shown(version: &Json) -> String {
-    match version {
-        Json::Null => "None".to_owned(),
-        Json::Str(text) => text.clone(),
-        other => dumps(other, PYTHON).unwrap_or_default(),
-    }
 }
 
 /// `bool(value)`.

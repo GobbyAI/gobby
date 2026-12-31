@@ -41,7 +41,7 @@ use tokio::sync::{Mutex, Notify};
 
 pub struct NodeAgents {
     pub home: PathBuf,
-    pub state: Mutex<AgentState>,
+    pub state: std::sync::Arc<Mutex<AgentState>>,
     pub changed: Notify,
     /// Serializes node reports, so a slower report never posts after a newer one.
     pub report_lock: Mutex<()>,
@@ -75,14 +75,14 @@ impl NodeAgents {
         let mut state = FileRunStateStore::new(home).load()?;
         state.recover_after_restart();
         #[cfg(unix)]
-        launch::prompt_cleanup::sweep_orphan_prompts(home, &state);
+        launch::artifacts::sweep_orphans(home, &state);
         let changed = Notify::new();
         // No handle has escaped yet; recovery is persisted before consumers
         // can acquire the mutex or launch a report.
         state.commit(home, &changed)?;
         Ok(Self {
             home: home.to_owned(),
-            state: Mutex::new(state),
+            state: std::sync::Arc::new(Mutex::new(state)),
             changed,
             report_lock: Mutex::new(()),
             registered: Mutex::default(),

@@ -11,8 +11,8 @@
 //! seed, snapshot, mint the credential, send, snapshot, then compare through REC-PILOT's own
 //! `table_delta`, side-effect capture and normalization (R38.3).
 //!
-//! `dormant_leg_replays_unchanged` holds the other side: with the runtime family on its code
-//! default, every v3 HTTP and non-stdio MCP case still self-replays through the selected families.
+//! `dormant_leg_replays_unchanged` holds the other side: every v3 HTTP and non-stdio MCP case
+//! still self-replays through the selected families with the replay driver selecting Proxy.
 
 #[path = "a1_native_replay/attention.rs"]
 mod attention;
@@ -1196,6 +1196,29 @@ fn compare(
         *identity =
             serde_json::to_value(expected_schema_identity()).map_err(|error| error.to_string())?;
     }
+    // Add Rust-only defaults to the expected copy of the Python values recording.
+    if case.name == "a1_config_values_ok" {
+        for path in ["/body/desired", "/body/active"] {
+            let values = recorded
+                .pointer_mut(path)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("the config values recording must contain {path}"))?;
+            for (namespace, defaults) in [
+                (
+                    "mcp_discovery",
+                    json!({"failure_suggestion_timeout_ms": 5000, "vector_page_size": 100}),
+                ),
+                ("node", json!({"enrollment_max_response_bytes": 65536})),
+            ] {
+                if values.contains_key(namespace) {
+                    return Err(format!(
+                        "the config values recording now contains {path}/{namespace}"
+                    ));
+                }
+                values.insert(namespace.to_owned(), defaults);
+            }
+        }
+    }
     let mut expected = normalize_document(
         &recorded_document(case, &recorded, &recorded_db, &recorded_side),
         &case.mask,
@@ -1759,7 +1782,7 @@ fn case_map_places_every_case_once() {
         ("ConfigSchema", 1),
         ("ConfigReads", 4),
         ("ConfigExport", 3),
-        ("ConfigPatch", 9),
+        ("ConfigPatch", 11),
         ("ConfigDocuments", 10),
         ("GrantRoutes", 70),
         ("HandshakeManaged", 10),
@@ -2182,8 +2205,8 @@ fn native_leg_nonce() {
     );
 }
 
-/// With the runtime family on its code default (Proxy), the selected families replay every v3
-/// HTTP and non-stdio MCP case exactly as the compiled families do.
+/// The replay transports select Proxy for each v3 HTTP and non-stdio MCP case, including routes
+/// that the selected runtime family would otherwise serve natively.
 #[tokio::test]
 async fn dormant_leg_replays_unchanged() {
     let home = tempfile::tempdir().expect("home");

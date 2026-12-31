@@ -1,19 +1,152 @@
 //! The readiness and liveness polls that the lifecycle verbs share.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use gobby_core::pid_file::{read_checked_daemon, CheckedDaemonIdentity};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::time::{sleep_until, Instant};
 
 use super::operator::{escape_terminal_text, probe::Probe, OperatorClient};
+use super::stop::checked_identity;
+use super::CommandError;
 
 pub(super) const HEALTH_PATH: &[&str] = &["api", "health"];
 const STARTUP_PATH: &[&str] = &["api", "admin", "startup-progress"];
 const READINESS_INTERVAL: Duration = Duration::from_millis(500);
 const STOP_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ListenerOwner {
+    Daemon,
+    Unobserved,
+    Foreign,
+}
+
+/// Check whether the given PID is the only observed listener on the local port.
+pub(super) async fn listener_owner(
+    pid: u32,
+    port: u16,
+) -> Result<ListenerOwner, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        let owners = gobby_core::process_identity::table::listening_on(port);
+        match owners.as_slice() {
+            [owner] if *owner == pid => ListenerOwner::Daemon,
+            [] => ListenerOwner::Unobserved,
+            _ => ListenerOwner::Foreign,
+        }
+    })
+    .await
+}
+
+pub(super) struct LocalOperatorListener {
+    pub(super) address: SocketAddr,
+    pub(super) pid_file: PathBuf,
+}
+
+pub(super) enum LocalListenerError {
+    Refused,
+    Unverified,
+}
+
+impl From<LocalListenerError> for CommandError {
+    fn from(error: LocalListenerError) -> Self {
+        match error {
+            LocalListenerError::Refused => Self::connection("daemon request failed"),
+            LocalListenerError::Unverified => LocalOperatorListener::refusal(),
+        }
+    }
+}
+
+impl LocalOperatorListener {
+    pub(super) async fn verify(&self) -> Result<(), LocalListenerError> {
+        if let Some(identity) = self.checked_identity().await {
+            match listener_owner(identity.pid, self.address.port()).await {
+                Ok(ListenerOwner::Daemon) if self.checked_identity().await == Some(identity) => {
+                    return Ok(());
+                }
+                Ok(ListenerOwner::Unobserved) => {}
+                _ => return Err(LocalListenerError::Unverified),
+            }
+        }
+        // The process table can omit an unreadable owner. A TCP refusal is the only
+        // reason to give the existing unreachable diagnostic without proof of an owner.
+        let connection = tokio::time::timeout(
+            Duration::from_millis(250),
+            tokio::net::TcpStream::connect(self.address),
+        )
+        .await;
+        if matches!(connection, Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused) {
+            return Err(LocalListenerError::Refused);
+        }
+        Err(LocalListenerError::Unverified)
+    }
+
+    async fn checked_identity(&self) -> Option<CheckedDaemonIdentity> {
+        let pid_file = self.pid_file.clone();
+        tokio::task::spawn_blocking(move || read_checked_daemon(&pid_file))
+            .await
+            .ok()?
+            .ok()?
+    }
+
+    pub(super) fn refusal() -> CommandError {
+        CommandError {
+            code: 1,
+            message: "Error: Cannot verify the local Gobby daemon listener".into(),
+        }
+    }
+
+    pub(super) fn loopback_address(url: &mut reqwest::Url) -> Result<SocketAddr, CommandError> {
+        let ip = Self::local_listener_ip(url).ok_or_else(Self::refusal)?;
+        url.set_ip_host(ip).map_err(|_| Self::refusal())?;
+        let port = url.port_or_known_default().ok_or_else(Self::refusal)?;
+        Ok(SocketAddr::new(ip, port))
+    }
+
+    pub(super) fn local_listener_ip(url: &reqwest::Url) -> Option<IpAddr> {
+        let host = url.host_str()?;
+        if matches!(host, "localhost" | "localhost.") {
+            return Some(Ipv4Addr::LOCALHOST.into());
+        }
+        let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+        match ip.to_canonical() {
+            IpAddr::V4(address) if address.is_unspecified() => Some(Ipv4Addr::LOCALHOST.into()),
+            IpAddr::V6(address) if address.is_unspecified() => Some(Ipv6Addr::LOCALHOST.into()),
+            address if address.is_loopback() => Some(ip),
+            _ => None,
+        }
+    }
+}
+
+/// The singleton's daemon, once it is also proved to be the only listener on its port.
+pub(super) async fn serving_daemon(
+    pid_file: &Path,
+    port: u16,
+) -> Result<Option<CheckedDaemonIdentity>, String> {
+    let Some(identity) = checked_identity(pid_file.to_owned()).await? else {
+        return Ok(None);
+    };
+    match listener_owner(identity.pid, port).await {
+        // The PID can be reused during the inspection, so the identity must still be the same.
+        Ok(ListenerOwner::Daemon) => match checked_identity(pid_file.to_owned()).await? {
+            Some(current) if current == identity => Ok(Some(identity)),
+            Some(_) => Err("the daemon identity changed during the listener check".into()),
+            None => Ok(None),
+        },
+        Ok(ListenerOwner::Unobserved) => Ok(None),
+        Ok(ListenerOwner::Foreign) => Err(format!(
+            "the listener on port {port} does not belong exclusively to daemon PID {}",
+            identity.pid
+        )),
+        Err(_) => Err("could not inspect the daemon's listener".into()),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartupLine {

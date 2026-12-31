@@ -3201,15 +3201,17 @@ dependencies = [
 
 [[package]]
 name = "gobby-client"
-version = "0.1.176"
+version = "0.1.185"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
+ "console",
  "crossterm",
  "dark-light",
  "futures-util",
  "gobby-core",
+ "gobby-skills",
  "gobby-terminal",
  "libc",
  "ratatui",
@@ -3224,16 +3226,18 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.26.2",
  "toml",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "unicode-properties",
  "unicode-width",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "gobby-code"
-version = "1.9.153"
+version = "1.9.162"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3262,6 +3266,7 @@ dependencies = [
  "temp-env",
  "tempfile",
  "toml",
+ "tracing",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-c",
@@ -3308,6 +3313,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-service",
+ "tracing",
  "url",
  "windows-sys 0.61.2",
 ]
@@ -3368,6 +3374,7 @@ dependencies = [
  "dirs",
  "fernet",
  "flate2",
+ "form_urlencoded",
  "futures-util",
  "gobby-test-support",
  "hmac 0.13.0",
@@ -3380,6 +3387,7 @@ dependencies = [
  "log",
  "num-bigint",
  "openssl",
+ "percent-encoding",
  "postgres",
  "postgres-openssl",
  "rand 0.8.6",
@@ -3400,8 +3408,10 @@ dependencies = [
  "tokio-postgres",
  "tokio-tungstenite 0.29.0",
  "toml",
+ "tracing",
  "unicode_names2",
  "ureq",
+ "url",
  "urlencoding",
  "uuid",
  "windows-sys 0.61.2",
@@ -3438,7 +3448,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-daemon"
-version = "0.4.205"
+version = "0.4.214"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3447,7 +3457,9 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "chrono-tz",
  "clap",
+ "console",
  "deadpool-postgres",
  "dirs",
  "fancy-regex 0.11.0",
@@ -3488,6 +3500,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "log",
  "md-5",
  "mime_guess",
  "nix 0.29.0",
@@ -3501,6 +3514,7 @@ dependencies = [
  "rmcp",
  "rustix",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3520,11 +3534,12 @@ dependencies = [
  "unicode-properties",
  "uuid",
  "windows-sys 0.61.2",
+ "yaml_serde",
 ]
 
 [[package]]
 name = "gobby-hooks"
-version = "0.9.116"
+version = "0.9.125"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3536,6 +3551,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "shlex",
  "temp-env",
  "tempfile",
  "ureq",
@@ -3558,6 +3574,7 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -3597,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "gobby-mcp"
-version = "0.1.80"
+version = "0.1.89"
 dependencies = [
  "anyhow",
  "clap",
@@ -3639,6 +3656,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tower",
+ "tracing",
  "unicode-normalization",
  "uuid",
 ]
@@ -3686,6 +3704,7 @@ dependencies = [
  "postgres",
  "rand 0.8.6",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-postgres",
  "tracing",
@@ -3749,7 +3768,6 @@ dependencies = [
  "gobby-test-support",
  "gobby-workflows",
  "hyper-util",
- "log",
  "md-5",
  "percent-encoding",
  "rustix",
@@ -3758,6 +3776,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tracing",
  "uuid",
  "yaml_serde",
 ]
@@ -3902,6 +3921,7 @@ dependencies = [
  "gobby-plans",
  "gobby-templates",
  "gobby-test-support",
+ "percent-encoding",
  "postgres",
  "regex",
  "rustix",
@@ -3946,12 +3966,13 @@ dependencies = [
 
 [[package]]
 name = "gobby-terminal"
-version = "0.1.58"
+version = "0.1.66"
 dependencies = [
  "base64 0.22.1",
  "bincode",
  "bytes",
  "crossterm",
+ "gobby-core",
  "gobby-test-support",
  "interprocess",
  "libc",
@@ -3959,11 +3980,13 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "signal-hook 0.3.18",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -3985,6 +4008,7 @@ dependencies = [
  "fancy-regex 0.11.0",
  "futures-util",
  "gobby-core",
+ "gobby-terminal",
  "gobby-test-support",
  "libc",
  "regex",
@@ -8075,6 +8099,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

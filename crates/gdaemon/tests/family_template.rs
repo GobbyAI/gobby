@@ -124,7 +124,6 @@ fn configuration_guide_states_the_first_family_procedure() {
         missing(
             &text,
             &[
-                "crates/gruntime/src/lib.rs",
                 "default_backend",
                 "front_door.routes.runtime",
                 "ruling 49",

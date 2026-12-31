@@ -159,6 +159,7 @@ mod tests {
             search_path: None,
             session: None,
             daemon_url: None,
+            cargo_target_dir: None,
         };
 
         let mut calls = 0;

@@ -12,9 +12,12 @@ pub mod ingress;
 mod native_actions;
 pub mod operator_directory;
 mod operator_io;
+pub mod operator_reports;
 pub mod outbound;
 pub mod providers;
 pub mod telegram;
+pub(crate) mod telegram_speech;
+mod transcript;
 
 pub use operator_io::{OperatorIo, OperatorIoInputs};
 
@@ -49,7 +52,7 @@ use self::chat_sessions::{ChatSessionBackend, ChatSessionParts};
 use self::inbound_store::{Answers, HubInboundStore};
 use self::native_actions::NativeActions;
 use self::operator_io::NativeOperator;
-use self::outbound::{NativeSend, NativeSendParts, NoEvents};
+use self::outbound::{BrowserEvents, NativeSend, NativeSendParts};
 use self::telegram::decision_callbacks::native_context;
 
 /// The connect-time key that carries the trusted webhook base (as Telegram's does).
@@ -106,6 +109,7 @@ pub struct CommsActivation {
     telegram: Arc<telegram::TelegramComms>,
     operator: Arc<NativeOperator>,
     responder: Option<Arc<CommunicationsResponder>>,
+    transcript: Arc<transcript::NativeTranscriptMirror>,
 }
 
 impl CommsActivation {
@@ -154,6 +158,13 @@ impl CommsActivation {
         self.operator.clone()
     }
 
+    /// Constructs the dormant transcript delivery port.
+    pub fn new_transcript_mirror(
+        &self,
+    ) -> Arc<dyn gobby_sessions::transcript_mirror::TranscriptMirror> {
+        self.transcript.clone()
+    }
+
     fn compose_inner(
         native_owner: bool,
         files_home: &Path,
@@ -186,6 +197,7 @@ impl CommsActivation {
             .unwrap_or_default();
         let threads = Arc::new(Mutex::new(ThreadMap::new(MAX_THREADS)));
         let limiter = Arc::new(gobby_comms::rate_limiter::TokenBucketRateLimiter::default());
+        let events = Arc::new(BrowserEvents::new(operator.publisher.clone()));
         let sender = NativeSend::new(NativeSendParts {
             pool: Arc::clone(&inputs.pool),
             machine_id: inputs.machine_id,
@@ -193,7 +205,7 @@ impl CommsActivation {
             config: config.clone(),
             limiter: Arc::clone(&limiter),
             threads: Arc::clone(&threads),
-            events: Arc::new(NoEvents),
+            events: events.clone(),
         });
         let telegram = |context| {
             telegram::TelegramComms::new(
@@ -222,6 +234,10 @@ impl CommsActivation {
                     machine_id,
                     config: config.clone(),
                 });
+                let backend = match &operator.telegram_reply_speech {
+                    Some(speech) => backend.with_telegram_speech(Arc::clone(speech), comms.clone()),
+                    None => backend,
+                };
                 let responder = Arc::new(CommunicationsResponder::new(
                     comms,
                     Arc::new(backend),
@@ -256,6 +272,7 @@ impl CommsActivation {
                     wakes,
                 ),
                 Arc::clone(&telegram),
+                Arc::clone(&events),
             ),
         };
         let store = Arc::new(HubInboundStore::new(
@@ -268,6 +285,7 @@ impl CommsActivation {
             threads,
         ));
         let adapter_config = config.clone();
+        let transcript_config = config.clone();
         let inbound =
             PreparedComms::new(files_home, store.clone(), view.clone(), config, transcriber)?;
         operator.bind_sink(&inbound.0);
@@ -283,7 +301,7 @@ impl CommsActivation {
             policy,
         ));
         let runtime = Arc::new(ChannelRuntime::new_with_limiter(
-            inputs.pool,
+            Arc::clone(&inputs.pool),
             Arc::new(StoreAdapterFactory {
                 adapters: inputs.adapters,
                 secrets: inputs.secrets,
@@ -293,9 +311,18 @@ impl CommsActivation {
             Arc::new(PreparedSecrets::default()),
             policy,
             polling,
-            limiter,
+            Arc::clone(&limiter),
         ));
         view.bind(&runtime)?;
+        let transcript = Arc::new(transcript::NativeTranscriptMirror::new(
+            inputs.pool,
+            inputs.machine_id,
+            Arc::clone(&runtime),
+            operator.transcript_bindings(),
+            limiter,
+            transcript_config,
+            events,
+        ));
         Ok(Some(Self {
             sender,
             inbound,
@@ -304,6 +331,7 @@ impl CommsActivation {
             telegram,
             operator,
             responder,
+            transcript,
         }))
     }
 

@@ -10,6 +10,8 @@
 //! prints its own errors, as fixed texts: the text of a pool, driver or PostgreSQL error can
 //! hold the hub's address or row values.
 
+mod auth_credentials;
+pub mod content_sync;
 pub mod datastores;
 pub mod handoff_guard;
 pub mod hub_backup;
@@ -17,13 +19,18 @@ pub mod managed_services;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
+pub mod project_init;
+mod provider_hook_settings;
+pub mod secrets;
+mod srt_install;
 pub mod start_proof;
 pub mod status_read;
+pub mod stop_signal;
+pub mod token_ledger;
+pub mod ui;
 
 use clap::Subcommand;
 use gobby_core::local_token::AGENT_API_TOKEN_ENV;
-
-use crate::logging;
 
 /// What `main` learned about its caller before it removed the inherited identity.
 ///
@@ -58,15 +65,27 @@ impl Caller {
 
 #[derive(Debug, Subcommand)]
 pub enum Oneshot {
+    /// Reset the installed user's web password using stdin.
+    #[command(hide = true)]
+    AuthCredentials,
     /// Report whether a pending handoff blocks a daemon stop.
     #[command(hide = true)]
     HandoffGuard(handoff_guard::Options),
+    /// Stop a daemon whose shutdown route is unavailable.
+    #[command(hide = true)]
+    StopSignal(stop_signal::Options),
     /// Prove that a daemon start would succeed.
     #[command(hide = true)]
     StartProof(start_proof::Options),
     /// Print the hub's status rows.
     #[command(hide = true)]
     StatusRead(status_read::Options),
+    /// Print retained token event ledger statistics.
+    #[command(hide = true)]
+    TokenLedgerStats(token_ledger::StatsOptions),
+    /// Audit or repair the token event ledger from session transcripts.
+    #[command(hide = true)]
+    TokenLedgerAudit(token_ledger::AuditOptions),
     /// Repair indexes, and list or revoke scoped roles.
     #[command(hide = true)]
     PostgresAdmin(postgres_admin::Options),
@@ -76,9 +95,18 @@ pub enum Oneshot {
     /// Back up or restore the hub database.
     #[command(hide = true)]
     PostgresBackup(postgres_backup::Options),
+    /// Inspect or modify the offline secret store.
+    #[command(hide = true)]
+    Secrets(secrets::Options),
     /// Expose the datastores, or rotate a datastore password.
     #[command(hide = true)]
     Datastores(datastores::Options),
+    /// Print the two effective settings used by the provider hook installer.
+    #[command(hide = true)]
+    ProviderHookSettings,
+    /// Verify the managed SRT installation and restage runner-only drift.
+    #[command(hide = true)]
+    SrtInstall,
     /// Back up every hub datastore, or restore one backup.
     #[command(hide = true)]
     HubBackup(hub_backup::Options),
@@ -88,35 +116,41 @@ pub enum Oneshot {
     /// Restore an archive of an installation.
     #[command(hide = true)]
     Unpack(pack::UnpackOptions),
+    /// Publish the bundled content and the user's own templates to the hub.
+    #[command(hide = true)]
+    ContentSync(content_sync::Options),
+    /// Register a checkout as a project and index its code.
+    #[command(hide = true)]
+    ProjectInit(project_init::Options),
+    /// Change or report the web UI's exposures, or print its settings.
+    #[command(hide = true)]
+    Ui(ui::Options),
 }
 
 impl Oneshot {
     /// Runs the subcommand and returns its exit code.
     pub fn run(self, caller: Caller) -> i32 {
         match self {
+            Self::AuthCredentials => auth_credentials::run(caller),
             Self::HandoffGuard(options) => handoff_guard::run(options, caller),
+            Self::StopSignal(options) => stop_signal::run(options, caller),
             Self::StartProof(options) => start_proof::run(options, caller),
             Self::StatusRead(options) => status_read::run(options, caller),
+            Self::TokenLedgerStats(options) => token_ledger::stats(options),
+            Self::TokenLedgerAudit(options) => token_ledger::audit(options),
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
+            Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
+            Self::ProviderHookSettings => provider_hook_settings::run(caller),
+            Self::SrtInstall => srt_install::run(caller),
             Self::HubBackup(options) => hub_backup::run(options, caller),
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
+            Self::ContentSync(options) => content_sync::run(options, caller),
+            Self::ProjectInit(options) => project_init::run(options, caller),
+            Self::Ui(options) => ui::run(options, caller),
         }
     }
-}
-
-/// The answer of a subcommand whose code has not landed.
-fn not_ported(name: &str, caller: Caller) -> i32 {
-    let token = if caller.agent_token_present() {
-        "present"
-    } else {
-        "absent"
-    };
-    logging::raw_stderr(&format!(
-        "gdaemon {name} is not ported yet (agent token {token})"
-    ));
-    1
 }

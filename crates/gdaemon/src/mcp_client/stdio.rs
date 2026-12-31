@@ -15,12 +15,12 @@ use gobby_core::child::{
     ChildSpec, EnvPolicy, OwnedChild, OwnerLoss, ProviderEnvironment, StdioSpec, StopLadder,
     Watchdog,
 };
+use rmcp::RoleClient;
 use rmcp::transport::async_rw::AsyncRwTransport;
-use rmcp::{RoleClient, serve_client};
 
 use super::launch_env::{Host, Prepared, prepare};
 use super::wire::ServerSpec;
-use super::{Launched, PoolConfig};
+use super::{Launched, PoolConfig, probe};
 
 /// How long a stopping server gets after SIGTERM, and after SIGKILL to be reaped.
 const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -29,7 +29,7 @@ pub(super) fn stop_ladder() -> StopLadder {
     StopLadder::graceful(STOP_GRACE, STOP_GRACE)
 }
 
-/// Starts `spec`'s command and completes the MCP initialize handshake. A failure carries no
+/// Starts `spec`'s command and opens its MCP session. A failure carries no
 /// detail, because launch errors can name spec values; a failed launch's child is stopped
 /// when it is dropped.
 pub(super) async fn launch(spec: &ServerSpec, config: &PoolConfig) -> Result<Launched, ()> {
@@ -69,7 +69,7 @@ pub(super) async fn launch(spec: &ServerSpec, config: &PoolConfig) -> Result<Lau
         return Err(());
     };
     let transport = AsyncRwTransport::<RoleClient, _, _>::new_client(stdout, stdin);
-    let service = serve_client((), transport).await.map_err(|_| ())?;
+    let service = probe::connect(transport).await.ok_or(())?;
     Ok(Launched {
         service,
         child: Some(child),

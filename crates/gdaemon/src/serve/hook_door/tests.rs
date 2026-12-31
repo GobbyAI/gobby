@@ -1,11 +1,11 @@
 use std::fs::{self, FileTimes};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use gobby_chat::ws_heartbeat::ChatRuntime;
-use gobby_core::family::lifecycle::SpawnKind;
+use gobby_core::family::lifecycle::{ActivationEntry, SpawnKind};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::hook_ledger::Ledger;
 use gobby_core::periodic::{AttemptContext, NativeOutcome, NativeStop};
@@ -33,7 +33,7 @@ use crate::hold_open_interactions::startup::WebChatStart;
 use crate::hold_open_interactions::{ConversationLookup, HoldAuthorityUnavailable};
 use crate::hook_handlers::test_support::with_hook_database;
 use crate::hook_inbox_drain::periodic::trace_pass;
-use crate::hook_inbox_drain::{DispatchOutcome, ReplayBinding};
+use crate::hook_inbox_drain::{BARRIER_BUDGET, BARRIER_HARD_LIMIT, DispatchOutcome, ReplayBinding};
 use crate::periodic::natives::{NATIVE_STEPS, NativeContext};
 use crate::periodic::registry::{BoundStep, Registry};
 
@@ -42,6 +42,10 @@ mod classification;
 mod production_corpus;
 mod replay;
 mod run_first_hook;
+
+tokio::task_local! {
+    pub(super) static OBSERVED_AUDIT_BOUND: std::cell::Cell<Option<Duration>>;
+}
 
 async fn inbox_registration_fixture(
     inputs: HookExtensionInputs,
@@ -52,9 +56,21 @@ async fn inbox_registration_fixture(
     Option<Arc<HubInboxDrain>>,
     ContextParts,
 ) {
+    inbox_registration_with_extensions(inputs, backend, Extensions::default()).await
+}
+
+async fn inbox_registration_with_extensions(
+    inputs: HookExtensionInputs,
+    backend: RouteBackend,
+    mut extensions: Extensions,
+) -> (
+    ServedDoor,
+    RecoveryRegistry,
+    Option<Arc<HubInboxDrain>>,
+    ContextParts,
+) {
     let home = inputs.home.clone();
     let pool = Arc::clone(&inputs.pool);
-    let mut extensions = Extensions::default();
     let door = hook_extensions_for_backend(inputs, &mut extensions, None, backend).await;
     let ctx = FamilyContext::unconfigured();
     let registry = RecoveryRegistry::default();
@@ -73,7 +89,7 @@ async fn inbox_registration_fixture(
         extensions,
     };
     parts.extensions.insert(registry.clone());
-    let recovery_pool = crate::hook_inbox_drain::HookRecoveryPool::default();
+    let recovery_pool = crate::native_pools::ActiveLeasePool::default();
     recovery_pool.publish(Some(pool));
     parts.extensions.insert(recovery_pool);
     let mut lane_drain = None;
@@ -113,6 +129,131 @@ async fn native_hook_door_registers_its_shared_recovery_drain() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn native_hook_door_uses_the_configured_live_ack_wait_budget() -> Result<()> {
+    with_hook_database(async |pool| {
+        let home = tempfile::tempdir()?;
+        let inbox = home.path().join("hooks/inbox");
+        fs::create_dir_all(&inbox)?;
+        let mut inputs = test_inputs_on(home.path(), pool);
+        fs::write(home.path().join("machine_id"), inputs.hub.to_string())?;
+        let mut epoch = ConfigEpoch::unpublished();
+        Arc::make_mut(&mut epoch.active_values).insert(
+            "hooks.hook_inbox_barrier_budget_seconds".into(),
+            json!(0.05),
+        );
+        let (_publisher, config) = config_channel(epoch);
+        inputs.observer.config = config;
+        let (served, _, lane, _) = inbox_registration_fixture(inputs, RouteBackend::Native).await;
+        let drain = lane.context("the hook lane must receive the shared native drain")?;
+        let ctx = FamilyContext::unconfigured();
+        drain
+            .run(
+                &ctx,
+                StepInput {
+                    spawn: SpawnKind::FirstStart,
+                    restart_horizon_ms: 0,
+                    drain: None,
+                    outcome: None,
+                    barrier: None,
+                    barrier_complete: None,
+                },
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!("inbox recovery failed: {error:?}"))?;
+
+        let lock =
+            crate::hook_spool::prepare_drain(&inbox)?.context("acquire the fixture drain lock")?;
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            drain.settle_acks(crate::hook_inbox_drain::AckWait::Live),
+        )
+        .await;
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        drop(lock);
+        shutdown(Some(served)).await;
+        assert_eq!(
+            result
+                .context("the configured 50ms budget expires before the 2s guard")?
+                .map_err(|error| anyhow::anyhow!("inbox acknowledgement failed: {error:?}"))?,
+            0
+        );
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn native_shutdown_uses_the_inner_audit_timeout_plus_margin() -> Result<()> {
+    use crate::front_door::hook_runtime::allow_audit::AllowAuditSettings;
+
+    let rows = [
+        (None, None, 2, 5),
+        (Some(8.0), None, 8, 11),
+        (Some(8.0), Some(1), 8, 9),
+    ];
+    let mut observed = Vec::new();
+    for (inner, margin, expected_inner, _) in rows {
+        let home = tempfile::tempdir()?;
+        let mut inputs = test_inputs(home.path());
+        let mut epoch = ConfigEpoch::unpublished();
+        let values = Arc::make_mut(&mut epoch.active_values);
+        if let Some(inner) = inner {
+            values.insert(
+                "logging.allow_audit_shutdown_timeout_seconds".into(),
+                json!(inner),
+            );
+        }
+        if let Some(margin) = margin {
+            values.insert(
+                "logging.allow_audit_drain_margin_seconds".into(),
+                json!(margin),
+            );
+        }
+        assert_eq!(
+            AllowAuditSettings::from_values(values).shutdown_timeout,
+            Duration::from_secs(expected_inner)
+        );
+        let (_publisher, config) = config_channel(epoch);
+        inputs.observer.config = config;
+        let (served, _, lane, _) = inbox_registration_fixture(inputs, RouteBackend::Native).await;
+        assert!(
+            lane.is_some(),
+            "a valid stored audit timeout keeps the native door available"
+        );
+        let bound = OBSERVED_AUDIT_BOUND
+            .scope(std::cell::Cell::new(None), async {
+                shutdown(Some(served)).await;
+                OBSERVED_AUDIT_BOUND.with(std::cell::Cell::get)
+            })
+            .await;
+        observed.push(bound);
+    }
+    assert_eq!(
+        observed,
+        rows.map(|(_, _, _, outer)| Some(Duration::from_secs(outer)))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_hook_inbox_order_violation_does_not_register_the_native_drain() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut inputs = test_inputs(home.path());
+    let mut epoch = ConfigEpoch::unpublished();
+    Arc::make_mut(&mut epoch.active_values)
+        .insert("hooks.hook_inbox_barrier_poll_ms".into(), json!(6000));
+    let (_publisher, config) = config_channel(epoch);
+    inputs.observer.config = config;
+    let (served, registry, lane, _) =
+        inbox_registration_fixture(inputs, RouteBackend::Native).await;
+    assert!(lane.is_none());
+    assert!(registry.freeze().is_empty());
+    shutdown(Some(served)).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn proxy_hook_door_leaves_recovery_inbox_unregistered() -> Result<()> {
     let home = tempfile::tempdir()?;
@@ -121,6 +262,31 @@ async fn proxy_hook_door_leaves_recovery_inbox_unregistered() -> Result<()> {
     ensure!(registry.freeze().is_empty());
     ensure!(lane.is_none());
     ensure!(parts.extensions.get::<HubInboxDrain>().is_none());
+    shutdown(Some(served)).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_stored_barrier_leaves_proxy_hook_startup_available() -> Result<()> {
+    use crate::front_door::hook_execution::RulePass;
+
+    let home = tempfile::tempdir()?;
+    let mut inputs = test_inputs(home.path());
+    let mut epoch = ConfigEpoch::unpublished();
+    Arc::make_mut(&mut epoch.active_values)
+        .insert(gobby_core::config::hook_inbox::POLL_KEY.into(), json!(6000));
+    let (_publisher, config) = config_channel(epoch);
+    inputs.observer.config = config;
+    let (served, registry, lane, parts) =
+        inbox_registration_fixture(inputs, RouteBackend::Proxy).await;
+    assert!(parts.extensions.get::<RulePass>().is_some());
+    assert!(registry.freeze().is_empty() && lane.is_none());
+    let context = FamilyContext::new(parts);
+    served
+        .door
+        .as_ref()
+        .context("proxy hook door")?
+        .bind(&context);
     shutdown(Some(served)).await;
     Ok(())
 }
@@ -260,6 +426,7 @@ impl PeriodicInboxFixture {
             Arc::new(SessionAdmission::default()),
             self.inbox.clone(),
             Arc::default(),
+            BARRIER_BUDGET,
         )
     }
 
@@ -960,6 +1127,8 @@ async fn served(home: &Path) -> ServedDoor {
         processor: None,
         replay: None,
         holds: None,
+        handoff_owner: None,
+        waits: None,
         dropped: false,
     }
 }
@@ -1021,7 +1190,7 @@ async fn proxy_hook_door_builds_no_drain() {
     .await;
 
     assert!(door.inbox_drain().is_none(), "Proxy has no inbox drain");
-    door.shutdown(AUDIT_DRAIN_BOUND).await;
+    door.shutdown(Duration::from_secs(5)).await;
 }
 
 /// Serve's context parts over `pool`, with an unpublished configuration.
@@ -1040,6 +1209,47 @@ fn serve_parts(home: &Path, pool: &Arc<Pool>, extensions: Extensions) -> Context
         startup: None,
         extensions,
     }
+}
+
+#[tokio::test]
+async fn native_chat_start_publishes_one_runtime_for_websocket_and_hold_lookup() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let inputs = test_inputs(home.path());
+    let pool = Arc::clone(&inputs.pool);
+    let machine = inputs.hub;
+    fs::write(home.path().join("machine_id"), machine.to_string())?;
+    let mut extensions = Extensions::default();
+    extensions.insert(TranscriptHost::new(
+        Arc::clone(&pool),
+        home.path().to_owned(),
+    ));
+    extensions.insert(NativeToolsSlot::default());
+    extensions.insert(gateway_slot::GatewaySlot::default());
+    extensions.insert(BroadcastBroker::default());
+    let parts = serve_parts(home.path(), &pool, extensions);
+    let entries = [ActivationEntry {
+        family: &gobby_chat::CHAT,
+        backend: RouteBackend::Native,
+    }];
+    let parts = crate::serve::install_mcp_runtime(parts, &entries)
+        .await
+        .map_err(|failure| anyhow::anyhow!(failure.message))?;
+    let ctx = FamilyContext::new(parts);
+    let served = bind(&ctx).context("native hook door must be bound first")?;
+    shutdown(Some(served)).await;
+    ensure!(
+        ctx.extension::<Arc<dyn LifecyclePort>>().is_some(),
+        "the hook door must provide the lifecycle port"
+    );
+    let runtime = ctx
+        .extension::<ChatRuntime>()
+        .context("native chat startup must publish the WebSocket runtime")?;
+    let lookup = ctx
+        .extension::<Arc<dyn ConversationLookup>>()
+        .context("held interactions must use the published runtime")?;
+    let same_runtime: Arc<dyn ConversationLookup> = runtime;
+    ensure!(Arc::ptr_eq(&same_runtime, lookup.as_ref()));
+    Ok(())
 }
 
 /// What the held interactions are composed from: the context with serve's broker and status
@@ -1211,7 +1421,7 @@ async fn the_hook_door_shares_its_attention_store_with_the_routes() -> Result<()
     published.insert(RwLock::new(None::<Arc<Route>>));
     let ctx = FamilyContext::new(parts(published));
     let mut served = parts(Extensions::default());
-    install(&ctx, &mut served).await;
+    install(&ctx, &mut served, false).await?;
 
     let lanes = served
         .extensions

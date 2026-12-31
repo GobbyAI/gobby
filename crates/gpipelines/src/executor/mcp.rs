@@ -4,8 +4,11 @@
 //! prefetch (`:87-102`) is not ported: in production it always fails and its answer is unused.
 
 use std::fmt;
+use std::sync::Arc;
 
+use gobby_core::domain_error::DomainError;
 use gobby_core::mcp::LauncherScope;
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -46,6 +49,36 @@ pub struct ToolCall {
 pub struct MemoryWrite {
     /// The memory the call will change, resolved to its id; `None` when it creates one.
     pub target: Option<Uuid>,
+}
+
+/// The audit destination of a native Memory call whose running step was verified.
+pub struct MemoryStepAudit {
+    store: ExecutionStore,
+    step: i32,
+}
+
+impl MemoryStepAudit {
+    pub fn new(pool: Arc<Pool>, step: i32) -> Self {
+        Self {
+            store: ExecutionStore::new(pool, None),
+            step,
+        }
+    }
+
+    pub async fn open(
+        &self,
+        server: &str,
+        tool: &str,
+        target: Option<Uuid>,
+    ) -> Result<(), DomainError> {
+        open_memory_write(&self.store, self.step, server, tool, target).await
+    }
+
+    pub async fn settle(&self, reply: &Value, target: Option<Uuid>) {
+        let settled = value_settlement(Some(reply), target);
+        // A lost settlement leaves the outcome unknown.
+        let _ = self.store.settle_memory_write(self.step, &settled).await;
+    }
 }
 
 impl fmt::Debug for ToolCall {
@@ -217,9 +250,7 @@ pub(super) async fn run_mcp_step(
     let write = host.memory_write(&call).await.map_err(call_error)?;
     let audited = match (&write, run.running_step) {
         (Some(write), Some(step)) => {
-            let entry = json!({"server": server, "tool": tool, "target": write.target,
-                               "outcome": "unknown", "memory_id": null});
-            store.open_memory_write(step, &entry).await?;
+            open_memory_write(store, step, &server, &tool, write.target).await?;
             Some((step, write.target))
         }
         (Some(_), None) => {
@@ -230,11 +261,8 @@ pub(super) async fn run_mcp_step(
         (None, _) => None,
     };
     let reply = host.call(call).await;
-    if let Some((step, target)) = audited
-        && let Some(settled) = settlement(&reply, target)
-    {
-        // Best effort: an entry that is not settled goes on saying `unknown`, which is true.
-        let _ = store.settle_memory_write(step, &settled).await;
+    if let Some((step, target)) = audited {
+        settle_memory_write(store, step, &reply, target).await;
     }
     let mut fields = match reply.map_err(call_error)? {
         ToolReply::Sdk(reply) => return sdk_output(reply).map_err(|text| failed(&text)),
@@ -281,30 +309,57 @@ fn is_failure(fields: &Map<String, Value>) -> bool {
     success == Some(false) || (error && success != Some(true))
 }
 
+async fn open_memory_write(
+    store: &ExecutionStore,
+    step: i32,
+    server: &str,
+    tool: &str,
+    target: Option<Uuid>,
+) -> Result<(), DomainError> {
+    let entry = json!({"server": server, "tool": tool, "target": target,
+                       "outcome": "unknown", "memory_id": null});
+    store.open_memory_write(step, &entry).await
+}
+
+async fn settle_memory_write(
+    store: &ExecutionStore,
+    step: i32,
+    reply: &Result<ToolReply, ToolCallFailure>,
+    target: Option<Uuid>,
+) {
+    if let Some(settled) = settlement(reply, target) {
+        // A lost settlement leaves the outcome unknown.
+        let _ = store.settle_memory_write(step, &settled).await;
+    }
+}
+
 /// What a memory write's entry says after its call, or `None` when that is not known.
 fn settlement(reply: &Result<ToolReply, ToolCallFailure>, target: Option<Uuid>) -> Option<Value> {
-    let failed = json!({"outcome": "failed"});
-    let mut memory_id = json!(target);
-    let mut outcome = "written";
     match reply {
         // The host cannot always tell whether the tool ran.
-        Err(ToolCallFailure::Failed(_)) => return None,
-        Err(_) => return Some(failed),
-        Ok(ToolReply::Sdk(reply)) if reply.is_error => return Some(failed),
-        Ok(ToolReply::Value(Value::Object(fields))) => {
-            if is_failure(fields) {
-                return Some(failed);
-            }
-            if fields.get("skipped") == Some(&Value::Bool(true)) {
-                outcome = "skipped";
-            }
-            if let Some(id) = fields.get("memory").and_then(|memory| memory.get("id")) {
-                memory_id = id.clone();
-            }
-        }
-        Ok(_) => {}
+        Err(ToolCallFailure::Failed(_)) => None,
+        Err(_) => Some(json!({"outcome": "failed"})),
+        Ok(ToolReply::Sdk(reply)) if reply.is_error => Some(json!({"outcome": "failed"})),
+        Ok(ToolReply::Value(value)) => Some(value_settlement(Some(value), target)),
+        Ok(ToolReply::Sdk(_)) => Some(value_settlement(None, target)),
     }
-    Some(json!({"outcome": outcome, "memory_id": memory_id}))
+}
+
+fn value_settlement(reply: Option<&Value>, target: Option<Uuid>) -> Value {
+    let mut memory_id = json!(target);
+    let mut outcome = "written";
+    if let Some(Value::Object(fields)) = reply {
+        if is_failure(fields) {
+            return json!({"outcome": "failed"});
+        }
+        if fields.get("skipped") == Some(&Value::Bool(true)) {
+            outcome = "skipped";
+        }
+        if let Some(id) = fields.get("memory").and_then(|memory| memory.get("id")) {
+            memory_id = id.clone();
+        }
+    }
+    json!({"outcome": outcome, "memory_id": memory_id})
 }
 
 /// The step output of an SDK result, or its text when it is an error (`handlers.py:116-126`).

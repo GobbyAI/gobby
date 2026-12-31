@@ -54,6 +54,7 @@ mod home;
 pub mod host_usage;
 #[cfg(feature = "postgres")]
 pub mod hub_identity;
+pub mod install;
 pub mod installed_set;
 pub mod invisible_unicode;
 pub mod json;
@@ -77,9 +78,12 @@ pub mod posix_glob;
 pub mod presence;
 pub mod progress;
 pub mod project_metadata;
+pub mod provider_hook_config;
 pub mod pydantic_int;
 pub mod pyyaml;
 pub mod redaction;
+#[cfg(unix)]
+pub mod service_manager;
 pub mod session_credential;
 pub mod shell_credit;
 pub mod startup_step;
@@ -223,6 +227,7 @@ pub mod recovery_step;
 pub mod route_family;
 #[cfg(feature = "route-family")]
 pub mod session_ref;
+pub mod signed_request;
 #[cfg(feature = "route-family")]
 pub mod validation_detection;
 #[cfg(feature = "route-family")]

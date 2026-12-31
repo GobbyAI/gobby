@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use gobby_ai::llm::{ChatCandidate, chat_candidates};
-use gobby_chat::caller_turn::{CallerTurn, CallerTurnEnd};
+use gobby_chat::caller_turn::{CallerReset, CallerTurn, CallerTurnEnd};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_comms::attachment_send::positive_setting;
 use gobby_comms::responder::{BackendError, BackendReply, ResponderBackend, ResponderContext};
@@ -24,6 +24,10 @@ use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 use super::chat_backend::{ChatComms, turn_content, while_typing};
+use super::chat_comms::TelegramReplyVoice;
+pub use super::chat_comms::{
+    TelegramReplySpeech, TelegramReplySpeechError, TelegramVoiceDelivery, TelegramVoiceNote,
+};
 use super::chat_transport::ChatReplyTransport;
 use super::inbound_store::PERSONAL_PROJECT;
 use crate::front_door::sessions::current_chat_policy;
@@ -48,6 +52,7 @@ pub struct ChatSessionParts {
 
 /// One chat for each comms session, found again until the daemon stops.
 pub struct ChatSessionBackend {
+    telegram_voice: Option<Arc<TelegramReplyVoice>>,
     parts: ChatSessionParts,
     conversations: Mutex<HashMap<Uuid, Arc<Conversation>>>,
 }
@@ -55,8 +60,15 @@ pub struct ChatSessionBackend {
 #[derive(Default)]
 struct Conversation {
     /// Held while a chat is stored or ended, never while a turn runs.
-    chat: tokio::sync::Mutex<Option<WebChat>>,
+    chat: tokio::sync::Mutex<ChatSlot>,
     running: Mutex<Option<Running>>,
+}
+
+#[derive(Default)]
+struct ChatSlot {
+    open: Option<WebChat>,
+    /// An unsaved Plan on reset restricts the first successful successor turn.
+    require_plan: bool,
 }
 
 /// A stored `web_chat` session. Its id is also the runtime's conversation.
@@ -101,9 +113,20 @@ struct Refused(String);
 impl ChatSessionBackend {
     pub fn new(parts: ChatSessionParts) -> Self {
         Self {
+            telegram_voice: None,
             parts,
             conversations: Mutex::default(),
         }
+    }
+
+    /// Supplies the speech and attachment ports for completed Telegram replies.
+    pub fn with_telegram_speech(
+        mut self,
+        speech: Arc<dyn TelegramReplySpeech>,
+        delivery: Arc<dyn TelegramVoiceDelivery>,
+    ) -> Self {
+        self.telegram_voice = Some(Arc::new(TelegramReplyVoice::new(speech, delivery)));
+        self
     }
 
     fn conversations(&self) -> MutexGuard<'_, HashMap<Uuid, Arc<Conversation>>> {
@@ -125,10 +148,10 @@ impl ChatSessionBackend {
         let parts = &self.parts;
         let capture =
             FenceCapture::current_for(&parts.pool).unwrap_or_else(|| parts.pool.capture_fence());
-        let transport = Arc::new(ChatReplyTransport::new(
-            Arc::clone(&parts.comms),
-            context.clone(),
-        ));
+        let transport = Arc::new(
+            ChatReplyTransport::new(Arc::clone(&parts.comms), context.clone())
+                .with_telegram_voice(self.telegram_voice.clone()),
+        );
         let (holder, held) = watch::channel(());
         let sink: Arc<dyn WsSender> = Arc::new(TurnSink {
             transport: Arc::clone(&transport),
@@ -150,14 +173,14 @@ impl ChatSessionBackend {
             held,
         };
         let stop = Arc::clone(&running.stop);
-        let (chat, binding, _ongoing) = {
-            let mut open = conversation.chat.lock().await;
-            if open.is_some_and(|chat| chat.project != project)
-                && !self.end(&conversation, &mut open).await
+        let (chat, binding, require_plan, _ongoing) = {
+            let mut slot = conversation.chat.lock().await;
+            if slot.open.is_some_and(|chat| chat.project != project)
+                && !self.end(&conversation, &mut slot).await
             {
                 return Ok(Some(NOT_RESET.into()));
             }
-            let (chat, binding) = match *open {
+            let (chat, binding) = match slot.open {
                 Some(chat) => (chat, self.binding(chat, &context)),
                 None => match self.store(project, &context).await {
                     Ok(stored) => stored,
@@ -167,24 +190,50 @@ impl ChatSessionBackend {
                     }
                 },
             };
-            *open = Some(chat);
+            slot.open = Some(chat);
             *conversation.running() = Some(running);
             let ongoing = Ongoing {
                 conversation: Arc::clone(&conversation),
                 transport: Arc::clone(&transport),
             };
-            (chat, binding, ongoing)
+            (chat, binding, slot.require_plan, ongoing)
+        };
+        let mode = if require_plan {
+            "plan"
+        } else {
+            setting(&context, "chat_mode").unwrap_or("normal")
         };
         let ended = tokio::select! {
             biased;
             () = stop.notified() => return Err(BackendError),
-            ended = self.run(chat, binding, agent, &context, &sink) => ended,
+            ended = self.run(chat, binding, agent, mode, &context, &sink) => ended,
         };
         match ended {
             // A stopped turn answered nothing.
             _ if transport.is_stopped() => Err(BackendError),
-            Ok(Some(CallerTurnEnd::Finished)) => Ok(None),
-            Ok(Some(CallerTurnEnd::Interrupted)) => failed(sink.as_ref(), "").await,
+            Ok(Some(CallerTurnEnd::Finished)) => {
+                // Reset may be holding this lock while waiting for this turn.
+                // In that case leave the restriction in place for its successor.
+                if require_plan
+                    && transport.answered()
+                    && let Ok(mut slot) = conversation.chat.try_lock()
+                    && slot.open.is_some_and(|open| open.session == chat.session)
+                    && conversation
+                        .running()
+                        .as_ref()
+                        .is_some_and(|running| Arc::ptr_eq(&running.transport, &transport))
+                {
+                    slot.require_plan = false;
+                }
+                Ok(None)
+            }
+            Ok(Some(CallerTurnEnd::Interrupted)) => {
+                let frame = json!({
+                    "type": "chat_stream", "content": "", "done": true, "interrupted": true,
+                });
+                let _ = sink.send(WsFrame::Text(frame.to_string())).await;
+                Err(BackendError)
+            }
             Ok(None) => Err(BackendError),
             Err(Refused(message)) => failed(sink.as_ref(), &message).await,
         }
@@ -196,13 +245,13 @@ impl ChatSessionBackend {
         chat: WebChat,
         binding: Binding,
         agent: &str,
+        mode: &str,
         context: &ResponderContext,
         sink: &Arc<dyn WsSender>,
     ) -> Result<Option<CallerTurnEnd>, Refused> {
         let ChatSessionParts { runtime, comms, .. } = &self.parts;
         let (id, project) = (chat.session.to_string(), chat.project.to_string());
         let caller = caller(chat);
-        let mode = setting(context, "chat_mode").unwrap_or("normal");
         runtime
             .configure_caller_conversation(&caller, &id, mode, agent, &project)
             .await
@@ -285,22 +334,29 @@ impl ChatSessionBackend {
 
     /// Ends the conversation's chat and waits until its turn has ended. Whether it did; if not, the
     /// chat stays.
-    async fn end(&self, conversation: &Conversation, open: &mut Option<WebChat>) -> bool {
-        let Some(chat) = *open else {
+    async fn end(&self, conversation: &Conversation, slot: &mut ChatSlot) -> bool {
+        let Some(chat) = slot.open else {
             return true;
         };
         let (caller, id) = (caller(chat), chat.session.to_string());
-        let reset = || self.parts.runtime.reset_caller_conversation(&caller, &id);
+        let reset = || {
+            self.parts
+                .runtime
+                .reset_caller_conversation_with_outcome(&caller, &id)
+        };
         let running = conversation.running().clone();
         if let Some(running) = &running {
             running.transport.stop();
         }
         let mut ended = reset().await;
+        slot.require_plan |= matches!(ended, Ok(CallerReset::ResetWithUnsavedPlan));
         if let Some(running) = running {
             // The reset stops a launched turn. One that was not launched yet hears the signal, and
             // the second reset ends what it may have launched in between.
             let stopped = running.stop(self.stop_limit()).await;
-            ended = ended.and(reset().await);
+            let after_stop = reset().await;
+            slot.require_plan |= matches!(after_stop, Ok(CallerReset::ResetWithUnsavedPlan));
+            ended = ended.and(after_stop);
             if !stopped {
                 ended = Err("its turn goes on".into());
             }
@@ -309,7 +365,7 @@ impl ChatSessionBackend {
             tracing::warn!(session = %chat.session, %error, "a chat could not be reset");
             return false;
         }
-        *open = None;
+        slot.open = None;
         true
     }
 
@@ -362,7 +418,7 @@ impl ResponderBackend for ChatSessionBackend {
         Box::pin(async move {
             let (mut chat, mut state) = (None, "idle");
             if let Some(conversation) = self.known(&context) {
-                chat = *conversation.chat.lock().await;
+                chat = conversation.chat.lock().await.open;
                 if conversation.running().is_some() {
                     state = "active";
                 }

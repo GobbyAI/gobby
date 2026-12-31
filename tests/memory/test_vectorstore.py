@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -183,6 +183,32 @@ async def test_lazy_init_backoff_suppresses_repeated_attempts(
 
     assert qdrant_cls.call_count == 1
     assert client.collection_exists.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url", [None, ""])
+@pytest.mark.parametrize(
+    "operate",
+    [
+        lambda store: store.initialize(),
+        lambda store: store.ensure_collection("tool_embeddings", 4, recreate_on_mismatch=True),
+        lambda store: store.delete_many([MEM_1]),
+    ],
+    ids=["initialize", "ensure_collection", "delete_many"],
+)
+async def test_store_without_url_or_path_builds_no_client(
+    operate: Callable[[VectorStore], Awaitable[None]], url: str | None
+) -> None:
+    """The client library turns a missing address into localhost:6333, a store nobody chose."""
+    with (
+        patch("gobby.memory.vectorstore._new_qdrant_client") as local_cls,
+        patch("gobby.memory.vectorstore._new_async_qdrant_client") as remote_cls,
+    ):
+        with pytest.raises(VectorStoreUnavailableError):
+            await operate(VectorStore(url=url))
+
+    local_cls.assert_not_called()
+    remote_cls.assert_not_called()
 
 
 @pytest.mark.asyncio

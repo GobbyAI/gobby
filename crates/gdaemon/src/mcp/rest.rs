@@ -8,7 +8,7 @@
 //! whole, with the Native entries it concerns overlaid (R17). A call is served in this order:
 //!
 //! 0. A caller class with no outbound form relays whole, as does a body only Python reads
-//!    as Python does: one that is not a JSON object, or that names a server by id.
+//!    as Python does. Native calls resolve scoped IDs and classify wrapper arguments here.
 //! 1. The route's own checks: the inbound bound, Python's refusals, a stale wrapper's
 //!    wait-tool result, and the outbound bound.
 //! 2. Whether the policy pass runs: for a wrapper or a session-bound credential. Then a
@@ -22,6 +22,7 @@
 //! 4. The call entry: the pass, the cancel step, the dispatch and completion.
 //! 5. Python's REST shape of the result, and the call counters.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -29,7 +30,8 @@ use axum::http::header::CONTENT_LENGTH;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, response};
 use bytes::Bytes;
-use gobby_core::admission::{self, Admission, Refusal};
+use gobby_core::admission::{self, Admission, Caller, Refusal};
+use gobby_core::capability_token::SESSION_TOKEN_KIND;
 use gobby_core::config::exact_key_default;
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::{BoxFut, Credential, Gate, Kind, PathMatch, PeerRule, RouteClaim};
@@ -38,7 +40,7 @@ use serde_json::{Map, Value, json};
 use super::authority::{AuthorityClass, AuthorizedScope, EffectAuthority};
 use super::cancel::{CALL_ID_HEADER, CallEntry, Refused, Registry, RestEntryCall, Scope, Upstream};
 use super::compare;
-use super::compat_client::{CallReq, CompatClient, CompatError, REQUEST_MAX_BYTES};
+use super::compat_client::{CompatClient, CompatError, REQUEST_MAX_BYTES};
 use super::confined_lists;
 use super::dispatch::{CallContext, CanonicalCall};
 use super::intercept::NativeTools;
@@ -47,15 +49,20 @@ use super::proxy_backend::error_answer;
 use super::py_text::writes_an_integer_held_as_float;
 use super::rest_shapes::{self, Counter};
 use super::rest_timing::{self, RelayTiming};
-use super::routing::{Backend, BackendTable};
+use super::routing::Backend;
 use super::runtime::NativeRuntime;
 use super::surface::{Read, read_capped_to, resend};
 use crate::front_door::request_path::{self, DecodedPath};
 use crate::front_door::{FrontDoorState, proxy};
 
+mod call_payload;
 mod caller_context;
+use call_payload::{RestCall, read_call, truthy};
 pub use caller_context::ContextBarrier;
-use caller_context::{NoContext, resolve_context, resolve_operator_context};
+use caller_context::{
+    NoContext, resolve_agent_context, resolve_context, resolve_operator_context,
+    settle_operator_project,
+};
 
 /// `GET /api/mcp/tools`.
 pub const TOOLS_PATH: &str = "/api/mcp/tools";
@@ -80,7 +87,7 @@ const FALLBACK_TOOL_TIMEOUT: f64 = 30.0;
 
 /// The tool timeout Python's REST call routes give a call (`_mcp_call_timeout`): the stored
 /// value, else the contract default, when it is a positive number, and 30 s otherwise.
-async fn tool_timeout(pool: &Pool) -> f64 {
+pub(super) async fn tool_timeout(pool: &Pool) -> f64 {
     let stored = match pool.get().await {
         Ok(client) => client
             .query_opt(
@@ -429,18 +436,6 @@ fn object(bytes: &Bytes) -> Option<Map<String, Value>> {
     }
 }
 
-/// Python's truth value of a JSON value.
-fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(flag) => *flag,
-        Value::Number(number) => number.as_f64() != Some(0.0),
-        Value::String(text) => !text.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::Object(entries) => !entries.is_empty(),
-    }
-}
-
 /// The wrapper's protocol version: `Ok(None)` with no marker, and `Err` for a marker that
 /// is not text, which only Python reads.
 fn wrapper_version(parts: &Parts) -> Result<Option<&str>, ()> {
@@ -483,84 +478,6 @@ fn query_param(parts: &Parts, name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// One call a REST route serves.
-struct RestCall {
-    server: String,
-    /// The server name the caller gave, before the route resolved it.
-    caller_server: String,
-    tool: String,
-    arguments: Map<String, Value>,
-    offload: bool,
-    intent: Option<String>,
-}
-
-impl RestCall {
-    /// The backend the call selects: its alias target's on the per-tool route, which
-    /// resolves aliases, and exactly as named on the call route, which takes none.
-    fn backend(&self, table: &BackendTable, per_tool: bool) -> Backend {
-        if per_tool {
-            table.resolved_backend(&self.server, &self.tool)
-        } else {
-            table.backend(&self.server, &self.tool)
-        }
-    }
-}
-
-/// The call `POST /api/mcp/tools/call` names, the error of Python's 400 for one it refuses,
-/// or `None` for one only Python serves: a server named by id, a name that is not text, or
-/// arguments that are not an object.
-fn read_call(body: &Map<String, Value>) -> Result<Option<RestCall>, &'static str> {
-    let offload = match body.get("offload") {
-        None => true,
-        Some(Value::Bool(offload)) => *offload,
-        Some(_) => return Err("offload must be a boolean"),
-    };
-    let field = |name: &str| body.get(name).filter(|value| truthy(value));
-    let (server, server_id, tool) = (field("server_name"), field("server_id"), field("tool_name"));
-    if (server.is_none() && server_id.is_none()) || tool.is_none() {
-        return Err("Required fields: server_name or server_id, and tool_name");
-    }
-    let (Some(Value::String(server)), None, Some(Value::String(tool))) = (server, server_id, tool)
-    else {
-        return Ok(None);
-    };
-    let arguments = match body.get("arguments") {
-        None => Map::new(),
-        Some(Value::Object(arguments)) => arguments.clone(),
-        Some(_) => return Ok(None),
-    };
-    let intent = match body.get("intent") {
-        Some(Value::String(intent)) if !intent.is_empty() => Some(intent.clone()),
-        _ => None,
-    };
-    Ok(Some(RestCall {
-        server: server.clone(),
-        caller_server: server.clone(),
-        tool: tool.clone(),
-        arguments,
-        offload,
-        intent,
-    }))
-}
-
-/// The endpoint request a call would send undecided, encoded.
-fn outbound(call: &RestCall, body: &Value, cli_internal: bool, timeout: Option<f64>) -> String {
-    let request = CallReq {
-        surface: "rest".to_owned(),
-        server_name: call.server.clone(),
-        tool_name: call.tool.clone(),
-        arguments: Value::Object(call.arguments.clone()),
-        body: Some(body.clone()),
-        session_id: None,
-        project_id: None,
-        decided: None,
-        prepared: None,
-        timeout,
-        cli_internal,
-    };
-    serde_json::to_string(&request).unwrap_or_default()
-}
-
 /// Serves `POST /api/mcp/tools/call` or the per-tool route at `path`.
 async fn call(
     state: &FrontDoorState,
@@ -591,10 +508,13 @@ async fn call(
         Some(RestCall {
             server: super::resolve::routed(ready.tools.table(), server, tool),
             caller_server: server.to_owned(),
+            server_id: None,
             tool: tool.to_owned(),
             arguments: body.clone(),
             offload: !cli_internal,
             intent: query_param(parts, "intent"),
+            native_only: false,
+            shape_refusal: None,
         })
     } else {
         match read_call(&body) {
@@ -608,6 +528,9 @@ async fn call(
     let Some(rest) = read else {
         return Outcome::Relay;
     };
+    if rest.native_only && !rest.native_wrapper_candidate(ready.tools) {
+        return Outcome::Relay;
+    }
     if wrapper.is_some()
         && let Some(stale) = rest_shapes::stale_wrapper(&rest.tool, wrapper)
     {
@@ -728,9 +651,10 @@ async fn dispatch_call(
     let backend = rest.backend(ready.tools.table(), per_tool);
     let native = backend == Backend::Native;
     let external = ready.tools.external_for(&rest.server).is_some();
+    let can_resolve_id = rest.server_id.is_some() && ready.tools.external().is_some();
     // A Native call is bounded by its own handler; a Proxy call by Python's tool timeout,
     // which a Native call the policy may rewrite to a Proxy target carries as well.
-    let proxy_timeout = if native && !pass_runs {
+    let proxy_timeout = if native && !pass_runs && rest.server_id.is_none() {
         None
     } else {
         Some(tool_timeout(ready.pool).await)
@@ -738,7 +662,7 @@ async fn dispatch_call(
     let timeout = proxy_timeout.filter(|_| !native);
     // The undecided request is checked before any context request or op frame; a decided
     // one is checked again by the Proxy backend before it is sent.
-    let encoded = outbound(&rest, &body, cli_internal, timeout);
+    let encoded = rest.outbound(&body, cli_internal, timeout);
     if encoded.len() > REQUEST_MAX_BYTES {
         let answer =
             rest_shapes::request_too_large(&rest.server, &rest.tool, encoded.chars().count());
@@ -754,10 +678,13 @@ async fn dispatch_call(
     // A Native registry server is the gateway's own, which Python's checks never cover. For
     // any other, the call route asks even for an unmarked Proxy call, for Python's server
     // checks alone (staging); the name they resolve, maybe a Native entry, is classified anew.
-    let checked =
-        !external && !per_tool && ready.tools.registry().tools(&rest.server).next().is_none();
-    let contextual = external || backend != Backend::Proxy || pass_runs;
-    let operator_store = (native || external)
+    let checked = !rest.native_only
+        && !external
+        && !per_tool
+        && ready.tools.registry().tools(&rest.server).next().is_none();
+    let native_context = native || external || can_resolve_id;
+    let contextual = native_context || backend != Backend::Proxy || pass_runs;
+    let operator_store = native_context
         .then(|| ready.tools.sessions().operator_store())
         .flatten()
         .filter(|_| {
@@ -766,25 +693,45 @@ async fn dispatch_call(
                 AuthorityClass::Browser | AuthorityClass::ApiKey
             )
         });
+    let mut request_project = None;
     let resolved = if let Some(store) = operator_store {
-        Some(
-            resolve_operator_context(
-                state,
-                store,
-                authority.class(),
-                parts,
-                wrapper,
-                ready.tools.machine(),
-            )
-            .await,
+        let mut context = resolve_operator_context(
+            state,
+            store,
+            authority.class(),
+            parts,
+            wrapper,
+            ready.tools.machine(),
         )
+        .await;
+        if let Ok(reply) = &mut context {
+            match settle_operator_project(ready.pool, parts, &body, reply).await {
+                Ok(project) => request_project = Some(project),
+                Err(refused) => context = Err(refused),
+            }
+        }
+        Some(context)
+    } else if native_context
+        && let Admission::Admitted(Caller::Agent(claims)) = admission::of(parts)
+        && claims.managed_execution_id.is_none()
+        && (claims.kind == SESSION_TOKEN_KIND || claims.agent_run_id.is_some())
+    {
+        Some(resolve_agent_context(state, ready.pool, claims, parts, &body, wrapper).await)
     } else if contextual || checked {
         let arguments = Value::Object(rest.arguments.clone());
-        Some(resolve_context(state, ready.client, parts, arguments, &body).await)
+        // The compatibility endpoint can still supply caller context for these credentials.
+        // Its arguments field carries only the canonical object, including for an ID request.
+        let mut payload = Cow::Borrowed(&body);
+        if rest.native_only
+            && let Value::Object(fields) = payload.to_mut()
+        {
+            fields.remove("arguments");
+        }
+        Some(resolve_context(state, ready.client, parts, arguments, &payload).await)
     } else {
         None
     };
-    let reply = match resolved {
+    let mut reply = match resolved {
         Some(Ok(reply)) => Some(reply),
         // A failed verdict-only ask leaves the call as it stands without one.
         Some(Err(_)) if !contextual => None,
@@ -800,7 +747,53 @@ async fn dispatch_call(
     {
         return Outcome::Answer(answer);
     }
+    if rest.server_id.is_some() {
+        let project = request_project
+            .as_deref()
+            .or_else(|| reply.as_ref().and_then(|reply| reply.project_id.as_deref()));
+        let named_internal = !rest.caller_server.is_empty()
+            && ready
+                .tools
+                .registry()
+                .tools(&rest.caller_server)
+                .next()
+                .is_some();
+        match rest.resolve_id(ready.pool, project).await {
+            Ok(false) if !named_internal => {
+                return Outcome::Answer(rest_shapes::unknown_server_reply(
+                    rest.server_id.as_deref().unwrap_or(&rest.server),
+                ));
+            }
+            // Python keeps an explicitly named internal server when an ID does not resolve.
+            Ok(_) => {}
+            Err(_) => return Outcome::ContextUnavailable(state.backend_unavailable()),
+        }
+    }
     let backend = rest.backend(ready.tools.table(), per_tool);
+    let external = ready.tools.external_for(&rest.server).is_some();
+    if external && let (Some(project), Some(reply)) = (&request_project, &mut reply) {
+        reply.project_id = Some(project.clone());
+        reply.dispatch_project_id = Some(project.clone());
+    }
+    if rest.native_only && !(backend == Backend::Native || external) {
+        return Outcome::Relay;
+    }
+    if let Some(refusal) = rest.shape_refusal {
+        let project = reply.as_ref().and_then(|reply| reply.project_id.as_deref());
+        let answer = rest
+            .shape_answer(refusal, ready.tools, ready.pool, project, external)
+            .await;
+        if let Some(budget) = &budget {
+            budget.context_done();
+        }
+        if tombstoned(ready.cancel, scope, call_id) {
+            return cancelled(&rest.server, &rest.tool);
+        }
+        return match answer {
+            Ok(answer) => Outcome::Answer(answer),
+            Err(_) => Outcome::ContextUnavailable(state.backend_unavailable()),
+        };
+    }
     let contextual = external || backend != Backend::Proxy || pass_runs;
     let mut context = if let Some(reply) = reply.filter(|_| contextual) {
         // The worker still runs policy for an unbound call. The native gateway policy
@@ -818,7 +811,7 @@ async fn dispatch_call(
             let scope = AuthorizedScope::new(
                 authority,
                 reply.session_id,
-                reply.project_id,
+                request_project.or(reply.project_id),
                 reply.dispatch_project_id,
             );
             // A context built here has no scope before this one write.
@@ -855,7 +848,8 @@ async fn dispatch_call(
             offload: rest.offload,
             cli_internal,
             intent: rest.intent.as_deref(),
-            timeout: proxy_timeout,
+            timeout: proxy_timeout
+                .filter(|_| rest.server_id.is_none() || backend != Backend::Native || pass_runs),
             body: &body,
             call: CanonicalCall {
                 server: rest.server,

@@ -8,7 +8,8 @@ command = ["cargo", "build", "-p", "gobby-terminal", "--features", "vt-engine", 
 [[profile.default.scripts]]
 filter = '''package(gobby-client) & binary(suite) & (
     test(=frame_source_live::direct_frames_verify_epoch_and_render) |
-    test(=frame_source_live::direct_input_echoes_without_a_grant)
+    test(=frame_source_live::direct_input_echoes_without_a_grant) |
+    test(/^frame_source_live::direct_pane_io::/)
 )'''
 setup = 'gclient-test-gterm'
 
@@ -22,7 +23,11 @@ filter = 'package(gobby-core) & (binary(child_tree) | binary(child_channel) | bi
 setup = 'gcore-child-fixtures'
 
 [[profile.default.scripts]]
-filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::))'
+filter = 'package(gobby-chat) & (test(hosts::acp::tests::) | test(hosts::tests::acp::) | test(acp_lifecycle::storage::tests::native::) | test(hosts::claude::tests::) | test(hosts::codex::implementation::tests::))'
+setup = 'gcore-child-fixtures'
+
+[[profile.default.scripts]]
+filter = 'package(gobby-daemon) & test(stop_tests::chat_retirement::owned_provider::)'
 setup = 'gcore-child-fixtures'
 
 [scripts.setup.gai-fake-child]
@@ -79,6 +84,7 @@ gdaemon-lease = { max-threads = 1 }
 gdaemon-native-ws = { max-threads = 1 }
 harness-full-daemon = { max-threads = 1 }
 recovery-crash-points = { max-threads = 4 }
+memory-api-key-replay = { max-threads = 4 }
 falkor-store = { max-threads = 1 }
 
 [[profile.default.overrides]]
@@ -114,7 +120,7 @@ test-group = 'gdaemon-native-ws'
 # lock test takes NOWAIT, so every schema-applying test runs in this group: each
 # gobby-core test module or binary that calls SchemaRunner (grep SchemaRunner over
 # crates/gcore/src and crates/gcore/tests) belongs in this filter.
-filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^schema::preload_reader_tests::/) | test(/^schema::retired_config_tests::/) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract) | binary(embedding_generation_state) | binary(embedding_generation_binding) | (binary(suite) & (test(/^tool_results_store::/) | test(/^project_fence::/) | test(/^session_variables::/))))'
+filter = 'package(gobby-core) & (test(schema::runner_tests) | test(/^schema::preload_reader_tests::/) | test(/^schema::run_credential_tests::/) | test(/^schema::retired_config_tests::/) | test(/^local_api_key::tests::/) | binary(catalog_manifest_freshness) | binary(schema_contract) | binary(embedding_generation_state) | binary(embedding_generation_binding) | (binary(suite) & (test(/^tool_results_store::/) | test(/^project_fence::/) | test(/^session_variables::/))))'
 test-group = 'serial-db'
 
 [[profile.default.overrides]]
@@ -214,10 +220,15 @@ filter = 'package(gobby-daemon) & binary(suite) & test(/^recovery_crash_points::
 test-group = 'recovery-crash-points'
 
 [[profile.default.overrides]]
+# These four workerless rows use separate databases, ports, and recorder stores.
+filter = 'package(gobby-daemon) & binary(suite) & test(/^memory_native::workerless_hub_api_key_mcp(_global|_reindex|_stats)?$/)'
+test-group = 'memory-api-key-replay'
+
+[[profile.default.overrides]]
 # Full-daemon and loopback tests each start gdaemon and a Python worker on their
 # own database. One at a time keeps the shared test hub's tmpfs and ports bounded.
 # The gw2 rows start a full daemon each too; run in parallel, 18 of them stalled together.
-filter = 'binary(suite) & (test(/^full_daemon(_hook_claims|_session_token)?::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/) | test(/^service_lifecycle::/) | test(/^service_drain::/) | test(/^mcp_gw2_(agent|harness|native)::/))'
+filter = 'binary(suite) & (test(/^full_daemon(_hook_claims|_session_token)?::/) | test(/^loopback_network::/) | test(/^recovery_serve::/) | test(/^recovery_crash_points::/) | test(/^service_lifecycle::/) | test(/^service_drain::/) | test(/^mcp_gw2_(agent|harness|native)::/) | test(/^memory_native::(workerless_|proxy_)/))'
 test-group = 'harness-full-daemon'
 
 [[profile.default.overrides]]
@@ -315,6 +326,10 @@ filter = '''package(gobby-daemon) & binary(suite) & (
     test(=service_drain::stop_restart::native_stop_refuses_live_tool_decisions_on_spawned_and_unspawned_seats)
 )'''
 setup = 'gdaemon-test-ghook'
+
+[[profile.default.scripts]]
+filter = 'package(gobby-daemon) & binary(suite) & test(/_on_real_gterm$/)'
+setup = 'gdaemon-test-gterm'
 
 # Build gmcp before the stdio tests start their timeout or take the target lock.
 [scripts.setup.gdaemon-test-gmcp]

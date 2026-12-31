@@ -16,7 +16,7 @@ pub async fn expand_instance(
     transaction: &Transaction<'_>,
     server: &mut ServerRow,
     values: &BTreeMap<String, String>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let template_id = server.template_id.context("MCP template ID is required")?;
     let expanded = expand_installed_template(transaction, template_id, server.project_id, values)
         .await
@@ -35,7 +35,7 @@ pub async fn expand_instance(
     if server.description.is_none() {
         server.description = Some(expanded.description);
     }
-    Ok(())
+    Ok(expanded.missing_secrets)
 }
 
 /// Reconcile installed template instances after startup template publication.

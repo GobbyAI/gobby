@@ -79,7 +79,7 @@ export const IntegrationsTab = memo(function IntegrationsTab() {
     void refreshChannels();
   }, [refreshChannels]);
 
-  useWebSocketEvent("comms_event", () => {
+  useWebSocketEvent("communications_event", () => {
     void refreshChannels();
   });
 

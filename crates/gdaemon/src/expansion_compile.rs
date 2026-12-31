@@ -4,6 +4,8 @@ mod inputs;
 mod model;
 mod prompt;
 mod publication;
+mod repository_context;
+mod run_log;
 
 use std::sync::Arc;
 
@@ -30,6 +32,8 @@ use self::publication::{
     PreparedCheckpoint, PreparedPlan, Recovery, WRITE_TIMEOUT, checkpoint, lock_registration,
     lock_run, read_run,
 };
+pub(crate) use self::repository_context::REPOSITORY_CHECKOUT_OPTION;
+use self::run_log::RunLog;
 
 pub type CompileError = anyhow::Error;
 
@@ -63,8 +67,8 @@ impl ExpansionCompiler {
     }
 
     /// Reconcile a previously prepared plan without consulting the model or configuration.
-    /// The runtime entry point must first admit the caller in the run's project and treat a
-    /// different project's run the same as an unknown run.
+    /// The runtime entry point must first admit the caller, who may be of another project
+    /// (ruling 50).
     pub async fn recover_prepared(
         &self,
         run_id: Uuid,
@@ -75,7 +79,15 @@ impl ExpansionCompiler {
         if checkpoint(&run)?.is_none() {
             return Ok(None);
         }
-        match publication::recover_registered(&self.pool, self.machine_id, fence, run, None).await?
+        match publication::recover_registered(
+            &self.pool,
+            self.machine_id,
+            fence,
+            run,
+            None,
+            self.max_plan_bytes(),
+        )
+        .await?
         {
             Recovery::Recovered(recovered) => Ok(Some(recovered)),
             Recovery::Unprepared(_) => Ok(None),
@@ -88,11 +100,37 @@ impl ExpansionCompiler {
         session: Uuid,
         requested: &str,
     ) -> Result<AdmittedPlan, CompileError> {
-        contract::preflight_plan(&self.pool, self.machine_id, project, session, requested).await
+        contract::preflight_plan(
+            &self.pool,
+            self.machine_id,
+            project,
+            session,
+            requested,
+            self.max_plan_bytes(),
+        )
+        .await
+    }
+
+    fn max_plan_bytes(&self) -> u64 {
+        use gobby_core::config::plan_file_limit;
+
+        plan_file_limit::effective(
+            self.config
+                .current()
+                .active_values
+                .get(plan_file_limit::KEY),
+        )
+    }
+
+    pub(crate) async fn preflight_repository(&self, project: Uuid, caller: Uuid) -> Option<Value> {
+        // A missing pin remains a durable model refusal after the run is admitted.
+        repository_context::preflight(&self.pool, self.machine_id, project, caller)
+            .await
+            .ok()
     }
 
     /// Compile a running expansion or resume its pending publication after the runtime admits
-    /// the caller in the run's project. A different project's run must look like an unknown run.
+    /// the caller, who may be of another project (ruling 50).
     pub async fn compile(
         &self,
         run_id: Uuid,
@@ -100,6 +138,7 @@ impl ExpansionCompiler {
         cancelled: watch::Receiver<bool>,
     ) -> Result<ExpansionRun, CompileError> {
         let run = read_run(&self.pool, run_id).await?;
+        let max_plan_bytes = self.max_plan_bytes();
         if checkpoint(&run)?.is_some() {
             return Ok(recovered_run(
                 publication::recover_registered(
@@ -108,6 +147,7 @@ impl ExpansionCompiler {
                     fence,
                     run,
                     Some(&cancelled),
+                    max_plan_bytes,
                 )
                 .await?,
             ));
@@ -124,9 +164,14 @@ impl ExpansionCompiler {
         let parent = parent_task(&self.pool, run.project_id, run.parent_task_id).await?;
         let agents = Agents::load(&self.pool, run.project_id).await?;
         let mut source = if run.plan_file.is_some() {
-            Some(read_source(&self.pool, self.machine_id, &run, &parent).await?)
+            Some(read_source(&self.pool, self.machine_id, &run, &parent, max_plan_bytes).await?)
         } else {
             None
+        };
+        let log = RunLog {
+            pool: Arc::clone(&self.pool),
+            fence: fence.clone(),
+            run_id,
         };
         let manifest = if let Some(source) = &source {
             let fallback = parent.seq.map(|seq| seq.to_string());
@@ -135,8 +180,13 @@ impl ExpansionCompiler {
                 .as_ref()
                 .map(|record| record.plan_id.as_str())
                 .or(fallback.as_deref());
-            prepare_contract_manifest(&source.path, &source.bytes, plan_id)
-                .map_err(anyhow::Error::msg)?
+            match prepare_contract_manifest(&source.path, &source.bytes, plan_id) {
+                Ok(manifest) => manifest,
+                Err(refusal) => {
+                    log.refused(&source.plan_file(), &refusal).await;
+                    return Err(anyhow::Error::msg(refusal));
+                }
+            }
         } else {
             ContractManifest::Legacy
         };
@@ -160,15 +210,32 @@ impl ExpansionCompiler {
                 parent: &parent,
                 skills: &skills,
                 agents: &agents,
+                // A synthesized plan gets this line when its file is published.
+                detected: (manifest == ContractManifest::Existing).then_some(log),
             })
             .await?
         } else {
             ensure_running(&cancelled)?;
             fence.with_current_binding(&self.pool, || ())?;
+            let epoch = self.config.current();
+            model::check_enabled(&epoch)?;
+            let repository = repository_context::build_prompt_context(
+                &self.pool,
+                self.machine_id,
+                &run,
+                &parent,
+                &epoch,
+            )
+            .await?;
+            ensure_running(&cancelled)?;
+            fence.with_current_binding(&self.pool, || ())?;
             model::compile_model(
                 &self.pool,
                 &self.generation,
-                &self.config.current(),
+                model::ModelContext {
+                    epoch: &epoch,
+                    repository: &repository,
+                },
                 &run,
                 &parent,
                 &agents,
@@ -217,6 +284,7 @@ impl ExpansionCompiler {
                     fence,
                     stored,
                     Some(&cancelled),
+                    max_plan_bytes,
                 )
                 .await?,
             ));
@@ -241,13 +309,16 @@ async fn store_compile(
         ensure_running(cancelled)?;
         let folder = if let Some(source) = source {
             Some(
-                tokio::time::timeout_at(deadline, open_folder(source.root.clone(), run.project_id))
-                    .await
-                    .map_err(|_| {
-                        previous_contention
-                            .take()
-                            .unwrap_or_else(|| TransactionError::DeadlinePassed.into())
-                    })??,
+                tokio::time::timeout_at(
+                    deadline,
+                    open_folder(source.root.clone(), run.project_id, source.max_plan_bytes),
+                )
+                .await
+                .map_err(|_| {
+                    previous_contention
+                        .take()
+                        .unwrap_or_else(|| TransactionError::DeadlinePassed.into())
+                })??,
             )
         } else {
             None
@@ -297,6 +368,7 @@ async fn store_compile(
                             updated_at = now() WHERE id = $1",
                         &[&run_id, &checks.spec, &checkpoints],
                     ).await?;
+                    run_log::completed(tx, run_id, &checks.spec).await?;
                 }
                 let stored = expansion_runs::get(tx, run_id).await?.context("expansion run disappeared during compile")?;
                 ensure_running(cancelled)?;

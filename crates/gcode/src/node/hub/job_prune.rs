@@ -269,7 +269,7 @@ fn prune_pass(
                     if PruneGuard::interrupted(&error) {
                         return Err(error);
                     }
-                    log::error!("code-index prune: unable to record retry for project {id}");
+                    tracing::error!("code-index prune: unable to record retry for project");
                 }
                 outcome
                     .failed

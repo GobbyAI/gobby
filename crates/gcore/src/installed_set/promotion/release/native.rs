@@ -232,7 +232,7 @@ impl Drop for ComparisonScratch {
         if let Err(error) = fs::remove_dir_all(&self.0)
             && error.kind() != io::ErrorKind::NotFound
         {
-            log::warn!("could not clean up release comparison scratch directory: {error}");
+            tracing::warn!(error_kind = ?error.kind(), "could not clean up release comparison scratch directory");
         }
     }
 }

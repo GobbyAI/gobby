@@ -271,6 +271,8 @@ async fn telegram_429_reaches_only_its_channel_limiter() -> Result<()> {
                 TelegramAdapter::with_api_root(&root, writer)
             })),
             chat_backend: None,
+            telegram_reply_speech: None,
+            publisher: None,
         }),
         ..RigOptions::default()
     })?;

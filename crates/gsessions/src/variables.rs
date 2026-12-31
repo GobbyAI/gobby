@@ -8,7 +8,7 @@ use gobby_core::admission::py_strip;
 use gobby_core::domain_error::{DomainError, DomainErrorClass};
 use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_core::session_variables::{
-    SessionVariableError, decode_default_value, load_defaults, mutate_in,
+    SessionVariableError, SessionVariableMutation, decode_default_value, load_defaults, mutate_in,
 };
 use gobby_tasks::refs::{ScopedRefResolution, resolve_task_reference};
 use serde_json::{Map, Value, json};
@@ -74,12 +74,11 @@ pub const OPERATOR_RECORDS: [&str; 3] = [
 ];
 /// Python's `RESERVED_WORKFLOW_VARIABLES`: only trusted runtime code writes these.
 ///
-/// Difference from Python: the last eleven names (the recorded turn prompt, the found-work
-/// state and eight of the [`EDIT_LEDGERS`]) are reserved here only. Every caller of this list
-/// refuses them, so a user's rule effect, step handler, inline success variable or registry
-/// variable that sets one is refused where Python accepts it. The runtime's own writers write
-/// them directly.
-pub const RESERVED: [&str; 51] = [
+/// Difference from Python: the last twelve names (the recorded turn prompt, the found-work
+/// state, eight of the [`EDIT_LEDGERS`] and the Codex wake record) are reserved here only.
+/// A user's rule effect, step handler, inline success variable or registry variable that sets
+/// one is refused where Python accepts it. The runtime's own writers write them directly.
+pub const RESERVED: [&str; 52] = [
     AGENT_TYPE,
     "project_policy",
     "_authored_merge_commits",
@@ -121,6 +120,7 @@ pub const RESERVED: [&str; 51] = [
     "is_spawned_agent",
     "_enforcement_denial_counts",
     "_current_user_prompt",
+    "_codex_thread_wake",
     "_found_work_deferred_tasks",
     "_found_work_gate_armed_at",
     "task_edited_checkout_hashes",
@@ -151,6 +151,12 @@ pub struct VariableWrite<'a> {
     pub value: Value,
     pub target: Uuid,
     pub scope: VariableScope,
+}
+
+pub(crate) struct OperatorSessionVariableWrite<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) value: Value,
+    pub(crate) target: Uuid,
 }
 
 /// Python's `AgentStepInstanceMutation` lock target.
@@ -317,10 +323,40 @@ pub async fn set_variable(
     write: VariableWrite<'_>,
 ) -> Result<Value, DomainError> {
     if let Some(refusal) = write_refusal(pool, definitions, caller, &write).await? {
-        return Ok(failure(format!(
-            "Rule enforced by Gobby: [native-variable-authority]\n{refusal}"
-        )));
+        return Ok(failure(authority_message(&refusal)));
     }
+    persist_variable(pool, write).await
+}
+
+/// Native HTTP entry for an admitted operator with proof of the machine bearer.
+pub(crate) async fn set_operator_session_variable(
+    pool: &Pool,
+    write: OperatorSessionVariableWrite<'_>,
+) -> Result<Value, DomainError> {
+    if let Some(refusal) = protected_name_refusal(write.name) {
+        return Ok(json!({
+            "success": false,
+            "error": authority_message(&refusal),
+            "code": "protected_session_variable",
+        }));
+    }
+    persist_variable(
+        pool,
+        VariableWrite {
+            name: write.name,
+            value: write.value,
+            target: write.target,
+            scope: VariableScope::Session,
+        },
+    )
+    .await
+}
+
+fn authority_message(refusal: &str) -> String {
+    format!("Rule enforced by Gobby: [native-variable-authority]\n{refusal}")
+}
+
+async fn persist_variable(pool: &Pool, write: VariableWrite<'_>) -> Result<Value, DomainError> {
     let VariableWrite {
         name,
         value,
@@ -451,22 +487,8 @@ async fn write_refusal(
         )));
     }
     let name = write.name;
-    if WORKSPACE.contains(&name) {
-        return Ok(Some(format!(
-            "Native set_variable may not rebind the agent workspace {}.",
-            string_repr(name)
-        )));
-    }
-    if RESERVED.contains(&name)
-        || RESERVED_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        return Ok(Some(format!(
-            "Native set_variable may not change the reserved variable {}. \
-             set_variable remains available for other permitted variables.",
-            string_repr(name)
-        )));
+    if let Some(refusal) = protected_name_refusal(name) {
+        return Ok(Some(refusal));
     }
     let Some(row) = row else {
         return Ok(Some(
@@ -497,6 +519,27 @@ async fn write_refusal(
     Ok(Some(format!(
         "The calling definition for session {caller} does not grant write_session_variables."
     )))
+}
+
+fn protected_name_refusal(name: &str) -> Option<String> {
+    if WORKSPACE.contains(&name) {
+        return Some(format!(
+            "Native set_variable may not rebind the agent workspace {}.",
+            string_repr(name)
+        ));
+    }
+    if RESERVED.contains(&name)
+        || RESERVED_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    {
+        return Some(format!(
+            "Native set_variable may not change the reserved variable {}. \
+             set_variable remains available for other permitted variables.",
+            string_repr(name)
+        ));
+    }
+    None
 }
 
 fn is_skill_list(value: &Value) -> bool {
@@ -638,6 +681,43 @@ pub(crate) fn string_repr(text: &str) -> String {
     }
     repr.push(quote);
     repr
+}
+
+/// Sets the protected marker for a pipeline session owned by this machine.
+pub async fn mark_pipeline_agent_type(
+    pool: &Pool,
+    session_id: Uuid,
+    machine_id: Uuid,
+) -> Result<(), DomainError> {
+    let marked = pool
+        .transaction(None, async |txn| {
+            txn.acquire_lock(&SessionVariableMutation { session_id })
+                .await?;
+            let session = txn
+                .query_opt(
+                    "SELECT id FROM sessions WHERE id = $1 AND machine_id = $2
+                     AND source = 'pipeline' FOR UPDATE",
+                    &[&session_id, &machine_id],
+                )
+                .await?;
+            if session.is_none() {
+                return Ok::<_, SessionVariableError>(false);
+            }
+            mutate_in(txn, session_id, &[AGENT_TYPE], false, |variables| {
+                variables.insert(AGENT_TYPE.to_owned(), Value::from("pipeline"));
+                (true, true)
+            })
+            .await
+        })
+        .await
+        .map_err(DomainError::internal)?;
+    if !marked {
+        return Err(DomainError::new(
+            DomainErrorClass::Missing,
+            "Pipeline session is unavailable",
+        ));
+    }
+    Ok(())
 }
 
 /// Records the sandbox runtime's socket root for the session's run. `None` or an empty root

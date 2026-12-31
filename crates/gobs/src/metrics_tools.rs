@@ -3,7 +3,7 @@
 mod events;
 mod rows;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::Utc;
 use gobby_ai::providers::usage::{CapacitySnapshot, UsageService};
@@ -20,13 +20,24 @@ const UNAVAILABLE: &str = "Failed to read metrics";
 
 /// Build the metrics descriptors and their native handlers.
 pub fn family(pool: Arc<Pool>, capacity: Option<Arc<UsageService>>) -> Box<dyn ToolFamily> {
+    family_with_capacity_slot(
+        pool,
+        Arc::new(capacity.map(OnceLock::from).unwrap_or_default()),
+    )
+}
+
+/// Build handlers that can see the usage service installed during daemon startup.
+pub fn family_with_capacity_slot(
+    pool: Arc<Pool>,
+    capacity: Arc<OnceLock<Arc<UsageService>>>,
+) -> Box<dyn ToolFamily> {
     Box::new(MetricsTools { pool, capacity })
 }
 
 #[derive(Clone)]
 struct MetricsTools {
     pool: Arc<Pool>,
-    capacity: Option<Arc<UsageService>>,
+    capacity: Arc<OnceLock<Arc<UsageService>>>,
 }
 
 impl ToolFamily for MetricsTools {
@@ -301,7 +312,7 @@ impl MetricsTools {
     }
 
     async fn provider_capacity(&self, provider: &str) -> Result<Value, ToolError> {
-        let snapshot = match &self.capacity {
+        let snapshot = match self.capacity.get() {
             Some(service) => service
                 .get(provider)
                 .await

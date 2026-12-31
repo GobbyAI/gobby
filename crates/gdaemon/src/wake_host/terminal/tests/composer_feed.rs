@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use super::{EPOCH, Rig};
+use crate::wake_host::settle::HostForward;
 use crate::wake_host::subscription::{ComposerFeed, follow, run};
 
 pub(super) struct FixtureFeed {
@@ -43,7 +44,7 @@ async fn request(stream: &mut BufReader<DuplexStream>, method: &str) -> Result<V
     Ok(value)
 }
 
-async fn connection(
+pub(super) async fn connection(
     mut ack: Value,
     since: Option<u64>,
     events: Vec<Value>,
@@ -90,7 +91,11 @@ pub(super) fn control_event(epoch: &str, seq: u64, terminal: &str) -> Value {
     })
 }
 
-async fn wait_cursor(ledger: &Mutex<ComposerLedger>, epoch: &str, seq: u64) -> Result<()> {
+pub(super) async fn wait_cursor(
+    ledger: &Mutex<ComposerLedger>,
+    epoch: &str,
+    seq: u64,
+) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if ledger.lock().await.host_cursor() == Some((epoch, seq)) {
@@ -115,13 +120,16 @@ pub(super) async fn follow_fixture(
         .context("fixture cursor")?;
     let (mut client, host) = connection(ack, since, events).await?;
     let received = Arc::clone(&ledger);
-    let reader = tokio::spawn(async move { follow(&received, &mut client).await });
+    let reader =
+        tokio::spawn(
+            async move { follow(&received, &mut HostForward::default(), &mut client).await },
+        );
     let feed = FixtureFeed { host, reader };
     wait_cursor(&ledger, &epoch, seq).await?;
     Ok(feed)
 }
 
-fn ledger() -> ComposerLedger {
+pub(super) fn ledger() -> ComposerLedger {
     let mut ledger = ComposerLedger::default();
     ledger.record_spawn("terminal", EPOCH);
     ledger.record_spawn("other", EPOCH);
@@ -146,7 +154,7 @@ async fn startup_shares_the_loaded_ledger_with_the_probe_handles_and_receiver() 
     .await?;
     let (_feed, ledger, probe) = ComposerFeed::attach(home.path(), |shared| {
         Some(tokio::spawn(async move {
-            let _ = follow(&shared, &mut client).await;
+            let _ = follow(&shared, &mut HostForward::default(), &mut client).await;
         }))
     });
     let rig = Rig::published_shared(ledger).await?;
@@ -239,7 +247,7 @@ async fn reconnect_resubscribes_from_last_observed_cursor() -> Result<()> {
     let mut clients = [first, second].into_iter();
     let shared = Arc::clone(&ledger);
     let reader = tokio::spawn(async move {
-        run(&shared, || {
+        run(&shared, &mut HostForward::default(), || {
             std::future::ready(clients.next().context("fixture exhausted"))
         })
         .await;

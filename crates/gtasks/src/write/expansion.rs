@@ -24,7 +24,7 @@ mod qa;
 mod reconcile;
 
 pub use output::ResetOutput;
-pub(crate) use output::{reset_in, wire_files};
+pub(crate) use output::{reset_in, reset_tx, wire_files};
 #[cfg(unix)]
 pub(crate) use qa::{QaRequest, qa_coverage};
 use reconcile::{Adopted, Reconciliation, holders, reusable_phase};
@@ -488,7 +488,8 @@ async fn apply_in(
             column::<String>(&row, 0)?
         )));
     }
-    expansion_runs::append_log(tx, run.id, "Applying compiled expansion", json!({})).await?;
+    expansion_runs::append_log(tx, run.id, "info", "Applying compiled expansion", json!({}))
+        .await?;
 
     // New children need an open parent: an apply to a task that closed with its last child resumes
     // the work.
@@ -644,6 +645,7 @@ async fn apply_in(
     expansion_runs::append_log(
         tx,
         run.id,
+        "info",
         "Expansion apply completed",
         json!({"created_count": created_count, "multi_phase": multi_phase}),
     )

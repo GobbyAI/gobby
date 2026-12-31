@@ -1,9 +1,10 @@
 //! Public send_keys and send_wake replay against synthetic terminal effects.
 use super::*;
+use crate::hook_handlers::test_support::{seed_run_owned_terminal, with_session_held};
 use crate::state::TerminalRouteSlot;
 use crate::terminal_tools::family_with_owner;
 use crate::terminal_tools::target_gate::input::{Boundary, GateIo};
-use crate::terminal_tools::target_gate::{NativeTargetGate, foreground};
+use crate::terminal_tools::target_gate::{NativeTargetGate, foreground, lock_hook_binding};
 use gobby_core::route_family::BoxFut;
 use gobby_core::write_fence::WriteFence;
 use gobby_sessions::composer::{ComposerRelease, VerifiedComposerCaller};
@@ -27,6 +28,75 @@ use process_cases::Processes;
 
 const FENCE_DEPLOYMENT: &str = "owner-gate-fence";
 const ANCESTRY_BRIDGE: &str = "26000000-0000-4000-8000-000000000017";
+
+#[test]
+fn run_owned_target_binding_locks_terminal_before_session() -> Result<()> {
+    with_bound_terminal(|pool, _| async move {
+        let target = Uuid::parse_str(TARGET)?;
+        let terminal = Uuid::parse_str(TERMINAL)?;
+        let bound =
+            seed_run_owned_terminal(&pool, Uuid::parse_str(CALLER)?, target, terminal).await?;
+        let bind = pool.transaction(None, async |tx| -> Result<_> {
+            Ok(lock_hook_binding(tx, target, &bound).await?)
+        });
+        let (pane_locked, admitted) = with_session_held(&pool, target, terminal, bind).await?;
+        assert!(admitted, "the exact target binding must remain admissible");
+        assert!(
+            pane_locked,
+            "the run-owned pane must be locked before the target session"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn run_owned_cross_project_locks_terminal_before_ancestry() -> Result<()> {
+    with_bound_terminal_dispatch(|pool, mut context, dispatch| async move {
+        context.dispatch_authority = Some(dispatch.authority().clone());
+        context.project_id = Some(OTHER_PROJECT.into());
+        change(
+            &pool,
+            &format!(
+                "INSERT INTO projects (id, name) VALUES ('{OTHER_PROJECT}', 'Other');
+                 INSERT INTO sessions (id, external_id, machine_id, source, project_id, status, parent_session_id)
+                 VALUES ('{ANCESTRY_BRIDGE}', 'lock-order-ancestor', '{MACHINE}', 'codex',
+                         '{PROJECT}', 'active', '{CALLER}');
+                 UPDATE sessions SET project_id = '{OTHER_PROJECT}', parent_session_id = '{ANCESTRY_BRIDGE}'
+                 WHERE id = '{TARGET}';
+                 UPDATE terminals SET project_id = '{OTHER_PROJECT}' WHERE id = '{TERMINAL}'"
+            ),
+        )
+        .await?;
+        let terminal = Uuid::parse_str(TERMINAL)?;
+        let bound = seed_run_owned_terminal(
+            &pool,
+            Uuid::parse_str(CALLER)?,
+            Uuid::parse_str(TARGET)?,
+            terminal,
+        )
+        .await?;
+        assert_eq!(bound.project_id, Uuid::parse_str(OTHER_PROJECT)?);
+        let gate = NativeTargetGate::new(pool.clone(), TerminalRouteSlot::default());
+        let admission = async {
+            Ok(gate
+                .api_key_admits(&context, &bound, Duration::from_secs(10))
+                .await)
+        };
+        let ancestor = Uuid::parse_str(ANCESTRY_BRIDGE)?;
+        let (pane_locked, admitted) =
+            with_session_held(&pool, ancestor, terminal, admission).await?;
+        assert!(
+            admitted,
+            "the owner API key must retain cross-project authority"
+        );
+        assert!(
+            pane_locked,
+            "the run-owned pane must be locked before ancestry"
+        );
+        drop(dispatch);
+        Ok(())
+    })
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Counts {

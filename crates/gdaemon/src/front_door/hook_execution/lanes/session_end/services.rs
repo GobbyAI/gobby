@@ -34,6 +34,10 @@ use crate::hook_session_end::durable;
 use crate::lifecycle::worker_ops::WorkerOps;
 use crate::mcp::registry_hook::NativeToolsSlot;
 
+#[cfg(test)]
+#[path = "tests/step_lock_order.rs"]
+mod step_lock_order;
+
 const EPIC_DIR: &str = "_agent_workspace_epic_dir";
 
 pub(super) struct LaneEnd {
@@ -51,7 +55,7 @@ pub(super) struct LaneEnd {
 impl LaneEnd {
     pub(super) fn new(handles: &LaneHandles) -> Self {
         Self {
-            summaries: compaction::summary_scheduler(handles),
+            summaries: compaction::summary_scheduler(),
             pool: Arc::clone(&handles.pool),
             hub: handles.hub,
             home: handles.home.clone(),

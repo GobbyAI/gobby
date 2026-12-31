@@ -19,7 +19,7 @@ pub mod workspace;
 mod tests;
 
 /// The receipt records the candidate's bytes before signing.
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ReleaseIdentity {
     pub artifact_sha256: String,
     pub source_identity: String,

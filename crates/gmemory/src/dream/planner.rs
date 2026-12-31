@@ -133,7 +133,7 @@ fn split(page: &[&Value], start: usize, max_chars: usize, pages: &mut Vec<(usize
         if let [candidate] = page
             && rendered.len() > max_chars
         {
-            log::warn!(
+            tracing::warn!(
                 "Dream candidate {} exceeds the planner page size and will be sent intact",
                 candidate["id"]
             );

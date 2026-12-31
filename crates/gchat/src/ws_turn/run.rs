@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
-use super::{TurnHost, TurnOwner, TurnRequest, TurnSession, chat_error_frame, error, send};
+use super::{TurnHost, TurnOwner, TurnRequest, TurnSession, chat_error_frame, send};
 use crate::lifecycle::{LifecycleDecision, LifecycleEvent};
 use crate::speech::ChatSpeech;
 use crate::turn_hooks::{TurnHooks, response_context};
-use crate::turn_output::{STREAM_UNAVAILABLE, TurnOutput, TurnStreamError};
+use crate::turn_output::{TurnOutput, TurnStreamError};
 use crate::turn_storage::{TurnMetadata, TurnStorage, WriteResult};
 use crate::ws_lifecycle::{LIFECYCLE_DEADLINE, LifecycleCall, blocked_reason};
 
@@ -82,7 +82,6 @@ impl TurnControl {
                 request,
                 message_id,
                 "INTERNAL_ERROR",
-                "Chat target is unavailable",
                 "Chat target is unavailable",
             ))
             .await;
@@ -190,7 +189,6 @@ pub(super) async fn run_turn(
                     &session.message_id,
                     "INTERNAL_ERROR",
                     &reason,
-                    &reason,
                 ))
                 .await;
             control.idle().await;
@@ -231,7 +229,7 @@ pub(super) async fn run_turn(
                     let _ = control
                         .while_running(timeout_at(
                             deadline,
-                            speech.final_reply(&request.target.session_id, &id, &text),
+                            speech.final_reply(&request.target, &id, &text),
                         ))
                         .await;
                 }
@@ -279,13 +277,7 @@ pub(super) async fn run_turn(
         Some(Err(failure)) => {
             let (code, message) = failure.client_error();
             control
-                .while_running(reply.terminal_error(
-                    &request,
-                    &output.message_id(),
-                    code,
-                    message,
-                    STREAM_UNAVAILABLE,
-                ))
+                .while_running(reply.terminal_error(&request, &output.message_id(), code, message))
                 .await
         }
         None => None,
@@ -333,15 +325,15 @@ impl DirectReply<'_> {
         message_id: &str,
         code: &str,
         message: &str,
-        caller_message: &str,
     ) -> Result<(), WsHandlerError> {
-        match self.owner {
-            TurnOwner::Connection(_) => {
-                self.send(chat_error_frame(request, message_id, code, message))
-                    .await
-            }
-            TurnOwner::Caller => error(self.sender, &request.request_id, caller_message).await,
-        }
+        let frame = match self.owner {
+            TurnOwner::Connection(_) => chat_error_frame(request, message_id, code, message),
+            TurnOwner::Caller => json!({
+                "type": "error", "code": code, "message": message,
+                "request_id": request.request_id,
+            }),
+        };
+        self.send(frame).await
     }
 }
 

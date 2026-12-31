@@ -8,33 +8,38 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{ProjectQuery, Reply, StoreState, admission, error, unavailable};
+use super::{
+    ProjectQuery, ReadyState, Reply, StoreState, admission, admit_ready, error, unavailable,
+};
 use crate::{
     config::GraphRead,
     graph::{
         crossrefs,
         reads::{self, ReadError},
     },
+    mcp::surface::class,
     store::MemoryStore,
 };
 
-/// Every caller reads with its selector as sent, as Python serves these routes. Each read
-/// runs behind Python's caller gate: counts also admit an agent, as Python's agent
-/// capability matrix does.
-pub(super) fn router() -> Router<StoreState> {
-    Router::new()
+/// Graph reads preserve the caller gates and honor the project selector from the request.
+pub(super) fn router(ready: Option<ReadyState>) -> Router<StoreState> {
+    let reads = Router::new()
         .route("/api/memories/graph", get(memory_graph))
         .route("/api/memories/graph/entities", get(entities))
         .route(
             "/api/memories/graph/entities/{entity_key}/neighbors",
             get(neighbors),
-        )
+        );
+    let counts = Router::new().route("/api/memories/graph/counts", get(counts));
+    let ready_routes = |router: Router<StoreState>| match &ready {
+        Some(ready) => {
+            router.route_layer(middleware::from_fn_with_state(ready.clone(), admit_ready))
+        }
+        None => router,
+    };
+    ready_routes(reads)
         .route_layer(middleware::from_fn(admission::admit_read))
-        .merge(
-            Router::new()
-                .route("/api/memories/graph/counts", get(counts))
-                .route_layer(middleware::from_fn(admission::admit_agent_read)),
-        )
+        .merge(ready_routes(counts).route_layer(middleware::from_fn(admission::admit_agent_read)))
 }
 
 #[derive(Deserialize)]
@@ -68,7 +73,7 @@ async fn memory_graph(
         .await
         .map(Json)
         .map_err(|cause| {
-            log::warn!("Memory graph read failed: {cause}");
+            tracing::warn!(error_class = class(&cause), "Memory graph read failed");
             error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Memory graph lookup failed",
@@ -82,7 +87,7 @@ async fn counts(State(state): State<StoreState>, Query(query): Query<ProjectQuer
         .await
         .map(Json)
         .map_err(|failure| {
-            log::warn!("FalkorDB graph counts failed: {failure:?}");
+            tracing::warn!(error_class = ?failure, "FalkorDB graph counts failed");
             let detail = match failure {
                 ReadError::Unreachable(_) => "FalkorDB unreachable",
                 ReadError::Failed(_) | ReadError::Backing => "Graph count lookup failed",
@@ -155,14 +160,14 @@ async fn graph_store(
 fn graph_failure(failure: ReadError, public: &str) -> (StatusCode, Json<Value>) {
     match failure {
         ReadError::Unreachable(cause) => {
-            log::warn!("FalkorDB entity graph read failed: {cause:?}");
+            tracing::warn!(error_class = ?cause, "FalkorDB entity graph read failed");
             error(StatusCode::BAD_GATEWAY, "FalkorDB unreachable")
         }
         ReadError::Failed(cause) => {
-            log::warn!("FalkorDB entity graph read failed: {cause:?}");
+            tracing::warn!(error_class = ?cause, "FalkorDB entity graph read failed");
             error(StatusCode::INTERNAL_SERVER_ERROR, public)
         }
-        // The backing lookup already logged its cause.
+        // The backing lookup already logged the failure.
         ReadError::Backing => error(StatusCode::INTERNAL_SERVER_ERROR, public),
     }
 }

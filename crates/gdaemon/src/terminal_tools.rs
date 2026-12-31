@@ -410,7 +410,10 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
         // Only the pane bound to the session is read; a pane its stored context names is not.
         if let Some(session) = &session
             && let Ok(Some(terminal)) = self.terminal_for_session(session, false).await
-            && let Ok(Some(snapshot)) = self.effects.capture_terminal(terminal.id, args.lines).await
+            && let Ok(Some(snapshot)) = self
+                .effects
+                .capture_bound_terminal(&terminal, args.lines)
+                .await
         {
             let via = match terminal.backend {
                 Backend::Native => "native",
@@ -746,7 +749,7 @@ impl<C: WorkerChannel + Send + 'static> TerminalService<C> {
             return refused("not_live", format!("Terminal {id} is not live"));
         }
         let effects = self.effects.under_lease(&self.pool);
-        match effects.terminate_terminal(id).await {
+        match effects.terminate_terminal(&terminal).await {
             Ok(answer) if answer.error.is_none() && answer.killed => {
                 json!({"success": true, "terminal_id": id, "state": "exited"})
             }

@@ -151,28 +151,69 @@ impl FilesArchiveError {
 /// here, so it cannot run under the claim of another one.
 pub struct HomeClaim {
     gobby_home: PathBuf,
-    _claim: PidFileClaim,
+    directory: OwnedFd,
+    claim: PidFileClaim,
+    pub(crate) acquisition: uuid::Uuid,
 }
 
 impl HomeClaim {
     pub fn gobby_home(&self) -> &Path {
         &self.gobby_home
     }
+
+    pub(crate) fn directory(&self) -> &OwnedFd {
+        &self.directory
+    }
+
+    pub(crate) fn holds_files(
+        &self,
+        files: &gobby_core::files_home::FilesHome,
+    ) -> Result<bool, FilesArchiveError> {
+        Ok(files.root_identity() == identity(&self.directory)?)
+    }
+
+    pub(crate) fn holds_home(&self, home: &Path) -> bool {
+        let Ok(home) = home.canonicalize() else {
+            return false;
+        };
+        self.gobby_home == home
+            && same_directory(&home, &self.directory).unwrap_or(false)
+            && matches!(
+                require_maintenance_claim(&home.join("gobby.pid"), Some(&self.claim)),
+                Ok(MaintenanceAdmission::HeldByThisProcess)
+            )
+    }
 }
 
 /// Holds off the daemon and other maintenance of `gobby_home`. Keep it until the last write.
 /// A claim that this process already holds refuses as well, its own daemon claim included.
 pub fn maintenance_claim(gobby_home: &Path) -> Result<HomeClaim, FilesArchiveError> {
+    // A linked Gobby home is supported. Anchor the claim to its resolved directory.
+    let gobby_home = gobby_home
+        .canonicalize()
+        .map_err(|_| FilesArchiveError::ClaimUnavailable)?;
+    let directory = open_root(&gobby_home).map_err(|_| FilesArchiveError::ClaimUnavailable)?;
     match require_maintenance_claim(&gobby_home.join("gobby.pid"), None) {
-        Ok(MaintenanceAdmission::Acquired(claim)) => Ok(HomeClaim {
-            gobby_home: gobby_home.to_owned(),
-            _claim: claim,
-        }),
+        Ok(MaintenanceAdmission::Acquired(claim)) => {
+            if !same_directory(&gobby_home, &directory).unwrap_or(false) {
+                return Err(FilesArchiveError::ClaimUnavailable);
+            }
+            Ok(HomeClaim {
+                gobby_home,
+                directory,
+                claim,
+                acquisition: uuid::Uuid::new_v4(),
+            })
+        }
         Ok(MaintenanceAdmission::HeldByThisProcess) | Err(MaintenanceClaimError::Busy(_)) => {
             Err(FilesArchiveError::Busy)
         }
         Err(MaintenanceClaimError::Unavailable) => Err(FilesArchiveError::ClaimUnavailable),
     }
+}
+
+fn same_directory(path: &Path, held: &OwnedFd) -> io::Result<bool> {
+    Ok(identity(&open_root(path)?)? == identity(held)?)
 }
 
 const DIRECTORY: OFlags = OFlags::RDONLY
@@ -218,6 +259,27 @@ fn is_within(mut directory: OwnedFd, root: Identity) -> io::Result<bool> {
     }
 }
 
+pub(crate) fn check_pack_restore_root(
+    path: &Path,
+    claim: &HomeClaim,
+    files: &gobby_core::files_home::FilesHome,
+    needed: u64,
+) -> Result<(), FilesArchiveError> {
+    let root = open_root(path)?;
+    let root_identity = identity(&root)?;
+    if files.root_identity() != root_identity {
+        return Err(FilesHomeError::IdentityChanged.into());
+    }
+    if is_within(claim.directory.try_clone()?, root_identity)? {
+        return Err(FilesArchiveError::GobbyHomeInside);
+    }
+    let space = fs::fstatvfs(&root).map_err(io::Error::from)?;
+    if space.f_bavail.saturating_mul(space.f_frsize) < needed {
+        return Err(FilesArchiveError::Space);
+    }
+    Ok(())
+}
+
 /// Python reads a backslash in a member name as a separator, so both directions check it as one.
 fn normalized(name: &str) -> String {
     name.replace('\\', "/")
@@ -237,14 +299,19 @@ const MAX_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 
 /// The members of one archive, checked before anything is opened or written.
 #[derive(Default)]
-struct MemberGraph {
+pub(crate) struct MemberGraph {
     /// Normalized path, and whether it is a directory.
     names: HashMap<String, bool>,
     bytes: u64,
 }
 
 impl MemberGraph {
-    fn add(&mut self, name: &str, is_dir: bool, size: u64) -> Result<RelPath, FilesArchiveError> {
+    pub(crate) fn add(
+        &mut self,
+        name: &str,
+        is_dir: bool,
+        size: u64,
+    ) -> Result<RelPath, FilesArchiveError> {
         let name = normalized(name);
         if names_key_file(&name) {
             return Err(FilesArchiveError::KeyFile);
@@ -261,7 +328,7 @@ impl MemberGraph {
     }
 
     /// Refuses a file that another member uses as its directory.
-    fn finish(&self) -> Result<(), FilesArchiveError> {
+    pub(crate) fn finish(&self) -> Result<(), FilesArchiveError> {
         for name in self.names.keys() {
             for (end, _) in name.match_indices('/') {
                 if self.names.get(&name[..end]) == Some(&false) {

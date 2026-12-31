@@ -3,6 +3,7 @@
 use gobby_comms::adapter::{
     AdapterError, ChannelAdapter, InboundDelivery, InboundMessage, SecretLookup,
 };
+use gobby_comms::inbound_access::evaluate_group_message;
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::slack::SlackAdapter;
 use serde_json::{Map, Value, json};
@@ -282,6 +283,75 @@ async fn filters_the_current_auth_test_bot() {
         .await
         .expect("Slack acknowledgment is local");
     assert_eq!(server.finish().len(), 5, "only auth.test performs HTTP");
+}
+
+#[tokio::test]
+async fn slack_group_wakes_require_a_structured_mention_of_the_authenticated_bot() {
+    let server = FakeHttp::serve(vec![Reply::json(&json!({"ok": true, "user_id": "U_BOT"}))]);
+    let adapter = SlackAdapter::for_loopback(&format!("{}/api/", server.root()), None).unwrap();
+    let config = ChannelConfig {
+        id: Uuid::nil(),
+        channel_type: "slack".into(),
+        name: "Fixture Slack".into(),
+        enabled: true,
+        config_json: Map::from_iter([
+            ("bot_token".into(), json!("fixture-ref")),
+            ("allow_from".into(), json!(["U12345"])),
+            ("groups".into(), json!({"C12345": {}})),
+        ]),
+        webhook_secret: None,
+    };
+    let mut payload = fixture()["plain"]["payload"].clone();
+    payload["event"]["channel_type"] = json!("channel");
+    payload["event"]["text"] = json!("<@U_BOT> reply please");
+    let blocks = |element: Value| {
+        json!([{
+            "type": "rich_text",
+            "elements": [{"type": "rich_text_section", "elements": [element]}],
+        }])
+    };
+    let mention = blocks(json!({"type": "user", "user_id": "U_BOT"}));
+    payload["event"]["blocks"] = mention.clone();
+    let rows = decode(&adapter, &payload).await.unwrap();
+    let decision = evaluate_group_message(&config.config_json, only_message(&rows));
+    assert!(decision.is_group && decision.authorized && !decision.should_respond);
+
+    adapter.connect(&config, &Secrets).await.unwrap();
+    let cases = [
+        ("channel", "C12345", "U12345", mention.clone(), true),
+        ("channel", "C12345", "U12345", json!([]), false),
+        (
+            "channel",
+            "C12345",
+            "U12345",
+            blocks(json!({"type": "user", "user_id": "U_OTHER"})),
+            false,
+        ),
+        (
+            "channel",
+            "C12345",
+            "U12345",
+            blocks(json!({"type": "user", "user_id": ["U_BOT"]})),
+            false,
+        ),
+        ("channel", "C12345", "U99999", mention.clone(), false),
+        ("channel", "C67890", "U12345", mention, false),
+        ("im", "D12345", "U12345", json!([]), true),
+    ];
+    for (kind, destination, sender, blocks, wakes) in cases {
+        payload["event"]["channel_type"] = json!(kind);
+        payload["event"]["channel"] = json!(destination);
+        payload["event"]["user"] = json!(sender);
+        payload["event"]["blocks"] = blocks;
+        let rows = decode(&adapter, &payload).await.unwrap();
+        let decision = evaluate_group_message(&config.config_json, only_message(&rows));
+        assert_eq!(decision.is_group, kind == "channel");
+        assert_eq!(
+            decision.should_respond, wakes,
+            "{kind}/{destination}/{sender}: {decision:?}"
+        );
+    }
+    assert_eq!(server.finish().len(), 1);
 }
 
 #[tokio::test]

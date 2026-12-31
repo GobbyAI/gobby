@@ -309,6 +309,7 @@ pub(super) fn repeating_sealed_barrier(
         seed_commands,
         hooks_backend,
         spoil_fence: !in_worker,
+        ..Case::default()
     });
     if !in_worker {
         assert_spoiled_generations(&daemon, 1);

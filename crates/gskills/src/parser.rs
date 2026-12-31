@@ -71,6 +71,19 @@ pub fn validate_runtime_metadata(metadata: &Map<String, Value>) -> Result<(), Pa
 }
 
 pub fn parse_skill(input: &[u8]) -> Result<ParsedSkill, ParseError> {
+    let (skill, errors) = inspect_skill(input)?;
+    if errors.is_empty() {
+        Ok(skill)
+    } else {
+        Err(ParseError::Validation(errors.join("; ")))
+    }
+}
+
+/// Decode a skill and report its specification violations separately from load errors.
+///
+/// # Errors
+/// Returns an error when the document or its frontmatter cannot be decoded.
+pub fn inspect_skill(input: &[u8]) -> Result<(ParsedSkill, Vec<String>), ParseError> {
     if input.len() > MAX_SKILL_MD_BYTES {
         return Err(ParseError::SkillSize);
     }
@@ -89,6 +102,11 @@ pub fn parse_skill(input: &[u8]) -> Result<ParsedSkill, ParseError> {
         _ => return Err(non_mapping()),
     };
     metadata::parse(frontmatter, trim(body))
+}
+
+/// Whether a name has the required lowercase, hyphen-separated skill slug form.
+pub fn is_skill_slug(name: &str) -> bool {
+    metadata::slug(name)
 }
 
 fn split_frontmatter(input: &str) -> Result<(&str, &str), ParseError> {

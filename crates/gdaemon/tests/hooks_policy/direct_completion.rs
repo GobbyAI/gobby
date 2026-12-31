@@ -203,23 +203,32 @@ fn cli_tool(hub: &Hub, hook_event: &str, arguments: &Value) -> Value {
     payload
 }
 
-/// What follows the CLI's PreToolUse: the gateway calls, a provider hook between them and
-/// the CLI's PostToolUse deliveries, and how many identical PostToolUse deliveries follow.
-struct Sequence {
+/// A provider hook that follows the gateway calls.
+enum Step {
+    Boundary {
+        hook_type: &'static str,
+        /// The payload's event name.
+        event_name: &'static str,
+        /// AGY's `fullyIdle`, left out of the payload when `None`.
+        fully_idle: Option<bool>,
+    },
+    /// The CLI's own PostToolUse for the gateway call.
+    AfterTool,
+}
+
+/// What follows the CLI's PreToolUse: the gateway calls, then the provider hooks in order.
+struct Sequence<'a> {
     /// Whether the session and its hooks are AGY's, else Claude's.
     agy: bool,
     calls: usize,
-    /// A hook type and its payload's event name, delivered before the PostToolUse.
-    boundary: Option<(&'static str, &'static str)>,
-    deliveries: usize,
+    steps: &'a [Step],
 }
 
 /// One gateway call and the Claude CLI's PostToolUse delivered twice.
-const ONCE: Sequence = Sequence {
+const ONCE: Sequence<'static> = Sequence {
     agy: false,
     calls: 1,
-    boundary: None,
-    deliveries: 2,
+    steps: &[Step::AfterTool, Step::AfterTool],
 };
 
 /// The CLI's own tool hook for the gateway call, in its provider's payload keys.
@@ -254,7 +263,7 @@ fn observe(case: Case) -> Result<Seen> {
     observe_sequence(case, &ONCE)
 }
 
-fn observe_sequence(case: Case, sequence: &Sequence) -> Result<Seen> {
+fn observe_sequence(case: Case, sequence: &Sequence<'_>) -> Result<Seen> {
     let hub = Hub::new(Some(HUB))?;
     let source = if sequence.agy { "agy" } else { "claude" };
     hub.session(SESSION, EXTERNAL, HUB, source, PROJECT)?;
@@ -349,6 +358,14 @@ fn observe_sequence(case: Case, sequence: &Sequence) -> Result<Seen> {
                     },
                 }))
                 .context("resolve the admitted fixture caller")?;
+            if case.bearer_session == FOREIGN_SESSION {
+                assert_eq!(
+                    result,
+                    json!({"success": false, "error": "policy evaluation refused"}),
+                    "a caller that is not the session's gets no native tool",
+                );
+                continue;
+            }
             assert_eq!(
                 result.get("arguments"),
                 Some(&json!({"label": "after"})),
@@ -358,35 +375,43 @@ fn observe_sequence(case: Case, sequence: &Sequence) -> Result<Seen> {
         phases = worker.phases();
     }
 
-    if let Some((hook_type, event_name)) = sequence.boundary {
-        let boundary = if sequence.agy {
-            let input = json!({
-                "conversationId": EXTERNAL,
-                "workspacePaths": [hub.project_dir],
-                "machine_id": HUB,
-                "executionNum": 1,
-            });
-            Delivery::claude(hook_type, EpochScope::Local, input)
-                .source("agy")
-                .envelope(AGY_ENVELOPE)
-        } else {
-            let input = json!({
-                "session_id": EXTERNAL,
-                "cwd": hub.project_dir,
-                "machine_id": HUB,
-                "hook_event_name": event_name,
-                "stop_hook_active": false,
-                "reason": "other",
-            });
-            Delivery::claude(hook_type, EpochScope::Local, input)
-        };
-        run(&port, &boundary.header(SESSION))?
-            .map_err(|error| anyhow!("the provider {event_name} was unavailable: {error:?}"))?;
-    }
-
     let mut duplicates = Vec::new();
     let mut evaluated = Vec::new();
-    for _ in 0..sequence.deliveries {
+    for step in sequence.steps {
+        if let Step::Boundary {
+            hook_type,
+            event_name,
+            fully_idle,
+        } = *step
+        {
+            let boundary = if sequence.agy {
+                let mut input = json!({
+                    "conversationId": EXTERNAL,
+                    "workspacePaths": [hub.project_dir],
+                    "machine_id": HUB,
+                    "executionNum": 1,
+                });
+                if let Some(idle) = fully_idle {
+                    input["fullyIdle"] = json!(idle);
+                }
+                Delivery::claude(hook_type, EpochScope::Local, input)
+                    .source("agy")
+                    .envelope(AGY_ENVELOPE)
+            } else {
+                let input = json!({
+                    "session_id": EXTERNAL,
+                    "cwd": hub.project_dir,
+                    "machine_id": HUB,
+                    "hook_event_name": event_name,
+                    "stop_hook_active": false,
+                    "reason": "other",
+                });
+                Delivery::claude(hook_type, EpochScope::Local, input)
+            };
+            run(&port, &boundary.header(SESSION))?
+                .map_err(|error| anyhow!("the provider {event_name} was unavailable: {error:?}"))?;
+            continue;
+        }
         let after = cli_delivery(&hub, sequence.agy, post, "PostToolUse", &arguments);
         run(&port, &after.header(SESSION))?
             .map_err(|error| anyhow!("the provider completion was unavailable: {error:?}"))?;
@@ -505,10 +530,10 @@ fn a_bearer_for_another_session_marks_nothing() -> Result<()> {
         rewrite: false,
         replies: vec![after_reply(Some(true))],
     })?;
-    assert_eq!(
-        seen.phases,
-        ["after"],
-        "the call was admitted and the worker answered its after phase"
+    assert!(
+        seen.phases.is_empty(),
+        "the refused call reached no worker phase: {:?}",
+        seen.phases
     );
     assert_eq!(
         seen.duplicates,
@@ -551,8 +576,7 @@ fn two_identical_gateway_completions_mark_two_after_tools_and_no_third() -> Resu
         &Sequence {
             agy: false,
             calls: 2,
-            boundary: None,
-            deliveries: 3,
+            steps: &[Step::AfterTool, Step::AfterTool, Step::AfterTool],
         },
     )?;
     assert_eq!(
@@ -590,8 +614,14 @@ fn a_boundary_clears_the_mark(
         &Sequence {
             agy,
             calls: 1,
-            boundary: Some((hook_type, event_name)),
-            deliveries: 1,
+            steps: &[
+                Step::Boundary {
+                    hook_type,
+                    event_name,
+                    fully_idle: None,
+                },
+                Step::AfterTool,
+            ],
         },
     )?;
     assert_eq!(
@@ -622,13 +652,63 @@ fn stop_clears_an_unconsumed_mark() -> Result<()> {
     a_boundary_clears_the_mark(false, "stop", "Stop")
 }
 
-/// Claude has no AfterAgent hook; AGY's PostInvocation is one.
+/// An AGY Stop whose payload has no `fullyIdle` ends the turn.
 #[test]
-fn after_agent_clears_an_unconsumed_mark() -> Result<()> {
-    a_boundary_clears_the_mark(true, "PostInvocation", "AfterAgent")
+fn an_agy_stop_clears_an_unconsumed_mark() -> Result<()> {
+    a_boundary_clears_the_mark(true, "Stop", "Stop")
 }
 
-/// The AGY control for the AfterAgent row: without the boundary, its AfterTool is flagged.
+/// The recorded AGY 1.1.18 order: PostInvocation follows every model call, and a Stop with
+/// `fullyIdle` false comes while a command still runs. The mark waits for the late PostToolUse,
+/// and the idle Stop clears what is left.
+#[test]
+fn an_agy_mark_waits_for_the_idle_stop() -> Result<()> {
+    const MODEL_CALL: Step = Step::Boundary {
+        hook_type: "PostInvocation",
+        event_name: "AfterAgent",
+        fully_idle: None,
+    };
+    const fn stop(fully_idle: bool) -> Step {
+        Step::Boundary {
+            hook_type: "Stop",
+            event_name: "Stop",
+            fully_idle: Some(fully_idle),
+        }
+    }
+    let seen = observe_sequence(
+        Case {
+            gateway: Some(Gateway::HookDoor),
+            bearer_session: SESSION,
+            rewrite: false,
+            replies: vec![after_reply(Some(true)), after_reply(Some(true))],
+        },
+        &Sequence {
+            agy: true,
+            calls: 2,
+            steps: &[
+                MODEL_CALL,
+                MODEL_CALL,
+                stop(false),
+                Step::AfterTool,
+                stop(true),
+                Step::AfterTool,
+            ],
+        },
+    )?;
+    assert_eq!(
+        seen.evaluated,
+        [true, true],
+        "both AfterTools were evaluated"
+    );
+    assert_eq!(
+        seen.duplicates,
+        vec![Some(json!(true)), None],
+        "the late AfterTool finds its mark, and the idle Stop cleared the other"
+    );
+    Ok(())
+}
+
+/// The AGY control for the Stop row: without the boundary, its AfterTool is flagged.
 #[test]
 fn an_agy_after_tool_is_marked_without_a_boundary() -> Result<()> {
     let seen = observe_sequence(
@@ -641,8 +721,7 @@ fn an_agy_after_tool_is_marked_without_a_boundary() -> Result<()> {
         &Sequence {
             agy: true,
             calls: 1,
-            boundary: None,
-            deliveries: 1,
+            steps: &[Step::AfterTool],
         },
     )?;
     assert_eq!(seen.evaluated, [true], "the AGY AfterTool was evaluated");

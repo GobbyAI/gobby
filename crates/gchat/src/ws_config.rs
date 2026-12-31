@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Weak};
 
+use chrono::{DateTime, Utc};
 use gobby_core::admission::Caller;
 use gobby_core::family::websocket::{WsClaim, WsConnection, WsFrame, WsHandlerError, WsSchedule};
 use gobby_core::route_family::BoxFut;
@@ -16,6 +17,10 @@ pub(crate) const fn config_claim(message_type: &'static str) -> WsClaim {
         message_type,
         schedule: |_| WsSchedule::OnLoop,
     }
+}
+
+pub fn supported_provider(provider: &str) -> bool {
+    crate::ws_turn::PROVIDERS.contains(&provider)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,7 +66,7 @@ pub struct LiveConfig {
     pub workspace_generation: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct PendingChatConfig {
     pub mode: Option<String>,
     pub provider: Option<String>,
@@ -70,7 +75,23 @@ pub struct PendingChatConfig {
     pub worktree_path: Option<String>,
     session_id: Option<String>,
     pub(crate) reset_plan_target: Option<TurnIdentity>,
+    pub(crate) updated_at: Option<DateTime<Utc>>,
 }
+
+impl PartialEq for PendingChatConfig {
+    fn eq(&self, other: &Self) -> bool {
+        // Reapplying an identical choice refreshes expiry without invalidating preparation.
+        self.mode == other.mode
+            && self.provider == other.provider
+            && self.agent_name == other.agent_name
+            && self.project_id == other.project_id
+            && self.worktree_path == other.worktree_path
+            && self.session_id == other.session_id
+            && self.reset_plan_target == other.reset_plan_target
+    }
+}
+
+impl Eq for PendingChatConfig {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManagedTerminal {
@@ -339,10 +360,14 @@ impl ChatRuntime {
         conversation: LiveConversation,
         config: LiveConfig,
     ) {
-        self.state()
-            .conversations
-            .entry(id)
-            .or_insert((conversation, config));
+        let mut state = self.state();
+        if !*state.intake_closed.borrow() {
+            state.web_conversations.insert(id.clone());
+            state
+                .conversations
+                .entry(id)
+                .or_insert((conversation, config));
+        }
     }
 
     pub fn pending_configuration(&self, conversation_id: &str) -> Option<PendingChatConfig> {
@@ -457,6 +482,7 @@ impl ChatRuntime {
                 } else {
                     pending.mode = Some(mode.as_str().into());
                     pending.reset_plan_target = None;
+                    pending.updated_at = Some(Utc::now());
                     self.state()
                         .pending_configuration
                         .insert(id.into(), pending);
@@ -606,6 +632,9 @@ impl ChatRuntime {
                 let mut state = runtime.state();
                 if live.is_some() {
                     state.conversations.remove(&id);
+                    runtime.release_web_voice(&mut state, &id);
+                    state.forget_voice_admissions_for(&id);
+                    state.retirement_events.remove(&id);
                     state.provider_modes.remove(&id);
                     state.tool_contexts.remove(&id);
                     if state.unsettled_modes.remove(&id) {
@@ -618,6 +647,7 @@ impl ChatRuntime {
                         .connections
                         .retain(|_, binding| binding.conversation_id != id);
                 }
+                pending.updated_at = Some(Utc::now());
                 state.pending_configuration.insert(id.clone(), pending);
             }
             Ok::<_, ConfigError>(guard)
@@ -643,6 +673,7 @@ impl ChatRuntime {
                 None,
             ),
         };
+        state.forget_voice_admission(connection.id);
         state.connections.insert(
             connection.id,
             ChatBinding::for_connection(

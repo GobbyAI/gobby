@@ -4,12 +4,14 @@ use gobby_agents::runs::{RunReadError, RunStatus};
 use gobby_core::family::Extensions;
 use gobby_core::mcp::{ToolContext, ToolDefinition};
 use gobby_core::postgres_pool::Pool;
+use gobby_terminals::repository::Terminal;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 mod agent;
+mod live_tail;
 mod output;
 mod scope;
 
@@ -74,18 +76,14 @@ impl TerminalRuntime {
         }
     }
 
-    fn available(&self) -> bool {
+    pub(super) fn available(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return self.runtime.is_some();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         false
     }
 
-    async fn capture(
-        &self,
-        run: Uuid,
-        terminal: &gobby_terminals::repository::Terminal,
-    ) -> Capture {
+    async fn capture(&self, run: Uuid, terminal: &Terminal) -> Capture {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(runtime) = &self.runtime {
             use gobby_agents::capture::Held;
@@ -201,7 +199,29 @@ async fn sample(
     caller: &WaitCaller,
     id: Uuid,
 ) -> Result<Sample, Value> {
-    let admitted = pool
+    let (status, terminal) = admitted(pool, caller, id).await?;
+    let Some(terminal) = terminal else {
+        return Ok(Sample {
+            status,
+            capture: Capture::Gone,
+        });
+    };
+    let mut capture = runtime.capture(id, &terminal).await;
+    // The capture takes time: its text goes only to a caller who may still read this pane.
+    let (_, current) = admitted(pool, caller, id).await?;
+    if current.is_none_or(|current| current.id != terminal.id) {
+        capture = Capture::Gone;
+    }
+    Ok(Sample { status, capture })
+}
+
+/// The run's status and its pane, as far as the caller may read them now.
+async fn admitted(
+    pool: &Pool,
+    caller: &WaitCaller,
+    id: Uuid,
+) -> Result<(RunStatus, Option<Terminal>), Value> {
+    let read = pool
         .read_snapshot(async |tx| -> Result<_, RunReadError> {
             let Some(run) = caller.run(tx, id, false).await? else {
                 return Ok(None);
@@ -227,15 +247,8 @@ async fn sample(
             Ok(Some((run.status, terminal)))
         })
         .await;
-    match admitted {
-        Ok(Some((status, Some(terminal)))) => Ok(Sample {
-            status,
-            capture: runtime.capture(id, &terminal).await,
-        }),
-        Ok(Some((status, None))) => Ok(Sample {
-            status,
-            capture: Capture::Gone,
-        }),
+    match read {
+        Ok(Some(admitted)) => Ok(admitted),
         Ok(None) => Err(invalid_run(&id.to_string())),
         Err(_) => Err(refusal("capture_failed", "terminal capture is unavailable")),
     }

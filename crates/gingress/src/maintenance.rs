@@ -31,7 +31,6 @@ pub async fn retire_session_hook_effects(
     external_id: &str,
     now: DateTime<Utc>,
 ) -> anyhow::Result<u64> {
-    let now = timestamp(now);
     let budgets = pool
         .transaction(None, async |tx: &Transaction<'_>| {
             let row = tx
@@ -50,21 +49,30 @@ pub async fn retire_session_hook_effects(
             if row.is_none() {
                 return Ok(0);
             }
-            tx.execute(
-                "UPDATE hook_receipt_effects
-                 SET state = 'terminal-undelivered', transition_at = $2::text::timestamptz
-                 WHERE session_id = $1 AND state IN ('prepared', 'released')",
-                &[&session, &now],
-            )
-            .await?;
-            tx.execute(
-                "DELETE FROM hook_force_continue_budgets WHERE session_id = $1",
-                &[&session],
-            )
-            .await
+            retire_session_hook_effects_in(tx, session, now).await
         })
         .await?;
     Ok(budgets)
+}
+
+/// Retire hook effects after the caller has authorized and locked the session row.
+pub async fn retire_session_hook_effects_in(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    now: DateTime<Utc>,
+) -> Result<u64, TransactionError> {
+    tx.execute(
+        "UPDATE hook_receipt_effects
+         SET state = 'terminal-undelivered', transition_at = $2::text::timestamptz
+         WHERE session_id = $1 AND state IN ('prepared', 'released')",
+        &[&session, &timestamp(now)],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM hook_force_continue_budgets WHERE session_id = $1",
+        &[&session],
+    )
+    .await
 }
 
 /// One bounded prune pass over terminal receipt rows and stale force-continue budgets.

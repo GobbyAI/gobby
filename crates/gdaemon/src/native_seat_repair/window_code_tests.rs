@@ -6,21 +6,29 @@
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use chrono::{DateTime, Utc};
 use gobby_core::write_fence::WriteFence;
 use gobby_ingress::sessions::seat_search::Seat;
 use gobby_terminals::control::{ControlError, Inventory, Snapshot};
 use tokio::time::{Instant, sleep, timeout};
+use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::*;
 use crate::codex_window_code::{
     CodeOwner, HostWindows, IssuedCode, LinkOutcome, LinkRefusal, WindowLimits, WindowLinker,
 };
+use crate::logging::{LogSettings, routed_layer};
 use crate::run_terminal::{RunHost, RunHostControl};
 use crate::wake_host::TurnProbe;
+
+#[path = "linked_submit_tests.rs"]
+mod linked_submit;
 
 const DEPLOYMENT: &str = "window-code-deployment";
 const OLD: Uuid = HOLDER;
 const HOST_PID: u32 = 10;
+/// The time of the prompt that a code answers, in seconds.
+const SUBMITTED: i64 = 1_700_000_000;
 const SLOT: &str = "slot-1";
 const SECOND_SLOT: &str = "slot-2";
 /// Text beside a code. No log or error may repeat it.
@@ -224,7 +232,13 @@ fn owner(session: Uuid) -> CodeOwner {
         thread: thread.into(),
         session,
         host_pid: HOST_PID,
+        submitted_at: submitted_at(),
     }
+}
+
+/// When the prompt was raised that a code answers.
+fn submitted_at() -> DateTime<Utc> {
+    DateTime::from_timestamp(SUBMITTED, 0).expect("a time")
 }
 
 fn new_linker(
@@ -405,7 +419,7 @@ fn with_setup(
 
 /// Everything logged on this thread, at every level.
 #[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl io::Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -419,7 +433,7 @@ impl io::Write for Logs {
 }
 
 impl Logs {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
         let logs = Self::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -430,7 +444,7 @@ impl Logs {
         (logs, tracing::subscriber::set_default(subscriber))
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().expect("logs")).into_owned()
     }
 }
@@ -632,7 +646,8 @@ fn no_screen_is_read_before_the_answer_went_out() -> anyhow::Result<()> {
     })
 }
 
-/// F10 (FAIL at RED: no pane found). Codex draws the line a moment after it got the answer.
+/// F10 (FAIL at RED: no pane found). Codex draws the line only once every hook of the prompt has
+/// ended, which can be seconds after it got the answer.
 #[test]
 fn a_line_that_appears_late_is_found() -> anyhow::Result<()> {
     with_scene(async |scene| {
@@ -641,7 +656,7 @@ fn a_line_that_appears_late_is_found() -> anyhow::Result<()> {
         let host = Arc::clone(&scene.host);
         let text = code.text().to_owned();
         let drawing = tokio::spawn(async move {
-            sleep(Duration::from_millis(150)).await;
+            sleep(Duration::from_secs(4)).await;
             host.show([(SLOT, screen(&text))]);
         });
         assert_eq!(scene.link(&code).await, BOUND);
@@ -1113,3 +1128,38 @@ fn no_log_holds_a_code_or_a_screen() -> anyhow::Result<()> {
         Ok(())
     })
 }
+
+/// FAIL at RED: `daemon.log` holds neither line. Both outcomes reach the operator's log at its
+/// default level, each once, and no routed file holds the code or the text of a screen.
+#[test]
+fn daemon_log_records_both_outcomes_of_a_code() -> anyhow::Result<()> {
+    with_scene(async |scene| {
+        let dir = tempfile::tempdir()?;
+        let layer = routed_layer(LogSettings::defaults(dir.path().to_path_buf()));
+        let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
+        let code = scene.code(SESSION, &limits());
+        scene.show(&code);
+        assert_eq!(scene.link(&code).await, BOUND);
+        assert_eq!(scene.link(&code).await, unbound(Refusal::CodeEnded));
+
+        let daemon = std::fs::read_to_string(dir.path().join("daemon.log")).unwrap_or_default();
+        let line = |message: &str| {
+            let found: Vec<&str> = daemon.lines().filter(|l| l.contains(message)).collect();
+            assert_eq!(found.len(), 1, "{message}: {daemon}");
+            found[0]
+        };
+        let session = SESSION.to_string();
+        let linked = line("A printed code linked a Codex thread to its pane");
+        assert!(linked.contains(&session) && linked.contains(&TERMINAL.to_string()));
+        assert!(line("A printed code linked no pane").contains(&session));
+
+        for file in std::fs::read_dir(dir.path())? {
+            let text = std::fs::read_to_string(file?.path())?;
+            assert!(!text.contains(code.text()) && !text.contains(PRIVATE));
+        }
+        Ok(())
+    })
+}
+
+#[path = "../session_liveness/codex_shared/joined_tests.rs"]
+mod joined_liveness;

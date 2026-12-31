@@ -210,7 +210,9 @@ async def test_withheld_retry_does_not_repeat_a_later_successful_send(
         assert second["delivered"] is True
         assert third["skipped"] == "debounced"
         release_retry.set()
-        await asyncio.wait_for(retry, timeout=5)
+        await asyncio.wait({retry}, timeout=5)
+        # The acknowledged second wake retires the first one's retry.
+        assert retry.cancelled()
         assert sender.submitted == [harness.terminal_id]
         assert len(harness.messages.get_undelivered_messages(harness.recipient)) == 3
     finally:

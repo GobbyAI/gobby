@@ -37,6 +37,14 @@ const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 /// The protocol versions the `initialize` handshake negotiates.
 const HANDSHAKE: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
+pub(super) fn negotiate(offer: &str) -> &str {
+    if HANDSHAKE.contains(&offer) {
+        offer
+    } else {
+        HANDSHAKE[3]
+    }
+}
+
 /// The bind hosts on which the SDK checks Host and Origin, compared exactly.
 const LOOPBACK_BINDS: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 
@@ -195,17 +203,24 @@ impl Exposure {
             Some("funnel") => ExposureMode::Funnel,
             _ => ExposureMode::Off,
         };
-        let port = values
-            .get("mcp_exposure.port")
-            .and_then(lax_integer)
-            .and_then(|port| match port {
-                LaxInteger::Fits(port) => u16::try_from(port).ok(),
-                LaxInteger::Beyond => None,
-            })
-            .filter(|port| *port != 0)
-            .unwrap_or(HTTPS_PORT);
-        Self { mode, port }
+        Self {
+            mode,
+            port: exposure_port(values, "mcp_exposure.port"),
+        }
     }
+}
+
+/// The port that `key` records, read as [`Exposure::from_values`] describes.
+pub(crate) fn exposure_port(values: &Map<String, Value>, key: &str) -> u16 {
+    values
+        .get(key)
+        .and_then(lax_integer)
+        .and_then(|port| match port {
+            LaxInteger::Fits(port) => u16::try_from(port).ok(),
+            LaxInteger::Beyond => None,
+        })
+        .filter(|port| *port != 0)
+        .unwrap_or(HTTPS_PORT)
 }
 
 /// The configured `mcp_allowed_hosts` of the active configuration values, or none when the

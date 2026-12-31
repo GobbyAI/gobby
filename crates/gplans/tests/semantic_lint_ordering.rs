@@ -1,7 +1,6 @@
-//! Parity cases for the plan-wide semantic lints: dependency resolution, shared-target
-//! ordering, derived carriers and the delete-lines proof grammar. Every expected value is
-//! the output of Python's `gobby.plans.semantic_lint` and
-//! `gobby.plans.production_size.parse_delete_lines_proof` for the same input.
+//! Plan-wide semantic lint fixtures for dependency resolution, shared-target ordering,
+//! derived carriers and the delete-lines proof grammar. The config carrier fixtures
+//! cover the additional native registry requirements.
 
 use gobby_plans::{
     document::{PlanKind, PlanSectionKind, collect_section_outline, decode_plan},
@@ -864,11 +863,12 @@ fn cases() -> Vec<Case> {
                     "derived-carriers",
                     "1.1",
                     8,
-                    "targets src/gobby/config/app.py require derived carrier Targets in the same or a dependent deliverable: crates/gcore/assets/config/runtime_config_contract.json",
+                    "targets src/gobby/config/app.py require derived carrier Targets in the same or a dependent deliverable: crates/gcore/assets/config/runtime_config_contract.json, crates/gcore/assets/config/runtime_config_registry.json",
                     SemanticLintDetails::DerivedCarriers {
                         triggers: owned(&["src/gobby/config/app.py"]),
                         missing_carriers: owned(&[
                             "crates/gcore/assets/config/runtime_config_contract.json",
+                            "crates/gcore/assets/config/runtime_config_registry.json",
                         ]),
                     },
                 ),
@@ -876,14 +876,17 @@ fn cases() -> Vec<Case> {
                     "derived-carriers",
                     "1.2",
                     18,
-                    "targets src/gobby/config/sub/x.PY require derived carrier Targets in the same or a dependent deliverable: crates/gcore/assets/config/runtime_config_contract.json",
+                    "targets src/gobby/config/sub/x.PY require derived carrier Targets in the same or a dependent deliverable: crates/gcore/assets/config/runtime_config_contract.json, crates/gcore/assets/config/runtime_config_registry.json",
                     SemanticLintDetails::DerivedCarriers {
                         triggers: owned(&["src/gobby/config/sub/x.PY"]),
                         missing_carriers: owned(&[
                             "crates/gcore/assets/config/runtime_config_contract.json",
+                            "crates/gcore/assets/config/runtime_config_registry.json",
                         ]),
                     },
                 ),
+                missing_config_registry("1.4", 40, "src/gobby/config/b.py"),
+                missing_config_registry("1.5", 52, "src/gobby/config/c.py"),
             ],
         },
         Case {
@@ -898,7 +901,7 @@ fn cases() -> Vec<Case> {
             ],
             dependency: vec![],
             shared: vec![],
-            derived: vec![],
+            derived: vec![missing_config_registry("1.1", 8, "src/gobby/config/c.py")],
         },
         Case {
             name: "carriers-both-groups-one-section",
@@ -930,11 +933,12 @@ fn cases() -> Vec<Case> {
                     "derived-carriers",
                     "1.1",
                     8,
-                    "targets src/gobby/config/app.py, src/gobby/config/b.py require derived carrier Targets in the same or a dependent deliverable: crates/gcore/assets/config/runtime_config_contract.json",
+                    "targets src/gobby/config/app.py, src/gobby/config/b.py require derived carrier Targets in the same or a dependent deliverable: crates/gcore/assets/config/runtime_config_contract.json, crates/gcore/assets/config/runtime_config_registry.json",
                     SemanticLintDetails::DerivedCarriers {
                         triggers: owned(&["src/gobby/config/app.py", "src/gobby/config/b.py"]),
                         missing_carriers: owned(&[
                             "crates/gcore/assets/config/runtime_config_contract.json",
+                            "crates/gcore/assets/config/runtime_config_registry.json",
                         ]),
                     },
                 ),
@@ -955,7 +959,7 @@ fn cases() -> Vec<Case> {
 }
 
 #[test]
-fn plan_wide_lints_match_python() {
+fn plan_wide_lints_match_expected_fixtures() {
     for case in cases() {
         let source = decode_plan(case.text.as_bytes()).expect("fixture is UTF-8");
         let lines = &source.lines;
@@ -992,6 +996,87 @@ fn plan_wide_lints_match_python() {
             case.name
         );
     }
+}
+
+const CONFIG_REGISTRY: &str = "crates/gcore/assets/config/runtime_config_registry.json";
+const CONFIG_CONTRACT: &str = "crates/gcore/assets/config/runtime_config_contract.json";
+const CONFIG_VALIDATION: &str = "crates/gruntime/assets/runtime_config_validation.json";
+const CONFIG_KEY_GUIDE: &str = "docs/guides/configuration-keys.md";
+
+fn missing_config_registry(section: &str, line: usize, trigger: &str) -> SemanticLintIssue {
+    let message = format!(
+        "targets {trigger} require derived carrier Targets in the same or a dependent deliverable: {CONFIG_REGISTRY}"
+    );
+    issue(
+        "derived-carriers",
+        section,
+        line,
+        &message,
+        SemanticLintDetails::DerivedCarriers {
+            triggers: owned(&[trigger]),
+            missing_carriers: owned(&[CONFIG_REGISTRY]),
+        },
+    )
+}
+
+fn config_carrier_issues(targets: &[&str]) -> Vec<SemanticLintIssue> {
+    let inventory = targets
+        .iter()
+        .map(|path| format!("- `{path}::*`\n"))
+        .collect::<String>();
+    let text = format!(
+        "# Config carriers\n\n## 1 Owner\n`kind: deliverable`\n\nTargets:\n{inventory}\n\
+         **Acceptance:**\n- 1.1 - Owner is complete. behavior: owner works.\n"
+    );
+    let source = decode_plan(text.as_bytes()).expect("fixture is UTF-8");
+    let outline = collect_section_outline(&source.lines, PlanKind::Implementation);
+    lint_derived_carriers(&source.lines, &outline.sections)
+}
+
+#[test]
+fn carriers_config_triggers() {
+    let python = "src/gobby/config/tasks.py";
+    assert_eq!(
+        config_carrier_issues(&[python, CONFIG_CONTRACT]),
+        [missing_config_registry("1", 3, python)]
+    );
+    assert!(
+        config_carrier_issues(&[
+            python,
+            CONFIG_REGISTRY,
+            CONFIG_CONTRACT,
+            CONFIG_VALIDATION,
+            CONFIG_KEY_GUIDE,
+        ])
+        .is_empty()
+    );
+}
+
+#[test]
+fn carriers_registry_triggers() {
+    let carriers = [CONFIG_CONTRACT, CONFIG_VALIDATION, CONFIG_KEY_GUIDE];
+    let all_targets = [
+        CONFIG_REGISTRY,
+        CONFIG_CONTRACT,
+        CONFIG_VALIDATION,
+        CONFIG_KEY_GUIDE,
+    ];
+    for missing in carriers {
+        let targets = all_targets
+            .into_iter()
+            .filter(|path| *path != missing)
+            .collect::<Vec<_>>();
+        let issues = config_carrier_issues(&targets);
+        assert_eq!(issues.len(), 1, "missing {missing}");
+        assert_eq!(
+            issues[0].details,
+            SemanticLintDetails::DerivedCarriers {
+                triggers: owned(&[CONFIG_REGISTRY]),
+                missing_carriers: owned(&[missing]),
+            }
+        );
+    }
+    assert!(config_carrier_issues(&all_targets).is_empty());
 }
 
 type ProofOutcome = Result<(String, String, Vec<(String, String)>), String>;

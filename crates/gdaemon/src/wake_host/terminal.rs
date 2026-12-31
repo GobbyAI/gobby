@@ -8,17 +8,20 @@ use chrono::Utc;
 use gobby_agents::attention::{AttentionStore, AttentionTransition};
 use gobby_agents::host::{
     AttentionHost, ComposerActivity, ComposerState, ForegroundProcess, GuardedWake, WakeEffect,
-    WakeTerminal, WakeWrite,
+    WakeRoute, WakeTerminal, WakeWrite,
 };
-use gobby_agents::messaging::wake::WAKE_PROMPT;
-use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_agents::messaging::wake::{PANE_NO_WAKES, WAKE_PROMPT};
+use gobby_agents::watchdog_recovery::Applied;
+use gobby_agents::watchdog_recovery::provider::{SpawnedCapacityEpisode, SpawnedCapacityWriter};
+use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
 use gobby_terminals::leases::Registry;
-use gobby_terminals::repository::{State, Terminal};
+use gobby_terminals::repository::{RepositoryError, State, Terminal};
 use gobby_terminals::write::verified_submit::{
-    ComposerProbe, VerifiedSubmitLease, VerifiedSubmitOutcome, VerifiedSubmitRequest,
-    VerifiedWrite, VerifiedWriteGuard,
+    ComposerProbe, SpawnWakeOutcome, VerifiedSubmitLease, VerifiedSubmitOutcome,
+    VerifiedSubmitRequest, VerifiedWrite, VerifiedWriteGuard, retire_spawned_wake_in,
+    spawned_wake_pending,
 };
 use gobby_terminals::write::{Coordinator, Refusal, Stage};
 use gobby_terminals::ws::TerminalHandle;
@@ -31,6 +34,9 @@ use crate::run_terminal::RunHost;
 
 pub(crate) mod launch;
 
+const CAPACITY_RETRY_PROMPT: &str = "Continue working on your task. When your work is complete, call \
+    gobby-agents:end_agent_run with current_state and next_steps to end this agent run.";
+
 #[cfg(test)]
 #[path = "terminal/tests.rs"]
 mod tests;
@@ -42,10 +48,44 @@ const ACTION: &str = "live_wake";
 const UNCONFIRMED: &str = "send_keys_target_unconfirmed";
 /// Python's COMPOSER_BLOCKED_REASON and ATTENTION_BLOCKS (composer_attention.py:23-25).
 const COMPOSER_BLOCKED: &str = "composer_blocked";
+const WAKE_SUBMIT_UNCERTAIN: &str = "wake_submit_uncertain";
+
+fn wake_action(session: Uuid) -> String {
+    format!("{ACTION}:{session}")
+}
+
+pub(crate) async fn retire_wake_submission_in(
+    tx: &Transaction<'_>,
+    attention: Option<&AttentionStore>,
+    terminal: Uuid,
+    session: Uuid,
+    human_enter_at: Option<f64>,
+) -> Result<bool, RepositoryError> {
+    let action = wake_action(session);
+    if !retire_spawned_wake_in(tx, terminal, session, &action, human_enter_at).await? {
+        return Ok(false);
+    }
+    AttentionStore::clear_reason_in(
+        tx,
+        attention,
+        &format!("session:{session}"),
+        WAKE_SUBMIT_UNCERTAIN,
+    )
+    .await?;
+    Ok(true)
+}
 
 /// Whether a session's transcript shows a turn in flight. `None` when it cannot be read.
 pub trait TurnProbe: Send + Sync {
     fn turn_open(&self, session: Uuid) -> BoxFut<'_, Option<bool>>;
+
+    fn capacity_current<'a>(
+        &'a self,
+        _session: Uuid,
+        _episode: &'a SpawnedCapacityEpisode<'_>,
+    ) -> BoxFut<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// What runs in a pane's foreground. A read failure answers unconfirmed.
@@ -254,6 +294,79 @@ pub(super) struct LocalWake<'a> {
     withheld: Option<PaneIdentity>,
 }
 
+impl NativeAttentionHost {
+    async fn retry_spawned_capacity(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        terminal_id: Uuid,
+        action_key: &str,
+        episode: &SpawnedCapacityEpisode<'_>,
+    ) -> Option<Applied> {
+        let terminal = terminal_id.to_string();
+        let locked = self.lock_local(&terminal, None).await?;
+        let state = self.read_state(session).await.ok()??;
+        if state.spawned_run_id != Some(run) || state.route != WakeRoute::LocalTerminal(terminal) {
+            return None;
+        }
+        if !locked.handles.turn.capacity_current(session, episode).await {
+            return None;
+        }
+        let activity = locked.handles.activity(locked.terminal.id, session).await;
+        let wake =
+            GuardedWake::spawned_recovery(session, &state, &activity, CAPACITY_RETRY_PROMPT)?;
+        let request = VerifiedSubmitRequest {
+            terminal_id,
+            action_key: action_key.to_owned(),
+            idempotency_key: action_key.to_owned(),
+            text: CAPACITY_RETRY_PROMPT.to_owned(),
+        };
+        let guard = WakeGuard {
+            host: self,
+            handles: locked.handles,
+            leases: &locked.leases,
+            wake: &wake,
+            locked: PaneIdentity::of(&locked.terminal),
+            withheld: None,
+            text: CAPACITY_RETRY_PROMPT,
+            action_key,
+            spawned_run: Some(run),
+            capacity_episode: Some(episode),
+            enter_only: false,
+            admitted: AtomicBool::new(false),
+            refusal: StdMutex::new(None),
+        };
+        Some(
+            match locked
+                .lease
+                .submit_spawned_capacity(request, run, session, &guard)
+                .await
+            {
+                Ok(SpawnWakeOutcome::Delivered) => Applied::Acknowledged,
+                Ok(SpawnWakeOutcome::Withheld) => Applied::Refused,
+                Ok(SpawnWakeOutcome::Quarantined) | Err(_) => Applied::Undelivered,
+            },
+        )
+    }
+}
+
+impl SpawnedCapacityWriter for NativeAttentionHost {
+    fn submit_capacity<'a>(
+        &'a self,
+        run: Uuid,
+        session: Uuid,
+        terminal: Uuid,
+        action_key: &'a str,
+        episode: &'a SpawnedCapacityEpisode<'_>,
+    ) -> BoxFut<'a, Applied> {
+        Box::pin(async move {
+            self.retry_spawned_capacity(session, run, terminal, action_key, episode)
+                .await
+                .unwrap_or(Applied::Refused)
+        })
+    }
+}
+
 impl WakeTerminal for LocalWake<'_> {
     fn activity(&mut self, session: Uuid) -> BoxFut<'_, ComposerActivity> {
         Box::pin(async move {
@@ -296,11 +409,18 @@ impl WakeTerminal for LocalWake<'_> {
 
     fn write<'a>(&'a mut self, request: GuardedWake<'a>) -> BoxFut<'a, WakeEffect> {
         Box::pin(async move {
-            let text = match request.effect() {
-                WakeWrite::Prompt(prompt) => prompt,
-                WakeWrite::EnterOnly => WAKE_PROMPT,
+            let (text, wipe) = match request.effect() {
+                WakeWrite::Prompt(prompt) => (prompt, false),
+                WakeWrite::WipeThenPrompt { prompt, .. } => (prompt, true),
+                WakeWrite::EnterOnly => (WAKE_PROMPT, false),
             };
-            let action_key = format!("{ACTION}:{}", request.session());
+            let session = request.session();
+            let action_key = wake_action(session);
+            let enter_only = matches!(request.effect(), WakeWrite::EnterOnly);
+            let pending = spawned_wake_pending(&self.terminal, &action_key);
+            let spawned_run = request
+                .spawned_run_id()
+                .filter(|_| text == WAKE_PROMPT && (wipe || pending));
             let guard = WakeGuard {
                 host: self.host,
                 handles: self.handles,
@@ -310,37 +430,60 @@ impl WakeTerminal for LocalWake<'_> {
                 withheld: self.withheld.clone(),
                 text,
                 action_key: &action_key,
+                spawned_run,
+                capacity_episode: None,
+                enter_only,
                 admitted: AtomicBool::new(false),
                 refusal: StdMutex::new(None),
             };
-            let submitted = self
-                .lease
-                .submit(
-                    VerifiedSubmitRequest {
-                        terminal_id: self.terminal.id,
-                        action_key: action_key.clone(),
-                        idempotency_key: action_key.clone(),
-                        text: text.to_owned(),
-                    },
-                    &*self.handles.probe,
-                    Some(&guard),
-                )
-                .await;
+            let submit = VerifiedSubmitRequest {
+                terminal_id: self.terminal.id,
+                action_key: action_key.clone(),
+                idempotency_key: action_key.clone(),
+                text: text.to_owned(),
+            };
+            let submitted = if spawned_run.is_some() {
+                match self
+                    .lease
+                    .submit_spawned_wake(submit, &guard, enter_only)
+                    .await
+                {
+                    Ok(SpawnWakeOutcome::Quarantined) => {
+                        if let Err(error) = sync_attention(
+                            &self.host.pool,
+                            &self.handles.attention,
+                            session,
+                            Some(WAKE_SUBMIT_UNCERTAIN),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, %session, "failed to raise wake submission attention");
+                        }
+                        return WakeEffect::Refused(WAKE_SUBMIT_UNCERTAIN);
+                    }
+                    outcome => outcome.map(|outcome| outcome == SpawnWakeOutcome::Delivered),
+                }
+            } else if pending {
+                return WakeEffect::Refused(WAKE_SUBMIT_UNCERTAIN);
+            } else {
+                self.lease
+                    .submit(submit, &*self.handles.probe, Some(&guard))
+                    .await
+                    .map(|outcome| outcome == VerifiedSubmitOutcome::Verified)
+            };
+            let refusal = *guard.refusal.lock().unwrap_or_else(PoisonError::into_inner);
             match submitted {
-                Ok(VerifiedSubmitOutcome::Verified) => WakeEffect::Delivered(Utc::now()),
+                Ok(true) => WakeEffect::Delivered(Utc::now()),
+                // The policy may stop Enter after Paste. Verified submit keeps
+                // the receipt for the held text, and the mailbox stays queued.
+                _ if refusal == Some(PANE_NO_WAKES) => WakeEffect::Refused(PANE_NO_WAKES),
                 // The first write failed before reaching the pane and its entry was cleared.
                 Err(Refusal::Write(failure)) if failure.stage == Stage::None => {
                     WakeEffect::Failed("terminal_write_failed")
                 }
                 // A write may have landed: the ledger and its entry stay for an Enter alone.
                 _ if guard.admitted.load(Ordering::SeqCst) => WakeEffect::Indeterminate,
-                _ => WakeEffect::Refused(
-                    guard
-                        .refusal
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .unwrap_or("composer_unconfirmed"),
-                ),
+                _ => WakeEffect::Refused(refusal.unwrap_or("composer_unconfirmed")),
             }
         })
     }
@@ -358,6 +501,9 @@ struct WakeGuard<'w, 'a> {
     withheld: Option<PaneIdentity>,
     text: &'w str,
     action_key: &'w str,
+    spawned_run: Option<Uuid>,
+    capacity_episode: Option<&'w SpawnedCapacityEpisode<'a>>,
+    enter_only: bool,
     /// Set once any write was let through.
     admitted: AtomicBool,
     /// Why the last check refused.
@@ -396,24 +542,61 @@ impl WakeGuard<'_, '_> {
         if self.handles.turn.turn_open(session).await != Some(false) {
             return Err("composer_unconfirmed");
         }
-        let composer = self.handles.composer(terminal.id).await;
-        let proven = match write {
-            // Only the empty composer the dispatcher saw takes the text.
-            VerifiedWrite::Paste => {
-                composer.state == ComposerState::Empty && composer == *self.wake.activity()
+        let admitted = if let Some(run_id) = self.spawned_run.filter(|_| !self.enter_only) {
+            if self.capacity_episode.is_some() {
+                let managed = self
+                    .host
+                    .pool
+                    .read_snapshot(async |tx| {
+                        tx.query_opt(
+                            "SELECT 1 FROM agent_runs WHERE id = $1 AND status = 'running'
+                           AND (resume_metadata_json IS NULL OR
+                                (jsonb_typeof(resume_metadata_json) = 'object'
+                                 AND resume_metadata_json ->> 'execution_mode'
+                                     IS DISTINCT FROM 'interactive'))",
+                            &[&run_id],
+                        )
+                        .await
+                    })
+                    .await
+                    .map_err(|_| UNCONFIRMED)?
+                    .is_some();
+                if !managed {
+                    return Err(UNCONFIRMED);
+                }
             }
-            // Only this wake's own held, unsubmitted text takes its Enter.
-            VerifiedWrite::Enter | VerifiedWrite::ResumeEnter => {
-                composer.blocked_reason.is_none()
-                    && matches!(
-                        &composer.state,
-                        ComposerState::Held { text, unsubmitted: true } if text == self.text
-                    )
-                    && terminal.unresolved_writes.get(self.action_key).is_some()
+            terminal.agent_run_id == Some(run_id)
+                && current.as_ref().and_then(|state| state.spawned_run_id) == Some(run_id)
+                && matches!(
+                    write,
+                    VerifiedWrite::Drain | VerifiedWrite::Paste | VerifiedWrite::Enter
+                )
+        } else {
+            let composer = self.handles.composer(terminal.id).await;
+            if let Some(run_id) = self.spawned_run
+                && (terminal.agent_run_id != Some(run_id)
+                    || current.as_ref().and_then(|state| state.spawned_run_id) != Some(run_id))
+            {
+                return Err(UNCONFIRMED);
             }
-            VerifiedWrite::Drain => false,
+            match write {
+                // Only the empty composer the dispatcher saw takes the text.
+                VerifiedWrite::Paste => {
+                    composer.state == ComposerState::Empty && composer == *self.wake.activity()
+                }
+                // Only this wake's own held, unsubmitted text takes its Enter.
+                VerifiedWrite::Enter | VerifiedWrite::ResumeEnter => {
+                    composer.blocked_reason.is_none()
+                        && matches!(
+                            &composer.state,
+                            ComposerState::Held { text, unsubmitted: true } if text == self.text
+                        )
+                        && terminal.unresolved_writes.get(self.action_key).is_some()
+                }
+                VerifiedWrite::Drain | VerifiedWrite::Control => false,
+            }
         };
-        if !proven {
+        if !admitted {
             return Err("composer_unconfirmed");
         }
         // Replay scopes its original lease through the dispatcher. Verify it again after
@@ -426,6 +609,19 @@ impl WakeGuard<'_, '_> {
                 .fenced_transaction(None, async |_| Ok::<_, TransactionError>(()))
                 .await
                 .map_err(|_| "wake_lease_lost")?;
+        }
+        // Policy can change while the foreground, turn and composer probes run.
+        let current = self
+            .host
+            .read_state(session)
+            .await
+            .map_err(|_| UNCONFIRMED)?;
+        self.wake
+            .revalidate(current.as_ref(), self.wake.activity())?;
+        if let Some(episode) = self.capacity_episode
+            && !self.handles.turn.capacity_current(session, episode).await
+        {
+            return Err("capacity_episode_changed");
         }
         Ok(())
     }
@@ -478,9 +674,15 @@ async fn sync_attention(
         return Ok(());
     };
     let depth: i32 = seat.try_get(0)?;
-    if depth != 0 {
+    let uncertain = block == Some(WAKE_SUBMIT_UNCERTAIN);
+    if (depth != 0) != uncertain {
         return Ok(());
     }
+    let reason = if uncertain {
+        WAKE_SUBMIT_UNCERTAIN
+    } else {
+        COMPOSER_BLOCKED
+    };
     let seat_ref: String = seat.try_get(1)?;
     let current = client
         .query_opt(
@@ -501,11 +703,12 @@ async fn sync_attention(
         .transpose()?;
     let ours = current
         .as_ref()
-        .is_some_and(|(_, _, reason, _)| reason.as_deref() == Some(COMPOSER_BLOCKED));
+        .is_some_and(|(_, _, current_reason, _)| current_reason.as_deref() == Some(reason));
     let cause = match block {
         Some("cursor") => "a cursor or control key",
         Some("gap") => "a terminal host event gap",
         Some("interrupt") => "an interrupt",
+        Some(WAKE_SUBMIT_UNCERTAIN) => "an uncertain wake submission",
         _ => {
             if let Some((id, _, _, fingerprint)) = current.as_ref().filter(|_| ours) {
                 store
@@ -528,9 +731,9 @@ async fn sync_attention(
         return Ok(());
     }
     let block = block.unwrap_or_default();
-    let fingerprint = format!("{COMPOSER_BLOCKED}:{block}");
+    let fingerprint = format!("{reason}:{block}");
     let payload = json!({
-        "label": "Composer blocked",
+        "label": if uncertain { "Wake submission uncertain" } else { "Composer blocked" },
         "message": format!(
             "Check pane has no draft; run release_composer(session_id=\"{seat_ref}\"). \
              A wake is withheld after {cause} left its composer unconfirmed."
@@ -542,7 +745,7 @@ async fn sync_attention(
             entry_id: &entry_id,
             session_id: Some(&session_id),
             state: Some("blocked"),
-            reason: Some(COMPOSER_BLOCKED),
+            reason: Some(reason),
             kind: Some("actionable"),
             fingerprint: Some(&fingerprint),
             payload: Some(&payload),

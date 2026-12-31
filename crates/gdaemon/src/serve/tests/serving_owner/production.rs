@@ -1,9 +1,13 @@
+mod managed_refill;
+mod tool_fill;
+mod tool_writer;
+
 use std::{
     collections::BTreeMap,
     path::Path as FsPath,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -18,14 +22,20 @@ use axum::{
 use gobby_core::{
     bootstrap::RouteBackend,
     deployment::deployment_token,
-    embedding_generation::{EmbeddingGenerationError, EmbeddingServingSlot, ProjectionSourceKind},
+    embedding_generation::{
+        EmbeddingGenerationError, EmbeddingGenerationSnapshot, EmbeddingServingSlot,
+        ProjectionSourceKind, SwitchJournal, SwitchPhase,
+    },
     family::{
         ConfigEpoch, ConfigEpochPublisher, ContextParts, Extensions, FamilyContext, config_channel,
     },
     mcp::{ToolContext, ToolDefinition, ToolError, ToolFamily, ToolRegistry, ToolServer},
     postgres_pool::Pool,
 };
-use gobby_runtime::{active_credentials::ActiveCredentials, secrets::SecretStore};
+use gobby_runtime::{
+    active_credentials::ActiveCredentials, embedding_switch::EmbeddingSwitchJournal,
+    secrets::SecretStore,
+};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify};
 use uuid::Uuid;
@@ -45,16 +55,17 @@ use crate::{
 
 const MEMORY_COLLECTION: &str = "memories";
 const TOOL_COLLECTION: &str = "tool_embeddings";
+const STAGED_TOOLS: &str = "tool_embeddings@switch-fixture";
 const NATIVE_SERVER: &str = "fixture-native-catalog";
 const NATIVE_TOOL: &str = "fixture_native_lookup";
 const EXTERNAL_TOOL: &str = "fixture_external_lookup";
 const MODEL: &str = "fixture-joint-embedding";
 const REVISION: i64 = 19;
-const EMBEDDING_KEY: &str = "ai.embeddings.api_key";
-const QDRANT_KEY: &str = "databases.qdrant.api_key";
+pub(super) const EMBEDDING_KEY: &str = "ai.embeddings.api_key";
+pub(super) const QDRANT_KEY: &str = "databases.qdrant.api_key";
 const SECRET_NAME: &str = "FIXTURE_SERVING_TOKEN";
-const SECRET_REFERENCE: &str = "$secret:FIXTURE_SERVING_TOKEN";
-const PUBLISHED_KEY: &str = "fixture-published-key";
+pub(super) const SECRET_REFERENCE: &str = "$secret:FIXTURE_SERVING_TOKEN";
+pub(super) const PUBLISHED_KEY: &str = "fixture-published-key";
 
 struct Catalog;
 
@@ -95,6 +106,7 @@ struct VectorFixture {
     config: Arc<ConfigEpochPublisher>,
     tool_attempt: Notify,
     guard_checkpoint: Notify,
+    fail_embedding: AtomicBool,
     writes: AtomicUsize,
     raw_tombstone: String,
     tombstone_received: Notify,
@@ -102,12 +114,47 @@ struct VectorFixture {
     points: Mutex<Points>,
 }
 
-async fn embeddings(Json(body): Json<Value>) -> Json<Value> {
+impl VectorFixture {
+    fn new(
+        scenario: Scenario,
+        pool: Arc<Pool>,
+        config: Arc<ConfigEpochPublisher>,
+        raw_tombstone: String,
+        points: Points,
+    ) -> Self {
+        Self {
+            scenario,
+            pool,
+            config,
+            tool_attempt: Notify::new(),
+            guard_checkpoint: Notify::new(),
+            fail_embedding: AtomicBool::new(false),
+            writes: AtomicUsize::new(0),
+            raw_tombstone,
+            tombstone_received: Notify::new(),
+            finish_tombstone: Notify::new(),
+            points: Mutex::new(points),
+        }
+    }
+}
+
+async fn embeddings(
+    State(fixture): State<Arc<VectorFixture>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if fixture.fail_embedding.load(Ordering::Relaxed) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    embedding_answer(&body)
+}
+
+/// One fixed embedding for each input.
+fn embedding_answer(body: &Value) -> Response {
     let count = body["input"].as_array().map_or(1, Vec::len);
     let data: Vec<_> = (0..count)
         .map(|index| json!({"index": index, "embedding": [1.0, 0.0, 0.0]}))
         .collect();
-    Json(json!({"data": data}))
+    Json(json!({"data": data})).into_response()
 }
 
 async fn require_published_credentials(
@@ -258,17 +305,17 @@ fn qdrant_ok() -> Json<Value> {
     Json(json!({"status": "ok", "result": {"status": "completed"}}))
 }
 
-struct Rows {
-    memory: Uuid,
+pub(super) struct Rows {
+    pub(super) memory: Uuid,
     deleted_memory: Uuid,
     project: Uuid,
-    server: Uuid,
-    tool: Uuid,
+    pub(super) server: Uuid,
+    pub(super) tool: Uuid,
     deleted_tool: Uuid,
 }
 
 impl Rows {
-    async fn seed(pool: &Pool, values: &Value) -> (Self, i64) {
+    pub(super) async fn seed(pool: &Pool, values: &Value) -> (Self, i64) {
         let rows = Self {
             memory: Uuid::new_v4(),
             deleted_memory: Uuid::new_v4(),
@@ -367,11 +414,69 @@ async fn acknowledgements(pool: &Pool, id: Uuid) -> Vec<(String, i64, bool)> {
         .collect()
 }
 
-fn point_id(server: &str, tool: &str) -> String {
+fn switch_journal(phase: SwitchPhase, model: &str, dim: u32) -> SwitchJournal {
+    SwitchJournal {
+        run_id: Uuid::new_v4().to_string(),
+        catalog_key: "fixture-next-catalog".into(),
+        target_dim: dim,
+        target_model: model.into(),
+        target_query_prefix: None,
+        target_api_base: None,
+        provider: "fixture".into(),
+        phase,
+        started_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        old_catalog_id: None,
+        old_dim: Some(3),
+        old_physical_names: Default::default(),
+        physical_names: [(TOOL_COLLECTION.into(), STAGED_TOOLS.into())].into(),
+        caught_up_watermark: 0,
+        error: None,
+    }
+}
+
+/// Store or remove the switch journal the way a switch does, which raises the
+/// global configuration revision.
+async fn store_switch_journal(pool: &Arc<Pool>, journal: Option<&SwitchJournal>) -> i64 {
+    let snapshot = EmbeddingGenerationSnapshot::read(pool).await.unwrap();
+    let current = snapshot
+        .rows
+        .iter()
+        .find(|row| row.key == "ai.embeddings.switch_run")
+        .and_then(|row| row.value["run_id"].as_str());
+    let home = tempfile::tempdir().unwrap();
+    let secrets = SecretStore::new(Arc::clone(pool), home.path().to_path_buf());
+    let revision = EmbeddingSwitchJournal::new(pool, &secrets)
+        .compare_and_set_switch_journal(snapshot.revision, current, journal)
+        .await
+        .expect("store the switch journal");
+    assert!(revision > snapshot.revision);
+    revision
+}
+
+async fn write_config(pool: &Pool, key: &str, value: Value) -> i64 {
+    pool.get()
+        .await
+        .unwrap()
+        .query_one(
+            "WITH next AS (
+                 UPDATE config_state SET revision = revision + 1 WHERE id IS TRUE RETURNING revision
+             )
+             INSERT INTO config_store (key, value, revision) SELECT $1, $2, revision FROM next
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, revision = EXCLUDED.revision
+             RETURNING revision",
+            &[&key, &value.to_string()],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+pub(super) fn point_id(server: &str, tool: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{server}/{tool}").as_bytes()).to_string()
 }
 
-async fn publish_credentials(pool: &Arc<Pool>, home: &FsPath, values: &Value) -> String {
+pub(super) async fn publish_credentials(pool: &Arc<Pool>, home: &FsPath, values: &Value) -> String {
     let token = deployment_token(home);
     let store = SecretStore::new(Arc::clone(pool), home.to_path_buf());
     store
@@ -446,17 +551,12 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
         active_values: Arc::new(values.as_object().unwrap().clone()),
     });
     let stale_tool = point_id(&rows.server.to_string(), "deleted_tool");
-    let fixture = Arc::new(VectorFixture {
+    let fixture = Arc::new(VectorFixture::new(
         scenario,
-        pool: Arc::clone(&pool),
-        config: Arc::clone(&config_publisher),
-        tool_attempt: Notify::new(),
-        guard_checkpoint: Notify::new(),
-        writes: AtomicUsize::new(0),
-        raw_tombstone: rows.deleted_tool.to_string(),
-        tombstone_received: Notify::new(),
-        finish_tombstone: Notify::new(),
-        points: Mutex::new(BTreeMap::from([
+        Arc::clone(&pool),
+        Arc::clone(&config_publisher),
+        rows.deleted_tool.to_string(),
+        BTreeMap::from([
             (
                 MEMORY_COLLECTION.to_owned(),
                 BTreeMap::from([(
@@ -477,33 +577,9 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
                     ),
                 ]),
             ),
-        ])),
-    });
-    let app = Router::new()
-        .route("/v1/embeddings", post(embeddings))
-        .route("/aliases", get(aliases))
-        .route(
-            "/collections/{collection}",
-            get(|| async {
-                Json(json!({"status": "ok", "result": {"config": {"params": {
-                    "vectors": {"size": 3, "distance": "Cosine"}
-                }}}}))
-            })
-            .put(|State(fixture): State<Arc<VectorFixture>>| async move {
-                fixture.writes.fetch_add(1, Ordering::Relaxed);
-                qdrant_ok()
-            }),
-        )
-        .route("/collections/{collection}/points", put(write_points))
-        .route(
-            "/collections/{collection}/points/delete",
-            post(delete_points),
-        )
-        .layer(from_fn_with_state(
-            Arc::clone(&fixture),
-            require_published_credentials,
-        ))
-        .with_state(Arc::clone(&fixture));
+        ]),
+    ));
+    let app = vector_app(&fixture);
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let fence = arm_fence(&pool, 1).await;
     extensions.insert(NativeToolsSlot::default());
@@ -535,7 +611,8 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
             },
             &activation,
         )
-        .await,
+        .await
+        .expect("memory runtime installation"),
     );
     let consumer = context.extension::<ServingConsumer>();
     let slot = context.extension::<EmbeddingServingSlot>();
@@ -699,6 +776,34 @@ async fn cold_start(pool: Arc<Pool>, id: Uuid, scenario: Scenario) -> Vec<(Strin
         }
         acks
     }
+}
+
+fn vector_app(fixture: &Arc<VectorFixture>) -> Router {
+    Router::new()
+        .route("/v1/embeddings", post(embeddings))
+        .route("/aliases", get(aliases))
+        .route(
+            "/collections/{collection}",
+            get(|| async {
+                Json(json!({"status": "ok", "result": {"config": {"params": {
+                    "vectors": {"size": 3, "distance": "Cosine"}
+                }}}}))
+            })
+            .put(|State(fixture): State<Arc<VectorFixture>>| async move {
+                fixture.writes.fetch_add(1, Ordering::Relaxed);
+                qdrant_ok()
+            }),
+        )
+        .route("/collections/{collection}/points", put(write_points))
+        .route(
+            "/collections/{collection}/points/delete",
+            post(delete_points),
+        )
+        .layer(from_fn_with_state(
+            Arc::clone(fixture),
+            require_published_credentials,
+        ))
+        .with_state(Arc::clone(fixture))
 }
 
 #[test]

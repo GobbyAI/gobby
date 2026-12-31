@@ -5,6 +5,7 @@ use std::sync::{
     Arc, OnceLock, Weak,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use anyhow::Context as _;
 use gobby_core::{
@@ -42,10 +43,71 @@ use super::{
     unavailable,
 };
 use crate::hook_inbox_drain::{
-    BARRIER_BUDGET, DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
+    DispatchOutcome, ReplayBinding, ReplayDispatch, record_dispatch_settled,
 };
 
 pub(crate) type ExecutionSlot = Arc<OnceLock<Weak<HookExecution>>>;
+
+pub(crate) async fn close_archived(
+    slot: &ExecutionSlot,
+    envelope: &Value,
+    binding: ReplayBinding,
+    scope: EpochScope,
+    budget: Duration,
+) -> anyhow::Result<()> {
+    let Some(session) = binding.session else {
+        return Ok(());
+    };
+    let Ok(envelope) = Envelope::parse(envelope) else {
+        log_unproven("envelope");
+        return Ok(());
+    };
+    // Adapters fill in absent time with the present, which cannot prove a stored call match.
+    if envelope
+        .enqueued_at
+        .as_deref()
+        .and_then(parse_enqueued_at)
+        .is_none()
+    {
+        log_unproven("event_time");
+        return Ok(());
+    }
+    let execution = slot
+        .get()
+        .and_then(Weak::upgrade)
+        .context("no hook execution is bound")?;
+    let pool = execution
+        .context
+        .serve_pool()
+        .context("no hook pool is bound")?;
+    let deadline = std::time::Instant::now() + budget;
+    let delivery = AdmittedDelivery {
+        envelope,
+        admitted_header: None,
+        live_decision_id: None,
+        platform_session_id: Some(session.id.to_string()),
+        verified_agent: None,
+        key_machine: None,
+        agent_run: false,
+        replayed: true,
+        interaction_authority: None,
+        peer: None,
+        scope,
+        hub: Some(binding.hub_machine),
+        deadline,
+        admission: Box::new(Held),
+    };
+    let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+    let mut proven = None;
+    let close = execution.adapt(
+        delivery,
+        SweepMode::Replay,
+        &mut proven,
+        Some(Detached::CloseArchived(binding, scope)),
+    );
+    tokio::time::timeout_at(deadline.into(), capture.scope(close)).await??;
+    Ok(())
+}
 
 const BINDING_CHANGED: &str = "hook_replay_binding_changed";
 
@@ -107,8 +169,7 @@ pub(crate) struct InboxReplay {
     ledger: Ledger,
     pool: Arc<Pool>,
     execution: ExecutionSlot,
-    #[cfg(test)]
-    test_budget: std::time::Duration,
+    budget: std::time::Duration,
 }
 
 impl InboxReplay {
@@ -117,20 +178,20 @@ impl InboxReplay {
         admission: Arc<SessionAdmission>,
         inbox: PathBuf,
         execution: ExecutionSlot,
+        budget: std::time::Duration,
     ) -> Self {
         Self {
             door: Door::new(admission),
             ledger: Ledger::new(inbox),
             pool,
             execution,
-            #[cfg(test)]
-            test_budget: BARRIER_BUDGET,
+            budget,
         }
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn with_test_budget(mut self, budget: std::time::Duration) -> Self {
-        self.test_budget = budget;
+        self.budget = budget;
         self
     }
 
@@ -159,10 +220,7 @@ impl InboxReplay {
                     envelope,
                     hub: binding.hub_machine,
                     session: binding.session.map(|session| session.id),
-                    #[cfg(not(test))]
-                    timeout: BARRIER_BUDGET,
-                    #[cfg(test)]
-                    timeout: self.test_budget,
+                    timeout: self.budget,
                 },
                 move |delivery| {
                     Box::pin(async move {
@@ -229,14 +287,22 @@ impl InboxReplay {
 pub(super) enum Detached {
     Run(ReplayBinding),
     /// Only to close the call it ended.
-    CloseArchived(ReplayBinding),
+    CloseArchived(ReplayBinding, EpochScope),
 }
 
 impl Detached {
     pub(super) fn binding(self) -> ReplayBinding {
         match self {
-            Self::Run(binding) | Self::CloseArchived(binding) => binding,
+            Self::Run(binding) | Self::CloseArchived(binding, _) => binding,
         }
+    }
+
+    pub(super) fn mutation_scope(self) -> Option<(Uuid, HookMutationScope)> {
+        let (session, mut scope) = self.binding().mutation_scope()?;
+        if let Self::CloseArchived(_, EpochScope::Remote(machine)) = self {
+            scope.machine_id = machine;
+        }
+        Some((session, scope))
     }
 }
 
@@ -252,16 +318,12 @@ impl ReplayDispatch for InboxReplay {
             let Some(door) = execution.door() else {
                 return DispatchOutcome::Failed;
             };
-            #[cfg(not(test))]
-            let budget = BARRIER_BUDGET;
-            #[cfg(test)]
-            let budget = self.test_budget;
-            let deadline = tokio::time::Instant::now() + budget;
+            let deadline = tokio::time::Instant::now() + self.budget;
             let session = pending.session.to_string();
             let Some(_admission) = self
                 .door
                 .admission()
-                .acquire(&session, budget, deadline)
+                .acquire(&session, self.budget, deadline)
                 .await
             else {
                 return DispatchOutcome::Duplicate;
@@ -310,57 +372,14 @@ impl ReplayDispatch for InboxReplay {
         binding: ReplayBinding,
     ) -> BoxFut<'a, anyhow::Result<()>> {
         Box::pin(async move {
-            let Some(session) = binding.session else {
-                return Ok(());
-            };
-            let Ok(envelope) = Envelope::parse(envelope) else {
-                log_unproven("envelope");
-                return Ok(());
-            };
-            // The adapters give a hook without a time the present one, which would make every
-            // later call look older than the hook.
-            let time = envelope.enqueued_at.as_deref().and_then(parse_enqueued_at);
-            if time.is_none() {
-                log_unproven("event_time");
-                return Ok(());
-            }
-            let execution = self
-                .execution
-                .get()
-                .and_then(Weak::upgrade)
-                .context("no hook execution is bound")?;
-            #[cfg(not(test))]
-            let budget = BARRIER_BUDGET;
-            #[cfg(test)]
-            let budget = self.test_budget;
-            let deadline = std::time::Instant::now() + budget;
-            let delivery = AdmittedDelivery {
+            close_archived(
+                &self.execution,
                 envelope,
-                admitted_header: None,
-                live_decision_id: None,
-                platform_session_id: Some(session.id.to_string()),
-                verified_agent: None,
-                key_machine: None,
-                agent_run: false,
-                replayed: true,
-                interaction_authority: None,
-                peer: None,
-                scope: EpochScope::Local,
-                hub: Some(binding.hub_machine),
-                deadline,
-                admission: Box::new(Held),
-            };
-            let capture =
-                FenceCapture::current_for(&self.pool).unwrap_or_else(|| self.pool.capture_fence());
-            let mut proven = None;
-            let close = execution.adapt(
-                delivery,
-                SweepMode::Replay,
-                &mut proven,
-                Some(Detached::CloseArchived(binding)),
-            );
-            tokio::time::timeout_at(deadline.into(), capture.scope(close)).await??;
-            Ok(())
+                binding,
+                EpochScope::Local,
+                self.budget,
+            )
+            .await
         })
     }
 }
@@ -566,6 +585,7 @@ async fn mailbox_caller_scope_refused_keeps_the_binding_changed_answer() {
                 agy_turn_budget: None,
                 staged_effects: &effects,
                 skip_empty_receipt: false,
+                finished_start: None,
             },
             (
                 id,
@@ -623,11 +643,11 @@ impl HookExecution {
                 &event.session_id,
                 event.source,
             )
-            .await
+            .await?
         };
         let row = match row {
             None if binding.proven_header => {
-                proven_row(binding.rows, binding.header, binding.admitted_machine).await
+                proven_row(binding.rows, binding.header, binding.admitted_machine).await?
             }
             bound => bound,
         };
@@ -648,6 +668,13 @@ impl HookExecution {
             _ => project,
         };
         let picked = OnceLock::new();
+        if matches!(binding.scope, EpochScope::Remote(_)) {
+            let checkout = super::node_checkout::NodeCheckout::current();
+            checkout.require_project(project);
+            if let Some(row) = &row {
+                checkout.require_project(row.project_id);
+            }
+        }
         let session_id = row.as_ref().map(|row| row.id);
         if session_id.is_none() {
             refuse_missing_claude_node_session(binding, event, project).await?;
@@ -727,7 +754,8 @@ impl HookExecution {
                 exported: pass.exported,
             }),
             Err(DispatchError::Rule(error)) => Ok(Passed {
-                response: failed_pass(binding.pool, event, session_id, error).await?,
+                response: failed_pass(binding.pool, event, session_id, binding.deadline, error)
+                    .await?,
                 skipped_begin: skipped_begin.get().is_some(),
                 session: session_id,
                 verdict: session_id,
@@ -749,6 +777,7 @@ impl HookExecution {
                     binding.pool,
                     event,
                     session_id,
+                    binding.deadline,
                     DriverError::SeamUnavailable,
                 );
                 Ok(Passed {
@@ -771,6 +800,54 @@ impl HookExecution {
 
     /// Runs one delivery, then settles the claim its caller proved. A failed hook settles none.
     pub(super) async fn run(
+        &self,
+        delivery: AdmittedDelivery,
+        mode: SweepMode,
+    ) -> Result<AdapterOutcome, AdapterExecutionError> {
+        use super::node_checkout::{DELIVERY, NodeCheckout};
+        use gobby_agents::effects::MachineEffects;
+
+        let (EpochScope::Remote(machine), Some(pool), Some(effects)) = (
+            delivery.scope,
+            self.context.serve_pool(),
+            self.context.extension::<Arc<dyn MachineEffects>>(),
+        ) else {
+            return self.run_delivery(delivery, mode).await;
+        };
+        super::origin::bind(delivery.hub, delivery.scope)?;
+        let cwd = delivery
+            .envelope
+            .input_data
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let checkout = NodeCheckout::admit(
+            Arc::clone(&pool),
+            Arc::clone(effects.as_ref()),
+            machine,
+            cwd,
+            delivery.deadline,
+        )
+        .await;
+        let runtime = tokio::runtime::Handle::current();
+        let capture = FenceCapture::current_for(&pool).unwrap_or_else(|| pool.capture_fence());
+        let execution = self.clone();
+        let (_caller, cancelled) = tokio::sync::oneshot::channel::<()>();
+        // The hosted rule engine has synchronous read callbacks. Its worker waits for the
+        // node sender on the daemon runtime, whose own threads remain available to route it.
+        tokio::task::spawn_blocking(move || {
+            runtime.block_on(capture.scope(DELIVERY.scope(checkout, async move {
+                tokio::select! {
+                    _ = cancelled => Err(super::unavailable("the hook delivery was dropped")),
+                    answer = execution.run_delivery(delivery, mode) => answer,
+                }
+            })))
+        })
+        .await
+        .map_err(|_| super::unavailable("the remote hook worker did not finish"))?
+    }
+
+    async fn run_delivery(
         &self,
         delivery: AdmittedDelivery,
         mode: SweepMode,

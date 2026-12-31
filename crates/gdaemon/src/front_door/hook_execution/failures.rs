@@ -2,18 +2,26 @@
 //! registration, and the unavailable and failed outcomes every step reports.
 
 use std::error::Error;
+use std::time::Instant;
 
-use gobby_core::postgres_pool::Pool;
-use gobby_ingress::adapter_execution::AdapterExecutionError;
-use gobby_ingress::adapters::shell_error;
+use gobby_core::admission::AgentClaims;
+use gobby_core::postgres_pool::{FenceCapture, Pool, TransactionError};
+use gobby_ingress::adapter_execution::{AdapterExecutionError, AdapterOutcome};
+use gobby_ingress::adapters::{AdapterKind, acp, agy, droid, shell_error};
 use gobby_ingress::cwd_marker_checkout::CheckoutRegistrationError;
+use gobby_ingress::encodes_denial;
 use gobby_ingress::project::ProjectError;
+use gobby_sessions::hook_rows::HookRows;
 use gobby_workflows::engine::driver::DriverError;
 use gobby_workflows::engine::lifecycle::tool_identity;
 use gobby_workflows::engine::native_driver::{BlockAuditRow, DriverStore, HubDriverStore};
-use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse};
+use gobby_workflows::event::{HookDecision, HookEvent, HookEventType, HookResponse, SessionSource};
 use gobby_workflows::normalize::ShellError;
+use serde_json::json;
 use uuid::Uuid;
+
+use super::binding_reads::bound_session;
+use super::steps::Translator;
 
 /// The door's answer for a project the hook could not resolve: a refused request for a
 /// project nothing names (hooks.py:730), a failed hook for a failed read (hooks.py:863).
@@ -24,7 +32,21 @@ pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
                 message: error.to_string(),
             }
         }
-        ProjectError::ReadUnavailable(_) => failed(error.to_string()),
+        ProjectError::ReadUnavailable(_) => undecided(error.to_string()),
+    }
+}
+
+/// What a hook that decides on a tool answers when the database did not.
+pub(super) const NO_ANSWER: &str = "The database did not answer in time. Try again.";
+
+/// The answer to a database step that failed before the hook could decide. A hook that decides on
+/// a tool is the one that has a cutoff, and it refuses: after any other failure the client of a
+/// session Gobby did not spawn runs the tool.
+pub(super) fn undecided(message: impl Into<String>) -> AdapterExecutionError {
+    if FenceCapture::cutoff().is_some() {
+        unavailable(NO_ANSWER)
+    } else {
+        failed(message)
     }
 }
 
@@ -32,15 +54,22 @@ pub fn project_error(error: &ProjectError) -> AdapterExecutionError {
 /// except on Stop and StopFailure, any other failure blocks a tool decision, and every other
 /// hook continues. A turn end continues even if its session state cannot be loaded.
 /// That failure and blocked decisions are audited under the bound session.
+///
+/// Documented difference: a tool decision whose database step ended at the hook's cutoff blocks
+/// while the delivery's `deadline` leaves time to say so, where Python has the client retry and
+/// then run the tool.
 pub(super) async fn failed_pass(
     pool: &Pool,
     event: &HookEvent,
     session_id: Option<Uuid>,
+    deadline: Instant,
     error: DriverError,
 ) -> Result<HookResponse, AdapterExecutionError> {
     let kind = event.event_type;
     let stopping = matches!(kind, HookEventType::Stop | HookEventType::StopFailure);
-    if error == DriverError::DeadlineExceeded && !stopping {
+    let timed_out = error == DriverError::DeadlineExceeded;
+    let deciding = FenceCapture::cutoff().is_some() && Instant::now() < deadline;
+    if timed_out && !stopping && !deciding {
         return Err(AdapterExecutionError::EvaluationTimedOut {
             message: format!("{error:?}"),
         });
@@ -71,13 +100,26 @@ pub(super) async fn failed_pass(
     ) {
         (
             "hook-before-tool-safety",
-            format!("Workflow evaluation failed; blocking tool call for safety: {error:?}"),
+            if timed_out {
+                NO_ANSWER.to_owned()
+            } else {
+                format!("Workflow evaluation failed; blocking tool call for safety: {error:?}")
+            },
         )
     } else {
         return Ok(HookResponse::default());
     };
+    let tool = tool_identity(&event.data);
+    // At the cutoff the audit row below cannot be written, so this line is the only trace.
+    tracing::warn!(
+        target: "gobby.hooks",
+        session = ?session_id,
+        hook = ?kind,
+        %tool,
+        rule = rule_name,
+        "refusing the tool: {reason}"
+    );
     if let Some(session_id) = session_id {
-        let tool = tool_identity(&event.data);
         let row = BlockAuditRow {
             rule_name,
             condition: None,
@@ -97,6 +139,46 @@ pub(super) async fn failed_pass(
         reason: Some(reason),
         ..HookResponse::default()
     })
+}
+
+/// Ends `answer`, all a hook still does once its passes have decided, at the cutoff in force. A
+/// hook with a cutoff decides on a tool: when `answer` is cut or fails, a denial goes out as
+/// `bare`, without its context, and any other decision refuses the tool. Mail and context that
+/// did not go out stay owed. Without a cutoff, `answer` stands as it ends.
+///
+/// Documented difference: here an allowed tool can still be refused, where Python runs it.
+pub(super) async fn answered(
+    adapter: &Translator,
+    bare: HookResponse,
+    evaluated: bool,
+    answer: impl Future<Output = Result<AdapterOutcome, AdapterExecutionError>>,
+) -> Result<AdapterOutcome, AdapterExecutionError> {
+    let error = match FenceCapture::cut(answer).await {
+        Ok(Ok(outcome)) => return Ok(outcome),
+        Ok(Err(error)) if FenceCapture::cutoff().is_none() => return Err(error),
+        Ok(Err(
+            // Each of these can end in a tool that runs unless the door answers unavailable.
+            AdapterExecutionError::Failed { message }
+            | AdapterExecutionError::InvalidRequest { message }
+            | AdapterExecutionError::EvaluationTimedOut { message },
+        )) => unavailable(message),
+        Ok(Err(error)) => error,
+        Err(_) => unavailable(NO_ANSWER),
+    };
+    tracing::warn!(
+        target: "gobby.hooks",
+        "a decided hook answers without its context, messages and receipt: {error}"
+    );
+    match adapter.render_answer(bare) {
+        Ok(response) if encodes_denial(&response) => Ok(AdapterOutcome {
+            response,
+            evaluated,
+            credential: None,
+            hold: None,
+            notice: None,
+        }),
+        _ => Err(error),
+    }
 }
 
 /// Why an adapter could not read a hook's tool input. Neither the answer nor the log says more
@@ -119,25 +201,115 @@ impl UnreadableInput {
         }
     }
 
+    fn class(self) -> &'static str {
+        match self {
+            Self::Parse => "parse",
+            Self::Read => "read",
+            Self::Other => "other",
+        }
+    }
+
+    /// A denied delivery can leave an audit only under a bound session and an admitted ID.
+    pub(super) async fn audit(
+        self,
+        pool: &Pool,
+        rows: &HookRows<'_>,
+        adapter: &Translator,
+        machine: Uuid,
+        agent: Option<&AgentClaims>,
+        deadline: Instant,
+    ) {
+        // With a zero response reserve, even a bounded audit could consume the denial's time.
+        let Some(cutoff) = FenceCapture::cutoff().filter(|cutoff| cutoff.into_std() < deadline)
+        else {
+            return;
+        };
+        let delivery = adapter.delivery();
+        let Some(delivery_id) = delivery.input_data["source_event_id"].as_str() else {
+            return;
+        };
+        let input = &delivery.input_data;
+        let external = match adapter.kind {
+            AdapterKind::Agy => agy::session_external_id(input),
+            AdapterKind::Droid => input.as_object().and_then(droid::session_external_id),
+            AdapterKind::Grok => input.as_object().and_then(acp::session_external_id),
+            _ => input["session_id"].as_str().map(str::to_owned),
+        };
+        let (Some(external), Some(source)) = (
+            external.filter(|id| !id.is_empty()),
+            SessionSource::from_wire(&adapter.envelope.source),
+        ) else {
+            return;
+        };
+        let row = match bound_session(
+            rows,
+            adapter.platform_session_id.as_deref(),
+            machine,
+            &external,
+            source,
+        )
+        .await
+        {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(_) => {
+                tracing::warn!(target: "gobby.hooks", "could not bind unreadable input audit");
+                return;
+            }
+        };
+        if agent.is_some_and(|agent| {
+            agent.session_id.parse::<Uuid>().ok() != Some(row.id)
+                || agent.machine_id.parse::<Uuid>().ok() != Some(row.machine_id)
+                || agent.project_id.parse::<Uuid>().ok() != Some(row.project_id)
+        }) {
+            return;
+        }
+
+        let context = json!({"delivery_id": delivery_id});
+        let tool = if self == Self::Other { "tool" } else { "shell" };
+        let write = pool
+            .transaction_until(cutoff, None, async |tx| -> Result<(), TransactionError> {
+                // Serialize audit check and insert for this session, and recheck its binding.
+                if tx.query_opt(
+                    "SELECT 1 FROM sessions WHERE id = $1 AND machine_id = $2 AND project_id = $3
+                     AND source = $4 AND external_id = $5 FOR UPDATE",
+                    &[&row.id, &row.machine_id, &row.project_id, &row.source, &row.external_id],
+                ).await?.is_none() {
+                    return Ok(());
+                }
+                tx.execute(
+                    "INSERT INTO workflow_audit_log (session_id, step, event_type, tool_name, result, reason, context)
+                     SELECT $1, '-', 'unreadable_tool_input', $2, 'block', $3, $4
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM workflow_audit_log WHERE session_id = $1
+                         AND event_type = 'unreadable_tool_input' AND context = $4
+                     )",
+                    &[&row.id, &tool, &self.class(), &context],
+                ).await?;
+                Ok(())
+            });
+        // Keep the response reserve even if the database stalls during transaction settlement.
+        if !matches!(FenceCapture::cut(write).await, Ok(Ok(()))) {
+            tracing::warn!(target: "gobby.hooks", "could not persist unreadable input audit");
+        }
+    }
+
     /// Denies the call, because no rule can judge it. A failed hook would let the tool run.
     pub(super) fn denial(self) -> HookResponse {
-        let (class, reason) = match self {
-            Self::Parse => (
-                "parse",
+        let reason = match self {
+            Self::Parse => {
                 "Gobby cannot read this shell command, so the call was blocked. \
-                 Use a simpler form or split it into separate commands.",
-            ),
-            Self::Read => (
-                "read",
+                 Use a simpler form or split it into separate commands."
+            }
+            Self::Read => {
                 "Gobby could not read the checkout of this shell command, so the call \
-                 was blocked. Trying again may help.",
-            ),
-            Self::Other => (
-                "other",
-                "Gobby could not read this tool call, so it was blocked. Trying again may help.",
-            ),
+                 was blocked. Trying again may help."
+            }
+            Self::Other => {
+                "Gobby could not read this tool call, so it was blocked. Trying again may help."
+            }
         };
-        tracing::warn!(target: "gobby.hooks", class, "unreadable tool input denied");
+        tracing::warn!(target: "gobby.hooks", class = self.class(), "unreadable tool input denied");
         HookResponse {
             decision: HookDecision::Deny,
             reason: Some(reason.to_owned()),
@@ -146,10 +318,16 @@ impl UnreadableInput {
     }
 }
 
-/// The door's answer for a writer's typed refusal (hooks.py:730 and :863).
+/// The door's answer for a writer's typed refusal (hooks.py:730 and :863). A hook that decides on
+/// a tool refuses it with the writer's own text: the database did answer. A store failure never
+/// gets here, because the hook route only logs it.
 pub(super) fn registration_error(refusal: &CheckoutRegistrationError) -> AdapterExecutionError {
     if refusal.is_runtime() {
-        failed(refusal.to_string())
+        if FenceCapture::cutoff().is_some() {
+            unavailable(refusal.to_string())
+        } else {
+            failed(refusal.to_string())
+        }
     } else {
         AdapterExecutionError::InvalidRequest {
             message: refusal.to_string(),

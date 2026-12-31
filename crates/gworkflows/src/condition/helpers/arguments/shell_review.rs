@@ -6,6 +6,7 @@ use crate::condition::helpers::bind;
 use crate::condition::value::Value;
 use crate::condition::{Args, HelperError};
 use crate::normalize::command_match::approval::{GIT_FLAGS, GIT_VALUE_OPTIONS};
+use crate::normalize::words::possible_rtk_git;
 use crate::normalize::{UV_VALUE_OPTIONS, shell_command_name};
 
 pub(super) fn evaluate(
@@ -97,7 +98,12 @@ pub(super) fn ocr(segment: &[String]) -> bool {
 }
 
 pub(super) fn git(segment: &[String]) -> bool {
-    let [head, arguments @ ..] = strip_prefixes(segment) else {
+    let words = strip_prefixes(segment);
+    git_operation(words) || possible_rtk_git(words).into_iter().any(git_operation)
+}
+
+fn git_operation(words: &[String]) -> bool {
+    let [head, arguments @ ..] = words else {
         return false;
     };
     if shell_command_name(head) != "git" {

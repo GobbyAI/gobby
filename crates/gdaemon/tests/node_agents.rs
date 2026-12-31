@@ -36,6 +36,7 @@ use gobby_daemon::nodes::agents::{
     workspace,
 };
 use gobby_daemon::state::NodeServices;
+use gobby_terminals::control::{ControlError, SpawnPrepared};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
@@ -116,13 +117,15 @@ async fn node_adopts_terminal_host() -> Result<()> {
     let first = TcpListener::bind("127.0.0.1:0")?;
     let second = TcpListener::bind("127.0.0.1:0")?;
     let port = first.local_addr()?.port();
-    fs::write(
-        home.path().join("bootstrap.yaml"),
+    gobby_core::durable_file::durable_replace(
+        &home.path().join("bootstrap.yaml"),
         format!(
             "datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:1\napi_key: node-test-key\n\
          daemon_port: {port}\nwebsocket_port: {}\nbind_host: 127.0.0.1\n",
             second.local_addr()?.port()
-        ),
+        )
+        .as_bytes(),
+        0o600,
     )?;
     fs::write(
         home.path().join("machine_id"),
@@ -245,6 +248,55 @@ async fn host_epoch_commit_failure_does_not_publish_generation() -> Result<()> {
 }
 
 #[tokio::test]
+async fn stand_in_rejects_spawn_without_reservation() -> Result<()> {
+    let result = stand_in_spawn_with_reservation(None, None).await?;
+    assert!(
+        matches!(&result, Err(ControlError::Host { error, .. }) if error == "invalid_reservation"),
+        "expected invalid_reservation, got {result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn stand_in_rejects_spawn_with_nonmatching_reservation() -> Result<()> {
+    let result =
+        stand_in_spawn_with_reservation(Some("unassigned-fixture-id"), Some("fixture-key")).await?;
+    assert!(
+        matches!(&result, Err(ControlError::Host { error, .. }) if error == "invalid_reservation"),
+        "expected invalid_reservation, got {result:?}"
+    );
+    Ok(())
+}
+
+async fn stand_in_spawn_with_reservation(
+    reservation_id: Option<&str>,
+    reserve_key: Option<&str>,
+) -> Result<Result<SpawnPrepared, ControlError>> {
+    use gobby_terminals::control::{ControlClient, SpawnRequest};
+
+    let home = tempfile::tempdir()?;
+    let _host = fake_gterm::FakeGterm::start(home.path()).await?;
+    let stream = tokio::net::UnixStream::connect(home.path().join("gterm-control.sock")).await?;
+    let mut client = ControlClient::new(stream);
+    client.hello(fake_gterm::TOKEN).await?;
+    Ok(client
+        .spawn(&SpawnRequest {
+            terminal_id: "reservation-fixture".into(),
+            spawn_key: "unreserved-attempt".into(),
+            argv: vec!["fake-provider".into()],
+            cwd: home.path().display().to_string(),
+            env: Default::default(),
+            clear_env: false,
+            cols: 80,
+            rows: 24,
+            commit_deadline_ms: 10_000,
+            reservation_id: reservation_id.map(str::to_owned),
+            reserve_key: reserve_key.map(str::to_owned),
+        })
+        .await)
+}
+
+#[tokio::test]
 async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
     use gobby_terminals::control::{ControlClient, SpawnRequest, WriteKind, WriteRequest};
     use serde_json::json;
@@ -255,7 +307,7 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
     let mut client = ControlClient::new(stream);
     client.hello(fake_gterm::TOKEN).await?;
     assert_eq!(client.list().await?.terminals, inventory);
-    let request = SpawnRequest {
+    let mut request = SpawnRequest {
         terminal_id: "new".into(),
         spawn_key: "stable-key".into(),
         argv: vec!["fake-provider".into()],
@@ -268,6 +320,9 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
         reservation_id: None,
         reserve_key: None,
     };
+    let reserved = client.reserve_observer("new", "stable-key").await?;
+    request.reservation_id = reserved["reservation_id"].as_str().map(str::to_owned);
+    request.reserve_key = Some("stable-key".into());
     let prepared = client.spawn(&request).await?;
     assert_eq!(prepared.terminal_id, "new");
     assert_eq!(prepared.spawn_key, "stable-key");
@@ -297,10 +352,13 @@ async fn fake_host_scripts_inventory_and_spawn_lifecycle() -> Result<()> {
         .await?;
     client.kill(&prepared.host_terminal_id, 0).await?;
     assert_eq!(client.list().await?.terminals, inventory);
+    let reserved = client.reserve_observer("aborted", "abort-key").await?;
     let aborted = client
         .spawn(&SpawnRequest {
             terminal_id: "aborted".into(),
             spawn_key: "abort-key".into(),
+            reservation_id: reserved["reservation_id"].as_str().map(str::to_owned),
+            reserve_key: Some("abort-key".into()),
             ..request
         })
         .await?;
@@ -327,6 +385,8 @@ fn workspace(root: &Path, reused: bool) -> WorkspaceRecord {
         created: !reused,
         #[cfg(unix)]
         removal_witness: None,
+        #[cfg(unix)]
+        stale_removal: None,
     }
 }
 
@@ -1957,6 +2017,7 @@ fn srt_policy_inputs(tree: &SrtTree, inputs: &Value) -> Result<PolicyInputs> {
                 .join("bootstrap.yaml"),
         ),
         env: serde_json::from_value(filled["env"].clone())?,
+        explicit_provider_controls: Default::default(),
         provider_executable: Some(PathBuf::from(srt_text(&filled, "provider_executable")?)),
         // The corpus oracle runs without the socket grant, as the Python oracle does when it
         // passes no socket.
@@ -1987,6 +2048,7 @@ fn srt_policy_inputs(tree: &SrtTree, inputs: &Value) -> Result<PolicyInputs> {
                 .cloned()
                 .unwrap_or(json!([])),
         )?,
+        endpoint_host: None,
     })
 }
 
@@ -2110,8 +2172,37 @@ fn srt_expected_settings(tree: &SrtTree, corpus: &Value, settings: &Value) -> Re
                 .to_owned())
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut deny_write: Vec<_> = srt_dedupe(deny_write)
+        .into_iter()
+        .map(Value::String)
+        .collect();
+    // The recorded corpus initializes plain repositories at these fixture paths.
+    let workspace = tree.path("workspace");
+    let git_dir = workspace.join(".git");
+    if git_dir.is_dir() {
+        if cfg!(target_os = "macos") {
+            let venv = json!(workspace.join(".venv"));
+            let position = deny_write
+                .iter()
+                .position(|path| path == &venv)
+                .context("corpus missing the workspace environment entry")?
+                + 1;
+            deny_write.splice(
+                position..position,
+                [
+                    json!(git_dir.join("worktrees/*/config.worktree")),
+                    json!(git_dir.join("worktrees/*/commondir")),
+                    json!(git_dir.join("worktrees/*/gitdir")),
+                ],
+            );
+        }
+        deny_write.extend(
+            ["config", "config.worktree", "hooks", "commondir", "gitdir"]
+                .map(|name| json!({"path": git_dir.join(name), "literal": true})),
+        );
+    }
     document["filesystem"]["denyRead"] = json!(srt_dedupe(deny_read));
-    document["filesystem"]["denyWrite"] = json!(srt_dedupe(deny_write));
+    document["filesystem"]["denyWrite"] = json!(deny_write);
     Ok(srt_canonical(&document))
 }
 
@@ -2216,6 +2307,259 @@ fn srt_gobby_home_override_denies_bound_and_canonical_break_glass_paths() -> Res
             );
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn srt_git_workspace_write_policy() -> Result<()> {
+    let corpus = srt_corpus()?;
+    let case = srt_entries(&corpus, "cases")?
+        .iter()
+        .find(|case| srt_case_on_host(case))
+        .context("no host corpus case")?;
+    let root = tempfile::tempdir()?;
+    let fixture = root.path().canonicalize()?;
+    let tree = SrtTree::new(&fixture)?;
+    tree.materialize(&case["inputs"])?;
+    let mut inputs = srt_policy_inputs(&tree, &case["inputs"])?;
+    let source = source_repo(&fixture)?;
+    let linked = fixture.join("linked");
+    let sibling = fixture.join("linked sibling [notes]");
+    for workspace in [&linked, &sibling] {
+        git(
+            &source,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+                workspace.to_str().context("fixture worktree path")?,
+            ],
+        )?;
+    }
+    let common = source.join(".git");
+    let linked_git = linked.join(git(&linked, &["rev-parse", "--git-dir"])?.trim());
+    let sibling_git = sibling.join(git(&sibling, &["rev-parse", "--git-dir"])?.trim());
+    assert!(common.is_dir());
+    assert!(linked.join(".git").is_file());
+    assert!(!common.join("commondir").exists());
+    for git_dir in [&common, &linked_git, &sibling_git] {
+        assert!(!git_dir.join("config.worktree").exists());
+    }
+
+    inputs.source_root = source.clone();
+    let mut missing = Vec::new();
+    for workspace in [&source, &linked] {
+        inputs.workspace = workspace.clone();
+        let policy: Value = serde_json::from_slice(&resolve_srt_policy(&inputs)?.settings)?;
+        let denied = policy["filesystem"]["denyWrite"]
+            .as_array()
+            .context("no write policy entries")?;
+        let literal_denied = |path: &Path| denied.contains(&json!({"path": path, "literal": true}));
+        assert!(
+            !denied.contains(&json!(common)) && !literal_denied(&common),
+            "the policy must leave the repository directory writable"
+        );
+        for name in ["config", "config.worktree", "hooks", "commondir"] {
+            let path = common.join(name);
+            if !literal_denied(&path) {
+                missing.push((workspace, path));
+            }
+        }
+        let own_git = if workspace == &linked {
+            let dot_git = workspace.join(".git");
+            if !literal_denied(&dot_git) {
+                missing.push((workspace, dot_git));
+            }
+            &linked_git
+        } else {
+            &common
+        };
+        for name in ["config.worktree", "commondir", "gitdir"] {
+            let path = own_git.join(name);
+            if !literal_denied(&path) {
+                missing.push((workspace, path));
+            }
+            if inputs.platform == "darwin" {
+                let pattern = common.join("worktrees").join("*").join(name);
+                if !denied.contains(&json!(pattern)) {
+                    missing.push((workspace, pattern));
+                }
+            }
+        }
+        for other in [&linked_git, &sibling_git] {
+            if other == own_git {
+                continue;
+            }
+            for name in ["config.worktree", "commondir", "gitdir"] {
+                let path = other.join(name);
+                if !literal_denied(&path) {
+                    missing.push((workspace, path));
+                }
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing Git workspace policy entries: {missing:?}"
+    );
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("GOBBY_TEST_SRT_HOME") {
+        let installation = gobby_daemon::nodes::agents::sandbox::runtime::verify_srt_installation(
+            Path::new(&home),
+        )?;
+        for workspace in [&source, &linked] {
+            inputs.workspace = workspace.clone();
+            let settings = resolve_srt_policy(&inputs)?.settings;
+            check_srt_fixture_runtime(
+                &installation,
+                &inputs.home,
+                &fixture,
+                workspace,
+                &common,
+                (workspace == &linked).then_some(source.as_path()),
+                &settings,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn check_srt_fixture_runtime(
+    installation: &SrtInstallation,
+    home: &Path,
+    fixture: &Path,
+    workspace: &Path,
+    common: &Path,
+    late_worktree_source: Option<&Path>,
+    settings: &[u8],
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let document: Value = serde_json::from_slice(settings)?;
+    let paths = document["filesystem"]["denyWrite"]
+        .as_array()
+        .context("no write policy entries")?
+        .iter()
+        .filter(|entry| entry["literal"] == true)
+        .map(|entry| entry["path"].as_str().context("no literal path"))
+        .collect::<Result<Vec<_>>>()?;
+    assert!(
+        paths
+            .iter()
+            .all(|path| Path::new(path).starts_with(fixture)),
+        "fixture runtime path is outside the temporary directory"
+    );
+    let config = fixture.join("runtime-settings.json");
+    fs::write(&config, settings)?;
+    let cli = installation
+        .root
+        .join("node_modules/@anthropic-ai/sandbox-runtime/dist/cli.js");
+    let mut child = tokio::process::Command::new(&installation.node)
+        .arg(cli)
+        .arg("--settings")
+        .arg(config)
+        .args(["--", "/bin/sh", "-eu", "-c"])
+        .arg(
+            r#"
+refused() {
+    if message=$("$@" 2>&1); then
+        echo "fixture operation unexpectedly succeeded: $1" >&2
+        exit 1
+    fi
+    case "$message" in
+        *"Operation not permitted"*|*"Permission denied"*) ;;
+        *) printf '%s\n' "$message" >&2; exit 1 ;;
+    esac
+}
+common=$1
+shift
+echo ready
+IFS= read -r late
+/usr/bin/touch "$common/fixture-writable"
+/bin/mv "$common/fixture-writable" "$common/fixture-renamed"
+/bin/rm "$common/fixture-renamed"
+/usr/bin/touch "$common/fixture-writable"
+for entry do
+    refused /usr/bin/touch "$entry"
+done
+refused /bin/mv -f "$common/fixture-writable" "$common/config"
+refused /bin/rm "$common/config"
+if [ -z "$late" ]; then
+    /bin/mkdir fixture-directory
+    /bin/mv fixture-directory fixture-directory-renamed
+    /bin/rmdir fixture-directory-renamed
+fi
+refused /bin/mv "$common" "$common.fixture-relocated"
+if [ -n "$late" ]; then
+    /usr/bin/touch "$late/fixture-writable"
+    for name in config.worktree commondir gitdir; do
+        refused /usr/bin/touch "$late/$name"
+    done
+fi
+/usr/bin/git -c core.hooksPath=/dev/null commit --allow-empty -qm 'fixture commit'
+echo checked
+"#,
+        )
+        .arg("fixture")
+        .arg(common)
+        .args(paths)
+        .current_dir(workspace)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("TMPDIR", "/tmp")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut output = BufReader::new(child.stdout.take().context("fixture runtime stdout")?);
+        let mut line = String::new();
+        output.read_line(&mut line).await?;
+        assert_eq!(line.trim(), "ready", "fixture runtime did not start");
+        let late_dir = if let Some(source) = late_worktree_source {
+            let late = fixture.join("later-worktree");
+            git(
+                source,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "worktree",
+                    "add",
+                    "--detach",
+                    late.to_str().context("future fixture path")?,
+                ],
+            )?;
+            let dir = git(&late, &["rev-parse", "--absolute-git-dir"])?;
+            assert!(Path::new(dir.trim_end()).starts_with(common.join("worktrees")));
+            dir
+        } else {
+            String::new()
+        };
+        let mut input = child.stdin.take().context("fixture runtime stdin")?;
+        input
+            .write_all(format!("{}\n", late_dir.trim_end()).as_bytes())
+            .await?;
+        drop(input);
+        line.clear();
+        output.read_line(&mut line).await?;
+        assert_eq!(
+            line.trim(),
+            "checked",
+            "fixture runtime checks did not finish"
+        );
+        assert!(child.wait().await?.success(), "fixture runtime failed");
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -3525,6 +3869,50 @@ fn chokepoint_codex_shell_snapshot_off() -> Result<()> {
             Vec::new()
         };
         assert_eq!(launch.provider_args, expected, "{provider}: provider_args");
+    }
+    Ok(())
+}
+
+#[test]
+fn chokepoint_cargo_ignores_ambient_shell_startup_paths() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ambient = [
+        ("BASH_ENV", "/fixture/ambient-bash"),
+        ("ZDOTDIR", "/fixture/ambient-zsh"),
+        ("GOBBY_CARGO_ORIGINAL_BASH_ENV", "/fixture/original-bash"),
+        ("GOBBY_CARGO_ORIGINAL_ZDOTDIR", "/fixture/original-zsh"),
+    ];
+    let (tree, inputs) = chokepoint_fixture(&root.path().join("cargo"), "claude", |inputs| {
+        inputs.env.extend(
+            ambient
+                .into_iter()
+                .map(|(name, path)| (name.to_owned(), path.to_owned())),
+        );
+    })?;
+    let cargo = tree.path("bin").join("cargo");
+    fs::write(&cargo, "#!/bin/sh\n")?;
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+    let prompt = chokepoint_prompt(&tree)?;
+    let node = monitor_node(&tree, "exit 0\n")?;
+    let _monitor = StopMonitor(monitor_pidfile(&tree));
+    let launch = prepare_launch_with(&inputs, &prompt, &srt_installation(&tree, node))?;
+    let assets = tree.path("run_root").join("assets");
+    let bash = Path::new(launch.env.get("BASH_ENV").context("managed BASH_ENV")?);
+    let zsh = Path::new(launch.env.get("ZDOTDIR").context("managed ZDOTDIR")?);
+    assert!(bash.starts_with(&assets) && zsh.starts_with(&assets));
+    let mut scripts = vec![fs::read_to_string(bash)?];
+    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"] {
+        scripts.push(fs::read_to_string(zsh.join(name))?);
+    }
+    for (name, path) in ambient {
+        assert!(
+            !launch.env.values().any(|value| value.contains(path)),
+            "child environment carries ambient {name}"
+        );
+        assert!(
+            !scripts.iter().any(|script| script.contains(path)),
+            "managed shell startup carries ambient {name}"
+        );
     }
     Ok(())
 }

@@ -31,6 +31,7 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+mod chat;
 #[cfg(unix)]
 mod child;
 #[cfg(unix)]
@@ -178,6 +179,7 @@ pub struct BackendSupervisor {
     gate: Option<Arc<dyn StartGate>>,
     /// The write fence of the lifetime admitted last; its epoch rides each worker spawn.
     fence: Option<WriteFence>,
+    chat: Option<chat::ServingChat>,
     /// The recovery order's driver, installed by `with_recovery`. Only a Rust-mode supervisor
     /// reaches it, through `recovery_driver`.
     recovery: Option<Arc<RecoveryDriver>>,
@@ -259,6 +261,7 @@ impl BackendSupervisor {
             spawns: true,
             gate: None,
             fence: None,
+            chat: None,
             recovery: None,
             services: Cow::Borrowed(SERVICE_START_ORDER),
             service_order: SERVICE_START_ORDER,
@@ -372,6 +375,10 @@ impl BackendSupervisor {
     /// The startup names sent in the worker's HTTP invocation.
     pub fn lifespan_list(&self) -> &[LifespanEntry] {
         &self.lifespan
+    }
+
+    pub(crate) fn owner_snapshot(&self) -> Option<Arc<OwnerSnapshot>> {
+        self.owners.clone()
     }
 
     pub(crate) fn with_native_templates(mut self, templates: NativeContentSteps) -> Self {

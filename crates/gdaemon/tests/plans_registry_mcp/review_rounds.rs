@@ -312,6 +312,61 @@ fn recorded_start(hub: &Hub, fixture: &ReviewFixture, case: &Value, args: &Value
 mod review_manifests;
 
 #[test]
+fn review_rounds_list_recent_own_project_evidence() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let own = ReviewFixture::create(&hub)?;
+    let other = ReviewFixture::create(&hub)?;
+    let initial = own.prepare(&hub, &registry)?;
+    let expired = initial["evidence_id"]
+        .as_str()
+        .context("initial evidence")?;
+    let expiry = own.call(
+        &hub,
+        &registry,
+        0,
+        "expire_plan_review_evidence",
+        json!({"evidence_id": expired, "spawn_failed": true}),
+    )?;
+    assert_eq!(expiry["ok"], true, "{expiry}");
+    let current = own.call(
+        &hub,
+        &registry,
+        0,
+        "prepare_plan_review_round",
+        json!({"plan_path": FILE, "round_number": 3}),
+    )?;
+    let current = current["evidence_id"]
+        .as_str()
+        .context("current evidence")?;
+    let foreign = other.prepare(&hub, &registry)?;
+    assert_eq!(foreign["ok"], true, "{foreign}");
+    let list = |args| own.call(&hub, &registry, 0, "list_plan_review_evidence", args);
+
+    let recent = list(json!({}))?;
+    let rows = recent["evidence"]
+        .as_array()
+        .context("recent evidence rows")?;
+    assert_eq!(rows.len(), 2, "{recent}");
+    assert_eq!(rows[0]["evidence_id"], current);
+    assert_eq!(rows[1]["evidence_id"], expired);
+    assert!(rows[0].get("snapshot").is_none());
+    assert_eq!(list(json!({"limit": 1}))?["evidence"], json!([rows[0]]));
+    assert_eq!(
+        list(json!({"plan_path": own.plan(), "live": true}))?["evidence"],
+        json!([rows[0]])
+    );
+    let unmatched = own.plan().with_file_name("unmatched.md");
+    fs::copy(own.plan(), &unmatched)?;
+    assert_eq!(
+        list(json!({"plan_path": unmatched}))?["evidence"],
+        json!([])
+    );
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
 fn review_rounds_replay_python_replies_and_row_effects() -> Result<()> {
     let hub = Hub::open()?;
     let registry = hub.registry(2, false)?;
@@ -429,6 +484,277 @@ fn replay_recording(hub: &Hub, registry: &ToolRegistry, suffix: &str) -> Result<
         }
         _ => assert_eq!(before, after, "{suffix}"),
     }
+    Ok(())
+}
+
+#[test]
+fn stage_bound_round_prepares_without_granting_a_reviewer_seat() -> Result<()> {
+    let hub = Hub::open()?;
+    let fixture = ReviewFixture::create(&hub)?;
+    let registry = hub.registry(2, false)?;
+    let task: String = hub
+        .harness
+        .query(
+            "SELECT id::text FROM tasks WHERE project_id = $1::text::uuid AND seq_num = 1",
+            &[&fixture.project()],
+        )
+        .first()
+        .context("synthetic root task")?
+        .get(0);
+    let args = json!({
+        "plan_path": fixture.plan(),
+        "round_number": 1,
+        "task_id": task,
+        "stage": "review",
+    });
+    let prepared = fixture.call(
+        &hub,
+        &registry,
+        0,
+        "prepare_plan_review_round",
+        args.clone(),
+    )?;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    assert_eq!(
+        fixture.call(&hub, &registry, 0, "prepare_plan_review_round", args)?,
+        prepared
+    );
+    let initial = fixture.rows(&hub);
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0]["evidence_id"], prepared["evidence_id"]);
+    assert_eq!(initial[0]["task_id"], task);
+    assert_eq!(initial[0]["stage"], "review");
+    assert!(initial[0]["session_id"].is_null());
+
+    let mut finalize =
+        recording("finalize_plan_review_evidence_ok")?["invocation"]["arguments"].clone();
+    finalize["evidence_id"] = prepared["evidence_id"].clone();
+    let refused = fixture.call(
+        &hub,
+        &registry,
+        0,
+        "finalize_plan_review_evidence",
+        finalize,
+    )?;
+    assert_eq!(refused["error"], "binding_pending", "{refused}");
+    assert_eq!(fixture.rows(&hub), initial);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn review_prepare_validates_with_one_database_connection() -> Result<()> {
+    let hub = Hub::open()?;
+    let fixture = ReviewFixture::create(&hub)?;
+    let pool = Pool::build(
+        hub.harness.database_url(),
+        PoolSettings {
+            max_size: 2,
+            application_name: "gobby-gdaemon-review-prepare-single-connection".into(),
+            acquire_timeout: Duration::from_secs(5),
+        },
+    )?
+    .with_fence(WriteFence::new(TOKEN, 2));
+    let occupied_slot = hub.runtime.block_on(pool.get())?;
+    let registry = registry(pool)?;
+    let prepared = fixture.prepare(&hub, &registry)?;
+    drop(occupied_slot);
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let rows = fixture.rows(&hub);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["evidence_id"], prepared["evidence_id"]);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn review_prepare_refuses_plan_bytes_changed_before_publication() -> Result<()> {
+    let hub = Hub::open()?;
+    let fixture = ReviewFixture::create(&hub)?;
+    let registry = hub.registry(2, false)?;
+    let lock_pool = pool(hub.harness.database_url())?;
+    let plan = fixture.plan();
+    let original = fs::read(&plan)?;
+    let mut changed = original.clone();
+    changed.extend_from_slice(b"\n<!-- Synthetic edit before publication -->\n");
+    let key = format!("plan_review_evidence:{}:{FILE}", fixture.project());
+    let lock_held = tokio::sync::Notify::new();
+
+    let answer = hub.runtime.block_on(async {
+        let edit = lock_pool.transaction(None, async |tx| {
+            tx.query_one("SELECT pg_advisory_xact_lock(hashtext($1))", &[&key])
+                .await?;
+            lock_held.notify_one();
+            loop {
+                let waiter: bool = tx
+                    .query_one(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM pg_locks
+                             WHERE locktype = 'advisory' AND NOT granted
+                               AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                         )",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                if waiter {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            fs::write(&plan, &changed)?;
+            Ok::<_, anyhow::Error>(())
+        });
+        let prepare = async {
+            lock_held.notified().await;
+            registry
+                .call(
+                    SERVER,
+                    "prepare_plan_review_round",
+                    fixture.context(0),
+                    json!({"plan_path": FILE, "round_number": 2}),
+                )
+                .await
+        };
+        let (edit, prepare) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(edit, prepare)
+        })
+        .await
+        .context("observe prepare waiting on the plan lock")?;
+        edit.map_err(|error| anyhow::anyhow!("edit synthetic plan while prepare waits: {error}"))?;
+        Ok::<_, anyhow::Error>(prepare?)
+    })?;
+    assert_eq!(answer["error"], "invalid_plan_path", "{answer}");
+    assert_eq!(fs::read(&plan)?, changed);
+    assert!(fixture.rows(&hub).is_empty());
+
+    fs::write(plan, original)?;
+    let retry = fixture.prepare(&hub, &registry)?;
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(fixture.rows(&hub).len(), 1);
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn review_write_serializes_with_live_authority_after_the_plan_lock() -> Result<()> {
+    let hub = Hub::open()?;
+    let registry = hub.registry(2, false)?;
+    let lock_pool = pool(hub.harness.database_url())?;
+    for (authority_lock, authority) in [
+        (
+            "SELECT id FROM sessions WHERE id = $1::text::uuid FOR UPDATE",
+            "session",
+        ),
+        (
+            "SELECT id FROM machines WHERE id = $1::text::uuid FOR UPDATE",
+            "machine",
+        ),
+    ] {
+        let fixture = ReviewFixture::create(&hub)?;
+        let prepared = fixture.prepare(&hub, &registry)?;
+        assert_eq!(prepared["ok"], true, "{prepared}");
+        let key = format!("plan_review_evidence:{}:{FILE}", fixture.project());
+        let authority_id = if authority == "session" {
+            fixture.participants[0].as_str()
+        } else {
+            SEED_MACHINE_ID
+        };
+        let lock_held = tokio::sync::Notify::new();
+        let reply = hub.runtime.block_on(async {
+            let hold = lock_pool.transaction(None, async |tx| {
+                tx.query_one("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+                    .await?;
+                lock_held.notify_one();
+                for advisory in [true, false] {
+                    loop {
+                        let waiter: bool = tx
+                            .query_one(
+                                "SELECT EXISTS (
+                                     SELECT 1 FROM pg_locks WHERE NOT granted
+                                       AND (locktype = 'advisory') = $1
+                                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+                                 )",
+                                &[&advisory],
+                            )
+                            .await?
+                            .get(0);
+                        if waiter {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    if advisory {
+                        tx.query_one(authority_lock, &[&authority_id]).await?;
+                        tx.query_one("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+                            .await?;
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            let expire = async {
+                lock_held.notified().await;
+                registry
+                    .call(
+                        SERVER,
+                        "expire_plan_review_evidence",
+                        fixture.context(0),
+                        json!({"evidence_id": prepared["evidence_id"], "spawn_failed": true}),
+                    )
+                    .await
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::pin!(hold, expire);
+                tokio::select! {
+                    biased;
+                    result = &mut hold => {
+                        result.map_err(|error| {
+                            anyhow::anyhow!("hold live {authority} authority: {error}")
+                        })?;
+                    }
+                    result = &mut expire => {
+                        anyhow::bail!("review write finished before the {authority} wait: {result:?}");
+                    }
+                }
+                Ok::<_, anyhow::Error>(expire.await?)
+            })
+            .await
+            .with_context(|| format!("observe the plan wait followed by the {authority} row wait"))?
+        })?;
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(fixture.rows(&hub)[0]["expired_at"].is_string());
+    }
+    hub.harness.teardown();
+    Ok(())
+}
+
+#[test]
+fn review_coverage_preserves_missing_and_oversized_citation_refusals() -> Result<()> {
+    let hub = Hub::open()?;
+    let fixture = ReviewFixture::create(&hub)?;
+    let registry = hub.registry(2, false)?;
+    let case = recording("validate_plan_review_coverage_ok")?;
+    let mut args = case["invocation"]["arguments"].clone();
+    recorded_start(&hub, &fixture, &case, &args)?;
+    let before = fixture.rows(&hub);
+    let source = "synthetic-citation.md";
+    for lane in args["lane_results"]
+        .as_array_mut()
+        .context("review lanes")?
+    {
+        lane["source_citations"][0]["path"] = json!(source);
+    }
+    let tool = "validate_plan_review_coverage";
+    let missing = fixture.call(&hub, &registry, 0, tool, args.clone())?;
+    assert_eq!(missing["error"], "source_drift", "{missing}");
+    assert_eq!(fixture.rows(&hub), before);
+
+    fs::File::create(fixture.checkout.root().join(source))?
+        .set_len(gobby_plans::guarded_files::MAX_CHECKOUT_SOURCE_BYTES + 1)?;
+    let oversized = fixture.call(&hub, &registry, 0, tool, args)?;
+    assert_eq!(oversized["error"], "invalid_source_path", "{oversized}");
+    assert_eq!(fixture.rows(&hub), before);
+    hub.harness.teardown();
     Ok(())
 }
 

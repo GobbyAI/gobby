@@ -1,0 +1,90 @@
+{
+  "chunk": "SRC",
+  "rows": [
+    {
+      "row": "HTTP GET /api/source-control/branches",
+      "status": "done",
+      "evidence": "red efcfbd9f43f9d1e7ae97d73b5edad56e2760f49d green 5795dc2a66f06dbea00f80653485e94bd250d0df test src_admission::native_source_reads_use_the_registered_checkout_without_forwarding and src_admission::five_routes_match_python_admission_matrix. #27423 landed via f61209fda0f90b98926dbfdcbd1ad4fc6635bdf5. Exact 5795dc2a66f06dbea00f80653485e94bd250d0df isolated src_admission 18/18, session-23499/27423-green-5795dc2.log SHA256 187678663fdde94770c6781a1bb05cd29059c70a474dfc5837407f02eea2241e. Proxy default and combined activation remain with #25992 and #25993."
+    },
+    {
+      "row": "HTTP GET /api/source-control/branches/{branch_name:path}/commits",
+      "status": "done",
+      "evidence": "red efcfbd9f43f9d1e7ae97d73b5edad56e2760f49d green 5795dc2a66f06dbea00f80653485e94bd250d0df test src_admission::native_source_reads_use_the_registered_checkout_without_forwarding and src_admission::five_routes_match_python_admission_matrix. #27423 landed via f61209fda0f90b98926dbfdcbd1ad4fc6635bdf5. Exact 5795dc2a66f06dbea00f80653485e94bd250d0df isolated src_admission 18/18, session-23499/27423-green-5795dc2.log SHA256 187678663fdde94770c6781a1bb05cd29059c70a474dfc5837407f02eea2241e. Proxy default and combined activation remain with #25992 and #25993."
+    },
+    {
+      "row": "HTTP GET /api/source-control/diff",
+      "status": "done",
+      "evidence": "red efcfbd9f43f9d1e7ae97d73b5edad56e2760f49d green 5795dc2a66f06dbea00f80653485e94bd250d0df test src_admission::native_source_reads_use_the_registered_checkout_without_forwarding and src_admission::five_routes_match_python_admission_matrix. #27423 landed via f61209fda0f90b98926dbfdcbd1ad4fc6635bdf5. Exact 5795dc2a66f06dbea00f80653485e94bd250d0df isolated src_admission 18/18, session-23499/27423-green-5795dc2.log SHA256 187678663fdde94770c6781a1bb05cd29059c70a474dfc5837407f02eea2241e. Proxy default and combined activation remain with #25992 and #25993."
+    },
+    {
+      "row": "HTTP GET /api/source-control/status",
+      "status": "done",
+      "evidence": "red efcfbd9f43f9d1e7ae97d73b5edad56e2760f49d green 5795dc2a66f06dbea00f80653485e94bd250d0df test src_admission::native_status_binds_node_commands_to_the_admitted_checkout. #27423 landed via f61209fda0f90b98926dbfdcbd1ad4fc6635bdf5. Exact 5795dc2a66f06dbea00f80653485e94bd250d0df isolated src_admission 18/18, session-23499/27423-green-5795dc2.log SHA256 187678663fdde94770c6781a1bb05cd29059c70a474dfc5837407f02eea2241e. Proxy default and combined activation remain with #25992 and #25993. The selectorless foreign-first HTTP 403 is the operator-approved difference 66e865f6, exercised by a_caller_confined_elsewhere_is_refused_where_python_answers_the_first_checkout. The five remote Oracle cases are connected with a reply, connected with a refusal, not connected, unresolved checkout and missing project_id. At a990cb173a47dfd0baa68f6eacd50d1a99e228d6, src_4485_dispatch_disconnected_and_refused_node_keep_trusted_counts covers the first three, and src_4485_dispatch_refusal_and_missing_inputs_match_corpus covers remote_machine_no_checkout and remote_machine_no_project. Session-23481/27424-a990cb1-gsource-db.log 60/60, SHA256 1b40dd2ee541b98b4feae9444900346d6d994160d36f7d1e1a7ee135bb400987. The dispatcher paths match the pinned tree a35753cc8bc43cd48cee5f3d125c49b896af8a2d. #27240 also attested tested f2a92a9f258761df40ce61c9543495c1302e4cc2, landed 0e021f756df79182c064b79806f4b31f81ec2fad, run 708f55b3-0fa2-4954-957b-09bb04521ae8 51/51. Its log digest was not recorded."
+    },
+    {
+      "row": "HTTP POST /api/source-control/branches/checkout",
+      "status": "partial",
+      "evidence": "native_checkout_replays_python_refusals_without_changing_git_state, confined_checkout_is_refused_before_claim_or_write and five_routes_match_python_admission_matrix passed. #27423 landed via f61209fda0f90b98926dbfdcbd1ad4fc6635bdf5. Exact 5795dc2a66f06dbea00f80653485e94bd250d0df isolated src_admission 18/18, session-23499/27423-green-5795dc2.log SHA256 187678663fdde94770c6781a1bb05cd29059c70a474dfc5837407f02eea2241e. Proxy default and combined activation remain with #25992 and #25993. The #27423 closing receipt leaves the front-door disconnect during a real Git switch as a family activation witness for #25992 and #25993."
+    },
+    {
+      "row": "MCP gobby-merge:analyze_merge_landscape",
+      "status": "partial",
+      "evidence": "analyze_merge_landscape_worktree_divergence checks worktree identity and branch in recorded_merge_rows_reach_native_gateway_without_git_changes. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation. A row-specific tests-first failure receipt is still missing."
+    },
+    {
+      "row": "MCP gobby-merge:cherry_pick_into_worktree",
+      "status": "done",
+      "evidence": "red 930ee39c199567ad98d0fd50401c640e5e18df82 green a990cb173a47dfd0baa68f6eacd50d1a99e228d6 test mcp_registry_hook::mcp_merge. a_cherry_pick_whose_parent_differs_in_a_link_is_refused and subset_and_cherry_pick_limit_effects_to_the_registered_checkout. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation."
+    },
+    {
+      "row": "MCP gobby-merge:inspect_merge_state",
+      "status": "done",
+      "evidence": "red 0589f998d4cbb3f1fd2d1ad7da259f6f742898a5 green a990cb173a47dfd0baa68f6eacd50d1a99e228d6 test mcp_registry_hook::mcp_merge. session_end_before_a_failing_inspection_is_unsettled, inspect_merge_state_unknown_worktree and pending_metadata_recovery_is_a_gateway_tool_error (D63). #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation."
+    },
+    {
+      "row": "MCP gobby-merge:merge_abort",
+      "status": "done",
+      "evidence": "red 8ddd8ca6f7224d4c164cfe8a02ddb817b18fbb04 green a990cb173a47dfd0baa68f6eacd50d1a99e228d6 test mcp_registry_hook::mcp_merge. session_end_before_abort_keeps_the_merge and conflict_continuations_recheck_authority_and_abort_restores_checkout. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation."
+    },
+    {
+      "row": "MCP gobby-merge:merge_apply",
+      "status": "partial",
+      "evidence": "merge_apply_refuses_a_conflict_changed_after_model_resolution and clean_start_apply_and_ancestor_reuse_preserve_exact_parents. The #27239 authority RED for session_end_before_apply stopped at fixture status before exercising apply. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation. A row-specific tests-first failure receipt is still missing."
+    },
+    {
+      "row": "MCP gobby-merge:merge_resolve",
+      "status": "done",
+      "evidence": "red e769fa8e164721880b4b6b781ba3eb42af17bd37 green a990cb173a47dfd0baa68f6eacd50d1a99e228d6 test mcp_registry_hook::mcp_merge. merge_resolve_falls_back_to_the_whole_file_after_an_invalid_hunk_reply and merge_resolve_does_not_store_a_model_answer_after_lease_rotation. Later startup binding #27515 replayed late AI, explicit resolver priority and no-resolver human review at 40ef38166f010b677e335d70237bcf79cadd47cf, landed in 89d839f97519fe66f1fe31f7584455e863abd616. Session-23450/27515-40ef381-green.log 4/4, SHA256 1779b74ffbf1b4461d19129045dccc6d8afde45953e66a644b6fa6cfcaa95ef7. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation."
+    },
+    {
+      "row": "MCP gobby-merge:merge_start",
+      "status": "done",
+      "evidence": "red e769fa8e164721880b4b6b781ba3eb42af17bd37 green a990cb173a47dfd0baa68f6eacd50d1a99e228d6 test mcp_registry_hook::mcp_merge. merge_start_uses_the_hunk_tier_for_a_new_conflict, merge_start_does_not_store_a_model_answer_after_lease_rotation and clean_start_apply_and_ancestor_reuse_preserve_exact_parents. Later startup binding #27515 replayed late AI, explicit resolver priority and no-resolver human review at 40ef38166f010b677e335d70237bcf79cadd47cf, landed in 89d839f97519fe66f1fe31f7584455e863abd616. Session-23450/27515-40ef381-green.log 4/4, SHA256 1779b74ffbf1b4461d19129045dccc6d8afde45953e66a644b6fa6cfcaa95ef7. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation."
+    },
+    {
+      "row": "MCP gobby-merge:merge_status",
+      "status": "partial",
+      "evidence": "merge_status_missing_resolution and legacy_status_refuses_resolution_moved_after_checkout_admission. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation. A row-specific tests-first failure receipt is still missing."
+    },
+    {
+      "row": "MCP gobby-merge:merge_subset",
+      "status": "partial",
+      "evidence": "merge_subset_empty_paths and subset_and_cherry_pick_limit_effects_to_the_registered_checkout. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation. A row-specific tests-first failure receipt is still missing."
+    },
+    {
+      "row": "MCP gobby-merge:predict_conflicts",
+      "status": "done",
+      "evidence": "red 930ee39c199567ad98d0fd50401c640e5e18df82 green a990cb173a47dfd0baa68f6eacd50d1a99e228d6 test mcp_registry_hook::mcp_merge. prediction_reports_conflicts_without_creating_repository_objects and predict_conflicts_empty_worktree_ids. #27239 Part B also tested mismatched linked trees. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation."
+    },
+    {
+      "row": "MCP gobby-merge:probe_branch_protection",
+      "status": "partial",
+      "evidence": "protection_probe_leaves_bare_origin_and_checkout_unchanged and probe_branch_protection_no_origin. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation. A row-specific tests-first failure receipt is still missing."
+    },
+    {
+      "row": "MCP gobby-merge:verify_in_worktree",
+      "status": "done",
+      "evidence": "red e769fa8e164721880b4b6b781ba3eb42af17bd37 green a990cb173a47dfd0baa68f6eacd50d1a99e228d6 test mcp_registry_hook::mcp_merge. merge_verification_runs_only_the_configured_command_in_the_checkout, executable lookup, output cap and timeout controls. D63 pending metadata recovery exercised through the gateway. #27424 landed via d8a182c36e6c59cc97e0dd1f3d49dd938bf5c639. Exact a990cb173a47dfd0baa68f6eacd50d1a99e228d6 isolated mcp_merge 41/41, session-23481/27424-a990cb1-suite.log SHA256 2cf102f3710f180be99d1e5fdacd6b51767301fc13be2ed64d65c8a14d7c416f. #26041 owns the MCP activation."
+    }
+  ]
+}

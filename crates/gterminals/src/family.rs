@@ -5,7 +5,7 @@ use gobby_core::bootstrap::RouteBackend;
 use gobby_core::postgres_pool::Pool;
 use uuid::Uuid;
 
-use crate::host::{EpochAuthority, HostFailure, HostInfo, HostOptions, HostSupervisor};
+use crate::host::{EpochAuthority, HostFailure, HostInfo, HostOptions, HostStatus, HostSupervisor};
 use crate::leases::Registry;
 use crate::native_write::NativeWrite;
 use crate::write::{Coordinator, Runtime, Runtimes};
@@ -57,6 +57,7 @@ pub enum RouteModeError {
 
 /// The terminal route mode, read once per process. Ownership follows it, and
 /// a later selection of another mode is refused until restart.
+#[derive(Clone)]
 pub struct RouteLatch {
     route: RouteBackend,
 }
@@ -92,7 +93,7 @@ impl RouteLatch {
 }
 
 pub struct TerminalFamily {
-    supervisor: Option<HostSupervisor>,
+    supervisor: Option<Arc<HostSupervisor>>,
     route: Option<Arc<Route>>,
     #[cfg(unix)]
     composer: Option<Arc<crate::composer_ledger::saver::ComposerSaver>>,
@@ -106,7 +107,7 @@ impl TerminalFamily {
     ) -> Self {
         Self {
             supervisor: match latch.mode() {
-                SupervisorMode::Owner => Some(HostSupervisor::new(options, authority)),
+                SupervisorMode::Owner => Some(Arc::new(HostSupervisor::new(options, authority))),
                 SupervisorMode::Observer => None,
             },
             route: None,
@@ -159,6 +160,16 @@ impl TerminalFamily {
     /// The write route, present while this family owns the terminals.
     pub fn route(&self) -> Option<Arc<Route>> {
         self.route.clone()
+    }
+
+    /// Observe the native host status for the lifetime of this authority.
+    pub fn host_status(&self) -> Option<tokio::sync::watch::Receiver<HostStatus>> {
+        self.supervisor.as_ref().map(|host| host.subscribe())
+    }
+
+    /// The host this family owns, for the tasks that settle and report on it.
+    pub fn supervisor(&self) -> Option<Arc<HostSupervisor>> {
+        self.supervisor.clone()
     }
 
     pub fn mode(&self) -> SupervisorMode {

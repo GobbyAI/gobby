@@ -614,12 +614,12 @@ async fn admit_and_deliver(launch: &LaunchFixture, frame: Value) -> Value {
     reply
 }
 
-fn command(name: &str, request_id: &str, payload: Value) -> Value {
+pub(super) fn command(name: &str, request_id: &str, payload: Value) -> Value {
     json!({"v":CONTRACT_VERSION,"type":"command","request_id":request_id,
         "command":name,"payload":payload})
 }
 
-fn no_workspace() -> SpawnWorkspace {
+pub(super) fn no_workspace() -> SpawnWorkspace {
     SpawnWorkspace {
         mode: SpawnMode::None,
         path: None,
@@ -628,7 +628,7 @@ fn no_workspace() -> SpawnWorkspace {
     }
 }
 
-async fn clear_runs(launch: &LaunchFixture) -> Result<()> {
+pub(super) async fn clear_runs(launch: &LaunchFixture) -> Result<()> {
     let mut state = launch.agents.state.lock().await;
     state.runs.clear();
     state.commit(&launch.agents.home, &launch.agents.changed)?;
@@ -636,7 +636,7 @@ async fn clear_runs(launch: &LaunchFixture) -> Result<()> {
 }
 
 /// A managed Codex launch of the corpus case, with a fake `codex` on the launch's PATH.
-async fn codex_launch() -> Result<LaunchFixture> {
+pub(super) async fn codex_launch() -> Result<LaunchFixture> {
     let mut launch = LaunchFixture::build(false).await?;
     let base = launch.payload.clone();
     let mut payload = CommandCase::new("codex-fresh")?.payload;
@@ -681,7 +681,11 @@ async fn wait_launched(launch: &LaunchFixture) -> Result<()> {
     .context("run did not reach Launched")
 }
 
-async fn wait_for_requests(host: &fake_gterm::FakeGterm, method: &str, count: usize) -> Result<()> {
+pub(super) async fn wait_for_requests(
+    host: &fake_gterm::FakeGterm,
+    method: &str,
+    count: usize,
+) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(60), async {
         while host
             .requests()

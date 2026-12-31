@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 mod recovery;
 pub use recovery::ReconciledSpawnClaims;
+#[cfg(any(unix, test))]
+pub use recovery::launch_claims;
 
 /// The workspace and terminal registries use independent ID spaces.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

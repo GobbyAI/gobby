@@ -366,6 +366,7 @@ fn a_pending_receipt_keeps_its_original_lander() -> Result<()> {
         ] {
             world.fresh().await?;
             world.messages.stored.lock().unwrap().clear();
+            world.index.0.lock().unwrap().clear();
             let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
             if moved {
                 world.direct(&[("docs/moved.md", "moved\n")])?;
@@ -388,6 +389,10 @@ fn a_pending_receipt_keeps_its_original_lander() -> Result<()> {
             assert_eq!(first.get("receipt_id"), None);
             assert!(world.receipts(&task).await?.is_empty());
             assert!(world.messages.stored.lock().unwrap().is_empty());
+            assert!(
+                world.index.0.lock().unwrap().is_empty(),
+                "a landing with no durable receipt cannot request index refresh"
+            );
             world.receipts_fail(false).await?;
 
             let answer = world.land_as(recoverer, &task, &sha).await?;
@@ -400,7 +405,70 @@ fn a_pending_receipt_keeps_its_original_lander() -> Result<()> {
             assert_eq!(replay["receipt_id"], json!(receipt.id));
             assert_eq!(replay["landed_by_session_id"], LANDER);
             assert_eq!(world.tip()?, tip);
+            let indexed = world.index.0.lock().unwrap();
+            let [(_, _, commit, paths)] = indexed.as_slice() else {
+                panic!("recovery should refresh once after committing the receipt: {indexed:?}");
+            };
+            assert_eq!(commit, &sha);
+            assert_eq!(paths, &BTreeSet::from(["docs/lane.md".to_owned()]));
         }
+        Ok(())
+    })
+}
+
+/// The ref moved and the receipt's insert waits on a row another connection holds. Under a limit
+/// the landing still answers, with its receipt pending, and a later call records it once with the
+/// session that moved the ref.
+#[test]
+fn a_held_receipt_is_left_pending_at_the_limit() -> Result<()> {
+    with_world(async |mut world| {
+        world.fresh().await?;
+        let sha = world.candidate("lane", &[("docs/lane.md", "x\n")], &world.base)?;
+        let task = world.task(&[&sha]).await?;
+        world
+            .client
+            .batch_execute(
+                "CREATE TABLE held_receipt (id int PRIMARY KEY);
+                 INSERT INTO held_receipt VALUES (1);
+                 CREATE FUNCTION hold_receipt() RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN PERFORM 1 FROM held_receipt FOR UPDATE; RETURN NEW; END $$;
+                 CREATE TRIGGER hold_receipt BEFORE INSERT ON task_comments
+                    FOR EACH ROW WHEN (NEW.author_type = 'close_receipt')
+                    EXECUTE FUNCTION hold_receipt();
+                 BEGIN;
+                 SELECT 1 FROM held_receipt FOR UPDATE;",
+            )
+            .await?;
+
+        let landing = world
+            .pool
+            .capture_fence()
+            .with_transaction_limit(Duration::from_secs(3))
+            .scope(world.land(&task, &sha));
+        let Ok(first) = tokio::time::timeout(Duration::from_secs(30), landing).await else {
+            ensure!(
+                world.tip()? == sha,
+                "guard: the landing never moved the ref"
+            );
+            panic!("the landing waits on the held receipt without a limit");
+        };
+        let first = first?;
+        assert_eq!(recovered(&first), ["recorded", "ff", "none", LANDER]);
+        assert_eq!(first["landed_tip"], json!(sha));
+        assert_eq!(first["already_landed"], false);
+        assert_eq!(first["receipt_pending"], true);
+        assert!(world.receipts(&task).await?.is_empty());
+        world.client.batch_execute("ROLLBACK").await?;
+
+        let answer = world.land_as(OTHER, &task, &sha).await?;
+        assert_eq!(recovered(&answer), ["reflog", "ff", "none", LANDER]);
+        assert_eq!(answer.get("receipt_pending"), None);
+        let receipt = world.receipt(&task).await?;
+        assert_eq!(receipt.author, OTHER);
+        assert_eq!(receipt.body["facts"]["landed_by_session_id"], LANDER);
+        let replay = world.land(&task, &sha).await?;
+        assert_eq!(replay["receipt_id"], json!(receipt.id));
+        assert_eq!(world.tip()?, sha);
         Ok(())
     })
 }

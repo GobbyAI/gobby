@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gobby_agents::capture::TerminalIncarnation;
 use gobby_core::postgres_pool::FenceCapture;
+use gobby_terminals::composer_ledger::ComposerRead;
 use gobby_terminals::repository::{self, Backend, Ownership};
 use gobby_terminals::write::Coordinator;
 use gobby_terminals::write::verified_submit::{
@@ -25,6 +26,7 @@ use crate::hub_launch::composition::LaunchIdentity;
 use crate::wake_host::production::LedgerProbe;
 
 pub(crate) const PROMPT_WINDOW: Duration = Duration::from_secs(45);
+const LEDGER_CATCH_UP: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(crate) struct LaunchReceipts(StdMutex<HashMap<Uuid, Arc<ExpectedLaunch>>>);
@@ -237,6 +239,25 @@ impl NativeAttentionHost {
             seen.submitted = true;
             true
         });
+    }
+
+    /// Whether the terminal's composer is proven empty. After a daemon start the ledger first
+    /// catches up with the terminal host; one that does not in time proves nothing.
+    pub(crate) async fn composer_proven_empty(&self, terminal: Uuid) -> bool {
+        let Some(handles) = &self.terminal else {
+            return false;
+        };
+        let key = terminal.to_string();
+        let read = async {
+            loop {
+                let read = handles.ledger.lock().await.tracked_read_for_delivery(&key);
+                if let Some(read) = read {
+                    return read;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(LEDGER_CATCH_UP, read).await == Ok(ComposerRead::Empty)
     }
 
     pub(crate) async fn publish_launch_prompt_attention(

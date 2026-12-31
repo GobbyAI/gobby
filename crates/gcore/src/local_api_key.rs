@@ -253,6 +253,28 @@ pub fn read_regular_bootstrap(path: &Path) -> Result<Mapping, AdoptionError> {
     }
 }
 
+/// Reads and merges the current bootstrap under its lock, allowing a missing file.
+pub fn update_bootstrap_locked(
+    lock: &FileLock,
+    path: &Path,
+    merge: impl FnOnce(&Mapping) -> Result<Mapping, AdoptionError>,
+    before_publish: impl FnOnce() -> Result<(), AdoptionError>,
+) -> Result<Mapping, AdoptionError> {
+    if !lock.guards(path) {
+        return Err(AdoptionError::Refused(
+            "the lock is not the lock of this bootstrap.yaml".to_owned(),
+        ));
+    }
+    let existing = read_regular_bootstrap(path)?;
+    let data = merge(&existing)?;
+    replace_bootstrap_checked(path, &existing, &data, before_publish)
+}
+
+/// Applies the publisher's validation without writing the bootstrap.
+pub fn validate_bootstrap_update(existing: &Mapping, data: &Mapping) -> Result<(), AdoptionError> {
+    validated_payload(existing, data).map(drop)
+}
+
 /// Validates `data` and durably replaces `path` with it, as Python's
 /// `publish_bootstrap_yaml_locked` does; the caller holds the sidecar lock.
 fn publish_bootstrap_locked(path: &Path, data: &Mapping) -> Result<(), AdoptionError> {
@@ -270,10 +292,20 @@ fn publish_bootstrap_locked(path: &Path, data: &Mapping) -> Result<(), AdoptionE
 }
 
 fn replace_bootstrap(path: &Path, existing: &Mapping, data: &Mapping) -> Result<(), AdoptionError> {
+    replace_bootstrap_checked(path, existing, data, || Ok(())).map(drop)
+}
+
+fn replace_bootstrap_checked(
+    path: &Path,
+    existing: &Mapping,
+    data: &Mapping,
+    before_publish: impl FnOnce() -> Result<(), AdoptionError>,
+) -> Result<Mapping, AdoptionError> {
     let merged = validated_payload(existing, data)?;
     let payload = serde_yaml::to_string(&merged).map_err(|_| AdoptionError::InvalidBootstrap)?;
+    before_publish()?;
     durable_replace(path, payload.as_bytes(), 0o600)?;
-    Ok(())
+    Ok(merged)
 }
 
 /// Python's `validated_bootstrap_payload`: the owner-field merge, the pending-rotation check and

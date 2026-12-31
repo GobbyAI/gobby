@@ -46,7 +46,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use checkout_calls::{CheckoutTries, lock_checkout, overlaps};
+pub(crate) use checkout_calls::{CheckoutRetry, CheckoutTries, lock_checkout, overlaps};
 pub use job_tree::JobTree;
 pub(crate) use registration::HOLD_REGISTRATION;
 pub use store::OwnedPath;
@@ -76,10 +76,12 @@ pub struct ShellEdits<'a> {
 
 /// Access the existing task edit ledger inside the shell receipt transaction.
 pub trait ShellWriteLedger: Send + Sync {
+    /// Reuse claims locked for this checkout in `txn`, or read them if the caller has none.
     fn claimed_paths(
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> impl Future<Output = anyhow::Result<BTreeMap<String, OwnedPath>>> + Send;
 
     fn held_paths(
@@ -171,14 +173,16 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                 let before = before
                     .as_ref()
                     .expect("the register decision requires digests");
-                let formatter = if formatter {
+                let formatter = if formatter_only(event) {
                     let Some((_, key, Some(task))) = bound else {
                         return Ok(());
                     };
                     let owned = self
                         .pool
                         .transaction(None, async |txn| {
-                            self.ledger.claimed_paths(txn, store.checkout(&root)).await
+                            self.ledger
+                                .claimed_paths(txn, store.checkout(&root), None)
+                                .await
                         })
                         .await?;
                     Some(formatter_proof::FormatterStart::new(
@@ -208,19 +212,19 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
         event: &HookEvent,
         session: &Uuid,
     ) -> anyhow::Result<Option<JobTree>> {
-        self.receipt_job_tree_until(event, session, None).await
+        let Some(output) = event_receipt(event).and_then(|receipt| receipt.output_path) else {
+            return Ok(None);
+        };
+        self.receipt_job_tree_until(output, session, None).await
     }
 
     pub(crate) async fn receipt_job_tree_until(
         &self,
-        event: &HookEvent,
+        output: String,
         session: &Uuid,
         cutoff: Option<Instant>,
     ) -> anyhow::Result<Option<JobTree>> {
-        let (Some(store), Some(output)) = (
-            self.store(*session),
-            event_receipt(event).and_then(|receipt| receipt.output_path),
-        ) else {
+        let Some(store) = self.store(*session) else {
             return Ok(None);
         };
         let terminal = store.read_until(cutoff).await?.terminal;
@@ -550,7 +554,7 @@ fn event_call_id(event: &HookEvent) -> Option<&str> {
     execution_id(&event.data, event.lifecycle.request_id.as_deref())
 }
 
-fn event_receipt(event: &HookEvent) -> Option<BackgroundReceipt> {
+pub(super) fn event_receipt(event: &HookEvent) -> Option<BackgroundReceipt> {
     background_receipt(&Value::Object(event.data.clone()))
 }
 
@@ -630,7 +634,7 @@ impl CheckoutInput {
             Some(value) => cwd.map(|base| base.join(value)),
             None => cwd,
         };
-        let formatter = event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true));
+        let formatter = formatter_only(event);
         let literal = tool
             .and_then(|tool| tool.get("command").or_else(|| tool.get("cmd")))
             .and_then(Value::as_str)
@@ -685,6 +689,13 @@ impl CheckoutInput {
         }
         root.into_os_string().into_string().ok()
     }
+}
+
+/// Mixed calls use the ordinary checkout diff, including earlier edits in a changed file
+/// that no live peer holds. A formatter-only call must prove its owned preimages.
+fn formatter_only(event: &HookEvent) -> bool {
+    event.data.get("canonical_formatter_mutation") == Some(&Value::Bool(true))
+        && event.data.get("canonical_mixed_formatter_mutation") != Some(&Value::Bool(true))
 }
 
 fn checkout_root(path: &Path) -> Option<PathBuf> {

@@ -1,9 +1,11 @@
 //! Provider launch, exits and host reconciliation for node-local agent runs.
+#[cfg(unix)]
+#[path = "launch/artifacts.rs"]
+pub(super) mod artifacts;
 #[path = "launch/private_stdin.rs"]
 mod private_stdin;
 #[cfg(unix)]
-#[path = "launch/prompt_cleanup.rs"]
-pub(super) mod prompt_cleanup;
+mod reservation;
 
 pub use private_stdin::dispatch_private_stdin;
 #[cfg(all(test, unix))]
@@ -17,11 +19,11 @@ use super::{
     code_index,
     executable::find_on_path,
     provider_command::build_command,
-    provider_env::{EnvInputs, build_env},
+    provider_env::{EnvInputs, build_env, policy_env},
     repair::require_mcp,
     sandbox::{
-        PolicyInputs, operator_bootstrap_path,
-        runtime::{SandboxLaunch, prepare_launch_with},
+        PolicyInputs, explicit_provider_controls, operator_bootstrap_path,
+        runtime::{SandboxLaunch, preflight, prepare_launch_assets},
     },
     state::{AgentState, ExitRecord, RunPhase, WorkspaceRecord},
     trust::seed_trust,
@@ -196,7 +198,8 @@ pub(super) async fn start_planned(
     if agents.state.lock().await.cancelled.contains_key(run_id) {
         return Err(cancelled_failure());
     }
-    let host_terminal_id = start_child(agents, payload, run_id, cwd, argv, env).await?;
+    let (host_terminal_id, host_epoch) =
+        start_child(agents, payload, run_id, cwd, argv, env).await?;
     match record_launched(agents, run_id, &host_terminal_id).await {
         Ok(true) => Ok(()),
         // A cancel landed while the commit was in flight. The commit launched the child and the run
@@ -205,7 +208,7 @@ pub(super) async fn start_planned(
         Err(error) => {
             // The child is live but unrecorded, so it is killed rather than left unowned. The
             // commit already launched it, so its tree is kept for its owner.
-            let abort = abort_child(agents, &host_terminal_id).await;
+            let abort = abort_child(agents, &host_terminal_id, &host_epoch).await;
             let mut failure = LaunchFailure::new(
                 ExitReason::LaunchFailed,
                 format!("record launch: {error}{abort}"),
@@ -224,8 +227,12 @@ pub(super) fn cancelled_failure() -> LaunchFailure {
 
 /// Aborts the child of a run a cancel stopped before launch, and reports the run cancelled.
 #[cfg(unix)]
-async fn abort_cancelled(agents: &NodeAgents, host_terminal_id: &str) -> LaunchFailure {
-    let abort = abort_child(agents, host_terminal_id).await;
+async fn abort_cancelled(
+    agents: &NodeAgents,
+    host_terminal_id: &str,
+    host_epoch: &str,
+) -> LaunchFailure {
+    let abort = abort_child(agents, host_terminal_id, host_epoch).await;
     LaunchFailure::new(
         ExitReason::Cancelled,
         format!("preparation cancelled{abort}"),
@@ -258,20 +265,25 @@ pub(crate) fn prepare(
         )
         .map_err(prepare_error)?;
     }
-    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
-    if private_prompt
-        && payload.provider == "droid"
-        && payload.droid_mode == crate::node_commands::DroidMode::Exec
-    {
-        return Err(LaunchFailure::new(
-            ExitReason::PrepareFailed,
-            "droid_exec_stdin_unverified",
-        ));
+    if let Some(refusal) = artifacts::droid_refusal(payload) {
+        return Err(LaunchFailure::new(ExitReason::PrepareFailed, refusal));
     }
     if payload.provider == "agy" {
         ensure_agy_support(&context.path_env, cwd)
             .map_err(|refusal| LaunchFailure::new(ExitReason::PrepareFailed, refusal))?;
     }
+    prepare_plan(gobby_home, context, run_id, payload, cwd)
+}
+
+#[cfg(unix)]
+fn prepare_plan(
+    gobby_home: &Path,
+    context: &LaunchContext,
+    run_id: &str,
+    payload: &SpawnPayload,
+    cwd: &Path,
+) -> Result<Prepared, LaunchFailure> {
+    let private_prompt = payload.prompt_transport.is_some() && !payload.prompt.is_empty();
     if let Err(error) = seed_trust(&payload.provider, &context.home, cwd) {
         // A trust store that cannot be written only warns; the launch goes on.
         tracing::warn!(
@@ -281,22 +293,44 @@ pub(crate) fn prepare(
         );
     }
     let prompt_file = write_prompt_file(gobby_home, run_id, &payload.prompt)?;
-    let sandbox = prepare_sandbox(gobby_home, context, run_id, payload, cwd, &prompt_file)?;
-    let provider_env = build_env(
-        payload,
-        &EnvInputs {
-            cwd,
-            gobby_home,
-            front_door_url: &context.front_door_url,
-            prompt_file: &prompt_file,
-            cache_env: &context.cache_env,
-            sandbox_launch: &sandbox,
-            ambient: &context.ambient,
+    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd, &prompt_file);
+    let (sandbox, provider_env) = sandbox_from_inputs(
+        inputs,
+        &prompt_file,
+        &context.installation,
+        |sandbox| {
+            let provider_env = build_env(
+                payload,
+                &EnvInputs {
+                    cwd,
+                    gobby_home,
+                    front_door_url: &context.front_door_url,
+                    prompt_file: &prompt_file,
+                    cache_env: &context.cache_env,
+                    sandbox_launch: &sandbox,
+                    ambient: &context.ambient,
+                },
+            )
+            .map_err(prepare_error)?;
+            if payload.provider == "codex" && context.ambient.contains_key("CODEX_HOME") {
+                tracing::warn!(target: "gobby.nodes.agents", "Ambient CODEX_HOME is used only for sandbox policy");
+            }
+            preflight(&sandbox, cwd, &provider_env.env).map_err(|error| {
+                LaunchFailure::new(ExitReason::PrepareFailed, error.to_string())
+            })?;
+            Ok((sandbox, provider_env))
         },
-    )
-    .map_err(prepare_error)?;
+    )?;
     let mut command = build_command(payload, cwd, gobby_home, &sandbox, &provider_env.env)
         .map_err(prepare_error)?;
+    if artifacts::uses_droid_settings(payload) {
+        let unavailable =
+            || LaunchFailure::new(ExitReason::PrepareFailed, "droid_settings_file_unavailable");
+        let assets = sandbox.settings.parent().ok_or_else(unavailable)?;
+        let settings = artifacts::write_droid_settings(gobby_home, run_id, assets)
+            .map_err(|_| unavailable())?;
+        command.extend(["--settings".into(), settings]);
+    }
     if private_prompt
         && payload.provider == "grok"
         && payload.execution_mode.as_deref() != Some("interactive")
@@ -347,34 +381,22 @@ fn prepare_error(error: anyhow::Error) -> LaunchFailure {
     LaunchFailure::new(ExitReason::PrepareFailed, format!("{error:#}"))
 }
 
-/// Runs the chokepoint over the prompt file. The file leaves the node as soon as the chokepoint
-/// returns, whether it copied the prompt or refused the launch.
-#[cfg(unix)]
-fn prepare_sandbox(
-    gobby_home: &Path,
-    context: &LaunchContext,
-    run_id: &str,
-    payload: &SpawnPayload,
-    cwd: &Path,
-    prompt_file: &Path,
-) -> Result<SandboxLaunch, LaunchFailure> {
-    let inputs = policy_inputs(gobby_home, context, run_id, payload, cwd);
-    sandbox_from_inputs(inputs, prompt_file, &context.installation)
-}
-
-/// Launches the sandbox from the resolved policy inputs. The prompt file is removed on every path,
-/// including a failed input resolution, because it exists only for this preparation. A failed
+/// Keeps the original prompt through sandbox preparation and removes it before returning. A failed
 /// removal is appended to a preparation failure, which keeps its reason.
 #[cfg(unix)]
-fn sandbox_from_inputs(
+fn sandbox_from_inputs<T>(
     inputs: anyhow::Result<PolicyInputs>,
     prompt_file: &Path,
     installation: &SrtInstallation,
-) -> Result<SandboxLaunch, LaunchFailure> {
-    let prepared = inputs.map_err(prepare_error).and_then(|inputs| {
-        prepare_launch_with(&inputs, prompt_file, installation)
-            .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))
-    });
+    finish: impl FnOnce(SandboxLaunch) -> Result<T, LaunchFailure>,
+) -> Result<T, LaunchFailure> {
+    let prepared = inputs
+        .map_err(prepare_error)
+        .and_then(|inputs| {
+            prepare_launch_assets(&inputs, prompt_file, installation)
+                .map_err(|error| LaunchFailure::new(ExitReason::PrepareFailed, error.to_string()))
+        })
+        .and_then(finish);
     let removed =
         remove_prompt_file(prompt_file).map_err(|error| format!("remove prompt file: {error}"));
     match (prepared, removed) {
@@ -394,10 +416,9 @@ fn policy_inputs(
     run_id: &str,
     payload: &SpawnPayload,
     cwd: &Path,
+    prompt_file: &Path,
 ) -> anyhow::Result<PolicyInputs> {
-    // The cache variables name this run's caches, so they win over the ambient values.
-    let mut env = context.ambient.clone();
-    env.extend(context.cache_env.clone());
+    let env = policy_env(payload, context, gobby_home, prompt_file)?;
     Ok(PolicyInputs {
         project_name: payload.project_name.clone(),
         provider: payload.provider.clone(),
@@ -415,6 +436,7 @@ fn policy_inputs(
             .map(PathBuf::from)
             .collect(),
         env,
+        explicit_provider_controls: explicit_provider_controls(&payload.extra_env)?,
         provider_executable: find_on_path(&context.path_env, &payload.provider),
         // Native launches are spawns and resumes, which the Python spawn path grants.
         allow_run_unix_sockets: true,
@@ -433,6 +455,11 @@ fn policy_inputs(
         persistent_workspace: false,
         read_all_agent_workspaces: false,
         predecessor_workspace_folders: Vec::new(),
+        endpoint_host: payload
+            .api_base
+            .as_deref()
+            .and_then(|base| reqwest::Url::parse(base.trim()).ok())
+            .and_then(|base| Some(base.host_str()?.trim_matches(['[', ']']).to_owned())),
     })
 }
 
@@ -455,7 +482,7 @@ async fn start_child(
     cwd: &Path,
     argv: Vec<String>,
     env: BTreeMap<String, String>,
-) -> Result<String, LaunchFailure> {
+) -> Result<(String, String), LaunchFailure> {
     let request = SpawnRequest {
         terminal_id: payload.terminal_id.clone(),
         spawn_key: run_id.to_owned(),
@@ -469,19 +496,11 @@ async fn start_child(
         reservation_id: None,
         reserve_key: None,
     };
-    let prepared = agents
-        .host
-        .call(|client| {
-            let request = request.clone();
-            Box::pin(async move { client.spawn(&request).await })
-        })
-        .await
-        .map_err(|error| LaunchFailure::new(ExitReason::LaunchFailed, format!("spawn: {error}")))?;
-    let host_terminal_id = prepared.host_terminal_id;
+    let (host_terminal_id, host_epoch) = reservation::prepare(agents, request).await?;
     // The host can report this child's exit during the commit, so the run must name its host
     // terminal before the commit is requested.
     if let Err(error) = record_host(agents, run_id, &host_terminal_id).await {
-        let abort = abort_child(agents, &host_terminal_id).await;
+        let abort = abort_child(agents, &host_terminal_id, &host_epoch).await;
         return Err(LaunchFailure::new(
             ExitReason::LaunchFailed,
             format!("record host: {error}{abort}"),
@@ -495,6 +514,7 @@ async fn start_child(
         .call(|client| {
             let agents = Arc::clone(agents);
             let (terminal_id, spawn_key) = (terminal_id.clone(), spawn_key.clone());
+            let host_epoch = host_epoch.clone();
             let sent = Arc::clone(&sent);
             Box::pin(async move {
                 // Read with the host client held, so a cancel committed while the launch waited
@@ -502,6 +522,7 @@ async fn start_child(
                 if agents.state.lock().await.cancelled.contains_key(&spawn_key) {
                     return Ok(false);
                 }
+                reservation::require_epoch(client, &host_epoch)?;
                 sent.fetch_add(1, Ordering::SeqCst);
                 client
                     .spawn_commit(&terminal_id, &spawn_key, Some(COMMIT_DEADLINE_MS))
@@ -511,11 +532,11 @@ async fn start_child(
         })
         .await;
     match committed {
-        Ok(true) => Ok(host_terminal_id),
+        Ok(true) => Ok((host_terminal_id, host_epoch)),
         Ok(false) => {
             // A cancel that stops a retry sends nothing, but an earlier request whose reply was
             // lost may have launched the child, so its tree is kept for its owner.
-            let mut failure = abort_cancelled(agents, &host_terminal_id).await;
+            let mut failure = abort_cancelled(agents, &host_terminal_id, &host_epoch).await;
             failure.maybe_launched = sent.load(Ordering::SeqCst) > 0;
             Err(failure)
         }
@@ -524,7 +545,7 @@ async fn start_child(
             // other failure, may have launched the child, so its tree is kept for its owner.
             let refused =
                 sent.load(Ordering::SeqCst) == 1 && matches!(error, ControlError::Host { .. });
-            let abort = abort_child(agents, &host_terminal_id).await;
+            let abort = abort_child(agents, &host_terminal_id, &host_epoch).await;
             let mut failure = LaunchFailure::new(
                 ExitReason::LaunchFailed,
                 format!("spawn commit: {error}{abort}"),
@@ -538,12 +559,16 @@ async fn start_child(
 /// Kills a prepared child that will not run. The host has no separate abort, so a kill with
 /// zero grace is the abort. The result is a detail suffix, empty when the kill succeeded.
 #[cfg(unix)]
-async fn abort_child(agents: &NodeAgents, host_terminal_id: &str) -> String {
+async fn abort_child(agents: &NodeAgents, host_terminal_id: &str, host_epoch: &str) -> String {
     let killed = agents
         .host
         .call(|client| {
             let host = host_terminal_id.to_owned();
-            Box::pin(async move { client.kill(&host, 0).await })
+            let host_epoch = host_epoch.to_owned();
+            Box::pin(async move {
+                reservation::require_epoch(client, &host_epoch)?;
+                client.kill(&host, 0).await
+            })
         })
         .await;
     match killed {
@@ -605,7 +630,7 @@ async fn record_launched(
         .get(run_id)
         .is_some_and(|run| run.phase == RunPhase::Exited)
     {
-        prompt_cleanup::retire_prompt(&agents.home, run_id);
+        artifacts::retire(&agents.home, run_id);
     }
     Ok(!cancelled)
 }
@@ -632,7 +657,7 @@ pub(super) async fn record_failure(
         return failure;
     }
     if !failure.maybe_launched {
-        prompt_cleanup::retire_prompt(&agents.home, run_id);
+        artifacts::retire(&agents.home, run_id);
     }
     // A commit whose outcome is unknown may have launched the child, so its tree is never queued
     // for removal. The run settles as launched and its tree stays with the completion owner.
@@ -735,7 +760,7 @@ fn write_private(directory: &Path, path: &Path, prompt: &str) -> std::io::Result
 
 #[cfg(unix)]
 fn private_stdin_path(home: &Path, run_id: &str) -> Option<PathBuf> {
-    prompt_cleanup::valid_artifact_id(run_id)
+    artifacts::valid_artifact_id(run_id)
         .then(|| home.join("node/prompts").join(format!("{run_id}.stdin")))
 }
 
@@ -838,7 +863,7 @@ async fn settle_exit(
                 next.commit(&agents.home, &agents.changed)?;
                 *state = next;
             }
-            prompt_cleanup::retire_prompt(&agents.home, &run_id);
+            artifacts::retire(&agents.home, &run_id);
             return Ok(());
         }
         RunPhase::Accepted => return Ok(()),
@@ -846,7 +871,7 @@ async fn settle_exit(
     next.commit(&agents.home, &agents.changed)?;
     *state = next;
     if phase == RunPhase::Launched {
-        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+        artifacts::retire(&agents.home, &run_id);
     }
     Ok(())
 }
@@ -903,7 +928,7 @@ pub async fn reconcile(agents: &NodeAgents) -> anyhow::Result<()> {
         *state = next;
     }
     for (run_id, _) in absent {
-        prompt_cleanup::retire_prompt(&agents.home, &run_id);
+        artifacts::retire(&agents.home, &run_id);
     }
     Ok(())
 }

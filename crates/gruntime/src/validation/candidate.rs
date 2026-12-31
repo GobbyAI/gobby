@@ -6,6 +6,9 @@ use std::sync::LazyLock;
 
 use gobby_core::agent_build::{AGENT_BUILD_ROOT_KEY, validate_build_root};
 use gobby_core::config::embedding_keys;
+use gobby_core::config::hook_inbox::{
+    AUDIT_INNER_KEY, AUDIT_MARGIN_KEY, BarrierTiming, audit_drain_bound, audit_inner_timeout,
+};
 use regex::Regex;
 
 use super::interpret::{self, Refusal};
@@ -21,6 +24,7 @@ mod plan_file_limit_tests;
 
 /// What a stored secret reference starts with; the secret's name follows.
 pub(crate) const REFERENCE: &str = "$secret:";
+const COMPOSER_INTERVAL: &str = "terminal_host.composer_ledger_save_interval_seconds";
 
 /// The secret a stored reference resolved to. No `Debug`: it holds plaintext.
 #[derive(Clone)]
@@ -334,6 +338,10 @@ fn validate_candidate_in(
         let (spec, matched) = resolve(registry, patch, key, allow_internal)?;
         let value = validate_value_in(registry, key, value).map_err(|error| match error {
             ValueError::Unported { .. } => CandidateError::Internal(error.to_string()),
+            // Python checks this bound on the complete candidate.
+            ValueError::Invalid { detail, .. } if key == COMPOSER_INTERVAL => {
+                invalid(key, candidate_message(&format!("{key}: {detail}")))
+            }
             refused => invalid(key, refused.to_string()),
         })?;
         if key == AGENT_BUILD_ROOT_KEY
@@ -405,7 +413,27 @@ fn validate_candidate_in(
         AssemblyError::Ambiguous(message) => ambiguous(patch, &message),
     })?;
     match validate_tree(registry, &tree) {
-        Ok(_) => Ok(accepted),
+        Ok(_) => {
+            let lookup = |key: &str| {
+                overrides
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| match value {
+                        Json::Int(digits) => {
+                            serde_json::from_str(digits).unwrap_or(serde_json::Value::Null)
+                        }
+                        Json::Float(value) => serde_json::Value::from(*value),
+                        _ => serde_json::Value::Null,
+                    })
+            };
+            BarrierTiming::resolve(lookup).map_err(|message| ambiguous(patch, &message))?;
+            audit_drain_bound(
+                audit_inner_timeout(lookup(AUDIT_INNER_KEY).as_ref()),
+                lookup(AUDIT_MARGIN_KEY).as_ref(),
+            )
+            .map_err(|message| ambiguous(patch, &message))?;
+            Ok(accepted)
+        }
         Err(Refusal::Invalid(errors)) => Err(refused_tree(registry, patch, &errors)?),
         Err(Refusal::Unported(functions)) => Err(CandidateError::Internal(
             TreeError::Unported(join(functions)).to_string(),
@@ -561,12 +589,13 @@ fn refused_tree(
     let message = if secret {
         "Secret configuration value is invalid".to_string()
     } else {
-        format!(
-            "Complete configuration candidate is invalid: {}",
-            messages::detail(errors)
-        )
+        candidate_message(&messages::detail(errors))
     };
     Ok(CandidateError::Invalid { message, key })
+}
+
+fn candidate_message(detail: &str) -> String {
+    format!("Complete configuration candidate is invalid: {detail}")
 }
 
 /// `config_key_to_secret_name`: the canonical secret name of a config key.

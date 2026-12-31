@@ -190,7 +190,7 @@ def test_ci_test_job_builds_and_runs_local_postgres_test_container(repo_root: Pa
         '"${GOBBY_POSTGRES_TEST_CONTAINER}"',
         "healthy",
     )
-    assert _has_run(runs, "uv run pytest")
+    assert _has_run(runs, "uv run --no-sync pytest")
 
 
 def test_ci_build_job_runs_wheel_smoke_against_local_postgres(repo_root: Path) -> None:

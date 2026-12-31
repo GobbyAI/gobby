@@ -217,7 +217,7 @@ fn every_verb_has_its_own_help() {
         }
     }
     let send_keys = stdout(&gclient(&["send-keys", "--help"]));
-    assert!(send_keys.starts_with("usage: gclient send-keys [REF] TEXT [--enter]\n"));
+    assert!(send_keys.starts_with("usage: gclient send-keys [REF] TEXT [--enter] [--direct]\n"));
     assert!(send_keys.contains("check it with capture-pane before retrying"));
 
     for args in [
@@ -318,6 +318,7 @@ async fn invoke(daemon: &MockDaemon, args: &[&str]) -> Output {
             .arg(token_file)
             .args(&args[1..]);
         command
+            .env("GOBBY_HOME", directory.path())
             .env_remove("GOBBY_PANE_REF")
             .env_remove("GOBBY_WORKSPACE_ID")
             .env_remove("GOBBY_TAB_ID");

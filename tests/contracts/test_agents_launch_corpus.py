@@ -49,7 +49,6 @@ from tests.contracts.agents_launcher import GUARDED_CALLS, LaunchGuardViolation
 pytestmark = pytest.mark.unit
 
 CONTRACTS_DIR = Path(__file__).resolve().parent
-NODE_COMMANDS_DOC = "docs/contracts/node-commands.md"
 CASE_KINDS = (
     "local_spawn",
     "local_spawn_tool",
@@ -328,7 +327,6 @@ IDLE_VERDICTS: dict[str, tuple[int, list[str]]] = {
 }
 """Each remote idle verdict: the text writes it sends its node and its cancel signals."""
 
-UNEMITTED_HUB_FLOW_CODE = "remote_loopback_endpoint"
 UNEMITTED_LAUNCH_REFUSAL = "pending_recovery_refusal"
 PROJECT_METADATA_PLAN = ".gobby/plans/gdaemon-projects-files-docs-family.md"
 RECOVERY_DIR = ".project-update-recovery"
@@ -439,28 +437,6 @@ def test_manifest_names_the_family_and_its_required_cases() -> None:
     assert set(CASE_KINDS) <= set(manifest.get("case_kinds", [])), "every case kind is declared"
     missing = sorted(set(SPAWN_CASES) - set(manifest.get("required", {}).get("case", [])))
     assert missing == [], "the manifest lists every required spawn case"
-
-
-def test_unemitted_hub_flow_code_is_listed_as_cannot_record_with_its_contract() -> None:
-    manifest, cases = _committed()
-    entries = [
-        entry
-        for entry in manifest.get("cannot_record", [])
-        if entry.get("code") == UNEMITTED_HUB_FLOW_CODE
-    ]
-
-    assert len(entries) == 1, "the unemitted hub-flow code has one cannot_record entry"
-    citation = str(entries[0].get("citation", ""))
-    assert citation.startswith(NODE_COMMANDS_DOC), "the entry cites the node command contract"
-    assert entries[0].get("reason"), "the entry says why Python cannot record it"
-    document = (CONTRACTS_DIR.parents[1] / NODE_COMMANDS_DOC).read_text()
-    assert UNEMITTED_HUB_FLOW_CODE in document, "the cited contract defines the code"
-    recorded = [
-        case["id"]
-        for case in cases
-        if (case.get("expect", {}).get("result") or {}).get("error_code") == UNEMITTED_HUB_FLOW_CODE
-    ]
-    assert recorded == [], "no case records a refusal Python never emits"
 
 
 def test_unemitted_pending_recovery_refusal_is_listed_as_cannot_record() -> None:

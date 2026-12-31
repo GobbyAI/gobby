@@ -293,7 +293,10 @@ impl Connection {
         parsed
     }
 
-    pub(super) async fn shutdown(&mut self) -> Result<(), TurnStreamError> {
+    pub(super) async fn shutdown(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(), TurnStreamError> {
         self.retiring = true;
         #[cfg(test)]
         if self
@@ -306,8 +309,11 @@ impl Connection {
             return Err(TurnStreamError::Connection);
         }
         if let Some(child) = self.child.as_mut() {
+            let wait = deadline.map_or(REAP_LIMIT, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
             child
-                .stop_checked(StopLadder::immediate_force(REAP_LIMIT))
+                .stop_checked(StopLadder::immediate_force(wait))
                 .await
                 .map_err(|_| TurnStreamError::Connection)?;
         }

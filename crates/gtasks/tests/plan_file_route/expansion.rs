@@ -100,6 +100,7 @@ fn expansion_registry(pool: Arc<Pool>) -> Result<ToolRegistry> {
     Ok(ToolRegistry::new(compose(expansion_candidate_fragments(
         pool,
         Arc::new(Allowing),
+        gobby_core::family::config_channel(gobby_core::family::ConfigEpoch::unpublished()).1,
     )))?)
 }
 

@@ -1,4 +1,4 @@
-//! The operator command table, read only when the program is called `gobby`.
+//! The operator command table used by `gobby` and the terminal client's wake reset.
 //!
 //! The name selects a presentation and keeps these verbs dormant until the operator switch. It
 //! is never an authority: a verb that changes something asks for its caller's admission itself.
@@ -11,17 +11,23 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use super::comms::Console;
+use super::feedback;
 use super::gdaemon_exec::Gdaemon;
+use super::observations;
 use super::operator::{projects, tasks, OperatorClient, OperatorOutput};
+use super::plans;
 use super::rollback::python_repr;
 use super::{
     comms, config, cron, cutover, datastores, health, hooks, hub_backup, lease, mcp_proxy, memory,
     pack, postgres, postgres_admin, postgres_backup, qdrant, restart, rollback, rules, schema,
-    service, sessions, skills, start, status, stop, CommandError,
+    service, sessions, skills, start, status, stop, worktrees, CommandError,
 };
+
+#[cfg(test)]
+#[path = "../../tests/plans_verb.rs"]
+mod plans_tests;
 
 /// The program name that reads operator verbs.
 const OPERATOR_PROGRAM: &str = "gobby";
@@ -39,6 +45,8 @@ pub struct OperatorContext {
     pub session: Option<String>,
     /// The daemon to ask, instead of the one that the environment and bootstrap file name.
     pub daemon_url: Option<String>,
+    /// Where Cargo is told to build, as Python's `cargo_release_dir`. Relative to `cwd`.
+    pub cargo_target_dir: Option<OsString>,
 }
 
 impl OperatorContext {
@@ -55,6 +63,15 @@ impl OperatorContext {
             search_path: std::env::var_os("PATH"),
             session: std::env::var("GOBBY_SESSION_ID").ok(),
             daemon_url: None,
+            cargo_target_dir: ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                // Only spaces count as unset. A name that is not UTF-8 is taken as it is.
+                .map(|value| match value.to_str() {
+                    Some(text) => text.trim().into(),
+                    None => value,
+                })
+                .find(|value| !value.is_empty()),
         })
     }
 
@@ -78,8 +95,7 @@ impl OperatorContext {
     ///
     /// Fails on an unusable daemon address or credential.
     pub fn client(&self) -> Result<OperatorClient, CommandError> {
-        let token = gobby_core::local_token::read_api_key_for(&self.gobby_home).ok();
-        OperatorClient::new(&self.daemon_url()?, token.as_deref().map(str::trim))
+        OperatorClient::for_operator_context(&self.daemon_url()?, &self.gobby_home)
     }
 
     /// The installed `gdaemon`, for its one-shot subcommands. It is the one that a promotion
@@ -136,12 +152,19 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         };
     }
     match verb.as_str() {
+        "auth" => super::auth::run(rest, context).await,
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
+        "embeddings" => super::embeddings::run_operator(rest, context).await,
+        "feedback" => feedback::run(rest, context).await,
         "health" => health::run(rest, context).await,
         "hub-backup" => hub_backup::run(rest, context).await,
+        "init" => super::init::run(rest, context).await,
+        "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
+        "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
+        "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the
         // group's own help and usage errors.
@@ -154,20 +177,24 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         },
         "qdrant" => qdrant::run(rest, context).await,
         "restart" => restart::run(rest, context).await,
-        "rollback" => rollback::run(
-            rest,
-            &context.bin_dir,
-            context.session.as_deref(),
-            SystemTime::now(),
-        ),
+        "rollback" => rollback::run_operator(rest, context).await,
         "schema" => schema::run(rest, context).await,
+        "secrets" => super::secrets::run(rest, context).await,
         "service" => service::run(rest, context).await,
+        "skills" => skills::run_operator(rest, context).await,
         "start" => start::run(rest, context).await,
         "status" => status::run(rest, context).await,
         "stop" => stop::run(rest, context).await,
+        "sync" => super::sync::run(rest, context).await,
+        "tokens" => super::tokens::run(rest, context).await,
+        "ui" => super::ui::run(rest, context).await,
+        "uninstall" => super::provider_hooks::uninstall(rest, context).await,
         "unpack" => pack::run_unpack(rest, context).await,
-        "comms" | "cron" | "hooks" | "mcp-proxy" | "memory" | "projects" | "rules" | "sessions"
-        | "skills" | "tasks" => match context.client() {
+        "variables" => super::variables::run(rest, context).await,
+        "wakes" => super::wakes::run(rest, context).await,
+        "worktrees" => worktrees::run(rest, context).await,
+        "comms" | "cron" | "hooks" | "memory" | "plans" | "projects" | "rules" | "sessions"
+        | "tasks" => match context.client() {
             Ok(client) => run_with_client(verb, rest, context, &client).await,
             Err(error) => OperatorOutput::from_error(error),
         },
@@ -192,12 +219,11 @@ async fn run_with_client(
         },
         "cron" => cron::run(arguments, cwd, client).await,
         "hooks" => hooks::run(arguments, cwd, client).await,
-        "mcp-proxy" => mcp_proxy::run(arguments, cwd, client).await,
         "memory" => memory::run(arguments, cwd, client).await,
+        "plans" => plans::run(arguments, cwd, client).await,
         "projects" => projects::run(arguments, cwd, &context.gobby_home, client).await,
         "rules" => rules::run(arguments, cwd, client).await,
         "sessions" => sessions::run(arguments, cwd, client).await,
-        "skills" => skills::run(arguments, client).await,
         _ => tasks::run(arguments, cwd, client).await,
     }
 }

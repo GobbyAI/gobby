@@ -21,14 +21,15 @@ use gobby_ingress::seams::HandlerError;
 use gobby_sessions::hook_rows::HookMutationScope;
 use gobby_workflows::{
     event::HookEvent,
-    normalize::{applies_rewritten_input, normalize_tool_fields},
+    normalize::{ShellError, applies_rewritten_input, normalize_tool_fields},
     seams::{CheckoutReads, LocalCheckout},
 };
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::{AttributionBundle, LaneHandles, ToolAttribution, WorkerHandoff};
 use crate::{
-    front_door::hook_execution::UnboundCheckoutBackend,
+    front_door::hook_execution::node_checkout::NodeCheckout,
     hook_edit_owners::{SettledEdits, record_settled_edits},
     hook_fact_reads::ownership::{checkout_ledgers, live_held_paths, newest_owners},
     hook_handlers::{
@@ -54,17 +55,25 @@ impl ShellWriteLedger for LaneShellLedger {
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
-        let claims: BTreeSet<String> = txn
-            .query(
-                "SELECT id::text FROM tasks WHERE claimed_by_session_id = $1 AND project_id = $2
-                 AND closed_at IS NULL",
-                &[&checkout.session, &checkout.scope.project_id],
-            )
-            .await?
-            .iter()
-            .map(|row| row.try_get(0))
-            .collect::<Result<_, _>>()?;
+        let read_claims: BTreeSet<String>;
+        let claims = match locked_claims {
+            Some(claims) => claims,
+            None => {
+                read_claims = txn
+                    .query(
+                        "SELECT id::text FROM tasks WHERE claimed_by_session_id = $1 AND project_id = $2
+                         AND closed_at IS NULL",
+                        &[&checkout.session, &checkout.scope.project_id],
+                    )
+                    .await?
+                    .iter()
+                    .map(|row| row.try_get(0))
+                    .collect::<Result<_, _>>()?;
+                &read_claims
+            }
+        };
         if claims.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -250,16 +259,28 @@ impl ToolAttribution for LaneAttribution {
             let mut data = event.data.clone();
             let cwd = event.cwd.clone().unwrap_or_default();
             let can_rewrite = applies_rewritten_input(Some(event.source));
+            // The daemon's own stamp, for the log alone.
+            let session = event
+                .metadata
+                .get("_platform_session_id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok());
+            let mut backend = NodeCheckout::current();
             // Shell metadata can read the disk and run Git.
             event.data = tokio::task::spawn_blocking(move || {
                 let local = LocalCheckout::default();
-                let mut backend = UnboundCheckoutBackend;
                 let mut reads = CheckoutReads::new(scope, &cwd, &local, &mut backend);
                 normalize_tool_fields(&mut reads, &mut data, can_rewrite).map(|()| data)
             })
             .await
-            .map_err(|_| normalization_failed())?
-            .map_err(|_| normalization_failed())?;
+            .map_err(|_| normalization_failed(session, "blocking task lost"))?
+            .map_err(|error| {
+                let reason = match error {
+                    ShellError::Read(_) => "checkout read failed",
+                    ShellError::Parse(_) => "shell parse failed",
+                };
+                normalization_failed(session, reason)
+            })?;
             Ok(())
         })
     }
@@ -276,8 +297,13 @@ impl ToolAttribution for LaneAttribution {
     }
 }
 
-/// The cause can quote the tool's input, so it is not repeated.
-fn normalization_failed() -> HandlerError {
+/// The cause can quote the tool's input, so only its fixed `reason` is logged.
+fn normalization_failed(session: Option<Uuid>, reason: &'static str) -> HandlerError {
+    tracing::warn!(
+        session_id = session.map(tracing::field::display),
+        %reason,
+        "Tool event normalization failed"
+    );
     HandlerError::Handler {
         message: "tool event normalization failed".into(),
     }

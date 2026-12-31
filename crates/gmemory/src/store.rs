@@ -34,6 +34,8 @@ pub(crate) enum StoreError {
     TimestampOutOfRange(&'static str),
     #[error("memory embedding failed")]
     Embedding,
+    #[error("memory embedding dimension is invalid")]
+    InvalidEmbeddingDimension,
     #[error("memory transaction failed: {0}")]
     Transaction(#[from] TransactionError),
     #[error("memory projection state failed: {0}")]
@@ -44,6 +46,8 @@ pub(crate) enum StoreError {
     Variables(#[from] SessionVariableError),
     #[error("memory not found")]
     NotFound,
+    #[error("{0}")]
+    RestoreScope(&'static str),
     /// A write rule refused the values. The message is safe to return to the caller.
     #[error("memory write rejected")]
     Rejected(String),
@@ -55,7 +59,7 @@ const PROJECT_VISIBLE: &str =
 pub(crate) enum MemoryLookup {
     Found(Value),
     Missing,
-    Ambiguous,
+    Ambiguous(Vec<String>),
 }
 
 pub(crate) const RECORD: &str = "jsonb_build_object(
@@ -180,20 +184,6 @@ impl MemoryStore {
         Some(crate::mark_due::Scheduled { handle, wake })
     }
 
-    /// Whether the memory exists and, with an owner, belongs to it.
-    pub(crate) async fn is_owned_by(&self, id: Uuid, owner: Option<Uuid>) -> Result<bool> {
-        let row = self
-            .pool
-            .get()
-            .await?
-            .query_opt(
-                "SELECT 1 FROM memories WHERE id = $1 AND ($2::uuid IS NULL OR project_id = $2)",
-                &[&id, &owner],
-            )
-            .await?;
-        Ok(row.is_some())
-    }
-
     pub(crate) fn settings(&self) -> SearchSettings {
         SearchSettings::from_epoch(self.context.config_epoch())
     }
@@ -239,24 +229,35 @@ impl MemoryStore {
     ) -> Result<MemoryLookup> {
         let connection = self.pool.get().await?;
         // Keep PostgreSQL's full UUID input grammar and its indexed equality lookup.
+        // Only a unique visible match needs the record body.
         let sql = format!(
             "WITH input_id AS (
                  SELECT (CASE WHEN pg_input_is_valid($2::text, 'uuid') THEN $2::text END)::uuid AS id
+             ), matches AS (
+                 SELECT m.id FROM memories AS m
+                 WHERE {PROJECT_VISIBLE} AND m.deleted_at IS NULL
+                   AND m.id = (SELECT id FROM input_id)
+                 UNION ALL
+                 SELECT m.id FROM memories AS m
+                 WHERE {PROJECT_VISIBLE} AND m.deleted_at IS NULL
+                   AND (SELECT id FROM input_id) IS NULL AND starts_with(m.id::text, $2)
+                 ORDER BY id LIMIT 5
              )
-             SELECT ({RECORD})::text AS record FROM memories AS m
-             WHERE {PROJECT_VISIBLE} AND m.deleted_at IS NULL
-               AND m.id = (SELECT id FROM input_id)
-             UNION ALL
-             SELECT ({RECORD})::text AS record FROM memories AS m
-             WHERE {PROJECT_VISIBLE} AND m.deleted_at IS NULL
-               AND (SELECT id FROM input_id) IS NULL AND starts_with(m.id::text, $2)
-             LIMIT 2"
+             SELECT matches.id::text AS id,
+                 CASE WHEN (SELECT count(*) FROM matches) = 1 THEN
+                     (SELECT ({RECORD})::text FROM memories AS m WHERE m.id = matches.id)
+                 END AS record
+             FROM matches ORDER BY matches.id"
         );
         let rows = connection.query(&sql, &[&project_id, &reference]).await?;
         Ok(match rows.as_slice() {
             [] => MemoryLookup::Missing,
             [row] => MemoryLookup::Found(decode_record(row)?),
-            _ => MemoryLookup::Ambiguous,
+            _ => MemoryLookup::Ambiguous(
+                rows.iter()
+                    .map(|row| row.try_get("id"))
+                    .collect::<std::result::Result<_, _>>()?,
+            ),
         })
     }
 
@@ -565,7 +566,7 @@ impl MemoryStore {
                     ) {
                         return Err(error.into());
                     }
-                    log::warn!("Memory surfaced statistics update failed");
+                    tracing::warn!("Memory surfaced statistics update failed");
                 }
             }
         }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use gobby_core::postgres_pool::{LockTarget, Pool, TransactionError};
+use gobby_core::postgres_pool::{LockTarget, Pool, Transaction, TransactionError};
 use gobby_projects::attachments::cleanup::{
     AttachmentOwner, CleanupError, CleanupScope, remove_owned_attachment,
 };
@@ -50,7 +50,7 @@ impl HistoryDeleteLocks {
 }
 
 /// Python's `ChatAttachmentMutation`: fence changes serialize with every attachment mutation.
-struct ChatAttachmentMutation;
+pub struct ChatAttachmentMutation;
 
 impl LockTarget for ChatAttachmentMutation {
     fn priority(&self) -> i32 {
@@ -60,6 +60,63 @@ impl LockTarget for ChatAttachmentMutation {
     fn keys(&self) -> Vec<String> {
         vec!["chat_attachment_mutation".to_owned()]
     }
+}
+
+/// Clear history after the caller has taken the attachment mutation lock and
+/// locked the authorized chat session. The fence row stays locked until commit.
+pub async fn clear_history_in(
+    tx: &Transaction<'_>,
+    session: Uuid,
+    project: Uuid,
+) -> Result<Option<Vec<Uuid>>, TransactionError> {
+    let conversation = session.to_string();
+    tx.execute(
+        "INSERT INTO chat_attachment_cleanup_fences (scope_kind, scope_id, state)
+         VALUES ('conversation', $1, 'idle') ON CONFLICT (scope_kind, scope_id) DO NOTHING",
+        &[&conversation],
+    )
+    .await?;
+    let available = tx
+        .execute(
+            "UPDATE chat_attachment_cleanup_fences
+         SET state = 'idle', token = NULL, owner = NULL, claimed_at = NULL
+         WHERE scope_kind = 'conversation' AND scope_id = $1
+           AND (state = 'idle' OR (state = 'active' AND
+                claimed_at < clock_timestamp() - interval '60 seconds'))",
+            &[&conversation],
+        )
+        .await?;
+    if available == 0 {
+        return Ok(None);
+    }
+
+    // Preserve the binding used by post-commit cleanup after the messages go away.
+    tx.execute(
+        "UPDATE chat_attachments SET conversation_id = $1
+         WHERE project_id = $2 AND conversation_id IS NULL
+           AND (target_session_id IS NULL OR target_session_id = $3)
+           AND message_id IN (SELECT id::text FROM chat_messages WHERE conversation_id = $1)",
+        &[&conversation, &project, &session],
+    )
+    .await?;
+    let attachments = tx
+        .query(
+            "SELECT id FROM chat_attachments WHERE conversation_id = $1 AND project_id = $2
+             AND (target_session_id IS NULL OR target_session_id = $3)",
+            &[&conversation, &project, &session],
+        )
+        .await?;
+    tx.execute(
+        "DELETE FROM chat_messages WHERE conversation_id = $1",
+        &[&conversation],
+    )
+    .await?;
+    Ok(Some(
+        attachments
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<Result<_, _>>()?,
+    ))
 }
 
 /// Remove the conversation's bound and message-linked attachments under its cleanup fence,

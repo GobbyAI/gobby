@@ -672,6 +672,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -685,7 +686,9 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "health",
             "hooks",
             "memory",
+            "nodehub",
             "obs",
+            "feedback",
             "pipelines",
             "projects",
             "providers",
@@ -695,10 +698,13 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ]
@@ -761,8 +767,8 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(entries, sorted, "FAMILIES is alphabetical");
 }
 
-/// Pin preflight ownership at the registered route prefixes and the dormant Tasks
-/// candidate. Update this inventory when a family changes `preflight_owned`.
+/// Pin preflight ownership at the registered route prefixes and the complete Tasks
+/// family. Update this inventory when a family changes `preflight_owned`.
 #[test]
 fn route_table_preflight_inventory_matches_owned_paths() {
     let methods: Vec<Method> = [
@@ -795,6 +801,10 @@ fn route_table_preflight_inventory_matches_owned_paths() {
             ("rules", "GET".to_owned(), "/api/variables"),
             ("skills", "GET".to_owned(), "/api/skills"),
             ("skills", "POST".to_owned(), "/api/skills"),
+            ("tasks", "GET".to_owned(), "/api/tasks"),
+            ("tasks", "HEAD".to_owned(), "/api/tasks"),
+            ("tasks", "OPTIONS".to_owned(), "/api/tasks"),
+            ("tasks", "POST".to_owned(), "/api/tasks"),
         ]
     );
 
@@ -836,6 +846,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "health",
             "memory",
             "obs",
+            "feedback",
             "pipelines",
             "projects",
             "providers",
@@ -843,6 +854,7 @@ fn only_families_serving_a_confined_caller_declare_a_browser_scope() {
             "sessions",
             "skills",
             "source_control",
+            "tasks",
             "ui",
             // #26014 Voice plan, HTTP admission / machine class (line 151):
             // confined browsers can read the global status.
@@ -859,6 +871,7 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -872,7 +885,9 @@ fn families_list_holds_no_surface() {
             "health",
             "hooks",
             "memory",
+            "nodehub",
             "obs",
+            "feedback",
             "pipelines",
             "projects",
             "providers",
@@ -882,11 +897,14 @@ fn families_list_holds_no_surface() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "ui",
             "voice",
             "webhooks",
+            "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
         ]
     );
@@ -1375,6 +1393,7 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -1388,7 +1407,9 @@ fn activation_plan_excludes_surfaces() {
             "health",
             "hooks",
             "memory",
+            "nodehub",
             "obs",
+            "feedback",
             "pipelines",
             "projects",
             "providers",
@@ -1398,10 +1419,13 @@ fn activation_plan_excludes_surfaces() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ],
@@ -1436,6 +1460,7 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -1449,7 +1474,9 @@ async fn composition_preserves_startup() {
             "health",
             "hooks",
             "memory",
+            "nodehub",
             "obs",
+            "feedback",
             "pipelines",
             "projects",
             "providers",
@@ -1459,10 +1486,13 @@ async fn composition_preserves_startup() {
             "skills",
             "source_control",
             "startup_progress",
+            "tasks",
             "templates",
             "terminal_ws",
             "voice",
             "webhooks",
+            "mcp-bridge",
+            "mcp-operations",
             "mcp-registry",
             "ui",
         ],
@@ -1485,6 +1515,7 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "agents",
                 "ai",
                 "ai-embedding-switch",
                 "attention",
@@ -1498,7 +1529,9 @@ async fn composition_preserves_startup() {
                 "health",
                 "hooks",
                 "memory",
+                "nodehub",
                 "obs",
+                "feedback",
                 "pipelines",
                 "projects",
                 "providers",
@@ -1508,10 +1541,13 @@ async fn composition_preserves_startup() {
                 "skills",
                 "source_control",
                 "startup_progress",
+                "tasks",
                 "templates",
                 "terminal_ws",
                 "voice",
                 "webhooks",
+                "mcp-bridge",
+                "mcp-operations",
                 "mcp-registry",
                 "runtime",
                 // G3 gives UiFamily the maximum start_rank.
@@ -1747,6 +1783,7 @@ fn serve_binds_the_production_codex_observations_once() {
     let serve = [
         production_text(include_str!("../src/serve.rs")),
         production_text(include_str!("../src/serve/start.rs")),
+        production_text(include_str!("../src/serve/mcp_runtime.rs")),
     ]
     .concat();
     let door = production_text(include_str!("../src/serve/hook_door.rs"));
@@ -1997,4 +2034,44 @@ async fn communications_family_is_dormant_by_default() {
             "{label}: no request reached the backend"
         );
     }
+}
+
+/// The agents family is registered and dormant: on compiled defaults Python answers its
+/// paths. A Native override gives the family its own claim rows alone, and the agent
+/// definitions under its prefix stay with the templates route.
+#[cfg(unix)]
+#[tokio::test]
+async fn agents_family_is_dormant_by_default() {
+    const RUNS: &str = "/api/agents/runs";
+    const DEFINITIONS: &str = "/api/agents/definitions";
+    let family = FAMILIES
+        .iter()
+        .find(|family| family.name() == "agents")
+        .expect("the agents family is registered");
+    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    let key = format!("Bearer {}", gobby_core::api_key_format::encode(&[0x2c; 32]));
+    let keyed = |path: &str| {
+        Request::get(path)
+            .header("authorization", &key)
+            .body(Body::empty())
+            .expect("keyed request")
+    };
+    let (worker, mut seen) = capturing_backend().await;
+    let state = FrontDoorState::new(worker, BackendState::Down, auth(Some(Arc::new(FixedKey))));
+
+    let dormant = door(state.clone(), FAMILIES, &BTreeMap::new());
+    for path in [RUNS, DEFINITIONS] {
+        let response = send(&dormant, keyed(path), loopback_peer()).await;
+        assert_eq!(body_text(response).await, "backend", "{path}");
+        assert_eq!(only_forwarded(&mut seen, path).uri, path);
+    }
+
+    let routes = BTreeMap::from([("agents".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    assert_eq!(table.claim_owner(&Method::GET, RUNS, false), Some("agents"));
+    assert_eq!(table.claim_owner(&Method::GET, DEFINITIONS, false), None);
+    let native = door(state, FAMILIES, &routes);
+    let response = send(&native, keyed(DEFINITIONS), loopback_peer()).await;
+    assert_eq!(body_text(response).await, "backend", "{DEFINITIONS}");
+    assert_eq!(only_forwarded(&mut seen, DEFINITIONS).uri, DEFINITIONS);
 }

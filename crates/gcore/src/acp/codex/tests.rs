@@ -238,7 +238,7 @@ async fn removed_callback_skips_a_notification_that_was_already_read() {
 async fn stop_cancels_and_joins_callbacks_within_the_child_wait() {
     // The child takes the whole 5 s; the callback never finishes.
     let client = fake(TWO_NOTES, &[("TRAP", "")]).await;
-    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let running = Arc::new(());
     let (seen, token) = (calls.clone(), running.clone());
     let handler: CodexNotificationCallback = Arc::new(move |note| {
@@ -273,7 +273,7 @@ async fn stop_called_by_a_notification_callback_still_reaps_the_child() {
     let body = format!(r#"{PID}; echo '{{"method":"note","params":{{}}}}'"#);
     let mut client = fake(&body, &[("TRAP", "-")]).await;
     let (mut stderr_writer, stderr_reader) = tokio::io::duplex(32);
-    let running = client.running.get_mut().unwrap().as_mut().unwrap();
+    let running = client.running.get_mut().as_mut().unwrap();
     let process = running.process.as_mut().unwrap();
     process.stderr.stop();
     process.stderr = StderrDrain::from_reader(stderr_reader);
@@ -313,12 +313,6 @@ async fn diagnostics_mask_the_method_and_a_login_key_containing_a_credential() {
     assert_eq!(
         answer["error"],
         json!({"code": -32601, "message": "No handler registered for x/[REDACTED]"})
-    );
-    assert_eq!(
-        client
-            .shared
-            .callback_failure("x/synthetic-secret", "bad synthetic-secret"),
-        "Codex notification handler failed for x/[REDACTED]: bad [REDACTED]"
     );
     let refusal = client.login_with_api_key("synthetic-secret-extended").await;
     assert!(

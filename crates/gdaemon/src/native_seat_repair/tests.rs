@@ -3,11 +3,14 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gobby_core::domain_error::DomainErrorClass;
+use gobby_core::hook_ledger::EpochScope;
 use gobby_core::postgres::connect_readwrite_without_grant;
 use gobby_core::postgres_pool::PoolSettings;
 use gobby_core::process_identity::table::{EnvironmentMatch, TerminalFacts};
 use gobby_core::schema::{SchemaRunner, schema_identity};
 use gobby_core::write_fence::WriteFence;
+use gobby_ingress::sessions::coordinator::SessionCoordinator;
+use gobby_ingress::sessions::lookup::{BindingOrigin, BindingRow, bind_lookup_row};
 use gobby_sessions::hook_rows::HookRows;
 use gobby_terminals::native_seat::{ProbeError, SEAT_KEYS};
 use gobby_terminals::{
@@ -18,10 +21,14 @@ use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{
     check_test_hub, database_url_for_tests, database_url_with_env,
 };
+use gobby_workflows::engine::driver::PassProject;
+use gobby_workflows::event::{HookEvent, HookEventType, SessionSource};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 
+use self::window_linking::Logs;
 use super::*;
+use crate::hook_preparation::HookPreparationOwner;
 
 #[path = "window_code_tests.rs"]
 mod window_linking;
@@ -464,6 +471,135 @@ fn repair_fast_path_verifies_saved_seat() -> anyhow::Result<()> {
                 .any(|call| call.contains(&format!(" {OTHER_SHELL}")))
         );
         assert_eq!(fixture.snapshot().await?, before);
+        Ok(())
+    })
+}
+
+/// Runs the seat repair of one hook of the fixture's session.
+async fn repair_on_hook(
+    fixture: &Fixture,
+    source: SessionSource,
+    event_type: HookEventType,
+) -> anyhow::Result<()> {
+    let row = fixture.session().await?;
+    let machine = MACHINE.to_string();
+    let mut event = HookEvent {
+        event_type,
+        session_id: row.external_id.clone(),
+        source,
+        timestamp: time::OffsetDateTime::UNIX_EPOCH,
+        data: Default::default(),
+        machine_id: Some(machine.clone()),
+        cwd: None,
+        user_id: None,
+        project_id: Some(PROJECT.to_string()),
+        task_id: None,
+        workflow_id: None,
+        metadata: Default::default(),
+        lifecycle: Default::default(),
+    };
+    let binding = bind_lookup_row(
+        &mut event,
+        EpochScope::Local,
+        &machine,
+        Some(BindingRow {
+            id: row.id.to_string(),
+            machine_id: Some(machine.clone()),
+            project_id: row.project_id.to_string(),
+            source: row.source,
+            external_id: row.external_id,
+            session_type: row.session_type,
+            terminal_context: row.terminal_context,
+        }),
+        BindingOrigin::Ordinary,
+    )
+    .expect("fixture is a local terminal session");
+    let status: StatusSink = Arc::new(|_| {});
+    let rows = HookRows::new(&fixture.pool, &status, None, MACHINE);
+    let coordinator = SessionCoordinator::default();
+    let preparation = HookPreparationOwner::new(
+        &fixture.pool,
+        &rows,
+        &coordinator,
+        MACHINE,
+        PassProject::Project(PROJECT),
+    );
+    preparation
+        .repair_terminal_seat(event.event_type, &binding, Some(&fixture.repair()), None)
+        .await?;
+    Ok(())
+}
+
+/// The logged lines about a refused seat repair.
+fn refusal_lines(logs: &Logs) -> Vec<String> {
+    logs.text()
+        .lines()
+        .filter(|line| line.contains("seat repair refused"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn refused_repair_on_a_prompt_logs_session_and_reason() -> anyhow::Result<()> {
+    for (source, setup, foreground) in [
+        (
+            SessionSource::Claude,
+            "UPDATE sessions SET source = 'claude'",
+            "codex",
+        ),
+        (SessionSource::Codex, "", "claude"),
+    ] {
+        with_fixture(setup, async |fixture| {
+            fixture.probe.edit(CLI, |cli| cli.name = foreground.into());
+            let (logs, _guard) = Logs::capture();
+            repair_on_hook(&fixture, source, HookEventType::BeforeAgent).await?;
+
+            let lines = refusal_lines(&logs);
+            assert_eq!(lines.len(), 1, "{setup}: {lines:?}");
+            let line = &lines[0];
+            // The daemon's log files keep an INFO line only under a gobby target.
+            assert!(line.contains("INFO gobby.hooks: "), "{line}");
+            assert!(line.contains(&SESSION.to_string()), "{line}");
+            assert!(line.contains("CliMismatch"), "{line}");
+            assert_eq!(fixture.binding().await?.0, None, "{line}");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Codex repairs on every hook, so only its prompt may log.
+#[test]
+fn refused_repair_off_a_prompt_and_a_bound_seat_log_nothing() -> anyhow::Result<()> {
+    with_fixture("", async |fixture| {
+        let (logs, _guard) = Logs::capture();
+        fixture.probe.edit(CLI, |cli| cli.name = "claude".into());
+        repair_on_hook(&fixture, SessionSource::Codex, HookEventType::AfterTool).await?;
+        assert_eq!(refusal_lines(&logs), Vec::<String>::new(), "tool hook");
+        assert_eq!(fixture.binding().await?.0, None);
+
+        fixture.probe.edit(CLI, |cli| cli.name = "codex".into());
+        repair_on_hook(&fixture, SessionSource::Codex, HookEventType::BeforeAgent).await?;
+        assert_eq!(refusal_lines(&logs), Vec::<String>::new(), "bound seat");
+        assert_eq!(fixture.binding().await?.0, Some(SESSION));
+        Ok(())
+    })
+}
+
+#[test]
+fn local_claude_prompt_repairs_missing_native_terminal_binding() -> anyhow::Result<()> {
+    with_fixture("UPDATE sessions SET source = 'claude'", async |fixture| {
+        fixture.probe.edit(CLI, |cli| cli.name = "claude".into());
+        let (original_holder, _, original_context) = fixture.binding().await?;
+        assert_eq!(original_holder, None);
+        assert!(!original_context.contains_key("gobby_terminal_id"));
+
+        repair_on_hook(&fixture, SessionSource::Claude, HookEventType::BeforeAgent).await?;
+
+        let (holder, last_bound, context) = fixture.binding().await?;
+        assert_eq!((holder, last_bound), (Some(SESSION), Some(SESSION)));
+        assert_eq!(context["gobby_terminal_id"], json!(TERMINAL));
+        assert_eq!(context["parent_name"], json!("claude"));
         Ok(())
     })
 }

@@ -94,7 +94,7 @@ pub(super) async fn mutate(
     .await
 }
 
-async fn exact_row(
+pub(super) async fn exact_row(
     transaction: &Transaction<'_>,
     project: Uuid,
     name: &str,
@@ -176,17 +176,32 @@ async fn add(
     if let Err(error) = fields(&mut row, body) {
         return Ok(Reply::invalid(error).into());
     }
-    if let Some(template) = template {
+    let template_health = if let Some(template) = template {
         let Some(id) = template_id(transaction, project, template).await? else {
             return Ok(Reply::failure("MCP server template not found").into());
         };
         row.template_id = Some(id);
-        if let Err(reply) = expand(transaction, &mut row, body).await {
-            return Ok(reply.into());
+        let names = match expand(transaction, &mut row, body).await {
+            Ok(names) => names,
+            Err(reply) => return Ok(reply.into()),
+        };
+        if names.is_empty() {
+            lifecycle::ServerHealth::default()
+        } else {
+            lifecycle::ListToolsOutcome::MissingSecrets {
+                names,
+                global: project == GLOBAL,
+            }
+            .into()
         }
-    }
+    } else {
+        lifecycle::ServerHealth::default()
+    };
     if !valid(&row) {
         return Ok(Reply::invalid("Invalid MCP server transport or connection settings").into());
+    }
+    if let Some(refusal) = write::reserved_refusal(&row) {
+        return Ok(Reply::invalid(refusal).into());
     }
     if !write::create(transaction, &row).await? {
         let Some(existing) = exact_row(transaction, project, &row.name).await? else {
@@ -203,8 +218,12 @@ async fn add(
     let reply = Reply::ok(json!({
         "success": true, "message": format!("Server {} added successfully", row.name),
         "connected": false, "name": row.name, "id": row.id, "scope": scope_label(project),
-        "template": template, "missing_secrets": [], "needs_configuration": false, "configure": []
+        "template": template, "missing_secrets": template_health.missing_secrets,
+        "needs_configuration": template_health.needs_configuration, "configure": template_health.configure
     }));
+    if template_health.needs_configuration {
+        return Ok(reply.into());
+    }
     Ok(with_effect(reply, None, Some(&row)))
 }
 
@@ -251,10 +270,15 @@ async fn update(
     if !valid(&row) {
         return Ok(Reply::invalid("Invalid MCP server transport or connection settings").into());
     }
+    // An entry from before the rule can still be switched on and off.
+    let switch = operation == Operation::Patch && enable_only(body);
+    if !switch && let Some(refusal) = write::reserved_refusal(&row) {
+        return Ok(Reply::invalid(refusal).into());
+    }
     if !write::update(transaction, &row).await? {
         return Ok(Reply::unknown(name).into());
     }
-    let body = if operation == Operation::Patch && enable_only(body) {
+    let body = if switch {
         json!({"success": true, "name": name, "enabled": row.enabled})
     } else {
         let template = template_label(transaction, row.template_id).await?;
@@ -384,7 +408,7 @@ async fn expand(
     transaction: &Transaction<'_>,
     row: &mut ServerRow,
     body: &Map<String, Value>,
-) -> Result<(), Reply> {
+) -> Result<Vec<String>, Reply> {
     let supplied = body.get("values").filter(|value| !value.is_null());
     let values = match supplied {
         Some(values) => serde_json::from_value::<BTreeMap<String, String>>(values.clone())
@@ -400,7 +424,7 @@ async fn expand(
         })
 }
 
-fn valid(row: &ServerRow) -> bool {
+pub(super) fn valid(row: &ServerRow) -> bool {
     write::validate_transport(&row.transport).is_ok()
         && write::validated_url(row).is_ok()
         && match row.transport.as_str() {

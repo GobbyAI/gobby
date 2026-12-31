@@ -27,17 +27,27 @@ class DatabaseConcurrencyConfig(BaseModel):
         ge=1,
         description="Milliseconds a returned pool connection may spend resetting before discard.",
     )
+    serve_pool_acquire_timeout_ms: StrictInt = Field(
+        default=5000,
+        ge=1,
+        description="Milliseconds the native serve pool may spend acquiring a connection.",
+    )
     native_pool_share: StrictInt = Field(
         default=2,
         ge=2,
         le=4294967295,
-        description="Maximum connections in each native PostgreSQL pool.",
+        description="Ceiling for each native control pool and basis of the native budget.",
+    )
+    native_pool_max_size: ConcurrencyValue = Field(
+        default="auto",
+        description="Native serving pool maximum, or 'auto' for the rest of the native budget.",
     )
 
     @field_validator(
         "pool_max_size",
         "executor_max_workers",
         "coverage_max_concurrency",
+        "native_pool_max_size",
         mode="before",
     )
     @classmethod

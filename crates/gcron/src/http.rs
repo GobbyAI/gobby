@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::family::CronFamily;
 use crate::http_output;
 use crate::jobs::{JobPatch, Jobs};
-use crate::model::{ActionType, CronJob, RunStatus};
+use crate::model::CronJob;
 use crate::runs::Runs;
 use crate::scheduler::RECONCILIATION_PENDING;
 
@@ -373,12 +373,10 @@ async fn dispatch_with_pool(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| not_found("run", selector))?;
-            let active = if matches!(run.status, RunStatus::Pending | RunStatus::Running) {
-                lookup_job(&db, scope, &run.cron_job_id).await?.action_type == ActionType::Shell
-            } else {
-                false
-            };
-            return Ok(http_output::serve_unpublished(parts, active));
+            let (_, project) = job_key(&db, scope, &run.cron_job_id).await?;
+            return Ok(
+                http_output::serve_stored_output(&db, project, id, parts, family.files()).await,
+            );
         }
     };
     Ok(json_response(Status::OK, payload))

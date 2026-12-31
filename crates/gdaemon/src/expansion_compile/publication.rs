@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::checkout::{CheckoutLookup, CheckoutPin};
 use super::contract::open_folder;
-use super::{RecoveredPrepare, ensure_running};
+use super::{RecoveredPrepare, ensure_running, run_log};
 
 pub(super) const WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -226,7 +226,8 @@ pub(super) async fn recover(
                         Ok(())
                     })??;
                 }
-                settle_prepared(tx, run_id, &locked.plan, action).await?;
+                let plan_file = root.join(PlanFolder::stored_path(&path));
+                settle_prepared(tx, run_id, &locked.plan, action, &plan_file).await?;
                 let run = expansion_runs::get(tx, run_id)
                     .await?
                     .context("expansion run disappeared during publication")?;
@@ -249,6 +250,7 @@ pub(super) async fn recover_registered(
     fence: FenceCapture,
     run: ExpansionRun,
     cancelled: Option<&watch::Receiver<bool>>,
+    max_plan_bytes: u64,
 ) -> Result<Recovery> {
     let Some(prepared) = checkpoint(&run)? else {
         return Ok(Recovery::Unprepared(run));
@@ -262,7 +264,7 @@ pub(super) async fn recover_registered(
                 .await
         })
         .await?;
-    let folder = open_folder(root.clone(), run.project_id)
+    let folder = open_folder(root.clone(), run.project_id, max_plan_bytes)
         .await
         .map_err(|_| anyhow::anyhow!("prepared checkout could not be safely opened"))?;
     prepared.checkout.verify(&folder, &root)?;
@@ -274,6 +276,7 @@ async fn settle_prepared(
     run_id: Uuid,
     plan: &PreparedPlan,
     action: PublicationAction,
+    plan_file: &Path,
 ) -> Result<()> {
     match action {
         PublicationAction::PublishAndCompile | PublicationAction::CompilePublished => {
@@ -284,6 +287,7 @@ async fn settle_prepared(
                    updated_at = now() WHERE id = $1",
                 &[&run_id, &plan.compiled_spec, &plan.compile_validation, &plan.expansion_qa],
             ).await?;
+            run_log::published(tx, run_id, plan_file, Some(&plan.compiled_spec)).await?;
         }
         PublicationAction::Abandon | PublicationAction::ReconcilePublished => {
             let disposition = if action == PublicationAction::Abandon {
@@ -296,6 +300,9 @@ async fn settle_prepared(
                     jsonb_build_object('compile_recovery', $2::text), updated_at = now() WHERE id = $1",
                 &[&run_id, &disposition],
             ).await?;
+            if action == PublicationAction::ReconcilePublished {
+                run_log::published(tx, run_id, plan_file, None).await?;
+            }
         }
     }
     Ok(())

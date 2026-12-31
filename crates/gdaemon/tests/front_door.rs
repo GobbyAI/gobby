@@ -328,11 +328,17 @@ async fn resolver_error_is_503_and_missing_authority_refuses_start() {
             ports.push(port);
         }
     }
-    std::fs::write(
-        home.path().join("bootstrap.yaml"),
-        format!("daemon_port: {}\nwebsocket_port: {}\n", ports[0], ports[1]),
+    gobby_core::durable_file::durable_replace(
+        &home.path().join("bootstrap.yaml"),
+        format!("daemon_port: {}\nwebsocket_port: {}\n", ports[0], ports[1]).as_bytes(),
+        0o600,
     )
     .expect("bootstrap");
+    std::fs::write(
+        home.path().join("machine_id"),
+        "21000000-0000-4000-8000-000000000002",
+    )
+    .expect("standalone machine ID");
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(writer);
     let output = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home.path())
@@ -1231,12 +1237,14 @@ fn spawn_serve(parent_fd: Option<&str>, reader: std::io::PipeReader) -> (ServeCh
     }
     let ports = [ports[0], ports[1]];
     let home = tempfile::tempdir().expect("tempdir");
-    std::fs::write(
-        home.path().join("bootstrap.yaml"),
+    gobby_core::durable_file::durable_replace(
+        &home.path().join("bootstrap.yaml"),
         format!(
             "datastore_mode: remote\nhub_daemon_url: http://127.0.0.1:1\napi_key: {TEST_API_KEY}\nbind_host: 127.0.0.1\ndaemon_port: {}\nwebsocket_port: {}\n",
             ports[0], ports[1]
-        ),
+        )
+        .as_bytes(),
+        0o600,
     )
     .expect("write bootstrap");
     let mut command = isolated_command(Path::new(env!("CARGO_BIN_EXE_gdaemon")), home.path());
@@ -2116,8 +2124,8 @@ async fn self_signed_generated_once_and_reused() {
     let cert = home.path().join("tls").join("front_door.crt");
     let key = home.path().join("tls").join("front_door.key");
     let write_bootstrap = |sans: &str| {
-        std::fs::write(
-            home.path().join("bootstrap.yaml"),
+        gobby_core::durable_file::durable_replace(
+            &home.path().join("bootstrap.yaml"),
             format!(
                 "bind_host: 127.0.0.1\ndaemon_port: {}\nwebsocket_port: {}\nfront_door:\n  tls:\n    \
                  mode: self-signed\n    cert: {}\n    key: {}\n    sans: [{sans}]\n",
@@ -2125,7 +2133,9 @@ async fn self_signed_generated_once_and_reused() {
                 ports[1],
                 cert.display(),
                 key.display()
-            ),
+            )
+            .as_bytes(),
+            0o600,
         )
         .expect("write bootstrap");
     };
@@ -2382,7 +2392,7 @@ struct ForwardingCase {
 const FORWARDING_CASES: [ForwardingCase; 5] = [
     ForwardingCase {
         compare_door: false,
-        path: "/api/tasks",
+        path: "/api/forwarding-probe",
         upgrade: false,
         dials: 1,
     },

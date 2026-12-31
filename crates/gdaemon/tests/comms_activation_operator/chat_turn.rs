@@ -2,12 +2,18 @@
 //! run through the chat runtime. Python: `ChatSessionCommsBackend` in
 //! `src/gobby/communications/chat_backend.py`.
 
+#[path = "chat_turn/native_channels.rs"]
+mod native_channels;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use gobby_chat::turn_output::{TurnOutput, TurnStreamError};
-use gobby_chat::ws_config::{ChatMode, LiveConfig};
+use gobby_chat::ws_config::{
+    AttachedConfig, ChatMode, ConfigEffect, ConfigError, ConfigHost, ConfigWorktree, LiveConfig,
+    PersonaDelivery, WorktreeSelector,
+};
 use gobby_chat::ws_decisions::{DecisionError, DecisionHost, DecisionOutcome, DecisionRequest};
 use gobby_chat::ws_heartbeat::ChatRuntime;
 use gobby_chat::ws_turn::{
@@ -16,11 +22,15 @@ use gobby_chat::ws_turn::{
 use gobby_comms::model::ChannelConfig;
 use gobby_comms::responder::{CommunicationsResponder, ResponderBackend, ResponderContext};
 use gobby_core::admission::Caller;
+use gobby_core::family::websocket::{
+    WsClaimPort, WsConnection, WsConnectionId, WsFrame, WsSendRefused, WsSender,
+};
 use gobby_core::family::{ConfigEpoch, config_channel};
 use gobby_core::postgres_pool::Pool;
 use gobby_core::route_family::BoxFut;
+use gobby_daemon::comms_activation::OperatorIoInputs;
 use gobby_daemon::comms_activation::chat_sessions::{
-    ChatSessionBackend, ChatSessionParts, NOT_RESET,
+    ChatSessionBackend, ChatSessionParts, NOT_RESET, TelegramReplySpeech, TelegramReplySpeechError,
 };
 use gobby_daemon::comms_activation::chat_transport::GROUP_ERROR;
 use serde_json::{Map, Value, json};
@@ -29,8 +39,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, timeout};
 use uuid::Uuid;
 
-use super::approvals::chatting_with;
-use super::chat_replies::{Comms, Place, context};
+use super::approvals::chatting_with_inputs;
+use super::chat_replies::{Comms, PROVIDER_FAILURES, Place, context};
 use super::native_actions::{Loss, Native, eventually};
 use super::questions::{PERSONAL, approval, message_of, session_after, stored_session};
 use super::{WAIT, deliver_telegram_update, telegram_channel};
@@ -58,8 +68,11 @@ struct Ran {
 /// whose content holds "wait" lasts until `finish`, and one with "fail" fails.
 #[derive(Default)]
 struct Host {
+    refuses_mode_save: AtomicBool,
     pool: OnceLock<Arc<Pool>>,
     ran: Mutex<Vec<Ran>>,
+    /// The session and mode of every stored mode.
+    modes: Mutex<Vec<(String, &'static str)>>,
     ended: Mutex<Vec<String>>,
     /// The sessions whose waiting turn was dropped.
     stopped: Mutex<Vec<String>>,
@@ -181,7 +194,13 @@ impl TurnHost for Host {
                 std::mem::forget(waiting);
             }
             if request.content.contains("fail") {
-                return Err(TurnStreamError::Internal);
+                return Err(match request.content.as_str() {
+                    "fail: rate limit" => TurnStreamError::RateLimited,
+                    "fail: sign-in" => TurnStreamError::Auth,
+                    "fail: timeout" => TurnStreamError::Timeout,
+                    "fail: connection" => TurnStreamError::Connection,
+                    _ => TurnStreamError::Internal,
+                });
             }
             let answer = TurnChunk {
                 content: format!("answer: {}", request.content),
@@ -237,6 +256,74 @@ impl DecisionHost for Host {
     }
 }
 
+fn not_in_fixture() -> ConfigError {
+    ConfigError {
+        code: "FIXTURE",
+        message: "the fixture only stores modes".into(),
+    }
+}
+
+/// A turn stores its configured mode before the agent runs. Nothing else is configured here.
+impl ConfigHost for Host {
+    fn attached<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<Option<AttachedConfig>, ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn worktree<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: WorktreeSelector<'a>,
+    ) -> BoxFut<'a, Result<ConfigWorktree, ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn validate_agent<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: Option<&'a str>,
+        _: Option<&'a str>,
+        _: &'a str,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async { Err(not_in_fixture()) })
+    }
+
+    fn apply<'a>(
+        &'a self,
+        _: &'a Caller,
+        effect: ConfigEffect<'a>,
+    ) -> BoxFut<'a, Result<(), ConfigError>> {
+        Box::pin(async move {
+            if matches!(effect, ConfigEffect::SyncLiveMode { .. }) {
+                return Ok(());
+            }
+            let ConfigEffect::PersistModeVariables { session_id, mode } = effect else {
+                return Err(not_in_fixture());
+            };
+            if self.refuses_mode_save.load(Ordering::SeqCst) {
+                return Err(not_in_fixture());
+            }
+            let stored = (session_id.to_owned(), mode.as_str());
+            self.modes.lock().unwrap().push(stored);
+            Ok(())
+        })
+    }
+
+    fn dispatch_persona<'a>(
+        &'a self,
+        _: &'a Caller,
+        _: &'a str,
+        _: &'a str,
+        _: &'a str,
+    ) -> BoxFut<'a, PersonaDelivery> {
+        Box::pin(async { PersonaDelivery::Failed })
+    }
+}
+
 /// The backend over the hub, with a chat host and a chat in memory.
 struct Chat {
     native: Native,
@@ -276,8 +363,9 @@ impl Chat {
             revision: 1,
             active_values: Arc::new(values),
         });
+        let runtime = ChatRuntime::with_config_host(host.clone()).with_turn_host(host.clone());
         let backend = Arc::new(ChatSessionBackend::new(ChatSessionParts {
-            runtime: Arc::new(ChatRuntime::default().with_turn_host(host.clone())),
+            runtime: Arc::new(runtime),
             comms: comms.clone(),
             pool,
             machine_id: native.rig.machine,
@@ -370,6 +458,9 @@ async fn a_comms_sessions_messages_share_one_chat_with_its_settings() -> Result<
         content: content.into(),
     };
     assert_eq!(chat.host.ran(), [ran("one"), ran("two")]);
+    let mut modes = chat.host.modes.lock().unwrap().clone();
+    modes.dedup();
+    assert_eq!(modes, [(session.clone(), "plan")], "the stored mode");
     assert_eq!(chat.comms.texts(), ["answer: one", "answer: two"]);
     assert_eq!(chat.host.ended(), [] as [String; 0]);
 
@@ -429,23 +520,30 @@ async fn two_first_messages_at_once_store_one_chat() -> Result<()> {
     let sender = Uuid::new_v4();
     let (first, second) = tokio::join!(chat.says(sender, "one"), chat.says(sender, "two"));
     assert_eq!(chat.chats().await?.len(), 1);
-    // The responder never runs two turns of a conversation at once. Here the later one may
-    // interrupt the earlier, and nothing else may keep a turn from its answer.
-    let answered = match (&first, &second) {
-        (Ok(_), Ok(_)) => return Ok(()),
-        (Ok(_), Err(_)) => "one",
-        (Err(_), Ok(_)) => "two",
-        (Err(_), Err(_)) => "",
-    };
-    let ran = chat.host.ran();
-    let ran: Vec<_> = ran.iter().map(|ran| ran.content.as_str()).collect();
-    let told = format!(
-        "{first:?}, {second:?}, ran {ran:?}, told {:?}",
-        chat.comms.texts()
-    );
-    assert_eq!(chat.host.superseded.load(Ordering::SeqCst), 1, "{told}");
-    assert_eq!(ran.len(), 2, "{told}");
-    assert_eq!(ran[1], answered, "{told}");
+    // The later turn can interrupt the first before it reaches the host.
+    let mut expected = Vec::new();
+    if first.is_ok() {
+        expected.push("answer: one");
+    }
+    if second.is_ok() {
+        expected.push("answer: two");
+    }
+    assert!(!expected.is_empty(), "{first:?}, {second:?}");
+    let mut answers = chat.comms.texts();
+    answers.sort_unstable();
+    assert_eq!(answers, expected, "{first:?}, {second:?}");
+
+    // Hold a turn in the stream so this replacement must supersede an active turn.
+    let active = chat.waiting(sender).await?;
+    let superseded = chat.host.superseded.load(Ordering::SeqCst);
+    chat.says(sender, "replacement").await?;
+    assert_eq!(timeout(WAIT, active).await??, None);
+    assert_eq!(chat.host.superseded.load(Ordering::SeqCst), superseded + 1);
+    assert_eq!(chat.chats().await?.len(), 1);
+    let mut answers = chat.comms.texts();
+    assert_eq!(answers.pop().as_deref(), Some("answer: replacement"));
+    answers.sort_unstable();
+    assert_eq!(answers, expected);
     Ok(())
 }
 
@@ -635,16 +733,25 @@ async fn a_chat_reaches_no_other_session_or_project() -> Result<()> {
     Ok(())
 }
 
-/// The chat runtime tells a caller's turn one fixed text, whatever failed.
+/// The chat runtime tells a caller's turn the fixed text for the kind of failure.
 #[tokio::test]
-async fn a_failed_turn_is_told_once() -> Result<()> {
-    let private = "Chat provider unavailable";
-    for (place, text) in [(Place::Private, private), (Place::Topic, GROUP_ERROR)] {
-        let chat = Chat::new().await?;
-        let mut failing = context(place, "fail");
-        failing.responder_config = helper().as_object().cloned().unwrap_or_default();
-        chat.backend.run_turn(failing).await?;
-        assert_eq!(chat.comms.texts(), [text], "{place:?}");
+async fn a_failed_turn_is_told_once_by_its_kind() -> Result<()> {
+    let other = "An error occurred. Check daemon logs for details.";
+    let [rate, sign_in, time, connection] = PROVIDER_FAILURES.map(|(_, text)| text);
+    for (content, private, topic) in [
+        ("fail", other, GROUP_ERROR),
+        ("fail: rate limit", rate, rate),
+        ("fail: sign-in", sign_in, sign_in),
+        ("fail: timeout", time, time),
+        ("fail: connection", connection, connection),
+    ] {
+        for (place, text) in [(Place::Private, private), (Place::Topic, topic)] {
+            let chat = Chat::new().await?;
+            let mut failing = context(place, content);
+            failing.responder_config = helper().as_object().cloned().unwrap_or_default();
+            chat.backend.run_turn(failing).await?;
+            assert_eq!(chat.comms.texts(), [text], "{content} in {place:?}");
+        }
     }
     Ok(())
 }
@@ -684,11 +791,33 @@ async fn a_lost_lease_stores_no_chat_and_sends_no_reply() -> Result<()> {
 /// The daemon's composition with a chat host, and a channel whose private chats and group
 /// admit the member.
 async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
+    let (native, host, channel, _) = composed_with_runtime(name).await?;
+    Ok((native, host, channel))
+}
+
+async fn composed_with_runtime(
+    name: &str,
+) -> Result<(Native, Arc<Host>, ChannelConfig, Arc<ChatRuntime>)> {
+    composed_with_speech(name, None).await
+}
+
+async fn composed_with_speech(
+    name: &str,
+    speech: Option<Arc<dyn TelegramReplySpeech>>,
+) -> Result<(Native, Arc<Host>, ChannelConfig, Arc<ChatRuntime>)> {
     let host = Arc::new(Host::default());
-    let runtime = ChatRuntime::default()
-        .with_turn_host(host.clone())
-        .with_decision_host(host.clone());
-    let native = chatting_with(Arc::new(runtime)).await?;
+    let runtime = Arc::new(
+        ChatRuntime::with_config_host(host.clone())
+            .with_turn_host(host.clone())
+            .with_decision_host(host.clone()),
+    );
+    let tts_enabled = speech.is_some();
+    let inputs = OperatorIoInputs {
+        chat_backend: Some(runtime.clone()),
+        telegram_reply_speech: speech,
+        ..Default::default()
+    };
+    let native = chatting_with_inputs(inputs, []).await?;
     let _ = host.pool.set(native.rig.pool.clone());
     let mut channel = telegram_channel(name, native.project);
     let group = json!({"allow_from": ["4200", "4999"], "require_mention": true});
@@ -697,13 +826,99 @@ async fn composed(name: &str) -> Result<(Native, Arc<Host>, ChannelConfig)> {
         ("groups".into(), json!({GROUP.to_string(): group})),
         (
             "responder".into(),
-            json!({"enabled": true, "agent": "helper", "ack_reaction": "👀"}),
+            json!({"enabled": true, "agent": "helper", "ack_reaction": "👀", "tts_enabled": tts_enabled}),
         ),
     ]);
     native.rig.seed_channel(&channel).await?;
     native.start(&channel).await?;
     native.lease(1).await?;
-    Ok((native, host, channel))
+    Ok((native, host, channel, runtime))
+}
+
+#[derive(Default)]
+struct ConfigFrames(Mutex<Vec<Value>>);
+
+impl WsSender for ConfigFrames {
+    fn send(&self, frame: WsFrame) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        let result = match frame {
+            WsFrame::Text(text) => serde_json::from_str(&text)
+                .map(|value| self.0.lock().unwrap().push(value))
+                .map_err(|_| WsSendRefused),
+            WsFrame::Binary(_) => Err(WsSendRefused),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn close(&self, _: u16, _: String) -> BoxFut<'_, Result<(), WsSendRefused>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn telegram_reset_after_an_unsaved_plan_never_runs_the_next_message_in_normal() -> Result<()>
+{
+    let (native, host, channel, runtime) = composed_with_runtime("chat-reset-plan").await?;
+    stored_session(&native, &channel, 901).await?;
+    drained(&native).await?;
+    let initial = host.ran();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].mode, "normal");
+    let id = &initial[0].session;
+
+    let frames = Arc::new(ConfigFrames::default());
+    let connection = WsConnection {
+        id: WsConnectionId::new(1),
+        caller: Caller::BreakGlass,
+        sender: frames.clone(),
+    };
+    host.refuses_mode_save.store(true, Ordering::SeqCst);
+    runtime
+        .handle(
+            &connection,
+            "set_mode",
+            json!({"type": "set_mode", "conversation_id": id, "mode": "plan"}),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("set_mode frame failed"))?;
+    assert_eq!(frames.0.lock().unwrap()[0]["type"], "error");
+    assert_eq!(
+        runtime.live_configuration(id).context("live mode")?.mode,
+        ChatMode::Normal
+    );
+    host.refuses_mode_save.store(false, Ordering::SeqCst);
+
+    deliver_telegram_update(&native.rig, &channel, &message_of(MEMBER, 902, "/reset")).await?;
+    drained(&native).await?;
+    assert_eq!(native.sent("Conversation reset."), 1);
+    assert_eq!(host.ended().as_slice(), std::slice::from_ref(id));
+    assert_eq!(
+        runtime
+            .pending_configuration(id)
+            .and_then(|pending| pending.mode)
+            .as_deref(),
+        Some("plan")
+    );
+
+    deliver_telegram_update(
+        &native.rig,
+        &channel,
+        &message_of(MEMBER, 903, "after reset"),
+    )
+    .await?;
+    drained(&native).await?;
+    native.rig.activation.runtime().stop().await;
+    let ran = host.ran();
+    assert_eq!(ran.len(), 2, "{ran:?}");
+    let next = &ran[1];
+    assert_ne!(&next.session, id);
+    assert!(
+        next.content == "after reset" || next.content.ends_with("\n\nafter reset"),
+        "{:?}",
+        next.content
+    );
+    assert_eq!(next.mode, "plan");
+    assert_eq!(native.sent("after reset"), 1);
+    Ok(())
 }
 
 fn responder(native: &Native) -> Result<&CommunicationsResponder> {
@@ -773,6 +988,75 @@ async fn an_ordinary_message_is_answered_in_its_chat() -> Result<()> {
         .get(0);
     assert_eq!(stored, ran[0].session);
     drop(client);
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ReplySpeech(Mutex<Vec<String>>);
+
+impl TelegramReplySpeech for ReplySpeech {
+    fn synthesize_ogg<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> BoxFut<'a, Result<Option<Vec<u8>>, TelegramReplySpeechError>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().push(text.to_owned());
+            if text.ends_with("hello") {
+                Ok(Some(b"OggS fixture voice note".to_vec()))
+            } else {
+                Err(TelegramReplySpeechError)
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn composed_telegram_chat_sends_a_voice_note_and_falls_back_to_one_text() -> Result<()> {
+    let speech = Arc::new(ReplySpeech::default());
+    let (native, host, channel, _) =
+        composed_with_speech("chat-voice", Some(speech.clone())).await?;
+    stored_session(&native, &channel, 901).await?;
+    drained(&native).await?;
+    let voice = native.loopback.calls("sendVoice");
+    assert_eq!(voice.len(), 1);
+    let form = voice[0].as_str().context("sendVoice multipart body")?;
+    assert!(form.contains(&format!("name=\"chat_id\"\r\n\r\n{MEMBER}\r\n")));
+    assert!(!form.contains("name=\"message_thread_id\""));
+    assert!(native.sends().is_empty());
+
+    session_after(&native, &channel, &message_of(MEMBER, 902, "again")).await?;
+    drained(&native).await?;
+    assert_eq!(native.loopback.calls("sendVoice").len(), 1);
+    let ran = host.ran();
+    assert_eq!(ran.len(), 2);
+    assert!(ran[1].content.ends_with("\n\nagain"));
+    let fallback = format!("answer: {}", ran[1].content);
+    let sends = native.sends();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["chat_id"], json!(MEMBER.to_string()));
+    assert_eq!(native.sent(&fallback), 1, "{sends:?}");
+    assert_eq!(
+        *speech.0.lock().unwrap(),
+        ["answer: hello".to_owned(), fallback]
+    );
+    native.rig.activation.runtime().stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn composed_telegram_voice_replies_in_the_admitted_topic() -> Result<()> {
+    let (native, _, channel, _) =
+        composed_with_speech("chat-voice-topic", Some(Arc::new(ReplySpeech::default()))).await?;
+    session_after(&native, &channel, &in_topic(901, "@fixture_bot hello")).await?;
+    drained(&native).await?;
+
+    let voice = native.loopback.calls("sendVoice");
+    assert_eq!(voice.len(), 1);
+    let form = voice[0].as_str().context("sendVoice multipart body")?;
+    assert!(form.contains(&format!("name=\"chat_id\"\r\n\r\n{GROUP}\r\n")));
+    assert!(form.contains(&format!("name=\"message_thread_id\"\r\n\r\n{TOPIC}\r\n")));
+    assert!(native.sends().is_empty());
     native.rig.activation.runtime().stop().await;
     Ok(())
 }

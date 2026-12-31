@@ -1,11 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::future::{Abortable, join_all};
 use gobby_agents::messaging::mailbox::{Message, WakeDispatcher, WakeOutcome};
 use gobby_agents::messaging::wake::{LiveWake, WakeMethod};
+use gobby_core::config::exact_key_default;
 use gobby_core::domain_error::DomainError;
-use gobby_core::family::FamilyContext;
 use gobby_core::family::lifecycle::HookError;
+use gobby_core::family::{ConfigEpochPublisher, FamilyContext};
 use gobby_core::postgres_pool::{FenceCapture, Pool};
 use gobby_core::recovery_step::{
     NativeRecoveryStep, RecoveryRefused, RecoveryRegistry, RecoverySlot, StepInput, StepOutput,
@@ -17,10 +19,12 @@ use gobby_sessions::events::{StatusEffects, StatusTransition};
 use gobby_sessions::mutate::STATUS_TRANSITION_OP;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::admission;
-use super::scheduler::{Intent, Scheduler};
+use super::scheduler::{Intent, Running, Scheduler};
+use crate::wake_host::barrier_ids;
 
 pub(crate) const FAMILY: &str = "agents";
 const TARGET: &str = "gobby.wake";
@@ -33,12 +37,46 @@ pub(crate) fn owner_cut(_ctx: &FamilyContext) -> bool {
 pub(crate) type Dispatch =
     dyn Fn(Uuid) -> BoxFut<'static, Result<LiveWake, DomainError>> + Send + Sync;
 
+type Refresh = dyn Fn(Uuid) -> BoxFut<'static, Result<(), DomainError>> + Send + Sync;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FollowUp {
+    Refresh,
+    Backoff,
+}
+
+fn delay_range(config: &ConfigEpochPublisher) -> (Duration, Duration) {
+    let epoch = config.current();
+    let seconds = |key: &str, fallback| {
+        epoch
+            .active_values
+            .get(key)
+            .or_else(|| exact_key_default(key))
+            .and_then(Value::as_u64)
+            .filter(|seconds| (1..=u64::from(u32::MAX)).contains(seconds))
+            .unwrap_or(fallback)
+    };
+    let min = Duration::from_secs(seconds(
+        "session_lifecycle.wake_replay_delay.min_seconds",
+        15,
+    ));
+    let max = Duration::from_secs(seconds(
+        "session_lifecycle.wake_replay_delay.max_seconds",
+        240,
+    ));
+    (min, max.max(min))
+}
+
 /// Committed wake replay for one daemon, through its shared live wake dispatcher.
+#[derive(Clone)]
 pub(crate) struct WakeReplay {
     pool: Arc<Pool>,
     machine: Uuid,
     dispatch: Arc<Dispatch>,
-    scheduler: Scheduler,
+    scheduler: Arc<Scheduler>,
+    transcript_refresh: Option<Arc<Refresh>>,
+    retry_config: Option<Arc<ConfigEpochPublisher>>,
+    include_web_chat: bool,
 }
 
 impl WakeReplay {
@@ -47,8 +85,29 @@ impl WakeReplay {
             pool,
             machine,
             dispatch,
-            scheduler: Scheduler::new(),
+            scheduler: Arc::new(Scheduler::new()),
+            transcript_refresh: None,
+            retry_config: None,
+            include_web_chat: false,
         }
+    }
+
+    // The production binding is added with the native chat wake port.
+    #[cfg(test)]
+    pub(crate) fn with_web_chat_recheck(mut self, config: Arc<ConfigEpochPublisher>) -> Self {
+        self.include_web_chat = true;
+        self.retry_config = Some(config);
+        self
+    }
+
+    pub(crate) fn with_transcript_refresh(
+        mut self,
+        refresh: impl Fn(Uuid) -> BoxFut<'static, Result<(), DomainError>> + Send + Sync + 'static,
+        config: Arc<ConfigEpochPublisher>,
+    ) -> Self {
+        self.transcript_refresh = Some(Arc::new(refresh));
+        self.retry_config = Some(config);
+        self
     }
 
     pub(crate) fn register(
@@ -95,7 +154,11 @@ impl WakeReplay {
             .map_err(DomainError::internal)?;
         let stored = fence
             .clone()
-            .scope(admission::recipients(&self.pool, self.machine))
+            .scope(admission::recipients(
+                &self.pool,
+                self.machine,
+                self.include_web_chat,
+            ))
             .await
             .map_err(DomainError::internal)?;
         self.open_snapshot(fence, stored).await
@@ -147,6 +210,25 @@ impl WakeReplay {
         else {
             return Ok(None);
         };
+        if let Some(config) = self.retry_config.clone() {
+            let (report, answer) = oneshot::channel();
+            let replay = self.clone();
+            let task = fence.clone().scope(async move {
+                let first = replay.dispatch_once(session, &intent, &fence).await;
+                let follow_up = first
+                    .as_ref()
+                    .ok()
+                    .copied()
+                    .flatten()
+                    .and_then(|answer| replay.wake_follow_up(answer));
+                let _ = report.send(first);
+                replay
+                    .run_follow_ups(session, &fence, running, &config, follow_up)
+                    .await;
+            });
+            tokio::spawn(Abortable::new(task, cancellation));
+            return answer.await.unwrap_or(Ok(None));
+        }
         let replay = fence.clone().scope(async {
             let answer = self.dispatch_once(session, &intent, &fence).await;
             while let Some(repeat) = running.next() {
@@ -161,15 +243,83 @@ impl WakeReplay {
             .unwrap_or(Ok(None))
     }
 
+    async fn run_follow_ups(
+        &self,
+        session: Uuid,
+        fence: &FenceCapture,
+        mut running: Running,
+        config: &ConfigEpochPublisher,
+        mut follow_up: Option<FollowUp>,
+    ) {
+        let mut delay = Duration::ZERO;
+        loop {
+            if fence.with_current_binding(&self.pool, || ()).is_err() {
+                return;
+            }
+            if follow_up == Some(FollowUp::Refresh)
+                && let Some(refresh) = &self.transcript_refresh
+            {
+                match refresh(session).await {
+                    Ok(()) => {
+                        follow_up = self.follow_up(session, &Intent::Retry, fence, false).await;
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: TARGET, %session, %error, "transcript refresh failed before retrying wake");
+                    }
+                }
+            }
+            let intent = if follow_up.is_some() {
+                let (min, max) = delay_range(config);
+                delay = delay.saturating_mul(2).clamp(min, max);
+                tokio::select! {
+                    biased;
+                    () = running.follow_up_ready() => running.next(),
+                    () = tokio::time::sleep(delay) => Some(Intent::Retry),
+                }
+            } else {
+                delay = Duration::ZERO;
+                running.next()
+            };
+            let Some(intent) = intent else { return };
+            let retry_pending = follow_up.is_some() && !matches!(intent, Intent::Retry);
+            follow_up = self.follow_up(session, &intent, fence, retry_pending).await;
+        }
+    }
+
+    async fn follow_up(
+        &self,
+        session: Uuid,
+        intent: &Intent,
+        fence: &FenceCapture,
+        retry_pending: bool,
+    ) -> Option<FollowUp> {
+        match self.dispatch_once(session, intent, fence).await {
+            Ok(Some(answer)) => self.wake_follow_up(answer),
+            // A queued duplicate must not retire the outstanding unread retry.
+            Ok(None) => retry_pending.then_some(FollowUp::Backoff),
+            Err(error) => {
+                tracing::warn!(target: TARGET, %session, %error, "follow-up wake replay failed");
+                (retry_pending || matches!(intent, Intent::Retry)).then_some(FollowUp::Backoff)
+            }
+        }
+    }
+
     async fn dispatch_once(
         &self,
         session: Uuid,
         intent: &Intent,
         fence: &FenceCapture,
     ) -> Result<Option<LiveWake>, DomainError> {
-        if !admission::reserve(&self.pool, self.machine, session, intent, fence)
-            .await
-            .map_err(DomainError::internal)?
+        if !admission::reserve(
+            &self.pool,
+            self.machine,
+            session,
+            intent,
+            fence,
+            self.include_web_chat,
+        )
+        .await
+        .map_err(DomainError::internal)?
         {
             return Ok(None);
         }
@@ -185,6 +335,30 @@ impl WakeReplay {
 
     pub(crate) async fn close(&self) -> Result<(), DomainError> {
         self.scheduler.quiesce(true).await
+    }
+
+    fn wake_follow_up(&self, answer: LiveWake) -> Option<FollowUp> {
+        match answer {
+            LiveWake::Delivered(WakeMethod::WebChat)
+            | LiveWake::Failed(Some(WakeMethod::WebChat), "no_live_web_chat_session")
+            | LiveWake::Deferred(Some(WakeMethod::WebChat), "debounced" | "session_active")
+                if self.include_web_chat =>
+            {
+                Some(FollowUp::Backoff)
+            }
+            _ if self.transcript_refresh.is_none() => None,
+            LiveWake::Deferred(_, "session_active") => Some(FollowUp::Refresh),
+            LiveWake::Deferred(
+                _,
+                "composer_occupied"
+                | "composer_unconfirmed"
+                | "pane_focused"
+                | "send_keys_composer_not_idle"
+                | "send_keys_target_unconfirmed"
+                | "wake_dispatch_deadline",
+            ) => Some(FollowUp::Backoff),
+            _ => None,
+        }
     }
 }
 
@@ -254,9 +428,13 @@ impl NativeRecoveryStep for WakeReplay {
     fn run<'a>(
         &'a self,
         _ctx: &'a FamilyContext,
-        _input: StepInput<'a>,
+        input: StepInput<'a>,
     ) -> BoxFut<'a, Result<StepOutput, HookError>> {
         Box::pin(async move {
+            // A queued session that cannot be read cannot be held, so nobody is woken.
+            if let Some(outcome) = input.outcome {
+                barrier_ids(&outcome.queued_session_ids)?;
+            }
             self.open(self.pool.capture_fence())
                 .await
                 .map_err(|error| HookError::Ordinary {

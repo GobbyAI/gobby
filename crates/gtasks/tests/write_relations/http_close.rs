@@ -34,6 +34,7 @@ enum Policy {
     Allow,
     Block,
     Fail,
+    RequireIntegratedCandidate,
 }
 
 /// A policy that keeps every snapshot it was asked about.
@@ -68,19 +69,34 @@ impl ClosureEvaluator for Scripted {
             "reason": snapshot.reason,
             "facts": snapshot.facts,
         }));
-        let allowed = matches!(self.policy, Policy::Allow);
+        let allowed = match self.policy {
+            Policy::Allow => true,
+            Policy::RequireIntegratedCandidate => {
+                let candidate = snapshot.facts.get("candidate_commit_sha");
+                snapshot
+                    .facts
+                    .get("integration_ancestry")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    && candidate.and_then(Value::as_str).is_some()
+                    && candidate == snapshot.facts.get("integration_target_tip")
+            }
+            Policy::Block | Policy::Fail => false,
+        };
         let outcome = match self.policy {
             Policy::Fail => Err(ClosureEvaluationError::Failed("synthetic failure".into())),
-            Policy::Allow | Policy::Block => Ok(ClosureDecision {
-                allowed,
-                blockers: if allowed {
-                    Vec::new()
-                } else {
-                    vec![BLOCKER_TEXT.into()]
-                },
-                policy_revision: "policy".into(),
-                snapshot_revision: "snapshot".into(),
-            }),
+            Policy::Allow | Policy::Block | Policy::RequireIntegratedCandidate => {
+                Ok(ClosureDecision {
+                    allowed,
+                    blockers: if allowed {
+                        Vec::new()
+                    } else {
+                        vec![BLOCKER_TEXT.into()]
+                    },
+                    policy_revision: "policy".into(),
+                    snapshot_revision: "snapshot".into(),
+                })
+            }
         };
         Box::pin(async move { outcome })
     }
@@ -492,6 +508,75 @@ fn a_commit_is_linked_with_the_close_and_hidden_from_the_policy_facts() -> Resul
                 .all(|fact| seen[0]["facts"].get(fact).is_none()),
             "policy saw {}",
             seen[0]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_prelinked_http_close_uses_the_configured_branch_with_attached_or_detached_head() -> Result<()>
+{
+    with_hub(async |client, pool, url| {
+        seed_sessions(&client).await?;
+        let (home, candidate) = Home::with_history(&client).await?;
+        client
+            .execute(
+                "INSERT INTO rule_definitions
+                   (id, project_id, name, enabled, priority, definition_json, source)
+                 VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic-integration-policy',
+                         true, 10, $2, 'installed')",
+                &[
+                    &PROJECT,
+                    &json!({"effects": [{
+                        "type": "set_variable",
+                        "variable": "project_policy",
+                        "value": {"integration_branch": "trunk"}
+                    }]}),
+                ],
+            )
+            .await?;
+        let links = json!([&candidate[..12]]);
+        let mut router = homed_router(
+            pool,
+            probe(&url, CLOSED),
+            Some(Scripted::new(Policy::RequireIntegratedCandidate)),
+            home.0.clone(),
+        )
+        .await?;
+        let mut outcomes = Vec::new();
+        for (task, detached) in [(BLOCKER, false), (BLOCKED_CHILD, true)] {
+            if detached {
+                // HEAD cannot establish ancestry. The configured branch still contains the link.
+                home.git(&["switch", "--detach", BASE], 0)?;
+            }
+            client
+                .execute(
+                    "UPDATE tasks SET commits = $1 WHERE id = $2::text::uuid",
+                    &[&links, &task],
+                )
+                .await?;
+            let (status, task_before) = task_request(
+                &mut router,
+                Method::GET,
+                &format!("/api/tasks/{task}"),
+                Value::Null,
+            )
+            .await?;
+            ensure!(
+                status == StatusCode::OK && task_before["commits"] == links,
+                "prelinked task {task}: {status} {task_before}"
+            );
+            let body = json!({"commit_sha": candidate, "session_id": HOLDER});
+            let (status, body) = close(&mut router, task, Some(body)).await?;
+            outcomes.push((detached, status, body));
+        }
+        ensure!(
+            outcomes
+                .iter()
+                .all(|(_, status, body)| *status == StatusCode::OK
+                    && body["closed_commit_sha"] == candidate
+                    && body["commits"] == links),
+            "close results (detached, status, body): {outcomes:?}"
         );
         Ok(())
     })

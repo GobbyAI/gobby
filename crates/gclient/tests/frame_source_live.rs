@@ -36,6 +36,10 @@ use tokio::sync::oneshot;
 use tokio::time::sleep;
 use tokio::time::{timeout, Duration};
 
+#[cfg(unix)]
+#[path = "frame_source_live/direct_pane_io.rs"]
+mod direct_pane_io;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(unix)]
 const HOST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -131,11 +135,12 @@ impl TestHost {
             .permissions();
         permissions.set_mode(0o600);
         std::fs::set_permissions(&control_token, permissions).expect("protect control token");
+        let files_home = serde_json::to_string(dir.path()).expect("encode files home");
         std::fs::write(
             dir.path().join("bootstrap.yaml"),
-            format!("api_key: {LOCAL_TOKEN}\n"),
+            format!("api_key: {LOCAL_TOKEN}\nfiles_home: {files_home}\n"),
         )
-        .expect("write API key");
+        .expect("write local bootstrap");
         let stderr_path = dir.path().join("gterm.stderr");
         let stderr_file = std::fs::File::create(&stderr_path).expect("gterm stderr");
         let private_bin = dir.path().join("gterm");
@@ -149,7 +154,8 @@ impl TestHost {
             permissions.set_mode(0o755);
             std::fs::set_permissions(&private_bin, permissions).expect("copied gterm mode");
         }
-        let child = Command::new(&private_bin)
+        let mut command = Command::new(&private_bin);
+        command
             .arg("host")
             .arg("--socket-dir")
             .arg(dir.path())
@@ -160,9 +166,18 @@ impl TestHost {
             .env("RUST_LOG", "debug")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .expect("spawn test gterm host");
+            .stderr(Stdio::from(stderr_file));
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and does not access parent state.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("spawn test gterm host");
         let host = Self { dir, child };
         wait_for_socket(&host.dir.path().join(CONTROL_SOCKET)).await;
         wait_for_socket(&host.dir.path().join(FRAMES_SOCKET)).await;
@@ -292,6 +307,11 @@ fn control_connection_at(host_dir: &Path) -> StdUnixStream {
 
 #[cfg(unix)]
 fn spawn_native_terminal_at(host_dir: &Path) -> (String, String) {
+    spawn_native_terminal_with_id(host_dir, "gclient-real-native")
+}
+
+#[cfg(unix)]
+fn spawn_native_terminal_with_id(host_dir: &Path, terminal_id: &str) -> (String, String) {
     let mut control = control_connection_at(host_dir);
     send_control(&mut control, &json!({"method": "ping", "id": "ping-1"}));
     let ping = recv_response_with_id(&mut control, "ping-1");
@@ -301,7 +321,7 @@ fn spawn_native_terminal_at(host_dir: &Path) -> (String, String) {
         &json!({
             "method": "reserve_observer",
             "id": "reserve-observer-1",
-            "terminal_id": "gclient-real-native",
+            "terminal_id": terminal_id,
             "reserve_key": "gclient-reserve"
         }),
     );
@@ -313,7 +333,7 @@ fn spawn_native_terminal_at(host_dir: &Path) -> (String, String) {
             "method": "spawn",
             "id": "spawn-1",
             "operation_seq": 1,
-            "terminal_id": "gclient-real-native",
+            "terminal_id": terminal_id,
             "spawn_key": "gclient-spawn",
             "reservation_id": reserved["reservation_id"],
             "reserve_key": "gclient-reserve",
@@ -335,7 +355,7 @@ fn spawn_native_terminal_at(host_dir: &Path) -> (String, String) {
         &json!({
             "method": "spawn_commit",
             "id": "spawn-commit-1",
-            "terminal_id": "gclient-real-native",
+            "terminal_id": terminal_id,
             "spawn_key": "gclient-spawn"
         }),
     );

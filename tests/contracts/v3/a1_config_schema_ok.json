@@ -6,7 +6,7 @@
   "backend": "up",
   "credential": "operator",
   "tags": [
-    "head:209ac5b795eacb0bb8309c37f76590961e11db19"
+    "head:1eb84debc8cf5c97dc6c0291d572a228c02d5125"
   ],
   "ledger_key": "HTTP GET /api/config/schema",
   "request": {
@@ -166,6 +166,26 @@
           "machineExport": false,
           "default": "permissive",
           "description": "Sandbox strictness level for daemon-owned runtimes."
+        },
+        "agent_sandbox.startup_reap_artifact_bytes": {
+          "type": "integer",
+          "namespace": "agent_sandbox",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": true,
+          "default": 16777216,
+          "description": "Total bytes copied from sandbox diagnostics during node startup cleanup."
+        },
+        "agent_sandbox.startup_reap_entry_limit": {
+          "type": "integer",
+          "namespace": "agent_sandbox",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": true,
+          "default": 25000,
+          "description": "Maximum entries in each scan and tree-walk phase of node sandbox startup cleanup."
         },
         "ai.decisions.api_base": {
           "type": [
@@ -1204,95 +1224,6 @@
           "default": 600.0,
           "description": "Maximum seconds for a single candidate attempt on a spawn-cold lane (CLI subprocess, daemon, ACP, or the Claude SDK that spawns a CLI). These lanes pay cold-start cost, so they get more headroom than the fast-lane candidate_timeout_seconds. Must stay at or below timeout_seconds."
         },
-        "ai.generation.endpoints.{endpoint}.{field}": {
-          "type": "object",
-          "namespace": "ai.generation",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": [],
-          "description": "Named generation endpoints keyed by lowercase slug.",
-          "pattern": "ai.generation.endpoints.{endpoint}.{field}",
-          "fields": {
-            "protocol": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false,
-              "default": "openai-compatible"
-            },
-            "wire_api": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false,
-              "default": "chat-completions"
-            },
-            "api_base": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false
-            },
-            "model": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false
-            },
-            "api_key": "@secret@",
-            "tool_chat": {
-              "type": "boolean",
-              "secrecy": "none",
-              "identity": false,
-              "default": false
-            },
-            "probed_model": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "input_modalities": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "probed_json": {
-              "type": [
-                "boolean",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "probed_tools": {
-              "type": [
-                "boolean",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            }
-          }
-        },
-        "ai.generation.profile_defaults.{profile}": {
-          "type": "array",
-          "namespace": "ai.generation",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": [],
-          "description": "Profile default candidate overrides keyed by feature profile.",
-          "pattern": "ai.generation.profile_defaults.{profile}"
-        },
         "ai.generation.spawn_cold_max_concurrency": {
           "type": "integer",
           "namespace": "ai.generation",
@@ -1380,39 +1311,39 @@
           "machineExport": false,
           "default": [
             {
+              "openrouter_model_id": "anthropic/claude-haiku-4.5",
               "provider": "droid",
-              "provider_model_id": "claude-haiku-4-5-20251001",
-              "openrouter_model_id": "anthropic/claude-haiku-4.5"
+              "provider_model_id": "claude-haiku-4-5-20251001"
             },
             {
+              "openrouter_model_id": "deepseek/deepseek-v4-pro",
               "provider": "droid",
-              "provider_model_id": "deepseek-v4-pro",
-              "openrouter_model_id": "deepseek/deepseek-v4-pro"
+              "provider_model_id": "deepseek-v4-pro"
             },
             {
+              "openrouter_model_id": "x-ai/grok-4.5",
               "provider": "droid",
-              "provider_model_id": "grok-4.5",
-              "openrouter_model_id": "x-ai/grok-4.5"
+              "provider_model_id": "grok-4.5"
             },
             {
+              "openrouter_model_id": "nvidia/nemotron-3-ultra-550b-a55b",
               "provider": "droid",
-              "provider_model_id": "nemotron-3-ultra",
-              "openrouter_model_id": "nvidia/nemotron-3-ultra-550b-a55b"
+              "provider_model_id": "nemotron-3-ultra"
             }
           ],
           "description": "Provider-scoped aliases into the OpenRouter model metadata registry.",
           "fields": {
+            "openrouter_model_id": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false
+            },
             "provider": {
               "type": "string",
               "secrecy": "none",
               "identity": false
             },
             "provider_model_id": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false
-            },
-            "openrouter_model_id": {
               "type": "string",
               "secrecy": "none",
               "identity": false
@@ -1680,6 +1611,16 @@
           "machineExport": false,
           "default": true,
           "description": "Enable FalkorDB call/import graph"
+        },
+        "code_index.grep_statement_timeout_ms": {
+          "type": "integer",
+          "namespace": "code_index",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 10000,
+          "description": "PostgreSQL statement timeout in milliseconds for gcode grep"
         },
         "code_index.maintenance_index_timeout_seconds": {
           "type": "integer",
@@ -2067,6 +2008,96 @@
           "machineExport": false,
           "default": ""
         },
+        "communications.outbound_attachment_limits.default": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 26214400,
+          "description": "Outbound attachment size limit in bytes for other platforms"
+        },
+        "communications.outbound_attachment_limits.discord": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 26214400,
+          "description": "Outbound attachment size limit in bytes for Discord"
+        },
+        "communications.outbound_attachment_limits.email": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 26214400,
+          "description": "Outbound attachment size limit in bytes for email"
+        },
+        "communications.outbound_attachment_limits.slack": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1073741824,
+          "description": "Outbound attachment size limit in bytes for Slack"
+        },
+        "communications.outbound_attachment_limits.sms": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5242880,
+          "description": "Outbound attachment size limit in bytes for SMS"
+        },
+        "communications.outbound_attachment_limits.teams": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 262144000,
+          "description": "Outbound attachment size limit in bytes for Teams"
+        },
+        "communications.outbound_attachment_limits.telegram": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 52428800,
+          "description": "Outbound attachment size limit in bytes for Telegram"
+        },
+        "communications.retention_batch_limit": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 500,
+          "description": "Maximum messages and maximum orphan attachments removed per native retention pass"
+        },
+        "communications.retention_days": {
+          "type": "integer",
+          "namespace": "communications",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Days the native retention pass keeps communications messages and attachments"
+        },
         "communications.webhook_base_url": {
           "type": "string",
           "namespace": "communications",
@@ -2195,17 +2226,6 @@
           "machineExport": false,
           "default": 200000,
           "description": "Warning threshold for standard and unknown context windows"
-        },
-        "context_window_overrides.{model_match}": {
-          "type": "integer",
-          "namespace": "context_window_overrides",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": [],
-          "description": "Override context window sizes by model substring match (e.g., {'opus': 1000000})",
-          "pattern": "context_window_overrides.{model_match}"
         },
         "cors_origins": {
           "type": "array",
@@ -2342,6 +2362,19 @@
           "default": "auto",
           "description": "Blocking database worker count, or 'auto' for CPU sizing."
         },
+        "database_concurrency.native_pool_max_size": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": "auto",
+          "description": "Native serving pool maximum, or 'auto' for the rest of the native budget."
+        },
         "database_concurrency.native_pool_share": {
           "type": "integer",
           "namespace": "database_concurrency",
@@ -2350,7 +2383,7 @@
           "activation": "restart_required",
           "machineExport": false,
           "default": 2,
-          "description": "Maximum connections in each native PostgreSQL pool."
+          "description": "Ceiling for each native control pool and basis of the native budget."
         },
         "database_concurrency.pool_max_size": {
           "type": [
@@ -2374,6 +2407,16 @@
           "machineExport": false,
           "default": 1000,
           "description": "Milliseconds a returned pool connection may spend resetting before discard."
+        },
+        "database_concurrency.serve_pool_acquire_timeout_ms": {
+          "type": "integer",
+          "namespace": "database_concurrency",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Milliseconds the native serve pool may spend acquiring a connection."
         },
         "databases.falkordb.graph_min_score": {
           "type": "number",
@@ -2558,65 +2601,6 @@
           "default": true,
           "description": "Enable automated task expansion"
         },
-        "gobby-tasks.expansion.pattern_criteria.detection_keywords.{pattern}": {
-          "type": "array",
-          "namespace": "gobby-tasks",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": {
-            "refactoring": [
-              "refactor",
-              "refactoring",
-              "restructure",
-              "reorganize"
-            ],
-            "strangler-fig": [
-              "strangler fig",
-              "strangler-fig",
-              "strangler pattern",
-              "delegation pattern"
-            ],
-            "tdd": [
-              "tdd",
-              "test-driven",
-              "test driven",
-              "red-green",
-              "red green"
-            ]
-          },
-          "description": "Pattern name to list of keywords that trigger pattern detection in task descriptions.",
-          "pattern": "gobby-tasks.expansion.pattern_criteria.detection_keywords.{pattern}"
-        },
-        "gobby-tasks.expansion.pattern_criteria.patterns.{pattern}": {
-          "type": "array",
-          "namespace": "gobby-tasks",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": {
-            "refactoring": [
-              "All existing tests pass: `{unit_tests}`",
-              "No new type errors: `{type_check}`",
-              "No lint violations: `{lint}`"
-            ],
-            "strangler-fig": [
-              "Original import still works: `from {original_module} import {function}`",
-              "New import works: `from {new_module} import {function}`",
-              "Delegation exists: `grep -c 'from .{new_module} import' {original_file}` >= 1",
-              "No circular imports: `python -c 'from {original_module} import *'`"
-            ],
-            "tdd": [
-              "Tests written before implementation (verify git log order)",
-              "Tests initially fail (red phase)",
-              "Implementation makes tests pass (green phase)"
-            ]
-          },
-          "description": "Pattern name to list of validation criteria templates. Templates can use placeholders like {unit_tests}, {type_check}, {lint}.",
-          "pattern": "gobby-tasks.expansion.pattern_criteria.patterns.{pattern}"
-        },
         "gobby-tasks.expansion.profile": {
           "type": "string",
           "namespace": "gobby-tasks",
@@ -2639,6 +2623,26 @@
           "machineExport": false,
           "default": null,
           "description": "Path to custom user prompt template (e.g., 'expansion/user')"
+        },
+        "gobby-tasks.expansion.repository_context_file_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 16384,
+          "description": "Maximum UTF-8 bytes contributed by one repository source file to an expansion prompt"
+        },
+        "gobby-tasks.expansion.repository_context_total_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 65536,
+          "description": "Maximum combined source bytes contributed by repository files to an expansion prompt"
         },
         "gobby-tasks.expansion.system_prompt_path": {
           "type": [
@@ -2935,6 +2939,16 @@
           ],
           "description": "Common path prefixes that indicate a file path"
         },
+        "gobby-tasks.plan_file_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 8388608,
+          "description": "Maximum bytes the native plan reader accepts for one plan file"
+        },
         "gobby-tasks.show_result_on_create": {
           "type": "boolean",
           "namespace": "gobby-tasks",
@@ -3036,15 +3050,17 @@
           "default": [],
           "description": "List of webhook endpoint configurations",
           "fields": {
-            "name": {
-              "type": "string",
+            "can_block": {
+              "type": "boolean",
               "secrecy": "none",
-              "identity": false
+              "identity": false,
+              "default": false
             },
-            "url": {
-              "type": "string",
+            "enabled": {
+              "type": "boolean",
               "secrecy": "none",
-              "identity": false
+              "identity": false,
+              "default": true
             },
             "events": {
               "type": "array",
@@ -3052,17 +3068,22 @@
               "identity": false,
               "default": []
             },
+            "fail_closed": {
+              "type": "boolean",
+              "secrecy": "none",
+              "identity": false,
+              "default": false
+            },
             "headers": {
               "type": "object",
               "secrecy": "none",
               "identity": false,
               "default": []
             },
-            "timeout": {
-              "type": "number",
+            "name": {
+              "type": "string",
               "secrecy": "none",
-              "identity": false,
-              "default": 10.0
+              "identity": false
             },
             "retry_count": {
               "type": "integer",
@@ -3076,23 +3097,16 @@
               "identity": false,
               "default": 1.0
             },
-            "can_block": {
-              "type": "boolean",
+            "timeout": {
+              "type": "number",
               "secrecy": "none",
               "identity": false,
-              "default": false
+              "default": 10.0
             },
-            "fail_closed": {
-              "type": "boolean",
+            "url": {
+              "type": "string",
               "secrecy": "none",
-              "identity": false,
-              "default": false
-            },
-            "enabled": {
-              "type": "boolean",
-              "secrecy": "none",
-              "identity": false,
-              "default": true
+              "identity": false
             }
           }
         },
@@ -3152,17 +3166,6 @@
           "default": 9950,
           "description": "Default additionalContext character limit for hook injection. Claude Code / Agent SDK hard-truncates at 10K; keep the default slightly below that. Raise a provider override when its CLI limit grows."
         },
-        "hooks.additional_context_limits.{provider}": {
-          "type": "integer",
-          "namespace": "hooks",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": [],
-          "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
-          "pattern": "hooks.additional_context_limits.{provider}"
-        },
         "hooks.blocking_call_reserve": {
           "type": "number",
           "namespace": "hooks",
@@ -3182,6 +3185,16 @@
           "machineExport": false,
           "default": 16777216,
           "description": "Largest saved Claude MCP result, in bytes, that the native hook door reads back in place of its notice. A larger result keeps the notice."
+        },
+        "hooks.codex_thread_action_timeout_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Maximum duration in milliseconds for one Codex thread wake or stop action."
         },
         "hooks.codex_window_code_lifetime_seconds": {
           "type": "number",
@@ -3230,7 +3243,7 @@
           "visibility": "public",
           "activation": "live",
           "machineExport": false,
-          "default": 2.0,
+          "default": 8.0,
           "description": "Seconds the daemon looks for a Codex window code on the panes after the hook's answer went out. Python does not read it."
         },
         "hooks.compact_ghost_wait_seconds": {
@@ -3253,6 +3266,16 @@
           "default": 120.0,
           "description": "Seconds a prompt's submit record waits for a Python worker while none is serving. A typed wake with no submit record for this long raises the seat's attention item."
         },
+        "hooks.edit_claim_wait_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 250,
+          "description": "Milliseconds per attempt to hold a claimed task row for structured edit attribution in the native hook door. Each attempt is capped by the hook settlement cutoff."
+        },
         "hooks.grok_pending_message_selection": {
           "type": "integer",
           "namespace": "hooks",
@@ -3272,6 +3295,36 @@
           "machineExport": false,
           "default": 30.0,
           "description": "Seconds an AGY web chat tool hook waits beyond the 300-second approval hold. The hook client accepts at most 600 seconds in total. The limit AGY itself enforces changes only with the next gobby install."
+        },
+        "hooks.hook_inbox_barrier_budget_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5.0,
+          "description": "Seconds the native hook inbox barrier waits without progress."
+        },
+        "hooks.hook_inbox_barrier_hard_limit_seconds": {
+          "type": "number",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 60.0,
+          "description": "Maximum seconds the native hook inbox barrier waits even with progress."
+        },
+        "hooks.hook_inbox_barrier_poll_ms": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 50,
+          "description": "Milliseconds between native hook inbox barrier polls."
         },
         "hooks.inline_mcp_credential_ttl_seconds": {
           "type": "integer",
@@ -3363,6 +3416,46 @@
           "default": 120,
           "description": "Provider hook timeout in seconds emitted by supported installers."
         },
+        "hooks.quarantine_interval_seconds": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": true,
+          "default": 3600,
+          "description": "Seconds between node-local hook quarantine retention passes."
+        },
+        "hooks.quarantine_retention_seconds": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": true,
+          "default": 86400,
+          "description": "Age in seconds before node-local quarantined hook files can be pruned."
+        },
+        "hooks.quarantine_scan_limit": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": true,
+          "default": 100000,
+          "description": "Maximum entries examined per node-local hook quarantine retention pass."
+        },
+        "hooks.quarantine_sidecar_bytes": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": true,
+          "default": 65536,
+          "description": "Maximum sidecar bytes read for each node-local hook quarantine record."
+        },
         "hooks.terminal_probe_max_threads": {
           "type": "integer",
           "namespace": "hooks",
@@ -3392,6 +3485,26 @@
           "machineExport": false,
           "default": 1000,
           "description": "Milliseconds the front door waits to discard a request body its handler answered without reading, so the connection stays open for the next request. A body still arriving after this is dropped and its connection closed. Read at daemon start."
+        },
+        "hub_backup.volume_restart_health_seconds": {
+          "type": "integer",
+          "namespace": "hub_backup",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 120,
+          "description": "Seconds a managed service may take to become healthy after backup restart."
+        },
+        "hub_backup.volume_stop_grace_seconds": {
+          "type": "integer",
+          "namespace": "hub_backup",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 45,
+          "description": "Seconds Docker allows a managed service to stop before cold volume capture."
         },
         "import_mcp_server.candidates": {
           "type": [
@@ -3522,6 +3635,16 @@
           "machineExport": false,
           "default": 3,
           "description": "Deterministic KG failures allowed before a memory leaves the queue"
+        },
+        "logging.allow_audit_drain_margin_seconds": {
+          "type": "integer",
+          "namespace": "logging",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 3,
+          "description": "Extra seconds native shutdown waits beyond the rule allow audit deadline."
         },
         "logging.allow_audit_max_size_mb": {
           "type": "integer",
@@ -3773,17 +3896,6 @@
           "default": 30,
           "description": "Timeout in seconds for tool schema operations"
         },
-        "mcp_client_proxy.tool_timeouts.{tool}": {
-          "type": "number",
-          "namespace": "mcp_client_proxy",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": [],
-          "description": "Map of tool names to specific timeouts in seconds",
-          "pattern": "mcp_client_proxy.tool_timeouts.{tool}"
-        },
         "mcp_client_proxy.top_k": {
           "type": "integer",
           "namespace": "mcp_client_proxy",
@@ -3793,6 +3905,26 @@
           "machineExport": false,
           "default": 10,
           "description": "Default number of results to return for semantic search"
+        },
+        "mcp_discovery.failure_suggestion_timeout_ms": {
+          "type": "integer",
+          "namespace": "mcp_discovery",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5000,
+          "description": "Maximum time in milliseconds to produce a failure suggestion in native MCP discovery."
+        },
+        "mcp_discovery.vector_page_size": {
+          "type": "integer",
+          "namespace": "mcp_discovery",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 100,
+          "description": "Number of upstream vector results requested per page in native MCP discovery."
         },
         "mcp_exposure.mode": {
           "type": "string",
@@ -4440,6 +4572,26 @@
           "default": 10000,
           "description": "Maximum items to fetch when counting sessions/tasks for metrics. Set higher for large installs to avoid underreporting. Use 0 for unbounded (uses COUNT queries instead of list)."
         },
+        "node.enrollment_max_response_bytes": {
+          "type": "integer",
+          "namespace": "node",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 65536,
+          "description": "Maximum bytes accepted for a node enrollment response"
+        },
+        "node_checkouts.marker_max_bytes": {
+          "type": "integer",
+          "namespace": "node_checkouts",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum project marker bytes read when admitting a node checkout."
+        },
         "node_reports.max_pending_bytes_per_machine": {
           "type": "integer",
           "namespace": "node_reports",
@@ -4459,6 +4611,36 @@
           "machineExport": false,
           "default": 8388608,
           "description": "Largest node request body the hub reads, for run reports and checkout registrations; larger bodies get 413."
+        },
+        "node_reports.reconcile_initial_delay_seconds": {
+          "type": "integer",
+          "namespace": "node_reports",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 5,
+          "description": "Seconds before the hub's first native remote reconciliation pass."
+        },
+        "node_reports.reconcile_interval_seconds": {
+          "type": "integer",
+          "namespace": "node_reports",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Seconds between native remote reconciliation passes on the hub."
+        },
+        "node_reports.reconcile_stop_timeout_seconds": {
+          "type": "integer",
+          "namespace": "node_reports",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 5,
+          "description": "Seconds the hub waits for an exact stop reply during native reconciliation."
         },
         "pipelines.nesting_depth_limit": {
           "type": "integer",
@@ -4919,6 +5101,16 @@
           "default": null,
           "description": "Directory of Grok transcripts; unset uses ~/.grok/sessions"
         },
+        "session_lifecycle.liveness_poll_interval_seconds": {
+          "type": "integer",
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 30,
+          "description": "Seconds between native terminal session liveness checks"
+        },
         "session_lifecycle.stale_session_timeout_hours": {
           "type": "integer",
           "namespace": "session_lifecycle",
@@ -4961,6 +5153,24 @@
           "machineExport": false,
           "default": 5,
           "description": "How often to process pending transcripts (minutes)"
+        },
+        "session_lifecycle.wake_replay_delay.max_seconds": {
+          "type": "integer",
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 240
+        },
+        "session_lifecycle.wake_replay_delay.min_seconds": {
+          "type": "integer",
+          "namespace": "session_lifecycle",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 15
         },
         "session_lifecycle.workflow_audit_retention_days": {
           "type": "integer",
@@ -5087,143 +5297,6 @@
           "default": null,
           "description": "Override path for core skills (default: install/shared/skills/)"
         },
-        "skills.hubs.{hub}.{field}": {
-          "type": "object",
-          "namespace": "skills",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": {
-            "anthropic-skills": {
-              "type": "github-collection",
-              "base_url": null,
-              "repo": "anthropics/skills",
-              "branch": "main",
-              "path": "skills",
-              "auth_key_name": null,
-              "topic": "gobby-skill",
-              "auth_token_env": "GITHUB_TOKEN",
-              "cache_ttl_seconds": 1800
-            },
-            "claude-plugins": {
-              "type": "claude-plugins",
-              "base_url": "https://claude-plugins.dev",
-              "repo": null,
-              "branch": null,
-              "path": null,
-              "auth_key_name": null,
-              "topic": "gobby-skill",
-              "auth_token_env": "GITHUB_TOKEN",
-              "cache_ttl_seconds": 1800
-            },
-            "clawdhub": {
-              "type": "clawdhub",
-              "base_url": null,
-              "repo": null,
-              "branch": null,
-              "path": null,
-              "auth_key_name": null,
-              "topic": "gobby-skill",
-              "auth_token_env": "GITHUB_TOKEN",
-              "cache_ttl_seconds": 1800
-            },
-            "gobby-topic": {
-              "type": "github-topic",
-              "base_url": null,
-              "repo": null,
-              "branch": null,
-              "path": null,
-              "auth_key_name": null,
-              "topic": "gobby-skill",
-              "auth_token_env": "GITHUB_TOKEN",
-              "cache_ttl_seconds": 1800
-            },
-            "skillsmp": {
-              "type": "skillsmp",
-              "base_url": "https://skillsmp.com/api/v1",
-              "repo": null,
-              "branch": null,
-              "path": null,
-              "auth_key_name": "SKILLSMP_API_KEY",
-              "topic": "gobby-skill",
-              "auth_token_env": "GITHUB_TOKEN",
-              "cache_ttl_seconds": 1800
-            }
-          },
-          "description": "Configured skill hubs keyed by hub name",
-          "pattern": "skills.hubs.{hub}.{field}",
-          "fields": {
-            "type": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false
-            },
-            "base_url": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "repo": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "branch": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "path": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "auth_key_name": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "secrecy": "none",
-              "identity": false,
-              "default": null
-            },
-            "topic": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false,
-              "default": "gobby-skill"
-            },
-            "auth_token_env": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false,
-              "default": "GITHUB_TOKEN"
-            },
-            "cache_ttl_seconds": {
-              "type": "integer",
-              "secrecy": "none",
-              "identity": false,
-              "default": 1800
-            }
-          }
-        },
         "skills.inject_core_skills": {
           "type": "boolean",
           "namespace": "skills",
@@ -5286,17 +5359,6 @@
           "machineExport": false,
           "default": null,
           "description": "OTLP collector endpoint (e.g., http://localhost:4317)"
-        },
-        "telemetry.exporter.otlp_headers.{header}": {
-          "type": "string",
-          "namespace": "telemetry",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": [],
-          "description": "Headers for OTLP exporter (e.g., Authorization for LangWatch)",
-          "pattern": "telemetry.exporter.otlp_headers.{header}"
         },
         "telemetry.exporter.otlp_protocol": {
           "type": "string",
@@ -5766,6 +5828,12 @@
           "default": [],
           "description": "Per-tool approval policies (server/tool glob patterns)",
           "fields": {
+            "policy": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false,
+              "default": "always_ask"
+            },
             "server_pattern": {
               "type": "string",
               "secrecy": "none",
@@ -5777,12 +5845,6 @@
               "secrecy": "none",
               "identity": false,
               "default": "*"
-            },
-            "policy": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false,
-              "default": "always_ask"
             }
           }
         },
@@ -6203,6 +6265,42 @@
           "machineExport": false,
           "default": [],
           "fields": {
+            "bounded_inputs": {
+              "type": "boolean",
+              "secrecy": "none",
+              "identity": false,
+              "default": false
+            },
+            "categories": {
+              "type": "array",
+              "secrecy": "none",
+              "identity": false,
+              "default": []
+            },
+            "enabled": {
+              "type": "boolean",
+              "secrecy": "none",
+              "identity": false,
+              "default": true
+            },
+            "evidence_weakening_args_any": {
+              "type": "array",
+              "secrecy": "none",
+              "identity": false,
+              "default": []
+            },
+            "evidence_weakening_bare_args_after": {
+              "type": "array",
+              "secrecy": "none",
+              "identity": false,
+              "default": []
+            },
+            "forbidden_args_any": {
+              "type": "array",
+              "secrecy": "none",
+              "identity": false,
+              "default": []
+            },
             "id": {
               "type": "string",
               "secrecy": "none",
@@ -6213,25 +6311,13 @@
               "secrecy": "none",
               "identity": false
             },
-            "enabled": {
-              "type": "boolean",
-              "secrecy": "none",
-              "identity": false,
-              "default": true
-            },
             "languages": {
               "type": "array",
               "secrecy": "none",
               "identity": false,
               "default": []
             },
-            "bounded_inputs": {
-              "type": "boolean",
-              "secrecy": "none",
-              "identity": false,
-              "default": false
-            },
-            "categories": {
+            "non_executing_args_any": {
               "type": "array",
               "secrecy": "none",
               "identity": false,
@@ -6250,30 +6336,6 @@
               "default": []
             },
             "required_args_any": {
-              "type": "array",
-              "secrecy": "none",
-              "identity": false,
-              "default": []
-            },
-            "forbidden_args_any": {
-              "type": "array",
-              "secrecy": "none",
-              "identity": false,
-              "default": []
-            },
-            "non_executing_args_any": {
-              "type": "array",
-              "secrecy": "none",
-              "identity": false,
-              "default": []
-            },
-            "evidence_weakening_args_any": {
-              "type": "array",
-              "secrecy": "none",
-              "identity": false,
-              "default": []
-            },
-            "evidence_weakening_bare_args_after": {
               "type": "array",
               "secrecy": "none",
               "identity": false,
@@ -6331,10 +6393,22 @@
           "machineExport": false,
           "default": [],
           "fields": {
+            "delimiter": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false,
+              "default": "--"
+            },
             "id": {
               "type": "string",
               "secrecy": "none",
               "identity": false
+            },
+            "kind": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false,
+              "default": "prefix"
             },
             "label": {
               "type": "string",
@@ -6346,18 +6420,6 @@
               "secrecy": "none",
               "identity": false,
               "default": []
-            },
-            "kind": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false,
-              "default": "prefix"
-            },
-            "delimiter": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false,
-              "default": "--"
             },
             "strip_options_with_values": {
               "type": "array",
@@ -6392,17 +6454,6 @@
           "machineExport": false,
           "default": null,
           "description": "Command to run AI/automated code review (e.g., 'coderabbit review --ci')"
-        },
-        "verification_defaults.custom.{command}": {
-          "type": "string",
-          "namespace": "verification_defaults",
-          "secrecy": "none",
-          "visibility": "public",
-          "activation": "live",
-          "machineExport": false,
-          "default": [],
-          "description": "Custom verification commands (name -> command)",
-          "pattern": "verification_defaults.custom.{command}"
         },
         "verification_defaults.doc_tests": {
           "type": [
@@ -6515,22 +6566,23 @@
           "default": [],
           "description": "OpenAI-compatible audio capability bindings for audio_transcribe and audio_translate.",
           "fields": {
-            "provider": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": true
-            },
-            "url": {
-              "type": "string",
-              "secrecy": "none",
-              "identity": false
-            },
+            "api_key": "@secret@",
             "model": {
               "type": "string",
               "secrecy": "none",
               "identity": false
             },
-            "api_key": "@secret@",
+            "provider": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": true
+            },
+            "timeout_seconds": {
+              "type": "number",
+              "secrecy": "none",
+              "identity": false,
+              "default": 120.0
+            },
             "transcription_enabled": {
               "type": "boolean",
               "secrecy": "none",
@@ -6543,11 +6595,10 @@
               "identity": false,
               "default": true
             },
-            "timeout_seconds": {
-              "type": "number",
+            "url": {
+              "type": "string",
               "secrecy": "none",
-              "identity": false,
-              "default": 120.0
+              "identity": false
             }
           }
         },
@@ -6877,6 +6928,16 @@
           "default": "permissive",
           "description": "Sandbox strictness level for daemon-owned runtimes."
         },
+        "websocket.broadcast_queue_max_bytes": {
+          "type": "integer",
+          "namespace": "websocket",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "restart_required",
+          "machineExport": false,
+          "default": 67108864,
+          "description": "Charged byte budget for each native WebSocket queue, including queue overhead. An empty queue accepts one item within the ingress limit."
+        },
         "websocket.enabled": {
           "type": "boolean",
           "namespace": "websocket",
@@ -6999,6 +7060,366 @@
           "machineExport": false,
           "default": "~/.gobby/worktrees",
           "description": "Base directory for git worktrees (survives reboots, unlike /tmp)."
+        },
+        "gobby-daemon.node_release_manifest_max_bytes": {
+          "type": "integer",
+          "namespace": "gobby-daemon",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": 1048576,
+          "description": "Maximum bytes accepted for a node release manifest"
+        },
+        "node.service_command_timeout_seconds": {
+          "type": "integer",
+          "namespace": "node",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": true,
+          "default": 15,
+          "description": "Maximum seconds for one node setup service manager command"
+        },
+        "ai.generation.endpoints.{endpoint}.{field}": {
+          "type": "object",
+          "namespace": "ai.generation",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": [],
+          "description": "Named generation endpoints keyed by lowercase slug.",
+          "fields": {
+            "api_base": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false
+            },
+            "api_key": "@secret@",
+            "input_modalities": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "model": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false
+            },
+            "probed_json": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "probed_model": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "probed_tools": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "protocol": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false,
+              "default": "openai-compatible"
+            },
+            "tool_chat": {
+              "type": "boolean",
+              "secrecy": "none",
+              "identity": false,
+              "default": false
+            },
+            "wire_api": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false,
+              "default": "chat-completions"
+            }
+          },
+          "pattern": "ai.generation.endpoints.{endpoint}.{field}"
+        },
+        "ai.generation.profile_defaults.{profile}": {
+          "type": "array",
+          "namespace": "ai.generation",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": [],
+          "description": "Profile default candidate overrides keyed by feature profile.",
+          "pattern": "ai.generation.profile_defaults.{profile}"
+        },
+        "context_window_overrides.{model_match}": {
+          "type": "integer",
+          "namespace": "context_window_overrides",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": [],
+          "description": "Override context window sizes by model substring match (e.g., {'opus': 1000000})",
+          "pattern": "context_window_overrides.{model_match}"
+        },
+        "gobby-tasks.expansion.pattern_criteria.detection_keywords.{pattern}": {
+          "type": "array",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": {
+            "refactoring": [
+              "refactor",
+              "refactoring",
+              "restructure",
+              "reorganize"
+            ],
+            "strangler-fig": [
+              "strangler fig",
+              "strangler-fig",
+              "strangler pattern",
+              "delegation pattern"
+            ],
+            "tdd": [
+              "tdd",
+              "test-driven",
+              "test driven",
+              "red-green",
+              "red green"
+            ]
+          },
+          "description": "Pattern name to list of keywords that trigger pattern detection in task descriptions.",
+          "pattern": "gobby-tasks.expansion.pattern_criteria.detection_keywords.{pattern}"
+        },
+        "gobby-tasks.expansion.pattern_criteria.patterns.{pattern}": {
+          "type": "array",
+          "namespace": "gobby-tasks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": {
+            "refactoring": [
+              "All existing tests pass: `{unit_tests}`",
+              "No new type errors: `{type_check}`",
+              "No lint violations: `{lint}`"
+            ],
+            "strangler-fig": [
+              "Original import still works: `from {original_module} import {function}`",
+              "New import works: `from {new_module} import {function}`",
+              "Delegation exists: `grep -c 'from .{new_module} import' {original_file}` >= 1",
+              "No circular imports: `python -c 'from {original_module} import *'`"
+            ],
+            "tdd": [
+              "Tests written before implementation (verify git log order)",
+              "Tests initially fail (red phase)",
+              "Implementation makes tests pass (green phase)"
+            ]
+          },
+          "description": "Pattern name to list of validation criteria templates. Templates can use placeholders like {unit_tests}, {type_check}, {lint}.",
+          "pattern": "gobby-tasks.expansion.pattern_criteria.patterns.{pattern}"
+        },
+        "hooks.additional_context_limits.{provider}": {
+          "type": "integer",
+          "namespace": "hooks",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": [],
+          "description": "Per-provider additionalContext character limits keyed by session source (claude, grok, codex, droid, agy). Unset providers use additional_context_limit.",
+          "pattern": "hooks.additional_context_limits.{provider}"
+        },
+        "mcp_client_proxy.tool_timeouts.{tool}": {
+          "type": "number",
+          "namespace": "mcp_client_proxy",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": [],
+          "description": "Map of tool names to specific timeouts in seconds",
+          "pattern": "mcp_client_proxy.tool_timeouts.{tool}"
+        },
+        "skills.hubs.{hub}.{field}": {
+          "type": "object",
+          "namespace": "skills",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": {
+            "anthropic-skills": {
+              "auth_key_name": null,
+              "auth_token_env": "GITHUB_TOKEN",
+              "base_url": null,
+              "branch": "main",
+              "cache_ttl_seconds": 1800,
+              "path": "skills",
+              "repo": "anthropics/skills",
+              "topic": "gobby-skill",
+              "type": "github-collection"
+            },
+            "claude-plugins": {
+              "auth_key_name": null,
+              "auth_token_env": "GITHUB_TOKEN",
+              "base_url": "https://claude-plugins.dev",
+              "branch": null,
+              "cache_ttl_seconds": 1800,
+              "path": null,
+              "repo": null,
+              "topic": "gobby-skill",
+              "type": "claude-plugins"
+            },
+            "clawdhub": {
+              "auth_key_name": null,
+              "auth_token_env": "GITHUB_TOKEN",
+              "base_url": null,
+              "branch": null,
+              "cache_ttl_seconds": 1800,
+              "path": null,
+              "repo": null,
+              "topic": "gobby-skill",
+              "type": "clawdhub"
+            },
+            "gobby-topic": {
+              "auth_key_name": null,
+              "auth_token_env": "GITHUB_TOKEN",
+              "base_url": null,
+              "branch": null,
+              "cache_ttl_seconds": 1800,
+              "path": null,
+              "repo": null,
+              "topic": "gobby-skill",
+              "type": "github-topic"
+            },
+            "skillsmp": {
+              "auth_key_name": "SKILLSMP_API_KEY",
+              "auth_token_env": "GITHUB_TOKEN",
+              "base_url": "https://skillsmp.com/api/v1",
+              "branch": null,
+              "cache_ttl_seconds": 1800,
+              "path": null,
+              "repo": null,
+              "topic": "gobby-skill",
+              "type": "skillsmp"
+            }
+          },
+          "description": "Configured skill hubs keyed by hub name",
+          "fields": {
+            "auth_key_name": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "auth_token_env": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false,
+              "default": "GITHUB_TOKEN"
+            },
+            "base_url": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "branch": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "cache_ttl_seconds": {
+              "type": "integer",
+              "secrecy": "none",
+              "identity": false,
+              "default": 1800
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "repo": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "secrecy": "none",
+              "identity": false,
+              "default": null
+            },
+            "topic": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false,
+              "default": "gobby-skill"
+            },
+            "type": {
+              "type": "string",
+              "secrecy": "none",
+              "identity": false
+            }
+          },
+          "pattern": "skills.hubs.{hub}.{field}"
+        },
+        "telemetry.exporter.otlp_headers.{header}": {
+          "type": "string",
+          "namespace": "telemetry",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": [],
+          "description": "Headers for OTLP exporter (e.g., Authorization for LangWatch)",
+          "pattern": "telemetry.exporter.otlp_headers.{header}"
+        },
+        "verification_defaults.custom.{command}": {
+          "type": "string",
+          "namespace": "verification_defaults",
+          "secrecy": "none",
+          "visibility": "public",
+          "activation": "live",
+          "machineExport": false,
+          "default": [],
+          "description": "Custom verification commands (name -> command)",
+          "pattern": "verification_defaults.custom.{command}"
         }
       }
     }

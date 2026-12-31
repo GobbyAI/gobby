@@ -112,15 +112,36 @@ def _issue_on(
     execution_id: UUID,
     password: str,
 ) -> tuple[str, int]:
-    row = _as_runtime(
-        conn,
-        f"""
-        SELECT * FROM {AUTH_SCHEMA}.issue_principal(
-            %s, 'agent_run', %s, %s, %s, NOW() + INTERVAL '30 minutes', %s
+    """Issue to the run named by the execution; the session keeps its own run afterwards."""
+    if execution_id != agent_run_id:
+        conn.execute(
+            """
+            INSERT INTO public.agent_runs (id, parent_session_id, machine_id, provider, prompt)
+            VALUES (%s, %s, %s, 'codex', 'authorization fixture')
+            ON CONFLICT (id) DO NOTHING
+            """,
+            (execution_id, session_id, machine_id),
         )
-        """,
-        (execution_id, session_id, agent_run_id, machine_id, password),
-    )
+        conn.execute(
+            "UPDATE public.sessions SET agent_run_id = %s WHERE id = %s",
+            (execution_id, session_id),
+        )
+    try:
+        row = _as_runtime(
+            conn,
+            f"""
+            SELECT * FROM {AUTH_SCHEMA}.issue_principal(
+                %s, 'agent_run', %s, %s, %s, NOW() + INTERVAL '30 minutes', %s
+            )
+            """,
+            (execution_id, session_id, execution_id, machine_id, password),
+        )
+    finally:
+        if execution_id != agent_run_id:
+            conn.execute(
+                "UPDATE public.sessions SET agent_run_id = %s WHERE id = %s",
+                (agent_run_id, session_id),
+            )
     return str(row[0]), int(row[1])
 
 
@@ -289,8 +310,8 @@ def _cleanup(conn: psycopg.Connection[Any], fixture: AuthorizationFixture) -> No
         (fixture.machine_id, fixture.other_machine_id),
     )
     conn.execute(
-        "DELETE FROM public.agent_runs WHERE id IN (%s, %s)",
-        (fixture.agent_run_id, fixture.other_agent_run_id),
+        "DELETE FROM public.agent_runs WHERE parent_session_id IN (%s, %s)",
+        (fixture.session_id, fixture.other_session_id),
     )
     conn.execute(
         "DELETE FROM public.sessions WHERE id IN (%s, %s)",
@@ -1055,17 +1076,27 @@ def test_crafted_missing_expired_and_duplicate_issue_inputs_are_rejected(
                 (
                     f"SELECT * FROM {AUTH_SCHEMA}.issue_principal(%s, 'agent_run', %s, %s, %s, "
                     "NOW() + INTERVAL '5 minutes', 'password')",
-                    (uuid4(), uuid4(), fixture.agent_run_id, fixture.machine_id),
+                    (fixture.agent_run_id, uuid4(), fixture.agent_run_id, fixture.machine_id),
                 ),
                 (
                     f"SELECT * FROM {AUTH_SCHEMA}.issue_principal(%s, 'crafted-owner', %s, %s, %s, "
                     "NOW() + INTERVAL '5 minutes', 'password')",
-                    (uuid4(), fixture.session_id, fixture.agent_run_id, fixture.machine_id),
+                    (
+                        fixture.agent_run_id,
+                        fixture.session_id,
+                        fixture.agent_run_id,
+                        fixture.machine_id,
+                    ),
                 ),
                 (
                     f"SELECT * FROM {AUTH_SCHEMA}.issue_principal(%s, 'agent_run', %s, %s, %s, "
                     "NOW() - INTERVAL '1 second', 'password')",
-                    (uuid4(), fixture.session_id, fixture.agent_run_id, fixture.machine_id),
+                    (
+                        fixture.agent_run_id,
+                        fixture.session_id,
+                        fixture.agent_run_id,
+                        fixture.machine_id,
+                    ),
                 ),
                 (
                     f"SELECT * FROM {AUTH_SCHEMA}.issue_principal(%s, 'agent_run', %s, %s, %s, "
@@ -1073,7 +1104,7 @@ def test_crafted_missing_expired_and_duplicate_issue_inputs_are_rejected(
                     (
                         fixture.execution_id,
                         fixture.session_id,
-                        fixture.agent_run_id,
+                        fixture.execution_id,
                         fixture.machine_id,
                     ),
                 ),
@@ -1099,7 +1130,7 @@ def test_daemon_registry_and_principal_lifetime_bound_are_enforced(
     authorization_fixture: AuthorizationFixture,
 ) -> None:
     fixture = authorization_fixture
-    execution_id = uuid4()
+    execution_id = fixture.agent_run_id
     with psycopg.connect(fixture.database_url, autocommit=True) as admin:
         registered = _as_runtime(
             admin,

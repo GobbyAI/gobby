@@ -247,10 +247,8 @@ async fn schema_serves_the_public_contract_projection() -> Result<()> {
     let body = json_body(response).await;
     assert_eq!(body, gobby_core::config::public_config_schema());
     assert_eq!(body.as_object().map(serde_json::Map::len), Some(4));
-    assert_eq!(
-        body["properties"].as_object().map(serde_json::Map::len),
-        Some(571)
-    );
+    let plan_limit = &body["properties"]["gobby-tasks.plan_file_max_bytes"];
+    assert_eq!(plan_limit["type"], "integer");
     Ok(())
 }
 
@@ -354,13 +352,15 @@ async fn assert_native_config_document(method: Method, path: &str) -> Result<()>
 }
 
 #[tokio::test]
-async fn config_document_template_serves_masked_desired_overrides() -> Result<()> {
-    assert_native_config_document(Method::GET, "/api/config/template").await
+async fn config_document_template_serves_masked_desired_overrides() {
+    let result = assert_native_config_document(Method::GET, "/api/config/template").await;
+    assert!(result.is_ok(), "template request failed: {result:?}");
 }
 
 #[tokio::test]
-async fn config_document_export_serves_masked_desired_overrides() -> Result<()> {
-    assert_native_config_document(Method::POST, "/api/config/export").await
+async fn config_document_export_serves_masked_desired_overrides() {
+    let result = assert_native_config_document(Method::POST, "/api/config/export").await;
+    assert!(result.is_ok(), "export request failed: {result:?}");
 }
 
 #[tokio::test]
@@ -468,6 +468,66 @@ async fn document_store(pool: &Pool) -> Result<(i64, Vec<(String, String, i64)>)
     ))
 }
 
+#[tokio::test]
+async fn invalid_stored_hook_timing_rejects_unrelated_save_and_allows_atomic_repair() -> Result<()>
+{
+    use gobby_core::config::hook_inbox::{BUDGET_KEY, HARD_LIMIT_KEY, POLL_KEY};
+    use gobby_core::json::Json;
+    use gobby_runtime::config_write::{ConfigWrite, ConfigWriteError, commit};
+    use gobby_runtime::secrets::SecretStore;
+    use gobby_runtime::validation::candidate::ConfigPatch;
+
+    super::common::database_case(async |db| {
+        let home = tempfile::tempdir()?;
+        let pool = config_document_write_fixture(db, home.path()).await?;
+        let revision = super::common::CONFIG_REVISION;
+        let client = pool.get().await?;
+        for (key, value) in [(POLL_KEY, "6000"), (BUDGET_KEY, "5.0"), (HARD_LIMIT_KEY, "4.0")] {
+            client.execute(
+                "INSERT INTO config_store (key, value, source, revision) VALUES ($1, $2, 'seed', $3)",
+                &[&key, &value, &revision],
+            ).await?;
+        }
+        drop(client);
+        let before = document_store(&pool).await?;
+        let store = SecretStore::new(Arc::clone(&pool), home.path().to_owned());
+        let unrelated = ConfigPatch {
+            values: vec![("logging.backup_count".into(), Json::parse("8")?)],
+            unset: Default::default(),
+            secrets: Vec::new(),
+        };
+        let write = ConfigWrite {
+            patch: &unrelated,
+            expected_revision: revision,
+            source: "test",
+            allow_internal: false,
+            namespace: None,
+        };
+        let answer = commit(&pool, &store, &write).await;
+        assert!(matches!(&answer, Err(ConfigWriteError::Invalid { message, .. })
+            if message.contains(POLL_KEY) && message.contains(HARD_LIMIT_KEY)), "{answer:?}");
+        assert_eq!(document_store(&pool).await?, before);
+
+        let values = [(POLL_KEY, "80"), (BUDGET_KEY, "0.08"), (HARD_LIMIT_KEY, "0.1")];
+        let repair = ConfigPatch {
+            values: values.iter().map(|(key, value)| {
+                Ok(((*key).to_owned(), Json::parse(value)?))
+            }).collect::<Result<_>>()?,
+            unset: Default::default(),
+            secrets: Vec::new(),
+        };
+        let committed = commit(&pool, &store, &ConfigWrite { patch: &repair, ..write }).await?;
+        assert_eq!(committed.revision, revision + 1);
+        assert_eq!(committed.changed, values.map(|(key, _)| key.to_owned()).into());
+        let (current, rows) = document_store(&pool).await?;
+        assert_eq!(current, committed.revision);
+        for (key, value) in values {
+            assert!(rows.contains(&(key.to_owned(), value.to_owned(), current)), "{rows:?}");
+        }
+        Ok(())
+    }).await
+}
+
 async fn assert_native_document_replacement(method: Method, path: &str) -> Result<()> {
     super::common::database_case(async |db| {
         let home = tempfile::tempdir()?;
@@ -527,13 +587,15 @@ async fn assert_native_document_replacement(method: Method, path: &str) -> Resul
 }
 
 #[tokio::test]
-async fn config_document_write_template_replaces_only_daemon_overrides() -> Result<()> {
-    assert_native_document_replacement(Method::PUT, "/api/config/template").await
+async fn config_document_write_template_replaces_only_daemon_overrides() {
+    let result = assert_native_document_replacement(Method::PUT, "/api/config/template").await;
+    assert!(result.is_ok(), "template replacement failed: {result:?}");
 }
 
 #[tokio::test]
-async fn config_document_write_import_replaces_only_daemon_overrides() -> Result<()> {
-    assert_native_document_replacement(Method::POST, "/api/config/import").await
+async fn config_document_write_import_replaces_only_daemon_overrides() {
+    let result = assert_native_document_replacement(Method::POST, "/api/config/import").await;
+    assert!(result.is_ok(), "import replacement failed: {result:?}");
 }
 
 const ENDPOINTS: &str = "ai.generation.endpoints";

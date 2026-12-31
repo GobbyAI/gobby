@@ -15,6 +15,46 @@ class ChannelDefaults(BaseModel):
     retention_days: int = 90
 
 
+class OutboundAttachmentLimits(BaseModel):
+    """Byte limits for outbound attachments in the native sender."""
+
+    default: int = Field(
+        default=25 * 1024**2,
+        ge=1,
+        description="Outbound attachment size limit in bytes for other platforms",
+    )
+    discord: int = Field(
+        default=25 * 1024**2,
+        ge=1,
+        description="Outbound attachment size limit in bytes for Discord",
+    )
+    email: int = Field(
+        default=25 * 1024**2,
+        ge=1,
+        description="Outbound attachment size limit in bytes for email",
+    )
+    slack: int = Field(
+        default=1024**3,
+        ge=1,
+        description="Outbound attachment size limit in bytes for Slack",
+    )
+    sms: int = Field(
+        default=5 * 1024**2,
+        ge=1,
+        description="Outbound attachment size limit in bytes for SMS",
+    )
+    teams: int = Field(
+        default=250 * 1024**2,
+        ge=1,
+        description="Outbound attachment size limit in bytes for Teams",
+    )
+    telegram: int = Field(
+        default=50 * 1024**2,
+        ge=1,
+        description="Outbound attachment size limit in bytes for Telegram",
+    )
+
+
 class CommunicationsConfig(BaseModel):
     """Configuration for the communications framework."""
 
@@ -23,6 +63,21 @@ class CommunicationsConfig(BaseModel):
     channel_defaults: ChannelDefaults = Field(default_factory=ChannelDefaults)
     auto_create_sessions: bool = True
     operator_alert_channel: str = ""
+    outbound_attachment_limits: OutboundAttachmentLimits = Field(
+        default_factory=OutboundAttachmentLimits
+    )
+    retention_days: int = Field(
+        default=30,
+        ge=1,
+        le=3650,
+        description="Days the native retention pass keeps communications messages and attachments",
+    )
+    retention_batch_limit: int = Field(
+        default=500,
+        ge=1,
+        le=500,
+        description="Maximum messages and maximum orphan attachments removed per native retention pass",
+    )
     attachment_max_bytes: int = Field(
         default=65536,
         ge=1,

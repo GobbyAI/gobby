@@ -35,6 +35,7 @@ use uuid::Uuid;
 mod adoption;
 #[path = "agent_effects/expiry_safety.rs"]
 mod expiry_safety;
+mod node_workspaces;
 #[cfg(unix)]
 mod retirement;
 
@@ -98,7 +99,9 @@ impl MachineEffects for AgentEffects {
                 WorkspaceMode::Clone => "clone",
             };
             let frame: wire::CommandFrame = serde_json::from_value(json!({"type":"command","v":wire::CONTRACT_VERSION,"request_id":id,"command":"workspace.remove","payload":{"project_id":request.project_id,"mode":mode,"path":request.path,"branch_name":request.branch_name,"source_root":request.source_root,"force":request.force,"force_delete_branch":request.force_delete_branch,"merged_into":request.merged_into}})).map_err(|_| failure("invalid_request", Some(DeliveryStage::None)))?;
-            match tokio::time::timeout(Duration::from_secs(30), sender.request(id, frame)).await {
+            match tokio::time::timeout(node_workspaces::REPLY_TIMEOUT, sender.request(id, frame))
+                .await
+            {
                 Ok(Some(wire::ReplyFrame::Ok(reply))) => match reply.result {
                     wire::ReplyResult::Remove(result) => Ok(match result.outcome {
                         wire::RemoveOutcome::Removed => RemoveOutcome::Removed,
@@ -219,11 +222,11 @@ impl MachineEffects for AgentEffects {
     }
     fn workspace_merge(
         &self,
-        _machine: Uuid,
-        _request: WorkspaceMerge,
+        machine: Uuid,
+        request: WorkspaceMerge,
     ) -> BoxFut<'_, Result<MergeOutcome, EffectFailure>> {
-        // Checkpoint 3 binds the workspace merge rows.
-        Box::pin(async { Err(failure("effect_not_bound", Some(DeliveryStage::None))) })
+        let registry = self.nodes.as_ref().map(|nodes| &nodes.registry);
+        Box::pin(node_workspaces::merge(registry, machine, request))
     }
     fn checkout_status(
         &self,
@@ -404,12 +407,9 @@ fn remove_local(
     }
     // Admit the expiry Git view before running any ordinary Git command.
     if let Some(deadline) = deadline
-        && expiry_safety::merge_proof(request, deadline).is_none()
+        && let Err(refusal) = expiry_safety::merge_proof(request, deadline)
     {
-        return refused(
-            "Cannot prove that all checkout work is saved and merged",
-            "checkout_expiry_unproven",
-        );
+        return refusal.outcome();
     }
     let outcome = if request.mode == WorkspaceMode::Clone {
         remove_clone(
@@ -524,12 +524,8 @@ fn expiry_removal_guard(
     request: &LocalWorkspaceRemove,
     deadline: Instant,
 ) -> Result<expiry_safety::MergeProof, LocalRemoveOutcome> {
-    let Some(proof) = expiry_safety::merge_proof(request, deadline) else {
-        return Err(refused(
-            "Cannot prove that all checkout work is saved and merged",
-            "checkout_expiry_unproven",
-        ));
-    };
+    let proof = expiry_safety::merge_proof(request, deadline)
+        .map_err(expiry_safety::MergeRefusal::outcome)?;
     if !expiry_safety::cwd_unoccupied(&request.path, deadline) {
         return Err(refused(
             "A live process is using the worktree",

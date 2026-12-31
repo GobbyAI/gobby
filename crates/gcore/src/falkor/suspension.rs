@@ -499,8 +499,8 @@ impl<S: SuspensionStore + Send + 'static> Heartbeat<S> {
                             // A failed command may leave a reply on the socket. Even a later
                             // successful refresh cannot prove that it is safe for cleanup.
                             reusable = false;
-                            log::warn!(
-                                "snapshot suspension heartbeat could not refresh {holder}: {error:#}"
+                            tracing::warn!(
+                                "snapshot suspension heartbeat could not refresh holder"
                             );
                             *slot = Some(format!("{error:#}"));
                         }
@@ -529,7 +529,7 @@ impl<S: SuspensionStore + Send + 'static> Heartbeat<S> {
         match self.handle.join() {
             Ok(store) => store,
             Err(_) => {
-                log::warn!("snapshot suspension heartbeat thread panicked");
+                tracing::warn!("snapshot suspension heartbeat thread panicked");
                 None
             }
         }
@@ -727,30 +727,25 @@ impl<S: SuspensionStore + Send + 'static> Drop for SnapshotSuspension<S> {
             (&mut bounded.store, Some(bounded.cleanup))
         } else if self.deferred {
             let Some(store) = heartbeat_store.as_mut() else {
-                log::warn!(
-                    "snapshot suspension has no clean connection for holder {}",
-                    self.holder
-                );
+                tracing::warn!("snapshot suspension has no clean connection for holder");
                 return;
             };
             (store, None)
         } else {
             (&mut self.store, None)
         };
-        if let Err(error) = store
+        if store
             .limit_socket(cleanup_deadline)
             .and_then(|()| store.delete_holder(&self.holder))
+            .is_err()
         {
-            log::warn!(
-                "snapshot suspension could not delete holder {}: {error:#}",
-                self.holder
-            );
+            tracing::warn!("snapshot suspension could not delete holder");
             if cleanup_deadline.is_some() || self.deferred {
                 return; // The cleanup connection may now have an outstanding reply, too.
             }
         }
-        if let Err(error) = store.restore_if_unheld_before(cleanup_deadline) {
-            log::warn!("snapshot suspension could not restore the save schedule: {error:#}");
+        if store.restore_if_unheld_before(cleanup_deadline).is_err() {
+            tracing::warn!("snapshot suspension could not restore the save schedule");
         }
     }
 }

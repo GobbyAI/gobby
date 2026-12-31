@@ -1,4 +1,4 @@
-//! Public config schema and effective reads over Python's published active configuration.
+//! Public config schema and effective reads over the published active configuration.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -12,7 +12,7 @@ use gobby_core::config::{is_machine_config_key, is_secret_reference_key};
 use gobby_core::grant::deployment_token;
 use gobby_core::json::{Json, PYTHON, dumps};
 use gobby_core::postgres_pool::Pool;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::RuntimeState;
@@ -23,8 +23,8 @@ pub struct ActiveState {
     pub document: StateDocument,
 }
 
-/// Python's `config_active_state.state` document. Unknown keys are ignored.
-#[derive(Deserialize)]
+/// The Python-compatible publication document. Unknown keys are ignored on read.
+#[derive(Clone, Deserialize, Serialize)]
 pub struct StateDocument {
     pub desired_values: Map<String, Value>,
     pub active_values: Map<String, Value>,
@@ -35,21 +35,21 @@ pub struct StateDocument {
     pub active_bindings: BTreeMap<String, SealedBinding>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct FailedLiveKey {
     pub revision: i64,
     pub subscriber: String,
 }
 
 /// A secret binding, kept sealed until a caller opens it.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct SealedBinding {
     pub reference: String,
     pub fingerprint: String,
     pub sealed: Option<String>,
 }
 
-/// The deployment's published state, or `None` before Python has published it.
+/// The deployment's published state, or `None` before initial publication.
 pub async fn active_state(
     pool: &Pool,
     token: &str,

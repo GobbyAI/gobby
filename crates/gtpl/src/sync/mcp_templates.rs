@@ -29,6 +29,7 @@ pub struct McpTemplateExpansion {
     pub config: McpTemplateConfig,
     pub description: String,
     pub values: BTreeMap<String, String>,
+    pub missing_secrets: Vec<String>,
 }
 
 /// Expand an enabled template from the instance scope or the shared global scope.
@@ -142,10 +143,8 @@ pub async fn sync_bundled_mcp_templates(
         .await
 }
 
-pub(super) async fn sync_embedded_mcp_templates(
-    pool: &Pool,
-    shared_root: &Path,
-) -> McpTemplateSyncReport {
+/// Publish the embedded server templates. `shared_root` is stored as provenance and never read.
+pub async fn sync_embedded_mcp_templates(pool: &Pool, shared_root: &Path) -> McpTemplateSyncReport {
     let fence = FenceCapture::current().unwrap_or_else(|| pool.capture_fence());
     let mut assets: Vec<_> = BUNDLED.under(MCP_TEMPLATES_ROOT).collect();
     assets.sort_by_key(|(key, _)| *key);
@@ -230,7 +229,8 @@ pub async fn refresh_native_registry_instances(
     instances::refresh(pool, store, instances::RefreshMode::NativeRegistry).await
 }
 
-fn collect_yaml(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// Adds the `.yaml` files under `directory`, without anything named `deprecated`.
+pub fn collect_yaml(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
     if !directory.metadata()?.is_dir() {
         return Ok(());
     }

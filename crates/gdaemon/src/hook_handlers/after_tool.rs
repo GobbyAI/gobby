@@ -13,6 +13,11 @@ use gobby_workflows::{
 };
 use serde_json::{Map, Value};
 
+pub enum FileMutationOutcome {
+    Completed,
+    ClaimUnsettled,
+}
+
 /// One method per `handle_after_tool` step. A port owns the gates Python reads from its
 /// managers (no session manager, no database) and the guards inside Python's helpers.
 pub trait AfterToolPorts: Sync {
@@ -26,13 +31,14 @@ pub trait AfterToolPorts: Sync {
         session_id: &str,
     ) -> impl Future<Output = Result<(), HandlerError>> + Send;
 
-    /// `_record_autonomous_tool_progress` (`_tool.py:475`); Python's helper logs its failures.
+    /// `_record_autonomous_tool_progress` (`_tool.py:475`). Python's helper logs its failures; here
+    /// one fails the hook after its later steps, so that a replay records the completion.
     fn record_tool_progress(
         &self,
         event: &HookEvent,
         session_id: &str,
         tool_name: &str,
-    ) -> impl Future<Output = ()> + Send;
+    ) -> impl Future<Output = Result<(), HandlerError>> + Send;
 
     /// `schedule_terminal_handoff_delivery`.
     fn schedule_handoff_delivery(
@@ -71,7 +77,7 @@ pub trait AfterToolPorts: Sync {
         event: &HookEvent,
         session_id: &str,
         is_canonical_edit: bool,
-    ) -> impl Future<Output = Result<(), HandlerError>> + Send;
+    ) -> impl Future<Output = Result<FileMutationOutcome, HandlerError>> + Send;
 
     /// `_adopt_shell_writes`.
     fn adopt_shell_writes(
@@ -138,11 +144,19 @@ pub async fn after_tool(
         .unwrap_or("unknown")
         .to_owned();
     let wrapper_echo = is_wrapper_echo(&event.data);
+    let mut response = HookResponse::default();
     if let Some(session_id) = text(&event.metadata, "_platform_session_id").map(str::to_owned) {
-        settle(event, ports, &session_id, &tool_name, wrapper_echo).await?;
+        settle(
+            event,
+            ports,
+            &session_id,
+            &tool_name,
+            wrapper_echo,
+            &mut response,
+        )
+        .await?;
     }
 
-    let mut response = HookResponse::default();
     if !tool_name.starts_with("mcp__gobby__") && !wrapper_echo {
         // Python's nested `.get` defaults: the first present key wins, a null included.
         let output = ["tool_output", "tool_response", "tool_result"]
@@ -182,6 +196,7 @@ async fn settle(
     session_id: &str,
     tool_name: &str,
     wrapper_echo: bool,
+    response: &mut HookResponse,
 ) -> Result<(), HandlerError> {
     let failed = flag(&event.metadata, "is_failure");
     ports.resume_turn(event, session_id).await;
@@ -191,7 +206,7 @@ async fn settle(
             ports.track_tool_outcome(event, session_id).await,
         );
     }
-    ports
+    let recorded = ports
         .record_tool_progress(event, session_id, tool_name)
         .await;
     logged(
@@ -240,12 +255,21 @@ async fn settle(
         }
     }
     if !failed && !pending && edit {
-        logged(
-            "record file mutation",
-            ports
-                .record_file_mutation(event, session_id, canonical_edit)
-                .await,
-        );
+        match ports
+            .record_file_mutation(event, session_id, canonical_edit)
+            .await
+        {
+            Ok(FileMutationOutcome::Completed) => {}
+            Ok(FileMutationOutcome::ClaimUnsettled) => response.add_context(
+                [(
+                    "edit-attribution".to_owned(),
+                    "The file changed. Gobby could not safely record its task attribution in time."
+                        .to_owned(),
+                )],
+                false,
+            ),
+            Err(error) => logged("record file mutation", Err(error)),
+        }
     }
     if bash && outcome.is_ok() {
         outcome = ports
@@ -312,7 +336,7 @@ async fn settle(
         }
     }
     ports.complete_task_bindings(event, session_id).await?;
-    outcome.and(released)
+    outcome.and(released).and(recorded)
 }
 
 /// `tool_execution_id` (`events.py:193`): the wrapped verification id, else the request id.

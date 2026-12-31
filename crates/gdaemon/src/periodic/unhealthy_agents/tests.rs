@@ -2,12 +2,16 @@
 //! reconcile op it calls after each pass (#26965 A1). No row touches a database: the pool is
 //! built without connecting, and each pass is a scripted future.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use gobby_agents::attention::AttentionStore;
 use gobby_agents::capture::RunTerminal;
 use gobby_agents::runs::RunReadError;
+use gobby_agents::runs::completion::{CompletionDelivery, CompletionHandoff, CompletionRefusal};
 use gobby_agents::spawn_occupancy::{SpawnClaim, SpawnOccupancy, SpawnResource};
 use gobby_agents::unhealthy::{DeadTerminal, SweepPass, UnhealthyPorts};
 use gobby_core::family::{ConfigEpoch, ContextParts, Extensions, FamilyContext, config_channel};
@@ -29,6 +33,7 @@ use crate::lifecycle::worker_ops::tests::{
     Answer, FakeWorker, Loss, Rig, call_around_loss, leased_pool, rig,
 };
 use crate::periodic::natives::NativeContext;
+use crate::run_cleanup::RunCleanup;
 use crate::workspace_effects::owners::CoexistingOwners;
 
 const RUN: Uuid = Uuid::from_u128(0x5139_0001);
@@ -60,6 +65,36 @@ pub(crate) fn sweep_host() -> SweepHost {
     }
 }
 
+/// A delivery a construction row never hands a run to.
+struct UnusedDelivery;
+
+impl CompletionDelivery for UnusedDelivery {
+    fn deliver_completion(
+        &self,
+        _: CompletionHandoff,
+    ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
+        unreachable!("a construction row never sweeps")
+    }
+}
+
+pub(crate) fn run_cleanup(
+    pool: &Arc<Pool>,
+    home: &Path,
+    delivery: Arc<dyn CompletionDelivery>,
+) -> RunCleanup {
+    let attention = AttentionStore::new(
+        Arc::clone(pool),
+        || (Utc::now(), Instant::now()),
+        |_| Box::pin(async {}),
+    );
+    RunCleanup::new(
+        Arc::clone(pool),
+        Arc::new(attention),
+        delivery,
+        home.to_owned(),
+    )
+}
+
 /// What a lease gives the step's constructor. Each flag leaves one input out.
 #[derive(Clone, Copy)]
 pub(crate) struct Inputs {
@@ -67,6 +102,7 @@ pub(crate) struct Inputs {
     pub(crate) armed: bool,
     pub(crate) family: bool,
     pub(crate) host: bool,
+    pub(crate) cleanup: bool,
     pub(crate) machine_id: bool,
     pub(crate) worker_ops: bool,
 }
@@ -77,6 +113,7 @@ impl Inputs {
         armed: true,
         family: true,
         host: true,
+        cleanup: true,
         machine_id: true,
         worker_ops: true,
     };
@@ -117,6 +154,9 @@ impl SweepLease {
         let mut extensions = Extensions::new();
         if inputs.host {
             extensions.insert(sweep_host());
+        }
+        if inputs.cleanup {
+            extensions.insert(run_cleanup(&pool, home.path(), Arc::new(UnusedDelivery)));
         }
         if inputs.worker_ops {
             extensions.insert(WorkerOps::<WorkerLink>::new(watch::channel(None).1));
@@ -199,6 +239,13 @@ fn the_step_refuses_a_lease_missing_any_other_input() {
             "no sweep host",
             Inputs {
                 host: false,
+                ..Inputs::ALL
+            },
+        ),
+        (
+            "no run cleanup",
+            Inputs {
+                cleanup: false,
                 ..Inputs::ALL
             },
         ),
@@ -352,6 +399,7 @@ async fn runs_whose_check_failed_leave_the_step_ok_and_the_reconcile_still_runs(
             ended: Vec::new(),
             unanswered: vec![OTHER_RUN],
             failed: vec![(RUN, "stop")],
+            ..SweepPass::default()
         })
     };
 

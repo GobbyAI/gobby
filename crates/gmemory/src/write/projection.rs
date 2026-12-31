@@ -10,7 +10,9 @@ use std::{
 
 use gobby_core::{
     config::QdrantConfig,
-    embedding_generation::{EmbeddingGenerationState, ProjectionSourceKind, ServingGeneration},
+    embedding_generation::{
+        EmbeddingGenerationState, EmbeddingServingSlot, ProjectionSourceKind, ServingGeneration,
+    },
     family::ConfigEpoch,
     postgres_pool::{DedicatedSession, FenceCapture, Pool, Transaction, TransactionError},
     project_fence::ProjectWriteFence,
@@ -26,6 +28,7 @@ use super::{
 };
 use crate::{
     config::{CrossrefSettings, GraphRead, SearchSettings},
+    mcp::surface::class,
     search::{embed, remove_memory_node},
     store::{MemoryStore, Result, StoreError},
 };
@@ -133,7 +136,15 @@ pub(crate) enum VectorRepairError {
 
 /// Repair a live vector using the same admitted writes and snapshot checks as mutations.
 pub(crate) async fn reconcile_vector(store: &MemoryStore, record: &Value) -> Result<bool> {
-    match repair_vector(store, record).await {
+    reconcile_vector_for(store, record, None).await
+}
+
+pub(crate) async fn reconcile_vector_for(
+    store: &MemoryStore,
+    record: &Value,
+    generation: Option<&ServingGeneration>,
+) -> Result<bool> {
+    match repair_vector_for(store, record, generation).await {
         Ok(converged) => Ok(converged),
         Err(VectorRepairError::Load(error) | VectorRepairError::Store(error)) => Err(error),
         Err(VectorRepairError::Upsert | VectorRepairError::Backfill) => Ok(false),
@@ -145,10 +156,26 @@ pub(crate) async fn repair_vector(
     store: &MemoryStore,
     record: &Value,
 ) -> std::result::Result<bool, VectorRepairError> {
+    repair_vector_for(store, record, None).await
+}
+
+async fn repair_vector_for(
+    store: &MemoryStore,
+    record: &Value,
+    expected: Option<&ServingGeneration>,
+) -> std::result::Result<bool, VectorRepairError> {
     let Some(snapshot) = Snapshot::of(record) else {
         return Ok(false);
     };
     let projector = Projector::new(store);
+    if let Some(expected) = expected
+        && !matches!(&projector.serving, Serving::Current(current)
+            if std::ptr::eq(current.as_ref(), expected))
+    {
+        return Err(VectorRepairError::Backfill);
+    }
+    let deadline = Instant::now() + IO_BUDGET;
+    let embedding = projector.prepare_embedding(&snapshot, deadline).await;
     let load = async {
         let mut session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
         let current = projector
@@ -161,17 +188,22 @@ pub(crate) async fn repair_vector(
     if !current {
         return Ok(false);
     }
-    let deadline = Instant::now() + IO_BUDGET;
     match projector
-        .index(&mut session, &snapshot, false, deadline)
+        .index(
+            &mut session,
+            &snapshot,
+            false,
+            embedding.as_deref(),
+            deadline,
+        )
         .await
     {
-        (VectorWrite::StoreFailed, _) => return Err(VectorRepairError::Upsert),
-        (VectorWrite::Stopped, _) => return Err(VectorRepairError::Backfill),
-        (VectorWrite::Written, _) if Instant::now() >= deadline => {
+        VectorWrite::StoreFailed => return Err(VectorRepairError::Upsert),
+        VectorWrite::Stopped => return Err(VectorRepairError::Backfill),
+        VectorWrite::Written if Instant::now() >= deadline => {
             return Err(VectorRepairError::Backfill);
         }
-        (VectorWrite::Written, _) => {}
+        VectorWrite::Written => {}
     }
     record_repair(&projector, &mut session, &snapshot)
         .await
@@ -200,10 +232,9 @@ pub(crate) async fn rebuild_links(store: &MemoryStore, record: &Value) -> Result
     let Some(snapshot) = Snapshot::of(record) else {
         return Ok(0);
     };
-    let Some(candidates) = projector
-        .links(&snapshot, None, Instant::now() + IO_BUDGET)
-        .await?
-    else {
+    let deadline = Instant::now() + IO_BUDGET;
+    let embedding = projector.embed(&snapshot, deadline).await;
+    let Some(candidates) = projector.links(&snapshot, embedding, deadline).await? else {
         return Ok(0);
     };
     let mut session = projector.lock_memory(snapshot.id, SQL_BUDGET).await?;
@@ -313,7 +344,7 @@ pub(crate) async fn purge_deleted_batch(
         // A concurrent writer can recreate a committed ID while projection I/O runs.
         // The repaired row, if present, must remain eligible for projection repair.
         if mark_recreated(&projector.pool, &[id]).await.is_err() {
-            log::warn!("Dream purge projection repair failed");
+            tracing::warn!("Dream purge projection repair failed");
         }
     }
 }
@@ -330,15 +361,18 @@ async fn within<T: Send + 'static>(
     match tokio::time::timeout(budget, tokio::spawn(capture.scope(work))).await {
         Ok(Ok(Ok(done))) => Some(done),
         Ok(Ok(Err(error))) => {
-            log::warn!("Memory projection failed for {id}: {error}");
+            tracing::warn!(
+                error_class = class(&error),
+                "Memory projection failed for {id}"
+            );
             None
         }
         Ok(Err(_)) => {
-            log::warn!("Memory projection worker failed for {id}");
+            tracing::warn!("Memory projection worker failed for {id}");
             None
         }
         Err(_) => {
-            log::warn!("Memory projection deadline expired for {id}");
+            tracing::warn!("Memory projection deadline expired for {id}");
             None
         }
     }
@@ -398,6 +432,7 @@ struct Projector {
     graph: Option<GraphRead>,
     crossref: Option<CrossrefSettings>,
     serving: Serving,
+    serving_slot: Option<Arc<EmbeddingServingSlot>>,
 }
 
 impl Projector {
@@ -406,7 +441,8 @@ impl Projector {
     }
 
     fn with_settings(store: &MemoryStore, mut settings: SearchSettings) -> Self {
-        let serving = match store.serving_slot() {
+        let serving_slot = store.serving_slot();
+        let serving = match &serving_slot {
             None => Serving::Absent,
             Some(slot) => slot.current().map_or(Serving::Lost, Serving::Current),
         };
@@ -417,6 +453,7 @@ impl Projector {
             graph: settings.graph_store(),
             crossref: settings.crossref(),
             serving,
+            serving_slot,
         }
     }
 
@@ -424,7 +461,7 @@ impl Projector {
         if let Some(graph) = self.graph.take() {
             match tokio::time::timeout(SQL_BUDGET, graph.resolve(store.family_context())).await {
                 Ok(Ok(graph)) => self.graph = Some(graph),
-                _ => log::warn!("Memory graph cleanup credential unavailable"),
+                _ => tracing::warn!("Memory graph cleanup credential unavailable"),
             }
         }
     }
@@ -435,6 +472,12 @@ impl Projector {
         previous: Option<Scope>,
         payload_only: bool,
     ) -> Result<bool> {
+        let deadline = Instant::now() + IO_BUDGET;
+        let embedding = if payload_only {
+            None
+        } else {
+            self.prepare_embedding(snapshot, deadline).await
+        };
         let mut session = self.lock_memory(snapshot.id, SQL_BUDGET).await?;
         // Commit before any I/O, so that this holds no row lock while it waits.
         let current = self
@@ -445,9 +488,14 @@ impl Projector {
             return Ok(false);
         }
 
-        let deadline = Instant::now() + IO_BUDGET;
-        let (written, embedding) = self
-            .index(&mut session, snapshot, payload_only, deadline)
+        let written = self
+            .index(
+                &mut session,
+                snapshot,
+                payload_only,
+                embedding.as_deref(),
+                deadline,
+            )
             .await;
         let indexed = written == VectorWrite::Written;
         let mut links = None;
@@ -455,6 +503,9 @@ impl Projector {
             if let Some(previous) = previous {
                 self.remove_from_graph(snapshot.id, previous, deadline)
                     .await;
+            }
+            if embedding.is_some() && !self.serving_is_current() {
+                return Ok(false);
             }
             links = self.links(snapshot, embedding, deadline).await?;
         }
@@ -473,59 +524,107 @@ impl Projector {
         session: &mut DedicatedSession,
         snapshot: &Snapshot,
         payload_only: bool,
+        embedding: Option<&[f32]>,
         deadline: Instant,
-    ) -> (VectorWrite, Option<Vec<f32>>) {
-        let (Some(qdrant), Serving::Current(serving)) = (&self.qdrant, &self.serving) else {
-            return (VectorWrite::Stopped, None);
+    ) -> VectorWrite {
+        let Some(qdrant) = &self.qdrant else {
+            return VectorWrite::Stopped;
         };
+        if !self.serving_is_current() || (!payload_only && embedding.is_none()) {
+            return VectorWrite::Stopped;
+        }
         // Read before admission: the fence takes its own connection.
         let targets = match self.targets().await {
             Ok(targets) => targets,
             Err(error) => {
-                log::warn!("Memory vector targets unavailable: {error}");
-                return (VectorWrite::Stopped, None);
+                tracing::warn!(
+                    error_class = class(&error),
+                    "Memory vector targets unavailable"
+                );
+                return VectorWrite::Stopped;
             }
         };
         let write = async {
+            let current = self
+                .pool
+                .fenced_transaction_on(session, async |tx| is_current(tx, snapshot).await)
+                .await;
+            match current {
+                Ok(true) if self.serving_is_current() => {}
+                Ok(_) => return VectorWrite::Stopped,
+                Err(error) => {
+                    tracing::warn!(
+                        memory_id = %snapshot.id,
+                        error_class = class(&error),
+                        "Memory vector snapshot check failed"
+                    );
+                    return VectorWrite::Stopped;
+                }
+            }
             let id = snapshot.id.to_string();
             let payload = snapshot.payload();
             let qdrant = qdrant.clone();
-            if payload_only {
+            let Some(vector) = embedding.map(<[f32]>::to_vec) else {
                 let ids = [id];
-                let written = self
+                return self
                     .write_each(Some(session), targets, deadline, move |collection| {
                         qdrant::set_payload(&qdrant, collection, &ids, &payload).map(drop)
                     })
                     .await;
-                return (written, None);
-            }
-            let Some(embedding) = embed_document(serving, snapshot.text(), deadline).await else {
-                log::warn!("Embedding failed for memory {id}");
-                return (VectorWrite::Stopped, None);
             };
-            let vector = embedding.clone();
-            let written = self
-                .write_each(Some(session), targets, deadline, move |collection| {
-                    let point = UpsertRequest {
-                        id: id.clone(),
-                        vector: vector.clone(),
-                        payload: payload.clone(),
-                    };
-                    qdrant::upsert(&qdrant, collection, vec![point]).map(drop)
-                })
-                .await;
-            (written, Some(embedding))
+            self.write_each(Some(session), targets, deadline, move |collection| {
+                let point = UpsertRequest {
+                    id: id.clone(),
+                    vector: vector.clone(),
+                    payload: payload.clone(),
+                };
+                qdrant::upsert(&qdrant, collection, vec![point]).map(drop)
+            })
+            .await
         };
         ProjectWriteFence::new(Arc::clone(&self.pool))
             .writer(snapshot.project_id, write)
             .await
-            .unwrap_or_else(|error| {
-                log::warn!(
-                    "Memory vector write not admitted for {}: {error}",
-                    snapshot.id
-                );
-                (VectorWrite::Stopped, None)
+            .unwrap_or_else(|_| {
+                tracing::warn!(memory_id = %snapshot.id, "Memory vector write not admitted");
+                VectorWrite::Stopped
             })
+    }
+
+    async fn prepare_embedding(&self, snapshot: &Snapshot, deadline: Instant) -> Option<Vec<f32>> {
+        if self.qdrant.is_none() || !self.serving_is_current() {
+            return None;
+        }
+        // Preserve refusal when a purge is already active, then release admission before I/O.
+        if ProjectWriteFence::new(Arc::clone(&self.pool))
+            .writer(snapshot.project_id, async {})
+            .await
+            .is_err()
+        {
+            tracing::warn!(memory_id = %snapshot.id, "Memory vector write not admitted");
+            return None;
+        }
+        self.embed(snapshot, deadline).await
+    }
+
+    async fn embed(&self, snapshot: &Snapshot, deadline: Instant) -> Option<Vec<f32>> {
+        let (Some(_), Serving::Current(serving)) = (&self.qdrant, &self.serving) else {
+            return None;
+        };
+        let embedding = embed_document(serving, snapshot.text(), deadline).await;
+        if embedding.is_none() {
+            tracing::warn!(memory_id = %snapshot.id, "Memory embedding failed");
+        }
+        embedding
+    }
+
+    fn serving_is_current(&self) -> bool {
+        let (Some(slot), Serving::Current(serving)) = (&self.serving_slot, &self.serving) else {
+            return false;
+        };
+        slot.current()
+            .is_some_and(|current| Arc::ptr_eq(&current, serving))
+            && serving.lease.assert_serving().is_ok()
     }
 
     /// The similar memories to link, or `None` when links are off or cannot be searched.
@@ -540,13 +639,7 @@ impl Projector {
         else {
             return Ok(None);
         };
-        let embedding = match embedding {
-            Some(embedding) => embedding,
-            // Links only read vectors, so they are searched even when the index write failed.
-            None => embed_document(serving, snapshot.text(), deadline)
-                .await
-                .ok_or(StoreError::Embedding)?,
-        };
+        let embedding = embedding.ok_or(StoreError::Embedding)?;
         let collection = serving
             .binding
             .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?
@@ -622,14 +715,19 @@ impl Projector {
     async fn remove(&self, id: Uuid, scope: Scope, deadline: Instant) {
         if let Some(qdrant) = self.qdrant.clone() {
             match self.targets().await {
-                Ok(targets) => {
+                Ok(mut targets) => {
+                    // A legacy collection may still have a point from before the switch.
+                    // Deleting from a missing collection is already a successful no-op.
+                    if !targets.iter().any(|target| target == PRIMARY_COLLECTION) {
+                        targets.push(PRIMARY_COLLECTION.to_owned());
+                    }
                     let ids = [id.to_string()];
                     self.write_each(None, targets, deadline, move |collection| {
                         qdrant::delete_points(&qdrant, collection, &ids)
                     })
                     .await;
                 }
-                Err(_) => log::warn!("Memory vector targets unavailable"),
+                Err(_) => tracing::warn!("Memory vector targets unavailable"),
             }
         }
         self.remove_from_graph(id, scope, deadline).await;
@@ -653,24 +751,21 @@ impl Projector {
         })
         .await;
         if !matches!(removed, Ok(true)) {
-            log::warn!("Failed to delete memory node from the graph");
+            tracing::warn!("Failed to delete memory node from the graph");
         }
     }
 
     /// Every collection that holds or is being built to hold this projection.
     async fn targets(&self) -> Result<Vec<String>> {
-        let mut targets = EmbeddingGenerationState::new(Arc::clone(&self.pool))
-            .projection_targets(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)
-            .await?;
-        if let Serving::Current(serving) = &self.serving {
-            let served = serving
+        let primary = match &self.serving {
+            Serving::Current(serving) => serving
                 .binding
-                .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?;
-            if !targets.iter().any(|target| target == served) {
-                targets.push(served.to_owned());
-            }
-        }
-        Ok(targets)
+                .collection(ProjectionSourceKind::Memory, PRIMARY_COLLECTION)?,
+            Serving::Absent | Serving::Lost => PRIMARY_COLLECTION,
+        };
+        Ok(EmbeddingGenerationState::new(Arc::clone(&self.pool))
+            .projection_targets(ProjectionSourceKind::Memory, primary)
+            .await?)
     }
 
     /// Run `write` on each collection, checking the lease and the deadline before each one.
@@ -703,7 +798,7 @@ impl Projector {
                         return Ok(VectorWrite::Stopped);
                     }
                     if write(&collection).is_err() {
-                        log::warn!("Memory vector write failed");
+                        tracing::warn!("Memory vector write failed");
                         return Ok(VectorWrite::StoreFailed);
                     }
                     Ok(VectorWrite::Written)
@@ -711,7 +806,7 @@ impl Projector {
             )
             .await
             .unwrap_or_else(|_| {
-                log::warn!("Memory vector write stopped before submission");
+                tracing::warn!("Memory vector write stopped before submission");
                 VectorWrite::Stopped
             });
             if result != VectorWrite::Written {

@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "hold": {
+    "expires_at": "2099-01-01T00:00:00+00:00",
+    "first_seq": 1,
+    "session_id": "fixture-session",
+    "set_at": "2026-12-28T00:00:00+00:00",
+    "task_id": "fixture-task",
+    "token": "fixture-hold-token"
+  }
+}

@@ -255,7 +255,7 @@ impl Seat {
                 "SELECT role_name::text FROM gobby_agent_auth.issue_principal( \
                      $1, 'agent_run', $2, $3, $4, \
                      clock_timestamp() + INTERVAL '10 minutes', $5)",
-                &[&Uuid::new_v4(), &session, &run, &machine, &password],
+                &[&run, &session, &run, &machine, &password],
             )
             .await
             .expect("issue a principal");
@@ -679,6 +679,39 @@ async fn a_failed_client_fails_the_capture() {
             "{action}: only a finished pg_dumpall leaves a script"
         );
     }
+}
+
+#[tokio::test]
+async fn capture_failures_redact_database_urls() {
+    let database = run_database().await.expect("isolated capture database");
+    let database_url = database.url();
+    let failure = "cat diagnostic >&2; exit 3";
+    let mut unredacted = Vec::new();
+    for (dump, globals, action, clients) in [
+        (failure, PRINT_GLOBALS, "Docker pg_dump failed:", 1),
+        (PRINT_DUMP, failure, "Docker pg_dumpall ", 2),
+    ] {
+        let machine = Machine::new(dump, globals, LIST, "");
+        fs::write(
+            machine.path("diagnostic"),
+            format!("could not read {database_url}: permission denied\n"),
+        )
+        .expect("fake Docker diagnostic");
+        let refusal = machine
+            .capture(database_url)
+            .await
+            .expect_err("capture client must fail");
+        assert_eq!(machine.calls().len(), clients, "{action}");
+        assert!(refusal.starts_with(action), "{action}");
+        assert!(refusal.ends_with(": permission denied"), "{action}");
+        if refusal.contains(database_url) || !refusal.contains("<redacted database url>") {
+            unredacted.push(action);
+        }
+    }
+    assert!(
+        unredacted.is_empty(),
+        "database URL visible for {unredacted:?}"
+    );
 }
 
 #[tokio::test]

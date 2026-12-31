@@ -7,7 +7,7 @@ use super::agents::{AgentFile, AgentSyncReport, sync_bundled_agents_with_extract
 use super::detection::{DetectionFile, DetectionSyncReport, sync_bundled_detection_manifests};
 use super::mcp_templates::sync_embedded_mcp_templates;
 use super::pipelines::{PipelineSyncReport, sync_embedded_pipelines};
-use super::prompts::{PromptFile, sync_bundled_prompts};
+use super::prompts::{PromptFile, PromptSyncReport, sync_bundled_prompts};
 use super::rule_store::RegexExtractor;
 use super::rules::{
     RuleScan, RuleSyncReport, sync_bundled_rules_with_extractor, sync_embedded_rules_with_extractor,
@@ -21,6 +21,33 @@ pub struct StartupFiles<'a> {
     pub detection: Option<&'a [DetectionFile<'a>]>,
     pub prompts: Option<&'a [PromptFile<'a>]>,
     pub rules: Option<RuleScan<'a>>,
+}
+
+/// Publish the embedded agents with the caller's definition extractor.
+pub async fn sync_embedded_agents(pool: &Pool, extract: RegexExtractor) -> AgentSyncReport {
+    sync_bundled_agents_with_extractor(pool, &embedded_agents(), extract).await
+}
+
+/// Publish the embedded prompts. `shared_root` is stored as provenance and never read.
+pub async fn sync_embedded_prompts(pool: &Pool, shared_root: &Path) -> PromptSyncReport {
+    let sources: Vec<_> = BUNDLED
+        .under("prompts")
+        .map(|(key, bytes)| (Path::new(key), shared_root.join(key), bytes))
+        .collect();
+    let prompts: Vec<_> = sources
+        .iter()
+        .map(|(relative_path, source_path, bytes)| PromptFile {
+            relative_path,
+            source_path,
+            contents: asset_text(bytes),
+        })
+        .collect();
+    sync_bundled_prompts(pool, &prompts).await
+}
+
+/// Publish the embedded detection manifests.
+pub async fn sync_embedded_detection(pool: &Pool) -> Result<DetectionSyncReport, String> {
+    sync_bundled_detection_manifests(pool, &embedded_detection()).await
 }
 
 /// Publish the bundled template kinds owned by native startup.
@@ -180,7 +207,7 @@ pub async fn sync_embedded_workflow_content(
         .await
 }
 
-fn embedded_agents() -> Vec<AgentFile<'static>> {
+pub(super) fn embedded_agents() -> Vec<AgentFile<'static>> {
     BUNDLED
         .under("workflows/agents")
         .map(|(key, bytes)| AgentFile {

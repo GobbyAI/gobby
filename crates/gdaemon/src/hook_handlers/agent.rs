@@ -168,10 +168,17 @@ impl<'a> AdmittedPromptReceipt<'a> {
         envelope: &Envelope,
     ) -> Option<Self> {
         let occurred_at = admitted_occurrence(envelope.enqueued_at.as_deref())?;
-        Some(Self {
+        Some(Self::from_admitted_occurrence(publisher, occurred_at))
+    }
+
+    pub(crate) fn from_admitted_occurrence(
+        publisher: &'a NativePromptPublisher<'_>,
+        occurred_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
             publisher,
             occurred_at,
-        })
+        }
     }
 }
 

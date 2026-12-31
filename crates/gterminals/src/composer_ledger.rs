@@ -138,6 +138,8 @@ struct Entry {
     #[serde(default)]
     human_seq: u64,
     #[serde(default)]
+    input_revision: u64,
+    #[serde(default)]
     typed_seq: u64,
     #[serde(rename = "unsafe")]
     blocked: Option<BlockReason>,
@@ -158,6 +160,7 @@ struct Entry {
     interrupt_prior_human_seq: Option<u64>,
     interrupt_at: Option<f64>,
     flagged_at: Option<f64>,
+    daemon_enter_at: Option<f64>,
     #[serde(skip)]
     edit_count: Option<u32>,
     #[serde(skip)]
@@ -234,6 +237,15 @@ impl ComposerLedger {
             return false;
         }
         !self.unreadable_snapshot && matches!(self.subscription, Subscription::Live)
+    }
+
+    /// Comparable only within the same host epoch and continuously tracked pane.
+    pub fn input_revision(&self, terminal_id: &str, epoch: &str) -> Option<u64> {
+        if !self.delivery_ready() || self.host_cursor()?.0 != epoch {
+            return None;
+        }
+        let revision = self.terminals.get(terminal_id)?.input_revision;
+        (revision != 0).then_some(revision)
     }
 
     /// Compare this before each clear step and settlement. Daemon erase steps
@@ -408,7 +420,7 @@ impl ComposerLedger {
     ) -> Option<WriteReceipt> {
         let entry = self.terminals.get_mut(terminal_id)?;
         if !matches!(origin, Origin::Operator | Origin::Attention) {
-            entry.daemon_write(next(&mut self.seq), step);
+            entry.daemon_write(next(&mut self.seq), step, received_at);
             return None;
         }
         let observed = input::operator(step, received_at);
@@ -470,6 +482,25 @@ impl ComposerLedger {
         }
     }
 
+    /// Settle only the observed Enter covered by a delayed submit receipt.
+    pub fn record_late_submit(&mut self, terminal_id: &str, submitted_at: f64) {
+        let Some(entry) = self.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        if entry.flagged_seq <= entry.clean_seq || !submitted_at.is_finite() {
+            return;
+        }
+        let entered_at = if entry.human_seq == entry.flagged_seq {
+            entry.flagged_at
+        } else {
+            entry.daemon_enter_at
+        };
+        if entered_at.is_some_and(|at| at <= submitted_at) {
+            entry.clean_seq = entry.flagged_seq;
+            next(&mut self.seq);
+        }
+    }
+
     /// Whether a tracked terminal has observed a submit after its clean point.
     pub fn has_pending_submit(&self, terminal_id: &str) -> Option<bool> {
         let entry = self.terminals.get(terminal_id)?;
@@ -507,6 +538,65 @@ impl ComposerLedger {
         self.terminals.get(terminal_id)?.unconsumed_submit_at()
     }
 
+    /// A human Enter later than any gap, observed on a currently tracked host feed.
+    pub fn human_enter_for_delivery(&self, terminal_id: &str, submitted_at: f64) -> Option<f64> {
+        if !self.delivery_ready() {
+            return None;
+        }
+        let entry = self.terminals.get(terminal_id)?;
+        (entry.flagged_seq > entry.clean_seq.max(entry.unsafe_seq)
+            && entry.daemon_enter_at.is_none())
+        .then_some(entry.flagged_at?)
+        .filter(|at| *at <= submitted_at)
+    }
+
+    /// Settle this proved Enter without clearing any draft entered after it.
+    pub fn settle_human_enter_for_delivery(&mut self, terminal_id: &str, submitted_at: f64) {
+        if self
+            .human_enter_for_delivery(terminal_id, submitted_at)
+            .is_some()
+            && let Some(entry) = self.terminals.get_mut(terminal_id)
+        {
+            entry.clean_seq = entry.flagged_seq;
+            next(&mut self.seq);
+        }
+    }
+
+    /// Capture a pending human submit's identity before reading its transcript.
+    pub fn pending_human_submits(&self) -> Vec<(String, u64, f64)> {
+        if !self.delivery_ready() {
+            return Vec::new();
+        }
+        self.terminals
+            .iter()
+            .filter_map(|(id, entry)| {
+                Some((id.clone(), entry.flagged_seq, entry.unconsumed_submit_at()?))
+            })
+            .collect()
+    }
+
+    /// Apply transcript evidence only if the captured human submit is still current.
+    pub fn settle_local_command(
+        &mut self,
+        terminal_id: &str,
+        epoch: &str,
+        submit_seq: u64,
+        submitted_at: f64,
+        row_at: f64,
+    ) {
+        if self.delivery_ready()
+            && self
+                .host_cursor()
+                .is_some_and(|(current, _)| current == epoch)
+            && self.terminals.get(terminal_id).is_some_and(|entry| {
+                entry.flagged_seq == submit_seq
+                    && entry.unconsumed_submit_at() == Some(submitted_at)
+            })
+        {
+            self.record_local_command(terminal_id, row_at);
+        }
+    }
+
     pub fn record_local_command(&mut self, terminal_id: &str, row_at: f64) {
         if let Some(entry) = self.terminals.get_mut(terminal_id)
             && entry.unconsumed_submit_at().is_some_and(|at| row_at >= at)
@@ -523,10 +613,12 @@ impl ComposerLedger {
     }
 
     fn reset_entry(&mut self, terminal_id: &str) {
+        let seq = next(&mut self.seq);
         self.terminals.insert(
             terminal_id.into(),
             Entry {
-                clean_seq: next(&mut self.seq),
+                clean_seq: seq,
+                input_revision: seq,
                 ..Entry::default()
             },
         );
@@ -582,11 +674,13 @@ impl ComposerLedger {
         if let Some(ids) = changed {
             for id in ids {
                 if let Some(entry) = self.terminals.get_mut(*id) {
+                    entry.input_revision = seq;
                     entry.block(BlockReason::Gap, seq);
                 }
             }
         } else {
             for entry in self.terminals.values_mut() {
+                entry.input_revision = seq;
                 entry.block(BlockReason::Gap, seq);
             }
         }
@@ -668,11 +762,11 @@ impl Entry {
         self.dialog_interrupt = false;
     }
 
-    fn daemon_write(&mut self, seq: u64, step: &Step) {
+    fn daemon_write(&mut self, seq: u64, step: &Step, received_at: f64) {
         self.edit_count = None;
         if step.kind == Kind::Key {
             match step.payload.as_str() {
-                "enter" => self.flagged_seq = seq,
+                "enter" => self.daemon_enter(seq, received_at),
                 "ctrl_u" | "ctrl_k" | "backspace" | "delete" => {
                     if self.pending_seq > self.clean_seq {
                         self.pending_text = None;
@@ -698,8 +792,13 @@ impl Entry {
                 text
             });
         if step.submit || (step.kind == Kind::Input && step.payload.contains('\r')) {
-            self.flagged_seq = seq;
+            self.daemon_enter(seq, received_at);
         }
+    }
+
+    fn daemon_enter(&mut self, seq: u64, received_at: f64) {
+        self.flagged_seq = seq;
+        self.daemon_enter_at = received_at.is_finite().then_some(received_at);
     }
 
     fn human(&mut self, seq: &mut u64, event: HumanInput<'_>) {
@@ -770,6 +869,7 @@ impl Entry {
     }
 
     fn activity(&mut self, seq: u64, event: HumanInput<'_>) {
+        self.input_revision = seq;
         if event.effect == InputEffect::Edit {
             self.typed_seq = seq;
         }
@@ -791,6 +891,7 @@ impl Entry {
             Some(true) => {
                 self.flagged_seq = seq;
                 self.flagged_at = event.received_at.is_finite().then_some(event.received_at);
+                self.daemon_enter_at = None;
             }
             Some(false) => {}
         }

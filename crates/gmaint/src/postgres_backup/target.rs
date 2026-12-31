@@ -91,15 +91,28 @@ pub(super) async fn resolve(
     environment: &ProviderEnvironment,
     database_url: String,
 ) -> Result<Target, String> {
+    resolve_with_profile(home, environment, database_url)
+        .await
+        .map(|(target, _)| target)
+}
+
+pub(super) async fn resolve_with_profile(
+    home: &Path,
+    environment: &ProviderEnvironment,
+    database_url: String,
+) -> Result<(Target, Option<RehearsalProfile>), String> {
     let rehearsal = match value(environment, PROFILE_ENV).filter(|path| !path.is_empty()) {
         Some(path) => Some(rehearsal(path.into(), home, environment, &database_url).await?),
         None => None,
     };
     let container = container(&database_url, rehearsal.as_ref(), is_protected(environment))?;
-    Ok(Target {
-        database_url,
-        container,
-    })
+    Ok((
+        Target {
+            database_url,
+            container,
+        },
+        rehearsal,
+    ))
 }
 
 async fn rehearsal(

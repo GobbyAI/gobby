@@ -7,7 +7,7 @@
   "credential": "operator",
   "daemon": "own",
   "tags": [
-    "head:209ac5b795eacb0bb8309c37f76590961e11db19"
+    "head:1eb84debc8cf5c97dc6c0291d572a228c02d5125"
   ],
   "ledger_key": "HTTP GET /api/config/values",
   "request": {
@@ -55,7 +55,9 @@
           "extra_deny_write_paths": [],
           "extra_read_paths": [],
           "extra_write_paths": [],
-          "mode": "permissive"
+          "mode": "permissive",
+          "startup_reap_artifact_bytes": 16777216,
+          "startup_reap_entry_limit": 25000
         },
         "ai": {
           "max_concurrency": 1,
@@ -237,6 +239,7 @@
           "embedding_enabled": true,
           "enabled": false,
           "graph_enabled": true,
+          "grep_statement_timeout_ms": 10000,
           "maintenance_index_timeout_seconds": 900,
           "maintenance_interval_seconds": 3600,
           "maintenance_log_file": "~/.gobby/logs/code-index-maintenance.log",
@@ -302,6 +305,8 @@
           "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
+          "retention_batch_limit": 500,
+          "retention_days": 30,
           "webhook_base_url": "",
           "webhook_max_body_bytes": 1048576,
           "webhook_max_verifications": 16,
@@ -312,6 +317,15 @@
             "rate_limit_per_minute": 30,
             "retention_days": 90,
             "retry_count": 3
+          },
+          "outbound_attachment_limits": {
+            "default": 26214400,
+            "discord": 26214400,
+            "email": 26214400,
+            "slack": 1073741824,
+            "sms": 5242880,
+            "teams": 262144000,
+            "telegram": 52428800
           }
         },
         "context_handoff": {
@@ -344,9 +358,11 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_max_size": "auto",
           "native_pool_share": 2,
           "pool_max_size": "auto",
-          "pool_recycle_timeout_ms": 1000
+          "pool_recycle_timeout_ms": 1000,
+          "serve_pool_acquire_timeout_ms": 5000
         },
         "databases": {
           "published_host": null,
@@ -368,6 +384,7 @@
         },
         "gobby-tasks": {
           "enabled": true,
+          "plan_file_max_bytes": 8388608,
           "show_result_on_create": false,
           "expansion": {
             "candidates": [
@@ -384,6 +401,8 @@
             "enabled": false,
             "profile": "feature_high",
             "prompt_path": null,
+            "repository_context_file_max_bytes": 16384,
+            "repository_context_total_max_bytes": 65536,
             "system_prompt_path": null,
             "timeout": 300.0
           },
@@ -655,15 +674,20 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_thread_action_timeout_ms": 5000,
           "codex_window_code_lifetime_seconds": 10.0,
           "codex_window_failed_proofs": 3,
           "codex_window_panes_at_once": 4,
           "codex_window_screen_lines": 400,
-          "codex_window_search_seconds": 2.0,
+          "codex_window_search_seconds": 8.0,
           "compact_ghost_wait_seconds": 5.0,
           "composer_submit_wait_seconds": 120.0,
+          "edit_claim_wait_ms": 250,
           "grok_pending_message_selection": 16,
           "hold_answer_margin_seconds": 30.0,
+          "hook_inbox_barrier_budget_seconds": 5.0,
+          "hook_inbox_barrier_hard_limit_seconds": 60.0,
+          "hook_inbox_barrier_poll_ms": 50,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -673,8 +697,16 @@
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
           "provider_timeout": 120,
+          "quarantine_interval_seconds": 3600,
+          "quarantine_retention_seconds": 86400,
+          "quarantine_scan_limit": 100000,
+          "quarantine_sidecar_bytes": 65536,
           "terminal_probe_max_threads": 4,
           "terminal_probe_timeout_ms": 100
+        },
+        "hub_backup": {
+          "volume_restart_health_seconds": 120,
+          "volume_stop_grace_seconds": 45
         },
         "import_mcp_server": {
           "candidates": [
@@ -703,6 +735,7 @@
           "max_deterministic_attempts": 3
         },
         "logging": {
+          "allow_audit_drain_margin_seconds": 3,
           "allow_audit_max_size_mb": 256,
           "allow_audit_queue_capacity": 8192,
           "allow_audit_retention_days": 14,
@@ -834,9 +867,15 @@
         "metrics": {
           "list_limit": 10000
         },
+        "node_checkouts": {
+          "marker_max_bytes": 1048576
+        },
         "node_reports": {
           "max_pending_bytes_per_machine": 16777216,
-          "max_request_bytes": 8388608
+          "max_request_bytes": 8388608,
+          "reconcile_initial_delay_seconds": 5,
+          "reconcile_interval_seconds": 30,
+          "reconcile_stop_timeout_seconds": 5
         },
         "pipelines": {
           "nesting_depth_limit": 10,
@@ -932,11 +971,16 @@
           "droid_transcript_dir": null,
           "expire_check_interval_minutes": 1440,
           "grok_transcript_dir": null,
+          "liveness_poll_interval_seconds": 30,
           "stale_session_timeout_hours": 24,
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
           "transcript_processing_interval_minutes": 5,
-          "workflow_audit_retention_days": 7
+          "workflow_audit_retention_days": 7,
+          "wake_replay_delay": {
+            "max_seconds": 240,
+            "min_seconds": 15
+          }
         },
         "session_summary": {
           "candidates": [
@@ -1193,6 +1237,7 @@
           "mode": "permissive"
         },
         "websocket": {
+          "broadcast_queue_max_bytes": 67108864,
           "enabled": true,
           "ping_interval": 30,
           "ping_timeout": 10
@@ -1263,7 +1308,9 @@
           "extra_deny_write_paths": [],
           "extra_read_paths": [],
           "extra_write_paths": [],
-          "mode": "permissive"
+          "mode": "permissive",
+          "startup_reap_artifact_bytes": 16777216,
+          "startup_reap_entry_limit": 25000
         },
         "ai": {
           "max_concurrency": 1,
@@ -1445,6 +1492,7 @@
           "embedding_enabled": true,
           "enabled": false,
           "graph_enabled": true,
+          "grep_statement_timeout_ms": 10000,
           "maintenance_index_timeout_seconds": 900,
           "maintenance_interval_seconds": 3600,
           "maintenance_log_file": "~/.gobby/logs/code-index-maintenance.log",
@@ -1510,6 +1558,8 @@
           "chat_stop_timeout_seconds": 30,
           "enabled": false,
           "operator_alert_channel": "",
+          "retention_batch_limit": 500,
+          "retention_days": 30,
           "webhook_base_url": "",
           "webhook_max_body_bytes": 1048576,
           "webhook_max_verifications": 16,
@@ -1520,6 +1570,15 @@
             "rate_limit_per_minute": 30,
             "retention_days": 90,
             "retry_count": 3
+          },
+          "outbound_attachment_limits": {
+            "default": 26214400,
+            "discord": 26214400,
+            "email": 26214400,
+            "slack": 1073741824,
+            "sms": 5242880,
+            "teams": 262144000,
+            "telegram": 52428800
           }
         },
         "context_handoff": {
@@ -1552,9 +1611,11 @@
         "database_concurrency": {
           "coverage_max_concurrency": "auto",
           "executor_max_workers": "auto",
+          "native_pool_max_size": "auto",
           "native_pool_share": 2,
           "pool_max_size": "auto",
-          "pool_recycle_timeout_ms": 1000
+          "pool_recycle_timeout_ms": 1000,
+          "serve_pool_acquire_timeout_ms": 5000
         },
         "databases": {
           "published_host": null,
@@ -1576,6 +1637,7 @@
         },
         "gobby-tasks": {
           "enabled": true,
+          "plan_file_max_bytes": 8388608,
           "show_result_on_create": false,
           "expansion": {
             "candidates": [
@@ -1592,6 +1654,8 @@
             "enabled": false,
             "profile": "feature_high",
             "prompt_path": null,
+            "repository_context_file_max_bytes": 16384,
+            "repository_context_total_max_bytes": 65536,
             "system_prompt_path": null,
             "timeout": 300.0
           },
@@ -1863,15 +1927,20 @@
           "additional_context_limit": 9950,
           "blocking_call_reserve": 2.0,
           "claude_saved_result_bytes": 16777216,
+          "codex_thread_action_timeout_ms": 5000,
           "codex_window_code_lifetime_seconds": 10.0,
           "codex_window_failed_proofs": 3,
           "codex_window_panes_at_once": 4,
           "codex_window_screen_lines": 400,
-          "codex_window_search_seconds": 2.0,
+          "codex_window_search_seconds": 8.0,
           "compact_ghost_wait_seconds": 5.0,
           "composer_submit_wait_seconds": 120.0,
+          "edit_claim_wait_ms": 250,
           "grok_pending_message_selection": 16,
           "hold_answer_margin_seconds": 30.0,
+          "hook_inbox_barrier_budget_seconds": 5.0,
+          "hook_inbox_barrier_hard_limit_seconds": 60.0,
+          "hook_inbox_barrier_poll_ms": 50,
           "inline_mcp_credential_ttl_seconds": 30,
           "inline_mcp_shared_timeout_seconds": 30.0,
           "inline_mcp_wait_seconds": 10.0,
@@ -1881,8 +1950,16 @@
           "pre_dispatch_error_queue_capacity": 256,
           "pre_dispatch_error_writers": 4,
           "provider_timeout": 120,
+          "quarantine_interval_seconds": 3600,
+          "quarantine_retention_seconds": 86400,
+          "quarantine_scan_limit": 100000,
+          "quarantine_sidecar_bytes": 65536,
           "terminal_probe_max_threads": 4,
           "terminal_probe_timeout_ms": 100
+        },
+        "hub_backup": {
+          "volume_restart_health_seconds": 120,
+          "volume_stop_grace_seconds": 45
         },
         "import_mcp_server": {
           "candidates": [
@@ -1911,6 +1988,7 @@
           "max_deterministic_attempts": 3
         },
         "logging": {
+          "allow_audit_drain_margin_seconds": 3,
           "allow_audit_max_size_mb": 256,
           "allow_audit_queue_capacity": 8192,
           "allow_audit_retention_days": 14,
@@ -2042,9 +2120,15 @@
         "metrics": {
           "list_limit": 10000
         },
+        "node_checkouts": {
+          "marker_max_bytes": 1048576
+        },
         "node_reports": {
           "max_pending_bytes_per_machine": 16777216,
-          "max_request_bytes": 8388608
+          "max_request_bytes": 8388608,
+          "reconcile_initial_delay_seconds": 5,
+          "reconcile_interval_seconds": 30,
+          "reconcile_stop_timeout_seconds": 5
         },
         "pipelines": {
           "nesting_depth_limit": 10,
@@ -2140,11 +2224,16 @@
           "droid_transcript_dir": null,
           "expire_check_interval_minutes": 1440,
           "grok_transcript_dir": null,
+          "liveness_poll_interval_seconds": 30,
           "stale_session_timeout_hours": 24,
           "transcript_archive_dir": null,
           "transcript_processing_batch_size": 10,
           "transcript_processing_interval_minutes": 5,
-          "workflow_audit_retention_days": 7
+          "workflow_audit_retention_days": 7,
+          "wake_replay_delay": {
+            "max_seconds": 240,
+            "min_seconds": 15
+          }
         },
         "session_summary": {
           "candidates": [
@@ -2401,6 +2490,7 @@
           "mode": "permissive"
         },
         "websocket": {
+          "broadcast_queue_max_bytes": 67108864,
           "enabled": true,
           "ping_interval": 30,
           "ping_timeout": 10

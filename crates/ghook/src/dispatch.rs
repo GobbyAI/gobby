@@ -244,6 +244,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                             .failure_kind
                             .unwrap_or(transport::DeliveryFailureKind::Other),
                         &env.input_data,
+                        report.connection_refused,
                     ) {
                         return Ok(action);
                     }
@@ -336,7 +337,11 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                 );
                 if kind == transport::DeliveryFailureKind::Connect {
                     if cfg.spawned_agent
-                        && crate::daemon_down::admitted_during_outage(hook_type, &env.input_data)
+                        && crate::daemon_down::admitted_during_outage(
+                            hook_type,
+                            &env.input_data,
+                            report.connection_refused,
+                        )
                     {
                         return emit_exit(continue_action(cfg.source, hook_type));
                     }
@@ -392,6 +397,7 @@ pub(crate) fn run_gobby_owned(args: &Args) -> ExitCode {
                     .failure_kind
                     .unwrap_or(transport::DeliveryFailureKind::Other),
                 &env.input_data,
+                report.connection_refused,
             ) {
                 return emit_exit(action);
             }

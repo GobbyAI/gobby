@@ -15,6 +15,7 @@ use crate::host::{
 };
 
 pub const WAKE_PROMPT: &str = "[Gobby] Check messages";
+pub const PANE_NO_WAKES: &str = "pane_no_wakes";
 const HANDOFF_PROMPT: &str = concat!(
     "Call `get_handoff()` on `gobby-sessions`, follow the returned handoff, then continue. ",
     "Consuming it is allowed and required during a restart or cutover hold; ",
@@ -123,6 +124,9 @@ async fn settle_wake(
             host.record_wake(session, sent_at).await;
             LiveWake::Delivered(method)
         }
+        WakeEffect::Refused(PANE_NO_WAKES) => {
+            LiveWake::Deferred(Some(WakeMethod::NextCallContext), PANE_NO_WAKES)
+        }
         WakeEffect::Refused(reason) => LiveWake::Deferred(Some(method), reason),
         WakeEffect::Failed(reason) => LiveWake::Failed(Some(method), reason),
         WakeEffect::Indeterminate => LiveWake::Indeterminate(method),
@@ -142,10 +146,23 @@ fn confirmed_attempt(state: &WakeState) -> Option<&str> {
     }
 }
 
+fn pane_blocks_wake(state: &WakeState) -> bool {
+    state.pane_no_wakes
+        && confirmed_attempt(state).is_none()
+        && match state.route {
+            WakeRoute::LocalTerminal(_) => state.spawned_run_id.is_none(),
+            WakeRoute::NodeTerminal { .. } => true,
+            _ => false,
+        }
+}
+
 fn session_refusal(state: &WakeState, request: &WakeRequest<'_>) -> Option<LiveWake> {
     let next_call = Some(WakeMethod::NextCallContext);
     if request.require_unread && !state.unread {
         return Some(LiveWake::Deferred(next_call, "mailbox_read"));
+    }
+    if pane_blocks_wake(state) {
+        return Some(LiveWake::Deferred(next_call, PANE_NO_WAKES));
     }
     let reason = match state.status.as_str() {
         "active" => return Some(LiveWake::Deferred(next_call, "session_active")),
@@ -186,6 +203,26 @@ fn terminal_skip(reason: &'static str) -> LiveWake {
 }
 
 impl<'a> GuardedWake<'a> {
+    /// A watchdog retry uses the same spawned-seat admission without requiring a mailbox item.
+    pub fn spawned_recovery(
+        session: Uuid,
+        state: &'a WakeState,
+        activity: &'a ComposerActivity,
+        prompt: &'a str,
+    ) -> Option<Self> {
+        let run_id = state.spawned_run_id?;
+        if state.handoff_pending || !matches!(state.status.as_str(), "idle" | "waiting") {
+            return None;
+        }
+        Some(Self {
+            session,
+            state,
+            activity,
+            require_unread: false,
+            effect: WakeWrite::WipeThenPrompt { run_id, prompt },
+        })
+    }
+
     pub fn session(&self) -> Uuid {
         self.session
     }
@@ -193,6 +230,11 @@ impl<'a> GuardedWake<'a> {
     /// The write the dispatcher authorized.
     pub fn effect(&self) -> WakeWrite<'a> {
         self.effect
+    }
+
+    /// The positively bound native run at admission, if this is a spawned seat.
+    pub fn spawned_run_id(&self) -> Option<Uuid> {
+        self.state.spawned_run_id
     }
 
     /// The composer activity the dispatcher read before authorizing the write.
@@ -214,6 +256,14 @@ impl<'a> GuardedWake<'a> {
             return Err("session_active");
         }
         if current.route != self.state.route {
+            return Err("send_keys_target_unconfirmed");
+        }
+        if pane_blocks_wake(current) {
+            return Err(PANE_NO_WAKES);
+        }
+        if let WakeWrite::WipeThenPrompt { run_id, .. } = self.effect
+            && current.spawned_run_id != Some(run_id)
+        {
             return Err("send_keys_target_unconfirmed");
         }
         if confirmed_attempt(current) != confirmed_attempt(self.state) {
@@ -266,6 +316,9 @@ async fn wake_terminal(
         return Ok(terminal_skip("pane_focused"));
     }
     let continuation = confirmed_attempt(state).is_some();
+    let wipe = current
+        .spawned_run_id
+        .filter(|_| !continuation && request.prompt == WAKE_PROMPT);
     let effect = match &activity.state {
         ComposerState::Empty if activity.blocked_reason.is_none() => {
             WakeWrite::Prompt(if continuation {
@@ -284,8 +337,16 @@ async fn wake_terminal(
         {
             WakeWrite::EnterOnly
         }
-        ComposerState::Draft => return Ok(terminal_skip("composer_occupied")),
-        _ => return Ok(terminal_skip("composer_unconfirmed")),
+        _ => match wipe {
+            Some(run_id) => WakeWrite::WipeThenPrompt {
+                prompt: request.prompt,
+                run_id,
+            },
+            None if activity.state == ComposerState::Draft => {
+                return Ok(terminal_skip("composer_occupied"));
+            }
+            None => return Ok(terminal_skip("composer_unconfirmed")),
+        },
     };
 
     let Some(current) = host.read_state(request.session).await? else {
