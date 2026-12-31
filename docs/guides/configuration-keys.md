@@ -298,7 +298,8 @@ This page is generated from `crates/gcore/assets/config/runtime_config_registry.
 | --- | --- | --- | --- | --- | --- | --- |
 | `database_concurrency.coverage_max_concurrency` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Concurrent plan coverage evaluations, or 'auto' for CPU sizing. |
 | `database_concurrency.executor_max_workers` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Blocking database worker count, or 'auto' for CPU sizing. |
-| `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Maximum connections in each native PostgreSQL pool. |
+| `database_concurrency.native_pool_max_size` | `string` or `integer` | `auto` | `auto` or at least `2` within the native budget | restart_required | public | Native serving pool maximum, or `auto` for the rest of the native budget. |
+| `database_concurrency.native_pool_share` | `integer` | `2` | ≥ `2`, ≤ `4294967295` | restart_required | public | Ceiling for each native control pool and basis of the native budget. |
 | `database_concurrency.pool_max_size` | `string or integer` | `"auto"` | `"auto"` or — | restart_required | public | Runtime PostgreSQL pool maximum, or 'auto' for capacity sizing. |
 | `database_concurrency.pool_recycle_timeout_ms` | `integer` | `1000` | ≥ `1` | restart_required | public | Milliseconds a returned pool connection may spend resetting before discard. |
 | `database_concurrency.serve_pool_acquire_timeout_ms` | `integer` | `5000` | ≥ `1` | restart_required | public | Milliseconds the native serve pool may spend acquiring a connection. |

@@ -9526,6 +9526,7 @@ Declared dormant divergences (D84; descriptive record only, no live waiver or le
 ### CP-WAVE2-CUT
 
 <!-- gport:kept found:CP-WAVE2-CUT -->
+- **Native Sessions periodic pool (#27657).** Active-family admission currently keeps the Sessions periodic constructors dormant. Before enabling the cut, route `crates/gdaemon/src/sessions_jobs.rs::fenced_pool` callers through the shared native active pool for that lease. Verify that expiry and transcript processing reuse that pool, preserve the write fence, and fit the configured native budget together with the other active consumers. The constructor currently builds a separate active pool per step (`sessions_jobs.rs:108–116`, excerpt `38c1b8f3f95328478e86c6dedcb8ed87617b538247ce1cc4352cdfb9d428f33b`).
 - **Checkout expiry activation (#27410, #27470).** Switch expanded native landing marks and guarded native hourly checkout expiry on together. The native `land_commit` production binder must use the same ownership decision as the hourly isolation row. Require the ordered admission and Git race proofs, an ownership-off landing that leaves eligible rows without a due date, and switched-on end-to-end live descendant cwd witnesses for due worktrees and clones before the cut. The current clone slot counts candidates. A direct clone effect test covers the guard until the end-to-end clone path is enabled.
 <!-- gport:end found:CP-WAVE2-CUT -->
 
@@ -10289,6 +10290,7 @@ The eight lane waivers below come from `crates/gworkflows/tests/fixtures/rule_n2
 ### CP-WAVE3-CUT
 
 <!-- gport:kept found:CP-WAVE3-CUT -->
+- **Native Chat attachment pool (#27657).** Active-family admission currently keeps the Chat attachment sweep dormant. Before enabling the cut, pass the lease's shared native active pool into `crates/gdaemon/src/periodic/natives/chat_attachment.rs::sweep`. Verify that the sweep preserves the write fence and adds no separate native pool (`chat_attachment.rs:30–42`, excerpt `0d476641abd635a126a2dd392a17e0d86fe872c15024fd4e7a80f1b2c1a4ce27`).
 <!-- gport:end found:CP-WAVE3-CUT -->
 
 ### HOOK-1

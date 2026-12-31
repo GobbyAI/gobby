@@ -32,9 +32,8 @@ pub(super) fn sweep(context: &NativeContext<'_>) -> io::Result<Arc<dyn NativeSte
         .family
         .ok_or_else(|| io::Error::other("the family context is unavailable"))?;
     let share = crate::native_pools::lease_pool_share(family.budget());
-    let pool = crate::native_pools::build_set(context.database_url, false, context.fence, share)
-        .map_err(io::Error::other)?
-        .active;
+    let pool = crate::native_pools::build_active_pool(context.database_url, context.fence, share)
+        .map_err(io::Error::other)?;
     if context.fence.is_none() {
         pool.revoke_fence();
     }

@@ -6,7 +6,6 @@ pub mod pool_budget;
 pub const BOOTSTRAP_POOL_SIZE: u32 = 2;
 pub(crate) const MINIMUM_SHARE: u32 = 2;
 pub const MIN_POOL_SIZE: u32 = 32;
-pub const NATIVE_POOL_MAX_SIZE: u32 = 8;
 pub const MIN_EXECUTOR_WORKERS: u32 = 8;
 pub const MIN_SUPPORTED_CPUS: u32 = 8;
 
@@ -28,6 +27,10 @@ pub struct DatabaseConcurrencyConfig {
     pub pool_max_size: ConcurrencyValue,
     pub executor_max_workers: ConcurrencyValue,
     pub coverage_max_concurrency: ConcurrencyValue,
+    #[serde(default)]
+    pub native_pool_max_size: ConcurrencyValue,
+    #[serde(default)]
+    pub native_pool_share: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -60,11 +63,21 @@ pub struct DatabaseConcurrencyResolution {
     pub pool_budget: u32,
     pub pool_max_size: u32,
     pub native_pool_max_size: u32,
+    pub native_pool_budget: u32,
+    pub native_control_pools: NativeControlPools,
     pub executor_max_workers: u32,
     pub coverage_max_concurrency: u32,
     pub direct_connection_reserve: u32,
     pub bootstrap_pool_size: u32,
     pub hardware_warning: Option<String>,
+}
+
+/// Caps of the separate native control pools. Zero means the serving pool is shared.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct NativeControlPools {
+    pub active: u32,
+    pub terminal_writes: u32,
+    pub terminal_authority: u32,
 }
 
 #[derive(Debug, Error)]
@@ -106,6 +119,12 @@ pub enum DatabaseConcurrencyError {
     NonPositiveValue { field: &'static str },
     #[error("Input should be greater than or equal to 2")]
     NativePoolShareBelowMinimum,
+    #[error("database_concurrency.native_pool_max_size={size} must be at least 2")]
+    NativeServeBelowMinimum { size: u32 },
+    #[error(
+        "database_concurrency.native_pool_max_size={size} exceeds the available native serving budget of {available} connections"
+    )]
+    NativeServeExceedsBudget { size: u32, available: u32 },
     #[error("{field} stored value must be the JSON string \"auto\" or a JSON integer")]
     InvalidStoredValue { field: &'static str },
 }
@@ -140,7 +159,15 @@ pub fn resolve_database_concurrency(
             usable,
         });
     }
-    let native_pool_max_size = NATIVE_POOL_MAX_SIZE.min(pool_budget - pool);
+    let native_share = config
+        .native_pool_share
+        .unwrap_or(pool_budget::DEFAULT_POOL_SHARE);
+    let (native_pool_budget, native_pool_max_size, native_control_pools) =
+        pool_budget::resolve_native_pools(
+            &config.native_pool_max_size,
+            native_share,
+            pool_budget - pool,
+        )?;
 
     let coverage = configured_or_auto(
         "database_concurrency.coverage_max_concurrency",
@@ -195,6 +222,8 @@ pub fn resolve_database_concurrency(
         pool_budget,
         pool_max_size: pool,
         native_pool_max_size,
+        native_pool_budget,
+        native_control_pools,
         executor_max_workers: workers,
         coverage_max_concurrency: coverage,
         direct_connection_reserve: direct_reserve,
@@ -247,6 +276,8 @@ mod tests {
         pool_budget: u32,
         pool_max_size: u32,
         native_pool_max_size: u32,
+        native_pool_budget: Option<u32>,
+        native_control_pools: Option<NativeControlPools>,
         executor_max_workers: u32,
         coverage_max_concurrency: u32,
         direct_connection_reserve: u32,
@@ -286,6 +317,20 @@ mod tests {
                     "{}",
                     case.name
                 );
+                if let Some(native_pool_budget) = expected.native_pool_budget {
+                    assert_eq!(
+                        resolved.native_pool_budget, native_pool_budget,
+                        "{}",
+                        case.name
+                    );
+                }
+                if let Some(native_control_pools) = expected.native_control_pools {
+                    assert_eq!(
+                        resolved.native_control_pools, native_control_pools,
+                        "{}",
+                        case.name
+                    );
+                }
                 assert_eq!(
                     resolved.executor_max_workers, expected.executor_max_workers,
                     "{}",

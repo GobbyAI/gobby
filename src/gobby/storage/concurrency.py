@@ -18,7 +18,7 @@ T = TypeVar("T")
 
 BOOTSTRAP_POOL_SIZE = 2
 MIN_POOL_SIZE = 32
-NATIVE_POOL_MAX_SIZE = 8
+NATIVE_POOL_COUNT = 4
 MIN_EXECUTOR_WORKERS = 8
 MIN_SUPPORTED_CPUS = 8
 
@@ -39,6 +39,15 @@ class PostgresCapacity:
 
 
 @dataclass(frozen=True)
+class NativeControlPools:
+    """Separate control pool caps. Zero means controls share the serving pool."""
+
+    active: int = 0
+    terminal_writes: int = 0
+    terminal_authority: int = 0
+
+
+@dataclass(frozen=True)
 class DatabaseConcurrencyResolution:
     """Validated effective limits and their resolver inputs."""
 
@@ -50,6 +59,8 @@ class DatabaseConcurrencyResolution:
     pool_budget: int
     pool_max_size: int
     native_pool_max_size: int
+    native_pool_budget: int
+    native_control_pools: NativeControlPools
     executor_max_workers: int
     coverage_max_concurrency: int
     direct_connection_reserve: int
@@ -65,6 +76,36 @@ class DatabaseConcurrencyResolution:
 
 def floor_to_multiple_of_8(value: int) -> int:
     return value - (value % 8)
+
+
+def _resolve_native_pools(
+    serve: ConcurrencyValue, share: int, available: int
+) -> tuple[int, int, NativeControlPools]:
+    budget = min(available, share * NATIVE_POOL_COUNT)
+    control_count = NATIVE_POOL_COUNT - 1
+    split = budget >= NATIVE_POOL_COUNT * BOOTSTRAP_POOL_SIZE
+    serve_limit = budget - control_count * BOOTSTRAP_POOL_SIZE if split else budget
+    requested = _configured_or_auto(serve, BOOTSTRAP_POOL_SIZE)
+    if serve != "auto" and requested < BOOTSTRAP_POOL_SIZE:
+        raise ValueError(
+            f"database_concurrency.native_pool_max_size={requested} must be at least 2"
+        )
+    if serve != "auto" and requested > serve_limit:
+        raise ValueError(
+            f"database_concurrency.native_pool_max_size={requested} exceeds the available "
+            f"native serving budget of {serve_limit} connections"
+        )
+    if not split:
+        if serve != "auto":
+            return budget, requested, NativeControlPools()
+        return budget, budget if budget >= BOOTSTRAP_POOL_SIZE else 0, NativeControlPools()
+
+    # Retention can hold two active checkouts. Terminal control operations use one at a time.
+    control_budget = budget - requested
+    terminal = min(share, 4, control_budget // control_count)
+    active = min(share, control_budget - 2 * terminal)
+    serve_size = requested if serve != "auto" else budget - active - 2 * terminal
+    return budget, serve_size, NativeControlPools(active, terminal, terminal)
 
 
 def resolve_database_concurrency(
@@ -94,7 +135,9 @@ def resolve_database_concurrency(
             f"database_concurrency.pool_max_size={pool} exceeds the single-daemon budget "
             f"of {pool_budget} from {usable} usable PostgreSQL connections"
         )
-    native_pool_max_size = min(NATIVE_POOL_MAX_SIZE, pool_budget - pool)
+    native_budget, native_pool_max_size, native_control_pools = _resolve_native_pools(
+        config.native_pool_max_size, config.native_pool_share, pool_budget - pool
+    )
 
     coverage = _configured_or_auto(
         config.coverage_max_concurrency,
@@ -133,6 +176,8 @@ def resolve_database_concurrency(
         pool_budget=pool_budget,
         pool_max_size=pool,
         native_pool_max_size=native_pool_max_size,
+        native_pool_budget=native_budget,
+        native_control_pools=native_control_pools,
         executor_max_workers=workers,
         coverage_max_concurrency=coverage,
         direct_connection_reserve=direct_reserve,
