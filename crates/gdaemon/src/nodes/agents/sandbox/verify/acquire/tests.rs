@@ -56,7 +56,8 @@ fn staged_acquisition_publishes_a_verified_tree_and_replaces_broader_drift() -> 
     let root = home.0.path().join("install");
     let previous = home.0.path().join(".previous");
     let node = Path::new("/fixture/node");
-    stage_and_promote(&root, &previous, node, stage_package)?;
+    let held = held_directory::open(home.0.path())?;
+    stage_and_promote(&held, &root, &previous, node, stage_package)?;
     verify_tree(&root)?;
     let package = root
         .join("node_modules")
@@ -65,7 +66,7 @@ fn staged_acquisition_publishes_a_verified_tree_and_replaces_broader_drift() -> 
     fs::set_permissions(&package, fs::Permissions::from_mode(0o600))?;
     fs::write(package, b"{}")?;
 
-    stage_and_promote(&root, &previous, node, stage_package)?;
+    stage_and_promote(&held, &root, &previous, node, stage_package)?;
 
     verify_tree(&root)?;
     assert!(!previous.exists());
@@ -80,7 +81,9 @@ fn invalid_staging_leaves_the_previous_tree_untouched() -> Result<()> {
     let previous = home.0.path().join(".previous");
     fs::create_dir(&root)?;
     fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
-    let result = stage_and_promote(&root, &previous, Path::new("/fixture/node"), |staging| {
+    let held = held_directory::open(home.0.path())?;
+    let node = Path::new("/fixture/node");
+    let result = stage_and_promote(&held, &root, &previous, node, |staging| {
         stage_package(staging)?;
         fs::write(staging.join(PROXY_PATCHES[0].0), b"wrong proxy")?;
         Ok(())
@@ -106,7 +109,8 @@ fn failed_publish_restores_the_previous_tree() -> Result<()> {
     fs::write(root.join("runner.mjs"), b"// earlier runner\n")?;
     let missing_staging = home.0.path().join("missing-staging");
 
-    let failure = promote(&missing_staging, &root, &previous).unwrap_err();
+    let held = held_directory::open(home.0.path())?;
+    let failure = promote(&held, &missing_staging, &root, &previous).unwrap_err();
 
     assert!(failure.to_string().contains("publish the staged"));
     assert_eq!(fs::read(root.join("runner.mjs"))?, b"// earlier runner\n");
@@ -119,10 +123,12 @@ fn interrupted_promotion_restores_the_verified_previous_tree() -> Result<()> {
     let home = Home(tempfile::tempdir()?);
     let root = home.0.path().join(SRT_RELEASE.version);
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
-    stage_and_promote(&root, &previous, Path::new("/fixture/node"), stage_package)?;
-    rename_install(&root, &previous)?;
+    let held = held_directory::open(home.0.path())?;
+    let node = Path::new("/fixture/node");
+    stage_and_promote(&held, &root, &previous, node, stage_package)?;
+    rename_install(&held, &root, &previous)?;
 
-    let failure = install_locked(&root, OsStr::new("")).unwrap_err();
+    let failure = install_locked(&held, &root, OsStr::new("")).unwrap_err();
 
     assert!(
         failure.to_string().contains("Node.js is required"),
@@ -145,7 +151,8 @@ fn interrupted_promotion_never_publishes_an_unverifiable_previous_tree() -> Resu
     fs::create_dir(&previous)?;
     fs::write(previous.join("runner.mjs"), b"// unverifiable runner\n")?;
 
-    assert!(install_locked(&root, OsStr::new("")).is_err());
+    let held = held_directory::open(home.0.path())?;
+    assert!(install_locked(&held, &root, OsStr::new("")).is_err());
 
     assert!(!root.exists(), "published an unverifiable previous tree");
     Ok(())
@@ -157,8 +164,10 @@ fn unconfirmed_npm_cleanup_keeps_the_staging_tree() -> Result<()> {
     let root = home.0.path().join("install");
     let previous = home.0.path().join(".previous");
     let mut used = None;
+    let held = held_directory::open(home.0.path())?;
+    let node = Path::new("/fixture/node");
 
-    let result = stage_and_promote(&root, &previous, Path::new("/fixture/node"), |staging| {
+    let result = stage_and_promote(&held, &root, &previous, node, |staging| {
         used = Some(staging.to_owned());
         require_npm_success(RunOutcome::TimedOut {
             capture: Captured::default(),
@@ -183,8 +192,10 @@ fn replaced_install_parent_is_refused_before_publication() -> Result<()> {
     fs::create_dir(&parent)?;
     let root = parent.join("install");
     let previous = parent.join(".previous");
+    let held = held_directory::open(&parent)?;
+    let node = Path::new("/fixture/node");
 
-    let result = stage_and_promote(&root, &previous, Path::new("/fixture/node"), |staging| {
+    let result = stage_and_promote(&held, &root, &previous, node, |staging| {
         fs::rename(&parent, &moved)?;
         fs::create_dir_all(staging)?;
         stage_package_inputs(staging)?;
@@ -204,6 +215,25 @@ fn replaced_install_parent_is_refused_before_publication() -> Result<()> {
 }
 
 #[test]
+fn publication_stays_in_the_held_directory_after_its_name_is_taken() -> Result<()> {
+    let home = Home(tempfile::tempdir()?);
+    let parent = home.0.path().join("srt");
+    let moved = home.0.path().join("moved");
+    let staging = parent.join("staging");
+    let root = parent.join("install");
+    fs::create_dir_all(&staging)?;
+    let held = held_directory::open(&parent)?;
+    fs::rename(&parent, &moved)?;
+    fs::create_dir_all(&staging)?;
+
+    promote(&held, &staging, &root, &parent.join(".previous"))?;
+
+    assert!(moved.join("install").is_dir());
+    assert!(!root.exists(), "published into the replacement directory");
+    Ok(())
+}
+
+#[test]
 fn rollback_preserves_a_newly_occupied_destination_and_the_backup() -> Result<()> {
     let home = Home(tempfile::tempdir()?);
     let root = home.0.path().join("install");
@@ -213,7 +243,8 @@ fn rollback_preserves_a_newly_occupied_destination_and_the_backup() -> Result<()
     fs::write(previous.join("runner.mjs"), b"// earlier runner\n")?;
     let destination_inode = fs::metadata(&root)?.ino();
 
-    restore_previous(&previous, &root)?;
+    let held = held_directory::open(home.0.path())?;
+    restore_previous(&held, &previous, &root)?;
 
     assert_eq!(fs::metadata(root)?.ino(), destination_inode);
     assert_eq!(

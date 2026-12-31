@@ -11,7 +11,7 @@ use gobby_core::child::{
 use gobby_core::held_directory;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -32,7 +32,6 @@ const LOCKFILE: &[u8] = include_bytes!(concat!(
 const TARBALL: &str = "sandbox-runtime.tgz";
 const MAX_TARBALL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TARBALL_REQUESTS: usize = 8;
-const INSTALL_DIRECTORY_CHANGED: &str = "managed SRT install directory changed";
 
 /// An npm process may still be using the staging tree, so nothing may delete it.
 #[derive(Debug, thiserror::Error)]
@@ -47,15 +46,28 @@ pub(crate) fn install_srt(home: &Path) -> Result<(), SandboxError> {
     let held =
         trust::admit_install_parent(parent).map_err(|error| lockout(format!("{error:#}")))?;
     with_install_lock(&root, || {
-        if !held_directory::still_names(parent, &held) {
-            return Err(lockout(INSTALL_DIRECTORY_CHANGED));
-        }
         let search = std::env::var_os("PATH").unwrap_or_default();
-        install_locked(&root, &search).map_err(|error| lockout(format!("{error:#}")))
+        install_locked(&held, &root, &search).map_err(|error| lockout(format!("{error:#}")))
     })
 }
 
-fn install_locked(root: &Path, search: &OsStr) -> Result<()> {
+/// Fail unless `held`, the admitted install directory, is still the one that contains `root`.
+fn require_held(held: &File, root: &Path) -> Result<(), SandboxError> {
+    if root
+        .parent()
+        .is_some_and(|parent| held_directory::still_names(parent, held))
+    {
+        return Ok(());
+    }
+    Err(lockout("managed SRT install directory changed"))
+}
+
+fn install_locked(held: &File, root: &Path, search: &OsStr) -> Result<()> {
+    require_held(held, root)?;
+    let probe = |node: &Path| {
+        probe_node(node)?;
+        require_held(held, root)
+    };
     let previous = root.with_file_name(format!(".{}.previous", SRT_RELEASE.version));
     let interrupted = matches!(
         fs::symlink_metadata(root),
@@ -65,7 +77,7 @@ fn install_locked(root: &Path, search: &OsStr) -> Result<()> {
         && fs::symlink_metadata(&previous).is_ok_and(|metadata| metadata.is_dir())
         && verify_tree(&previous).is_ok()
     {
-        restore_previous(&previous, root)
+        restore_previous(held, &previous, root)
             .context("restore the managed SRT installation after an interrupted promotion")?;
     }
     let node = trust::find_absolute_tool(search, "node")
@@ -74,11 +86,11 @@ fn install_locked(root: &Path, search: &OsStr) -> Result<()> {
     let verified = fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir())
         && verify_tree(root).is_ok();
     if verified {
-        probe_node(&node)?;
+        probe(&node)?;
         return remove_tree(&previous).context("clean the previous managed SRT installation");
     }
     if matches!(
-        restage_runner(root, || probe_node(&node))?,
+        restage_runner(root, || probe(&node))?,
         RunnerRestage::Restaged
     ) {
         verify_tree(root)?;
@@ -88,11 +100,11 @@ fn install_locked(root: &Path, search: &OsStr) -> Result<()> {
     let npm = trust::find_absolute_tool(search, "npm")
         .context("npm is required to install Gobby's managed SRT runtime")?;
     let npm = trust::admit_npm(&npm)?;
-    probe_node(&node)?;
+    probe(&node)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    stage_and_promote(root, &previous, &node, |staging| {
+    stage_and_promote(held, root, &previous, &node, |staging| {
         runtime.block_on(acquire_package(staging, &node, &npm))
     })
 }
@@ -119,6 +131,7 @@ fn probe_node(node: &Path) -> Result<(), SandboxError> {
 }
 
 fn stage_and_promote(
+    held: &File,
     root: &Path,
     previous: &Path,
     node: &Path,
@@ -135,24 +148,16 @@ fn stage_and_promote(
     let parent = root
         .parent()
         .context("managed SRT install root is invalid")?;
-    let held = held_directory::open(parent).context("open the managed SRT install directory")?;
-    let require_same_parent = || -> Result<()> {
-        ensure!(
-            held_directory::still_names(parent, &held),
-            INSTALL_DIRECTORY_CHANGED
-        );
-        Ok(())
-    };
     let staging = tempfile::Builder::new()
         .prefix(&format!(".{}-", SRT_RELEASE.version))
         .tempdir_in(parent)?
         .keep();
     let result = stage_package_inputs(&staging)
         .and_then(|()| acquire(&staging))
-        .and_then(|()| require_same_parent())
+        .and_then(|()| Ok(require_held(held, root)?))
         .and_then(|()| finish_staging(&staging, node))
-        .and_then(|()| require_same_parent())
-        .and_then(|()| promote(&staging, root, previous));
+        .and_then(|()| Ok(require_held(held, root)?))
+        .and_then(|()| promote(held, &staging, root, previous));
     if let Err(error) = &result
         && error.is::<NpmCleanupUnconfirmed>()
     {
@@ -160,7 +165,7 @@ fn stage_and_promote(
             .with_context(|| format!("kept managed SRT staging at {}", staging.display()));
     }
     // After a swap the staging path belongs to another directory, so leave it alone.
-    require_same_parent()?;
+    require_held(held, root)?;
     let cleanup = remove_tree(&staging).context("clean managed SRT staging directory");
     result.and(cleanup)
 }
@@ -211,18 +216,18 @@ fn finish_staging(staging: &Path, node: &Path) -> Result<()> {
     Ok(())
 }
 
-fn promote(staging: &Path, root: &Path, previous: &Path) -> Result<()> {
+fn promote(held: &File, staging: &Path, root: &Path, previous: &Path) -> Result<()> {
     match fs::symlink_metadata(root) {
         Ok(_) => {
             remove_tree(previous)?;
-            rename_install(root, previous)
+            rename_install(held, root, previous)
                 .context("move the old managed SRT installation aside")?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error).context("inspect the existing managed SRT installation"),
     }
-    if let Err(error) = rename_install(staging, root) {
-        restore_previous(previous, root).with_context(|| {
+    if let Err(error) = rename_install(held, staging, root) {
+        restore_previous(held, previous, root).with_context(|| {
             format!("restore the previous managed SRT installation after promotion failed: {error}")
         })?;
         return Err(error).context("publish the staged managed SRT installation");
@@ -230,9 +235,9 @@ fn promote(staging: &Path, root: &Path, previous: &Path) -> Result<()> {
     remove_tree(previous).context("clean the previous managed SRT installation")
 }
 
-fn restore_previous(previous: &Path, root: &Path) -> io::Result<()> {
+fn restore_previous(held: &File, previous: &Path, root: &Path) -> io::Result<()> {
     match fs::symlink_metadata(previous) {
-        Ok(_) => match rename_install(previous, root) {
+        Ok(_) => match rename_install(held, previous, root) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             result => result,
         },
@@ -241,15 +246,18 @@ fn restore_previous(previous: &Path, root: &Path) -> io::Result<()> {
     }
 }
 
+/// Rename inside the held install directory, whatever its path names by now.
 #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux"))]
-fn rename_install(source: &Path, destination: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
+fn rename_install(held: &File, source: &Path, destination: &Path) -> io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
 
-    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(io::Error::from)
+    let source = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let destination = destination.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    renameat_with(held, source, held, destination, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
 #[cfg(not(any(target_vendor = "apple", target_os = "android", target_os = "linux")))]
-fn rename_install(_source: &Path, _destination: &Path) -> io::Result<()> {
+fn rename_install(_held: &File, _source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "atomic managed SRT publication is unavailable on this platform",
