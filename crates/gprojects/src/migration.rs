@@ -6,6 +6,11 @@ use std::path::Path;
 use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+mod offline;
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub use offline::OfflineMigration;
+
 /// The caller's held daemon maintenance singleton.
 pub trait SingletonClaim: Sync {}
 
@@ -272,6 +277,10 @@ mod supported {
             }
             None => filesystem(|| apply(&home, &destination, import, &mut progress)).map(|_| ()),
         };
+        finish(progress, result)
+    }
+
+    pub(super) fn finish(progress: Progress, result: Result<()>) -> Result<MigrationReport> {
         match result {
             Ok(()) => Ok(progress.report),
             Err(error) if progress.started => Err(MigrationError::Partial {
@@ -377,8 +386,17 @@ mod supported {
         import: bool,
         progress: &mut Progress,
     ) -> Result<Directory> {
+        let home = import.then(|| Directory::open(home)).transpose()?;
+        apply_held(home.as_ref(), destination, progress)
+    }
+
+    pub(super) fn apply_held(
+        home: Option<&Directory>,
+        destination: &Path,
+        progress: &mut Progress,
+    ) -> Result<Directory> {
         let root = Directory::open(destination)?;
-        let mut pairs = if import {
+        let mut pairs = if let Some(home) = home {
             discover_import(home, &root)?
         } else {
             let mut pairs = Vec::new();
@@ -389,12 +407,15 @@ mod supported {
             }
             pairs
         };
-        preflight(&root, import, &mut pairs)?;
+        preflight(&root, home.is_some(), &mut pairs)?;
         // FilesHome performs the shared owner/mode check. Holding it can create
         // its capture directory, so it follows the entire read-only preflight.
         let owner = FilesHome::hold(root.path())
             .map_err(|error| MigrationError::refusal("files_home", error))?;
         root.check()?;
+        if let Some(home) = home {
+            home.check()?;
+        }
         for pair in pairs {
             let entry = format!("{}:{}", pair.class, pair.target);
             progress.started = true;
@@ -413,15 +434,14 @@ mod supported {
                 })?;
             }
         }
-        if import {
+        if home.is_some() {
             progress.started = true;
             seed(&root, &owner, &mut progress.report.seeded)?;
         }
         Ok(root)
     }
 
-    fn discover_import(home: &Path, destination: &Directory) -> Result<Vec<Pair>> {
-        let home = Directory::open(home)?;
+    fn discover_import(home: &Directory, destination: &Directory) -> Result<Vec<Pair>> {
         let mut pairs = Vec::new();
         if let Some(personal) = home.directory("personal")? {
             for (name, class, target) in [

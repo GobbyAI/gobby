@@ -162,6 +162,7 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "auth" => super::auth::run(rest, context).await,
         "config" => config::run(rest, context).await,
         "cutover" => cutover::run(rest, context).await,
+        "files" => super::files::run(rest, context).await,
         "datastores" => datastores::run(rest, context).await,
         "embeddings" => super::embeddings::run_operator(rest, context).await,
         "feedback" => feedback::run(rest, context).await,

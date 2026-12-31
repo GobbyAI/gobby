@@ -6109,6 +6109,7 @@ completion message applies to the provider hook component.
 - depends on: `MCP-FLIP`, `REC-CLI`, `COMMS-2`, `PROJ-2`, `MUX-2`
 - python edits: None.
 - MCP registry CLI activation requires a real GitHub import, a real query import, and proof that registry requests are served without the Python worker.
+- Files migration activation (#27696) requires CP-PREDELETE-CUT commit A to land the `projects.files-migrate.final-layout` waiver, cite it from the recorded CLI case, and regenerate the parity ledger. The empty migration report records `_personal/attachments` in Python and `attachments` in Rust. Dormant validation preserves the Python recording and checks the native report byte for byte with that single entry changed.
 
 #### Owned rows
 

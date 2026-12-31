@@ -10,6 +10,7 @@ pub mod daemon_probe;
 pub mod datastores;
 mod embeddings;
 mod feedback;
+mod files;
 pub mod gdaemon_exec;
 pub mod health;
 mod help;
