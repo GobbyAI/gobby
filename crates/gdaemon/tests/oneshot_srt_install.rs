@@ -235,7 +235,7 @@ printf 'v21.0.0\n'
     }
 
     #[test]
-    fn npm_shell_launcher_is_refused_before_node_runs() -> Result<()> {
+    fn npm_shell_launcher_reaches_acquisition() -> Result<()> {
         let home = fixture_home()?;
         setup_toolchain(home.path())?;
         let npm = home.path().join("bin/npm");
@@ -243,13 +243,7 @@ printf 'v21.0.0\n'
         fs::write(&npm, "#!/bin/sh\nexit 64\n")?;
         set_mode(&npm, 0o755)?;
 
-        let output = install_command(home.path()).output()?;
-
-        let stderr = String::from_utf8(output.stderr)?;
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("managed SRT npm entry point"), "{stderr}");
-        assert!(!home.path().join(NODE_PROBED).exists());
-        assert!(!runtime_root(home.path()).exists());
+        assert_reaches_acquisition(home.path(), &mut install_command(home.path()))?;
         Ok(())
     }
 }

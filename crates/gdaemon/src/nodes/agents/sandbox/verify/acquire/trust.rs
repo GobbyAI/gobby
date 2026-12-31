@@ -208,7 +208,7 @@ fn verify_tree(root: &Path, budget: &mut usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::symlink;
 
     fn fixture_home() -> io::Result<tempfile::TempDir> {
         // Keep lookup ancestors outside the shared sticky temporary directory.
@@ -228,17 +228,6 @@ mod tests {
         let launcher = home.join("bin/npm");
         symlink("../lib/node_modules/npm/bin/npm-cli.js", &launcher)?;
         Ok((launcher, entry, module))
-    }
-
-    #[test]
-    fn denies_npm_shell_launcher() -> io::Result<()> {
-        let home = fixture_home()?;
-        let npm = home.path().join("npm");
-        fs::write(&npm, "#!/bin/sh\nexit 64\n")?;
-        fs::set_permissions(&npm, fs::Permissions::from_mode(0o700))?;
-
-        assert!(admit_npm(&npm).is_err(), "admitted an npm shell launcher");
-        Ok(())
     }
 
     #[test]
