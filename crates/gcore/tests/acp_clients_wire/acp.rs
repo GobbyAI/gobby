@@ -1235,7 +1235,7 @@ async fn scoped_permission_dialogue(params: Vec<Value>, callback: PreToolCallbac
     scoped_permission_dialogue_for("grok", params, callback).await
 }
 
-async fn scoped_permission_dialogue_for(
+pub(super) async fn scoped_permission_dialogue_for(
     cli_name: &str,
     params: Vec<Value>,
     callback: PreToolCallback,
@@ -1796,7 +1796,7 @@ async fn filesystem_refuses_case_variant_git_on_mac_and_windows() {
     );
 }
 
-fn agy_scoped_permission_request(id: &str, name: &str, input: Value) -> Value {
+pub(super) fn agy_scoped_permission_request(id: &str, name: &str, input: Value) -> Value {
     json!({
         "sessionId": "session-1",
         "toolCall": {

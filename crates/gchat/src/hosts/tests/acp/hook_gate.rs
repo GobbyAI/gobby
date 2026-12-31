@@ -174,3 +174,43 @@ async fn allow_always_alone_is_cancelled_before_the_hook() {
     assert!(events.is_empty());
     assert_eq!(outcome, json!({"outcome":"cancelled"}));
 }
+
+#[tokio::test]
+async fn agy_registered_edit_obeys_gobby_plan_mode() {
+    use gobby_core::acp::{AgyReceipts, PermissionRequest, PreToolDecision, PreToolRequest};
+
+    let rig = Rig::new();
+    let callbacks = start_grok(&rig).await;
+    let receipts = Arc::new(AgyReceipts::default());
+    let gate = receipts.permission_callback(permission_callback(callbacks.clone(), TURN.into()));
+    for (call_id, plan_mode) in [("normal-edit", false), ("plan-edit", true)] {
+        if plan_mode {
+            callbacks.enter_plan(TURN).expect("Gobby enters plan mode");
+        }
+        let arguments = json!({"Path": "target.txt", "Content": "fixture"});
+        assert!(receipts.register(&json!({
+            "hookEventName": "PreToolUse",
+            "rootConversationId": "local-acp",
+            "conversationId": "local-acp",
+            "toolCall": {"id": call_id, "name": "write_file", "args": arguments},
+        })));
+        let reply = gate(PreToolRequest {
+            tool_name: "Write".into(),
+            tool_input: json!({"file_path": "target.txt", "content": "fixture"}),
+            tool_use_id: Some(call_id.into()),
+            permission: Some(PermissionRequest {
+                tool_call: json!({"toolCallId": call_id, "kind": "edit", "name": "write_file",
+                                 "rawInput": arguments}),
+                provider_session_id: "local-acp".into(),
+                prompt_session_id: "local-acp".into(),
+            }),
+        })
+        .await
+        .expect("Gobby returns a permission decision");
+        assert_eq!(
+            matches!(reply, Some(PreToolDecision::Allow { .. })),
+            !plan_mode
+        );
+    }
+    rig.fake.finish.notify_one();
+}
