@@ -4,7 +4,8 @@ use std::process::Output;
 use tokio::process::Command;
 
 const REMOTE: &str = "datastore_mode: remote\nhub_daemon_url: https://hub.invalid\n";
-const REFUSAL: &str = "workspace and pane verbs do not run on a node yet; they would act on the hub host's panes. Gobby task #20202 (remote terminal attach) brings them to nodes.";
+const REFUSAL: &str =
+    "workspace and pane verbs do not run on a node; they would act on the hub host's panes";
 
 fn client(program: &Path, home: &Path) -> Command {
     let mut command = Command::new(program);
