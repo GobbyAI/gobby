@@ -11,7 +11,9 @@ use crate::command::{
     operator_dispatch::OperatorContext,
     CommandError,
 };
+use reqwest::Method;
 use serde_json::json;
+use uuid::Uuid;
 
 const CREATE_OPTIONS: &[ValueOption] = &[
     ValueOption {
@@ -132,6 +134,7 @@ pub(super) async fn run(
         let client =
             OperatorClient::for_local_listener(&context.daemon_url()?, &context.gobby_home)?;
         match leaf {
+            "claim" => claim(&client, context, parsed.positions[0], parsed.positions[1]).await,
             "create" => create(&client, context, &parsed).await,
             "cleanup" => cleanup(&client, days, parsed.has("--dry-run")).await,
             _ => mutate_existing(&client, leaf, &parsed).await,
@@ -139,6 +142,48 @@ pub(super) async fn run(
     }
     .await;
     result.unwrap_or_else(OperatorOutput::from_error)
+}
+
+async fn claim(
+    client: &OperatorClient,
+    context: &OperatorContext,
+    worktree: &str,
+    reference: &str,
+) -> Result<OperatorOutput, CommandError> {
+    let project = client.resolve_project(&context.cwd, None).await?;
+    let mut query = vec![("reference", reference)];
+    if let Some(project) = project.as_deref() {
+        query.push(("project_id", project));
+    }
+    let resolved = client
+        .request(
+            Method::GET,
+            &["api", "source-control", "worktrees", "operator", "claim-session"],
+            &query,
+            None,
+            None,
+        )
+        .await?
+        .into_json()?;
+    if let Some(error) = resolved["error"].as_str() {
+        return Err(click_error(error));
+    }
+    let session = field(&resolved, "session_id")?
+        .parse::<Uuid>()
+        .map_err(|_| invalid_response())?;
+    let row = lookup(client, worktree).await?;
+    let id = field(&row, "id")?;
+    tool(
+        client,
+        "claim_worktree",
+        json!({"worktree_id": id, "session_id": session}),
+        30,
+    )
+    .await?;
+    Ok(stdout(format!(
+        "Claimed worktree {} for session {session}\n",
+        escape_terminal_text(id)
+    )))
 }
 
 async fn create(
@@ -224,18 +269,6 @@ async fn mutate_existing(
     let shown_id = escape_terminal_text(id);
     let mut body = json!({"worktree_id": id});
     match leaf {
-        "claim" => {
-            let session = parsed.positions[1];
-            body["session_id"] = json!(session);
-            let reply = tool(client, "claim_worktree", body, 30).await?;
-            let session = reply["event"]["session_id"]
-                .as_str()
-                .ok_or_else(invalid_response)?;
-            Ok(stdout(format!(
-                "Claimed worktree {shown_id} for session {}\n",
-                escape_terminal_text(session)
-            )))
-        }
         "delete" => {
             body["force"] = json!(parsed.has("--force") || parsed.has("-f"));
             if let Some(branch) = parsed.value("--merged-into") {

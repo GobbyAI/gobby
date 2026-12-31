@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use uuid::{Uuid, uuid};
 
 const ROUTE: &str = "/api/source-control/worktrees/operator";
+const CLAIM_SESSION: &str = "/api/source-control/worktrees/operator/claim-session";
 const WEB: &str = "/api/source-control/worktrees";
 const USER: Uuid = uuid!("10000000-0000-4000-8000-000000000001");
 const OTHER_USER: Uuid = uuid!("10000000-0000-4000-8000-000000000002");
@@ -172,13 +173,15 @@ fn api_key(machine: Uuid) -> Caller {
 #[test]
 fn operator_checkout_claim_requires_loopback_and_authentication() {
     let family = CheckoutsFamily::new();
-    let claim = <CheckoutsFamily as RouteFamily<()>>::route_claims(&family)
-        .iter()
-        .find(|claim| claim.path == PathMatch::Exact(ROUTE))
-        .expect("operator checkout claim");
-    assert_eq!(claim.method, Some(Method::GET));
-    assert_eq!(claim.peer, PeerRule::LoopbackOnly);
-    assert_eq!(claim.credential, Credential::AfterAuthenticate);
+    for path in [ROUTE, CLAIM_SESSION] {
+        let claim = <CheckoutsFamily as RouteFamily<()>>::route_claims(&family)
+            .iter()
+            .find(|claim| claim.path == PathMatch::Exact(path))
+            .expect("operator checkout claim");
+        assert_eq!(claim.method, Some(Method::GET));
+        assert_eq!(claim.peer, PeerRule::LoopbackOnly);
+        assert_eq!(claim.credential, Credential::AfterAuthenticate);
+    }
 }
 
 #[tokio::test]
@@ -199,12 +202,62 @@ async fn operator_checkout_route_refuses_browser_agent_and_remote_machine_key() 
     });
     for (caller, expected) in [
         (browser, StatusCode::FORBIDDEN),
+        (Caller::BreakGlass, StatusCode::FORBIDDEN),
         (agent, StatusCode::UNAUTHORIZED),
         (api_key(REMOTE), StatusCode::FORBIDDEN),
     ] {
-        let (status, body) = fixture.get(ROUTE, caller).await?;
-        assert_eq!(status, expected);
-        assert!(body.get("worktrees").is_none());
+        for path in [ROUTE, CLAIM_SESSION] {
+            let (status, body) = fixture.get(path, caller.clone()).await?;
+            assert_eq!(status, expected);
+            assert!(body.get("worktrees").is_none());
+            assert!(body.get("session_id").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn claim_session_preserves_the_python_reference_outcomes() -> Result<()> {
+    let fixture = Fixture::open().await?;
+    fixture.seed().await?;
+    let first = uuid!("20000000-0000-4000-8000-000000000101");
+    let second = uuid!("20000000-0000-4000-8000-000000000102");
+    let (client, driver) =
+        tokio_postgres::connect(fixture.database.url(), tokio_postgres::NoTls).await?;
+    let driver = tokio::spawn(driver);
+    client
+        .execute(
+            "INSERT INTO sessions (id, external_id, machine_id, source, project_id, seq_num, status)
+             VALUES ($1, 'first', $3, 'claude', $4, 7, 'active'),
+                    ($2, 'second', $3, 'claude', $5, 7, 'active')",
+            &[&first, &second, &LOCAL, &PROJECT, &OTHER_PROJECT],
+        )
+        .await?;
+    drop(client);
+    driver.await??;
+
+    for (query, id) in [
+        (format!("reference=%237&project_id={PROJECT}"), first),
+        (format!("reference=&project_id={PROJECT}"), first),
+        ("reference=other%237".to_owned(), second),
+    ] {
+        let path = format!("{CLAIM_SESSION}?{query}");
+        let (status, body) = fixture.get(&path, api_key(LOCAL)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({"session_id": id}));
+    }
+
+    for (reference, message) in [
+        ("missing", "Session 'missing' not found"),
+        ("20000000", "Ambiguous session '20000000' matches:"),
+        ("%237", "Cannot resolve session #7: project context is required"),
+    ] {
+        let path = format!("{CLAIM_SESSION}?reference={reference}");
+        let (status, body) = fixture.get(&path, api_key(LOCAL)).await?;
+        assert_eq!(status, StatusCode::OK);
+        let error = body["error"].as_str().expect("session reference diagnostic");
+        assert!(error.starts_with(message), "{error}");
+        assert!(body.get("session_id").is_none());
     }
     Ok(())
 }

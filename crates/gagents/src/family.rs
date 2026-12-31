@@ -31,14 +31,8 @@ use uuid::Uuid;
 const CLAIMS: &[RouteClaim] = &[
     read_claim(checkout_queries::WORKTREES),
     read_claim(checkout_queries::WORKTREE_STATS),
-    RouteClaim {
-        method: Some(Method::GET),
-        path: PathMatch::Exact(checkout_queries::OPERATOR_WORKTREES),
-        gate: Gate::AfterRefusal,
-        credential: Credential::AfterAuthenticate,
-        peer: PeerRule::LoopbackOnly,
-        kind: Kind::Any,
-    },
+    operator_read_claim(checkout_queries::OPERATOR_WORKTREES),
+    operator_read_claim(checkout_queries::OPERATOR_CLAIM_SESSION),
     read_claim(checkout_queries::CLONES),
     RouteClaim {
         method: Some(Method::POST),
@@ -95,6 +89,13 @@ const fn read_claim(path: &'static str) -> RouteClaim {
         credential: Credential::AfterAuthenticate,
         peer: PeerRule::Any,
         kind: Kind::Any,
+    }
+}
+
+const fn operator_read_claim(path: &'static str) -> RouteClaim {
+    RouteClaim {
+        peer: PeerRule::LoopbackOnly,
+        ..read_claim(path)
     }
 }
 

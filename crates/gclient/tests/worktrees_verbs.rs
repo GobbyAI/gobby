@@ -5,6 +5,7 @@ use gobby_client::command::{
     operator_dispatch::{self, OperatorContext},
 };
 use serde_json::{json, Value};
+use std::io::Write as _;
 use std::path::Path;
 
 const LIST: &str = "/api/source-control/worktrees/operator";
@@ -289,6 +290,40 @@ async fn release_sync_and_delete_use_the_resolved_local_worktree() {
         );
         assert_eq!(pair[1].body.as_ref(), Some(body));
     }
+}
+
+#[test]
+fn delete_declined_at_confirmation_matches_the_recording() {
+    use std::process::{Command, Stdio};
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let binary = home
+        .path()
+        .join(format!("gobby{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_gclient"), &binary).expect("copy operator binary");
+    let case = golden("delete_unconfirmed");
+    let mut child = Command::new(binary)
+        .args(&case.invocation.argv)
+        .current_dir(home.path())
+        .env("GOBBY_HOME", home.path())
+        .env_remove("GOBBY_PANE_ID")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start native CLI");
+    child
+        .stdin
+        .take()
+        .expect("input pipe")
+        .write_all(case.invocation.stdin.as_deref().expect("captured input").as_bytes())
+        .expect("decline confirmation");
+    let output = child.wait_with_output().expect("collect native CLI output");
+    case.assert_output(
+        output.status.code().expect("exit code"),
+        std::str::from_utf8(&output.stdout).expect("stdout text"),
+        std::str::from_utf8(&output.stderr).expect("stderr text"),
+    );
 }
 
 #[tokio::test]
