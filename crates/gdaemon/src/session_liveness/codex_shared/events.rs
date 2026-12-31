@@ -1,28 +1,60 @@
+use std::collections::HashMap;
+
 use super::{CodexConnectionGeneration, CodexThreadState};
 
 #[derive(Clone, Copy)]
-struct ReadStamp;
+struct ReadStamp<'a> {
+    generation: CodexConnectionGeneration,
+    thread: &'a str,
+    release_revision: Option<u64>,
+}
 
-// Tests-first surface. Production event tracking is added after the witness.
-struct ThreadEvents;
+struct ThreadEvents {
+    generation: CodexConnectionGeneration,
+    revision: u64,
+    watched: HashMap<String, Option<u64>>,
+}
 
 impl ThreadEvents {
-    fn new(_generation: CodexConnectionGeneration) -> Self {
-        Self
+    fn new(generation: CodexConnectionGeneration) -> Self {
+        Self {
+            generation,
+            revision: 0,
+            watched: HashMap::new(),
+        }
     }
 
-    fn watch(&mut self, _thread: &str) {}
-
-    fn notify_closed(&mut self, _thread: &str) {}
-
-    fn notify_status(&mut self, _thread: &str, _not_loaded: bool) {}
-
-    fn before_read(&self, _thread: &str) -> ReadStamp {
-        ReadStamp
+    fn watch(&mut self, thread: &str) {
+        if !thread.is_empty() && !self.watched.contains_key(thread) {
+            self.watched.insert(thread.to_owned(), None);
+        }
     }
 
-    fn confirms_release(&self, _stamp: ReadStamp, _state: &CodexThreadState) -> bool {
-        false
+    fn notify_closed(&mut self, thread: &str) {
+        self.notify_status(thread, true);
+    }
+
+    fn notify_status(&mut self, thread: &str, not_loaded: bool) {
+        let Some(pending) = self.watched.get_mut(thread) else {
+            return;
+        };
+        self.revision = self.revision.wrapping_add(1);
+        *pending = not_loaded.then_some(self.revision);
+    }
+
+    fn before_read<'a>(&self, thread: &'a str) -> ReadStamp<'a> {
+        ReadStamp {
+            generation: self.generation,
+            thread,
+            release_revision: self.watched.get(thread).copied().flatten(),
+        }
+    }
+
+    fn confirms_release(&self, stamp: ReadStamp<'_>, state: &CodexThreadState) -> bool {
+        stamp.generation == self.generation
+            && *state == CodexThreadState::NotLoaded
+            && stamp.release_revision.is_some()
+            && self.watched.get(stamp.thread) == Some(&stamp.release_revision)
     }
 }
 
