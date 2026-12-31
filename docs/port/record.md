@@ -12247,6 +12247,7 @@ Native memory reads over REST still depend on Python for verified Session caller
 ### Workerless active configuration (#27559, ruling 8019db1a)
 
 - The admitted Rust writer reconciles the registry and publishes the deployment's seven-field configuration document before readiness. When its initial upsert fails, readiness proceeds and dependent reads retain the existing row or return unavailable if absent. The publisher retries on the 30-second poll. Worker mode leaves publication to Python.
+- The native config-values replay expects the two Rust-only #27573 defaults, `mcp_discovery.failure_suggestion_timeout_ms = 5000` and `mcp_discovery.vector_page_size = 100`, in both `desired` and `active` alongside the recorded Python values.
 
 ### #27558 Native Plans archive replies
 
