@@ -76,10 +76,12 @@ pub struct ShellEdits<'a> {
 
 /// Access the existing task edit ledger inside the shell receipt transaction.
 pub trait ShellWriteLedger: Send + Sync {
+    /// Reuse claims locked for this checkout in `txn`, or read them if the caller has none.
     fn claimed_paths(
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> impl Future<Output = anyhow::Result<BTreeMap<String, OwnedPath>>> + Send;
 
     fn held_paths(
@@ -178,7 +180,9 @@ impl<L: ShellWriteLedger> ShellReceiptOwner<L> {
                     let owned = self
                         .pool
                         .transaction(None, async |txn| {
-                            self.ledger.claimed_paths(txn, store.checkout(&root)).await
+                            self.ledger
+                                .claimed_paths(txn, store.checkout(&root), None)
+                                .await
                         })
                         .await?;
                     Some(formatter_proof::FormatterStart::new(

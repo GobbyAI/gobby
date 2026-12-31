@@ -334,6 +334,7 @@ impl ShellWriteLedger for TaskReadProbe {
         &self,
         txn: &Transaction<'_>,
         checkout: ShellCheckout<'_>,
+        locked_claims: Option<&BTreeSet<String>>,
     ) -> anyhow::Result<BTreeMap<String, OwnedPath>> {
         async fn task_scans(txn: &Transaction<'_>) -> anyhow::Result<i64> {
             Ok(txn
@@ -347,7 +348,9 @@ impl ShellWriteLedger for TaskReadProbe {
         }
 
         let before = task_scans(txn).await?;
-        let paths = LaneShellLedger.claimed_paths(txn, checkout).await?;
+        let paths = LaneShellLedger
+            .claimed_paths(txn, checkout, locked_claims)
+            .await?;
         let after = task_scans(txn).await?;
         *self.0.lock().expect("task read probe") = Some((before, after));
         Ok(paths)
