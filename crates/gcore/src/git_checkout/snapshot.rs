@@ -29,17 +29,55 @@ const REF_COUNT_CAP: usize = 100_000;
 const REF_DEPTH_CAP: usize = 32;
 const GITLINK: u32 = 0o160000;
 
-#[cfg(test)]
-pub(super) struct HeldCheckoutGit;
+/// Held Git metadata for a checkout whose root the caller has already authorized.
+#[derive(Debug)]
+pub struct HeldCheckoutGit {
+    root: File,
+    identity: CheckoutIdentity,
+    metadata: Metadata,
+}
 
-#[cfg(test)]
 impl HeldCheckoutGit {
-    pub(super) fn open(_root_path: &Path, _root: File) -> io::Result<Self> {
-        Ok(Self)
+    /// Match the authorized root descriptor to its path and hold its own and common metadata.
+    /// The caller establishes that the checkout and any linked repository are in its scope.
+    pub fn open(root_path: &Path, root: File) -> io::Result<Self> {
+        if !crate::held_directory::still_names(root_path, &root) {
+            return Err(refused());
+        }
+        let (marker, metadata) = checkout_metadata(root_path, &root)?;
+        let identity = metadata.observation(root_path, &root, &marker)?;
+        if !identity.linked && identity.marker != identity.own {
+            return Err(refused());
+        }
+        let held = Self {
+            root,
+            identity,
+            metadata,
+        };
+        held.confirm()?;
+        Ok(held)
     }
 
-    pub(super) fn open_index(&self) -> io::Result<Option<File>> {
-        Ok(None)
+    /// Open the checkout's own index for a bounded read by the caller. An absent index is normal.
+    pub fn open_index(&self) -> io::Result<Option<File>> {
+        self.confirm()?;
+        let file = match open_regular(&self.metadata.own, c"index") {
+            Ok((file, _)) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        self.confirm()?;
+        Ok(file)
+    }
+
+    fn confirm(&self) -> io::Result<()> {
+        let root_path = self.identity.root_path();
+        if !crate::held_directory::still_names(root_path, &self.root)
+            || observe(root_path, &self.root)? != self.identity
+        {
+            return Err(refused());
+        }
+        Ok(())
     }
 }
 
@@ -186,6 +224,7 @@ pub(super) fn path_identity(path: &Path) -> io::Result<Identity> {
 
 /// A checkout's own metadata directory (`HEAD`, the index) and its common directory (config,
 /// refs, objects). They are one directory for a main checkout.
+#[derive(Debug)]
 struct Metadata {
     own: OwnedFd,
     common: OwnedFd,
@@ -372,17 +411,22 @@ fn read_capped(directory: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Vec<u8>
 }
 
 fn read_file(directory: &OwnedFd, name: &CStr, cap: u64) -> io::Result<(Vec<u8>, libc::stat)> {
+    let (file, status) = open_regular(directory, name)?;
+    let mut bytes = Vec::new();
+    file.take(cap + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(refused());
+    }
+    Ok((bytes, status))
+}
+
+fn open_regular(directory: &OwnedFd, name: &CStr) -> io::Result<(File, libc::stat)> {
     let fd = open_at(directory.as_raw_fd(), name, FILE_FLAGS, 0)?;
     let status = fstat(fd.as_fd())?;
     if kind(&status) != libc::S_IFREG {
         return Err(refused());
     }
-    let mut bytes = Vec::new();
-    File::from(fd).take(cap + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Err(refused());
-    }
-    Ok((bytes, status))
+    Ok((File::from(fd), status))
 }
 
 fn optional(directory: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Option<Vec<u8>>> {

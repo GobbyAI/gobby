@@ -1,4 +1,4 @@
-use super::{AheadBehind, Checkout, Unavailable, snapshot::HeldCheckoutGit};
+use super::{AheadBehind, Checkout, HeldCheckoutGit, Unavailable};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
