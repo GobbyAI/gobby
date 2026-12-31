@@ -96,8 +96,7 @@ impl OperatorContext {
     ///
     /// Fails on an unusable daemon address or credential.
     pub fn client(&self) -> Result<OperatorClient, CommandError> {
-        let token = gobby_core::local_token::read_api_key_for(&self.gobby_home).ok();
-        OperatorClient::new(&self.daemon_url()?, token.as_deref().map(str::trim))
+        OperatorClient::for_operator_context(&self.daemon_url()?, &self.gobby_home)
     }
 
     /// The installed `gdaemon`, for its one-shot subcommands. It is the one that a promotion

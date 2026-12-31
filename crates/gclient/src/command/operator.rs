@@ -146,7 +146,22 @@ impl OperatorClient {
         base_url: &str,
         gobby_home: &Path,
     ) -> Result<Self, CommandError> {
-        let mut base_url = Self::parse_daemon_url(base_url)?;
+        Self::with_local_listener(Self::parse_daemon_url(base_url)?, gobby_home)
+    }
+
+    pub(super) fn for_operator_context(
+        base_url: &str,
+        gobby_home: &Path,
+    ) -> Result<Self, CommandError> {
+        let base_url = Self::parse_daemon_url(base_url)?;
+        if LocalOperatorListener::loopback_ip(&base_url).is_some() {
+            return Self::with_local_listener(base_url, gobby_home);
+        }
+        let token = gobby_core::local_token::read_api_key_for(gobby_home).ok();
+        Self::with_credential(base_url, token.as_deref().map(str::trim), None)
+    }
+
+    fn with_local_listener(mut base_url: Url, gobby_home: &Path) -> Result<Self, CommandError> {
         let address = LocalOperatorListener::loopback_address(&mut base_url)?;
         let local_listener = LocalOperatorListener {
             address,
@@ -270,6 +285,7 @@ impl OperatorClient {
         terminals: bool,
         restart: bool,
     ) -> Result<OperatorReply, CommandError> {
+        self.verify_local_listener().await?;
         let mut query = vec![
             ("force", if force { "true" } else { "false" }),
             ("terminals", if terminals { "true" } else { "false" }),
@@ -404,11 +420,16 @@ impl OperatorClient {
         body: Option<&Value>,
         deadline: Duration,
     ) -> Result<reqwest::Result<Response>, CommandError> {
+        self.verify_local_listener().await?;
+        let request = self.request_builder(method, path, query, project, body, deadline)?;
+        Ok(request.send().await)
+    }
+
+    async fn verify_local_listener(&self) -> Result<(), CommandError> {
         if let Some(listener) = &self.local_listener {
             listener.verify().await?;
         }
-        let request = self.request_builder(method, path, query, project, body, deadline)?;
-        Ok(request.send().await)
+        Ok(())
     }
 
     fn request_builder(

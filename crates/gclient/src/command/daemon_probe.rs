@@ -88,20 +88,22 @@ impl LocalOperatorListener {
     }
 
     pub(super) fn loopback_address(url: &mut reqwest::Url) -> Result<SocketAddr, CommandError> {
-        if url.host_str() == Some("localhost") {
+        if matches!(url.host_str(), Some("localhost" | "localhost.")) {
             url.set_host(Some("127.0.0.1"))
                 .map_err(|_| Self::refusal())?;
         }
-        let host = url.host_str().ok_or_else(Self::refusal)?;
-        let ip = host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .map_err(|_| Self::refusal())?;
-        if !ip.to_canonical().is_loopback() {
-            return Err(Self::refusal());
-        }
+        let ip = Self::loopback_ip(url).ok_or_else(Self::refusal)?;
         let port = url.port_or_known_default().ok_or_else(Self::refusal)?;
         Ok(SocketAddr::new(ip, port))
+    }
+
+    pub(super) fn loopback_ip(url: &reqwest::Url) -> Option<IpAddr> {
+        let host = url.host_str()?;
+        if matches!(host, "localhost" | "localhost.") {
+            return Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        let ip = host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+        ip.to_canonical().is_loopback().then_some(ip)
     }
 }
 
