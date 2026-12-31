@@ -134,6 +134,7 @@ async fn queue_add_sends_only_the_exact_thread_message_and_text() {
     assert_eq!(submission.id, SUBMISSION);
     assert_eq!(submission.client_user_message_id, MESSAGE);
     assert!(submission.is_exact_text(WAKE));
+    assert!(!submission.is_exact_text("another message"));
     client.stop().await.unwrap();
 }
 
