@@ -40,6 +40,8 @@ pub(super) fn literal_files(
     } else {
         conditions.join(" AND ")
     };
+    // Repeat the indexed identity predicates in CASE so the planner cannot
+    // evaluate strpos on a different chunk version before the WHERE terms.
     let rows = conn.query(
         &format!(
             "SELECT DISTINCT visible.file_path FROM ({selectors}) visible
@@ -48,7 +50,11 @@ pub(super) fn literal_files(
                       WHERE c.project_id = visible.project_id
                         AND c.file_path = visible.file_path
                         AND c.content_hash = visible.content_hash
-                        AND strpos(c.content, $3) > 0
+                        AND CASE WHEN c.project_id = visible.project_id
+                                   AND c.file_path = visible.file_path
+                                   AND c.content_hash = visible.content_hash
+                                 THEN strpos(c.content, $3) > 0
+                                 ELSE FALSE END
                       LIMIT 1
                   ) matched ON TRUE
                   WHERE {predicate}"
