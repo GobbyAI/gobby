@@ -203,10 +203,10 @@ fn native_spawn_reads_explicit_project_and_falls_back_to_parent() -> Result<()> 
             true,
         ),
         (
-            "oversized metadata with parent",
+            "large valid metadata without parent",
             oversized.path(),
-            Some(SESSION),
-            true,
+            None,
+            false,
         ),
         ("missing metadata without parent", absent.path(), None, true),
     ] {

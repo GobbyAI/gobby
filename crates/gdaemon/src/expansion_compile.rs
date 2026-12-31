@@ -5,6 +5,7 @@ mod model;
 mod prompt;
 mod publication;
 mod repository_context;
+mod run_log;
 
 use std::sync::Arc;
 
@@ -32,6 +33,7 @@ use self::publication::{
     lock_run, read_run,
 };
 pub(crate) use self::repository_context::REPOSITORY_CHECKOUT_OPTION;
+use self::run_log::RunLog;
 
 pub type CompileError = anyhow::Error;
 
@@ -166,6 +168,11 @@ impl ExpansionCompiler {
         } else {
             None
         };
+        let log = RunLog {
+            pool: Arc::clone(&self.pool),
+            fence: fence.clone(),
+            run_id,
+        };
         let manifest = if let Some(source) = &source {
             let fallback = parent.seq.map(|seq| seq.to_string());
             let plan_id = source
@@ -173,8 +180,13 @@ impl ExpansionCompiler {
                 .as_ref()
                 .map(|record| record.plan_id.as_str())
                 .or(fallback.as_deref());
-            prepare_contract_manifest(&source.path, &source.bytes, plan_id)
-                .map_err(anyhow::Error::msg)?
+            match prepare_contract_manifest(&source.path, &source.bytes, plan_id) {
+                Ok(manifest) => manifest,
+                Err(refusal) => {
+                    log.refused(&source.plan_file(), &refusal).await;
+                    return Err(anyhow::Error::msg(refusal));
+                }
+            }
         } else {
             ContractManifest::Legacy
         };
@@ -198,6 +210,8 @@ impl ExpansionCompiler {
                 parent: &parent,
                 skills: &skills,
                 agents: &agents,
+                // A synthesized plan gets this line when its file is published.
+                detected: (manifest == ContractManifest::Existing).then_some(log),
             })
             .await?
         } else {
@@ -354,6 +368,7 @@ async fn store_compile(
                             updated_at = now() WHERE id = $1",
                         &[&run_id, &checks.spec, &checkpoints],
                     ).await?;
+                    run_log::completed(tx, run_id, &checks.spec).await?;
                 }
                 let stored = expansion_runs::get(tx, run_id).await?.context("expansion run disappeared during compile")?;
                 ensure_running(cancelled)?;

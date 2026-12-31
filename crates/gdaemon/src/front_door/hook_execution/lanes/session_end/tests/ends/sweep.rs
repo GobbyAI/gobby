@@ -187,6 +187,10 @@ impl CompletionDelivery for Deliveries {
 }
 
 impl Deliveries {
+    pub(super) fn handoffs(&self) -> Vec<CompletionHandoff> {
+        self.0.lock().expect("deliveries").clone()
+    }
+
     /// The run of each hand-off, in order.
     pub(super) fn runs(&self) -> Vec<Uuid> {
         self.0

@@ -472,9 +472,8 @@ pub(super) fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> Stri
 
     let mut safe = text.to_owned();
     if let Some(database) = &bootstrap.database_url {
-        safe = safe.replace(database, "<redacted database url>");
+        safe = gobby_core::degradation::redact_database_diagnostic(&safe, database);
         if let Ok(url) = Url::parse(database) {
-            safe = redact_database_password(safe, &url);
             if let Some(host) = url.host_str().filter(|host| !host.is_empty()) {
                 if let Some(port) = url.port() {
                     safe = safe.replace(&format!("{host}:{port}"), "<redacted database address>");
@@ -500,21 +499,6 @@ pub(super) fn startup_text(text: &str, bootstrap: &HubDatabaseBootstrap) -> Stri
         .collect();
     let safe = gobby_core::redaction::redact_and_bound(&safe, 8 * 1024).unwrap_or_default();
     escape_terminal_multiline(&safe).into_owned()
-}
-
-#[cfg(unix)]
-pub(super) fn redact_database_password(text: String, url: &reqwest::Url) -> String {
-    let Some(encoded) = url.password().filter(|password| !password.is_empty()) else {
-        return text;
-    };
-    let decoded = percent_encoding::percent_decode_str(encoded).decode_utf8_lossy();
-    let mut passwords = [encoded, decoded.as_ref()];
-    passwords.sort_by_key(|password| std::cmp::Reverse(password.len()));
-    let mut text = text.replace(passwords[0], "<redacted credential>");
-    if passwords[0] != passwords[1] && !passwords[1].is_empty() {
-        text = text.replace(passwords[1], "<redacted credential>");
-    }
-    text
 }
 
 #[cfg(unix)]

@@ -573,6 +573,12 @@ async fn clear_context(
     let project_id = row.project_id;
     let status = status.clone();
     tx.after_commit(Box::new(move || {
+        tracing::info!(
+            target: "gobby.hooks",
+            %session_id,
+            reason = %"session_start_refused",
+            "session pane context cleared"
+        );
         status(StatusEffects {
             session_id,
             project_id,

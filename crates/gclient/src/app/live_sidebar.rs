@@ -2,6 +2,10 @@
 
 use super::*;
 
+#[cfg(test)]
+#[path = "live_sidebar/tests.rs"]
+mod project_scope_tests;
+
 /// Jittered exponential backoff for one sidebar query that a failure
 /// re-queues: every attempt pushes the next one out, and a success resets it.
 #[derive(Default)]
@@ -30,6 +34,63 @@ impl FetchRetry {
     fn succeeded(&mut self) {
         self.failures = 0;
         self.next_at = None;
+    }
+}
+
+impl<D: Daemon> Workspace<D> {
+    /// Select the checkout machine for project reads and invalidate the old rows.
+    pub fn scope_projects_to(&mut self, filter: Option<&str>) {
+        let scope = filter.filter(|machine| {
+            *machine != crate::ui::sidebar::ALL_MACHINES && *machine != self.local_machine.as_str()
+        });
+        if scope == self.project_scope.as_deref() {
+            return;
+        }
+        self.project_scope = scope.map(str::to_owned);
+        self.sidebar_stamps.project_scope_changed_at = self.sidebar_stamps.next();
+        self.sidebar_stamps.project_rows.clear();
+        self.sidebar_rows.projects.clear();
+        self.sidebar_rows.statuses.clear();
+        self.sidebar_rows.worktrees.clear();
+        self.projects_retry.succeeded();
+        self.pending_sidebar.project_rows.clear();
+        self.pending_sidebar.projects = true;
+        self.rebuild_sidebar();
+    }
+
+    fn apply_project_sidebar_fetch(&mut self, fetch: &mut SidebarFetch) {
+        let seq = fetch.seq;
+        let stamps = &mut self.sidebar_stamps;
+        if fetch.project_scope != self.project_scope || seq <= stamps.project_scope_changed_at {
+            return;
+        }
+        if fetch.projects_attempted {
+            if fetch.projects.is_some() {
+                self.projects_retry.succeeded();
+            } else {
+                self.pending_sidebar.projects = true;
+            }
+        }
+        if let Some(projects) = fetch.projects.take() {
+            if SidebarStamps::accept(&mut stamps.projects, seq) {
+                self.sidebar_rows.projects = projects;
+            }
+        }
+        for (project, status, worktrees) in fetch.project_rows.drain(..) {
+            let stamp = stamps.project_rows.entry(project.clone()).or_default();
+            if !SidebarStamps::accept(stamp, seq) {
+                continue;
+            }
+            if let Some(worktrees) = worktrees {
+                self.sidebar_rows
+                    .worktrees
+                    .retain(|row| row.project_id != project);
+                self.sidebar_rows.worktrees.extend(worktrees);
+            }
+            if let Some(status) = status {
+                self.sidebar_rows.statuses.insert(project, status);
+            }
+        }
     }
 }
 
@@ -78,7 +139,7 @@ impl Workspace<LiveDaemon> {
     /// checked-out project and the focused one. Reconcile and the dialogs
     /// wait on this; the render tick never does.
     pub async fn fetch_sidebar_rows(&mut self) -> Result<(), DaemonError> {
-        self.sidebar_rows.projects = self.daemon.projects().await?;
+        self.sidebar_rows.projects = self.daemon.projects(self.project_scope.as_deref()).await?;
         self.sidebar_rows.statuses.clear();
         self.sidebar_rows.worktrees.clear();
         // Every row set is fresh from here: a refetch started earlier and
@@ -172,6 +233,7 @@ impl Workspace<LiveDaemon> {
         let request = SidebarRequest {
             seq: self.sidebar_stamps.next(),
             generation: self.daemon.generation().0,
+            project_scope: self.project_scope.clone(),
             projects: pending.projects,
             project_rows: pending.project_rows,
             checked_out: self.checked_out_projects(),
@@ -187,7 +249,8 @@ impl Workspace<LiveDaemon> {
     /// Install the rows one `start_sidebar_refetch` job produced, row set by
     /// row set: a set a later refetch already replaced is stale and stays
     /// out.
-    pub fn apply_sidebar_fetch(&mut self, fetch: SidebarFetch) {
+    pub fn apply_sidebar_fetch(&mut self, mut fetch: SidebarFetch) {
+        self.apply_project_sidebar_fetch(&mut fetch);
         if fetch.sessions_attempted {
             if fetch.sessions_failed {
                 self.pending_sidebar.sessions = true;
@@ -195,35 +258,8 @@ impl Workspace<LiveDaemon> {
                 self.session_retry.succeeded();
             }
         }
-        if fetch.projects_attempted {
-            if fetch.projects.is_some() {
-                self.projects_retry.succeeded();
-            } else {
-                self.pending_sidebar.projects = true;
-            }
-        }
         let seq = fetch.seq;
         let stamps = &mut self.sidebar_stamps;
-        if let Some(projects) = fetch.projects {
-            if SidebarStamps::accept(&mut stamps.projects, seq) {
-                self.sidebar_rows.projects = projects;
-            }
-        }
-        for (project, status, worktrees) in fetch.project_rows {
-            let stamp = stamps.project_rows.entry(project.clone()).or_default();
-            if !SidebarStamps::accept(stamp, seq) {
-                continue;
-            }
-            if let Some(worktrees) = worktrees {
-                self.sidebar_rows
-                    .worktrees
-                    .retain(|row| row.project_id != project);
-                self.sidebar_rows.worktrees.extend(worktrees);
-            }
-            if let Some(status) = status {
-                self.sidebar_rows.statuses.insert(project, status);
-            }
-        }
         for (project, sessions, runs) in fetch.sessions {
             let stamp = stamps.sessions.entry(project.clone()).or_default();
             if SidebarStamps::accept(stamp, seq) {
@@ -367,6 +403,7 @@ fn error_class(error: &DaemonError) -> &'static str {
 pub struct SidebarFetch {
     /// The refetch that produced the rows, in start order.
     seq: u64,
+    project_scope: Option<String>,
     projects: Option<Vec<ProjectRow>>,
     projects_attempted: bool,
     project_rows: Vec<(String, Option<SourceStatus>, Option<Vec<WorktreeRow>>)>,
@@ -388,6 +425,7 @@ struct SidebarRequest {
     seq: u64,
     /// The daemon connection the request was made on, for a failure's WARN.
     generation: u64,
+    project_scope: Option<String>,
     projects: bool,
     project_rows: BTreeSet<String>,
     /// The projects checked out here when the request was made; a refetched
@@ -409,8 +447,10 @@ impl SidebarRequest {
     async fn run(self, daemon: &LiveDaemon) -> Result<SidebarFetch, DaemonError> {
         let mut fetch = SidebarFetch {
             seq: self.seq,
+            project_scope: self.project_scope,
             ..SidebarFetch::default()
         };
+        let machine = fetch.project_scope.as_deref();
         // No row query starves another. Each records its own failure and the
         // refetch fails only when it gathered nothing at all, so a daemon that is
         // really gone still raises the banner while one sick project cannot empty
@@ -440,7 +480,7 @@ impl SidebarRequest {
             // known checkouts standing in for it.
             let started = Instant::now();
             if let Some(projects) = optional(
-                daemon.projects().await,
+                daemon.projects(machine).await,
                 "projects",
                 None,
                 self.generation,
@@ -463,7 +503,7 @@ impl SidebarRequest {
             }
             let started = Instant::now();
             let status = optional(
-                daemon.source_status(&project).await,
+                daemon.source_status(&project, machine).await,
                 "source status",
                 Some(&project),
                 self.generation,
@@ -472,7 +512,7 @@ impl SidebarRequest {
             );
             let started = Instant::now();
             let worktrees = optional(
-                daemon.worktrees(&project).await,
+                daemon.worktrees(&project, machine).await,
                 "worktrees",
                 Some(&project),
                 self.generation,

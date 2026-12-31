@@ -13,6 +13,7 @@ pub(super) struct Record {
     pub turn: Option<WatchdogTurn>,
     pub model_output: bool,
     pub error: Option<(ProviderErrorKind, String)>,
+    pub error_detail: String,
     pub activity: Option<WatchdogActivity>,
     pub tail: Option<TailKind>,
 }
@@ -112,7 +113,11 @@ fn claude(data: &Value) -> Classification {
                 .get("isApiErrorMessage")
                 .map_or(Ok(false), |value| value.as_bool().ok_or(()))?
             {
-                record.error = Some(claude_error(data, content));
+                let error = claude_error(data);
+                if error.0 == ProviderErrorKind::Terminal {
+                    record.error_detail = claude_diagnostic(content);
+                }
+                record.error = Some(error);
             }
         }
         "system" => {
@@ -127,7 +132,7 @@ fn claude(data: &Value) -> Classification {
     Ok(Some(record))
 }
 
-fn claude_error(data: &Value, content: &[Value]) -> (ProviderErrorKind, String) {
+fn claude_error(data: &Value) -> (ProviderErrorKind, String) {
     let status = data["apiErrorStatus"].as_i64();
     let label = match (data["error"].as_str(), status) {
         (Some("authentication_failed"), _) => "authentication_failed",
@@ -136,15 +141,10 @@ fn claude_error(data: &Value, content: &[Value]) -> (ProviderErrorKind, String) 
         (_, Some(500..=599)) => "server_error",
         _ => return (ProviderErrorKind::ApiError, "api_error".into()),
     };
-    let mut reason = match status {
+    let reason = match status {
         Some(status) => format!("{label} (HTTP {status})"),
         None => label.to_owned(),
     };
-    let detail = claude_diagnostic(content);
-    if !detail.is_empty() {
-        reason.push_str(": ");
-        reason.push_str(&detail);
-    }
     (ProviderErrorKind::Terminal, reason)
 }
 

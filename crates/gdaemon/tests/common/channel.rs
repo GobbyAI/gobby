@@ -62,12 +62,14 @@ pub fn write_bootstrap(
         format!("daemon_port: {}\nwebsocket_port: {}\n", ports[0], ports[1])
     });
     let path = home.join("bootstrap.yaml");
-    std::fs::write(
+    gobby_core::durable_file::durable_replace(
         &path,
         format!(
             "datastore_mode: remote\nhub_daemon_url: {origin}\napi_key: {KEY}\n\
              bind_host: 127.0.0.1\n{pin}{ports}"
-        ),
+        )
+        .as_bytes(),
+        0o600,
     )
     .expect("node bootstrap");
     path

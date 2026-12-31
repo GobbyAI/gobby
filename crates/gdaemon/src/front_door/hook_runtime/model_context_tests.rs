@@ -206,6 +206,7 @@ fn recorded_passes(
         composer: None,
         pool,
         hub,
+        host: None,
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

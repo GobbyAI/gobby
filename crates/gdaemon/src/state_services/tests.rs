@@ -327,7 +327,7 @@ pub(crate) fn services(
         #[cfg(unix)]
         host_owner: None,
         terminal_ws: None,
-        recovery_pool: None,
+        active_pool_binding: None,
         activated: Vec::new(),
     }
 }
