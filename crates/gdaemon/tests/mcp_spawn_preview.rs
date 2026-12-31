@@ -27,7 +27,8 @@ const EXPLICIT: &str =
 const MISSING: &str =
     include_str!("../../../tests/contracts/v3/agents_mcp_ag1_evaluate_spawn_missing.json");
 
-fn registry(pool: Arc<Pool>, home: PathBuf) -> ToolRegistry {
+/// The production registry over `pool`, with nothing read or cached yet.
+pub(crate) fn registry(pool: Arc<Pool>, home: PathBuf) -> ToolRegistry {
     registry_with(pool, home, Extensions::new())
 }
 
@@ -171,6 +172,74 @@ fn spawn_preview_native_calls_replay_corpus_without_writes() {
                 before,
                 "refusals changed spawn state"
             );
+        });
+    database.teardown().expect("drop the spawn preview fixture");
+}
+
+/// An explicit path without project metadata leaves the project to the parent session. The
+/// caller's own project serves only a call that names no path.
+#[test]
+fn spawn_preview_never_takes_the_callers_project_for_an_explicit_path() {
+    let database = crate::fixture_database::ready_database().expect("isolated test hub required");
+    let home = tempfile::tempdir().expect("isolated Gobby home");
+    let bare = tempfile::tempdir().expect("a folder without project metadata");
+    let bare = bare.path().to_str().expect("a UTF-8 folder");
+    let pool = pool(database.url());
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("spawn preview runtime")
+        .block_on(async {
+            seed(&pool).await;
+            let registry = registry(Arc::clone(&pool), home.path().to_owned());
+            let no_git = |project: &str| {
+                (
+                    "GIT_MANAGER_UNAVAILABLE",
+                    format!("No Git manager available for project '{project}'"),
+                )
+            };
+            let no_project = (
+                "PROJECT_CONTEXT_MISSING",
+                "Could not resolve target project for isolation".to_owned(),
+            );
+            for (parent, path, expected) in [
+                (None, Some(bare), no_project),
+                (Some(OTHER_SESSION), Some(bare), no_git(OTHER_PROJECT)),
+                (None, None, no_git(PROJECT)),
+            ] {
+                let mut arguments = json!({
+                    "agent": "synthetic-ag1-model",
+                    "checkout_mode": "worktree",
+                });
+                if let Some(path) = path {
+                    arguments["project_path"] = json!(path);
+                }
+                let caller = ToolContext {
+                    session_id: parent.map(str::to_owned),
+                    project_id: Some(PROJECT.into()),
+                    ..ToolContext::default()
+                };
+                let result = registry
+                    .call(SERVER, "evaluate_spawn", caller, arguments)
+                    .await
+                    .expect("native spawn preview result");
+                let found: Vec<_> = result["items"]
+                    .as_array()
+                    .expect("preview items")
+                    .iter()
+                    .filter(|item| {
+                        item["code"] == "PROJECT_CONTEXT_MISSING"
+                            || item["code"] == "GIT_MANAGER_UNAVAILABLE"
+                    })
+                    .map(|item| (item["code"].clone(), item["message"].clone()))
+                    .collect();
+                assert_eq!(
+                    found,
+                    [(json!(expected.0), json!(expected.1))],
+                    "parent {parent:?}, path given: {}",
+                    path.is_some()
+                );
+            }
         });
     database.teardown().expect("drop the spawn preview fixture");
 }
