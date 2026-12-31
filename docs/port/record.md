@@ -6287,6 +6287,9 @@ Differences from Python's `embed_all_tools`:
 #### Debt not to port
 
 <!-- gport:kept debt:S4-HOOKS -->
+
+- Q46 (#26062). The port may refuse `extensions.compatObjectFormat`, `extensions.submodulePathConfig`, reftable, and explicit-path `extensions.refStorage`. The error must say that the repository format is unsupported. Support is tracked after the port in #27706.
+
 <!-- gport:end debt:S4-HOOKS -->
 
 ### S4-ATTACH: Hub-wide terminal roster and remote attach
