@@ -560,6 +560,10 @@ struct Reads {
 
 impl Reads {
     async fn open() -> Option<Self> {
+        Self::open_with_malformed_shadow(false).await
+    }
+
+    async fn open_with_malformed_shadow(malformed_shadow: bool) -> Option<Self> {
         let database = fixture_database::ready_database()?;
         let (client, connection) = tokio_postgres::connect(database.url(), NoTls)
             .await
@@ -568,6 +572,18 @@ impl Reads {
             connection.await.expect("the fixture connection");
         });
         seed(&client).await;
+        if malformed_shadow {
+            client
+                .execute(
+                    "INSERT INTO agent_definitions (id, project_id, name, definition_json, source, enabled)
+                     VALUES (gen_random_uuid(), $1::text::uuid, 'synthetic-beta',
+                             '{\"name\":\"synthetic-beta\",\"workflows\":\"invalid\"}'::jsonb,
+                             'project', FALSE)",
+                    &[&PROJECT],
+                )
+                .await
+                .expect("seed a disabled malformed project definition shadowing global beta");
+        }
         let pool = Pool::build(
             database.url(),
             PoolSettings {
@@ -724,32 +740,40 @@ async fn agent_definition_list_scopes_projects_deletions_and_filters() {
 
 #[tokio::test]
 async fn agent_definition_cli_listing_resolves_project_over_global_before_validation() {
-    let Some(reads) = Reads::open().await else {
+    let Some(reads) = Reads::open_with_malformed_shadow(true).await else {
         return;
     };
     let scoped = format!("/api/agents/definitions?resolved=true&project_id={PROJECT}");
-    for (uri, alpha_id, project_id) in [
-        (scoped.as_str(), PROJECT_ALPHA, json!(PROJECT)),
-        (
-            "/api/agents/definitions?resolved=true",
-            GLOBAL_ALPHA,
-            Value::Null,
-        ),
-    ] {
-        let (status, body) = reads.json(uri).await;
-        assert_eq!(status, 200, "{uri}: {body}");
-        let definitions = body["definitions"].as_array().expect("definitions array");
-        assert_eq!(definitions.len(), 2, "{uri}: {body}");
-        assert_eq!(body["count"], 2, "{uri}: {body}");
-        assert_eq!(definitions[0]["db_id"], alpha_id);
-        assert_eq!(definitions[0]["project_id"], project_id);
-        assert_eq!(definitions[1]["db_id"], BETA);
-        assert_eq!(definitions[1]["project_id"], Value::Null);
-        assert_eq!(
-            body["invalid_definitions"],
-            json!(["synthetic-broken", "synthetic-listed"])
-        );
-    }
+    let (status, body) = reads.json(&scoped).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["count"], 1, "{body}");
+    assert_eq!(body["definitions"][0]["db_id"], PROJECT_ALPHA);
+    assert_eq!(body["definitions"][0]["project_id"], PROJECT);
+    assert_eq!(
+        body["invalid_definitions"],
+        json!(["synthetic-beta", "synthetic-broken", "synthetic-listed"])
+    );
+
+    let (status, body) = reads.json(&format!("{scoped}&enabled=true")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["count"], 1, "{body}");
+    assert_eq!(body["definitions"][0]["db_id"], PROJECT_ALPHA);
+    assert_eq!(
+        body["invalid_definitions"],
+        json!(["synthetic-broken", "synthetic-listed"])
+    );
+
+    let (status, body) = reads.json("/api/agents/definitions?resolved=true").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["count"], 2, "{body}");
+    assert_eq!(body["definitions"][0]["db_id"], GLOBAL_ALPHA);
+    assert_eq!(body["definitions"][0]["project_id"], Value::Null);
+    assert_eq!(body["definitions"][1]["db_id"], BETA);
+    assert_eq!(body["definitions"][1]["project_id"], Value::Null);
+    assert_eq!(
+        body["invalid_definitions"],
+        json!(["synthetic-broken", "synthetic-listed"])
+    );
     common::assert_never_dialed(&reads.dialed, QUIET).await;
 }
 
