@@ -7,10 +7,13 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use super::operator::{escape_terminal_text, OperatorClient, OperatorOutput};
+use super::operator_dispatch::OperatorContext;
 use super::option_suggestion::no_such_option;
 use super::CommandError;
 
+mod backup;
 mod graph_counts;
+mod local_backup;
 mod records;
 
 const GROUP_USAGE: &str = "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...";
@@ -58,6 +61,19 @@ const STATS_HELP: &str = concat!(
 );
 
 /// Run the dormant memory group. Arguments begin after the group name.
+pub(super) async fn run_operator(
+    arguments: &[String],
+    context: &OperatorContext,
+) -> OperatorOutput {
+    if let Some(arguments) = backup::arguments(arguments) {
+        return backup::run(arguments, context).await;
+    }
+    match context.client() {
+        Ok(client) => run(arguments, &context.cwd, &client).await,
+        Err(error) => OperatorOutput::from_error(error),
+    }
+}
+
 pub async fn run(arguments: &[String], cwd: &Path, client: &OperatorClient) -> OperatorOutput {
     execute(arguments, cwd, client)
         .await
