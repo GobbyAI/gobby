@@ -90,7 +90,7 @@ const TARGETS: [Target; 8] = [
         NODE_PROJECT,
         Tie::Bound,
         Composer::Draft,
-        None,
+        Some("draft"),
     ),
 ];
 
