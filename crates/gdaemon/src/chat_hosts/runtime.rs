@@ -25,6 +25,8 @@ use super::observe::{NativeObserve, NativeObserveTerminal};
 use super::session_create::NativeSessionCreate;
 use super::stored::StoredPorts;
 use crate::comms_activation::OperatorIoInputs;
+use crate::comms_activation::chat_sessions::TelegramReplySpeech;
+use crate::comms_activation::telegram_speech::NativeTelegramReplySpeech;
 use crate::front_door::sessions::{current_chat_policy, native_read_mount};
 use crate::hold_open_interactions::ConversationLookup;
 use crate::hold_open_interactions::answers::{StartSlot, StoredDecisions, StoredReconnect};
@@ -176,8 +178,14 @@ pub(crate) fn publish(ctx: &FamilyContext, parts: &mut ContextParts) -> io::Resu
     if let Some(voice) = voice {
         parts.extensions.insert(voice);
     }
+    let telegram_reply_speech = parts.extensions.get::<SpeechRuntime>().and_then(|speech| {
+        let cwd = std::env::current_dir().ok()?;
+        let provider = NativeTelegramReplySpeech::new(ctx.subscribe_config(), speech, &cwd);
+        Some(Arc::new(provider) as Arc<dyn TelegramReplySpeech>)
+    });
     parts.extensions.insert(OperatorIoInputs {
         chat_backend: Some(runtime.clone()),
+        telegram_reply_speech,
         ..Default::default()
     });
     parts.extensions.insert_shared(runtime);
