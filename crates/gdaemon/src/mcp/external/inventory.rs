@@ -32,7 +32,7 @@ impl ExternalBackend {
         budget: Duration,
         oauth_operator: bool,
     ) -> anyhow::Result<ToolChanges> {
-        self.refresh_selected(project, server, budget, oauth_operator, None)
+        self.refresh_selected(project, server, budget, oauth_operator, None, None)
             .await
             .map(|(changes, _)| changes)
     }
@@ -47,7 +47,7 @@ impl ExternalBackend {
         let expected = ServerIdentity::from(row);
         #[cfg(feature = "mcp-fixture")]
         let budget = self.inventory_fixture_budget.unwrap_or(budget);
-        self.refresh_selected(project, &row.name, budget, false, Some(&expected))
+        self.refresh_selected(project, &row.name, budget, false, Some(&expected), None)
             .await
             .map(|(changes, _)| changes)
     }
@@ -60,18 +60,26 @@ impl ExternalBackend {
         oauth_operator: bool,
     ) -> anyhow::Result<Vec<CachedTool>> {
         let expected = ServerIdentity::from(row);
-        self.refresh_selected(project, &row.name, budget, oauth_operator, Some(&expected))
-            .await
-            .map(|(_, tools)| tools)
+        self.refresh_selected(
+            project,
+            &row.name,
+            budget,
+            oauth_operator,
+            Some(&expected),
+            None,
+        )
+        .await
+        .map(|(_, tools)| tools)
     }
 
-    async fn refresh_selected(
+    pub(super) async fn refresh_selected(
         &self,
         project: Uuid,
         server: &str,
         budget: Duration,
         oauth_operator: bool,
         expected: Option<&ServerIdentity>,
+        worker: Option<&gobby_terminals::write_api::Fence>,
     ) -> anyhow::Result<(ToolChanges, Vec<CachedTool>)> {
         let deadline = Instant::now()
             .checked_add(budget)
@@ -82,6 +90,9 @@ impl ExternalBackend {
             self.prepare(project, server, expected, &fence, oauth_operator),
         )
         .await??;
+        if worker.is_some_and(|fence| !fence.holds()) {
+            bail!("external MCP worker generation retired");
+        }
         let request = McpRequest {
             call_id: Uuid::new_v4().to_string(),
             op: McpOp::ListTools,

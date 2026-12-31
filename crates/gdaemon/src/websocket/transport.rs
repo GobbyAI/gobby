@@ -52,6 +52,7 @@ use super::transport_support::{
 use crate::front_door::health::{BackendState, unavailable, unavailable_with_admission};
 use crate::front_door::worker_admission::{self, AdmissionHandle, LegFence};
 use crate::lifecycle::backend::BackendStatus;
+mod worker;
 use crate::nodes::channel::ChannelTiming;
 
 use leg_free::refuse;

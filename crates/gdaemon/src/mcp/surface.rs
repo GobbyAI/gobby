@@ -94,6 +94,7 @@ const fn row(method: Option<Method>, path: &'static str, kind: Kind) -> RouteCla
 /// splice, as the WebSocket surface carries it without the mount. `/mcp` is claimed only
 /// for the methods the SDK serves, so OPTIONS and every other method take the fallback.
 static GATEWAY_CLAIMS: &[RouteClaim] = &[
+    super::worker_ingress::CLAIM,
     row(None, MCP_PATH, Kind::UpgradeOnly),
     row(Some(Method::GET), MCP_PATH, Kind::Any),
     row(Some(Method::POST), MCP_PATH, Kind::Any),
@@ -185,10 +186,13 @@ impl RouteFamily<FrontDoorState> for GatewaySurface {
     fn serve_claim<'a>(
         &'a self,
         state: &'a FrontDoorState,
-        _peer: SocketAddr,
+        peer: SocketAddr,
         request: Request<Body>,
     ) -> BoxFut<'a, Result<Request<Body>, Response<Body>>> {
         Box::pin(async move {
+            if request.uri().path() == super::worker_ingress::PATH {
+                return Err(super::worker_ingress::serve(state, peer, request).await);
+            }
             // An upgrade is passed on to the fallback's splice, with its raw target
             // restored, exactly as the WebSocket surface passes it on. A bound template
             // listing and some `/mcp` upgrades are refused instead: Python could serve

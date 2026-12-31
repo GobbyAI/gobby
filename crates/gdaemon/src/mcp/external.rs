@@ -46,6 +46,7 @@ mod inventory;
 mod lifecycle;
 mod repair;
 mod result_defaults;
+mod worker;
 
 pub(in crate::mcp) use connections::failure_text;
 use failure::{CANCELLED, FENCED, PREPARE_TIMEOUT, TIMEOUT, oauth_target, transport_failure};
@@ -288,8 +289,11 @@ impl ExternalBackend {
             matches!(
                 scope.authority().class(),
                 AuthorityClass::ApiKey | AuthorityClass::Browser
-            )
+            ) || context.worker_fence.is_some()
         };
+        if !super::intercept::admits_effect(&**self.policy(), context) {
+            return Err(FENCED);
+        }
         let expected = original
             .server
             .eq_ignore_ascii_case(&call.server)
