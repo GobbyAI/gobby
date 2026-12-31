@@ -4,6 +4,7 @@ use crate::periodic::stuck_steps::{MonitorCheckpoint, MonitorWallClock};
 #[derive(Default)]
 struct Endings {
     stops: Mutex<Vec<Uuid>>,
+    retired_sessions: Mutex<Vec<Uuid>>,
     before_stop: Mutex<Option<(Arc<Pool>, &'static str)>>,
     fail_first: std::sync::atomic::AtomicBool,
     fail_checkpoint: std::sync::atomic::AtomicBool,
@@ -71,6 +72,15 @@ impl UnhealthyPorts for Endings {
 
     fn dead_terminal(&self, _: Uuid, _: bool) -> BoxFut<'_, Result<DeadTerminal, RunReadError>> {
         unreachable!("a monitor ending does not reap unrelated terminal rows")
+    }
+
+    fn prepare_session_retirement(
+        &self,
+        session_id: Uuid,
+    ) -> Option<Box<dyn FnOnce() + Send + '_>> {
+        Some(Box::new(move || {
+            self.retired_sessions.lock().unwrap().push(session_id);
+        }))
     }
 }
 
@@ -148,6 +158,11 @@ fn an_expired_draft_grace_ends_each_stuck_run_with_its_own_result() -> anyhow::R
             error.starts_with("autonomous stuck: No progress events for ")
         }));
         assert_eq!(held(&fixture, OTHER_RUN).await?["status"], "success");
+        let mut retired = endings.retired_sessions.lock().unwrap().clone();
+        retired.sort_unstable();
+        let mut expected = [uuid(SESSION), uuid(OTHER)];
+        expected.sort_unstable();
+        assert_eq!(retired, expected);
         assert!(endings.checkpoints.lock().unwrap().is_empty());
         assert!(rig.typed().is_empty());
         Ok(())
@@ -192,6 +207,7 @@ fn stagnant_run_does_not_stop_a_replaced_terminal_attempt() -> anyhow::Result<()
 
         assert!(endings.before_stop.lock().unwrap().is_none());
         assert!(endings.stops.lock().unwrap().is_empty());
+        assert!(endings.retired_sessions.lock().unwrap().is_empty());
         let state = ending_state(&fixture, RUN).await?;
         assert_eq!(state["status"], "running");
         assert_eq!(state["action"], serde_json::Value::Null);
