@@ -1,5 +1,7 @@
 //! Typed dispatch for the MEM-2 tools. Dormant: no default route sends a call here.
 
+use std::sync::Arc;
+
 use gobby_core::{
     family::FamilyContext,
     mcp::{ToolCaller, ToolContext, ToolError},
@@ -9,7 +11,7 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{
-    graph::{crossrefs, maintenance_tool_fixture, reads},
+    graph::{Maintenance, crossrefs, maintenance_tool_fixture, reads},
     store::MemoryStore,
 };
 
@@ -17,6 +19,7 @@ const SERVER: &str = "gobby-memory";
 
 pub struct Mem2Tools {
     family: FamilyContext,
+    maintenance: Option<Arc<Maintenance>>,
 }
 
 /// `get_related_memories` arguments, with the descriptor's defaults.
@@ -67,7 +70,15 @@ fn five_hundred() -> i64 {
 
 impl Mem2Tools {
     pub fn new(family: FamilyContext) -> Self {
-        Self { family }
+        Self {
+            family,
+            maintenance: None,
+        }
+    }
+
+    pub(crate) fn with_maintenance(mut self, maintenance: Arc<Maintenance>) -> Self {
+        self.maintenance = Some(maintenance);
+        self
     }
 
     /// Run one MEM-2 tool for a gateway-verified caller. The scope is the call's dispatch
@@ -169,7 +180,10 @@ impl Mem2Tools {
 
     /// Only the declared arguments reach the shared maintenance entry point.
     async fn maintenance(&self, tool: &str, arguments: Value) -> Option<Value> {
-        maintenance_tool_fixture(&self.family, tool, &arguments).await
+        match &self.maintenance {
+            Some(service) => service.invoke_tool(tool, &arguments).await,
+            None => maintenance_tool_fixture(&self.family, tool, &arguments).await,
+        }
     }
 }
 

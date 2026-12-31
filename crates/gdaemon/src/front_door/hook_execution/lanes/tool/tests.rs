@@ -3,6 +3,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use gobby_agents::turn::{ResumedTool, TurnEvidence, TurnTransition};
 use gobby_core::postgres::connect_readwrite_without_grant;
@@ -536,11 +537,15 @@ fn store_failure_warns_once(kind: HookEventType, start: bool) -> anyhow::Result<
 #[test]
 fn task_binding_start_store_failure_warns_once_without_the_error() -> anyhow::Result<()> {
     store_failure_warns_once(HookEventType::BeforeTool, true)
+        .context("starting a task binding with a broken store")?;
+    Ok(())
 }
 
 #[test]
 fn task_binding_completion_store_failure_warns_once_without_the_error() -> anyhow::Result<()> {
     store_failure_warns_once(HookEventType::AfterTool, false)
+        .context("completing a task binding with a broken store")?;
+    Ok(())
 }
 
 /// Types an absent receipt owner; a call through it would be a shell write nobody owns.
@@ -797,6 +802,11 @@ async fn receipt_answers(
     let data = json!({"tool_name": "Bash", "tool_input": {"command": "true"}});
     let before = tool_event(HookEventType::BeforeTool, data.clone());
     let after = tool_event(HookEventType::AfterTool, data);
+    let mut background = after.clone();
+    background.data.insert(
+        "tool_response".to_owned(),
+        json!("Command running in background with ID: job. Output is being written to: /tmp/job-receipt-fixture.log."),
+    );
     let session = SESSION.to_string();
     let turns = RecordedTurns::default();
     with_tools(pool, &turns, binding, Some("call"), async |tools| {
@@ -808,7 +818,10 @@ async fn receipt_answers(
                     .await
                     .map(|()| None),
             ),
-            ("job_tree", tools.receipt_job_tree(&after, &session).await),
+            (
+                "job_tree",
+                tools.receipt_job_tree(&background, &session).await,
+            ),
             (
                 "record",
                 tools
@@ -904,6 +917,8 @@ fn a_tool_wait_opens_through_the_turn_composer() -> anyhow::Result<()> {
         BeforeToolTurn::EnterWait(WaitKind::Approval),
         TurnStep::Enter(WaitKind::Approval, "wait".into()),
     )
+    .context("opening a tool wait through the turn composer")?;
+    Ok(())
 }
 
 async fn session_status(pool: &Pool) -> anyhow::Result<String> {
@@ -959,6 +974,8 @@ fn a_tool_start_resumes_through_the_turn_composer() -> anyhow::Result<()> {
         BeforeToolTurn::Start,
         TurnStep::Resume(Some(ResumedTool::Start)),
     )
+    .context("resuming a tool start through the turn composer")?;
+    Ok(())
 }
 
 #[test]
@@ -967,6 +984,8 @@ fn a_tool_finish_resumes_through_the_turn_composer() -> anyhow::Result<()> {
         BeforeToolTurn::Finish,
         TurnStep::Resume(Some(ResumedTool::Finish)),
     )
+    .context("resuming a tool finish through the turn composer")?;
+    Ok(())
 }
 
 #[test]
@@ -1316,31 +1335,36 @@ fn shell_wait_respects_cutoff(phase: ShellWait) -> anyhow::Result<()> {
 #[cfg(unix)]
 #[test]
 fn after_tool_shell_checkout_lock_uses_delivery_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Checkout)
+    shell_wait_respects_cutoff(ShellWait::Checkout).context("waiting for the checkout lock")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn shell_registration_read_respects_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Registration)
+    shell_wait_respects_cutoff(ShellWait::Registration).context("reading shell registration")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn shell_background_defer_respects_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Defer)
+    shell_wait_respects_cutoff(ShellWait::Defer).context("deferring a background shell call")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn shell_adoption_respects_cutoff_after_settlement() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Adoption)
+    shell_wait_respects_cutoff(ShellWait::Adoption).context("adopting settled shell writes")?;
+    Ok(())
 }
 
 #[cfg(unix)]
 #[test]
 fn after_tool_bash_binding_respects_shell_cutoff() -> anyhow::Result<()> {
-    shell_wait_respects_cutoff(ShellWait::Binding)
+    shell_wait_respects_cutoff(ShellWait::Binding).context("completing a Bash task binding")?;
+    Ok(())
 }
 
 #[cfg(unix)]

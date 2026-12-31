@@ -10,7 +10,7 @@ use gobby_agents::host::{
     AttentionHost, ComposerActivity, ComposerState, ForegroundProcess, GuardedWake, WakeEffect,
     WakeTerminal, WakeWrite,
 };
-use gobby_agents::messaging::wake::WAKE_PROMPT;
+use gobby_agents::messaging::wake::{PANE_NO_WAKES, WAKE_PROMPT};
 use gobby_core::postgres_pool::{FenceCapture, Pool, Transaction, TransactionError};
 use gobby_core::route_family::BoxFut;
 use gobby_terminals::composer_ledger::{BlockReason, ComposerLedger, ComposerRead};
@@ -384,21 +384,19 @@ impl WakeTerminal for LocalWake<'_> {
                     .await
                     .map(|outcome| outcome == VerifiedSubmitOutcome::Verified)
             };
+            let refusal = *guard.refusal.lock().unwrap_or_else(PoisonError::into_inner);
             match submitted {
                 Ok(true) => WakeEffect::Delivered(Utc::now()),
+                // The policy may stop Enter after Paste. Verified submit keeps
+                // the receipt for the held text, and the mailbox stays queued.
+                _ if refusal == Some(PANE_NO_WAKES) => WakeEffect::Refused(PANE_NO_WAKES),
                 // The first write failed before reaching the pane and its entry was cleared.
                 Err(Refusal::Write(failure)) if failure.stage == Stage::None => {
                     WakeEffect::Failed("terminal_write_failed")
                 }
                 // A write may have landed: the ledger and its entry stay for an Enter alone.
                 _ if guard.admitted.load(Ordering::SeqCst) => WakeEffect::Indeterminate,
-                _ => WakeEffect::Refused(
-                    guard
-                        .refusal
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .unwrap_or("composer_unconfirmed"),
-                ),
+                _ => WakeEffect::Refused(refusal.unwrap_or("composer_unconfirmed")),
             }
         })
     }
@@ -502,6 +500,14 @@ impl WakeGuard<'_, '_> {
                 .await
                 .map_err(|_| "wake_lease_lost")?;
         }
+        // Policy can change while the foreground, turn and composer probes run.
+        let current = self
+            .host
+            .read_state(session)
+            .await
+            .map_err(|_| UNCONFIRMED)?;
+        self.wake
+            .revalidate(current.as_ref(), self.wake.activity())?;
         Ok(())
     }
 }

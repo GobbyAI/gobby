@@ -6,7 +6,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gobby_agents::effects::CreateEffects;
+use gobby_agents::effects::write_isolation_marker;
 use gobby_agents::{HookCheckoutRemoval, remove_hook_checkout};
 use gobby_core::checkout_admission::{Error as CheckoutError, Key};
 use gobby_core::deployment::resolve_user_path;
@@ -670,15 +670,16 @@ impl WorktreeServices for PgWorktreeRegistry {
                 .project
                 .project_id
                 .ok_or_else(|| WorktreeFailure("Worktree project unavailable".into()))?;
-            CheckoutCreateEffects::new(self.home.clone(), Arc::clone(&self.pool))
-                .isolation_marker(
-                    project,
-                    &request.project.repo,
-                    request.path,
-                    &request.base.commit,
-                )
-                .await
-                .map_err(WorktreeFailure)
+            let effects = CheckoutCreateEffects::new(self.home.clone(), Arc::clone(&self.pool));
+            write_isolation_marker(
+                &effects,
+                project,
+                &request.project.repo,
+                request.path,
+                &request.base.commit,
+            )
+            .await
+            .map_err(|error| WorktreeFailure(error.message(request.path)))
         })
     }
 

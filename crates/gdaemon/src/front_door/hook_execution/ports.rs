@@ -1,5 +1,6 @@
 //! The context extensions an adapter delivery runs with, and their production constructors.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,14 +63,37 @@ pub fn session_codex_observations(home: Option<&Path>) -> CodexObservationsPort 
     }))
 }
 
-/// The one directory a Claude saved result may be read back under, as a context extension.
-/// While none is bound, every saved result's notice stays as it arrived.
-pub struct ClaudeProjectsRoot(pub Option<PathBuf>);
+/// The trusted directories a Claude saved result may be read back under.
+pub struct ClaudeProjectsRoot(pub Vec<PathBuf>);
 
-/// The production root: Claude's projects directory under the OS `home`. A delivery never
-/// names it; without a home no saved result is read.
-pub fn claude_projects_root(home: Option<&Path>) -> ClaudeProjectsRoot {
-    ClaudeProjectsRoot(home.map(|home| home.join(".claude/projects")))
+/// Claude's default projects directory and the one from the daemon's startup environment.
+/// A delivery never supplies either root.
+pub fn claude_projects_root(home: Option<&Path>, configured: Option<&OsStr>) -> ClaudeProjectsRoot {
+    let mut roots: Vec<_> = home
+        .map(|home| home.join(".claude/projects"))
+        .into_iter()
+        .collect();
+    if let Some(configured) = configured {
+        // Match the path host's NFC conversion without decoding invalid POSIX bytes.
+        #[cfg(unix)]
+        let configured = {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+            let mut bytes = Vec::new();
+            for chunk in configured.as_bytes().utf8_chunks() {
+                bytes.extend_from_slice(gobby_runtime::pystr::nfc(chunk.valid()).as_bytes());
+                bytes.extend_from_slice(chunk.invalid());
+            }
+            OsString::from_vec(bytes)
+        };
+        if let Ok(root) = std::path::absolute(Path::new(&configured).join("projects"))
+            && !roots.contains(&root)
+        {
+            roots.push(root);
+        }
+    }
+    ClaudeProjectsRoot(roots)
 }
 
 /// The one directory a Grok overflow file may be read back under, as a context extension.
@@ -128,5 +152,72 @@ impl NodeCheckoutBackend for UnboundCheckoutBackend {
         _request: NodeRequest,
     ) -> Result<NodeReply, NodeReadError> {
         Err(NodeReadError::TransportClosed)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    use super::*;
+    use crate::nodes::hooks::claude_saved_results::read_saved_result;
+
+    #[test]
+    fn claude_saved_result_reads_from_the_cli_config_directory() -> anyhow::Result<()> {
+        const CHILD_HOME: &str = "GOBBY_CLAUDE_SAVED_RESULT_TEST_HOME";
+        if let Some(home) = std::env::var_os(CHILD_HOME) {
+            let home = PathBuf::from(home);
+            let configured = std::env::var_os("CLAUDE_CONFIG_DIR");
+            let roots = claude_projects_root(Some(&home), configured.as_deref());
+            for folder in ["custom-claude", ".claude"] {
+                let path = home
+                    .join(folder)
+                    .join("projects/workspace/session/tool-results/result.txt");
+                assert!(
+                    roots.0.iter().any(|root| {
+                        read_saved_result(root, &path, 1024).is_ok_and(|text| text == folder)
+                    }),
+                    "saved result under {folder} was not read"
+                );
+            }
+            let outside = home.join("outside/projects/workspace/session/tool-results/result.txt");
+            assert!(
+                roots
+                    .0
+                    .iter()
+                    .all(|root| read_saved_result(root, &outside, 1024).is_err())
+            );
+            return Ok(());
+        }
+
+        let home = tempfile::tempdir()?;
+        let home = home.path().canonicalize()?;
+        let config = home.join("custom-claude");
+        for folder in ["custom-claude", ".claude", "outside"] {
+            let projects = home.join(folder).join("projects");
+            let results = projects.join("workspace/session/tool-results");
+            fs::create_dir_all(&results)?;
+            fs::set_permissions(projects, fs::Permissions::from_mode(0o700))?;
+            fs::write(results.join("result.txt"), folder)?;
+        }
+        let name = format!(
+            "{}::claude_saved_result_reads_from_the_cli_config_directory",
+            module_path!().split_once("::").expect("test module").1
+        );
+        let output = Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD_HOME, &home)
+            .env("HOME", &home)
+            .env("CLAUDE_CONFIG_DIR", config)
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
     }
 }

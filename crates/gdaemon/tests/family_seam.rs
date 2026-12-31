@@ -672,6 +672,7 @@ fn registry_file_lists_one_family_per_line_alphabetically() {
     assert_eq!(
         selected,
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -870,6 +871,7 @@ fn families_list_holds_no_surface() {
     assert_eq!(
         names,
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -1391,6 +1393,7 @@ fn activation_plan_excludes_surfaces() {
     assert_eq!(
         names,
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -1457,6 +1460,7 @@ async fn composition_preserves_startup() {
     assert_eq!(
         family_names(&families),
         [
+            "agents",
             "ai",
             "ai-embedding-switch",
             "attention",
@@ -1511,6 +1515,7 @@ async fn composition_preserves_startup() {
         assert_eq!(
             family_names(&selectable(Some(&pool), home)),
             [
+                "agents",
                 "ai",
                 "ai-embedding-switch",
                 "attention",
@@ -2029,4 +2034,44 @@ async fn communications_family_is_dormant_by_default() {
             "{label}: no request reached the backend"
         );
     }
+}
+
+/// The agents family is registered and dormant: on compiled defaults Python answers its
+/// paths. A Native override gives the family its own claim rows alone, and the agent
+/// definitions under its prefix stay with the templates route.
+#[cfg(unix)]
+#[tokio::test]
+async fn agents_family_is_dormant_by_default() {
+    const RUNS: &str = "/api/agents/runs";
+    const DEFINITIONS: &str = "/api/agents/definitions";
+    let family = FAMILIES
+        .iter()
+        .find(|family| family.name() == "agents")
+        .expect("the agents family is registered");
+    assert_eq!(family.default_backend(), RouteBackend::Proxy);
+    let key = format!("Bearer {}", gobby_core::api_key_format::encode(&[0x2c; 32]));
+    let keyed = |path: &str| {
+        Request::get(path)
+            .header("authorization", &key)
+            .body(Body::empty())
+            .expect("keyed request")
+    };
+    let (worker, mut seen) = capturing_backend().await;
+    let state = FrontDoorState::new(worker, BackendState::Down, auth(Some(Arc::new(FixedKey))));
+
+    let dormant = door(state.clone(), FAMILIES, &BTreeMap::new());
+    for path in [RUNS, DEFINITIONS] {
+        let response = send(&dormant, keyed(path), loopback_peer()).await;
+        assert_eq!(body_text(response).await, "backend", "{path}");
+        assert_eq!(only_forwarded(&mut seen, path).uri, path);
+    }
+
+    let routes = BTreeMap::from([("agents".to_owned(), RouteBackend::Native)]);
+    let table = RouteTable::new(FAMILIES, &routes, &state);
+    assert_eq!(table.claim_owner(&Method::GET, RUNS, false), Some("agents"));
+    assert_eq!(table.claim_owner(&Method::GET, DEFINITIONS, false), None);
+    let native = door(state, FAMILIES, &routes);
+    let response = send(&native, keyed(DEFINITIONS), loopback_peer()).await;
+    assert_eq!(body_text(response).await, "backend", "{DEFINITIONS}");
+    assert_eq!(only_forwarded(&mut seen, DEFINITIONS).uri, DEFINITIONS);
 }

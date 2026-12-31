@@ -32,6 +32,12 @@ impl ContextPiece {
             Cow::Owned(format!("[{}]\n{}", self.label(), self.body))
         }
     }
+
+    /// Whether this stored piece can be delivered even with a full continuation breadcrumb.
+    pub fn can_page(&self, limit: usize) -> bool {
+        self.text().chars().count() <= page_room(limit)
+            || page(&self.part, &self.body, limit, self.number.max(1)).is_ok()
+    }
 }
 
 fn continuation(queue: &VecDeque<ContextPiece>, skip: usize, limit: usize) -> String {

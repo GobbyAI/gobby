@@ -13,6 +13,8 @@ use gobby_test_support::database::start_migrated_run_database;
 use gobby_test_support::hub_guard::{check_test_hub, database_url_for_tests};
 use uuid::Uuid;
 
+#[path = "init_timeout/process_intent.rs"]
+mod process_intent;
 #[path = "init_timeout/stop.rs"]
 mod stop;
 

@@ -2,7 +2,7 @@
 
 use std::future::poll_fn;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -373,18 +373,25 @@ fn start_through(
 
 /// `npm` in the web source folder, with the request's environment and nothing else.
 fn npm(request: &SpawnRequest<'_>) -> io::Result<Command> {
-    #[cfg(not(windows))]
-    let program = "npm";
-    #[cfg(windows)]
-    let program = super::windows::resolve_program("npm", request.environment, Path::is_file)
-        .ok_or(io::ErrorKind::NotFound)?;
-
-    let mut command = Command::new(program);
+    let mut command = Command::new(npm_program(request.environment)?);
     command
         .current_dir(request.web_dir)
         .env_clear()
         .envs(request.environment);
     Ok(command)
+}
+
+/// The program to start for `npm`. Unix looks the name up when it starts; Windows cannot run
+/// the bare name, so it is looked up here in `environment`.
+pub fn npm_program(environment: &Environment) -> io::Result<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        let _ = environment;
+        Ok(PathBuf::from("npm"))
+    }
+    #[cfg(windows)]
+    super::windows::resolve_program("npm", environment, Path::is_file)
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 
 /// `Popen.returncode`: on Unix the negative of the signal that ended it.
