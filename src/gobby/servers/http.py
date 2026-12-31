@@ -332,7 +332,6 @@ class HTTPServer:
             pipeline_executor_resolver=services.get_pipeline_executor,
             workflow_loader=services.workflow_loader,
             hook_manager_resolver=lambda: self._hook_manager,
-            native_external_owner=NativeExternalOwner.for_worker(self.bootstrap_config),
             config_service_getter=config_route_context.get_config_service,
             memory_backup_manager_resolver=resolve_memory_backup_manager,
             completion_registry=services.completion_registry,
@@ -431,6 +430,7 @@ class HTTPServer:
             mcp_manager_resolver=resolve_mcp_manager,
             internal_manager_resolver=lambda: self._internal_manager,
             hook_manager_resolver=lambda: self._hook_manager,
+            native_external_owner=NativeExternalOwner.for_worker(self.bootstrap_config),
         )
         self._mcp_server = create_mcp_server(self._tools_handler)
         logger.debug("MCP server initialized and will be mounted at /mcp")
