@@ -4,32 +4,10 @@ use gobby_agents::messaging::wake::WAKE_PROMPT;
 use gobby_core::acp::codex::{CodexThreadActionError, QueuePage, RecentTurn};
 use serde_json::{Value, json};
 
+use super::{CheckedWakeRecovery, Reconciliation, reconcile_wake};
+
 const MESSAGE: &str = "recorded-message";
 const SUBMISSION: &str = "recorded-submission";
-
-// Compile-only stand-ins for the daemon's reconciliation port and outcomes.
-#[allow(dead_code)]
-trait CheckedWakeRecovery {
-    async fn queue_page(
-        &mut self,
-        cursor: Option<&str>,
-    ) -> Result<QueuePage, CodexThreadActionError>;
-    async fn recent_turns(&mut self) -> Result<Vec<RecentTurn>, CodexThreadActionError>;
-    async fn remove(&mut self, submission_id: &str) -> Result<bool, CodexThreadActionError>;
-}
-
-#[allow(dead_code)]
-#[derive(Debug, PartialEq, Eq)]
-enum Reconciliation {
-    Removed,
-    Delivered,
-    Absent,
-    Indeterminate,
-}
-
-async fn reconcile_wake(_: &mut impl CheckedWakeRecovery, _: &str) -> Reconciliation {
-    Reconciliation::Indeterminate
-}
 
 enum Step {
     Queue(Option<&'static str>, Result<QueuePage, CodexThreadActionError>),
