@@ -11,7 +11,7 @@ use gobby_agents::spawn_eligibility::{
 use gobby_agents::spawn_launch_model::LaunchFallback;
 use gobby_core::mcp::{ToolContext, ToolDefinition, ToolError};
 use gobby_core::postgres_pool::{Pool, TransactionError};
-use gobby_templates::agent_model::{AgentDefinitionBody, InputMode};
+use gobby_templates::agent_model::{AgentDefinitionBody, InputMode, builtin_default};
 use gobby_templates::{Definition, DefinitionReadError, resolve_definition};
 use serde_json::{Number, Value, json};
 use uuid::Uuid;
@@ -161,11 +161,7 @@ async fn preview(
     let definition = match definition {
         Definition::Found(found) => Some(found.body),
         Definition::Missing | Definition::Invalid if name == "default" => {
-            AgentDefinitionBody::validate(
-                json!({"name": name, "workflows": {}}),
-                InputMode::IgnoreExtras,
-            )
-            .ok()
+            AgentDefinitionBody::validate(builtin_default(), InputMode::IgnoreExtras).ok()
         }
         Definition::Missing | Definition::Invalid => None,
     };
