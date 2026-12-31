@@ -324,8 +324,7 @@ fn parse(verb: Verb, arguments: &[String]) -> Result<Args<'_>, OperatorOutput> {
                 return Err(fail(&no_such_option(flag, &long_options)));
             }
         } else {
-            let mut short = argument[1..].char_indices();
-            while let Some((offset, character)) = short.next() {
+            for (offset, character) in argument[1..].char_indices() {
                 let Some(flag) = verb.long_option(character) else {
                     return Err(fail(&no_such_option(
                         &format!("-{character}"),
