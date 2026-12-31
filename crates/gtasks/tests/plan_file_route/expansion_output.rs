@@ -225,3 +225,88 @@ fn expansion_output_tools_refuse_superseded_and_revoked_leases() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn admitted_session_can_read_another_projects_run_by_id() -> Result<()> {
+    database(async |client, pool| {
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let (name, recording, sql) = CASES[4];
+        let project = seed_case(&client, name, sql).await?;
+        assert_ne!(project, PROJECT);
+        let args = parsed(recording)["invocation"]["arguments"].clone();
+        let admitted = session_context(CALLER, PROJECT);
+        for tool in [
+            "get_expansion_run",
+            "check_expansion_qa_result",
+            "validate_expansion_run",
+        ] {
+            let other_project = registry
+                .call(OPS, tool, admitted.clone(), args.clone())
+                .await?;
+            let target_project = registry
+                .call(OPS, tool, operator_context(Some(project)), args.clone())
+                .await?;
+            assert!(target_project.get("error").is_none(), "{tool}");
+            assert_eq!(other_project, target_project, "{tool}");
+        }
+        Ok(())
+    })
+}
+
+fn run_write_scope(tool: &str, (name, recording, sql): (&str, &str, &str)) -> Result<()> {
+    database(async move |client, pool| {
+        let registry = expansion_registry(pool)?;
+        seed_caller(&client).await?;
+        let project = seed_case(&client, name, sql).await?;
+        assert_ne!(project, PROJECT);
+        let run_id: String = client
+            .query_one(
+                "SELECT id::text FROM expansion_runs WHERE project_id = $1::text::uuid",
+                &[&project],
+            )
+            .await?
+            .get(0);
+        let missing_id = Uuid::new_v4().to_string();
+        let mut args = parsed(recording)["invocation"]["arguments"].clone();
+        let unadmitted = ToolContext {
+            project_id: Some(project.to_owned()),
+            ..session_context(CALLER, PROJECT)
+        };
+        let before = output_rows(&client).await?;
+        args["run_id"] = json!(missing_id);
+        let missing = registry
+            .call(OPS, tool, unadmitted.clone(), args.clone())
+            .await;
+        assert_eq!(output_rows(&client).await?, before, "{tool}: {missing:?}");
+
+        args["run_id"] = json!(run_id);
+        let foreign = registry.call(OPS, tool, unadmitted, args).await;
+        assert_eq!(output_rows(&client).await?, before, "{tool}: {foreign:?}");
+        assert_eq!(
+            format!("{foreign:?}").replace(&run_id, "<run>"),
+            format!("{missing:?}").replace(&missing_id, "<run>"),
+            "{tool} discloses whether the run exists to an unadmitted dispatch"
+        );
+        assert!(
+            foreign.is_err() || foreign.is_ok_and(|value| value.get("error").is_some()),
+            "{tool} must refuse the unadmitted dispatch"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn save_run_qa_requires_verified_dispatch_scope() -> Result<()> {
+    run_write_scope("save_expansion_qa_result", CASES[8])
+}
+
+#[test]
+fn wire_run_files_requires_verified_dispatch_scope() -> Result<()> {
+    run_write_scope(WIRE, WIRED)
+}
+
+#[test]
+fn reset_run_output_requires_verified_dispatch_scope() -> Result<()> {
+    run_write_scope(RESET, RESET_RUN)
+}
