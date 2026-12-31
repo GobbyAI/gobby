@@ -9,6 +9,7 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use gobby_core::session_credential::SessionCredential;
 use gobby_test_support::credentials::write_capability_signing_key;
 use serde_json::{Value, json};
 
@@ -21,6 +22,8 @@ use crate::mcp_gw2_agent::{CALL_PATH, assert_completed, poll_fixture, post};
 const AGENT: &str = "synthetic-token-holder";
 /// Another active session of the same project.
 const BYSTANDER: &str = "97000000-0000-4000-8000-0000000000a1";
+/// Another machine of the same owner, which no node connects.
+const OTHER_MACHINE: &str = "21000000-0000-4000-8000-0000000000b2";
 /// What the stand-in sends: once as another session, then as its own.
 const FOREIGN: &str = "called as another session";
 const OWN: &str = "called as the spawned session";
@@ -114,9 +117,8 @@ fn masked(answer: &Value) -> Value {
     }
 }
 
-#[test]
-fn a_spawned_session_calls_a_tool_with_its_own_token() {
-    let programs = programs();
+/// A standalone daemon with native spawn, the recording server and one agent definition.
+fn spawning_daemon(programs: &Path) -> GatewayHarness {
     let daemon = GatewayHarness::start_with_programs(
         HarnessOptions {
             configure: Some(Box::new(|context| {
@@ -129,7 +131,7 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
             connect_fixture: false,
         },
         &["gobby-agents:spawn_agent"],
-        programs.path(),
+        programs,
     );
     daemon.execute(
         "INSERT INTO agent_definitions (id, name, enabled, definition_json, source)
@@ -147,21 +149,21 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
             .to_string(),
         ],
     );
-    daemon.execute(
-        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
-                               agent_depth)
-         VALUES ($1::text::uuid, 'token-bystander', $2::text::uuid, 'codex', $3::text::uuid,
-                 'active', 0)",
-        &[&BYSTANDER, &SEED_MACHINE_ID, &SEED_PROJECT_ID],
-    );
+    daemon
+}
 
-    let parent = daemon.session_credential(SEED_PROJECT_ID);
+/// The answer to `parent`'s spawn, on `machine` if it names one, once native spawn is up.
+fn spawn(
+    daemon: &GatewayHarness,
+    parent: &SessionCredential,
+    machine: Option<&str>,
+) -> (u16, Value) {
     let headers = [
         ("authorization", format!("Bearer {}", parent.token)),
         ("x-gobby-caller-project-id", parent.project_id.clone()),
         ("x-gobby-session-id", parent.session_id.clone()),
     ];
-    let request = json!({
+    let mut request = json!({
         "server_name": "gobby-agents",
         "tool_name": "spawn_agent",
         "arguments": {
@@ -170,9 +172,12 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
             "parent_session_id": parent.session_id,
         },
     });
+    if let Some(machine) = machine {
+        request["arguments"]["machine"] = json!(machine);
+    }
     // The harness is ready once the worker is attached; the spawn host is published later.
-    let (status, spawned) = poll_fixture(Instant::now() + LAUNCHED, || {
-        let answer = post(&daemon, CALL_PATH, &headers, &request);
+    poll_fixture(Instant::now() + LAUNCHED, || {
+        let answer = post(daemon, CALL_PATH, &headers, &request);
         if answer.1["error_code"] != "native_spawn_unavailable" {
             return Some(answer);
         }
@@ -183,7 +188,60 @@ fn a_spawned_session_calls_a_tool_with_its_own_token() {
         );
         None
     })
-    .expect("native spawn stays unavailable and the daemon logged no reason");
+    .expect("native spawn stays unavailable and the daemon logged no reason")
+}
+
+/// Without a hub there are no connected nodes: a run for another machine is refused as Python
+/// refuses it, and never starts here instead.
+#[test]
+fn a_standalone_daemon_refuses_a_run_for_another_machine() {
+    let programs = programs();
+    let daemon = spawning_daemon(programs.path());
+    // Everything but the live channel is in place: the owner's machine, with the checkout.
+    let machines = daemon.execute(
+        "INSERT INTO machines (id, hostname, owner_user_id)
+         SELECT $1::text::uuid, 'synthetic-other-machine', owner_user_id
+         FROM machines WHERE id = $2::text::uuid",
+        &[&OTHER_MACHINE, &SEED_MACHINE_ID],
+    );
+    let checkouts = daemon.execute(
+        "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+         SELECT $1::text::uuid, project_id, root_path FROM project_checkouts
+         WHERE project_id = $2::text::uuid AND machine_id = $3::text::uuid",
+        &[&OTHER_MACHINE, &SEED_PROJECT_ID, &SEED_MACHINE_ID],
+    );
+    assert_eq!((machines, checkouts), (1, 1), "the seed has both rows");
+
+    let parent = daemon.session_credential(SEED_PROJECT_ID);
+    let (_, refused) = spawn(&daemon, &parent, Some(OTHER_MACHINE));
+    let shown = masked(&refused).to_string().replace(&parent.token, MASK);
+    assert_eq!(refused["result"]["success"], false, "it answered {shown}");
+    assert_eq!(
+        refused["result"]["error_code"], "node_offline",
+        "it answered {shown}"
+    );
+    let runs = daemon.query(
+        "SELECT id::text FROM agent_runs WHERE parent_session_id = $1::text::uuid",
+        &[&parent.session_id],
+    );
+    assert!(runs.is_empty(), "the refused spawn stored a run");
+    daemon.teardown();
+}
+
+#[test]
+fn a_spawned_session_calls_a_tool_with_its_own_token() {
+    let programs = programs();
+    let daemon = spawning_daemon(programs.path());
+    daemon.execute(
+        "INSERT INTO sessions (id, external_id, machine_id, source, project_id, status,
+                               agent_depth)
+         VALUES ($1::text::uuid, 'token-bystander', $2::text::uuid, 'codex', $3::text::uuid,
+                 'active', 0)",
+        &[&BYSTANDER, &SEED_MACHINE_ID, &SEED_PROJECT_ID],
+    );
+
+    let parent = daemon.session_credential(SEED_PROJECT_ID);
+    let (status, spawned) = spawn(&daemon, &parent, None);
     let shown = masked(&spawned).to_string().replace(&parent.token, MASK);
     assert_eq!(status, 200, "the spawn answered {shown}");
     let spawned = &spawned["result"];
