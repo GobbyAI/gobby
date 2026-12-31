@@ -271,6 +271,16 @@ impl RootError {
     }
 }
 
+/// Resolve a source root against the owning machine checkout registrations.
+pub async fn registered_workspace_source(
+    _client: &Client,
+    _machine: &str,
+    _project: &str,
+    _observed_root: &str,
+) -> Result<Option<String>, Error> {
+    Ok(None)
+}
+
 /// `_registered_operation_overlay`: a worktree or clone of this machine and project
 /// registered under the canonical or the raw spelling of `overlay_path`.
 pub async fn registered_overlay(
