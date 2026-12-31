@@ -539,19 +539,25 @@ pub(crate) async fn end_bound_run(
     Ok((ended, stored))
 }
 
-/// [`end_stopped_run`] in the caller's transaction. `None` when the run is gone.
-pub(crate) async fn end_stopped_run_in(
+/// [`end_admitted_run`] in the caller's transaction. `None` when the run is gone.
+pub(crate) async fn end_admitted_run_in(
     tx: &Transaction<'_>,
     sessions: StatusSink,
     request: &RunTermination<'_>,
     stopped: &StoppedTerminal,
-) -> Result<Option<EndedRun>, RunReadError> {
+    composed: Option<&ComposedResult>,
+    admitted: Option<&Admitted>,
+) -> Result<Option<(EndedRun, StoredEnding)>, RunReadError> {
     let error = error_text(request.intent.reason, stopped.captured.as_deref());
-    let ended = end_run(tx, sessions, request, &error, None, None, EndBinding::Run).await?;
-    Ok(ended.map(|(status, ended_here, _)| EndedRun {
-        status,
-        ended_here,
-        effect: stopped.effect,
+    let binding = EndBinding::Run;
+    let ended = end_run(tx, sessions, request, &error, composed, admitted, binding).await?;
+    Ok(ended.map(|(status, ended_here, stored)| {
+        let ended = EndedRun {
+            status,
+            ended_here,
+            effect: stopped.effect,
+        };
+        (ended, stored)
     }))
 }
 

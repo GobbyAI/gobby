@@ -32,8 +32,8 @@ use crate::termination_requests::{AdmittedKill, KillSignal, KillStatus};
 use crate::watchdog_recovery::Failure as WatchdogFailure;
 
 mod http_cancel;
-mod process;
-mod remote;
+pub(crate) mod process;
+pub(crate) mod remote;
 
 pub use http_cancel::{HttpCancel, cancel_over_http};
 
@@ -566,12 +566,7 @@ async fn lock(
     {
         return Ok(Locked::Conflict);
     }
-    let owned = match user {
-        CallerUser::Unbound => true,
-        CallerUser::Bound(None) => false,
-        CallerUser::Bound(Some(user)) => remote::owns_machine(tx, run.machine_id, user).await?,
-    };
-    if !owned {
+    if !remote::owns_machine(tx, run.machine_id, user).await? {
         return Ok(Locked::Refused(Refusal::MachineNotOwned));
     }
     let counters = [

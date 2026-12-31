@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use super::remote::stopped_by_node;
 use super::{Execution, Request, execute};
 use crate::capture::{StopEffect, StopFailure};
 use crate::node_cancel::Reach;
@@ -51,11 +52,7 @@ pub async fn cancel_over_http(
                     "message": format!("Agent run {} already ended", run.id),
                     "already_dead": true,
                 }),
-                (None, _) => json!({
-                    "success": true,
-                    "method": "node_command",
-                    "message": format!("Stopped run {} on machine {}", run.id, run.machine_id),
-                }),
+                (None, _) => stopped_by_node(run.id, run.machine_id),
             };
             (true, result)
         }
