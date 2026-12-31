@@ -43,7 +43,7 @@ pub async fn run_admitted(
     let inputs = hub::read(home, cwd, hub_url).await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let now = (i64::try_from(now.as_secs())?, now.subsec_nanos());
-    let mut findings = cache::sweep(&inputs.root, &inputs.checkouts, now, options.apply);
+    let mut findings = cache::sweep(&inputs, now, options.apply).await?;
     if let Some(workspace) = inputs.workspace {
         findings.extend(workspace::sweep(&workspace, now, options.apply).await);
     }

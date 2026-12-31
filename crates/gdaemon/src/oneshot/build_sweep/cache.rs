@@ -1,5 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
@@ -7,36 +8,102 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, Dev, FileType, fstat, unlinkat};
 
 use super::fs::{self, Entries, Identity};
+use super::hub::Inputs;
+use super::workspace::unoccupied;
 use super::{Clock, Finding, age};
+use crate::nodes::agents::sandbox::{checkout_component, checkout_component_for_canonical};
 
 const QUIET_SECONDS: i64 = 24 * 60 * 60;
 const BUDGET: u64 = 8 * 1024 * 1024 * 1024;
 const LINK: &str = "symbolic link, not followed";
 
-pub(super) fn sweep(root: &Path, checkouts: &[PathBuf], now: Clock, apply: bool) -> Vec<Finding> {
+pub(super) async fn sweep(inputs: &Inputs, now: Clock, apply: bool) -> Result<Vec<Finding>> {
+    let root = &inputs.root;
     if root.is_symlink() {
-        return vec![Finding::new(root, "refused", 0, LINK)];
+        return Ok(vec![Finding::new(root, "refused", 0, LINK)]);
     }
-    let live: HashSet<_> = checkouts
-        .iter()
-        .map(|checkout| crate::nodes::agents::sandbox::checkout_component(checkout))
-        .collect();
+    let live = ownership_keys(&inputs.checkouts, &inputs.cwd)?;
+    let sweep = Sweep {
+        inputs,
+        live,
+        now,
+        apply,
+    };
     let mut findings = Vec::new();
     for project in children(&root.join("cargo-target-v2")) {
         if let Some(problem) = refused_kind(&project) {
             findings.push(Finding::new(&project, "refused", 0, problem));
             continue;
         }
-        collect(&project, &live, now, apply, &mut findings);
+        sweep.collect(&project, &mut findings).await;
     }
-    collect(
-        &root.join("sandbox/cargo-target"),
-        &live,
-        now,
-        apply,
-        &mut findings,
+    sweep
+        .collect(&root.join("sandbox/cargo-target"), &mut findings)
+        .await;
+    Ok(findings)
+}
+
+fn ownership_keys(checkouts: &[PathBuf], cwd: &Path) -> Result<HashSet<String>> {
+    let mut live = HashSet::new();
+    for checkout in checkouts {
+        live.insert(checkout_component(checkout));
+        let path = python_checkout(checkout, cwd)
+            .map_err(|_| anyhow::anyhow!("registered checkout ownership could not be resolved"))?;
+        live.insert(checkout_component_for_canonical(&path));
+    }
+    Ok(live)
+}
+
+// Python expands the home and follows each link before applying subsequent `..` components.
+fn python_checkout(path: &Path, cwd: &Path) -> Result<PathBuf> {
+    let expanded = if path.as_os_str().as_encoded_bytes().starts_with(b"~") {
+        gobby_core::python_gobby_home(Some(path.as_os_str()))?
+    } else {
+        path.to_owned()
+    };
+    let absolute = cwd.join(expanded);
+    ensure!(
+        absolute.is_absolute(),
+        "checkout path must resolve from an absolute directory"
     );
-    findings
+    let mut pending: VecDeque<_> = absolute
+        .components()
+        .map(|part| part.as_os_str().to_owned())
+        .collect();
+    let mut resolved = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(part) = pending.pop_front() {
+        if part == "/" {
+            resolved = PathBuf::from("/");
+        } else if part == ".." {
+            resolved.pop();
+        } else if part != "." {
+            let candidate = resolved.join(part);
+            match std::fs::read_link(&candidate) {
+                Ok(destination) => {
+                    links += 1;
+                    ensure!(links <= 256, "checkout symlink chain could not be resolved");
+                    for part in destination.components().rev() {
+                        pending.push_front(part.as_os_str().to_owned());
+                    }
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                        || error.raw_os_error()
+                            == Some(rustix::io::Errno::INVAL.raw_os_error()) =>
+                {
+                    resolved = candidate;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn owned(live: &HashSet<String>, name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| live.contains(name.strip_suffix("-agent").unwrap_or(name)))
 }
 
 pub(super) fn legacy(home: &Path) -> Option<Finding> {
@@ -69,73 +136,139 @@ fn refused_kind(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn collect(
-    parent_path: &Path,
-    live: &HashSet<String>,
+struct Sweep<'a> {
+    inputs: &'a Inputs,
+    live: HashSet<String>,
     now: Clock,
     apply: bool,
-    findings: &mut Vec<Finding>,
-) {
-    let Ok(parent) = fs::open_dir(parent_path) else {
-        return;
-    };
-    let Ok(names) = fs::names(&parent) else {
-        return;
-    };
-    for name in names {
-        let path = parent_path.join(&name);
-        match fs::stat(&parent, &name).map(|info| fs::kind(&info)) {
-            Ok(FileType::Directory) => (),
-            Ok(FileType::Symlink) => {
-                findings.push(Finding::new(&path, "refused", 0, LINK));
+}
+
+impl Sweep<'_> {
+    async fn collect(&self, parent_path: &Path, findings: &mut Vec<Finding>) {
+        let Ok(parent) = fs::open_dir(parent_path) else {
+            return;
+        };
+        let Ok(names) = fs::names(&parent) else {
+            return;
+        };
+        for name in names {
+            let path = parent_path.join(&name);
+            match fs::stat(&parent, &name).map(|info| fs::kind(&info)) {
+                Ok(FileType::Directory) => (),
+                Ok(FileType::Symlink) => {
+                    findings.push(Finding::new(&path, "refused", 0, LINK));
+                    continue;
+                }
+                _ => {
+                    findings.push(Finding::new(&path, "refused", 0, "not a directory"));
+                    continue;
+                }
+            }
+            if owned(&self.live, &name) {
+                findings.push(Finding::new(&path, "keep-live", 0, ""));
+                trim(&path, self, findings).await;
                 continue;
             }
-            _ => {
-                findings.push(Finding::new(&path, "refused", 0, "not a directory"));
-                continue;
+            let mut size = 0;
+            let result = async {
+                let fd = fs::child_dir(&parent, &name)?;
+                let root = Identity::new(&fstat(&fd)?);
+                let mut newest = root.mtime;
+                let mut entries = Entries::from([(Vec::new(), root)]);
+                scan(
+                    &fd,
+                    &mut Vec::new(),
+                    &mut entries,
+                    &mut newest,
+                    &mut size,
+                    root.inode.0,
+                )?;
+                if age(self.now, newest) < QUIET_SECONDS {
+                    return Ok::<_, anyhow::Error>("keep-recent");
+                }
+                if self.apply {
+                    drop(fd);
+                    self.remove_cache_tree(&parent, &name, &path, &entries)
+                        .await?;
+                    Ok("removed")
+                } else {
+                    Ok("would-remove")
+                }
+            }
+            .await;
+            findings.push(match result {
+                Ok(action) => Finding::new(&path, action, size, ""),
+                Err(error) => Finding::new(&path, "refused", size, error.to_string()),
+            });
+        }
+    }
+
+    async fn confirm_ownership(&self, tree: &Path, was_owned: bool) -> Result<()> {
+        let name = tree
+            .file_name()
+            .ok_or_else(|| anyhow::anyhow!("Cargo cache has no name"))?;
+        let current = ownership_keys(&self.inputs.current_checkouts().await?, &self.inputs.cwd)?;
+        ensure!(
+            owned(&current, name) == was_owned,
+            "Cargo cache checkout ownership changed"
+        );
+        Ok(())
+    }
+
+    async fn remove_cache_tree(
+        &self,
+        parent: &OwnedFd,
+        name: &OsStr,
+        path: &Path,
+        entries: &Entries,
+    ) -> Result<()> {
+        let mut locks = Vec::new();
+        for (entry, expected) in entries {
+            if let Some((lock, prefix)) = entry
+                .split_last()
+                .filter(|(name, _)| fs::profile_lock(name))
+            {
+                let dir = fs::open_dir(&path.join(prefix.iter().collect::<PathBuf>()))?;
+                locks.push(fs::lock_profile(&dir, lock, *expected)?);
             }
         }
-        let owned = name
-            .to_str()
-            .is_some_and(|name| live.contains(name.strip_suffix("-agent").unwrap_or(name)));
-        if owned {
-            findings.push(Finding::new(&path, "keep-live", 0, ""));
-            trim(&path, now, apply, findings);
-            continue;
-        }
-        let mut size = 0;
-        let result = (|| -> Result<&str> {
-            let fd = fs::child_dir(&parent, &name)?;
+        let mounts = super::mounts::read()?;
+        ensure!(
+            !mounts.iter().any(|mount| mount.starts_with(path)),
+            "Cargo cache contains a mount point"
+        );
+        {
+            let fd = fs::child_dir(parent, name)?;
             let root = Identity::new(&fstat(&fd)?);
             let mut newest = root.mtime;
-            let mut entries = Entries::from([(Vec::new(), root)]);
+            let mut current = Entries::from([(Vec::new(), root)]);
+            let mut current_size = 0;
             scan(
                 &fd,
                 &mut Vec::new(),
-                &mut entries,
+                &mut current,
                 &mut newest,
-                &mut size,
+                &mut current_size,
                 root.inode.0,
             )?;
-            if age(now, newest) < QUIET_SECONDS {
-                return Ok("keep-recent");
-            }
-            if apply {
-                let mounts = super::mounts::read()?;
-                ensure!(
-                    !mounts.iter().any(|mount| mount.starts_with(&path)),
-                    "Cargo cache contains a mount point"
-                );
-                fs::remove_tree(&path, &parent, &name, &fd, &entries, |_| false)?;
-                Ok("removed")
-            } else {
-                Ok("would-remove")
-            }
-        })();
-        findings.push(match result {
-            Ok(action) => Finding::new(&path, action, size, ""),
-            Err(error) => Finding::new(&path, "refused", size, error.to_string()),
-        });
+            ensure!(
+                &current == entries,
+                "Cargo cache changed during activity checks"
+            );
+            ensure!(
+                age(self.now, newest) >= QUIET_SECONDS,
+                "Cargo cache is no longer quiet"
+            );
+        }
+        ensure!(
+            unoccupied(path, true, &locks).await,
+            "Cargo cache is in use or open files could not be checked"
+        );
+        self.confirm_ownership(path, false).await?;
+        let fd = fs::child_dir(parent, name)?;
+        fs::remove_tree(path, parent, name, &fd, entries, fs::profile_lock)?;
+        drop(locks);
+        Ok(())
     }
 }
 
@@ -196,7 +329,7 @@ fn test_hashes(profile: &OwnedFd) -> Result<HashSet<String>> {
     Ok(hashes)
 }
 
-fn trim(tree: &Path, now: Clock, apply: bool, findings: &mut Vec<Finding>) {
+async fn trim(tree: &Path, sweep: &Sweep<'_>, findings: &mut Vec<Finding>) {
     for profile in ["debug", "release"] {
         let path = tree.join(profile).join("deps");
         if tree.is_symlink() || tree.join(profile).is_symlink() || path.is_symlink() {
@@ -209,18 +342,18 @@ fn trim(tree: &Path, now: Clock, apply: bool, findings: &mut Vec<Finding>) {
         let Ok(deps) = fs::child_dir(&dir, OsStr::new("deps")) else {
             continue;
         };
-        if let Err(error) = trim_profile(&dir, &deps, &path, now, apply, findings) {
+        if let Err(error) = trim_profile(&dir, &deps, &path, tree, sweep, findings).await {
             findings.push(Finding::new(&path, "refused", 0, error.to_string()));
         }
     }
 }
 
-fn trim_profile(
+async fn trim_profile(
     profile: &OwnedFd,
     deps: &OwnedFd,
     path: &Path,
-    now: Clock,
-    apply: bool,
+    tree: &Path,
+    sweep: &Sweep<'_>,
     findings: &mut Vec<Finding>,
 ) -> Result<()> {
     let hashes = test_hashes(profile)?;
@@ -243,12 +376,12 @@ fn trim_profile(
             break;
         }
         let mut detail = String::new();
-        let action = if age(now, mtime) < QUIET_SECONDS {
+        let action = if age(sweep.now, mtime) < QUIET_SECONDS {
             "keep-recent"
-        } else if !apply {
+        } else if !sweep.apply {
             "would-remove"
         } else {
-            match remove_executable(deps, path, &name, id) {
+            match remove_executable(profile, deps, path, &name, id, tree, sweep).await {
                 Ok(()) => "removed",
                 Err(error) => {
                     detail = error.to_string();
@@ -264,7 +397,28 @@ fn trim_profile(
     Ok(())
 }
 
-fn remove_executable(deps: &OwnedFd, path: &Path, name: &OsStr, id: Identity) -> Result<()> {
+async fn remove_executable(
+    profile: &OwnedFd,
+    deps: &OwnedFd,
+    path: &Path,
+    name: &OsStr,
+    id: Identity,
+    tree: &Path,
+    sweep: &Sweep<'_>,
+) -> Result<()> {
+    let mut locks = Vec::new();
+    for lock in fs::names(profile)?
+        .into_iter()
+        .filter(|name| fs::profile_lock(name))
+    {
+        let expected = Identity::new(&fs::stat(profile, &lock)?);
+        locks.push(fs::lock_profile(profile, &lock, expected)?);
+    }
+    ensure!(
+        unoccupied(&path.join(name), false, &locks).await,
+        "Cargo executable is in use or open files could not be checked"
+    );
+    sweep.confirm_ownership(tree, true).await?;
     let current = fs::open_dir(path)?;
     ensure!(
         Identity::new(&fstat(&current)?).inode == Identity::new(&fstat(deps)?).inode
@@ -272,5 +426,6 @@ fn remove_executable(deps: &OwnedFd, path: &Path, name: &OsStr, id: Identity) ->
         "Cargo executable changed before removal"
     );
     unlinkat(deps, name, AtFlags::empty())?;
+    drop(locks);
     Ok(())
 }

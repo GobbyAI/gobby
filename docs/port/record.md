@@ -1892,6 +1892,23 @@ every such request receives HTTP 503 with body
 `{"error":"Daemon is shutting down","code":"shutdown_in_progress"}`. Ordinary Native handling
 and credential checks resume when the replacement opens.
 
+#### Build sweep removal checks
+
+The December 31, 2026 coordinator ruling for #27690 keeps Python's Cargo target scope,
+quiet windows, lock checks, inventory and descriptor-relative removal. The native one-shot
+checks current registration, activity and process use before removing each eligible cache tree,
+executable or workspace target. It skips and reports targets that are in use or whose eligibility
+cannot be verified. Git and lsof probes have both output and time limits.
+
+As with Python, a checkout, workspace session or process can start using a target after the
+last check and before removal finishes. Cargo locks exclude their participants. The remaining
+window can lead to lost rebuildable output, an interrupted build or a failed later executable
+launch. Python checks ownership and quiet age before cache removal and tests executable age
+before unlinking in `src/gobby/agents/build_sweep.py:148–175,247–298`. Its workspace sweep
+locks profiles and checks process use, then confirms authority, rechecks inventory and Git,
+and removes entries through pinned descriptors in `src/gobby/agents/build_sweep.py:594–713,716–772`.
+The native switch requires separate approval.
+
 ## Rulings from memory
 
 <!-- gport:kept memory-rulings -->

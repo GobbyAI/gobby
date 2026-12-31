@@ -18,6 +18,23 @@ pub(super) struct Inputs {
     pub root: PathBuf,
     pub checkouts: Vec<PathBuf>,
     pub workspace: Option<Workspace>,
+    pub cwd: PathBuf,
+    pool: Arc<Pool>,
+    machine: Uuid,
+}
+
+impl Inputs {
+    pub(super) async fn current_checkouts(&self) -> Result<Vec<PathBuf>> {
+        timeout(
+            DEADLINE,
+            self.pool
+                .read_snapshot(async |tx| checkouts(tx, self.machine).await),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .context("current checkout ownership could not be read")
+    }
 }
 
 pub(super) struct Workspace {
@@ -33,15 +50,34 @@ impl Workspace {
         const CHANGED: &str = "workspace ownership or session status changed";
         ensure!(receipt(&self.project, self.project_id), CHANGED);
         let seq = i32::try_from(session).context(CHANGED)?;
-        let current = timeout(DEADLINE, self.pool.read_snapshot(async |tx| {
-            let row = tx.query_opt(
-                "SELECT status FROM sessions WHERE project_id = $1 AND machine_id = $2 AND seq_num = $3 LIMIT 1",
-                &[&self.project_id, &self.machine, &seq],
-            ).await?;
-            row.map(|row| Ok::<_, anyhow::Error>(ended(row.try_get::<_, &str>(0)?))).transpose()
-        })).await.ok().and_then(Result::ok).flatten();
+        let name = self
+            .project
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context(CHANGED)?;
+        let current = timeout(
+            DEADLINE,
+            self.pool.read_snapshot(async |tx| {
+                let row = tx
+                    .query_opt(
+                        "SELECT s.status FROM sessions s JOIN projects p ON p.id = s.project_id
+                 WHERE p.id = $1 AND s.machine_id = $2 AND s.seq_num = $3 AND p.name = $4
+                   AND NOT EXISTS (SELECT 1 FROM projects other
+                       WHERE other.id <> p.id AND lower(other.name) = lower(p.name)) LIMIT 1",
+                        &[&self.project_id, &self.machine, &seq, &name],
+                    )
+                    .await?;
+                row.map(|row| Ok::<_, anyhow::Error>(ended(row.try_get::<_, &str>(0)?)))
+                    .transpose()
+            }),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten();
         ensure!(
-            current.is_some_and(|is_ended| !was_ended || is_ended),
+            current.is_some_and(|is_ended| !was_ended || is_ended)
+                && receipt(&self.project, self.project_id),
             CHANGED
         );
         Ok(())
@@ -77,17 +113,7 @@ pub(super) async fn read(home: &Path, cwd: &Path, url: &str) -> Result<Inputs> {
                 )
                 .await?;
             let configured = row.map(|row| row.try_get::<_, String>(0)).transpose()?;
-            let checkouts = tx
-                .query(
-                    "SELECT root_path FROM project_checkouts WHERE machine_id = $1
-             UNION ALL SELECT worktree_path FROM worktrees WHERE machine_id = $1
-             UNION ALL SELECT clone_path FROM clones WHERE machine_id = $1 AND status <> 'cleanup'",
-                    &[&machine],
-                )
-                .await?
-                .into_iter()
-                .map(|row| row.try_get::<_, String>(0).map(PathBuf::from))
-                .collect::<Result<Vec<_>, _>>()?;
+            let checkouts = checkouts(tx, machine).await?;
             let workspace = match project {
                 Some(id) => read_workspace(tx, &workspaces, id, machine, &pool).await?,
                 None => None,
@@ -112,7 +138,23 @@ pub(super) async fn read(home: &Path, cwd: &Path, url: &str) -> Result<Inputs> {
         root,
         checkouts,
         workspace,
+        cwd: cwd.to_owned(),
+        pool,
+        machine,
     })
+}
+
+async fn checkouts(tx: &Transaction<'_>, machine: Uuid) -> Result<Vec<PathBuf>> {
+    tx.query(
+        "SELECT root_path FROM project_checkouts WHERE machine_id = $1
+         UNION ALL SELECT worktree_path FROM worktrees WHERE machine_id = $1
+         UNION ALL SELECT clone_path FROM clones WHERE machine_id = $1 AND status <> 'cleanup'",
+        &[&machine],
+    )
+    .await?
+    .into_iter()
+    .map(|row| Ok(PathBuf::from(row.try_get::<_, String>(0)?)))
+    .collect()
 }
 
 async fn read_workspace(

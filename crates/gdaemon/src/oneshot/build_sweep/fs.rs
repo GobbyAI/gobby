@@ -96,6 +96,34 @@ impl Identity {
 
 pub(super) type Entries = BTreeMap<Vec<OsString>, Identity>;
 
+pub(super) fn profile_lock(name: &OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
+    )
+}
+
+pub(super) fn lock_profile(parent: &OwnedFd, name: &OsStr, expected: Identity) -> Result<OwnedFd> {
+    let fd = fs::openat(parent, name, FILE, Mode::empty())?;
+    let current = fs::fstat(&fd)?;
+    ensure!(
+        kind(&current) == FileType::RegularFile
+            && current.st_size == 0
+            && Identity::new(&current) == expected,
+        "Cargo profile lock changed"
+    );
+    if let Err(error) = fs::flock(&fd, fs::FlockOperation::NonBlockingLockExclusive) {
+        if error == rustix::io::Errno::WOULDBLOCK {
+            anyhow::bail!(
+                "[Errno {}] Resource temporarily unavailable",
+                error.raw_os_error()
+            );
+        }
+        return Err(error.into());
+    }
+    Ok(fd)
+}
+
 pub(super) fn verified_child(parent: &OwnedFd, name: &OsStr, id: Identity) -> Result<OwnedFd> {
     let fd = child_dir(parent, name)?;
     ensure!(

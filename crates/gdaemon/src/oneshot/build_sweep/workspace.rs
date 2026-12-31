@@ -2,16 +2,17 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use rustix::fd::OwnedFd;
-use rustix::fs::{Dev, FileType, FlockOperation, Mode, flock, fstat, openat};
+use rustix::fs::{Dev, FileType, fstat};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use super::fs::{self, Entries, Identity};
+use super::fs::{self, Entries, Identity, profile_lock as lock};
 use super::hub::Workspace;
 use super::{Clock, Finding, age};
 
@@ -24,13 +25,7 @@ const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n";
 const RUSTC: &str = ".rustc_info.json";
 const SRT_HOME: &str = "gobby-test-srt-home";
 const QUIET_SECONDS: i64 = 12 * 60 * 60;
-
-fn lock(name: &OsStr) -> bool {
-    matches!(
-        name.to_str(),
-        Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
-    )
-}
+const PROBE_BYTES: u64 = 1024 * 1024;
 
 fn marker(name: &OsStr) -> bool {
     lock(name) || name == TAG || name == RUSTC
@@ -299,21 +294,7 @@ impl Inventory {
             .map(|entry| {
                 let (name, prefix) = entry.split_last().expect("profile lock has a name");
                 let parent = fs::open_dir(&folder.join(prefix.iter().collect::<PathBuf>()))?;
-                let fd = openat(&parent, name, fs::FILE, Mode::empty())?;
-                ensure!(
-                    self.entries.get(entry) == Some(&Identity::new(&fstat(&fd)?)),
-                    "Cargo profile lock changed"
-                );
-                if let Err(error) = flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-                    if error == rustix::io::Errno::WOULDBLOCK {
-                        bail!(
-                            "[Errno {}] Resource temporarily unavailable",
-                            error.raw_os_error()
-                        );
-                    }
-                    return Err(error.into());
-                }
-                Ok(fd)
+                fs::lock_profile(&parent, name, self.entries[entry])
             })
             .collect()
     }
@@ -327,11 +308,44 @@ fn display(path: &[OsString]) -> String {
 }
 
 async fn output(mut cmd: Command, seconds: u64) -> Result<Output> {
-    Ok(timeout(
-        Duration::from_secs(seconds),
-        cmd.kill_on_drop(true).output(),
-    )
-    .await??)
+    let mut child = cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("probe stdout is piped");
+    let stderr = child.stderr.take().expect("probe stderr is piped");
+    let result = timeout(Duration::from_secs(seconds), async {
+        let (stdout, stderr, status) =
+            tokio::try_join!(read_probe(stdout), read_probe(stderr), async {
+                Ok::<_, anyhow::Error>(child.wait().await?)
+            },)?;
+        Ok::<_, anyhow::Error>(Output {
+            stdout,
+            stderr,
+            status,
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => Ok(output),
+        failed => {
+            // Keep the deadline even if the child has not exited yet. Tokio reaps on drop.
+            let _ = child.start_kill();
+            failed?
+        }
+    }
+}
+
+async fn read_probe(pipe: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.take(PROBE_BYTES + 1).read_to_end(&mut bytes).await?;
+    ensure!(
+        bytes.len() as u64 <= PROBE_BYTES,
+        "Cargo activity probe exceeded its output limit"
+    );
+    Ok(bytes)
 }
 
 async fn check_git(folder: &Path) -> Result<()> {
@@ -379,9 +393,13 @@ async fn check_git(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn unoccupied(folder: &Path, locks: &[OwnedFd]) -> bool {
+pub(super) async fn unoccupied(path: &Path, tree: bool, locks: &[OwnedFd]) -> bool {
     let mut cmd = Command::new("lsof");
-    cmd.args(["-nP", "-F0pf", "+D"]).arg(folder);
+    cmd.args(["-nP", "-F0pf"]);
+    if tree {
+        cmd.arg("+D");
+    }
+    cmd.arg(path);
     let Ok(result) = output(cmd, 30).await else {
         return false;
     };
@@ -481,7 +499,7 @@ async fn classify(
     }
     let locks = inventory.lock(folder)?;
     ensure!(
-        unoccupied(folder, &locks).await,
+        unoccupied(folder, true, &locks).await,
         "folder is in use or open files could not be checked"
     );
     if apply {
@@ -492,13 +510,18 @@ async fn classify(
             .expect("target is below a session directory");
         let name = folder.file_name().expect("target has a name");
         let parent = fs::open_dir(parent_path)?;
-        let fd = fs::child_dir(&parent, name)?;
-        let current = Inventory::read(&fd)?;
+        let current = Inventory::read(&fs::child_dir(&parent, name)?)?;
         ensure!(
             current.problem.is_none() && current.entries == inventory.entries,
             "Cargo output changed after the process check"
         );
         check_git(folder).await?;
+        ensure!(
+            unoccupied(folder, true, &locks).await,
+            "folder is in use or open files could not be checked"
+        );
+        workspace.confirm(session, ended).await?;
+        let fd = fs::child_dir(&parent, name)?;
         fs::remove_tree(folder, &parent, name, &fd, &inventory.entries, marker)?;
     }
     drop(locks);
