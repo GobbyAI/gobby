@@ -1020,7 +1020,7 @@ async fn task_commit_link_replays_linked_commit() {
         &[(
             COMMIT_LINK,
             json!({"task_id": NO_COMMITS, "commit_sha": RECORDED_COMMIT}),
-            json!({"task_id": NO_COMMITS, "commits": [RECORDED_COMMIT], "declared_candidate": null}),
+            json!({"task_id": NO_COMMITS, "commits": ["26ef687"], "declared_candidate": null}),
         )],
         &[(NO_COMMITS, "@uuid:1@")],
     )

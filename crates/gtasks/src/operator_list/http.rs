@@ -1,4 +1,4 @@
-//! Router for the operator-only reads, mounted at the Verbs checkpoint.
+//! Router for operator-only task operations, mounted at the Verbs checkpoint.
 
 use std::sync::Arc;
 
@@ -7,12 +7,16 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Response, StatusCode, header};
 use axum::routing::post;
-use gobby_core::admission::{self, Refusal};
+use gobby_core::admission::{self, Admission, Caller, Refusal};
 use gobby_core::postgres_pool::Pool;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::json;
 use uuid::Uuid;
 
 use super::{Selection, authorize, resolve_prefix, snapshot};
+use crate::commits::{
+    CommitError, MACHINE_MISMATCH, operator_auto_link, operator_link, operator_unlink,
+};
 use crate::query::{ListFilters, PageLimit, TaskQueue};
 
 const PROJECT_HEADER: &str = "x-gobby-project-id";
@@ -21,12 +25,138 @@ const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 pub fn router<S: Clone + Send + Sync + 'static>(
     pool: Arc<Pool>,
-    _current_machine: &str,
+    current_machine: &str,
 ) -> Router<S> {
-    Router::new()
+    let reads: Router<S> = Router::new()
         .route("/api/operator/tasks/list", post(list))
         .route("/api/operator/tasks/resolve", post(resolve))
-        .with_state(pool)
+        .with_state(pool.clone());
+    reads.merge(
+        Router::new()
+            .route("/api/operator/tasks/commit/auto", post(commit_auto))
+            .route("/api/operator/tasks/commit/link", post(commit_link))
+            .route("/api/operator/tasks/commit/unlink", post(commit_unlink))
+            .with_state::<S>(CommitState {
+                pool,
+                machine: Arc::from(current_machine),
+            }),
+    )
+}
+
+#[derive(Clone)]
+struct CommitState {
+    pool: Arc<Pool>,
+    machine: Arc<str>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoRequest {
+    task_id: Option<String>,
+    since: Option<String>,
+    project_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkRequest {
+    task_id: String,
+    commit_sha: String,
+    project_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlinkRequest {
+    task_id: String,
+    commit_sha: String,
+    reason: String,
+    project_path: Option<String>,
+}
+
+async fn commit_auto(State(state): State<CommitState>, request: Request) -> Response<Body> {
+    let (project, payload) = match commit_request::<AutoRequest>(&state, request).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal.into_response(),
+    };
+    commit_response(
+        operator_auto_link(
+            &state.pool,
+            &project,
+            &state.machine,
+            payload.task_id.as_deref(),
+            payload.since.as_deref(),
+            payload.project_path.as_deref(),
+        )
+        .await,
+    )
+}
+
+async fn commit_link(State(state): State<CommitState>, request: Request) -> Response<Body> {
+    let (project, payload) = match commit_request::<LinkRequest>(&state, request).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal.into_response(),
+    };
+    commit_response(
+        operator_link(
+            &state.pool,
+            &project,
+            &state.machine,
+            &payload.task_id,
+            &payload.commit_sha,
+            payload.project_path.as_deref(),
+        )
+        .await,
+    )
+}
+
+async fn commit_unlink(State(state): State<CommitState>, request: Request) -> Response<Body> {
+    let (project, payload) = match commit_request::<UnlinkRequest>(&state, request).await {
+        Ok(request) => request,
+        Err(refusal) => return refusal.into_response(),
+    };
+    commit_response(
+        operator_unlink(
+            &state.pool,
+            &project,
+            &state.machine,
+            &payload.task_id,
+            &payload.commit_sha,
+            &payload.reason,
+            payload.project_path.as_deref(),
+        )
+        .await,
+    )
+}
+
+async fn commit_request<T: DeserializeOwned>(
+    state: &CommitState,
+    request: Request,
+) -> Result<(String, T), Refusal> {
+    let (parts, body) = request.into_parts();
+    let admission = admission::of(&parts);
+    authorize(admission)?;
+    if let Admission::Admitted(Caller::ApiKey { machine_id, .. }) = admission
+        && machine_id != state.machine.as_ref()
+    {
+        return Err(Refusal::new(StatusCode::FORBIDDEN, Some(MACHINE_MISMATCH)));
+    }
+    let project = project_scope(&parts.headers, false)?.ok_or_else(bad_request)?;
+    Ok((project, parse_body(body).await?))
+}
+
+fn commit_response(result: Result<impl Serialize, CommitError>) -> Response<Body> {
+    match result {
+        Ok(value) => json_response(&value),
+        Err(CommitError::Refused { code, message, .. }) => {
+            json_response(&json!({ "error": message, "error_code": code }))
+        }
+        Err(_) => Err(Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("operator_task_write_unavailable"),
+        )),
+    }
+    .unwrap_or_else(Refusal::into_response)
 }
 
 #[derive(Deserialize)]
@@ -138,11 +268,14 @@ async fn authenticated_body<T: DeserializeOwned>(
 ) -> Result<(HeaderMap, T), Refusal> {
     let (parts, body) = request.into_parts();
     authorize(admission::of(&parts))?;
+    Ok((parts.headers, parse_body(body).await?))
+}
+
+async fn parse_body<T: DeserializeOwned>(body: Body) -> Result<T, Refusal> {
     let bytes = to_bytes(body, BODY_LIMIT)
         .await
         .map_err(|_| bad_request())?;
-    let value = serde_json::from_slice(&bytes).map_err(|_| bad_request())?;
-    Ok((parts.headers, value))
+    serde_json::from_slice(&bytes).map_err(|_| bad_request())
 }
 
 fn project_scope(headers: &HeaderMap, all_projects: bool) -> Result<Option<String>, Refusal> {
