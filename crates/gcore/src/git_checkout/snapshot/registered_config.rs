@@ -16,14 +16,31 @@ use super::{
 use crate::git_checkout::{REF_TIMEOUT, clean_git};
 use crate::git_child::run_git_in_held_directory_capped;
 
+type OriginPolicy<'a> = &'a (dyn Fn(&Path) -> bool + Sync);
+
 impl HeldCheckoutGit {
     /// Write supported settings into a new config file in the caller's private Git view.
-    /// Callers must establish fetch authority before enabling lazy fetch.
-    pub async fn write_effective_config(&self, destination: &Path) -> io::Result<()> {
+    /// The fetch origin policy must cover both reported and resolved paths against the caller's
+    /// actual writable paths and denies.
+    pub async fn write_effective_config(
+        &self,
+        destination: &Path,
+        fetch_origin_protected: Option<OriginPolicy<'_>>,
+    ) -> io::Result<()> {
         let home = std::env::var_os("HOME");
+        let fetch = fetch_origin_protected.map(|protected| {
+            let mut command = config_command(home.as_deref());
+            command.env_remove("GIT_CONFIG_NOSYSTEM");
+            command.env_remove("GIT_CONFIG_GLOBAL");
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+                command.env("XDG_CONFIG_HOME", xdg);
+            }
+            (command, protected)
+        });
         self.write_effective_config_inner(
             destination,
             home.as_deref(),
+            fetch,
             #[cfg(test)]
             || Ok(()),
         )
@@ -35,9 +52,12 @@ impl HeldCheckoutGit {
         &self,
         destination: &Path,
         home: Option<&Path>,
+        fetch_origin_protected: Option<OriginPolicy<'_>>,
         after_layout: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        self.write_effective_config_inner(destination, home.map(Path::as_os_str), after_layout)
+        let home = home.map(Path::as_os_str);
+        let fetch = fetch_origin_protected.map(|protected| (config_command(home), protected));
+        self.write_effective_config_inner(destination, home, fetch, after_layout)
             .await
     }
 
@@ -45,30 +65,39 @@ impl HeldCheckoutGit {
         &self,
         destination: &Path,
         home: Option<&OsStr>,
+        fetch: Option<(Command, OriginPolicy<'_>)>,
         #[cfg(test)] after_layout: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         self.confirm()?;
         let deadline = Instant::now() + REF_TIMEOUT;
         let common = read_common_config(&self.metadata)?;
         let stamp = common.as_ref().map(CommonConfig::stamp);
-        let common_settings = read_common_settings(common.as_ref(), deadline).await?;
-        let mut carried = parse_layout(&common_settings)?;
+        let layout = read_layout(common.as_ref(), deadline).await?;
+        let mut carried = parse_layout(&layout)?;
         #[cfg(test)]
         after_layout()?;
 
         let root: OwnedFd = self.root.try_clone()?.into();
-        let mut command = clean_git();
-        if let Some(home) = home {
-            command.env("HOME", home);
-        }
         let keys = format!(r"^core\.({})$", CARRIED_BOOLEANS.join("|"));
         let effective = config_query(
             &root,
             deadline,
-            command,
+            config_command(home),
             &["--includes", "--type=bool", "--get-regexp", &keys],
         )
         .await?;
+        let fetch_config = if let Some((command, protected)) = fetch {
+            effective_fetch_config(
+                &root,
+                self.identity.root_path(),
+                deadline,
+                command,
+                protected,
+            )
+            .await
+        } else {
+            None
+        };
         if read_common_config(&self.metadata)?
             .as_ref()
             .map(CommonConfig::stamp)
@@ -91,7 +120,9 @@ impl HeldCheckoutGit {
             carried.set_boolean(name, flag);
         }
         let mut config = carried.render();
-        append_common_fetch_settings(&mut config, &common_settings)?;
+        if let Some(fetch_config) = fetch_config {
+            config.push_str(&fetch_config);
+        }
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -101,10 +132,15 @@ impl HeldCheckoutGit {
     }
 }
 
-async fn read_common_settings(
-    common: Option<&CommonConfig>,
-    deadline: Instant,
-) -> io::Result<Vec<u8>> {
+fn config_command(home: Option<&OsStr>) -> Command {
+    let mut command = clean_git();
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    command
+}
+
+async fn read_layout(common: Option<&CommonConfig>, deadline: Instant) -> io::Result<Vec<u8>> {
     // Git can load checkout config during repository setup, even with --no-includes.
     let directory = tempfile::Builder::new()
         .prefix("gobby-git-layout-")
@@ -130,10 +166,7 @@ async fn read_common_settings(
             "held-config",
             "--no-includes",
             "--get-regexp",
-            concat!(
-                r"^(core\.(repositoryformatversion|sshcommand|gitproxy|askpass)$",
-                r"|extensions\.|remote\.|promisor\.|protocol\.|url\.|http\.|credential\.|ssh\.)",
-            ),
+            r"^(core\.repositoryformatversion$|extensions\.)",
         ],
     )
     .await
@@ -173,9 +206,7 @@ fn settings(output: &[u8]) -> io::Result<impl Iterator<Item = (&str, Option<&str
 }
 
 fn parse_layout(output: &[u8]) -> io::Result<Carried> {
-    let entries: BTreeMap<_, _> = settings(output)?
-        .filter(|(key, _)| *key == "core.repositoryformatversion" || key.starts_with("extensions."))
-        .collect();
+    let entries: BTreeMap<_, _> = settings(output)?.collect();
     let version = match entries.get("core.repositoryformatversion") {
         Some(value) => parse_version(value.ok_or_else(refused)?).ok_or_else(refused)?,
         None => 0,
@@ -213,28 +244,65 @@ fn parse_layout(output: &[u8]) -> io::Result<Carried> {
     })
 }
 
-fn append_common_fetch_settings(config: &mut String, output: &[u8]) -> io::Result<()> {
-    let entries = settings(output)?.collect::<Vec<_>>();
+async fn effective_fetch_config(
+    root: &OwnedFd,
+    root_path: &Path,
+    deadline: Instant,
+    command: Command,
+    protected: OriginPolicy<'_>,
+) -> Option<String> {
+    let output = config_query(
+        root,
+        deadline,
+        command,
+        &[
+            "--includes",
+            "--show-origin",
+            "--get-regexp",
+            concat!(
+                r"^(core\.(sshcommand|gitproxy|askpass)$|extensions\.partialclone$",
+                r"|remote\.|promisor\.|protocol\.|url\.|http\.|credential\.|ssh\.|fetch\.|transfer\.",
+                r"|include\.path$|includeif\..*\.path$)",
+            ),
+        ],
+    )
+    .await
+    .ok()?;
+    let mut fields = std::str::from_utf8(&output).ok()?.split_terminator('\0');
+    let mut entries = Vec::new();
+    while let Some(origin) = fields.next() {
+        let setting = fields.next()?;
+        let reported_path = root_path.join(origin.strip_prefix("file:")?);
+        if !protected(&reported_path) || !protected(&reported_path.canonicalize().ok()?) {
+            return None;
+        }
+        let (key, value) = setting
+            .split_once('\n')
+            .map_or((setting, None), |(key, value)| (key, Some(value)));
+        // Include directives carry provenance but must not enter the private view.
+        if key == "include.path" || key.starts_with("includeif.") && key.ends_with(".path") {
+            continue;
+        }
+        entries.push((key, value));
+    }
     if !entries.iter().any(|(key, _)| {
         *key == "extensions.partialclone"
             || (key.starts_with("remote.") && key.ends_with(".promisor"))
     }) {
-        return Ok(());
+        return None;
     }
-    // Only values from the held common config enter this projection. Effective
-    // settings from other origins need a fetch trust decision before launch.
+    render_fetch_settings(&entries)
+}
+
+fn render_fetch_settings(entries: &[(&str, Option<&str>)]) -> Option<String> {
+    let mut config = String::new();
     for (key, value) in entries {
-        if key == "core.repositoryformatversion"
-            || (key.starts_with("extensions.") && key != "extensions.partialclone")
-        {
-            continue;
-        }
-        let (section, rest) = key.split_once('.').ok_or_else(refused)?;
+        let (section, rest) = key.split_once('.')?;
         config.push('[');
         config.push_str(section);
         let name = if let Some((subsection, name)) = rest.rsplit_once('.') {
             if subsection.contains(['\n', '\r']) {
-                return Err(refused());
+                return None;
             }
             config.push_str(" \"");
             for character in subsection.chars() {
@@ -266,7 +334,7 @@ fn append_common_fetch_settings(config: &mut String, output: &[u8]) -> io::Resul
         }
         config.push('\n');
     }
-    Ok(())
+    Some(config)
 }
 
 fn parse_version(value: &str) -> Option<u32> {

@@ -441,10 +441,10 @@ async fn private_filemode(
     let config = directory.join("effective-config");
     if let Some(home) = home {
         checkout
-            .write_effective_config_after_layout(&config, Some(home), || Ok(()))
+            .write_effective_config_after_layout(&config, Some(home), None, || Ok(()))
             .await?;
     } else {
-        checkout.write_effective_config(&config).await?;
+        checkout.write_effective_config(&config, None).await?;
     }
     git(
         directory,
@@ -480,7 +480,7 @@ async fn held_git_layout_accepts_a_quoted_repository_format_version() -> anyhow:
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
     let private = private_index_dir(&fixture.home)?;
     let destination = private.path().join("effective-config");
-    checkout.write_effective_config(&destination).await?;
+    checkout.write_effective_config(&destination, None).await?;
     assert_eq!(
         git(
             private.path(),
@@ -532,7 +532,7 @@ async fn held_git_layout_refuses_when_common_config_changes_between_reads() -> a
     let destination = private.path().join("effective-config");
     let common_config = fixture.source.join(".git/config");
     let result = checkout
-        .write_effective_config_after_layout(&destination, None, || {
+        .write_effective_config_after_layout(&destination, None, None, || {
             let mut replacement = fs::read(&common_config)?;
             replacement.extend_from_slice(b"\n[core]\n\tfilemode = false\n");
             let temporary = common_config.with_extension("replacement");
@@ -623,15 +623,37 @@ fn blobless_clone(fixture: &Fixture) -> anyhow::Result<PathBuf> {
     Ok(clone)
 }
 
+async fn write_fixture_fetch_config(
+    fixture: &Fixture,
+    clone: &Path,
+    config: &Path,
+    sibling_write_root: Option<&Path>,
+) -> anyhow::Result<()> {
+    let common_config = clone.join(".git/config");
+    let is_protected = |origin: &Path| {
+        (origin == common_config || !origin.starts_with(clone))
+            && !sibling_write_root.is_some_and(|root| origin.starts_with(root))
+    };
+    let checkout = HeldCheckoutGit::open(clone, File::open(clone)?)?;
+    checkout
+        .write_effective_config_after_layout(
+            config,
+            Some(&fixture.home),
+            Some(&is_protected),
+            || Ok(()),
+        )
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn registered_partial_clone_preserves_promisor_config() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
     let clone = blobless_clone(&fixture)?;
     git(&clone, &["config", "filter.fixture.clean", "false"])?;
-    let checkout = HeldCheckoutGit::open(&clone, File::open(&clone)?)?;
     let private = private_index_dir(&fixture.home)?;
     let config = private.path().join("effective-config");
-    checkout.write_effective_config(&config).await?;
+    write_fixture_fetch_config(&fixture, &clone, &config, None).await?;
     let config_name = config.to_str().expect("utf-8 fixture path");
     for key in [
         "remote.origin.url",
@@ -672,10 +694,9 @@ async fn registered_partial_clone_preserves_protected_fetch_settings() -> anyhow
         ],
     )?;
 
-    let checkout = HeldCheckoutGit::open(&clone, File::open(&clone)?)?;
     let private = private_index_dir(&fixture.home)?;
     let config = private.path().join("effective-config");
-    checkout.write_effective_config(&config).await?;
+    write_fixture_fetch_config(&fixture, &clone, &config, None).await?;
     let config_name = config.to_str().expect("fixture path");
     for key in [
         "fetch.fsckObjects",
@@ -731,12 +752,40 @@ async fn registered_partial_clone_requires_trust_for_checkout_include() -> anyho
         b"false\n"
     );
 
-    let checkout = HeldCheckoutGit::open(&clone, File::open(&clone)?)?;
     let private = private_index_dir(&fixture.home)?;
     let config = private.path().join("effective-config");
-    checkout.write_effective_config(&config).await?;
+    write_fixture_fetch_config(&fixture, &clone, &config, None).await?;
+    assert_fetch_projection_local_only(private.path(), &config)
+}
+
+#[tokio::test]
+async fn partial_clone_requires_trust_for_writable_sibling_include() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let clone = blobless_clone(&fixture)?;
+    let sibling = fixture.home.join("writable-seat");
+    fs::create_dir(&sibling)?;
+    let include = sibling.join("fetch.cfg");
+    fs::write(&include, "[transfer]\n\tfsckObjects = true\n")?;
+    let link = fixture.home.join("linked-fetch.cfg");
+    std::os::unix::fs::symlink(&include, &link)?;
+    git(
+        &clone,
+        &[
+            "config",
+            "include.path",
+            link.to_str().expect("fixture path"),
+        ],
+    )?;
+
+    let private = private_index_dir(&fixture.home)?;
+    let config = private.path().join("effective-config");
+    write_fixture_fetch_config(&fixture, &clone, &config, Some(&sibling)).await?;
+    assert_fetch_projection_local_only(private.path(), &config)
+}
+
+fn assert_fetch_projection_local_only(directory: &Path, config: &Path) -> anyhow::Result<()> {
     let settings = git(
-        private.path(),
+        directory,
         &[
             "config",
             "--file",
@@ -766,7 +815,7 @@ async fn held_git_layout_refuses_an_unknown_version_one_extension() -> anyhow::R
     let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
     let private = private_index_dir(&fixture.home)?;
     let destination = private.path().join("effective-config");
-    let result = checkout.write_effective_config(&destination).await;
+    let result = checkout.write_effective_config(&destination, None).await;
     assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
     assert!(!destination.exists());
     Ok(())
