@@ -183,20 +183,25 @@ fn a_stop_that_is_not_proven_leaves_the_run_open() {
 
 #[test]
 fn a_run_that_ended_meanwhile_answers_that_and_keeps_its_ending() {
-    for machine_id in [MACHINE, HUB] {
+    // A run of this machine is asked about its process even then, as Python does.
+    for (machine_id, message) in [
+        (MACHINE, format!("Process {PID} already dead")),
+        (HUB, format!("Agent run {RUN} already ended")),
+    ] {
         let (fixture, run) = seeded("success", "exited");
         let before = stored_run(&fixture, RUN);
         let node = FakeNode::new(&fixture, NodeAnswer::Stopped);
+        let processes = FakeProcesses::new(&fixture, &[]);
         let request = Request {
             machine_id,
             user: OWNER,
             node: &node,
-            processes: NO_PROCESSES,
+            processes: using(&processes),
         };
         let (answer, deliveries) = request.cancel(&fixture, &run);
-        let message = format!("Agent run {RUN} already ended");
         let result = json!({"success": true, "message": message, "already_dead": true});
         assert_eq!(answer, confirmed(result));
+        assert_eq!(processes.sent(), []);
         assert_eq!(node.sent(), []);
         assert_eq!(stored_run(&fixture, RUN), before);
         assert_eq!(deliveries, existing("success", None));
