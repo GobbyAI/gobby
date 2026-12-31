@@ -105,7 +105,9 @@ impl GitOperation<'_> {
         }
         if abort && matches!(current_phase, STAGING | "operator_applying") {
             // Only an unfinished apply can switch to abort. A completed Git commit must reconcile as apply.
-            self.check_live_merge(&operation).await.map_err(|_| Error::Unsettled)?;
+            self.check_live_merge(&operation)
+                .await
+                .map_err(|_| Error::Unsettled)?;
             self.check_staging(&operation).await?;
             operation["operator_abort_from_apply"] = json!(true);
             return save_intent(tx, id, operation, phase(true)).await;
@@ -315,7 +317,10 @@ impl GitOperation<'_> {
 
     async fn check_live_merge(&self, operation: &Value) -> Result<(), Error> {
         let head = field(operation, "head")?;
-        self.repo.merge_identity(head, field(operation, "target")?).await.map_err(|_| Error::Refused)?;
+        self.repo
+            .merge_identity(head, field(operation, "target")?)
+            .await
+            .map_err(|_| Error::Refused)?;
         if self.repo.oid("HEAD").await.map_err(|_| Error::Refused)? != head {
             return Err(Error::Refused);
         }
@@ -329,7 +334,11 @@ impl GitOperation<'_> {
             return Err(Error::Refused);
         }
         for (path, expected) in operation["files"].as_object().ok_or(Error::Refused)? {
-            let actual = self.repo.read_file(path).await.map_err(|_| Error::Refused)?;
+            let actual = self
+                .repo
+                .read_file(path)
+                .await
+                .map_err(|_| Error::Refused)?;
             if expected.as_str() != Some(actual.as_str()) {
                 return Err(Error::Refused);
             }
@@ -338,27 +347,61 @@ impl GitOperation<'_> {
     }
 
     async fn check_staging(&self, operation: &Value) -> Result<(), Error> {
-        let updates = operation["operator_updates"].as_object().ok_or(Error::Refused)?;
+        let updates = operation["operator_updates"]
+            .as_object()
+            .ok_or(Error::Refused)?;
         let files = operation["files"].as_object().ok_or(Error::Refused)?;
         if !updates.is_empty() {
-            let staged = self.repo.text(&[
-                "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames",
-                "--name-only", "-z", "AUTO_MERGE", "--",
-            ]).await.map_err(|_| Error::Refused)?;
-            if staged.split_terminator('\0').any(|path| !updates.contains_key(path)) {
+            let staged = self
+                .repo
+                .text(&[
+                    "diff",
+                    "--cached",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    "AUTO_MERGE",
+                    "--",
+                ])
+                .await
+                .map_err(|_| Error::Refused)?;
+            if staged
+                .split_terminator('\0')
+                .any(|path| !updates.contains_key(path))
+            {
                 return Err(Error::Refused);
             }
-        } else if self.repo.index().await.map_err(|_| Error::Refused)? != field(operation, "index")? {
+        } else if self.repo.index().await.map_err(|_| Error::Refused)? != field(operation, "index")?
+        {
             return Err(Error::Refused);
         }
-        let unstaged = self.repo.text(&[
-            "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", "--",
-        ]).await.map_err(|_| Error::Refused)?;
-        if unstaged.split_terminator('\0').any(|path| !updates.contains_key(path)) {
+        let unstaged = self
+            .repo
+            .text(&[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "--",
+            ])
+            .await
+            .map_err(|_| Error::Refused)?;
+        if unstaged
+            .split_terminator('\0')
+            .any(|path| !updates.contains_key(path))
+        {
             return Err(Error::Refused);
         }
         for (path, resolved) in updates {
-            let actual = self.repo.read_file(path).await.map_err(|_| Error::Refused)?;
+            let actual = self
+                .repo
+                .read_file(path)
+                .await
+                .map_err(|_| Error::Refused)?;
             if resolved.as_str() != Some(actual.as_str())
                 && files.get(path).and_then(Value::as_str) != Some(actual.as_str())
             {
@@ -438,10 +481,22 @@ impl GitOperation<'_> {
     }
 }
 
-async fn save_intent(tx: &Transaction<'_>, id: Uuid, mut operation: Value, phase: &str) -> Result<Finish, Error> {
+async fn save_intent(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    mut operation: Value,
+    phase: &str,
+) -> Result<Finish, Error> {
     operation["phase"] = json!(phase);
-    tx.execute("UPDATE merge_resolutions SET git_operation=$2 WHERE id=$1", &[&id, &operation]).await?;
-    Ok(Finish::Pending { resolution: id, operation })
+    tx.execute(
+        "UPDATE merge_resolutions SET git_operation=$2 WHERE id=$1",
+        &[&id, &operation],
+    )
+    .await?;
+    Ok(Finish::Pending {
+        resolution: id,
+        operation,
+    })
 }
 
 async fn check_updates(

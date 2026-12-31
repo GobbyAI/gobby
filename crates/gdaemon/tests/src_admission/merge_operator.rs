@@ -576,11 +576,18 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
             let directory = tempfile::tempdir()?;
             let root = directory.path().canonicalize()?;
             let git = |args: &[&str]| -> Result<std::process::Output> {
-                Ok(std::process::Command::new("git").current_dir(&root).args(args).output()?)
+                Ok(std::process::Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .output()?)
             };
             let command = |args: &[&str]| -> Result<String> {
                 let output = git(args)?;
-                anyhow::ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                anyhow::ensure!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
                 Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
             };
             command(&["init", "-b", "main"])?;
@@ -598,7 +605,10 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
             std::fs::write(root.join("conflict"), "topic\n")?;
             command(&["commit", "-am", "topic"])?;
             let head = command(&["rev-parse", "HEAD"])?;
-            assert_eq!(git(&["merge", "--no-commit", "main"])?.status.code(), Some(1));
+            assert_eq!(
+                git(&["merge", "--no-commit", "main"])?.status.code(),
+                Some(1)
+            );
             assert!(root.join(".git/MERGE_HEAD").exists());
             let worktree = seed_worktree(&pool, &root, PROJECT, LOCAL_MACHINE, branch).await?;
             let resolution = Uuid::new_v4();
@@ -607,12 +617,14 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
                 "INSERT INTO merge_resolutions (id,worktree_id,source_branch,target_branch,status)
                  VALUES ($1,$2,$3,'main','pending')",
                 &[&resolution, &worktree, &branch],
-            ).await?;
+            )
+            .await?;
             db.execute(
                 "INSERT INTO merge_conflicts (id,resolution_id,file_path,status,resolved_content)
                  VALUES (gen_random_uuid(),$1,'conflict','resolved','combined' || chr(10))",
                 &[&resolution],
-            ).await?;
+            )
+            .await?;
             if partial {
                 db.batch_execute(
                     "CREATE FUNCTION fail_staging_commit() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -622,21 +634,37 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
                      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
                      WHEN (NEW.git_operation ->> 'phase' = 'operator_applying')
                      EXECUTE FUNCTION fail_staging_commit();",
-                ).await?;
+                )
+                .await?;
             } else {
                 std::fs::write(root.join("unrelated"), "keep\n")?;
                 command(&["add", "unrelated"])?;
             }
             let index = std::fs::read(root.join(".git/index"))?;
             let before = std::fs::read_to_string(root.join("conflict"))?;
-            let call = |route| request(Method::POST, route, &[], json!({"project_id":PROJECT,"cwd":root}));
+            let call = |route| {
+                request(
+                    Method::POST,
+                    route,
+                    &[],
+                    json!({"project_id":PROJECT,"cwd":root}),
+                )
+            };
             let failed = door.handle(call(APPLY)?, PEER, false).await;
-            let row = db.query_one("SELECT git_operation FROM merge_resolutions WHERE id=$1", &[&resolution]).await?;
+            let row = db
+                .query_one(
+                    "SELECT git_operation FROM merge_resolutions WHERE id=$1",
+                    &[&resolution],
+                )
+                .await?;
             let intent: Option<Value> = row.try_get(0)?;
             if partial {
                 assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(intent.expect("durable intent")["phase"], "operator_staging");
-                assert_eq!(std::fs::read_to_string(root.join("conflict"))?, "combined\n");
+                assert_eq!(
+                    std::fs::read_to_string(root.join("conflict"))?,
+                    "combined\n"
+                );
                 assert!(command(&["ls-files", "-u"])?.is_empty());
                 db.batch_execute("DROP TRIGGER fail_staging_commit ON merge_resolutions; DROP FUNCTION fail_staging_commit();").await?;
             } else {
@@ -645,17 +673,31 @@ fn merge_operator_refusal_and_partial_staging_both_allow_abort() -> Result<()> {
                 assert_eq!(std::fs::read(root.join(".git/index"))?, index);
                 assert_eq!(std::fs::read_to_string(root.join("conflict"))?, before);
                 assert_eq!(std::fs::read_to_string(root.join("unrelated"))?, "keep\n");
-                command(&["restore", "--source=HEAD", "--staged", "--worktree", "unrelated"])?;
+                command(&[
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "unrelated",
+                ])?;
             }
             let aborted = ok_json(door.handle(call(ABORT)?, PEER, false).await).await?;
             assert_eq!(aborted["result"]["success"], true);
             assert_eq!(command(&["rev-parse", "HEAD"])?, head);
             assert_eq!(std::fs::read_to_string(root.join("conflict"))?, "topic\n");
             assert!(!root.join(".git/MERGE_HEAD").exists());
-            let row = db.query_opt("SELECT id FROM merge_resolutions WHERE id=$1", &[&resolution]).await?;
+            let row = db
+                .query_opt(
+                    "SELECT id FROM merge_resolutions WHERE id=$1",
+                    &[&resolution],
+                )
+                .await?;
             assert!(row.is_none());
         }
-        assert!(proxy.try_recv().is_err(), "merge recovery reached the worker");
+        assert!(
+            proxy.try_recv().is_err(),
+            "merge recovery reached the worker"
+        );
         Ok(())
     })
 }
