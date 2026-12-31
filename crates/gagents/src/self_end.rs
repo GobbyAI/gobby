@@ -44,7 +44,7 @@ use crate::runs::store::HubRuns;
 use crate::runs::{AgentRunRow, RunReadError, RunRowRead, RunStatus, TerminalAction};
 use crate::structured_end::{ClaimRelease, settle};
 use crate::termination::{
-    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent,
+    Admitted, CaptureState, IntentOutcome, SandboxViolations, TerminationIntent, bind_intent,
     status_from_stored, store_intent, stored_text,
 };
 use crate::termination_execution::Refusal;
@@ -555,14 +555,7 @@ async fn lock(
             let IntentOutcome::Recorded(state) = store_intent(tx, intent).await? else {
                 return changed();
             };
-            let requested_at: Option<SystemTime> = tx
-                .query_one(
-                    "SELECT termination_requested_at FROM agent_runs WHERE id = $1",
-                    &[&run.id],
-                )
-                .await?
-                .get(0);
-            admitted.requested_at = Some(requested_at);
+            admitted.requested_at = Some(bind_intent(tx, run.id).await?);
             let running = match terminal.state {
                 State::Exited => None,
                 State::Pending | State::Live | State::Orphaned => Some(state),
@@ -573,6 +566,7 @@ async fn lock(
             if !matches!(store_intent(tx, intent).await?, IntentOutcome::Recorded(_)) {
                 return changed();
             }
+            bind_intent(tx, run.id).await?;
             // Its node may already have stopped the run when another request is stored.
             admitted.requested_at = None;
             Way::Node(TerminalIncarnation::from(terminal))

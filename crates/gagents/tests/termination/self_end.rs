@@ -519,6 +519,20 @@ fn a_run_whose_host_fails_the_stop_is_not_ended() {
     fixture.teardown();
 }
 
+/// The intent of an end that was cut short is for the attempt the run ended itself on.
+#[test]
+fn a_retry_of_a_cut_short_end_leaves_a_replacement() {
+    let fixture = seeded();
+    let terminal = Arc::new(FakeTerminal {
+        stop: StopReply::Fails,
+        ..FakeTerminal::live()
+    });
+    let (answer, _) = end(&fixture, &terminal, own_session());
+    assert_eq!(answer, failure(&host_failure().code, "kill_failed"));
+    assert_a_retry_leaves_a_replacement(&fixture, TerminalAction::Complete);
+    fixture.teardown();
+}
+
 /// A terminal that is not bound to the run is not stopped.
 #[test]
 fn a_terminal_of_another_run_is_not_stopped() {
@@ -639,17 +653,6 @@ fn a_replaced_attempt_is_neither_stopped_nor_ended() {
     fixture.teardown();
 }
 
-/// Starts a new pending attempt on the run's terminal, as `bump_attempt_generation` in
-/// `src/gobby/storage/terminal_settlement.py` does for a same-row retry.
-fn retried_attempt() -> String {
-    format!(
-        "UPDATE terminals SET state = 'pending', attempt_generation = attempt_generation + 1,
-             locator = NULL, locator_key = NULL, host_epoch = NULL
-         WHERE id = '{}'",
-        terminal_for(RUN)
-    )
-}
-
 /// The run is still running, and its terminal is the pending replacement, not exited.
 #[track_caller]
 fn assert_replacement_kept(fixture: &Fixture, steps: &[TailStep]) {
@@ -688,19 +691,7 @@ fn an_attempt_replaced_without_a_host_call_is_not_ended() {
         "UPDATE terminals SET state = 'exited' WHERE id = '{}'",
         terminal_for(RUN)
     ));
-    // The retry lands once the intent is stored, after the terminal was read under the lock.
-    connect_readwrite_without_grant(fixture.database.url())
-        .expect("retry connection")
-        .batch_execute(&format!(
-            "CREATE FUNCTION retry_attempt() RETURNS trigger LANGUAGE plpgsql AS
-               $$ BEGIN {}; RETURN NULL; END $$;
-             CREATE TRIGGER retry_attempt AFTER UPDATE ON agent_runs FOR EACH ROW
-               WHEN (OLD.pending_terminal_action IS NULL
-                     AND NEW.pending_terminal_action IS NOT NULL)
-               EXECUTE FUNCTION retry_attempt();",
-            retried_attempt()
-        ))
-        .expect("retry the attempt after the intent");
+    retry_the_attempt_after_the_intent(&fixture);
     let terminal = Arc::new(FakeTerminal::live());
     let (answer, steps) = end(&fixture, &terminal, own_session());
     assert_eq!(answer, failure(CHANGED, "capture_conflict"));

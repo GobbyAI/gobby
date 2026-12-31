@@ -20,6 +20,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::capture::TerminalIncarnation;
+use crate::remote_stop::NORMALIZE_METADATA;
 use crate::runs::completion::{CompletionDelivery, CompletionHandoff, ComposedResult};
 use crate::runs::{RunReadError, RunStatus, TerminalAction};
 
@@ -510,6 +511,70 @@ pub(crate) async fn store_intent(
     }))
 }
 
+/// The attempt that `run` and its terminal are on now, with the request time of the stored
+/// intent, which tells that intent from a later one.
+const INTENT_ATTEMPT: &str = "jsonb_build_object(
+    'requested_at', EXTRACT(EPOCH FROM run.termination_requested_at),
+    'started_at', EXTRACT(EPOCH FROM run.started_at),
+    'terminal_id', run.terminal_id,
+    'attempt_generation',
+        (SELECT attempt_generation FROM terminals WHERE id = run.terminal_id))";
+
+/// Names the run's current attempt beside its stored intent, and returns the intent's request
+/// time. Whoever finds the intent later asks [`withdraw_replaced_intent`] first, then names
+/// the attempt again, which keeps what the intent could not name before. Old metadata that is
+/// no object, also once read out of its text, is replaced, as Python's writers replace it. The
+/// caller holds the run's and the terminal's locks.
+pub(crate) async fn bind_intent(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<Option<SystemTime>, RunReadError> {
+    let row = tx
+        .query_one(
+            &format!(
+                "UPDATE agent_runs AS run
+                 SET resume_metadata_json =
+                     CASE WHEN jsonb_typeof({NORMALIZE_METADATA}) = 'object'
+                          THEN {NORMALIZE_METADATA} ELSE '{{}}'::jsonb END
+                     || jsonb_build_object('terminal_intent_attempt', {INTENT_ATTEMPT})
+                 WHERE run.id = $1
+                 RETURNING run.termination_requested_at"
+            ),
+            &[&run_id],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// Clears the run's stored intent when [`bind_intent`] named another attempt for it than the
+/// one the run is on now, and returns whether it did. An intent that names no attempt stays,
+/// and a start or terminal the run did not have yet when it was named matches any: gaining one
+/// does not replace the attempt. The caller holds the run's and the terminal's locks.
+pub(crate) async fn withdraw_replaced_intent(
+    tx: &Transaction<'_>,
+    run_id: Uuid,
+) -> Result<bool, RunReadError> {
+    let withdrawn = tx
+        .execute(
+            &format!(
+                "UPDATE agent_runs AS run
+                 SET pending_terminal_action = NULL,
+                     pending_terminal_reason = NULL,
+                     termination_requested_at = NULL,
+                     updated_at = statement_timestamp()
+                 WHERE run.id = $1
+                   AND run.status IN ('pending', 'running')
+                   AND run.resume_metadata_json -> 'terminal_intent_attempt' -> 'requested_at'
+                       = to_jsonb(EXTRACT(EPOCH FROM run.termination_requested_at))
+                   AND NOT {INTENT_ATTEMPT} @> jsonb_strip_nulls(
+                       run.resume_metadata_json -> 'terminal_intent_attempt')"
+            ),
+            &[&run_id],
+        )
+        .await?;
+    Ok(withdrawn == 1)
+}
+
 /// Terminal text to keep with a run, and what its snapshot had to drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalCapture<'a> {
@@ -566,6 +631,53 @@ pub(crate) async fn superseded(
 ) -> Result<bool, RunReadError> {
     pool.fenced_transaction(None, async |tx| {
         superseded_in(tx, run_id, admitted, false).await
+    })
+    .await
+}
+
+/// Clears the fail `intent` its driver stored at `requested_at`, and returns whether it did.
+/// With `superseded_only` it clears only once the run is another instance than `admitted`;
+/// without it, as when the host holds another attempt of the terminal, the unchanged run's
+/// intent clears too. The action, reason and request time must still be the ones stored, so an
+/// intent another writer stored or rewrote stays. An identical rewrite (the same action and
+/// reason) keeps the first request time, as Python's COALESCE does, so it is the same intent
+/// and clears.
+pub(crate) async fn release_intent(
+    pool: &Pool,
+    intent: &TerminationIntent<'_>,
+    admitted: &Admitted,
+    requested_at: Option<SystemTime>,
+    superseded_only: bool,
+) -> Result<bool, RunReadError> {
+    pool.fenced_transaction(None, async |tx| {
+        let released = tx
+            .execute(
+                "UPDATE agent_runs
+                 SET pending_terminal_action = NULL,
+                     pending_terminal_reason = NULL,
+                     termination_requested_at = NULL,
+                     updated_at = statement_timestamp()
+                 WHERE id = $1
+                   AND status IN ('pending', 'running')
+                   AND pending_terminal_action = 'fail'
+                   AND pending_terminal_reason = $2
+                   AND termination_requested_at = $3
+                   AND (NOT $7
+                        OR started_at IS DISTINCT FROM $4
+                        OR child_session_id IS DISTINCT FROM $5
+                        OR terminal_id IS DISTINCT FROM $6)",
+                &[
+                    &intent.run_id,
+                    &intent.reason,
+                    &requested_at,
+                    &admitted.started_at,
+                    &admitted.child_session,
+                    &admitted.terminal_id,
+                    &superseded_only,
+                ],
+            )
+            .await?;
+        Ok::<_, RunReadError>(released == 1)
     })
     .await
 }
