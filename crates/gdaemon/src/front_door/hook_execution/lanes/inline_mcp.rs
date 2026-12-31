@@ -219,7 +219,8 @@ impl BoundCalls {
             return Err(out_of_time());
         }
         let filled = self.filled(session, arguments);
-        let call = async {
+        // Keep both dispatch branches out of the inline rule's timeout future.
+        let call = Box::pin(async {
             let (agent, credential_ttl) = match &self.caller {
                 InlineCaller::Operator(operator) => {
                     return call_for_operator(
@@ -256,7 +257,7 @@ impl BoundCalls {
                 ),
             )
             .await
-        };
+        });
         let answer = match timeout {
             // Dropping the call at its limit cancels it, as Python does.
             Some(limit) => tokio::time::timeout(limit, call)
