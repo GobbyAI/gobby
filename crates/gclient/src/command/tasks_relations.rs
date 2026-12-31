@@ -52,7 +52,12 @@ Commands:
   remove  Remove a dependency between tasks.
   tree    Show dependency tree for a task.
 ";
-const ADD_HELP: &str = "
+const DEPENDENCY_TYPES: &[&str] = &["blocks", "related", "discovered-from"];
+
+fn add_help() -> String {
+    let types = DEPENDENCY_TYPES.join(", ");
+    format!(
+        "
   Add a dependency: BLOCKER blocks TASK.
 
   TASK/BLOCKER can be: #N (e.g., #1, #47), path (e.g., 1.2.3), or UUID.
@@ -61,9 +66,11 @@ const ADD_HELP: &str = "
   task #1)
 
 Options:
-  -t, --type TEXT  Dependency type (blocks, related, discovered-from)
+  -t, --type TEXT  Dependency type ({types})
   --help           Show this message and exit.
-";
+"
+    )
+}
 const REMOVE_HELP: &str = "
   Remove a dependency between tasks.
 
@@ -152,17 +159,21 @@ async fn change_dependency(
     client: &OperatorClient,
     add: bool,
 ) -> Result<OperatorOutput, CommandError> {
-    let (click, help, options) = if add {
-        (&ADD, ADD_HELP, DEP_TYPE)
+    let (click, options) = if add {
+        (&ADD, DEP_TYPE)
     } else {
-        (&REMOVE, REMOVE_HELP, &[][..])
+        (&REMOVE, &[][..])
     };
     let parsed = match click.parse(arguments, &[], options) {
         Ok(parsed) => parsed,
         Err(output) => return Ok(output),
     };
     if parsed.has("--help") {
-        return Ok(click.help(help));
+        return Ok(if add {
+            click.help(&add_help())
+        } else {
+            click.help(REMOVE_HELP)
+        });
     }
     if let Err(output) = click.exact_positions(&parsed.positions, &["TASK", "BLOCKER"]) {
         return Ok(output);
@@ -178,15 +189,22 @@ async fn change_dependency(
     };
     let task_id = required_text(&task, "id")?;
     let blocker_id = required_text(&blocker, "id")?;
+    if add && task_id == blocker_id {
+        return Ok(OperatorOutput {
+            stderr: "Error: Task cannot depend on itself\n".into(),
+            ..OperatorOutput::default()
+        });
+    }
     let (task_short, blocker_short) = (short_id(task_id), short_id(blocker_id));
     let (tool, arguments, outcome, stdout) = if add {
         let dep_type = parsed.value("--type").unwrap_or("blocks");
-        if !matches!(dep_type, "blocks" | "related" | "discovered-from") {
+        if !DEPENDENCY_TYPES.contains(&dep_type) {
             return Err(CommandError {
                 code: 1,
                 message: format!(
-                    "Invalid dependency type: {}",
-                    escape_terminal_text(dep_type)
+                    "Invalid dependency type: {}. Valid types: {}",
+                    escape_terminal_text(dep_type),
+                    DEPENDENCY_TYPES.join(", "),
                 ),
             });
         }
@@ -205,16 +223,6 @@ async fn change_dependency(
         )
     };
     let mut body = dependency_request(client, project.as_deref(), tool, &arguments).await?;
-    if add
-        && body["success"] == false
-        && body.get("error_code").is_none()
-        && text(&body, "error") == Some("Task cannot depend on itself")
-    {
-        return Ok(OperatorOutput {
-            stderr: "Error: Task cannot depend on itself\n".into(),
-            ..OperatorOutput::default()
-        });
-    }
     if dependency_result(&mut body)?[outcome] != true {
         return Err(CommandError::connection("invalid task dependency response"));
     }

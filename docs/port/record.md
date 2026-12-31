@@ -12292,3 +12292,7 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### Native dependency writes (#26046, dormant)
+
+For distinct tasks, native `gobby tasks dep add --type` rejects unknown types with exit 1 and lists `blocks`, `related`, and `discovered-from`. Python accepts arbitrary type strings at the CLI. Josh accepted this difference on December 30, 2026 (Q31). Both commands check for a self-dependency after resolving both operands and before validating or writing the dependency type.
