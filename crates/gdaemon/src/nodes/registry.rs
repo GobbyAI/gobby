@@ -8,6 +8,9 @@ use std::{
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod tests;
+
 pub struct OutboundCommand {
     pub frame: CommandFrame,
     pub reply: oneshot::Sender<ReplyFrame>,
