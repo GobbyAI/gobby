@@ -8,7 +8,7 @@ use tempfile::TempDir;
 #[path = "../src/command/install/rtk.rs"]
 mod rtk;
 
-use rtk::{RtkBackend, RtkBinary, RtkSelection, reconcile_rtk, uninstall_rtk};
+use rtk::{reconcile_rtk, uninstall_rtk, RtkBackend, RtkBinary, RtkSelection};
 
 #[derive(Default)]
 struct Backend {
@@ -70,7 +70,11 @@ fn managed_runtime(home: &Path) -> anyhow::Result<(RtkBinary, PathBuf)> {
     };
     let path = write_fixture(home, target, contents)?;
     let metadata = json!({"path": path, "sha256": format!("{:x}", Sha256::digest(contents))});
-    let sidecar = write_fixture(home, ".gobby/bin/.rtk-gobby-install.json", &serde_json::to_vec(&metadata)?)?;
+    let sidecar = write_fixture(
+        home,
+        ".gobby/bin/.rtk-gobby-install.json",
+        &serde_json::to_vec(&metadata)?,
+    )?;
     Ok((
         RtkBinary {
             path,
@@ -120,7 +124,11 @@ fn scoped_install_and_remove_preserve_unmanaged_artifacts() -> anyhow::Result<()
     assert_eq!(status.cleanup.backups.len(), 2);
     assert_eq!(fs::read(&status.cleanup.backups[0])?, original_json);
     assert_eq!(fs::read(&status.cleanup.backups[1])?, instructions);
-    assert!(status.cleanup.conflicts.iter().any(|item| item.contains("ambiguous")));
+    assert!(status
+        .cleanup
+        .conflicts
+        .iter()
+        .any(|item| item.contains("ambiguous")));
     let updated: Value = serde_json::from_slice(&fs::read(hook)?)?;
     assert_eq!(updated["userSetting"], settings["userSetting"]);
     assert_eq!(
@@ -206,7 +214,11 @@ fn modified_managed_rtk_binary_is_retained() -> anyhow::Result<()> {
     let removal = uninstall_rtk(home.path(), &mut backend)?;
     assert!(removal.rule_disabled);
     assert!(removal.cleanup.removed.is_empty());
-    assert!(removal.cleanup.conflicts.iter().any(|item| item.contains("modified")));
+    assert!(removal
+        .cleanup
+        .conflicts
+        .iter()
+        .any(|item| item.contains("modified")));
     assert_eq!(fs::read(managed.path)?, b"user replacement");
     assert!(sidecar.is_file());
     Ok(())
