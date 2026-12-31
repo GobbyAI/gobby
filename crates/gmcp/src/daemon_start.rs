@@ -68,7 +68,7 @@ async fn startup(dialer: Arc<Dialer>) -> anyhow::Result<()> {
             return Ok(());
         }
     }
-    wait_for_health(dialer).await
+    wait_for_health(&dialer).await
 }
 
 fn start_arguments() -> anyhow::Result<Option<Vec<String>>> {
