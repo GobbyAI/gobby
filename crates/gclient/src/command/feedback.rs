@@ -3,12 +3,13 @@
 use std::fmt::Write;
 use std::time::Duration;
 
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 
 use super::click::{Arguments, Click, ValueOption};
 use super::operator::{
-    escape_terminal_multiline, escape_terminal_text, status_error, OperatorOutput,
+    escape_terminal_multiline, escape_terminal_text, status_error, OperatorClient, OperatorOutput,
+    OperatorReply,
 };
 use super::operator_dispatch::OperatorContext;
 use super::rollback::python_repr;
@@ -170,30 +171,22 @@ async fn request(
     path: &[&str],
     query: &[(&str, &str)],
 ) -> Result<Value, OperatorOutput> {
-    send(
-        context,
-        Method::GET,
-        path,
-        query,
-        None,
-        Duration::from_secs(30),
-    )
-    .await
-}
-
-async fn send(
-    context: &OperatorContext,
-    method: Method,
-    path: &[&str],
-    query: &[(&str, &str)],
-    body: Option<&Value>,
-    deadline: Duration,
-) -> Result<Value, OperatorOutput> {
     let client = context.client().map_err(|error| failure(&error.message))?;
     let reply = client
-        .request_with_deadline(method, path, query, None, body, deadline)
+        .request_with_deadline(
+            Method::GET,
+            path,
+            query,
+            None,
+            None,
+            Duration::from_secs(30),
+        )
         .await
         .map_err(|error| failure(&format!("Could not reach daemon: {}", error.message)))?;
+    response_body(reply)
+}
+
+fn response_body(reply: OperatorReply) -> Result<Value, OperatorOutput> {
     if reply.status.is_server_error() {
         return Err(failure(&status_error(reply.status)));
     }
@@ -219,20 +212,44 @@ async fn send(
     Ok(body)
 }
 
+async fn start_review(context: &OperatorContext, dry_run: bool) -> Result<Value, OperatorOutput> {
+    const UNAVAILABLE: &str = "feedback review service is unavailable";
+    let client = context.client().map_err(|error| failure(&error.message))?;
+    let response = client
+        .send(
+            Method::POST,
+            &["api", "feedback", "review"],
+            &[],
+            None,
+            Some(&json!({"dry_run": dry_run})),
+            Duration::from_secs(1860),
+        )
+        .await
+        .map_err(|error| failure(&format!("Could not reach daemon: {}", error.message)))?;
+    let status = response.status();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        let unavailable = OperatorClient::bounded_reply(response)
+            .await
+            .ok()
+            .and_then(|reply| reply.body)
+            .is_some_and(|body| body["detail"] == UNAVAILABLE);
+        return Err(if unavailable {
+            failure(UNAVAILABLE)
+        } else {
+            failure(&status_error(status))
+        });
+    }
+    let reply = OperatorClient::read_reply(response)
+        .await
+        .map_err(|error| failure(&format!("Could not reach daemon: {}", error.message)))?;
+    response_body(reply)
+}
+
 async fn review(
     context: &OperatorContext,
     dry_run: bool,
 ) -> Result<OperatorOutput, OperatorOutput> {
-    let path = ["api", "feedback", "review"];
-    let started = send(
-        context,
-        Method::POST,
-        &path,
-        &[],
-        Some(&json!({"dry_run": dry_run})),
-        Duration::from_secs(1860),
-    )
-    .await?;
+    let started = start_review(context, dry_run).await?;
     if started["status"] == "no_rows" {
         return Ok(stdout("No unreviewed feedback rows.\n".to_owned()));
     }
