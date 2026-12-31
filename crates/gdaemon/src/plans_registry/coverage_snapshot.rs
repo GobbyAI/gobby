@@ -110,11 +110,9 @@ async fn worktree_metadata(
                     COALESCE(w.base_branch, c.base_branch)
              FROM tasks t
              LEFT JOIN task_artifacts a ON a.task_id = t.id
-             LEFT JOIN worktrees w ON w.id = a.worktree_id AND w.task_id = t.id
-                 AND w.project_id = t.project_id AND w.machine_id::text = $3
+             LEFT JOIN worktrees w ON w.id = a.worktree_id AND w.machine_id::text = $3
                  AND w.worktree_path = a.worktree_path
-             LEFT JOIN clones c ON c.id = a.clone_id AND c.task_id = t.id
-                 AND c.project_id = t.project_id AND c.machine_id::text = $3
+             LEFT JOIN clones c ON c.id = a.clone_id AND c.machine_id::text = $3
                  AND c.clone_path = a.clone_path
              WHERE t.id = $1::text::uuid AND t.project_id = $2",
             &[&id, &project, &machine],

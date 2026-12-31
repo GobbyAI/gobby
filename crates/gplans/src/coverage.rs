@@ -28,7 +28,7 @@ use artifact::artifact_referenced;
 pub use manifest::{ManifestError, write_coverage_manifest};
 #[cfg(unix)]
 pub use manifest::{publish_coverage, publish_coverage_from_checkout, remove_coverage};
-pub use matrix::{MatrixError, evaluate_coverage_matrix};
+pub use matrix::{MatrixError, coverage_scalar_text, evaluate_coverage_matrix};
 
 static COVERS: LazyLock<Regex> = LazyLock::new(|| {
     let id = r"(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?)(?:\.(?:\d+[a-z]?|[A-Z]+[0-9]+[a-z]?))*";

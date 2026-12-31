@@ -148,15 +148,16 @@ async fn coverage(
         database || project.is_none() || !matches!(request.kind, "task-diff" | "worktree-diff")
     }) {
         let task_backed = matches!(request.kind, "task-diff" | "worktree-diff");
-        let metadata = if let Some(project) = project.filter(|_| database && task_backed) {
-            let (tasks, metadata) = coverage_snapshot(context, project, Some(request)).await?;
-            snapshot = Some(tasks);
-            metadata
-        } else {
-            Value::Null
-        };
+        let metadata =
+            if let Some(project) = project.filter(|id| database && task_backed && !id.is_empty()) {
+                let (tasks, metadata) = coverage_snapshot(context, project, Some(request)).await?;
+                snapshot = Some(tasks);
+                metadata
+            } else {
+                Value::Null
+            };
         let cwd: PathBuf = cwd.to_owned();
-        let has_db_scope = database && project.is_some();
+        let has_db_scope = database && project.is_some_and(|id| !id.is_empty());
         let (kind, reference) = (request.kind, request.reference.to_owned());
         let rows = tokio::task::spawn_blocking(move || {
             evidence::resolve(
@@ -185,9 +186,9 @@ async fn coverage(
         if matrix.is_none() {
             return Err(error(6, "matrix-file coverage requires --matrix-file"));
         }
-    } else if root.is_none() {
+    } else if root.is_none_or(str::is_empty) {
         return Err(error(6, "db coverage requires --root-task"));
-    } else if project.is_none() {
+    } else if project.is_none_or(str::is_empty) {
         return Err(error(6, "db coverage requires --project-id"));
     }
 

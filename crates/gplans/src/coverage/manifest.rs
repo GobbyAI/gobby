@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
+use gobby_core::casefold::casefold;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -292,7 +293,7 @@ pub fn write_coverage_manifest(
         None => plans.join(manifest_path(&project, &root, &plan)?),
     };
     let target = cwd.join(&output);
-    refuse_case_aliases(&target)?;
+    refuse_case_aliases(&target, &plans.join(COVERAGE), [&project, &root, &plan])?;
     let previous = match fs::read(&target) {
         Ok(previous) => Some(previous),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -331,24 +332,74 @@ pub fn write_coverage_manifest(
     Ok(output)
 }
 
-fn refuse_case_aliases(path: &Path) -> Result<(), ManifestError> {
-    for path in path.ancestors() {
-        let Some((parent, name)) = path.parent().zip(path.file_name()) else {
-            continue;
-        };
-        let entries = match fs::read_dir(parent) {
+fn refuse_case_aliases(
+    target: &Path,
+    coverage_root: &Path,
+    expected: [&str; 3],
+) -> Result<(), ManifestError> {
+    let mut folders = vec![(coverage_root.to_owned(), true)];
+    if let Some(parent) = target.parent() {
+        if !parent.starts_with(coverage_root) {
+            folders.push((parent.to_owned(), false));
+        }
+    }
+    while let Some((folder, recursive)) = folders.pop() {
+        let entries = match fs::read_dir(folder) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
         for entry in entries {
-            let sibling = entry?.file_name();
-            if sibling != name && sibling.eq_ignore_ascii_case(name) {
+            let entry = entry?;
+            let candidate = entry.path();
+            if entry.file_type()?.is_dir() {
+                if recursive {
+                    folders.push((candidate, true));
+                }
+                continue;
+            }
+            if candidate == target
+                || !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".coverage.yaml")
+            {
+                continue;
+            }
+            if !same_folded_path(&candidate, target)
+                && !namespace_alias(&candidate, target, coverage_root)
+            {
+                continue;
+            }
+            let existing = stored_manifest(Some(&fs::read(candidate)?));
+            if existing.as_ref().and_then(identity) != Some(expected) {
                 return Err(ManifestError::ForeignIdentity);
             }
         }
     }
     Ok(())
+}
+
+fn same_folded_path(left: &Path, right: &Path) -> bool {
+    left.iter()
+        .map(|part| casefold(&part.to_string_lossy()))
+        .eq(right.iter().map(|part| casefold(&part.to_string_lossy())))
+}
+
+fn namespace_alias(existing: &Path, target: &Path, coverage_root: &Path) -> bool {
+    let (Ok(existing), Ok(target)) = (
+        existing.strip_prefix(coverage_root),
+        target.strip_prefix(coverage_root),
+    ) else {
+        return false;
+    };
+    existing
+        .iter()
+        .zip(target.iter())
+        .take(2)
+        .any(|(left, right)| {
+            left != right && casefold(&left.to_string_lossy()) == casefold(&right.to_string_lossy())
+        })
 }
 
 /// Remove the managed artifact if it still belongs to this plan.

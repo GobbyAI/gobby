@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+use gobby_plans::coverage::coverage_scalar_text;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -47,7 +49,7 @@ impl Request<'_> {
 }
 
 pub(super) fn parse(spec: Option<&str>) -> Result<Option<Request<'_>>, CommandError> {
-    let Some(spec) = spec.filter(|spec| !spec.is_empty()) else {
+    let Some(spec) = spec else {
         return Ok(None);
     };
     if spec == "none" {
@@ -62,13 +64,9 @@ pub(super) fn parse(spec: Option<&str>) -> Result<Option<Request<'_>>, CommandEr
     else {
         return Err(error(3, format!("Invalid evidence spec: {spec}")));
     };
-    let kind = match kind {
-        "commits" => "commits",
-        "task-diff" => "task-diff",
-        "worktree-diff" => "worktree-diff",
-        "coverage-matrix" => "coverage-matrix",
-        other => return Err(error(3, format!("Unsupported evidence kind: {other}"))),
-    };
+    let kind = evidence_kind(kind)
+        .filter(|kind| *kind != "none")
+        .ok_or_else(|| error(3, format!("Unsupported evidence kind: {kind}")))?;
     validate_ref(reference)?;
     if kind == "commits" && !reference.contains("..") {
         return Err(error(3, format!(
@@ -77,6 +75,17 @@ pub(super) fn parse(spec: Option<&str>) -> Result<Option<Request<'_>>, CommandEr
         )));
     }
     Ok(Some(Request { kind, reference }))
+}
+
+fn evidence_kind(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "none" => "none",
+        "commits" => "commits",
+        "task-diff" => "task-diff",
+        "worktree-diff" => "worktree-diff",
+        "coverage-matrix" => "coverage-matrix",
+        _ => return None,
+    })
 }
 
 fn validate_ref(reference: &str) -> Result<(), CommandError> {
@@ -263,6 +272,12 @@ fn task_diff(request: Request<'_>, cwd: &Path, metadata: &Value) -> Result<Row, 
         }
         touched.extend(paths(&output));
     }
+    if touched.is_empty() {
+        return Ok(request.invalid(format!(
+            "task diff for {} is empty; link at least one commit to the task",
+            request.reference
+        )));
+    }
     Ok(request.row(
         "resolved",
         format!("task diff for {}", request.reference),
@@ -345,45 +360,64 @@ fn coverage_matrix(request: Request<'_>, cwd: &Path) -> Result<Vec<Row>, Command
     };
     let bytes = fs::read(cwd.join(request.reference)).map_err(|problem| invalid(&problem))?;
     let value: Value = serde_yaml::from_slice(&bytes).map_err(|problem| invalid(&problem))?;
-    let from_header: Vec<_> = value["header"]["evidence"]
+    let from_header = value["header"]["evidence"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|row| row.is_object())
-        .map(|row| embedded(request, row, &[]))
-        .collect();
+        .enumerate()
+        .map(|(index, row)| {
+            let number = index + 1;
+            if !row.is_object() {
+                return Err(invalid(&format!(
+                    "header evidence {number} must be a mapping"
+                )));
+            }
+            let reference = format!("{}#header-evidence-{number}", request.reference);
+            Ok(embedded(&reference, row, &[]))
+        })
+        .collect::<Result<Vec<_>, CommandError>>()?;
     if !from_header.is_empty() {
         return Ok(from_header);
     }
     let mut result = Vec::new();
-    for (index, row) in value["rows"].as_array().into_iter().flatten().enumerate() {
+    let rows = value.as_array().or_else(|| value["rows"].as_array());
+    for (index, row) in rows.into_iter().flatten().enumerate() {
         if !row.is_object() {
             return Err(invalid(&format!("row {} must be a mapping", index + 1)));
         }
-        let reference = match (row["section_id"].as_str(), row["item_id"].as_str()) {
-            (Some(section), Some(item)) if !section.is_empty() && !item.is_empty() => {
-                format!("{section}:{item}")
-            }
-            _ => format!("{}#{}", request.reference, index + 1),
+        let (section, item_id) = (&row["section_id"], &row["item_id"]);
+        let reference = if section.is_null() || item_id.is_null() {
+            format!("{}#{}", request.reference, index + 1)
+        } else {
+            format!(
+                "{}:{}",
+                coverage_scalar_text(section),
+                coverage_scalar_text(item_id)
+            )
         };
         let item = Request {
             reference: &reference,
             ..request
         };
-        let touched = value_paths(&row["leaves"], |leaf| leaf["matched_artifact_ref"].as_str());
+        let touched = scalar_paths(
+            row["leaves"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|leaf| leaf.get("matched_artifact_ref"))
+                .filter(|value| !value.is_null()),
+        );
         if let Some(rows) = row["evidence"].as_array().filter(|rows| !rows.is_empty()) {
             result.extend(
                 rows.iter()
                     .filter(|row| row.is_object())
-                    .map(|row| embedded(item, row, &touched)),
+                    .map(|row| embedded(&reference, row, &touched)),
             );
         } else {
             let status = row["status"].as_str();
-            let detail = row["detail"]
-                .as_str()
-                .filter(|detail| !detail.is_empty())
-                .or(status)
-                .unwrap_or("coverage row");
+            let detail = evidence_text(&row["detail"])
+                .or_else(|| evidence_text(&row["status"]))
+                .unwrap_or(Cow::Borrowed("coverage row"));
             result.push(item.row(
                 if matches!(status, Some("invalid" | "missing")) {
                     "invalid"
@@ -398,34 +432,46 @@ fn coverage_matrix(request: Request<'_>, cwd: &Path) -> Result<Vec<Row>, Command
     Ok(result)
 }
 
-fn value_paths(value: &Value, get: impl Fn(&Value) -> Option<&str>) -> Vec<String> {
+fn scalar_paths<'a>(values: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
     unique(
-        value
-            .as_array()
+        values
             .into_iter()
-            .flatten()
-            .filter_map(get)
-            .map(str::to_owned),
+            .map(|value| coverage_scalar_text(value).into_owned()),
     )
 }
 
-fn embedded(item: Request<'_>, row: &Value, fallback_paths: &[String]) -> Row {
-    let reference = row["ref"]
+fn embedded(fallback_ref: &str, row: &Value, fallback_paths: &[String]) -> Row {
+    let kind = row["kind"]
         .as_str()
-        .filter(|value| !value.is_empty())
-        .unwrap_or(item.reference);
-    let item = Request { reference, ..item };
-    let status = if row["status"] == "invalid" {
-        "invalid"
-    } else {
+        .and_then(evidence_kind)
+        .unwrap_or("coverage-matrix");
+    let reference = evidence_text(&row["ref"]).unwrap_or_else(|| fallback_ref.into());
+    let status = if row.get("status").is_none_or(|value| value == "resolved") {
         "resolved"
-    };
-    let detail = row["detail"].as_str().unwrap_or("coverage row");
-    let paths = value_paths(&row["artifacts_touched"], Value::as_str);
-    let paths = if paths.is_empty() {
-        fallback_paths.to_vec()
     } else {
-        paths
+        "invalid"
     };
-    item.row(status, detail, paths)
+    let detail = evidence_text(&row["detail"])
+        .or_else(|| evidence_text(&row["reason"]))
+        .unwrap_or_else(|| "coverage evidence".into());
+    let paths = row["artifacts_touched"]
+        .as_array()
+        .map_or_else(|| fallback_paths.to_vec(), scalar_paths);
+    Request {
+        kind,
+        reference: &reference,
+    }
+    .row(status, detail, paths)
+}
+
+fn evidence_text(value: &Value) -> Option<Cow<'_, str>> {
+    let meaningful = match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Bool(true) => true,
+    };
+    meaningful.then(|| coverage_scalar_text(value))
 }

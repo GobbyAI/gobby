@@ -418,3 +418,124 @@ async fn standalone_worktree_diff_unknown_task_exits_without_a_manifest() {
         ),
     );
 }
+
+#[tokio::test]
+async fn standalone_task_diff_without_commits_records_invalid_evidence() {
+    let root = TempDir::new().expect("fixture directory");
+    let cwd = root.path();
+    let hash = input_plan(cwd);
+    let daemon = MockDaemon::start("operator").await;
+    let context = authenticated_context(cwd, &daemon);
+    daemon.enqueue(
+        "POST",
+        SNAPSHOT,
+        200,
+        json!({"success": true, "result": {"tasks": [], "evidence": {"commits": []}}}),
+    );
+    let manifest = cwd.join("empty-task-diff.coverage.yaml");
+    let mut args = arguments(cwd, "plan", &hash, "db");
+    args.extend([
+        "--root-task".into(),
+        "#1".into(),
+        "--project-id".into(),
+        PROJECT.into(),
+        "--evidence".into(),
+        "task-diff:#1".into(),
+        "--manifest".into(),
+        manifest.display().to_string(),
+    ]);
+    let output = run(&args, &context).await;
+    assert_eq!(output.exit, 2, "{}", output.stderr);
+    let body: Value = serde_yaml::from_str(&fs::read_to_string(manifest).expect("manifest"))
+        .expect("coverage YAML");
+    assert_eq!(
+        body["header"]["evidence"],
+        json!([{
+            "kind": "task-diff", "ref": "#1", "status": "invalid",
+            "detail": "task diff for #1 is empty; link at least one commit to the task",
+            "artifacts_touched": [],
+        }])
+    );
+}
+
+#[tokio::test]
+async fn standalone_matrix_normalizes_scalar_ids_and_embedded_evidence() {
+    let root = TempDir::new().expect("fixture directory");
+    let cwd = root.path();
+    let plan = PLAN.replace("A1", "1.1");
+    fs::write(cwd.join("plan.md"), &plan).expect("plan");
+    let hash = format!("{:x}", Sha256::digest(plan.as_bytes()));
+    let node = r#"{"artifact_kind": "file", "artifact_ref": "src/behavior.py", "item_id": "1.1.1", "prose": "Behavior exists. file: `src/behavior.py`", "section_id": "1.1"}"#;
+    let node = format!("{:x}", Sha256::digest(node.as_bytes()));
+    fs::write(cwd.join("matrix.json"), format!(
+        "header:\n  plan_hash: {hash}\n  project_id: project\n  root_task_ref: '#1'\nrows:\n  - section_id: 1.1\n    item_id: 1.1.1\n    plan_node_hash: {node}\n    status: covered\n    leaves:\n      - leaf_task_ref: 3\n        validation_criteria_snippet: 10\n        matched_artifact_ref: 100\n"
+    )).expect("coverage matrix");
+    let evidence = cwd.join("evidence.yaml");
+    let manifest = cwd.join("matrix-evidence.coverage.yaml");
+    let mut args = matrix_arguments(cwd, "plan", &hash);
+    args.extend([
+        "--evidence".into(),
+        "coverage-matrix:evidence.yaml".into(),
+        "--manifest".into(),
+        manifest.display().to_string(),
+    ]);
+    for (yaml, expected) in [
+        (
+            "header:\n  evidence:\n    - kind: commits\n      status: unknown\n      reason: Missing history\n      artifacts_touched: []\n",
+            json!({"kind": "commits", "ref": "evidence.yaml#header-evidence-1", "status": "invalid", "detail": "Missing history", "artifacts_touched": []}),
+        ),
+        (
+            "- section_id: 1.1\n  item_id: 1.1.1\n  leaves:\n    - matched_artifact_ref: 100\n  evidence:\n    - kind: unrecognized\n      artifacts_touched: []\n",
+            json!({"kind": "coverage-matrix", "ref": "1.1:1.1.1", "status": "resolved", "detail": "coverage evidence", "artifacts_touched": []}),
+        ),
+    ] {
+        fs::write(&evidence, yaml).expect("evidence fixture");
+        let output = run(&args, &context(cwd)).await;
+        assert_eq!(output.exit, 2, "{}", output.stderr);
+        let body: Value = serde_yaml::from_str(&fs::read_to_string(&manifest).expect("manifest"))
+            .expect("coverage YAML");
+        assert_eq!(body["rows"][0]["status"], "covered");
+        assert_eq!(body["rows"][0]["leaves"][0], json!({
+            "leaf_task_ref": "3", "validation_criteria_snippet": "10", "matched_artifact_ref": "100",
+        }));
+        assert_eq!(body["header"]["evidence"], json!([expected]));
+    }
+    fs::write(&evidence, "header:\n  evidence: [42]\n").expect("malformed header evidence");
+    let output = run(&args, &context(cwd)).await;
+    assert_eq!(output.exit, 3);
+    assert!(output
+        .stderr
+        .contains("header evidence 1 must be a mapping"));
+}
+
+#[tokio::test]
+async fn standalone_coverage_validates_empty_arguments_and_limits_alias_checks() {
+    let root = TempDir::new().expect("fixture directory");
+    fs::create_dir_all(root.path().join("Parent")).expect("existing parent spelling");
+    let cwd = root.path().join("parent").join("checkout");
+    fs::create_dir_all(&cwd).expect("checkout directory");
+    let hash = input_plan(&cwd);
+    input_matrix(&cwd, &hash, "covered");
+    let context = context(&cwd);
+
+    let mut args = matrix_arguments(&cwd, "plan", &hash);
+    args.extend(["--evidence".into(), String::new()]);
+    let output = run(&args, &context).await;
+    assert_eq!(output.exit, 3, "{}", output.stderr);
+    assert!(output.stderr.contains("Invalid evidence spec"));
+    for (task, project) in [("", PROJECT), ("#1", "")] {
+        let mut args = arguments(&cwd, "plan", &hash, "db");
+        args.extend([
+            "--root-task".into(),
+            task.into(),
+            "--project-id".into(),
+            project.into(),
+        ]);
+        let output = run(&args, &context).await;
+        assert_eq!(output.exit, 6, "{}", output.stderr);
+    }
+
+    let output = run(&matrix_arguments(&cwd, "plan", &hash), &context).await;
+    assert_eq!(output.exit, 0, "{}", output.stderr);
+    assert!(Path::new(output.stdout.trim_end()).is_file());
+}

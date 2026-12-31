@@ -5,7 +5,7 @@ use super::{Context, Fixture, Hub, Result, SERVER, ToolCaller, Uuid, json};
 const SNAPSHOT: &str = "get_coverage_snapshot";
 
 #[test]
-fn worktree_evidence_requires_the_registered_task_project_and_machine() -> Result<()> {
+fn worktree_evidence_follows_the_task_artifact_on_the_calling_machine() -> Result<()> {
     let hub = Hub::open()?;
     let registry = hub.registry(2, false)?;
     let project = Uuid::new_v4().to_string();
@@ -63,26 +63,21 @@ fn worktree_evidence_requires_the_registered_task_project_and_machine() -> Resul
         "1234567890123456789012345678901234567890"
     );
     assert!(call("#3")?["evidence"]["error"].is_string());
-    for (checkout_project, checkout_machine, checkout_task) in [
-        (other_project.as_str(), SEED_MACHINE_ID, task.as_str()),
-        (project.as_str(), machine.as_str(), task.as_str()),
-        (project.as_str(), SEED_MACHINE_ID, other_task.as_str()),
-    ] {
-        hub.harness.execute(
-            "UPDATE worktrees SET project_id = $2::text::uuid, machine_id = $3::text::uuid,
-                                  task_id = $4::text::uuid WHERE id = $1::text::uuid",
-            &[
-                &worktree,
-                &checkout_project,
-                &checkout_machine,
-                &checkout_task,
-            ],
-        );
-        assert_eq!(
-            call("#1")?["evidence"]["artifacts"],
-            json!({"path": null, "base_commit_sha": null, "landed_tip": null})
-        );
-    }
+    hub.harness.execute(
+        "UPDATE worktrees SET project_id = $2::text::uuid, task_id = $3::text::uuid
+           WHERE id = $1::text::uuid",
+        &[&worktree, &other_project, &other_task],
+    );
+    assert_eq!(call("#1")?["evidence"], registered["evidence"]);
+    assert!(call("#2")?["evidence"]["artifacts"].is_null());
+    hub.harness.execute(
+        "UPDATE worktrees SET machine_id = $2::text::uuid WHERE id = $1::text::uuid",
+        &[&worktree, &machine],
+    );
+    assert_eq!(
+        call("#1")?["evidence"]["artifacts"],
+        json!({"path": null, "base_commit_sha": null, "landed_tip": null})
+    );
     Ok(())
 }
 
