@@ -12,7 +12,8 @@ const MACHINE: &str = "a3110000-0000-4000-8000-000000000013";
 const SEEN: &str = "2026-01-01T00:00:00+00:00";
 
 fn context(home: &Path, url: &str) -> OperatorContext {
-    std::fs::write(home.join("bootstrap.yaml"), "api_key: fixture-token\n")
+    let bootstrap = json!({"api_key": "fixture-token", "files_home": home});
+    std::fs::write(home.join("bootstrap.yaml"), bootstrap.to_string())
         .expect("write fake bootstrap");
     OperatorContext {
         cwd: home.to_path_buf(),
@@ -162,7 +163,7 @@ async fn ref_with_node_component_overrides_the_node_option() {
         );
         let args = ["workspaces", "show", reference, "--node", "fixture-node"].map(str::to_owned);
         let output = operator_dispatch::run(&args, &context).await;
-        assert_eq!(output.exit, 0);
+        assert_eq!(output.exit, 0, "workspace CLI stderr: {}", output.stderr);
         assert_eq!(output.stdout, "Workspace 6:21  Demo\n");
         assert!(output.stderr.is_empty());
     }
