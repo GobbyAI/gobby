@@ -764,16 +764,41 @@ fn only_an_ended_run_is_cleaned_up_when_this_call_did_not_end_it() {
          WHERE id = '{RUN}'"
     );
     let requested = format!(
-        "UPDATE agent_runs SET termination_requested_at = to_timestamp(99) WHERE id = '{RUN}'"
+        "UPDATE agent_runs SET termination_requested_at = to_timestamp(99)
+         WHERE id = '{RUN}' AND capture_id IS NOT NULL"
     );
-    let meanwhile = |during: &'static str, statement: String| {
+    let meanwhile = |statement: String| {
         move |fixture: &Fixture| {
             on(&Arc::new(FakeTerminal::live().meanwhile(
                 fixture,
-                during,
+                "capture",
                 statement.clone(),
             )))
         }
+    };
+    // The stop holds the run's row, so this terminal is gone by then, and the other writer comes
+    // at the presence check that follows the stored capture.
+    let requested_after_capture = move |fixture: &Fixture| {
+        let url = fixture.database.url().to_owned();
+        let statement = requested.clone();
+        let gone = FakeTerminal {
+            gone_after_capture: true,
+            ..FakeTerminal::live()
+        };
+        on(&Arc::new(gone.hooked("present", move || {
+            // The blocking client cannot run on a runtime thread.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        connect_readwrite_without_grant(&url)
+                            .expect("rival connection")
+                            .execute(&statement, &[])
+                            .expect("rival write")
+                    })
+                    .join()
+                    .expect("rival writer");
+            });
+        })))
     };
     let live = |_: &Fixture| on(&Arc::new(FakeTerminal::live()));
     let stuck = |_: &Fixture| {
@@ -809,21 +834,21 @@ fn only_an_ended_run_is_cleaned_up_when_this_call_did_not_end_it() {
         (
             "ended meanwhile",
             "running",
-            Box::new(meanwhile("capture", ended)),
+            Box::new(meanwhile(ended)),
             Ok(()),
             cleaned,
         ),
         (
             "captured meanwhile",
             "running",
-            Box::new(meanwhile("capture", captured)),
+            Box::new(meanwhile(captured)),
             Ok(()),
             Vec::new(),
         ),
         (
             "requested meanwhile",
             "running",
-            Box::new(meanwhile("stop", requested)),
+            Box::new(requested_after_capture),
             Ok(()),
             Vec::new(),
         ),
