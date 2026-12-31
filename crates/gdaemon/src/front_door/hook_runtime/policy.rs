@@ -257,7 +257,7 @@ pub(super) fn rule_pass_with_commands(
     let definitions = crate::hook_definition_reads::hook_definition_reads(Arc::clone(&pool));
     // A step handler's `when` reads sessions and tasks in the step check's own transaction,
     // confined to the verified project (safe_evaluator.py:579, :612).
-    let (sessions, tasks) = crate::hook_rule_queries::step_helper_reads();
+    let (sessions, tasks) = crate::hook_rule_queries::step_helper_reads(None);
     let enforcement = HubToolEnforcement::new(
         Arc::clone(&pool),
         helpers,

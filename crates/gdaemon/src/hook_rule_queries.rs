@@ -1,5 +1,6 @@
 //! Owner reads for the dormant native hook rule pass.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gobby_core::postgres_pool::{Pool, Transaction, TransactionError};
@@ -60,15 +61,36 @@ pub fn bind_hook_transcript_evidence(
     Ok((scope, reader))
 }
 
+/// The hub host whose checkouts and session folders the path reads answer for. Without one those
+/// reads have no filesystem to ask and stay unavailable.
+#[derive(Clone, Debug)]
+pub struct HookRuleHost {
+    /// The hub's machine id.
+    pub machine: Uuid,
+    /// `<gobby_home>/agents_workspaces`.
+    pub workspaces: PathBuf,
+}
+
 /// Session helper host for one pass, limited to the admitted caller's scope.
 pub struct HookRuleSessionQueries<'a> {
     pool: &'a Pool,
     scope: ProjectScope,
+    host: Option<HookRuleHost>,
 }
 
 impl<'a> HookRuleSessionQueries<'a> {
     pub fn new(pool: &'a Pool, scope: ProjectScope) -> Self {
-        Self { pool, scope }
+        Self {
+            pool,
+            scope,
+            host: None,
+        }
+    }
+
+    /// Answers the checkout and session folder reads on `host`.
+    pub fn with_host(mut self, host: HookRuleHost) -> Self {
+        self.host = Some(host);
+        self
     }
 }
 
@@ -415,7 +437,8 @@ async fn step_session(
 
 /// The reads behind the session and task helpers of a step handler's `when`. Each runs in the
 /// step check's own transaction, confined to its verified project, and takes no other connection.
-pub fn step_helper_reads() -> (SessionHelperReads, TaskHelperReads) {
+/// The checkout and session folder reads answer on `host` and stay unavailable without one.
+pub fn step_helper_reads(_host: Option<HookRuleHost>) -> (SessionHelperReads, TaskHelperReads) {
     (Arc::new(step_sessions), Arc::new(step_tasks))
 }
 
