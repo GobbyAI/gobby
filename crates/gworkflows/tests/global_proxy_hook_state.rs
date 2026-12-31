@@ -72,20 +72,20 @@ fn global_proxy_toggle_updates_only_changed_matching_declarations() {
         assert_eq!(
             rule_states(&pool).await.unwrap(),
             [
-                ("fixture-global-off".into(), false, false),
-                ("fixture-global-on".into(), false, true),
-                ("fixture-project-on".into(), true, false),
-                ("fixture-unrelated".into(), true, false),
+                ("fixture-global-off".to_owned(), false, false),
+                ("fixture-global-on".to_owned(), false, true),
+                ("fixture-project-on".to_owned(), true, false),
+                ("fixture-unrelated".to_owned(), true, false),
             ]
         );
         assert!(set_global_proxy_hook_state(&pool, HANDLER, true).await.unwrap());
         assert_eq!(
             rule_states(&pool).await.unwrap(),
             [
-                ("fixture-global-off".into(), true, true),
-                ("fixture-global-on".into(), true, true),
-                ("fixture-project-on".into(), true, false),
-                ("fixture-unrelated".into(), true, false),
+                ("fixture-global-off".to_owned(), true, true),
+                ("fixture-global-on".to_owned(), true, true),
+                ("fixture-project-on".to_owned(), true, false),
+                ("fixture-unrelated".to_owned(), true, false),
             ]
         );
     });
@@ -123,10 +123,10 @@ fn a_failed_matching_rule_edit_rolls_back_the_group() {
         assert_eq!(
             rule_states(&pool).await.unwrap(),
             [
-                ("fixture-global-off".into(), true, true),
-                ("fixture-global-on".into(), true, false),
-                ("fixture-project-on".into(), true, false),
-                ("fixture-unrelated".into(), true, false),
+                ("fixture-global-off".to_owned(), true, true),
+                ("fixture-global-on".to_owned(), true, false),
+                ("fixture-project-on".to_owned(), true, false),
+                ("fixture-unrelated".to_owned(), true, false),
             ]
         );
     });
