@@ -3,6 +3,7 @@
 
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -22,6 +23,37 @@ pub struct NativePools {
     pub terminal_writes: Option<Pool>,
     /// The terminal epoch authority, built only when the daemon owns the terminals.
     pub terminal_authority: Option<Pool>,
+}
+
+/// Publishes the allocated active pool to consumers of the admitted lease.
+#[derive(Default)]
+pub(crate) struct ActiveLeasePool(RwLock<Option<Arc<Pool>>>);
+
+impl ActiveLeasePool {
+    pub(crate) fn publish(&self, pool: Option<Arc<Pool>>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = pool;
+    }
+
+    pub(crate) fn bind(self: &Arc<Self>, pool: Arc<Pool>) -> ActiveLeasePoolBinding {
+        self.publish(Some(pool));
+        ActiveLeasePoolBinding(Arc::clone(self))
+    }
+
+    pub(crate) fn get(&self) -> Option<Arc<Pool>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Held by the active services until lease teardown.
+pub(crate) struct ActiveLeasePoolBinding(Arc<ActiveLeasePool>);
+
+impl Drop for ActiveLeasePoolBinding {
+    fn drop(&mut self) {
+        self.0.publish(None);
+    }
 }
 
 /// Database wait bound for native lease checkouts and front-door key lookups.

@@ -8,10 +8,10 @@ mod terminal_ws;
 
 use crate::family_start::{FAMILY_STOP_BUDGET, ProcessFamilies};
 use crate::front_door::FrontDoorState;
-use crate::hook_inbox_drain::{HookRecoveryPool, HookRecoveryPoolBinding};
 use crate::lifecycle::backend::BackendSupervisor;
 use crate::lifecycle::ownership::OwnerSnapshot;
 use crate::lifecycle::stop::budget::T4_SERVICES;
+use crate::native_pools::{ActiveLeasePool, ActiveLeasePoolBinding};
 use crate::nodes::NativeRoutes;
 use crate::startup::StartForm;
 use crate::startup::sequence::AfterAdmissionStep;
@@ -52,7 +52,7 @@ pub(crate) struct ActiveServices {
     #[cfg(unix)]
     host_owner: Option<host_owner::HostOwner>,
     terminal_ws: Option<Arc<TerminalHandle>>,
-    recovery_pool: Option<HookRecoveryPoolBinding>,
+    active_pool_binding: Option<ActiveLeasePoolBinding>,
     /// The families this lease activated, deactivated at stop.
     activated: Vec<ActivationEntry<FrontDoorState>>,
 }
@@ -90,14 +90,14 @@ impl ActiveServices {
             #[cfg(unix)]
             host_owner: None,
             terminal_ws: None,
-            recovery_pool: None,
+            active_pool_binding: None,
             activated: Vec::new(),
         };
         let terminal_ws = serves_terminal_ws(families, mode);
         let mut host = None;
         #[cfg(unix)]
         let mut owned_options = None;
-        let mut recovery_pool = None;
+        let mut active_pool = None;
         let mut terminal_turn_authority = None;
         if let Some(url) = &bootstrap.database_url {
             let machine = gobby_core::machine::read_machine_id_from_home(home)?;
@@ -167,7 +167,7 @@ impl ActiveServices {
             if terminal_ws && fence.is_some() {
                 terminal_turn_authority = Some((Arc::clone(&active), machine_id));
             }
-            recovery_pool = Some(Arc::clone(&active));
+            active_pool = Some(Arc::clone(&active));
             let machine_id = uuid::Uuid::parse_str(&machine)?;
             if owners.is_some_and(|owners| owners.native_owns(crate::session_liveness::OWNER)) {
                 services.liveness = Some(crate::session_liveness::start(
@@ -218,10 +218,9 @@ impl ActiveServices {
             fence.as_ref(),
         );
         run_after_admission(&families.ctx, fence).await;
-        if let (Some(slot), Some(pool)) =
-            (families.ctx.extension::<HookRecoveryPool>(), recovery_pool)
+        if let (Some(slot), Some(pool)) = (families.ctx.extension::<ActiveLeasePool>(), active_pool)
         {
-            services.recovery_pool = Some(slot.bind(pool));
+            services.active_pool_binding = Some(slot.bind(pool));
         }
         Ok(services)
     }
@@ -244,7 +243,7 @@ impl ActiveServices {
         wait: TeardownWait,
         sockets: impl Future<Output = TeardownWait>,
     ) -> Result<()> {
-        drop(self.recovery_pool.take());
+        drop(self.active_pool_binding.take());
         #[cfg(unix)]
         drop(self.host_owner.take());
         let mode = if drain {

@@ -73,7 +73,7 @@ async fn inbox_registration_fixture(
         extensions,
     };
     parts.extensions.insert(registry.clone());
-    let recovery_pool = crate::hook_inbox_drain::HookRecoveryPool::default();
+    let recovery_pool = crate::native_pools::ActiveLeasePool::default();
     recovery_pool.publish(Some(pool));
     parts.extensions.insert(recovery_pool);
     let mut lane_drain = None;
