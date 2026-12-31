@@ -12321,3 +12321,8 @@ Follow-up: #27597.
 - **Unusable settings:** a folder that is not registered, a file that cannot be read or parsed, or one that names another project gives the built-in validation defaults, as in Python, and one warning with the reason. The file of an unregistered folder is not opened. A validation failure still blocks the Stop.
 - **No trusted answer, partly a difference from Python:** a deadline, a lock timeout, a database error, an invalid lock file, a pending recovery and an invalid recovery folder leave the facts unknown, and the rules block until a read succeeds.
 - The fixed warnings about an unknown Stop analysis reach the daemon log and the errors log. The other warnings of `gobby_workflows` stay out until they are reviewed.
+
+### #27662 A CA behind a malformed first index
+
+- `SSL_CERT_DIR` holds an unloadable `<hash>.0` and the CA at `<hash>.1`. Native refuses that CA, as Python 3.13.12 with OpenSSL 3.5.5 does. Python 3.13.18 with OpenSSL 3.5.10 and Python 3.14.11 with OpenSSL 4.1.1 accept it. Measured on macOS; Linux was not run.
+- The case left the Python comparison for that reason. A native-only row keeps the refusal for both protocols.
