@@ -12,6 +12,7 @@ use std::{
 use gobby_core::{
     family::{ConfigEpoch, Extensions},
     mcp::{ToolCaller, ToolContext},
+    postgres_pool::{Pool, PoolSettings},
     route_family::RouteFamily,
 };
 use gobby_memory::{BackupFixtureError, MemoryFamily};
@@ -942,6 +943,46 @@ async fn restore_rejects_malformed_or_missing_owner_without_writes() {
     );
     let (status, _) = get(&family, &format!("/api/memories/{MEMORY}")).await;
     assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn restore_refuses_an_unarmed_pool_without_writing() {
+    let db = database(false).await;
+    seed_project(&db).await;
+    let unarmed = Arc::new(
+        Pool::build(
+            db.url(),
+            PoolSettings {
+                max_size: 2,
+                application_name: "memory-restore-unarmed-test".into(),
+                acquire_timeout: Duration::from_secs(1),
+            },
+        )
+        .expect("build unarmed fixture pool"),
+    );
+    let restorer = MemoryFamily::record_fixture();
+    RouteFamily::<()>::start(&restorer, &context(unarmed))
+        .await
+        .expect("start restore fixture");
+    let observer = family(&db).await;
+    let route = format!("/api/memories/{MEMORY}");
+    assert_eq!(
+        get(&observer, &route).await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
+    let backup = BackupFile::new();
+    let path = backup.path();
+    let row = incoming(MEMORY, "Must not be restored without a fence");
+    fs::write(&path, format!("{row}\n")).expect("write the restore fixture");
+
+    assert_eq!(
+        restorer.restore_file_fixture(&path).await,
+        Err(BackupFixtureError::Failed)
+    );
+    assert_eq!(
+        get(&observer, &route).await.0,
+        axum::http::StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
