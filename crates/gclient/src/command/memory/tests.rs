@@ -42,6 +42,13 @@ async fn memory_help_matches_recording_without_a_request() {
 }
 
 #[tokio::test]
+async fn memory_backup_rejects_an_unknown_option_as_recorded() {
+    let (golden, output, daemon) = replay("cli_v4_memory_backup_unknown_option", None).await;
+    golden.assert_output(output.exit, &output.stdout, &output.stderr);
+    assert!(daemon.requests().is_empty());
+}
+
+#[tokio::test]
 async fn unknown_memory_command_matches_recording_without_a_request() {
     let (golden, output, daemon) = replay("cli_v4_memory_unknown_subcommand", None).await;
     golden.assert_output(output.exit, &output.stdout, &output.stderr);
