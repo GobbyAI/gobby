@@ -12,6 +12,7 @@ use super::CommandError;
 
 mod graph_counts;
 mod records;
+pub(super) mod restore;
 
 const GROUP_USAGE: &str = "Usage: gobby memory [OPTIONS] COMMAND [ARGS]...";
 const STATS_USAGE: &str = "Usage: gobby memory stats [OPTIONS]";

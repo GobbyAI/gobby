@@ -22,6 +22,7 @@ pub mod session_reads;
 mod store;
 mod write;
 
+pub use backup::{MemoryRestoreError, PreparedMemoryRestore};
 pub use mcp::write_tools::BeforeMemoryWrite;
 
 use std::sync::{Arc, OnceLock};

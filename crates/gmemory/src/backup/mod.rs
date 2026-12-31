@@ -20,6 +20,7 @@ use crate::{
 };
 
 pub(crate) use path::default_backup_path;
+pub use restore::{MemoryRestoreError, PreparedMemoryRestore};
 pub(crate) use restore::{restore, restore_with_scope};
 
 #[derive(Debug, thiserror::Error)]

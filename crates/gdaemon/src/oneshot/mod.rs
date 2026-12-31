@@ -16,6 +16,7 @@ pub mod datastores;
 pub mod handoff_guard;
 pub mod hub_backup;
 pub mod managed_services;
+pub mod memory_restore;
 pub mod pack;
 pub mod postgres_admin;
 pub mod postgres_backup;
@@ -117,6 +118,9 @@ pub enum Oneshot {
     /// Publish the bundled content and the user's own templates to the hub.
     #[command(hide = true)]
     ContentSync(content_sync::Options),
+    /// Restore a local memory backup through the hub's write fence.
+    #[command(hide = true)]
+    MemoryRestore(memory_restore::Options),
     /// Register a checkout as a project and index its code.
     #[command(hide = true)]
     ProjectInit(project_init::Options),
@@ -146,6 +150,7 @@ impl Oneshot {
             Self::Pack(options) => pack::run(options, caller),
             Self::Unpack(options) => pack::run_unpack(options, caller),
             Self::ContentSync(options) => content_sync::run(options, caller),
+            Self::MemoryRestore(options) => memory_restore::run(options, caller),
             Self::ProjectInit(options) => project_init::run(options, caller),
             Self::Ui(options) => ui::run(options, caller),
         }

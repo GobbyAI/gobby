@@ -164,6 +164,9 @@ pub async fn run(arguments: &[String], context: &OperatorContext) -> OperatorOut
         "install" => super::provider_hooks::install(rest, context).await,
         "lease" => lease::run(rest, context).await,
         "mcp-proxy" => mcp_proxy::run_operator(rest, context).await,
+        "memory" if rest.first().is_some_and(|word| word == "restore") => {
+            memory::restore::run(&rest[1..], context).await
+        }
         "observations" => observations::run(rest, context).await,
         "pack" => pack::run(rest, context).await,
         // Three modules answer for this group, so that each has one owner. `postgres` owns the

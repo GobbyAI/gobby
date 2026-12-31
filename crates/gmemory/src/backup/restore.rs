@@ -5,6 +5,7 @@ use std::{
 };
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use gobby_core::postgres_pool::Pool;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -15,11 +16,32 @@ use crate::{
     write::{
         policy::py_strip,
         projection,
-        store::{RestoreScope, Restored, Scope},
+        store::{RestoreScope, Restored, Scope, restore_backup_records},
     },
 };
 
 use super::{Error, Result};
+
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct MemoryRestoreError(Error);
+
+/// A snapshot validated before the one-shot acquires write authority.
+pub struct PreparedMemoryRestore(Vec<Value>);
+
+impl PreparedMemoryRestore {
+    pub fn read(path: &Path) -> std::result::Result<Self, MemoryRestoreError> {
+        load(path).map(Self).map_err(MemoryRestoreError)
+    }
+
+    pub async fn apply(self, pool: Arc<Pool>) -> std::result::Result<usize, MemoryRestoreError> {
+        let (count, _) = restore_backup_records(pool, &self.0, None)
+            .await
+            .map_err(Error::from)
+            .map_err(MemoryRestoreError)?;
+        Ok(count)
+    }
+}
 
 pub(crate) async fn restore(state: Arc<OnceLock<MemoryStore>>, path: &Path) -> Result<usize> {
     restore_with_scope(state, path, None).await
