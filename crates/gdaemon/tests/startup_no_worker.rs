@@ -67,6 +67,9 @@ const SECRET_VECTOR: &str = include_str!("../../gruntime/tests/fixtures/secret_s
 const UNDIALED_URL: &str = "postgresql://gobby_test:gobby_test@127.0.0.1:60892/gobby_test_undialed";
 /// How long a boot may take to bind or to exit.
 const BOOT_WAIT: Duration = Duration::from_secs(20);
+// Template publication performs serial database writes before reporting ready.
+// Match STARTUP_READINESS_TIMEOUT_SECONDS used by the gobby start progress poll.
+const TEMPLATE_BOOT_WAIT: Duration = Duration::from_secs(300);
 /// How long a boot that applies the whole schema may take to accept connections.
 const SCHEMA_BOOT_WAIT: Duration = Duration::from_secs(75);
 /// How long a failing boot may take to exit.
@@ -509,6 +512,15 @@ fn assert_admitted_without_a_worker(
     port: u16,
     run: &RunDatabase,
 ) -> Result<()> {
+    assert_admitted_without_a_worker_within(root, port, run, BOOT_WAIT)
+}
+
+fn assert_admitted_without_a_worker_within(
+    root: &FixtureRoot,
+    port: u16,
+    run: &RunDatabase,
+    within: Duration,
+) -> Result<()> {
     let started = Instant::now();
     let mut answers: Vec<String> = Vec::new();
     let row = loop {
@@ -522,13 +534,13 @@ fn assert_admitted_without_a_worker(
             }
             None => {}
         }
-        if started.elapsed() >= BOOT_WAIT {
+        if started.elapsed() >= within {
             break None;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
     let row = row.with_context(|| {
-        format!("the native row reports done within {BOOT_WAIT:?}; it answered: {answers:?}")
+        format!("the native row reports done within {within:?}; it answered: {answers:?}")
     })?;
     assert_eq!(row["done"], Value::Bool(true), "the start is done: {row}");
 
@@ -765,7 +777,7 @@ fn off_tree_native_start_publishes_embedded_templates_once() -> Result<()> {
         let mut boot = boot_with(&root, name, &fixture_path(), |command| {
             command.arg("--publish-embedded-templates");
         });
-        assert_admitted_without_a_worker(&root, root.ports.http, &run)
+        assert_admitted_without_a_worker_within(&root, root.ports.http, &run, TEMPLATE_BOOT_WAIT)
             .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
         wait_for_content_marker(&mut boot, &root, name, "embedded-publication-complete")?;
         Ok(boot)
@@ -841,7 +853,7 @@ fn no_worker_start_imports_landed_definitions_after_template_publication() -> Re
     let mut boot = boot_with(&root, "landed-start", &fixture_path(), |command| {
         command.args(["--publish-embedded-templates", "--import-landed"]);
     });
-    assert_admitted_without_a_worker(&root, root.ports.http, &run)
+    assert_admitted_without_a_worker_within(&root, root.ports.http, &run, TEMPLATE_BOOT_WAIT)
         .with_context(|| format!("Native fixture stderr:\n{}", boot.stderr()))?;
     wait_for_content_marker(&mut boot, &root, "landed-start", "landed-import-complete")?;
     assert!(root.path().join("embedded-publication-complete").exists());
