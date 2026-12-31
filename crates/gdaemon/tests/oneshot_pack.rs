@@ -21,6 +21,8 @@ use crate::http_replay::text_alias::{alias_response, run_text, with_run_database
 mod cli_golden;
 #[path = "../../gclient/tests/support/pack_goldens.rs"]
 mod pack_goldens;
+#[path = "oneshot_pack_volumes.rs"]
+mod volumes;
 
 const AGENT_MARKERS: [&str; 4] = [
     "GOBBY_AGENT_RUN_ID",
