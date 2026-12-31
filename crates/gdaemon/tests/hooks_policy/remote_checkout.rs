@@ -458,6 +458,7 @@ fn remote_shell_path_facts_reach_the_admitted_checkout() -> Result<()> {
             "effects": [{"type": "block", "tools": ["Write"], "reason": name}]});
         seed_project_rule(&hub, NODE_PROJECT, name, 10, rule)?;
         for path in paths {
+            node.requests.lock().unwrap().clear();
             let delivery = remote_tool("Write", json!({"file_path": path, "content": "fixture"}))?;
             let outcome = deliver(&hub, Arc::clone(&node), delivery)?;
             assert!(
@@ -465,9 +466,15 @@ fn remote_shell_path_facts_reach_the_admitted_checkout() -> Result<()> {
                 "node path condition {condition} must be evaluated for {path}"
             );
             assert_eq!(
-                outcome.response["hookSpecificOutput"]["permissionDecision"],
-                json!("deny"),
-                "node path condition {condition} must block {path}"
+                outcome
+                    .response
+                    .get("hookSpecificOutput")
+                    .and_then(|output| output.get("permissionDecision"))
+                    .and_then(serde_json::Value::as_str),
+                Some("deny"),
+                "node path condition {condition} must block {path}: {:?}, requests: {:?}",
+                outcome.response,
+                node.requests.lock().unwrap()
             );
             assert!(serde_json::to_string(&outcome.response)?.contains(name));
         }
