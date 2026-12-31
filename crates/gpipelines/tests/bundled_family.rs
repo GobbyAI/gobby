@@ -794,7 +794,10 @@ fn every_bundled_pipeline_runs_the_same_on_both_engines() {
         .collect();
     assert!(different.is_empty(), "{}", different.join("\n"));
     println!("{bundled_runs} runs of bundled pipelines on each engine, two per pipeline");
-    println!("{} synthetic runs on each engine", cases.len() - bundled_runs);
+    println!(
+        "{} synthetic runs on each engine",
+        cases.len() - bundled_runs
+    );
     for (case, run) in iter::zip(&shown[..bundled_runs], &native).step_by(2) {
         let status = ExecutionStatus::Completed.as_str();
         assert_eq!(run["status"], status, "{case}: {run}");
