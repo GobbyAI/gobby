@@ -9,6 +9,7 @@ use std::process::{Command, Output};
 
 use anyhow::{Context, Result};
 use gobby_core::pid_file::{Role, claim_pid_file};
+use gobby_projects::migration::OfflineMigration;
 use serde_json::Value;
 
 fn command(home: &Path) -> Command {
@@ -180,6 +181,30 @@ fn migration_refuses_non_private_bootstrap_before_taking_a_lock() -> Result<()> 
         b"Error: bootstrap.yaml permissions must be 0600 (owner read/write only): file has 0o644\n"
     );
     assert!(!home.join("gobby.pid.lock").exists());
+    assert_eq!(fs::read_dir(&files)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn migration_refuses_a_home_replaced_after_bootstrap_admission() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    let home = root.join("home");
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    let files = local(&root, &home)?;
+    let migration = OfflineMigration::prepare(&home)?;
+
+    let held_home = root.join("held-home");
+    fs::rename(&home, &held_home)?;
+    fs::DirBuilder::new().mode(0o700).create(&home)?;
+    let profile = home.join("personal/USER.md");
+    fs::create_dir(home.join("personal"))?;
+    fs::write(&profile, "replacement home")?;
+
+    assert!(migration.run().is_err());
+    assert_eq!(fs::read(&profile)?, b"replacement home");
+    assert!(!home.join("gobby.pid.lock").exists());
+    assert!(!held_home.join("gobby.pid.lock").exists());
     assert_eq!(fs::read_dir(&files)?.count(), 0);
     Ok(())
 }

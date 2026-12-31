@@ -143,7 +143,7 @@ impl Oneshot {
             Self::PostgresAdmin(options) => postgres_admin::run(options, caller),
             Self::ManagedServices(options) => managed_services::run(options, caller),
             Self::PostgresBackup(options) => postgres_backup::run(options, caller),
-            Self::FilesMigrate => files_migrate::run(caller),
+            Self::FilesMigrate => files_migrate::run(),
             Self::Secrets(options) => secrets::run(options),
             Self::Datastores(options) => datastores::run(options, caller),
             Self::ProviderHookSettings => provider_hook_settings::run(caller),
