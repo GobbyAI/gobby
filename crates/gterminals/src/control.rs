@@ -309,6 +309,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ControlClient<S> {
         Self(TransportClient::new(stream))
     }
 
+    pub async fn list(&mut self) -> Result<Inventory, ControlError> {
+        self.0.list().await
+    }
+
+    pub async fn snapshot(
+        &mut self,
+        host_terminal_id: &str,
+        mode: &str,
+        max_bytes: usize,
+        max_lines: usize,
+    ) -> Result<Snapshot, ControlError> {
+        self.0
+            .snapshot(host_terminal_id, mode, max_bytes, max_lines)
+            .await
+    }
+
     pub async fn ping(&mut self) -> Result<Ping, ControlError> {
         let reply = self.request("ping", json!({})).await?;
         let host_epoch = reply_str(&reply, "host_epoch")?;
