@@ -1,7 +1,7 @@
 //! Offline install and removal of named provider hook components.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use gobby_core::installed_set::native_bin_name;
@@ -13,6 +13,11 @@ use super::operator_dispatch::{not_ported, OperatorContext};
 
 mod files;
 mod toml_config;
+
+const INSTALL_INPUT_ERROR: &str =
+    "Error: `gobby install` requires interactive input, but stdin is not a TTY or reached EOF. \
+    Run `gobby install --no-interactive` for automation. To limit work to selected components, \
+    run `gobby install claude codex git-hooks`.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Provider {
@@ -104,6 +109,7 @@ struct Request {
     providers: Vec<Provider>,
     project: PathBuf,
     yes: bool,
+    requires_unported_work: bool,
 }
 
 fn parse(
@@ -115,32 +121,77 @@ fn parse(
         providers: Vec::new(),
         project: cwd.to_owned(),
         yes: false,
+        requires_unported_work: false,
     };
+    let mut no_interactive = false;
+    let mut embedding_provider = None;
+    let mut embedding_url = None;
     let mut words = arguments.iter();
     while let Some(argument) = words.next() {
-        match argument.as_str() {
-            "--no-interactive" if operation == Operation::Install => {}
-            "--yes" if operation == Operation::Uninstall => request.yes = true,
-            "--path" | "-C" => {
+        let (option, inline_value) = argument
+            .split_once('=')
+            .map_or((argument.as_str(), None), |(option, value)| {
+                (option, Some(value))
+            });
+        match (option, inline_value) {
+            ("--no-interactive", None) if operation == Operation::Install => no_interactive = true,
+            ("--yes", None) if operation == Operation::Uninstall => request.yes = true,
+            ("--embedding-provider" | "--embedding-url", value)
+                if operation == Operation::Install =>
+            {
+                let value = value
+                    .or_else(|| words.next().map(String::as_str))
+                    .ok_or_else(|| {
+                        operation.usage(&format!("Option '{option}' requires an argument."))
+                    })?;
+                if option == "--embedding-provider" {
+                    embedding_provider = Some(value);
+                } else {
+                    embedding_url = Some(value);
+                }
+            }
+            ("--path" | "-C", None) => {
                 let path = words
                     .next()
                     .ok_or_else(|| operation.usage("Option '--path' requires an argument."))?;
                 request.project = cwd.join(path);
             }
-            argument if argument.starts_with("--path=") => {
-                request.project = cwd.join(&argument[7..]);
+            ("--path", Some(path)) => {
+                request.project = cwd.join(path);
             }
-            name => {
-                let provider = Provider::named(name).ok_or_else(|| not_ported(operation.name()))?;
+            ("git-hooks" | "rtk" | "impeccable", None) if operation == Operation::Uninstall => {
+                request.requires_unported_work = true;
+            }
+            _ => {
+                let provider =
+                    Provider::named(argument).ok_or_else(|| not_ported(operation.name()))?;
                 request.providers.push(provider);
             }
         }
     }
-    if request.providers.is_empty() {
-        return Err(not_ported(operation.name()));
-    }
     if !request.project.is_dir() {
         return Err(operation.usage("The target directory does not exist."));
+    }
+    if operation == Operation::Install {
+        if let Some(provider) = embedding_provider {
+            if !matches!(
+                provider,
+                "lmstudio" | "ollama" | "openai-compatible" | "vllm"
+            ) {
+                return Err(operation.usage("Invalid value for '--embedding-provider'."));
+            }
+            if embedding_url.is_none_or(str::is_empty) {
+                return Err(operation.usage("--embedding-provider requires --embedding-url."));
+            }
+        }
+        if request.providers.is_empty() && !no_interactive && !io::stdin().is_terminal() {
+            return Err(failure(INSTALL_INPUT_ERROR));
+        }
+        if request.providers.is_empty() || embedding_provider.is_some() || embedding_url.is_some() {
+            return Err(not_ported(operation.name()));
+        }
+    } else if request.providers.is_empty() {
+        request.requires_unported_work = true;
     }
     Ok(request)
 }
@@ -179,13 +230,17 @@ async fn run(
     operation: Operation,
     apply: impl Fn(&Path, &Path, Provider) -> anyhow::Result<()> + Send + 'static,
 ) -> OperatorOutput {
-    let Some(home) = std::env::home_dir().filter(|path| path.is_absolute() && path.is_dir()) else {
-        return failure("Cannot determine the provider settings directory.");
-    };
     tokio::task::spawn_blocking(move || {
         if operation == Operation::Uninstall && !request.yes && !confirm_removal() {
             return failure("Aborted!");
         }
+        if request.requires_unported_work {
+            return not_ported(operation.name());
+        }
+        let Some(home) = std::env::home_dir().filter(|path| path.is_absolute() && path.is_dir())
+        else {
+            return failure("Cannot determine the provider settings directory.");
+        };
         let mut output = OperatorOutput::default();
         for provider in request.providers {
             use std::fmt::Write as _;
