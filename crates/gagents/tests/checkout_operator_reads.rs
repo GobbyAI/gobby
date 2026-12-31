@@ -249,7 +249,11 @@ async fn claim_session_preserves_the_python_reference_outcomes() -> Result<()> {
 
     for (reference, message) in [
         ("missing", "Session 'missing' not found"),
-        ("20000000", "Ambiguous session '20000000' matches:"),
+        ("20000000-", "Ambiguous session '20000000-' matches:"),
+        (
+            "20000000",
+            "Cannot resolve session #20000000: project context is required",
+        ),
         (
             "%237",
             "Cannot resolve session #7: project context is required",
