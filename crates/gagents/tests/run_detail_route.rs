@@ -119,7 +119,9 @@ async fn replay(
         extensions: Default::default(),
     });
     let family = AgentsFamily::new();
-    <AgentsFamily as RouteFamily<()>>::start(&family, &context).await?;
+    <AgentsFamily as RouteFamily<()>>::start(&family, &context)
+        .await
+        .map_err(|error| format!("start agent route family: {error:?}"))?;
 
     for recording in recordings {
         let path = recording["request"]["path"]
