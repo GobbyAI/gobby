@@ -1,6 +1,53 @@
 use gobby_core::admission::Confinement;
 
+use crate::ws_turn::wake::WebChatWakeAdmission;
+
 use super::*;
+
+#[tokio::test]
+async fn web_chat_wake_cleans_up_the_prepared_provider_after_target_replacement() {
+    let rig = Rig::new();
+    let original = target();
+    let replacement = "22222222-0000-4000-8000-000000000002";
+    rig.runtime.register_configured_conversation(
+        ID.into(),
+        crate::ws_heartbeat::LiveConversation {
+            project_id: PROJECT.into(),
+            session_id: SESSION.into(),
+            last_activity: chrono::Utc::now(),
+        },
+        LiveConfig {
+            provider: Some("claude".into()),
+            ..LiveConfig::default()
+        },
+    );
+    rig.fake.hold_start.store(true, Ordering::SeqCst);
+    assert!(rig.runtime.queue_web_chat_wake_with_admission(
+        original.clone(),
+        WebChatWakeAdmission {
+            fence: None,
+            still_pending: Arc::new(|| Box::pin(async { true })),
+        },
+    ));
+    tokio::time::timeout(WAIT, rig.fake.starting.notified())
+        .await
+        .expect("wake preparation entered the provider");
+
+    {
+        let mut state = rig.runtime.state();
+        let (live, _) = state.conversations.get_mut(ID).expect("active binding");
+        assert_eq!(live.session_id, original.session_id);
+        live.session_id = replacement.into();
+    }
+    assert_eq!(rig.runtime.conversation(ID).unwrap().session_id, replacement);
+    rig.fake.resume_start.notify_one();
+
+    tokio::time::timeout(WAIT, rig.fake.stopped.notified())
+        .await
+        .expect("the original provider was stopped");
+    assert!(rig.hosts.callbacks(&original).is_none());
+    assert_eq!(rig.runtime.conversation(ID).unwrap().session_id, replacement);
+}
 
 #[tokio::test]
 async fn caller_reset_preserves_peer_binding_and_requires_a_fresh_heartbeat_for_turn_output() {

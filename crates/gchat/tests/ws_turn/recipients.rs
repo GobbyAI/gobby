@@ -311,39 +311,6 @@ async fn web_chat_wake_waits_for_the_user_turn_and_keeps_its_output_hidden() {
 }
 
 #[tokio::test]
-async fn web_chat_wake_cleans_up_the_prepared_provider_after_target_replacement() {
-    let host = Arc::new(FakeHost {
-        pause_wake_preparation: true,
-        ..FakeHost::default()
-    });
-    let runtime = ChatRuntime::default().with_turn_host(host.clone());
-    register(&runtime, SHARED, SESSION);
-    let original = target(SHARED, SESSION);
-    assert!(queue_fixture_wake(&runtime, original.clone()));
-    tokio::time::timeout(WAIT, host.started.notified())
-        .await
-        .expect("wake preparation entered the host");
-
-    register(&runtime, SHARED, DELETED_SESSION);
-    host.resume_recipients.notify_one();
-    tokio::time::timeout(WAIT, host.started.notified())
-        .await
-        .expect("the original provider was stopped");
-
-    assert_eq!(
-        *host.events.lock().expect("events"),
-        [Event::WakePrepared, Event::Ended(original, TurnEnd::Stop)]
-    );
-    assert_eq!(
-        runtime
-            .conversation(SHARED)
-            .expect("replacement")
-            .session_id,
-        DELETED_SESSION
-    );
-}
-
-#[tokio::test]
 async fn queued_web_chat_wake_rechecks_the_mailbox_before_preparing() {
     let host = Arc::new(FakeHost::default());
     let runtime = ChatRuntime::default().with_turn_host(host.clone());
