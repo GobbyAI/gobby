@@ -47,6 +47,18 @@ pub struct BlockedRunFacts {
 pub trait BlockedRunHost: Send + Sync {
     /// Looks up what the ending of `run_id` needs.
     fn facts(&self, run_id: Uuid) -> BoxFut<'_, Result<BlockedRunFacts, EffectFailure>>;
+
+    /// Releases the task claim of a run that ended without a terminal, before its waiters hear
+    /// of the ending. The host logs its own failure: the run has ended already.
+    fn recover_claim(&self, _run_id: Uuid) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Cleans up after a run that ended, whoever ended it. `reap_sandbox` when this ending
+    /// proved that no terminal of the run is left. The host logs its own failure.
+    fn clean_up(&self, _run_id: Uuid, _reap_sandbox: bool) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Ends runs that their own refusals blocked.

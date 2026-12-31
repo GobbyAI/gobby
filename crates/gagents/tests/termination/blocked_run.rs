@@ -32,10 +32,23 @@ fn on(terminal: &Arc<impl RunTerminal + 'static>) -> Reply {
     Reply::Terminal(Some(terminal))
 }
 
+/// What followed an ending, in the order it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    ClaimRecovered(Uuid),
+    HandedOff,
+    CleanedUp { run_id: Uuid, reap_sandbox: bool },
+}
+
+fn note(after: &Mutex<Vec<After>>, event: After) {
+    after.lock().expect("event recorder").push(event);
+}
+
 /// Answers each question about a run with the next reply.
 struct Host {
     replies: Mutex<VecDeque<Reply>>,
     asked: Mutex<Vec<Uuid>>,
+    after: Arc<Mutex<Vec<After>>>,
 }
 
 impl BlockedRunHost for Host {
@@ -55,6 +68,18 @@ impl BlockedRunHost for Host {
                 Some(Reply::Panics) => panic!("synthetic host panic"),
             }
         })
+    }
+
+    fn recover_claim(&self, run_id: Uuid) -> BoxFut<'_, ()> {
+        Box::pin(async move { note(&self.after, After::ClaimRecovered(run_id)) })
+    }
+
+    fn clean_up(&self, run_id: Uuid, reap_sandbox: bool) -> BoxFut<'_, ()> {
+        let event = After::CleanedUp {
+            run_id,
+            reap_sandbox,
+        };
+        Box::pin(async move { note(&self.after, event) })
     }
 }
 
@@ -110,6 +135,7 @@ impl RunTerminal for HeldTerminal {
 struct Announced {
     recorder: Recorder,
     delivered: Notify,
+    after: Arc<Mutex<Vec<After>>>,
 }
 
 impl CompletionDelivery for Announced {
@@ -118,6 +144,7 @@ impl CompletionDelivery for Announced {
         handoff: CompletionHandoff,
     ) -> BoxFut<'_, Result<(), CompletionRefusal>> {
         Box::pin(async move {
+            note(&self.after, After::HandedOff);
             let accepted = self.recorder.deliver_completion(handoff).await;
             self.delivered.notify_one();
             accepted
@@ -139,13 +166,16 @@ impl Binding {
     }
 
     fn on_pool(fixture: &Fixture, pool: Pool, replies: impl IntoIterator<Item = Reply>) -> Self {
+        let after = Arc::new(Mutex::new(Vec::new()));
         let host = Arc::new(Host {
             replies: Mutex::new(replies.into_iter().collect()),
             asked: Mutex::new(Vec::new()),
+            after: Arc::clone(&after),
         });
         let delivery = Arc::new(Announced {
             recorder: Recorder::new(fixture, RUN, false),
             delivered: Notify::new(),
+            after,
         });
         let ending = BlockedRunEnding::new(
             Arc::new(pool),
@@ -166,6 +196,10 @@ impl Binding {
 
     fn asked(&self) -> Vec<Uuid> {
         self.host.asked.lock().expect("question recorder").clone()
+    }
+
+    fn after(&self) -> Vec<After> {
+        self.host.after.lock().expect("event recorder").clone()
     }
 
     fn deliveries(&self) -> Vec<Delivery> {
@@ -639,6 +673,180 @@ fn another_writers_ending_is_left_to_it() {
         assert_eq!(outcome, Ok(()));
         assert!(deliveries.is_empty(), "{deliveries:?}");
         assert_eq!(run["status"], json!(status));
+    }
+}
+
+/// The claim of a run without any terminal is released before its waiters hear of the ending,
+/// and the cleanup comes last. The sandbox goes only when no terminal was left to stop
+/// (`src/gobby/mcp_proxy/tools/agent_cancellation.py:295-338`).
+#[test]
+fn an_ending_is_followed_by_recovery_hand_off_and_cleanup_in_that_order() {
+    let unowned = format!(
+        "UPDATE terminals SET agent_run_id = NULL WHERE id = '{}'",
+        terminal_for(HELD_RUN)
+    );
+    let cleaned = |run_id, reap_sandbox| After::CleanedUp {
+        run_id,
+        reap_sandbox,
+    };
+    let cases = [
+        (
+            "live terminal",
+            RUN,
+            Some("live"),
+            vec![After::HandedOff, cleaned(RUN, false)],
+        ),
+        (
+            "exited terminal",
+            RUN,
+            Some("exited"),
+            vec![After::HandedOff, cleaned(RUN, true)],
+        ),
+        (
+            "no terminal",
+            RUN,
+            None,
+            vec![
+                After::ClaimRecovered(RUN),
+                After::HandedOff,
+                cleaned(RUN, true),
+            ],
+        ),
+        (
+            "unproven terminal in doubt",
+            HELD_RUN,
+            Some("pending"),
+            vec![After::HandedOff, cleaned(HELD_RUN, false)],
+        ),
+    ]
+    .map(|(case, run_id, state, expected)| {
+        let fixture = Fixture::new();
+        fixture.seed_run(run_id, "running", None);
+        if let Some(state) = state {
+            fixture.seed_terminal(run_id, state);
+        }
+        if run_id == HELD_RUN {
+            fixture.change_binding(&unowned);
+        }
+        let terminal = Arc::new(FakeTerminal::live());
+        if state == Some("exited") {
+            terminal.leave();
+        }
+        let reply = match state {
+            Some(_) => on(&terminal),
+            None => Reply::Terminal(None),
+        };
+        let binding = Binding::new(&fixture, [reply]);
+        let outcome = runtime().block_on(binding.fail(run_id));
+        let after = binding.after();
+        drop(binding);
+        fixture.teardown();
+        (case, outcome, after, expected)
+    });
+    for (case, outcome, after, expected) in cases {
+        assert_eq!(outcome, Ok(()), "{case}");
+        assert_eq!(after, expected, "{case}");
+    }
+}
+
+/// A run that another writer ended is still cleaned up, and its sandbox is left to that writer.
+/// Nothing follows an ending that failed.
+#[test]
+fn only_an_ended_run_is_cleaned_up_when_this_call_did_not_end_it() {
+    let ended = format!(
+        "UPDATE agent_runs SET status = 'success', completed_at = to_timestamp(43)
+         WHERE id = '{RUN}'"
+    );
+    let captured = format!(
+        "UPDATE agent_runs SET result = '{RIVAL_SLOT}', capture_id = '{CAPTURE_ID}',
+             capture_revision = 1
+         WHERE id = '{RUN}'"
+    );
+    let during_capture = |statement: String| {
+        move |fixture: &Fixture| {
+            on(&Arc::new(FakeTerminal::live().meanwhile(
+                fixture,
+                "capture",
+                statement.clone(),
+            )))
+        }
+    };
+    let live = |_: &Fixture| on(&Arc::new(FakeTerminal::live()));
+    let stuck = |_: &Fixture| {
+        on(&Arc::new(FakeTerminal {
+            stop: StopReply::Fails,
+            ..FakeTerminal::live()
+        }))
+    };
+    let before = ended.clone();
+    let end_first = move |fixture: &Fixture| {
+        fixture.change_binding(&before);
+        on(&Arc::new(FakeTerminal::live()))
+    };
+    let cleaned = vec![After::CleanedUp {
+        run_id: RUN,
+        reap_sandbox: false,
+    }];
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        Box<dyn Fn(&Fixture) -> Reply + 'a>,
+        Result<(), DriverError>,
+        Vec<After>,
+    );
+    let cases: [Case<'_>; 6] = [
+        (
+            "ended before the call",
+            "running",
+            Box::new(end_first),
+            Ok(()),
+            cleaned.clone(),
+        ),
+        (
+            "ended meanwhile",
+            "running",
+            Box::new(during_capture(ended)),
+            Ok(()),
+            cleaned.clone(),
+        ),
+        (
+            "captured meanwhile",
+            "running",
+            Box::new(during_capture(captured)),
+            Ok(()),
+            cleaned,
+        ),
+        ("queued", "queued", Box::new(live), UNAVAILABLE, Vec::new()),
+        (
+            "no facts",
+            "running",
+            Box::new(|_| Reply::Fails),
+            UNAVAILABLE,
+            Vec::new(),
+        ),
+        (
+            "stop failed",
+            "running",
+            Box::new(stuck),
+            UNAVAILABLE,
+            Vec::new(),
+        ),
+    ];
+    let results = cases.map(|(case, status, reply, outcome, expected)| {
+        let fixture = Fixture::new();
+        fixture.seed_run(RUN, status, None);
+        fixture.seed_terminal(RUN, "live");
+        let reply = reply(&fixture);
+        let binding = Binding::new(&fixture, [reply]);
+        let seen = runtime().block_on(binding.fail(RUN));
+        let after = binding.after();
+        drop(binding);
+        fixture.teardown();
+        (case, seen, outcome, after, expected)
+    });
+    for (case, seen, outcome, after, expected) in results {
+        assert_eq!(seen, outcome, "{case}");
+        assert_eq!(after, expected, "{case}");
     }
 }
 
