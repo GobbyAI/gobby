@@ -449,6 +449,16 @@ fn build_sweep_keeps_a_running_test_executable_above_the_budget() -> Result<()> 
     }
     let running = profile.join("deps/fixture-0123456789abcdef");
     fs::copy("/bin/sleep", &running)?;
+    #[cfg(target_os = "macos")]
+    {
+        // The copied system executable needs a local signature outside /bin.
+        let signing = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&running)
+            .timeout(Duration::from_secs(10))
+            .output()?;
+        assert!(signing.status.success(), "{}", stderr(&signing));
+    }
     let original = fs::read(&running)?;
     let sparse = profile.join("deps/fixture-fedcba9876543210");
     File::create(&sparse)?.set_len(8 * 1024 * 1024 * 1024)?;
@@ -470,9 +480,10 @@ fn build_sweep_keeps_a_running_test_executable_above_the_budget() -> Result<()> 
         &root,
         database.url(),
     )?;
+    let status = child.0.try_wait()?;
     assert!(
-        child.0.try_wait()?.is_none(),
-        "fixture executable ended before scan"
+        status.is_none(),
+        "fixture executable exited with {status:?}: {output}"
     );
     let findings: Vec<Value> = serde_json::from_str(&output)?;
     assert!(
