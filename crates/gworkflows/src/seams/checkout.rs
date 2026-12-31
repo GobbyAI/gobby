@@ -225,10 +225,15 @@ impl<'a, B: NodeCheckoutBackend> CheckoutReads<'a, B> {
         }))
     }
 
-    pub(crate) fn hub_home(&self) -> Result<Option<PathBuf>, CheckoutReadError> {
-        LocalCheckout::default()
-            .resolve_tool_path("~", None)
-            .map_err(unresolved_link)
+    pub(crate) fn delivery_home(&mut self) -> Result<Option<PathBuf>, CheckoutReadError> {
+        match &mut self.checkout {
+            Checkout::Local(_) => LocalCheckout::default()
+                .resolve_tool_path("~", None)
+                .map_err(unresolved_link),
+            Checkout::Remote(node) => node
+                .path_facts(None, &[], None)
+                .map(|facts| Some(PathBuf::from(facts.home))),
+        }
     }
 
     /// Node facts for `paths`; a hub-local delivery has none (`_require_node_delivery`).
