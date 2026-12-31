@@ -555,6 +555,7 @@ async fn external_hook_arguments(
     rule_arguments: Map<String, Value>,
 ) -> (Value, String) {
     const SERVER: &str = "hook-facts-fixture";
+    const DEPLOYMENT: &str = "hook-facts-fixture";
     let hub = Hub::open().await.expect("isolated hub");
     let rows = rows(&hub).await;
     let home = tempfile::tempdir().expect("backend home");
@@ -579,9 +580,19 @@ async fn external_hook_arguments(
         )
         .await
         .expect("register external fixture");
+    hub.client
+        .execute(
+            "INSERT INTO deployment_runtime (deployment_token, fencing_epoch, grant_signing_secret)
+             VALUES ($1, 1, 'synthetic')",
+            &[&DEPLOYMENT],
+        )
+        .await
+        .expect("register external fixture lease");
 
+    let pool = Arc::new(hub_pool(hub.url()));
+    pool.rebind_fence(gobby_core::write_fence::WriteFence::new(DEPLOYMENT, 1));
     let external = Arc::new(ExternalBackend::new(
-        Arc::new(hub_pool(hub.url())),
+        pool,
         home.path(),
         crate::mcp_client::PoolConfig::default(),
         Arc::new(Counting::default()),
@@ -622,11 +633,10 @@ async fn external_hook_arguments(
         "the worker was bypassed"
     );
     let reply = reply.expect("native external reply");
-    let received = reply
-        .get("structuredContent")
-        .expect("echo tool returned its received arguments")
-        .clone();
-    (received, session_id)
+    let Some(received) = reply.get("structuredContent") else {
+        panic!("echo tool must return its received arguments: {reply}");
+    };
+    (received.clone(), session_id)
 }
 
 async fn external_hook_tool(
