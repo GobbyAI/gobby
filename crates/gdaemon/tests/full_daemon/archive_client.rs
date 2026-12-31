@@ -111,6 +111,8 @@ fn unpack_replaces_a_running_daemon() -> anyhow::Result<()> {
     let original = read_checked_daemon(&pid_file)?.context("the daemon holds its singleton")?;
     assert_eq!(original.pid, daemon.daemon_pid());
 
+    // The restore refuses a home that others can read. The harness leaves its home at the umask.
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
     let bin = root.join("client-bin");
     let operator = root.join("operator/.gobby");
     fs::create_dir(&bin)?;
