@@ -88,12 +88,18 @@ fn managed_runtime(home: &Path) -> anyhow::Result<(RtkBinary, PathBuf)> {
 fn scoped_install_and_remove_preserve_unmanaged_artifacts() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let (managed, sidecar) = managed_runtime(home.path())?;
+    let script = write_fixture(
+        home.path(),
+        ".claude/hooks/rtk-rewrite.sh",
+        b"user-modified script",
+    )?;
     let settings = json!({
         "hooks": {
             "PreToolUse": [{
                 "matcher": "Bash",
                 "hooks": [
                     {"type": "command", "command": "rtk hook claude"},
+                    {"type": "command", "command": "sh ~/.claude/hooks/../hooks/rtk-rewrite.sh"},
                     {"type": "command", "command": "custom-rtk-wrapper --inspect"},
                     {"type": "command", "command": "user-hook"}
                 ]
@@ -143,6 +149,7 @@ fn scoped_install_and_remove_preserve_unmanaged_artifacts() -> anyhow::Result<()
         b"Keep this text.\nKeep this too.\n"
     );
     assert_eq!(fs::read(&custom_instructions)?, b"custom notes");
+    assert_eq!(fs::read(script)?, b"user-modified script");
     assert_eq!(fs::read(&external)?, b"user-managed executable");
 
     backend.reject_rule_write = true;
