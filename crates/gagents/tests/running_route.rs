@@ -640,6 +640,13 @@ async fn cli_run_detail_resolves_exact_literal_missing_and_ambiguous_references(
         .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["run"]["id"], id);
+    let uppercase = id.to_ascii_uppercase();
+    assert_ne!(uppercase, id);
+    let (status, body) = fixture
+        .get(&format!("{OPERATOR_RUN_DETAIL}?run_ref={uppercase}"))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["run"]["id"], id);
 
     for (reference, expected) in [
         ("%20", StatusCode::BAD_REQUEST),

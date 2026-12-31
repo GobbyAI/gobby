@@ -652,6 +652,63 @@ async fn kill_relays_signal_and_workflow_flags_independently_without_retrying() 
 }
 
 #[tokio::test]
+async fn declined_stop_and_kill_preserve_lookup_order_and_send_no_mutation() {
+    use std::process::Stdio;
+    use tokio::{io::AsyncWriteExt, process::Command};
+
+    let home = tempfile::tempdir().expect("temporary home");
+    let daemon = MockDaemon::start("fixture-token").await;
+    fake_bootstrap(home.path());
+    let program = home
+        .path()
+        .join(format!("gobby{}", std::env::consts::EXE_SUFFIX));
+    std::fs::copy(env!("CARGO_BIN_EXE_gclient"), &program).expect("copy operator client");
+
+    for (command, exit, requests, prompt, stderr) in [
+        (
+            "stop",
+            1,
+            0,
+            "Are you sure you want to stop this agent run? [y/N]: ",
+            "Aborted!\n",
+        ),
+        ("kill", 0, 1, "Kill agent a3110000-000? [y/N]: ", ""),
+    ] {
+        if command == "kill" {
+            daemon.enqueue("GET", RUN_DETAIL, 200, json!({"run": {"id": EXACT_RUN}}));
+        }
+        let mut child = Command::new(&program)
+            .args(["agents", command, "a311"])
+            .env_clear()
+            .env("GOBBY_HOME", home.path())
+            .env("GOBBY_NATIVE_BIN_DIR", home.path().join("bin"))
+            .env("GOBBY_DAEMON_URL", daemon.url())
+            .current_dir(home.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("run operator client");
+        let mut stdin = child.stdin.take().expect("operator input pipe");
+        stdin.write_all(b"n\n").await.expect("decline confirmation");
+        drop(stdin);
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(10), child.wait_with_output())
+                .await
+                .expect("operator exits")
+                .expect("operator output");
+        assert_eq!(output.status.code(), Some(exit));
+        assert_eq!(output.stdout, prompt.as_bytes());
+        assert_eq!(output.stderr, stderr.as_bytes());
+        assert_eq!(daemon.http_request_count(), requests);
+    }
+    let requests = daemon.requests();
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, format!("{RUN_DETAIL}?run_ref=a311"));
+}
+
+#[tokio::test]
 async fn cleanup_preview_reads_without_mutating_and_cleanup_posts_once() {
     let home = tempfile::tempdir().expect("temporary home");
     let daemon = MockDaemon::start("fixture-token").await;
