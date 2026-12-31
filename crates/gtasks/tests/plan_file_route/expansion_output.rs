@@ -34,25 +34,6 @@ async fn seed_caller(client: &Client) -> Result<()> {
         .await?)
 }
 
-async fn register_wire_checkout(client: &Client, project: &str, root: &Path) -> Result<()> {
-    let root = root.to_str().context("fixture checkout path")?;
-    client
-        .execute(
-            "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-             SELECT machine_id, $1::text::uuid, $2 FROM sessions WHERE id = $3::text::uuid",
-            &[&project, &root, &CALLER],
-        )
-        .await?;
-    client
-        .execute(
-            "UPDATE expansion_runs SET triggering_session_id = $2::text::uuid
-             WHERE project_id = $1::text::uuid",
-            &[&project, &CALLER],
-        )
-        .await?;
-    Ok(())
-}
-
 /// The rows of a table that a recorded case compares.
 async fn rows(client: &Client, table: &str) -> Result<Vec<Value>> {
     let columns = match table {
@@ -102,16 +83,12 @@ fn expansion_output_tools_are_dormant_and_listed_in_the_candidate() -> Result<()
 #[test]
 fn expansion_output_replays_the_recorded_cases() -> Result<()> {
     database(async |client, pool| {
-        let checkout = Temp::new()?;
         let registry = expansion_registry(pool)?;
         require(&registry)?;
         seed_caller(&client).await?;
         for (name, recording, sql) in OUTPUT_CASES {
             let case = parsed(recording);
             let project = seed_case(&client, name, sql).await?;
-            if name == WIRED.0 {
-                register_wire_checkout(&client, project, &checkout.0).await?;
-            }
             let tool = case["invocation"]["tool"]
                 .as_str()
                 .context("recorded tool")?;
@@ -158,57 +135,40 @@ fn expansion_output_replays_the_recorded_cases() -> Result<()> {
 }
 
 #[test]
-fn rewiring_refuses_out_of_checkout_declarations_without_replacing_files() -> Result<()> {
+fn rewiring_legacy_output_preserves_declared_paths_with_two_checkouts() -> Result<()> {
     database(async |client, pool| {
         let sandbox = Temp::new()?;
         let checkout = sandbox.0.join("repo");
+        let worktree = sandbox.0.join("worktree");
+        let sibling = sandbox.0.join("sibling");
         fs::create_dir(&checkout)?;
-        let sibling = sandbox.0.join("fixture.txt");
-        fs::write(&sibling, b"synthetic sibling checkout")?;
+        fs::create_dir(&worktree)?;
+        fs::create_dir(&sibling)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sibling, checkout.join("linked"))?;
+        let outside = sibling.join("fixture.txt");
+        let paths = [
+            "src/valid.rs",
+            "../sibling/fixture.txt",
+            #[cfg(unix)]
+            "linked/fixture.txt",
+            outside.to_str().context("synthetic absolute declaration")?,
+        ];
         let registry = expansion_registry(pool)?;
         seed_caller(&client).await?;
         let (name, recording, sql) = WIRED;
         let project = seed_case(&client, name, sql).await?;
-        register_wire_checkout(&client, project, &checkout).await?;
-        let args = parsed(recording)["invocation"]["arguments"].clone();
-        let run = args["run_id"].as_str().context("run id")?;
-        let context = session_context(CALLER, project);
-        let wired = registry
-            .call(OPS, WIRE, context.clone(), args.clone())
-            .await?;
-        assert_eq!(wired["wired"], 1);
-        let before = output_rows(&client).await?;
-
-        client
+        let root = checkout.to_str().context("fixture checkout path")?;
+        let registered = client
             .execute(
-                "UPDATE expansion_runs
-                 SET compiled_spec_json = jsonb_set(compiled_spec_json, '{tasks,0,affected_files}', $2)
-                 WHERE id = $1::text::uuid",
-                &[&run, &json!(["synthetic/replacement.py", "../fixture.txt"])],
+                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
+                 SELECT machine_id, $1::text::uuid, $2 FROM sessions WHERE id = $3::text::uuid",
+                &[&project, &root, &CALLER],
             )
             .await?;
-        registry
-            .call(OPS, WIRE, context, args)
-            .await
-            .expect_err("rewiring must refuse a declaration outside the checkout");
-        assert_eq!(output_rows(&client).await?, before);
-        assert_eq!(fs::read(sibling)?, b"synthetic sibling checkout");
-        Ok(())
-    })
-}
-
-#[test]
-fn rewiring_an_ambiguous_legacy_run_requires_compiling_again() -> Result<()> {
-    database(async |client, pool| {
-        let primary = Temp::new()?;
-        let worktree = Temp::new()?;
-        let registry = expansion_registry(pool)?;
-        seed_caller(&client).await?;
-        let (name, recording, sql) = WIRED;
-        let project = seed_case(&client, name, sql).await?;
-        register_wire_checkout(&client, project, &primary.0).await?;
-        let path = worktree.0.to_str().context("fixture worktree path")?;
-        client
+        assert_eq!(registered, 1);
+        let path = worktree.to_str().context("fixture worktree path")?;
+        let registered = client
             .execute(
                 "INSERT INTO worktrees (id, project_id, machine_id, worktree_path)
                  SELECT gen_random_uuid(), $1::text::uuid, machine_id, $2
@@ -216,14 +176,36 @@ fn rewiring_an_ambiguous_legacy_run_requires_compiling_again() -> Result<()> {
                 &[&project, &path, &CALLER],
             )
             .await?;
-        let before = output_rows(&client).await?;
+        assert_eq!(registered, 1);
         let args = parsed(recording)["invocation"]["arguments"].clone();
-        let error = registry
+        let run = args["run_id"].as_str().context("run id")?;
+        client
+            .execute(
+                "UPDATE expansion_runs
+                 SET compiled_spec_json = jsonb_set(compiled_spec_json, '{tasks,0,affected_files}', $2)
+                 WHERE id = $1::text::uuid",
+                &[&run, &json!(paths)],
+            )
+            .await?;
+        let wired = registry
             .call(OPS, WIRE, session_context(CALLER, project), args)
-            .await
-            .expect_err("legacy run has no selected checkout");
-        assert!(error.to_string().contains("compile again"), "{error}");
-        assert_eq!(output_rows(&client).await?, before);
+            .await?;
+        assert_eq!(wired["wired"], 1);
+        let mut stored = rows(&client, "task_affected_files")
+            .await?
+            .into_iter()
+            .filter(|row| row["annotation_source"] == "expansion")
+            .map(|row| {
+                row["file_path"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("stored expansion path")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut expected = paths.map(str::to_owned);
+        stored.sort();
+        expected.sort();
+        assert_eq!(stored, expected);
         Ok(())
     })
 }

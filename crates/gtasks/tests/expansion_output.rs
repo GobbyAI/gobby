@@ -13,7 +13,6 @@ mod reset;
 mod support;
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -42,23 +41,6 @@ struct Fx {
     client: Client,
     url: String,
     pool: Pool,
-    checkout: CheckoutFixture,
-}
-
-struct CheckoutFixture(PathBuf);
-
-impl CheckoutFixture {
-    fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("gobby-expansion-output-{}", Uuid::new_v4()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for CheckoutFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 fn database(test: impl AsyncFnOnce(Fx) -> Result<()>) -> Result<()> {
@@ -85,25 +67,7 @@ fn database(test: impl AsyncFnOnce(Fx) -> Result<()>) -> Result<()> {
             acquire_timeout: Duration::from_secs(5),
         };
         let pool = Pool::build(&url, settings)?.with_fence(WriteFence::new(TOKEN, 1));
-        let checkout = CheckoutFixture::new()?;
-        let root = checkout.0.join("repo");
-        std::fs::create_dir(&root)?;
-        let root = root.canonicalize()?;
-        let root = root.to_str().context("fixture checkout path")?;
-        client
-            .execute(
-                "INSERT INTO project_checkouts (machine_id, project_id, root_path)
-                 VALUES ($1::text::uuid, $2::text::uuid, $3)",
-                &[&MACHINE, &PROJECT, &root],
-            )
-            .await?;
-        test(Fx {
-            client,
-            url,
-            pool,
-            checkout,
-        })
-        .await
+        test(Fx { client, url, pool }).await
     })
 }
 
@@ -160,12 +124,11 @@ impl Fx {
         let id = Uuid::from_u128(rand_id(&self.client).await?);
         self.exec(
             "INSERT INTO expansion_runs (id, parent_task_id, project_id, status, input_source,
-                                         plan_file, compiled_spec_json, triggering_session_id,
-                                         created_at)
+                                         plan_file, compiled_spec_json, created_at)
              SELECT $1, $2, $3::text::uuid, 'compiled', 'plan', $4, $5,
-                    $6, TIMESTAMPTZ '2026-01-01 00:00:00+00' + COUNT(*) * INTERVAL '1 second'
+                    TIMESTAMPTZ '2026-01-01 00:00:00+00' + COUNT(*) * INTERVAL '1 second'
                FROM expansion_runs",
-            &[&id, &parent, &PROJECT, &plan, spec, &SESSION],
+            &[&id, &parent, &PROJECT, &plan, spec],
         )
         .await?;
         Ok(id)
