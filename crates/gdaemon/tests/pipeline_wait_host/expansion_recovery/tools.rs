@@ -775,11 +775,14 @@ fn a_contract_expansion_pipeline_reaches_qa_after_native_validation() -> Result<
         });
     let policy = Arc::new(CountingPolicy(Arc::default())) as Arc<dyn PreDispatch>;
     let entry = Arc::new(CallEntry::new(
-        Arc::new(NativeTools::new(
-            ToolRegistry::new(compose(fragments))?,
-            BackendTable::new(native, Some(policy))?,
-            Arc::new(NoSessions),
-        )),
+        Arc::new(
+            NativeTools::new(
+                ToolRegistry::new(compose(fragments))?,
+                BackendTable::new(native, Some(policy))?,
+                Arc::new(NoSessions),
+            )
+            .with_machine(Some(MACHINE.to_string())),
+        ),
         Arc::new(Registry::new()),
         Arc::new(NoUpstream),
     ));
