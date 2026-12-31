@@ -1,6 +1,6 @@
 //! Standalone coverage CLI parity with tests/plans/test_coverage_cli.py.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, process::Command};
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -31,6 +31,18 @@ fn context(cwd: &Path) -> OperatorContext {
         daemon_url: Some("http://127.0.0.1:0".into()),
         cargo_target_dir: None,
     }
+}
+
+fn authenticated_context(cwd: &Path, daemon: &MockDaemon) -> OperatorContext {
+    let mut context = context(cwd);
+    context.daemon_url = Some(daemon.url().to_owned());
+    fs::create_dir(&context.gobby_home).expect("fixture home");
+    fs::write(
+        context.gobby_home.join("bootstrap.yaml"),
+        "api_key: operator\n",
+    )
+    .expect("fixture bootstrap");
+    context
 }
 
 fn input_plan(cwd: &Path) -> String {
@@ -238,14 +250,7 @@ async fn standalone_db_replays_recorded_checkout_and_writes_manifest() {
     let cwd = root.path();
     fs::write(cwd.join("README.md"), "# E2E Test Project\n").expect("recorded checkout readme");
     let daemon = MockDaemon::start("operator").await;
-    let mut context = context(cwd);
-    context.daemon_url = Some(daemon.url().to_owned());
-    fs::create_dir(&context.gobby_home).expect("fixture home");
-    fs::write(
-        context.gobby_home.join("bootstrap.yaml"),
-        "api_key: operator\n",
-    )
-    .expect("fixture bootstrap");
+    let context = authenticated_context(cwd, &daemon);
     // cli_v2_tasks.sql, projected to coverage fields.
     let tasks = json!([
         {"reference":"#1","path":"1","state":"open","labels":[],"criteria":"","dependencies":[]},
@@ -294,5 +299,80 @@ async fn standalone_db_replays_recorded_checkout_and_writes_manifest() {
     assert_eq!(
         requests[0].body.as_ref(),
         Some(&json!({"project_id": PROJECT}))
+    );
+}
+
+fn fixture_git(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(cwd)
+        .args([
+            "-c",
+            "user.name=Coverage Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .expect("run fixture git");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).expect("fixture Git stdout")
+}
+
+#[tokio::test]
+async fn standalone_db_resolves_task_diff_from_local_commit() {
+    let root = TempDir::new().expect("fixture directory");
+    let cwd = root.path();
+    let hash = input_plan(cwd);
+    fixture_git(cwd, &["init", "--quiet"]);
+    fs::create_dir(cwd.join("src")).expect("fixture source directory");
+    fs::write(cwd.join("src/behavior.py"), "value = 1\n").expect("synthetic change");
+    fixture_git(cwd, &["add", "--", "src/behavior.py"]);
+    fixture_git(cwd, &["commit", "--quiet", "-m", "Synthetic evidence"]);
+    let sha = fixture_git(cwd, &["rev-parse", "HEAD"]);
+
+    let daemon = MockDaemon::start("operator").await;
+    let context = authenticated_context(cwd, &daemon);
+    daemon.enqueue(
+        "POST",
+        SNAPSHOT,
+        200,
+        json!({"success": true, "result": {"tasks": [], "evidence": {"commits": [sha.trim()]}}}),
+    );
+    let manifest = cwd.join("task-evidence.coverage.yaml");
+    let mut args = arguments(cwd, "plan", &hash, "db");
+    args.extend([
+        "--root-task".into(),
+        "#1".into(),
+        "--project-id".into(),
+        PROJECT.into(),
+        "--evidence".into(),
+        "task-diff:#1".into(),
+        "--manifest".into(),
+        manifest.display().to_string(),
+    ]);
+    let output = run(&args, &context).await;
+    assert_eq!(output.exit, 2, "{}", output.stderr);
+    assert_eq!(output.stdout, format!("{}\n", manifest.display()));
+    let body: Value = serde_yaml::from_str(&fs::read_to_string(manifest).expect("manifest"))
+        .expect("coverage YAML");
+    assert_eq!(
+        body["header"]["evidence"],
+        json!([{"kind":"task-diff","ref":"#1","status":"resolved", "detail":"task diff for #1",
+                "artifacts_touched":["src/behavior.py"]}]),
+    );
+    let requests = daemon.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].target, SNAPSHOT);
+    assert_eq!(
+        requests[0].body.as_ref(),
+        Some(&json!({"project_id": PROJECT, "evidence": {"kind": "task-diff", "task_ref": "#1"}})),
     );
 }
