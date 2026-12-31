@@ -62,10 +62,17 @@ fn hooks_run_reports_local_failure_with_an_unusable_daemon_endpoint() {
 }
 
 #[test]
-fn hooks_list_still_rejects_an_unusable_daemon_endpoint() {
+fn hooks_list_works_with_an_unusable_daemon_endpoint() {
     let output = invoke(&["hooks", "list"], "exit 0");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(stderr.contains("daemon_url must be a string"), "{stderr}");
-    assert!(output.stdout.is_empty(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(
+        stdout.starts_with("Supported Hook Event Types:\n\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.lines().any(|line| line == "  session_start"),
+        "{stdout}"
+    );
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
