@@ -11,6 +11,9 @@ use super::{
 use crate::front_door::registry::{FAMILIES, activation_plan};
 use crate::pipeline_host::{PipelineRuntime, recovery::FAMILY};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod mounted;
+
 fn parts(home: &Path, registry: RecoveryRegistry) -> ContextParts {
     let (config_publisher, config) = config_channel(ConfigEpoch::unpublished());
     let mut extensions = Extensions::default();
