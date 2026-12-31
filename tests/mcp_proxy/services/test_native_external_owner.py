@@ -58,7 +58,7 @@ def legacy_manager() -> MagicMock:
     manager.get_tool_info = AsyncMock(return_value=SCHEMA)
     manager.call_tool = AsyncMock(return_value=tagged_result("legacy"))
     manager.session_manager = MagicMock(spec=SessionManager)
-    manager.session_manager.db = MagicMock()
+    manager.session_manager.db = None
     manager.session_manager.resolve_session_reference.return_value = SESSION_ID
     manager.session_manager.get.return_value = SimpleNamespace(
         id=SESSION_ID, external_id="synthetic-session", project_id=GLOBAL_PROJECT_ID
@@ -170,7 +170,7 @@ async def test_cron_pipeline_uses_native_owner_under_its_own_session(
     pipeline = PipelineDefinition(name="synthetic-external-cron", steps=[step])
     loader = MagicMock()
     loader.load_pipeline = AsyncMock(return_value=pipeline)
-    executions = LocalPipelineExecutionManager(temp_db)
+    executions = LocalPipelineExecutionManager(temp_db, project_id=GLOBAL_PROJECT_ID)
     pipeline_executor = PipelineExecutor(
         db=temp_db,
         execution_manager=executions,
