@@ -161,41 +161,59 @@ fn text_reply(content: &str) -> Value {
     ])
 }
 
-fn voice_reply() -> Value {
+fn voice_reply(thread: Option<&str>) -> Value {
+    let mut metadata = json!({"platform_destination": "-10042", "voice_note": true});
+    if let Some(thread) = thread {
+        metadata["thread_id"] = json!(thread);
+    }
     json!([
-        "voice", "Answer", REPLY_SESSION, "reply.ogg", "audio/ogg",
-        {"platform_destination": "-10042", "voice_note": true},
+        "voice",
+        "Answer",
+        REPLY_SESSION,
+        "reply.ogg",
+        "audio/ogg",
+        metadata
     ])
 }
 
 impl Script {
-    fn transport(self: &Arc<Self>, channel: &str, enabled: Value) -> ChatReplyTransport {
-        ChatReplyTransport::new(self.clone(), context(channel, enabled)).with_telegram_voice(Some(
-            Arc::new(TelegramReplyVoice::new(self.clone(), self.clone())),
-        ))
+    fn transport(self: &Arc<Self>, context: ResponderContext) -> ChatReplyTransport {
+        ChatReplyTransport::new(self.clone(), context).with_telegram_voice(Some(Arc::new(
+            TelegramReplyVoice::new(self.clone(), self.clone()),
+        )))
     }
 }
 
 #[tokio::test]
 async fn telegram_voice_note_or_one_text_fallback() {
     let synth = json!(["speech", "Answer"]);
-    for (speech, send_voice_ok, expected) in [
+    for (thread, speech, send_voice_ok, expected) in [
         (
+            Some("7"),
             SpeechResult::Audio,
             true,
-            vec![synth.clone(), voice_reply()],
+            vec![synth.clone(), voice_reply(Some("7"))],
         ),
         (
+            None,
+            SpeechResult::Audio,
+            true,
+            vec![synth.clone(), voice_reply(None)],
+        ),
+        (
+            Some("7"),
             SpeechResult::Audio,
             false,
-            vec![synth.clone(), voice_reply(), text_reply("Answer")],
+            vec![synth.clone(), voice_reply(Some("7")), text_reply("Answer")],
         ),
         (
+            Some("7"),
             SpeechResult::Unavailable,
             true,
             vec![synth.clone(), text_reply("Answer")],
         ),
         (
+            Some("7"),
             SpeechResult::Failed,
             true,
             vec![synth, text_reply("Answer")],
@@ -207,7 +225,9 @@ async fn telegram_voice_note_or_one_text_fallback() {
             mirrored: false,
             calls: Mutex::default(),
         });
-        let transport = script.transport("telegram", json!(true));
+        let mut context = context("telegram", json!(true));
+        context.message.platform_thread_id = thread.map(str::to_owned);
+        let transport = script.transport(context);
         reply(
             &transport,
             json!({"type": "chat_stream", "content": "Answer", "done": true}),
@@ -278,7 +298,7 @@ async fn speech_requires_an_enabled_unmirrored_completed_telegram_reply() {
             mirrored,
             calls: Mutex::default(),
         });
-        reply(&script.transport(channel, enabled), frame).await;
+        reply(&script.transport(context(channel, enabled)), frame).await;
         assert_eq!(*script.calls.lock().unwrap(), expected, "{channel}");
     }
 }
