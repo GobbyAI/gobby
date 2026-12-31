@@ -3221,7 +3221,7 @@ fn an_intent_beside_old_metadata_leaves_a_replacement() {
         stop: StopReply::Fails,
         ..FakeTerminal::live()
     };
-    let mut named = Vec::new();
+    let (mut named, mut wanted) = (Vec::new(), Vec::new());
     for (id, (metadata, expected)) in (751..).zip(cases) {
         let run_id = Uuid::from_u128(id);
         fixture.seed_run(run_id, "running", None);
@@ -3235,11 +3235,19 @@ fn an_intent_beside_old_metadata_leaves_a_replacement() {
             &termination(run_id, TerminalAction::Cancel),
         );
         assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
+        // A stop outside admission names no attempt; the first retry does.
+        let candidate = candidates(&fixture, 10)
+            .into_iter()
+            .find(|candidate| candidate.run_id == run_id)
+            .expect("the run awaits its retry");
+        let (outcome, _) = retry(&fixture, &stuck, &candidate, [0, 0], false);
+        assert!(matches!(outcome, Err(StopFailure::Stop(_))), "{outcome:?}");
         let mut stored = stored_run(&fixture, run_id)["resume_metadata_json"].take();
         let marker = stored
             .as_object_mut()
             .and_then(|stored| stored.remove("terminal_intent_attempt"));
-        named.push((metadata, marker.is_some(), stored, expected));
+        named.push((metadata.clone(), marker.is_some(), stored));
+        wanted.push((metadata, true, expected));
         fixture.change_binding(&format!(
             "UPDATE terminals SET attempt_generation = attempt_generation + 1 WHERE id = '{}'",
             terminal_for(run_id)
@@ -3258,10 +3266,7 @@ fn an_intent_beside_old_metadata_leaves_a_replacement() {
         ));
     }
     fixture.teardown();
-    for (metadata, marked, stored, expected) in &named {
-        assert!(marked, "{metadata}");
-        assert_eq!(stored, expected, "{metadata}");
-    }
+    assert_eq!(named, wanted);
     assert_eq!(
         retried,
         vec![(true, true, json!("running"), Value::Null); named.len()]
