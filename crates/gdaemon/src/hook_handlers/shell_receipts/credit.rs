@@ -79,6 +79,11 @@ pub(super) fn log_uncredited(session: Uuid, call_id: &str, root: &str) {
     tracing::warn!(session_id = %session, call_id, checkout = ?root, "{UNCREDITED}");
 }
 
+/// Says why a formatter call keeps no credit. Never logs the command or a file.
+pub(super) fn log_formatter(session: Uuid, reason: &'static str) {
+    tracing::info!(session_id = %session, reason, "Formatter call keeps no edit credit");
+}
+
 impl Store<'_> {
     /// Keeps the completion time on the entries of a completed call. A later failure keeps the
     /// first time, and a background job has not completed.
