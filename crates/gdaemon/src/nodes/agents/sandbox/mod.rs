@@ -16,7 +16,7 @@ mod grok_home;
 #[cfg(unix)]
 mod monitor;
 #[cfg(unix)]
-pub(crate) use monitor::started::MONITORS;
+pub(crate) use monitor::started::{MONITORS, MONITORS_END};
 mod operator_account;
 mod paths;
 #[cfg(unix)]

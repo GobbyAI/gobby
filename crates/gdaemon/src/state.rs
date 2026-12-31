@@ -460,8 +460,10 @@ impl RuntimeState {
             }
             // The listing needs the pool the revoke closes.
             #[cfg(unix)]
-            crate::nodes::agents::sandbox::MONITORS
-                .end_at_stop(outcome.as_ref().ok().copied(), &home, async {
+            {
+                use crate::nodes::agents::sandbox::{MONITORS, MONITORS_END};
+                let end = supervisor.teardown_end(MONITORS_END).or(uncommitted_end);
+                let runs_listed = async {
                     let Some(pool) = &serve_pool else {
                         return false;
                     };
@@ -474,8 +476,11 @@ impl RuntimeState {
                     })
                     .await
                     .is_ok()
-                })
-                .await;
+                };
+                MONITORS
+                    .end_at_stop(outcome.as_ref().ok().copied(), end, &home, runs_listed)
+                    .await;
+            }
             // Until the old epoch rotates, a write still bound to it would pass its check, so
             // the revoke precedes a failed stop's error too.
             if let Some(pool) = &serve_pool {

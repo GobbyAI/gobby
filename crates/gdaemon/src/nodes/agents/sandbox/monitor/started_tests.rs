@@ -1,4 +1,4 @@
-use super::{SWEEP_WAIT, Started};
+use super::{MONITORS_END, Started};
 use crate::lifecycle::backend::SupervisorExit;
 use serde_json::json;
 use std::{
@@ -6,6 +6,7 @@ use std::{
     future::ready,
     io::{BufRead, BufReader},
     process::{Child, Command, Stdio},
+    time::Instant,
 };
 
 const PLAIN: &str = "echo up; exec sleep 60";
@@ -34,6 +35,11 @@ fn tracked(script: &str) -> anyhow::Result<(Started, u32)> {
     Ok((started, pid))
 }
 
+/// A stop's end that leaves the step its full time.
+fn end() -> Instant {
+    Instant::now() + MONITORS_END
+}
+
 fn runs(pid: u32) -> bool {
     // SAFETY: signal 0 only asks whether the pid exists.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
@@ -43,7 +49,7 @@ fn runs(pid: u32) -> bool {
 fn a_started_monitor_ends_and_one_that_ignores_sigterm_is_killed() -> anyhow::Result<()> {
     for script in [PLAIN, IGNORES_SIGTERM] {
         let (started, pid) = tracked(script)?;
-        assert_eq!(started.end(SWEEP_WAIT), Vec::<u32>::new(), "{script}");
+        assert_eq!(started.end(end()), Vec::<u32>::new(), "{script}");
         assert!(!runs(pid), "{script}");
     }
     Ok(())
@@ -52,7 +58,7 @@ fn a_started_monitor_ends_and_one_that_ignores_sigterm_is_killed() -> anyhow::Re
 #[test]
 fn a_monitor_another_process_started_is_not_signalled() -> anyhow::Result<()> {
     let mut other = monitor(PLAIN)?;
-    let left = Started::default().end(SWEEP_WAIT);
+    let left = Started::default().end(end());
     let running = other.try_wait()?.is_none();
     other.kill()?;
     other.wait()?;
@@ -109,9 +115,11 @@ async fn only_a_stop_that_drains_the_terminals_ends_the_monitor() -> anyhow::Res
             fs::write(home.path().join("shutdown_intent_active.json"), text)?;
         }
         let (started, pid) = tracked(PLAIN)?;
-        started.end_at_stop(exit, home.path(), ready(listed)).await;
+        started
+            .end_at_stop(exit, Some(end().into()), home.path(), ready(listed))
+            .await;
         let ended = !runs(pid);
-        started.end(SWEEP_WAIT);
+        started.end(end());
         assert_eq!(ended, ends, "{case}");
     }
     Ok(())

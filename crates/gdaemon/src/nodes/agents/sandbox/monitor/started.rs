@@ -15,11 +15,14 @@ use std::{
     thread,
     time::Duration,
 };
+use tokio::time::Instant;
 
 /// `CHILD_SWEEP_WAIT_SECONDS`: the wait after each signal.
 const SWEEP_WAIT: Duration = Duration::from_millis(500);
 /// `AGENT_LISTING_SECONDS`: the bound on listing the active runs.
 const LISTING_WAIT: Duration = Duration::from_secs(1);
+/// The most time a stop spends on ending the monitors.
+pub(crate) const MONITORS_END: Duration = LISTING_WAIT.saturating_add(SWEEP_WAIT.saturating_mul(2));
 
 /// Every monitor of this process.
 pub(crate) static MONITORS: LazyLock<Started> = LazyLock::new(Started::default);
@@ -49,8 +52,9 @@ impl Started {
         });
     }
 
-    /// SIGTERM, then SIGKILL, each with `wait` to exit. Returns the pids still there. Blocking.
-    fn end(&self, wait: Duration) -> Vec<u32> {
+    /// SIGTERM, then SIGKILL, each with [`SWEEP_WAIT`] to exit but none past `end`. Returns the
+    /// pids still there. Blocking.
+    fn end(&self, end: std::time::Instant) -> Vec<u32> {
         let mut pids = self.lock();
         for signal in [libc::SIGTERM, libc::SIGKILL] {
             for pid in pids.iter() {
@@ -58,6 +62,7 @@ impl Started {
                 // is held.
                 unsafe { libc::kill(*pid as libc::pid_t, signal) };
             }
+            let wait = SWEEP_WAIT.min(end.saturating_duration_since(std::time::Instant::now()));
             pids = self
                 .0
                 .1
@@ -68,21 +73,22 @@ impl Started {
         pids.iter().copied().collect()
     }
 
-    /// Ends the monitors when `exit` stops the terminals for good. A restart keeps them, and so
-    /// does a marker that cannot be read or a list of active runs that cannot be had.
+    /// Ends the monitors by `end` when `exit` stops the terminals for good. A restart keeps them,
+    /// and so does a marker that cannot be read or a list of active runs that cannot be had.
     pub(crate) async fn end_at_stop(
         &self,
         exit: Option<SupervisorExit>,
+        end: Option<Instant>,
         home: &Path,
         runs_listed: impl Future<Output = bool>,
     ) {
-        if exit != Some(SupervisorExit::StopTerminals)
-            || self.lock().is_empty()
-            || !shutdown_intent::stop_is_final(home).await
-        {
+        let (Some(SupervisorExit::StopTerminals), Some(end)) = (exit, end) else {
+            return;
+        };
+        if self.lock().is_empty() || !shutdown_intent::stop_is_final(home).await {
             return;
         }
-        if !tokio::time::timeout(LISTING_WAIT, runs_listed)
+        if !tokio::time::timeout_at(end.min(Instant::now() + LISTING_WAIT), runs_listed)
             .await
             .unwrap_or(false)
         {
@@ -93,7 +99,7 @@ impl Started {
             return;
         }
         let started = self.clone();
-        match tokio::task::spawn_blocking(move || started.end(SWEEP_WAIT)).await {
+        match tokio::task::spawn_blocking(move || started.end(end.into_std())).await {
             Ok(left) if left.is_empty() => {}
             Ok(left) => tracing::warn!(
                 target: "gobby.nodes.agents.sandbox",
