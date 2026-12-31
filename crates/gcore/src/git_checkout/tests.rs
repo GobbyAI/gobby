@@ -223,6 +223,85 @@ fn private_index_dir(home: &Path) -> std::io::Result<tempfile::TempDir> {
         .tempdir_in(home)
 }
 
+#[test]
+fn held_git_view_reads_an_index_from_a_separate_git_directory() -> anyhow::Result<()> {
+    let private = tempfile::tempdir()?;
+    let root = private.path().join("checkout");
+    let git_directory = private.path().join("metadata");
+    fs::create_dir(&root)?;
+    git(
+        &root,
+        &["init", "--quiet", "--separate-git-dir=../metadata"],
+    )?;
+    fs::write(root.join("tracked.txt"), b"tracked")?;
+    git(&root, &["add", "--", "tracked.txt"])?;
+    assert_eq!(git(&root, &["ls-files"])?, b"tracked.txt\n");
+
+    assert_held_git_index(&root, &fs::read(git_directory.join("index"))?)
+}
+
+#[test]
+fn held_git_view_preserves_an_active_worktree_config_override() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    git(
+        &fixture.source,
+        &["config", "extensions.worktreeConfig", "true"],
+    )?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+    git(
+        &fixture.worktree,
+        &["config", "--worktree", "core.filemode", "true"],
+    )?;
+    let effective = git(&fixture.worktree, &["config", "--get", "core.filemode"])?;
+    assert_eq!(effective, b"true\n");
+
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    assert_private_filemode(&checkout, private.path(), &effective)
+}
+
+#[test]
+fn held_git_view_uses_common_config_without_the_worktree_extension() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    git(
+        &fixture.source,
+        &["config", "--local", "core.filemode", "false"],
+    )?;
+    fs::write(
+        fixture.worktree_metadata().join("config.worktree"),
+        b"[core]\n\tfilemode = true\n",
+    )?;
+    let effective = git(&fixture.worktree, &["config", "--get", "core.filemode"])?;
+    assert_eq!(effective, b"false\n");
+
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+    assert_private_filemode(&checkout, private.path(), &effective)
+}
+
+fn assert_private_filemode(
+    checkout: &HeldCheckoutGit,
+    directory: &Path,
+    expected: &[u8],
+) -> anyhow::Result<()> {
+    checkout.write_effective_config(&directory.join("effective-config"))?;
+    let observed = git(
+        directory,
+        &[
+            "config",
+            "--file",
+            "effective-config",
+            "--get",
+            "core.filemode",
+        ],
+    )?;
+    assert_eq!(observed, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_clean_linked_worktree_reads_as_python_reports_it() -> anyhow::Result<()> {
     let fixture = Fixture::new()?;
