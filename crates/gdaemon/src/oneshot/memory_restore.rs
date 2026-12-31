@@ -67,7 +67,7 @@ fn restore(options: Options) -> Result<usize> {
             &url,
             PoolSettings {
                 max_size: 2,
-                application_name: "gobby-memory-restore".into(),
+                application_name: "gobby-gdaemon-memory-restore".into(),
                 acquire_timeout: PROBE_LIMIT,
             },
         )

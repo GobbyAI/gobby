@@ -1,12 +1,9 @@
 //! Resolve the caller's backup path and hand it to the local restore one-shot.
 
-use std::{ffi::OsStr, path::PathBuf};
+use std::{ffi::OsStr, fs, path::PathBuf};
 
-use gobby_core::{
-    deployment::resolve_links,
-    project::{find_project_root, read_project_id},
-    python_gobby_home,
-};
+use gobby_core::{deployment::resolve_links, python_gobby_home};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::{
@@ -70,7 +67,7 @@ async fn execute(
             resolve_links(&absolute)
                 .map_err(|_| failure("The backup path could not be resolved"))?
         }
-        None => default_backup_path(context),
+        None => default_backup_path(context)?,
     };
     let shown = path.to_string_lossy();
     let shown = escape_terminal_text(&shown);
@@ -114,15 +111,28 @@ async fn execute(
     Ok(output(quiet, message))
 }
 
-fn default_backup_path(context: &OperatorContext) -> PathBuf {
+fn default_backup_path(context: &OperatorContext) -> Result<PathBuf, OperatorOutput> {
+    let cwd = context
+        .cwd
+        .canonicalize()
+        .map_err(|_| failure("The working directory could not be resolved"))?;
     let mut path = context.cwd.join(&context.gobby_home).join("backups");
-    if let Some(project) = find_project_root(&context.cwd)
-        .and_then(|root| read_project_id(&root).ok())
-        .and_then(|id| Uuid::parse_str(&id).ok())
+    if let Some(bytes) = cwd
+        .ancestors()
+        .map(|ancestor| ancestor.join(".gobby/project.json"))
+        .find(|marker| marker.exists())
+        .and_then(|marker| fs::read(marker).ok())
     {
-        path.push(project.to_string());
+        let json =
+            std::str::from_utf8(&bytes).map_err(|_| failure("project.json is not valid UTF-8"))?;
+        let project = serde_json::from_str::<Value>(json)
+            .ok()
+            .and_then(|data| Uuid::parse_str(data.get("id")?.as_str()?).ok());
+        if let Some(project) = project {
+            path.push(project.to_string());
+        }
     }
-    path.join("memories.jsonl")
+    Ok(path.join("memories.jsonl"))
 }
 
 fn output(quiet: bool, message: String) -> OperatorOutput {
