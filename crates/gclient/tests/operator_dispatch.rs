@@ -100,8 +100,9 @@ fn the_client_name_keeps_the_workspace_verbs() {
     assert_eq!(split.status.code(), Some(0));
 }
 
-/// Without words both names open the workspace. No stream here is a terminal, so a piped or
-/// scripted `gobby` answers as `gclient` does. Each case ends before the terminal is set up.
+/// Without words both names open the workspace. No stream here is a terminal, as in a pipe or a
+/// script: the workspace waits for its daemon and ends when its input does, which is at once. The
+/// drawn frame is left out, because the input can end before or after it.
 #[test]
 fn both_names_open_the_workspace_without_arguments() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a port");
@@ -132,22 +133,19 @@ fn both_names_open_the_workspace_without_arguments() {
             command.env("GOBBY_PANE_ID", pane);
         }
         let output = command.output().expect("run the client");
-        (
-            output.status.code(),
-            text(&output.stdout),
-            text(&output.stderr),
-        )
+        (output.status.code(), text(&output.stderr))
     };
-    for (pane, reason) in [
-        (None, format!("daemon unreachable at {url}")),
+    for (pane, code, reason) in [
+        (None, 0, format!("daemon unreachable at {url}")),
         (
             Some("test-parent-pane"),
+            1,
             "gclient cannot run as a child of another gclient process".to_owned(),
         ),
     ] {
         let gclient = run("gclient", pane);
-        assert_eq!(gclient.0, Some(1), "{gclient:?}");
-        assert!(gclient.2.contains(&reason), "{gclient:?}");
+        assert_eq!(gclient.0, Some(code), "{gclient:?}");
+        assert!(gclient.1.contains(&reason), "{gclient:?}");
         assert_eq!(run("gobby", pane), gclient);
     }
 }
