@@ -70,6 +70,11 @@ impl HeldCheckoutGit {
         Ok(file)
     }
 
+    #[cfg(test)]
+    pub(super) fn copy_index(&self, _destination: &Path) -> io::Result<bool> {
+        Ok(false)
+    }
+
     fn confirm(&self) -> io::Result<()> {
         let root_path = self.identity.root_path();
         if !crate::held_directory::still_names(root_path, &self.root)

@@ -1,6 +1,7 @@
 use super::{AheadBehind, Checkout, HeldCheckoutGit, Unavailable};
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -146,6 +147,80 @@ fn held_git_refuses_replaced_metadata_before_opening_index() -> anyhow::Result<(
 
     assert!(checkout.open_index().is_err());
     Ok(())
+}
+
+#[test]
+fn held_git_copy_preserves_linked_index_bytes_and_timestamp() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    let source_index = fixture.worktree_metadata().join("index");
+    let modified = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+    let source = fs::OpenOptions::new().write(true).open(&source_index)?;
+    source.set_times(fs::FileTimes::new().set_modified(modified))?;
+    let checkout = HeldCheckoutGit::open(&fixture.worktree, File::open(&fixture.worktree)?)?;
+
+    assert!(checkout.copy_index(&destination)?);
+    assert_eq!(fs::read(&destination)?, fs::read(&source_index)?);
+    let metadata = fs::metadata(&destination)?;
+    assert_eq!(metadata.modified()?, source.metadata()?.modified()?);
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
+#[test]
+fn held_git_copy_leaves_a_missing_index_absent() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    fs::remove_file(fixture.source.join(".git/index"))?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+
+    assert!(!checkout.copy_index(&destination)?);
+    assert_eq!(fs::read_dir(private.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn held_git_copy_does_not_replace_an_existing_destination() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    fs::write(&destination, b"existing contents")?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+
+    assert_eq!(
+        checkout.copy_index(&destination).unwrap_err().kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&destination)?, b"existing contents");
+    assert_eq!(fs::read_dir(private.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn held_git_copy_refuses_over_limit_without_publishing() -> anyhow::Result<()> {
+    let fixture = Fixture::new()?;
+    let private = private_index_dir(&fixture.home)?;
+    let destination = private.path().join("index");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.source.join(".git/index"))?
+        .set_len(256 * 1024 * 1024 + 1)?;
+    let checkout = HeldCheckoutGit::open(&fixture.source, File::open(&fixture.source)?)?;
+
+    assert_eq!(
+        checkout.copy_index(&destination).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read_dir(private.path())?.count(), 0);
+    Ok(())
+}
+
+fn private_index_dir(home: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(home)
 }
 
 #[tokio::test]
