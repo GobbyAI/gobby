@@ -13,7 +13,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(unix)]
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
