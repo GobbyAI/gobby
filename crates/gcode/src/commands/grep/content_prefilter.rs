@@ -35,29 +35,29 @@ pub(super) fn literal_files(
     let mut params: Vec<&(dyn ToSql + Sync)> = vec![&machine_id, &project_id, &literal];
     let mut conditions = Vec::new();
     push_grep_sql_prefilters(&mut conditions, &mut params, "visible", filters);
-    let predicate = if conditions.is_empty() {
-        "TRUE".to_owned()
+    // A scope predicate can become a semi-join. Materialize scoped selectors
+    // so that join finishes before the probe reads chunk contents.
+    let (materialization, predicate) = if conditions.is_empty() {
+        ("", "TRUE".to_owned())
     } else {
-        conditions.join(" AND ")
+        ("MATERIALIZED ", conditions.join(" AND "))
     };
-    // Repeat the indexed identity predicates in CASE so the planner cannot
-    // evaluate strpos on a different chunk version before the WHERE terms.
     let rows = conn.query(
         &format!(
-            "SELECT DISTINCT visible.file_path FROM ({selectors}) visible
+            "WITH scoped AS {materialization}(
+                 SELECT visible.project_id, visible.file_path, visible.content_hash
+                   FROM ({selectors}) visible
+                  WHERE {predicate}
+             )
+             SELECT DISTINCT scoped.file_path FROM scoped
                   JOIN LATERAL (
                       SELECT 1 FROM code_content_chunks c
-                      WHERE c.project_id = visible.project_id
-                        AND c.file_path = visible.file_path
-                        AND c.content_hash = visible.content_hash
-                        AND CASE WHEN c.project_id = visible.project_id
-                                   AND c.file_path = visible.file_path
-                                   AND c.content_hash = visible.content_hash
-                                 THEN strpos(c.content, $3) > 0
-                                 ELSE FALSE END
+                      WHERE c.project_id = scoped.project_id
+                        AND c.file_path = scoped.file_path
+                        AND c.content_hash = scoped.content_hash
+                        AND strpos(c.content, $3) > 0
                       LIMIT 1
-                  ) matched ON TRUE
-                  WHERE {predicate}"
+                  ) matched ON TRUE"
         ),
         &params,
     )?;
