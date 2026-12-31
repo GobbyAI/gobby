@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
-    run_list_route::{LISTED, projection, respond},
+    run_list_route::{LISTED, projection_with_timestamp_format, respond},
     run_sandbox_record::{LISTING_READ_BUDGET_BYTES, sandbox_detail_record},
     runs::RunReadError,
 };
@@ -171,7 +171,7 @@ pub async fn read_runs(
         .await?
         .iter()
         .map(|row| {
-            let mut run = projection(row, now)?;
+            let mut run = projection_with_timestamp_format(row, now, false)?;
             let fields: Value = row.try_get(16).map_err(TransactionError::from)?;
             if let (Value::Object(run), Value::Object(fields)) = (&mut run, fields) {
                 run.extend(fields);
