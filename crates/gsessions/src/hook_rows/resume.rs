@@ -179,7 +179,7 @@ impl HookRows<'_> {
                         tracing::info!(
                             target: "gobby.sessions",
                             %session_id,
-                            reason = "native_resume_context_replaced",
+                            reason = %"native_resume_context_replaced",
                             "session pane context cleared"
                         );
                         Ok(())

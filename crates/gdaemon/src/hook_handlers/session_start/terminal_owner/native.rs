@@ -576,7 +576,7 @@ async fn clear_context(
         tracing::info!(
             target: "gobby.hooks",
             %session_id,
-            reason = "session_start_refused",
+            reason = %"session_start_refused",
             "session pane context cleared"
         );
         status(StatusEffects {

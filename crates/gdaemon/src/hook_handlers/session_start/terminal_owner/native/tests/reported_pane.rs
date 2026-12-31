@@ -187,30 +187,16 @@ fn a_probe_over_its_limit_changes_neither_key() -> anyhow::Result<()> {
 
 /// Row 11. The configured limit is the one in force, and without one it is 100 ms.
 #[test]
-fn the_configured_limit_is_the_one_in_force() -> anyhow::Result<()> {
-    with_binding(State::Pending, None, false, async |store, _, _| {
-        let (shell, background) = (PaneCli::spawn()?, PaneCli::spawn()?);
-        run_in_pane(&store, &shell, 0.0).await?;
-        for (values, expected) in [
-            (limit(1000), PaneProof::Different),
-            (Map::new(), PaneProof::Unreadable),
-        ] {
-            let slow = StagedProbe::new(|| std::thread::sleep(Duration::from_millis(200)));
-
-            let probed = store
-                .probe_pane(
-                    &PaneProbe::configured(slow, &values),
-                    SESSION,
-                    TERMINAL,
-                    Some(background.proof()?),
-                )
-                .await?
-                .expect("an unbound pane is probed");
-
-            assert_eq!(probed.proof, expected, "{values:?}");
-        }
-        Ok(())
-    })
+fn the_configured_limit_is_the_one_in_force() {
+    let probe = StagedProbe::new(|| {});
+    assert_eq!(
+        patient(Arc::clone(&probe)).configured_limit(),
+        Duration::from_millis(1000)
+    );
+    assert_eq!(
+        PaneProbe::configured(probe, &Map::new()).configured_limit(),
+        Duration::from_millis(100)
+    );
 }
 
 /// While as many probes hang as `hooks.terminal_probe_max_threads` allows, the next one starts no

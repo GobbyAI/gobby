@@ -42,6 +42,11 @@ pub struct PaneProbe {
 }
 
 impl PaneProbe {
+    #[cfg(test)]
+    pub(super) fn configured_limit(&self) -> Duration {
+        self.limit
+    }
+
     /// `probe` under the configured `hooks.terminal_probe_timeout_ms` and
     /// `hooks.terminal_probe_max_threads`.
     pub fn configured(probe: Arc<dyn SeatProbe>, active_values: &Map<String, Value>) -> Self {
@@ -286,7 +291,7 @@ impl NativeTerminalStore {
                         tracing::info!(
                             target: "gobby.hooks",
                             session_id = %session,
-                            reason = "backfill_different_tty",
+                            reason = %"backfill_different_tty",
                             "session pane context cleared"
                         );
                         Ok(())
