@@ -102,30 +102,38 @@ async fn read_frame(socket: &mut WebSocketStream<TcpStream>) -> Value {
 }
 
 #[test]
-fn an_unbound_operator_mcp_wrapper_never_relays_an_external_call() {
+fn an_unbound_operator_mcp_wrapper_serves_an_external_call_natively() {
     let harness = external_harness(&[NATIVE_EXTERNAL_FIXTURE]);
     let transport_session = harness.mcp_session();
     let before = mark(&harness);
+    let python = harness.backend_log().len();
+    let child_calls = harness.recorded_calls().len();
+    let payload = "sessionless wrapper";
     let reply = harness.mcp_tool(
         &transport_session,
         "call_tool",
         json!({
             "server_name": RECORDING_SERVER,
             "tool_name": RECORDING_TOOL,
-            "arguments": {"payload": "sessionless wrapper"},
+            "arguments": {"payload": payload},
         }),
     );
-    assert_eq!(
-        counts(&harness, &before),
-        NOTHING,
-        "a wrapper without a logical session reaches neither Python nor the child: {reply}",
-    );
-    assert_eq!(reply["isError"], true, "{reply}");
-    assert_eq!(
-        reply["content"][0]["text"],
-        "Error: External MCP tool calls requiring policy need a bound session",
+    assert!(!reply["isError"].as_bool().unwrap_or(false), "{reply}");
+    assert!(
+        reply["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(payload)),
         "{reply}",
     );
+    let recorded = harness.recorded_calls();
+    assert_eq!(&recorded[child_calls..], &[json!({"payload": payload})]);
+    assert_no_python_rest_call(&harness, python, &["/mcp"]);
+    for event in ["context_request", "op", "call_request", "dispatch"] {
+        assert!(
+            events(&harness, &before, event).is_empty(),
+            "unexpected {event}"
+        );
+    }
 }
 
 #[test]
