@@ -12131,7 +12131,7 @@ Native related-memory lookup uses the verified session or agent project for conf
 ### #27689 Rule and nested calls of external MCP servers (dormant)
 
 - With the shared `ExternalBackend`, a rule's call (inline or queued) and a native tool's nested call of an external server run on it (`crates/gdaemon/src/mcp/in_process/external_call.rs`). Without it they take the same paths as before.
-- Difference from Python: a rule's call sends an external tool only the arguments the rule wrote. Python also passes the hook's facts (`session_id`, `project_path`, `query`) when the tool declares them.
+- **Not yet ported, required before the external MCP switch of #26038:** a rule's call sends an external tool only the arguments the rule wrote. As in Python, it must read the tool's own input schema from the backend, send the hook's facts (`session_id`, `project_path`, `query`) that the schema declares, and drop the others.
 
 ### #27256 Dispatch lease renewal by the agent monitor
 
