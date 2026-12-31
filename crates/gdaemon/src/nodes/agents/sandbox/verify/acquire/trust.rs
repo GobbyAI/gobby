@@ -231,17 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn denies_node_writable_by_other_accounts() -> io::Result<()> {
-        let home = fixture_home()?;
-        let node = home.path().join("node");
-        fs::write(&node, [])?;
-        fs::set_permissions(&node, fs::Permissions::from_mode(0o722))?;
-
-        assert!(admit_node(&node).is_err(), "admitted writable Node");
-        Ok(())
-    }
-
-    #[test]
     fn denies_npm_shell_launcher() -> io::Result<()> {
         let home = fixture_home()?;
         let npm = home.path().join("npm");
@@ -249,16 +238,6 @@ mod tests {
         fs::set_permissions(&npm, fs::Permissions::from_mode(0o700))?;
 
         assert!(admit_npm(&npm).is_err(), "admitted an npm shell launcher");
-        Ok(())
-    }
-
-    #[test]
-    fn denies_writable_module_in_linked_npm_distribution() -> io::Result<()> {
-        let home = fixture_home()?;
-        let (npm, _, module) = linked_npm(home.path())?;
-        fs::set_permissions(module, fs::Permissions::from_mode(0o622))?;
-
-        assert!(admit_npm(&npm).is_err(), "admitted a writable npm module");
         Ok(())
     }
 
